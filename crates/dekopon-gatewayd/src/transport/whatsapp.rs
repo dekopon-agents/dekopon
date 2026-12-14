@@ -33,10 +33,10 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{LivenessMode, LivenessSettings},
     transport::{
-        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InputRefusal, LivenessTarget,
-        MediaRefusal, MessageId, OutboundReply, ReplyTarget, SeenIds, SteerAck, TextUnit,
-        TransportError, TransportEvent, TransportIdentity, TypingLease, bound_inbound,
-        credential_client, receive_span, record_conversation,
+        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
+        LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
+        SeenIds, SteerAck, TextUnit, TransportError, TransportEvent, TransportIdentity,
+        TypingLease, bound_inbound, credential_client, receive_span, record_conversation,
         webhook::{
             self, MAX_WEBHOOK_CONCURRENCY, VerifyFailure, WEBHOOK_REQUEST_TIMEOUT, content_free,
             text_response,
@@ -623,6 +623,7 @@ fn parse_delivery(
                     native_group: None,
                     constituents: Vec::new(),
                     folded: Vec::new(),
+                    tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: refusal,
                 });
@@ -691,52 +692,86 @@ impl WhatsappDriver {
     }
 
     async fn send_text(&self, recipient: &str, body: &str) -> Result<(), TransportError> {
-        self.send_message(&json!({
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": recipient,
-            "type": "text",
-            "text": { "preview_url": false, "body": body }
-        }))
+        self.send_message(
+            &json!({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": recipient,
+                "type": "text",
+                "text": { "preview_url": false, "body": body }
+            }),
+            RateLimitRetry::Once,
+        )
         .await
     }
 
-    async fn send_message(&self, body: &Value) -> Result<(), TransportError> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
-                      and serde_json::Number rejects non-finite floats"
-        )]
-        let payload = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let response = self
-            .http
-            .post(self.messages_url())
-            .bearer_auth(self.access_token.expose())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source.without_url())))?;
-        let status = response.status();
-        let bytes = bounded_response(response).await?;
-        if !status.is_success() {
-            return Err(TransportError::Service {
-                code: format!("http-{}", status.as_u16()),
-            });
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)?;
-        if value.get("messaging_product").and_then(Value::as_str) != Some("whatsapp") {
-            return Err(TransportError::Response);
-        }
-        if !value
-            .pointer("/messages/0/id")
-            .and_then(Value::as_str)
-            .is_some_and(canonical_whatsapp_message_id)
+    async fn send_message(
+        &self,
+        body: &Value,
+        retry: RateLimitRetry,
+    ) -> Result<(), TransportError> {
+        let payload = axum::body::Bytes::from(body.to_string());
+        let value = self
+            .post(retry, || {
+                Ok(self
+                    .http
+                    .post(self.messages_url())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(payload.clone()))
+            })
+            .await?;
+        if value["messaging_product"] != "whatsapp"
+            || !value
+                .pointer("/messages/0/id")
+                .and_then(Value::as_str)
+                .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(TransportError::Response);
+            return Err(media::failure("message-acceptance"));
         }
         Ok(())
+    }
+
+    async fn post(
+        &self,
+        mut retry: RateLimitRetry,
+        request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
+    ) -> Result<Value, TransportError> {
+        loop {
+            let response = request()
+                .map_err(media::request_failed)?
+                .bearer_auth(self.access_token.expose())
+                .send()
+                .await
+                .map_err(media::request_failed)?;
+            let status = response.status();
+            let header = super::retry_after_header(&response);
+            let body = if status.is_success() {
+                media::json_response(response).await?
+            } else {
+                super::reply_body(status, &bounded_response(response).await?)?
+            };
+            let error = &body["error"];
+            if status.is_success() && error.is_null() {
+                return Ok(body);
+            }
+            let code = error["code"].as_i64();
+            let throttled = status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(code, Some(4 | 80007 | 130429 | 131056));
+            let delay =
+                super::retry_after_from_body(error, RateLimitRetry::LIMIT).map(|retry| retry.wait);
+            if throttled && retry.wait(delay.or(header)).await {
+                continue;
+            }
+            let reason = error["error_data"]["details"]
+                .as_str()
+                .or_else(|| error["message"].as_str());
+            return Err(super::reply_refused(
+                status,
+                code,
+                reason,
+                &self.access_token,
+            ));
+        }
     }
 }
 
@@ -791,9 +826,12 @@ impl TypingLease for WhatsappDriver {
     }
 }
 
-#[async_trait]
-impl SteerAck for WhatsappDriver {
-    async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError> {
+impl WhatsappDriver {
+    async fn send_reaction(
+        &self,
+        target: &LivenessTarget,
+        emoji: &str,
+    ) -> Result<(), TransportError> {
         let LivenessTarget::WhatsApp {
             recipient,
             inbound_message_id,
@@ -801,14 +839,32 @@ impl SteerAck for WhatsappDriver {
         else {
             return Err(TransportError::Response);
         };
-        self.send_message(&json!({
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": recipient,
-            "type": "reaction",
-            "reaction": { "message_id": inbound_message_id, "emoji": "👀" }
-        }))
+        self.send_message(
+            &json!({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": recipient,
+                "type": "reaction",
+                "reaction": { "message_id": inbound_message_id, "emoji": emoji }
+            }),
+            RateLimitRetry::Never,
+        )
         .await
+    }
+}
+
+#[async_trait]
+impl InboundReaction for WhatsappDriver {
+    async fn set(&self, target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
+        self.send_reaction(target, if present { "🍊" } else { "" })
+            .await
+    }
+}
+
+#[async_trait]
+impl SteerAck for WhatsappDriver {
+    async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError> {
+        self.send_reaction(target, "👀").await
     }
 }
 
@@ -835,6 +891,7 @@ impl ChatDriver for WhatsappDriver {
             text,
             images,
             footer,
+            ..
         } = reply;
         let suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
         let media = super::hydration::classify_media(&images, media::Upload::classify)?;
@@ -889,6 +946,10 @@ impl ChatDriver for WhatsappDriver {
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
+        Some(self)
+    }
+
+    fn reaction(&self) -> Option<&dyn InboundReaction> {
         Some(self)
     }
 
@@ -1807,6 +1868,147 @@ mod tests {
         );
     }
 
+    fn reaction_inputs(
+        endpoint: String,
+        id: &str,
+        indicators: &str,
+    ) -> crate::progress::ProgressInputs {
+        use crate::{
+            config::{LivenessConfig, ResolvedLiveness},
+            progress::{ProgressDetail, ProgressInputs, Visibility},
+            session::SessionCancellation,
+        };
+
+        let mut webhook = tests_media::message_webhook("text", json!({"body":"hello"}));
+        webhook["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = json!(id);
+        let message = parse_delivery(&state(), &webhook, &received())
+            .expect("delivery")
+            .pop()
+            .expect("inbound");
+        let settings = serde_yaml::from_str::<LivenessConfig>(indicators)
+            .expect("indicators")
+            .settings();
+        let liveness = Arc::new(ResolvedLiveness {
+            settings,
+            ..ResolvedLiveness::default()
+        });
+        ProgressInputs {
+            tracking: Default::default(),
+            driver: Arc::new(driver(endpoint)),
+            target: message.liveness,
+            reply: message.reply,
+            transport: message.transport,
+            detail: ProgressDetail::Plain,
+            settings,
+            keep_alive: liveness.keep_alive.clone(),
+            liveness,
+            cancellation: SessionCancellation::new(),
+            max_duration: None,
+            visibility: Visibility::Normal,
+        }
+    }
+
+    #[tokio::test]
+    async fn whatsapp_working_reaction_follows_the_inbound_message_until_the_turn_ends() {
+        use super::tests_media::{MediaPeer, json_reply};
+        use crate::{
+            progress::{ProgressPolicy, StopCause, Terminal},
+            session::STOPPED_REPLY,
+        };
+        use dekopon_agent::{CancelSource, ProgressEvent, ProgressSink as _};
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::prelude::*;
+
+        let answer = || Terminal::Answered(OutboundReply::text("done"));
+        let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
+        let failed = Terminal::Failed("failed".to_owned());
+        let working = ("mode: native\nreaction: { working: on }", true, true);
+        let only_reactions = (
+            "mode: native\ntyping: off\nreaction: { working: on }",
+            true,
+            false,
+        );
+        let defaults = ("mode: native", false, true);
+        for (id, (config, marking, typing), terminal, expected, refuse) in [
+            ("wamid.answer", working, answer(), "done", false),
+            ("wamid.stop", working, stop, STOPPED_REPLY, false),
+            ("wamid.failed", working, failed, "failed", false),
+            ("wamid.refused", only_reactions, answer(), "done", true),
+            ("wamid.default", defaults, answer(), "done", false),
+        ] {
+            let capture = CaptureLayer::workspace();
+            let _subscriber = tracing_subscriber::registry()
+                .with(capture.clone())
+                .set_default();
+            let opened = Arc::new(tokio::sync::Notify::new());
+            let observed = Arc::clone(&opened);
+            let indicators = usize::from(marking) + usize::from(typing);
+            let peer = MediaPeer::new(move |_, index| {
+                if index + 1 == indicators {
+                    observed.notify_one();
+                }
+                if refuse && index != indicators {
+                    return text_response(StatusCode::BAD_REQUEST, "refused".to_owned());
+                }
+                json_reply(json!({"success":true, "messaging_product":"whatsapp", "messages":[{"id":"wamid.sent"}]}))
+            }).await;
+            let (mut policy, sink) =
+                ProgressPolicy::start(reaction_inputs(peer.origin.clone(), id, config));
+            sink.emit(ProgressEvent::Started {
+                agent: "tester".to_owned(),
+                max_steps: 8,
+            });
+            tokio::time::timeout(Duration::from_secs(5), opened.notified())
+                .await
+                .expect("indicators opened");
+            assert!(policy.terminal(terminal).await.accepted());
+            let sent: Vec<Value> = peer
+                .requests
+                .lock()
+                .iter()
+                .map(|request| {
+                    assert_eq!(request.path, "/v23.0/456/messages");
+                    serde_json::from_slice(&request.body).expect("message")
+                })
+                .collect();
+            peer.finish().await;
+            let reaction = |emoji| {
+                json!({
+                    "messaging_product":"whatsapp", "recipient_type":"individual", "to":"15550000001",
+                    "type":"reaction", "reaction":{"message_id":id, "emoji":emoji}
+                })
+            };
+            assert_eq!(
+                sent.len(),
+                indicators + 1 + usize::from(marking),
+                "{sent:?}"
+            );
+            if marking {
+                assert!(sent[..indicators].contains(&reaction("🍊")));
+                assert_eq!(sent[indicators + 1], reaction(""));
+            }
+            if typing {
+                assert!(sent[..indicators].contains(&json!({
+                    "messaging_product":"whatsapp", "status":"read", "message_id":id,
+                    "typing_indicator":{"type":"text"}
+                })));
+            }
+            assert_eq!(sent[indicators]["text"]["body"], expected);
+            let failures = capture.events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_progress_rendered"),
+                    ("primitive", "reaction"),
+                    ("outcome", "error"),
+                ],
+            );
+            assert_eq!(failures.len(), if refuse { 2 } else { 0 });
+            for failure in failures {
+                assert_eq!(failure.field("category"), Some("service"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn typing_is_the_read_receipt_and_the_indicator_in_one_call() {
         let (endpoint, server) = graph_mock(1, 200, r#"{"success":true}"#);
@@ -1884,7 +2086,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whatsapp_offers_typing_and_steering_ack_but_no_mutable_progress() {
+    async fn whatsapp_offers_typing_and_reactions_but_no_mutable_progress() {
         let driver = driver("http://127.0.0.1:1".to_owned());
         assert!(driver.typing().is_some());
         assert!(
@@ -1901,7 +2103,7 @@ mod tests {
             "an interactive button needs a template outside the service window"
         );
         assert!(driver.status().is_none());
-        assert!(driver.reaction().is_none());
+        assert!(driver.reaction().is_some());
         assert!(driver.steer_ack().is_some());
     }
 }

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -13,6 +14,8 @@ pub(crate) const ATTACHMENT_QUEUE_DIVISOR: usize = 2;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MemorySettings {
+    #[serde(default)]
+    pub path: Option<PathBuf>,
     #[serde(default)]
     pub journal_projection: JournalProjection,
     #[serde(default)]
@@ -303,7 +306,7 @@ pub struct MemoryKnobs {
 
 pub const DEFAULT_HOT_TURNS: usize = 10;
 pub const DEFAULT_CAPTURE_MAX_ITEM_BYTES: u32 = 256 * 1024;
-pub const JOURNAL_RECALL_MAX_BYTES: usize = 512 * 1024;
+pub const STORED_MEMORY_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ResolvedSettings {
@@ -332,8 +335,6 @@ pub enum PolicyProblem {
     Parts,
     #[error("summaries.model names an unknown model")]
     UnknownModel,
-    #[error("summaries.model {0} is proxy-only")]
-    ProxyOnlyModel(String),
     #[error("image attachment summaries need an image-capable summaries model: {model}")]
     ImageSummariesNeedImageModel { model: String },
     #[error("attachment summaries need a summary queue of at least two, got {queue}")]
@@ -395,15 +396,7 @@ pub struct KnobInputs<'a> {
     pub route: &'a KnobOverrides,
     pub agent: Option<&'a AgentMemory>,
     pub max_turns: usize,
-    pub journal_recall: JournalRecall,
     pub models: &'a BTreeSet<String>,
-    pub proxy_only: &'a BTreeSet<String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum JournalRecall {
-    Replays,
-    Never,
 }
 
 pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProblem> {
@@ -430,11 +423,9 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
         .clone()
         .or_else(|| agent.and_then(|agent| agent.summaries.clone()))
         .unwrap_or(SummariesConfig::Off(Off::Off));
-    let summaries = match (summaries, inputs.journal_recall) {
-        (SummariesConfig::Off(Off::Off), _) | (SummariesConfig::On(_), JournalRecall::Never) => {
-            None
-        }
-        (SummariesConfig::On(parts), JournalRecall::Replays) => {
+    let summaries = match summaries {
+        SummariesConfig::Off(Off::Off) => None,
+        SummariesConfig::On(parts) => {
             if parts.parts.is_empty() || parts.parts.len() > usize::from(u8::MAX) {
                 return Err(PolicyProblem::Parts);
             }
@@ -442,9 +433,6 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
                 None => SummaryModel::Route,
                 Some(name) if !inputs.models.contains(&name) => {
                     return Err(PolicyProblem::UnknownModel);
-                }
-                Some(name) if inputs.proxy_only.contains(&name) => {
-                    return Err(PolicyProblem::ProxyOnlyModel(name));
                 }
                 Some(name) => SummaryModel::Named(name),
             };
@@ -545,9 +533,7 @@ mod tests {
                 route: &route,
                 agent: Some(&agent),
                 max_turns: 4,
-                journal_recall: JournalRecall::Replays,
                 models: &BTreeSet::new(),
-                proxy_only: &BTreeSet::new(),
             })
             .unwrap();
             assert_eq!(

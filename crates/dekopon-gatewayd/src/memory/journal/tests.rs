@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     asset::{AssetAccess, AssetFence, AssetStore},
-    config::{MemoryLevel, RecallSource},
+    config::MemoryLevel,
     conversation::ConversationKey,
     memory::{
         project::{ProjectionInput, project},
@@ -47,7 +47,6 @@ fn window() -> MemoryWindow {
             max_turns: 8,
             max_bytes: 64 * 1024,
         },
-        recall: RecallSource::Journal,
         forget_after: RETENTION,
     }
 }
@@ -78,7 +77,7 @@ fn append_turn(
                 at,
                 grant: &grant(),
                 captured: turn,
-                keep: Keep::Journal(None),
+                room_message: None,
                 plan,
                 attachments: Default::default(),
                 arrivals: &[],
@@ -166,6 +165,128 @@ fn header_ids(path: &Path) -> Vec<u64> {
         .collect()
 }
 
+fn leave_tail(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "first");
+    let second = append_user(&journal, STEM, now, "second");
+    journal
+        .write_pin(STEM, pin(second, Some(Rung::Native)))
+        .unwrap();
+    let path = journal.path(STEM);
+    let before = fs::read(&path).unwrap();
+    drop(journal);
+    for tail in [
+        b"{".as_slice(),
+        b"{\"b\":[\"text",
+        b"{\"b\":[]}\n",
+        b"{\"b\":[]}\n{\"h\":{",
+        b"{\"s\":{",
+    ] {
+        leave_tail(&path, tail);
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (journal, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            RETENTION,
+            NonZeroUsize::MIN,
+            now,
+        )
+        .unwrap();
+        assert_eq!(boot.reset, 0, "{tail:?}");
+        let warnings = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_journal_tail_truncated")],
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].field("reason"), Some("incomplete-record"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(recalled_pins(&journal), [None, Some(Rung::Native)]);
+    }
+}
+
+#[test]
+fn the_next_writer_discards_only_the_unfinished_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let first = append_user(&journal, STEM, now, "first");
+    let path = journal.path(STEM);
+    leave_tail(&path, b"{\"b\":[]}\n{\"h\":");
+    assert!(
+        journal
+            .write_pin(STEM, pin(first, Some(Rung::Native)))
+            .unwrap()
+    );
+    leave_tail(&path, b"{\"p\":{");
+    append_user(&journal, STEM, now, "second");
+    leave_tail(&path, b"{\"b\":[]}\n");
+    journal.maintain(STEM, now, 1, &mut |_| {});
+    assert_eq!(recalled_pins(&journal), [Some(Rung::Native), None]);
+    assert_eq!(users(&path), ["first", "second"]);
+    assert_eq!(header_ids(&path), [1, 2]);
+}
+
+#[test]
+fn an_interrupted_write_in_another_chat_does_not_cost_a_turn_at_the_agent_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = open(dir.path());
+    let now = SystemTime::now();
+    let other = format!("reviewer/room-{}", "a".repeat(64));
+    append_user(&journal, STEM, now - Duration::from_secs(1), "older");
+    append_user(&journal, &other, now, "newer");
+    let path = journal.path(&other);
+    journal.max_bytes_per_agent =
+        fs::metadata(journal.path(STEM)).unwrap().len() + fs::metadata(&path).unwrap().len();
+    leave_tail(&path, b"{\"b\":[");
+    journal.maintain(STEM, now, 1, &mut |_| {});
+    assert_eq!(users(&journal.path(STEM)), ["older"]);
+    assert_eq!(users(&path), ["newer"]);
+}
+
+#[test]
+fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "first");
+    let path = journal.path(STEM);
+    let middle = fs::metadata(&path).unwrap().len();
+    append_user(&journal, STEM, now, "second");
+    append_user(&journal, STEM, now, "third");
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"!", middle)
+        .unwrap();
+    leave_tail(&path, b"{\"b\":[");
+    drop(journal);
+    let (_, boot) = Journal::boot(
+        dir.path(),
+        Limits::of_age(RETENTION),
+        RETENTION,
+        RETENTION,
+        NonZeroUsize::MIN,
+        now,
+    )
+    .unwrap();
+    assert_eq!(boot.reset, 1);
+    assert!(!path.exists());
+}
+
 #[test]
 fn an_unlocked_reader_never_resets_a_journal() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,6 +340,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         .unwrap();
     let model = ModelKey::new(Backend::OpenAiCompatible, "model");
     let projected = project(&ProjectionInput {
+        thread_reader: None,
         projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
@@ -690,6 +812,36 @@ fn an_opaque_item_with_a_multiline_data_field_stays_on_one_line() {
 }
 
 #[test]
+fn relaxed_replay_keeps_the_transcript_but_does_not_rebind_live_files_to_another_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let mut row = records::tests::fixture();
+    row.assets.push(AssetRow {
+        id: 1,
+        at_ms: row.at_ms,
+        name: "photo.jpg".into(),
+        mime: "image/jpeg".into(),
+        size: None,
+        source: Some(AssetSourceRef::WhatsApp {
+            media_id: "photo".into(),
+            mime: "image/jpeg".into(),
+        }),
+    });
+    row.next_asset_id = 2;
+    journal.append_record(STEM, &row, vec![]).unwrap();
+    let now = UNIX_EPOCH + Duration::from_millis(row.at_ms);
+    for (digest, files) in [(row.grant, 1), (grant(), 0)] {
+        let recalled = journal
+            .recall(STEM, &Audience::Relaxed(digest), window(), now)
+            .unwrap();
+        assert_eq!(recalled.snapshot.unwrap().records.len(), 1);
+        assert_eq!(recalled.assets.len(), files);
+        assert_eq!(recalled.next_asset_id, 2);
+        assert!(!recalled.grant_boundary);
+    }
+}
+
+#[test]
 fn a_source_less_row_survives_two_append_reopen_cycles() {
     let key = ConversationKey::private(
         &"reviewer".parse().unwrap(),
@@ -744,7 +896,7 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
                         at,
                         grant: &grant(),
                         captured: &turn,
-                        keep: Keep::Journal(None),
+                        room_message: None,
                         plan: None,
                         attachments: Default::default(),
                         arrivals: &[],
@@ -760,14 +912,14 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
                 .recall(&stem, &Audience::Grant(grant()), window, at)
                 .unwrap();
             assert_eq!(recalled.next_asset_id, 3);
-            assert_eq!(recalled.assets.len(), 1);
+            assert_eq!(recalled.assets.len(), 2);
             let row = &recalled.assets[0];
             assert_eq!(row.id, 1);
-            assert_eq!(row.asset.name, "photo-0.jpg");
-            assert_eq!(row.asset.mime, "image/jpeg");
-            assert_eq!(row.asset.size, Some(1000));
+            assert_eq!(row.name, "photo-0.jpg");
+            assert_eq!(row.mime, "image/jpeg");
+            assert_eq!(row.size, Some(1000));
             assert_eq!(row.arrived, arrived);
-            assert!(row.asset.source.is_none());
+            assert!(row.source.is_none());
             let store = AssetStore::new(8, RETENTION);
             let access = AssetAccess::persistent(key.clone(), 1, Arc::new(AssetFence::new()));
             store.restore(
@@ -855,7 +1007,7 @@ fn a_turn_larger_than_the_agent_cap_is_refused_without_evicting_older_turns() {
                     at: now,
                     grant: &grant(),
                     captured: &oversized,
-                    keep: Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -1095,6 +1247,7 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
             .snapshot
             .unwrap();
         let projected = project(&ProjectionInput {
+            thread_reader: None,
             projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
@@ -1121,6 +1274,40 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
     assert!(shown_after_repack.iter().all(|shown| *shown == 4));
 }
 
+#[test]
+fn a_metadata_pin_hides_the_thread_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let root = append_user(&journal, STEM, now, "root");
+    append_user(&journal, STEM, now, "reply");
+    assert!(
+        journal
+            .write_pin(STEM, pin(root, Some(Rung::Metadata)))
+            .unwrap()
+    );
+    let snapshot = journal
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let projected = project(&ProjectionInput {
+        thread_reader: None,
+        projection: crate::config::memory::JournalProjection::Ladder,
+        file: &snapshot.file,
+        records: &snapshot.records,
+        prior: &[],
+        hot_turns: 1,
+        max_turns: 8,
+        max_bytes: 64 * 1024,
+        model: &ModelKey::new(Backend::OpenRouter, "model"),
+        assets: None,
+    })
+    .unwrap();
+    assert_eq!(projected.rungs.metadata, 1);
+    assert!(!projected.remembers_root(&snapshot, "100"));
+}
+
 fn project_native(journal: &Journal) -> Vec<ModelMessage> {
     let snapshot = journal
         .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
@@ -1128,6 +1315,7 @@ fn project_native(journal: &Journal) -> Vec<ModelMessage> {
         .snapshot
         .unwrap();
     project(&ProjectionInput {
+        thread_reader: None,
         projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,

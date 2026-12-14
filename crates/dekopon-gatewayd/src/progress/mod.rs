@@ -11,15 +11,22 @@ use crate::session::{
 
 mod adapter;
 mod footer;
+mod line;
 mod policy;
 mod text;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use tests::{note_event, producer_events};
+
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
-pub(crate) use policy::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded};
+pub(crate) use line::{FooterFields, TurnTiming};
+pub(crate) use policy::{
+    Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded, session_status_renewal,
+};
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 
 pub(crate) fn switch(to: &str, from: &str) -> String {

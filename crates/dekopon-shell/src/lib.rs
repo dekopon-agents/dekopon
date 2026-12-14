@@ -75,7 +75,7 @@
 )]
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::{CallBudget, ExitCode, Limits, ShellThreads, TreeContext, pipe};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
 use serde_json::Value;
 
@@ -108,6 +108,21 @@ pub struct Streams {
 }
 
 impl Streams {
+    pub fn socket_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+        #[cfg(target_os = "macos")]
+        let _guard = dekopon_core::SPAWN_LOCK.lock();
+        UnixStream::pair()
+    }
+
+    fn open_failed(error: &std::io::Error) {
+        tracing::warn!(
+            event = "shell_stream_open_failed",
+            error.kind = ?error.kind(),
+            errno = error.raw_os_error(),
+            "shell.stream.open.failed"
+        );
+    }
+
     #[must_use]
     pub fn reply(self, value: &Value) -> CapabilityCallResult {
         use std::io::Write;
@@ -308,12 +323,11 @@ pub fn authorize_host_action(
     tree: &TreeContext,
 ) -> bool {
     use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
 
     if tree.is_cancelled() || tree.expired() || !invoker.is_granted(capability) {
         return false;
     }
-    let Ok((sink, stdout)) = UnixStream::pair() else {
+    let Ok((sink, stdout)) = Streams::socket_pair().inspect_err(Streams::open_failed) else {
         return false;
     };
     // These capabilities do not return data. Do not let an unexpected writer block.

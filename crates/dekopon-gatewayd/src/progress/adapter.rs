@@ -6,7 +6,7 @@ use std::sync::{
 use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
 use parking_lot::Mutex;
 
-use super::Footer;
+use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
@@ -19,6 +19,8 @@ const MAX_NOTES_PER_SESSION: u32 = 24;
 
 #[derive(Debug, Default)]
 pub(crate) struct ProgressCounters {
+    pub session_renewal: Option<std::time::Duration>,
+    pub accepted: tokio::sync::Notify,
     pub steers: AtomicU32,
     pub dropped: AtomicU32,
     pub notes_dropped: AtomicU32,
@@ -33,6 +35,7 @@ pub(crate) struct QueuedEvent {
 
 #[derive(Default)]
 struct Models {
+    custom: Option<CustomFooter>,
     switched: Option<Switch>,
     children: Vec<String>,
 }
@@ -43,6 +46,7 @@ struct Switch {
 }
 
 pub(crate) struct ProgressAdapter {
+    tracking: crate::message_status::Tracking,
     transport: String,
     events: mpsc::Sender<QueuedEvent>,
     text: watch::Sender<StreamedText>,
@@ -55,12 +59,14 @@ pub(crate) struct ProgressAdapter {
 
 impl ProgressAdapter {
     pub(crate) fn new(
+        tracking: crate::message_status::Tracking,
         transport: String,
         events: mpsc::Sender<QueuedEvent>,
         text: watch::Sender<StreamedText>,
         counters: Arc<ProgressCounters>,
     ) -> Self {
         Self {
+            tracking,
             transport,
             events,
             text,
@@ -74,6 +80,40 @@ impl ProgressAdapter {
 }
 
 impl ProgressAdapter {
+    fn update_card(&self, event: &ProgressEvent) {
+        if let ProgressEvent::Started { .. } = event {
+            self.text.send_if_modified(|stream| stream.card.is_some());
+        }
+        if let ProgressEvent::ToolStarted { word, .. } = event {
+            self.text.send_if_modified(|stream| {
+                stream.card.as_mut().is_some_and(|card| card.start(word))
+            });
+        }
+        if let ProgressEvent::ToolFinished { word, outcome, .. } = event {
+            self.text.send_if_modified(|stream| {
+                stream
+                    .card
+                    .as_mut()
+                    .is_some_and(|card| card.finish(word, *outcome))
+            });
+        }
+    }
+
+    pub(crate) fn custom_footer(&self, fields: FooterFields, timing: TurnTiming) {
+        self.models.lock().custom = Some(CustomFooter::new(fields, timing));
+    }
+
+    pub(crate) fn attempt(
+        &self,
+        outcome: dekopon_model::inference::AttemptOutcome,
+        wait: Option<std::time::Duration>,
+        effort: Option<dekopon_model::openrouter::settings::Effort>,
+    ) {
+        if let Some(custom) = &mut self.models.lock().custom {
+            custom.attempt(outcome, wait, effort);
+        }
+    }
+
     pub(crate) fn switched(&self, from: &str, to: &str) {
         self.models.lock().switched = Some(Switch {
             from: from.to_owned(),
@@ -87,11 +127,51 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
+    fn text_overflow(&self, turn: u32, text: &ModelText) {
+        self.text.send_if_modified(|stream| {
+            let Some(card) = &mut stream.card else {
+                return false;
+            };
+            if self.turn.swap(turn, Ordering::Relaxed) != turn {
+                stream.generation += 1;
+                stream.text = ModelText::default();
+            }
+            card.overflow(text);
+            true
+        });
+    }
+
+    fn work_started(&self) {
+        self.counters.accepted.notify_one();
+    }
+
+    fn child_started(&self, model: &str) {
+        if self.counters.session_renewal.is_some() {
+            self.work_started();
+        } else {
+            self.emit(ProgressEvent::Note {
+                text: dekopon_agent::ProgressNote::working(model),
+                eta: None,
+            });
+        }
+    }
+
     fn child_answered(&self, upstream: &str) {
         self.models.lock().children.push(upstream.to_owned());
     }
 
     fn emit(&self, mut event: ProgressEvent) {
+        self.tracking.progress(&event);
+        if matches!(
+            event,
+            ProgressEvent::Note { .. }
+                | ProgressEvent::Finished {
+                    outcome: SessionOutcome::Answered,
+                    ..
+                }
+        ) {
+            self.work_started();
+        }
         if let ProgressEvent::Finished {
             models,
             outcome,
@@ -100,7 +180,11 @@ impl ProgressSink for ProgressAdapter {
             ..
         } = &mut event
         {
-            let Models { switched, children } = std::mem::take(&mut *self.models.lock());
+            let Models {
+                switched,
+                children,
+                custom,
+            } = std::mem::take(&mut *self.models.lock());
             let mut labels = switched.as_ref().map(|change| {
                 if !models.contains(&change.to) {
                     models.push(change.to.clone());
@@ -119,11 +203,13 @@ impl ProgressSink for ProgressAdapter {
                 }
             }
             *self.footer.lock() = match outcome {
-                SessionOutcome::Answered => Some(Footer::new(
-                    labels.as_deref().unwrap_or(models),
-                    *turns,
-                    *elapsed,
-                )),
+                SessionOutcome::Answered => {
+                    let names = labels.as_deref().unwrap_or(models);
+                    Some(match custom {
+                        Some(line) => line.finish(names, *turns),
+                        None => Footer::new(names, *turns, *elapsed),
+                    })
+                }
                 SessionOutcome::Declined => None,
             };
         }
@@ -138,22 +224,22 @@ impl ProgressSink for ProgressAdapter {
             self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.update_card(&event);
         if let ProgressEvent::TextDelta { turn, text, .. } = &event {
             self.counters.deltas.fetch_add(1, Ordering::Relaxed);
             let restart = self.turn.swap(*turn, Ordering::Relaxed) != *turn;
             self.text.send_modify(|cumulative| {
                 if restart {
-                    cumulative.text = ModelText::default();
-                    cumulative.generation += 1;
+                    cumulative.restart();
                 }
                 cumulative.text.push(text);
             });
             return;
         }
-        let note_generation = if matches!(
-            event,
-            ProgressEvent::ModelTurn { .. } | ProgressEvent::Steered { .. }
-        ) {
+        let note_generation = if matches!(event, ProgressEvent::Steered { .. })
+            || (self.counters.session_renewal.is_none()
+                && matches!(event, ProgressEvent::ModelTurn { .. }))
+        {
             self.counters
                 .note_generation
                 .fetch_add(1, Ordering::AcqRel)
@@ -163,10 +249,7 @@ impl ProgressSink for ProgressAdapter {
         };
         if matches!(event, ProgressEvent::Steered { .. }) {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
-            self.text.send_modify(|cumulative| {
-                cumulative.text = ModelText::default();
-                cumulative.generation += 1;
-            });
+            self.text.send_modify(StreamedText::restart);
             self.turn.store(NO_TURN, Ordering::Relaxed);
         }
         record(&event);

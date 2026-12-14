@@ -241,10 +241,16 @@ impl OutputBuffer {
         let mut lines = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         lines.extend(self.head.iter().cloned());
         if self.truncated {
-            lines.push(format!(
-                "... Output truncated ({} total lines) ...",
-                self.total_lines
-            ));
+            let total = self.total_lines;
+            let omitted = total - self.head.len() - self.tail.len();
+            lines.push(if omitted == 0 {
+                format!("... Output truncated ({total} total lines) ...")
+            } else {
+                format!(
+                    "... Output truncated ({omitted} of {total} lines omitted). \
+                     Search with | grep -n PATTERN or select lines with | sed -n 'A,Bp' ..."
+                )
+            });
             lines.extend(self.tail.iter().cloned());
         }
         lines.join("\n")
@@ -403,10 +409,7 @@ mod tests {
         assert!(buffer.is_truncated());
         assert!(rendered.starts_with("line-0\nline-1\n"), "{rendered}");
         assert!(rendered.ends_with("line-18\nline-19"), "{rendered}");
-        assert!(
-            rendered.contains("... Output truncated (20 total lines) ..."),
-            "{rendered}"
-        );
+        assert!(rendered.contains("16 of 20 lines omitted"), "{rendered}");
     }
 
     #[test]
@@ -430,8 +433,10 @@ mod tests {
         buffer.push_line(&"x".repeat(4096));
         buffer.push_line("tail");
         assert!(buffer.is_truncated());
-        assert!(buffer.render().len() < 200, "{}", buffer.render());
-        assert!(buffer.render().ends_with("tail"));
+        let rendered = buffer.render();
+        assert!(rendered.contains("1 of 2 lines omitted"), "{rendered}");
+        assert!(rendered.len() < 200, "{rendered}");
+        assert!(rendered.ends_with("tail"));
     }
 
     #[test]
@@ -464,7 +469,9 @@ mod tests {
 
         let rendered = buffer.render();
         assert!(buffer.is_truncated());
-        assert!(rendered.contains("head zz"), "{rendered}");
-        assert!(rendered.len() < 128, "{rendered}");
+        assert_eq!(
+            rendered,
+            "... Output truncated (1 total lines) ...\nhead zzzzzzz..."
+        );
     }
 }

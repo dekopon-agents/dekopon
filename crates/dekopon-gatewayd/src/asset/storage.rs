@@ -104,6 +104,18 @@ struct Binding {
     failure: Option<StoreFailure>,
     class: Refill,
     retained: bool,
+    #[serde(default = "identity_encoding", skip_serializing_if = "is_identity")]
+    encoding: AssetEncoding,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sent: bool,
+}
+
+const fn identity_encoding() -> AssetEncoding {
+    AssetEncoding::Identity
+}
+
+fn is_identity(encoding: &AssetEncoding) -> bool {
+    *encoding == identity_encoding()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -298,12 +310,17 @@ impl Retention {
             asset.id = id, asset.bytes = bytes, asset.budget = self.budget, reason }, "gateway.asset.retention_miss");
     }
 
+    pub(super) fn size_limit(&self) -> usize {
+        self.budget
+            .min(dekopon_model::asset::MAX_STORED_ATTACHMENT_BYTES)
+    }
+
     pub(super) fn check_size(&self, id: u64, bytes: usize) -> Result<(), BlobError> {
         if self.budget == 0 {
             self.miss(id, bytes, "disabled");
             return Err(BlobError::Disabled);
         }
-        if bytes.max(1) > self.budget || bytes > dekopon_model::asset::MAX_STORED_ATTACHMENT_BYTES {
+        if bytes > self.size_limit() {
             self.miss(id, bytes, "oversized");
             return Err(BlobError::TooLarge);
         }
@@ -327,7 +344,7 @@ impl Retention {
         }
     }
 
-    pub(super) fn lookup(&self, key: &AssetStateKey, asset: &AssetRef) -> Attachment {
+    pub(super) fn lookup(&self, key: &AssetStateKey, asset: &mut AssetRef) -> Attachment {
         let key = StoredKey::of(key, asset);
         let Some(binding) = self
             .index
@@ -335,8 +352,13 @@ impl Retention {
             .iter()
             .find(|binding| binding.key == key)
         else {
-            return Attachment::Registered;
+            return match asset.source.as_ref().map(Refill::of) {
+                Some(Refill::None) => Attachment::Evicted,
+                Some(Refill::Platform) | None => Attachment::Registered,
+            };
         };
+        asset.encoding = binding.encoding;
+        asset.sent = binding.sent;
         match (&binding.digest, binding.failure) {
             (_, Some(reason)) => Attachment::NotStored(reason),
             (Some(digest), None) if self.resident(digest) => Attachment::Resident(digest.clone()),
@@ -388,6 +410,8 @@ impl Retention {
             key,
             digest: None,
             failure: Some(reason),
+            encoding: asset.encoding,
+            sent: asset.sent,
             class: asset.source.as_ref().map_or(Refill::Platform, Refill::of),
         });
         if let Err(error) = self.persist() {
@@ -651,6 +675,8 @@ impl Retention {
                 key: stored_key.clone(),
                 digest: Some(digest.clone()),
                 failure: None,
+                encoding: asset.encoding,
+                sent: asset.sent,
                 class,
                 retained: self.references.contains(&stored_key),
             });
@@ -680,6 +706,29 @@ impl Retention {
         self.persist()
     }
 
+    pub(super) fn mark_sent(&mut self, key: &AssetStateKey, asset: &AssetRef) {
+        let stored = StoredKey::of(key, asset);
+        if let Some(binding) = self.index.bindings.iter_mut().find(|b| b.key == stored) {
+            binding.sent = true;
+        }
+    }
+
+    pub(super) fn unbind(
+        &mut self,
+        key: &AssetStateKey,
+        asset: &AssetRef,
+    ) -> Result<(), BlobError> {
+        let stored = StoredKey::of(key, asset);
+        if let Some(index) = self.index.bindings.iter().position(|b| b.key == stored) {
+            let binding = self.index.bindings.remove(index);
+            if let Err(error) = self.persist() {
+                self.index.bindings.insert(index, binding);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn release_all(&mut self, key: &AssetStateKey, rows: impl IntoIterator<Item = Row>) {
         for row in rows {
             self.tombstone((key.clone(), row.asset.id));
@@ -699,11 +748,6 @@ impl Retention {
                         .iter()
                         .filter(|publication| Arc::strong_count(publication) > 1)
                         .any(|publication| publication.contains(key, stored.id)))
-                || row
-                    .asset
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| Refill::of(source) == Refill::None)
             {
                 self.index.bindings.retain(|binding| binding.key != stored);
             }
@@ -820,8 +864,7 @@ impl Retention {
         self.references.clone_from(references);
         let starting = self.starting;
         self.index.bindings.retain_mut(|binding| {
-            if references.contains(&binding.key) && (!starting || binding.class == Refill::Platform)
-            {
+            if references.contains(&binding.key) {
                 binding.retained = true;
                 true
             } else {

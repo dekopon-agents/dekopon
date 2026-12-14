@@ -249,11 +249,14 @@ pub enum MediaSendRefusal {
         platform: &'static str,
         accepted: String,
     },
-    #[error("WhatsApp caps {media} at {megabytes} MB. Ask the user for a smaller copy of {asset}.")]
+    #[error(
+        "WhatsApp cannot send {asset} ({size} bytes). The limit for {media} is {limit} bytes. Ask for a smaller copy."
+    )]
     WhatsappSize {
         asset: AttachmentReference,
         media: &'static str,
-        megabytes: usize,
+        size: usize,
+        limit: usize,
     },
 }
 
@@ -263,14 +266,48 @@ pub type AttachmentPreflight = fn(AttachmentReference, &GeneratedImage) -> Resul
 pub enum SendRefusal {
     #[error("this reply already carries its limit of {limit} attachments")]
     Allowance { limit: u8 },
-    #[error("this reply's attachments would exceed {} MiB", bytes / (1024 * 1024))]
-    ByteBudget { bytes: usize },
+    #[error(
+        "this reply would carry {size} decoded bytes, over its {limit} byte attachment limit. Use the original to make a smaller copy for another reply."
+    )]
+    ByteBudget { size: usize, limit: usize },
     #[error("{0}")]
     Storage(BlobError),
     #[error(transparent)]
     Media(#[from] MediaSendRefusal),
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum SendOutcome {
+    Queued(usize),
+    AlreadyQueued,
+    AlreadyMarkedSent,
+}
+
+#[derive(Debug, Error)]
+pub enum PostError {
+    #[error("posting is unavailable in this conversation")]
+    Unavailable,
+    #[error("a post needs text or queued files")]
+    Empty,
+    #[error("the post is too long for one message")]
+    TooLong,
+    #[error("posting stopped before delivery")]
+    Stopped,
+    #[error("Slack refused the post ({code})")]
+    Refused { code: String },
+    #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
+    Unclear { cause: &'static str },
+    #[error(
+        "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
+    )]
+    Partial { failed: Vec<usize> },
+}
+
+type Post = dyn Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> Result<(), PostError>
+    + Send
+    + Sync;
+
+#[derive(Default)]
 struct Queued {
     job_assets: Option<Vec<u64>>,
     images: Vec<GeneratedImage>,
@@ -285,6 +322,7 @@ pub struct ReplyAttachments {
     registrar: Arc<dyn GeneratedAssetStore>,
     transport: String,
     preflight: Option<AttachmentPreflight>,
+    post: Option<Box<Post>>,
 }
 impl ReplyAttachments {
     pub fn new(
@@ -297,15 +335,41 @@ impl ReplyAttachments {
             registrar,
             transport,
             preflight: None,
-            queued: Mutex::new(Queued {
-                job_assets: None,
-                images: Vec::new(),
-                ids: Vec::new(),
-                spent: 0,
-                bytes: 0,
-                finished: false,
-            }),
+            post: None,
+            queued: Mutex::default(),
         }
+    }
+    pub fn with_post(mut self, post: Box<Post>) -> Self {
+        self.post = Some(post);
+        self
+    }
+    pub(crate) fn post(
+        &self,
+        text: &str,
+        tree: &dekopon_process::TreeContext,
+    ) -> Result<(), PostError> {
+        let post = self.post.as_ref().ok_or(PostError::Unavailable)?;
+        let batch = std::mem::take(&mut *self.queued.lock());
+        if batch.images.is_empty() && text.trim().is_empty() {
+            return Err(PostError::Empty);
+        }
+        let result = post(text, batch.images, tree);
+        let disposition = match &result {
+            Ok(()) => AssetDeliveryDisposition::Delivered,
+            Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
+                failed: failed.clone(),
+            },
+            Err(
+                PostError::Unclear { .. }
+                | PostError::Refused { .. }
+                | PostError::Stopped
+                | PostError::TooLong
+                | PostError::Empty
+                | PostError::Unavailable,
+            ) => AssetDeliveryDisposition::Failed,
+        };
+        self.record(&batch.ids, disposition);
+        result
     }
     pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
         self.preflight = preflight;
@@ -328,15 +392,20 @@ impl ReplyAttachments {
     pub fn take(&self) -> Vec<GeneratedImage> {
         std::mem::take(&mut self.queued.lock().images)
     }
-    fn admit(&self, id: u64, mut image: GeneratedImage) -> Result<usize, SendRefusal> {
-        let verified = self.preflight.map_or(Ok(()), |verify| {
-            verify(AttachmentReference::ChatAsset(id), &image)
-        });
-        let decoded = match self.limit.holding {
-            Holding::OneAtATime => Ok(0),
-            Holding::AllAtOnce { .. } => image.decoded_len().map_err(SendRefusal::Storage),
-        };
+    fn admit(&self, id: u64) -> Result<SendOutcome, SendRefusal> {
+        // Concurrent commands must not see the store's sent flag before this reply records the ID.
         let mut queued = self.queued.lock();
+        if queued.ids.contains(&id) {
+            return Ok(SendOutcome::AlreadyQueued);
+        }
+        let mut image = match self.registrar.send(id) {
+            Ok(Some(image)) => image,
+            Ok(None) => return Ok(SendOutcome::AlreadyMarkedSent),
+            Err(error) => {
+                queued.spent = queued.spent.saturating_add(1);
+                return Err(SendRefusal::Storage(error));
+            }
+        };
         if queued.spent >= self.limit.count {
             return Err(SendRefusal::Allowance {
                 limit: self.limit.count,
@@ -344,19 +413,24 @@ impl ReplyAttachments {
         }
         // The broker already spent this send's allowance, so a refusal below still costs a slot.
         queued.spent += 1;
-        verified?;
-        let bytes = match self.limit.holding {
-            Holding::OneAtATime => queued.bytes,
-            Holding::AllAtOnce { bytes } => decoded?
-                .checked_add(queued.bytes)
-                .filter(|total| *total <= bytes)
-                .ok_or(SendRefusal::ByteBudget { bytes })?,
-        };
-        queued.bytes = bytes;
+        if let Some(verify) = self.preflight {
+            verify(AttachmentReference::ChatAsset(id), &image)?;
+        }
+        match self.limit.holding {
+            Holding::OneAtATime => {}
+            Holding::AllAtOnce { bytes: limit } => {
+                let decoded = image.decoded_len().map_err(SendRefusal::Storage)?;
+                let size = queued.bytes.saturating_add(decoded);
+                if size > limit {
+                    return Err(SendRefusal::ByteBudget { size, limit });
+                }
+                queued.bytes = size;
+            }
+        }
         queued.ids.push(id);
         image.chat_asset = Some(id);
         queued.images.push(image);
-        Ok(queued.ids.len())
+        Ok(SendOutcome::Queued(queued.ids.len()))
     }
     #[expect(
         clippy::too_many_arguments,
@@ -385,30 +459,27 @@ impl ReplyAttachments {
             }
         }
         for id in sent {
-            let refusal = match self.registrar.send(id) {
-                Ok(Some(image)) => match self.admit(id, image) {
-                    Ok(position) => {
-                        note.push_str(&format!(
-                            "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
-                            self.limit.count
-                        ));
-                        continue;
-                    }
-                    Err(refusal) => refusal,
-                },
-                Ok(None) => continue,
-                Err(error) => {
-                    let mut queued = self.queued.lock();
-                    // This accepted send spent broker allowance even though no upload can start.
-                    queued.spent = queued.spent.saturating_add(1);
-                    SendRefusal::Storage(error)
+            match self.admit(id) {
+                Ok(SendOutcome::Queued(position)) if self.post.is_some() => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next --post or final answer]\n",
+                    self.limit.count
+                )),
+                Ok(SendOutcome::Queued(position)) => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
+                    self.limit.count
+                )),
+                Ok(SendOutcome::AlreadyQueued) => {}
+                Ok(SendOutcome::AlreadyMarkedSent) => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} is already marked sent. It will not be attached to this reply. Do not assume earlier delivery.]\n"
+                )),
+                Err(refusal) => {
+                    tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
+                    note.push_str(&format!(
+                        "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
+                    ));
+                    self.registrar.delivery_failed();
                 }
-            };
-            tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
-            note.push_str(&format!(
-                "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
-            ));
-            self.registrar.delivery_failed();
+            }
         }
         for (metadata, descriptor) in attached.into_iter().zip(descriptors) {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
@@ -432,8 +503,11 @@ impl ReplyAttachments {
             return;
         }
         queued.finished = true;
+        self.record(&queued.ids, disposition);
+    }
+    fn record(&self, ids: &[u64], disposition: AssetDeliveryDisposition) {
         let mut undelivered = false;
-        for (index, id) in queued.ids.iter().enumerate() {
+        for (index, id) in ids.iter().enumerate() {
             let error = match &disposition {
                 AssetDeliveryDisposition::Abandoned => Some("turn ended before reply"),
                 AssetDeliveryDisposition::Failed => Some("delivery failed"),
@@ -475,12 +549,13 @@ pub enum ChatAssetRefusal {
     #[error("one invocation may reference at most {MAX_ASSET_DESCRIPTORS} distinct assets")]
     PerInvocationLimit,
     #[error(
-        "the assets exceed the {} MiB per-invocation decoded-byte budget",
-        MAX_INVOCATION_ASSET_BYTES / (1024 * 1024)
+        "the command inputs total {size} decoded bytes, over the {MAX_INVOCATION_ASSET_BYTES} byte limit. Pass fewer files at a time."
     )]
-    ByteBudget,
-    #[error("chat-asset:{asset} exceeds the {} MiB asset cap. Ask the user for a smaller file.", limit / (1024 * 1024))]
-    AssetTooLarge { asset: u64, limit: u64 },
+    ByteBudget { size: usize },
+    #[error(
+        "The gateway cannot read chat-asset:{asset}. It is at least {size} bytes, over the {limit} byte limit. Ask for a smaller copy or an extract from the original."
+    )]
+    AssetTooLarge { asset: u64, size: u64, limit: u64 },
     #[error("the attachment's bytes could not be read")]
     Unavailable,
     #[error("data URLs are refused; use chat-asset:<N> instead")]
@@ -497,7 +572,7 @@ impl ChatAssetRefusal {
             Self::UnknownAsset => "unknown-asset",
             Self::UnsupportedMedia => "unsupported-media",
             Self::PerInvocationLimit => "per-invocation-limit",
-            Self::ByteBudget => "byte-budget",
+            Self::ByteBudget { .. } => "byte-budget",
             Self::AssetTooLarge { .. } => "asset-too-large",
             Self::Unavailable => "unavailable",
             Self::DataUrl => "data-url",
@@ -607,10 +682,11 @@ impl ChatAssetInputs {
     }
 }
 fn input_total(total: usize, bytes: usize) -> Result<usize, ChatAssetRefusal> {
-    total
-        .checked_add(bytes)
-        .filter(|total| *total <= MAX_INVOCATION_ASSET_BYTES)
-        .ok_or(ChatAssetRefusal::ByteBudget)
+    let size = total.saturating_add(bytes);
+    if size > MAX_INVOCATION_ASSET_BYTES {
+        return Err(ChatAssetRefusal::ByteBudget { size });
+    }
+    Ok(size)
 }
 
 pub fn run_arguments(
@@ -867,11 +943,13 @@ mod tests {
         );
         assert_eq!(
             input_total(MAX_INVOCATION_ASSET_BYTES, 1),
-            Err(ChatAssetRefusal::ByteBudget)
+            Err(ChatAssetRefusal::ByteBudget {
+                size: MAX_INVOCATION_ASSET_BYTES + 1
+            })
         );
         assert_eq!(
             input_total(usize::MAX, 1),
-            Err(ChatAssetRefusal::ByteBudget)
+            Err(ChatAssetRefusal::ByteBudget { size: usize::MAX })
         );
     }
 
@@ -999,20 +1077,24 @@ mod tests {
                 unreachable!()
             }
             fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
-                unreachable!()
+                GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
             }
             fn delivery_failed(&self) {}
         }
-        let six = || GeneratedImage::from_png(b"sixsix".to_vec()).unwrap();
         let queue = ReplyAttachments::new(
             AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),
             Arc::new(Store),
             "discord".into(),
         );
-        assert_eq!(queue.admit(1, six()), Ok(1));
+        assert_eq!(queue.admit(1), Ok(SendOutcome::Queued(1)));
+        assert_eq!(queue.admit(1), Ok(SendOutcome::AlreadyQueued));
+        assert_eq!(queue.remaining(), 9);
         assert_eq!(
-            queue.admit(2, six()),
-            Err(SendRefusal::ByteBudget { bytes: 10 })
+            queue.admit(2),
+            Err(SendRefusal::ByteBudget {
+                size: 12,
+                limit: 10
+            })
         );
         assert_eq!(queue.take().len(), 1);
         assert_eq!(

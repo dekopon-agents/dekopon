@@ -27,7 +27,7 @@ use super::record::{
     TurnRecord,
 };
 use crate::{
-    asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
+    asset::{AssetRef, AssetSourceRef, PendingAsset, StoredKey},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
     memory::engine::Replacement,
@@ -47,7 +47,7 @@ struct MovedThrough {
 
 #[derive(Debug, Error)]
 pub(crate) enum JournalError {
-    #[error("could not read or write the conversation journal")]
+    #[error("could not read or write the conversation journal ({kind})")]
     Io { kind: io::ErrorKind },
     #[error("a conversation journal file did not parse and was discarded")]
     Corrupt,
@@ -65,6 +65,40 @@ impl JournalError {
             Self::Io { .. } => "io",
             Self::Corrupt => "corrupt",
         }
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum AppendError {
+    #[error(transparent)]
+    Lost(#[from] JournalError),
+    #[error("could not sync a written conversation turn")]
+    Sync(#[source] JournalError),
+}
+
+impl From<io::Error> for AppendError {
+    fn from(error: io::Error) -> Self {
+        Self::Lost(error.into())
+    }
+}
+
+impl AppendError {
+    pub(crate) fn report(&self) {
+        let (error, lost) = match self {
+            Self::Lost(error) => (error, true),
+            Self::Sync(error) => (error, false),
+        };
+        let kind = match error {
+            JournalError::Io { kind } => Some(kind),
+            JournalError::Corrupt => None,
+        };
+        tracing::warn!(
+            event = "gateway_journal_append_failed",
+            reason = error.label(),
+            error.kind = kind.map(tracing::field::debug),
+            memory.turn.lost = lost,
+            "gateway.journal.append.failed"
+        );
     }
 }
 
@@ -101,7 +135,7 @@ pub(crate) struct FollowMarker {
 
 pub(crate) struct Recalled {
     pub snapshot: Option<Snapshot>,
-    pub assets: Vec<RecalledAsset>,
+    pub assets: Vec<AssetRef>,
     pub next_asset_id: u64,
     pub grant_boundary: bool,
 }
@@ -118,16 +152,11 @@ impl Recalled {
     }
 }
 
-pub(crate) enum Keep {
-    Journal(Option<RoomMessage>),
-    ExchangesOnly,
-}
-
 pub(crate) struct Entry<'a> {
     pub at: SystemTime,
     pub grant: &'a GrantDigest,
     pub captured: &'a CapturedTurn,
-    pub keep: Keep,
+    pub room_message: Option<RoomMessage>,
     pub plan: Option<SummaryPlan>,
     pub attachments: AttachmentSummaries,
     pub arrivals: &'a [Vec<u64>],
@@ -137,16 +166,13 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
-        let (plan, room_message, exchanges_only) = match &self.keep {
-            Keep::Journal(source) => (self.plan.clone(), source.clone(), false),
-            Keep::ExchangesOnly => (None, None, true),
-        };
+        let plan = self.plan.clone();
         let mut record = TurnRecord {
             id,
             turn: TurnId(mint_turn_id()),
             at_ms: millis(self.at),
             grant: self.grant.clone(),
-            room_message,
+            room_message: self.room_message.clone(),
             model: self.captured.model.clone(),
             original: Vec::new(),
             summaries: plan
@@ -173,20 +199,6 @@ impl Entry<'_> {
                 | Item::Asset(_)
                 | Item::Step => None,
             };
-            let kept = !exchanges_only
-                || match item {
-                    Item::Exchange(_) => true,
-                    Item::Instruction(_)
-                    | Item::User(_)
-                    | Item::Steer(_)
-                    | Item::Assistant(_)
-                    | Item::Reasoning(_)
-                    | Item::Asset(_)
-                    | Item::Step => false,
-                };
-            if !kept {
-                continue;
-            }
             record.original.push(item.clone());
             for id in arrivals
                 .into_iter()
@@ -201,7 +213,6 @@ impl Entry<'_> {
         record.assets = self
             .inventory
             .iter()
-            .filter(|asset| !matches!(&asset.source, Some(AssetSourceRef::Generated { .. })))
             .map(|asset| AssetRow {
                 id: asset.id,
                 at_ms: millis(asset.arrived),
@@ -244,6 +255,32 @@ impl Entry<'_> {
     }
 }
 
+impl records::Header {
+    fn next_asset_id(&self) -> u64 {
+        // Older rooms always wrote 1, even when their turns named files starting at 1001.
+        if self.room_message.is_some() && self.next_asset_id == 1 {
+            1 << 32
+        } else {
+            self.next_asset_id
+        }
+    }
+
+    fn stored_keys<'a>(&'a self, stem: &'a str) -> impl Iterator<Item = StoredKey> + 'a {
+        let grant = match self.room_message {
+            Some(_) => String::new(),
+            None => self.grant.hex(),
+        };
+        self.assets.iter().map(move |asset| {
+            StoredKey::new(
+                stem.to_owned(),
+                asset.id,
+                Duration::from_millis(asset.at_ms),
+                grant.clone(),
+            )
+        })
+    }
+}
+
 const DEFAULT_AGENT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) struct Limits {
@@ -276,6 +313,8 @@ pub(crate) struct Journal {
     retention: Duration,
     seal_retention: Duration,
     lock: Mutex<()>,
+    #[cfg(test)]
+    fail_next_append: std::sync::atomic::AtomicBool,
     assets: Mutex<Option<std::sync::Weak<Mutex<crate::asset::Retention>>>>,
 }
 
@@ -344,6 +383,8 @@ impl Journal {
             retention,
             seal_retention,
             lock: Mutex::new(()),
+            #[cfg(test)]
+            fail_next_append: Default::default(),
             assets: Mutex::new(None),
         })
     }
@@ -403,15 +444,7 @@ impl Journal {
                     continue;
                 };
                 for head in snapshot.records {
-                    let grant = head.header.grant.hex();
-                    for asset in head.header.assets {
-                        references.insert(crate::asset::StoredKey::new(
-                            stem.clone(),
-                            asset.id,
-                            Duration::from_millis(asset.at_ms),
-                            grant.clone(),
-                        ));
-                    }
+                    references.extend(head.header.stored_keys(&stem));
                 }
             }
         }
@@ -575,15 +608,18 @@ impl Journal {
         // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
         let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
+            if let Audience::Relaxed(grant) = audience
+                && newest.header.grant != *grant
+            {
+                return (Vec::new(), newest.header.next_asset_id);
+            }
             let assets = newest
                 .header
                 .assets
                 .iter()
                 .filter(|asset| asset.at_ms >= horizon_ms)
-                .map(|asset| RecalledAsset {
-                    id: asset.id,
-                    arrived: UNIX_EPOCH + Duration::from_millis(asset.at_ms),
-                    asset: PendingAsset {
+                .map(|asset| {
+                    PendingAsset {
                         name: asset.name.clone(),
                         mime: asset.mime.clone(),
                         size: asset.size,
@@ -595,12 +631,16 @@ impl Journal {
                             }
                             source => source.clone(),
                         },
-                    },
+                    }
+                    .registered(asset.id, UNIX_EPOCH + Duration::from_millis(asset.at_ms))
                 })
                 .collect();
-            (assets, newest.header.next_asset_id)
+            (assets, newest.header.next_asset_id())
         });
         snapshot.records.retain(|head| current(&head.header));
+        for head in &mut snapshot.records {
+            audience.filter_reasoning(&mut head.header);
+        }
         Ok(Recalled {
             snapshot: Some(snapshot),
             assets,
@@ -624,22 +664,21 @@ impl Journal {
         &self,
         stem: &str,
         entry: &Entry<'_>,
-    ) -> Result<Option<records::Header>, JournalError> {
+    ) -> Result<Option<records::Header>, AppendError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         let path = self.path(stem);
         let next_record_id = match File::open(&path) {
-            Ok(file) => match walk::tail(&file) {
-                Ok(walk::Tail::Clean) => match walk::window(file, NonZeroUsize::MIN) {
-                    Ok(snapshot) => snapshot
+            Ok(file) => match walk::window(file, NonZeroUsize::MIN) {
+                Ok(snapshot) => {
+                    snapshot.tail.trim(&path)?;
+                    snapshot
                         .records
                         .last()
-                        .map_or(NonZeroU64::MIN, |head| head.header.next_record_id),
-                    Err(JournalError::Corrupt) => reset_file(&path),
-                    Err(error) => return Err(error),
-                },
-                Ok(walk::Tail::Torn) | Err(JournalError::Corrupt) => reset_file(&path),
-                Err(error) => return Err(error),
+                        .map_or(NonZeroU64::MIN, |head| head.header.next_record_id)
+                }
+                Err(JournalError::Corrupt) => reset_file(&path),
+                Err(error) => return Err(error.into()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => NonZeroU64::MIN,
             Err(error) => return Err(error.into()),
@@ -668,16 +707,30 @@ impl Journal {
             .append(true)
             .mode(0o600)
             .open(&path)?;
-        let mut buffered = io::BufWriter::with_capacity(64 * 1024, &mut file);
         let assets_arrived = arrived.len();
         let slots_queued = record.summaries.len()
             + arrived
                 .iter()
                 .map(|asset| asset.summaries.len())
                 .sum::<usize>();
-        let header = records::encode_record(&mut buffered, &record, arrived)?;
-        buffered.flush()?;
-        drop(buffered);
+        let header = records::append_to(&mut file, |file| {
+            let mut buffered = io::BufWriter::with_capacity(64 * 1024, file);
+            let result =
+                records::encode_record(&mut buffered, &record, arrived).and_then(|header| {
+                    #[cfg(test)]
+                    if self.fail_next_append.swap(false, Ordering::Relaxed) {
+                        let bytes = buffered.buffer();
+                        let mut out: &File = buffered.get_ref();
+                        out.write_all(&bytes[..bytes.len() / 2])?;
+                        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+                    }
+                    buffered.flush()?;
+                    Ok(header)
+                });
+            // A drop-time flush could publish a complete header just before rollback.
+            drop(buffered.into_parts());
+            result
+        })?;
         // Ownership transfers before fallible scans can encounter another corrupt journal file.
         if let Some(assets) = self
             .assets
@@ -685,23 +738,16 @@ impl Journal {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            let grant = record.grant.hex();
-            assets
-                .lock()
-                .retain_record(record.assets.iter().map(|asset| {
-                    crate::asset::StoredKey::new(
-                        stem.to_owned(),
-                        asset.id,
-                        Duration::from_millis(asset.at_ms),
-                        grant.clone(),
-                    )
-                }));
+            assets.lock().retain_record(header.stored_keys(stem));
         }
-        file.sync_all()?;
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
-        File::open(&self.dir)?.sync_all()?;
+        let sync = || {
+            file.sync_all()?;
+            if let Some(parent) = path.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+            File::open(&self.dir)?.sync_all()
+        };
+        sync().map_err(|error| AppendError::Sync(error.into()))?;
         tracing::info!(
             event = "gateway_memory_published",
             memory.record.id = record.id.0.get(),
@@ -804,6 +850,7 @@ impl Journal {
                 }
                 Err(error) => return Err(error),
             };
+            total = total.saturating_sub(snapshot.tail.trim(path)?);
             for head in snapshot.records {
                 let cost = head
                     .header
@@ -1090,10 +1137,13 @@ fn duration_millis(duration: Duration) -> u64 {
 
 fn sweep_file(path: &Path, horizon: u64) -> Result<records::Rewritten, JournalError> {
     let current = match records::scan_path(path) {
-        Ok(snapshot) => snapshot
-            .records
-            .iter()
-            .all(|head| head.header.at_ms >= horizon),
+        Ok(snapshot) => {
+            snapshot.tail.trim(path)?;
+            snapshot
+                .records
+                .iter()
+                .all(|head| head.header.at_ms >= horizon)
+        }
         Err(JournalError::Io {
             kind: io::ErrorKind::NotFound,
         }) => true,
@@ -1144,6 +1194,10 @@ fn expired(evicted: &[RecordId], reason: Expiry) {
 
 #[cfg(test)]
 impl Journal {
+    pub(crate) fn fail_next_append(&self) {
+        self.fail_next_append.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn hold_io_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.lock.lock()
     }

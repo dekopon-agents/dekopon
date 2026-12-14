@@ -123,8 +123,13 @@ How the owner shapes names, config keys, grammars and policy. Bring a design alr
 - **Say it once, where it belongs.** Each fact lives in the one file that owns it: constraint sets
   and the secret map say how, Cedar says who. A design that restates config in policy, or repeats a
   key on every capability, is not done.
-- **Safe defaults, opt-in paranoia.** The common case needs no grant or declaration, and an owner
-  may narrow it. Gate only the act that carries authority, such as a model naming a secret.
+- **Safe defaults, opt-in paranoia.** The common case needs no grant or declaration, and an operator
+  may narrow it or open it up in their own config: who sees what on a deployment is the operator's
+  concern. A setting does what it says for everything it covers, and its docs make plain what it
+  exposes and how injected text could use it. Then get out of the way: no warning, confirmation or
+  narrower reach of your own, and no stopping to ask whether an operator may have what a setting
+  gives. No setting exposes a credential. Gate only the act that carries authority, such as a model
+  naming a secret.
 - **Decide now what would force a rewrite; ignore what would not.** Name the foreseeable changes
   that would break a format and settle them up front; cut speculative gates and checks.
 - **Fail forward in one move.** Prefer a reset over a permanent second spelling, a one-shot

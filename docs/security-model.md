@@ -72,12 +72,11 @@ probe can only read.
   history. Agent storage spans people and sessions. Instance storage spans one person's transports
   and sessions with that agent.
 - **Audience.** The [replay audience](memory.md#who-the-history-replays-to) can read earlier
-  tool arguments and results. In shared Slack journals this includes new speakers and people who
-  lost the original capability. Fresh calls use the current speaker’s authority. Live files are
-  shared and workspace files can follow a group DM move.
-- **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
-  capability names, so tighter constraints alone preserve earlier results. Transcripts and telemetry
-  keep their own copies.
+  tool arguments and results. Fresh calls use the current speaker’s authority. Shared Slack
+  rooms share live files and workspace files can follow a group DM move.
+- **Revocation.** Shared Slack rooms and relaxed journals retain history across grant changes.
+  Grant-scoped replay compares capability names, so tighter constraints alone preserve earlier
+  results. Transcripts and telemetry keep their own copies.
 - **Residence.** The gateway UID owns resident history and 0600 journal files. Any process under
   that UID can read them.
 
@@ -118,8 +117,9 @@ API offers on a granted model. The budget bounds the spend.
 - Wasmtime bounds memory, fuel and time per invocation; it isn't claimed as a production sandbox.
 - Dependency or compiler compromise, side channels, and denial of service from model endpoints or
   component compilation are out of scope.
-- The broker refuses `signedJwt` issuance until the runner attests the helper digest. Rotation also
-  requires JWKS to serve the new kid. Runner-session isolation is out of scope.
+- Runner logins require helper attestation. Runner-session isolation is out of scope.
+- Gateway controls identify the calling principal and agent. Cached keys delay revocation.
+  Once caches expire, a key-list outage stops controls but leaves chat and other tools available.
 - Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).
 - Whoever reads the telemetry store reads every conversation.
 - If something hostile already runs as root or as the broker's user, you've lost.

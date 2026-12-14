@@ -101,7 +101,7 @@ impl ChatUsage<u64> {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 pub struct MessagesUsage {
     #[serde(default)]
     input_tokens: Option<u64>,
@@ -111,6 +111,26 @@ pub struct MessagesUsage {
     cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
     cache_read_input_tokens: Option<u64>,
+}
+
+impl MessagesUsage {
+    pub(crate) fn initial(self) -> Self {
+        Self {
+            output_tokens: None,
+            ..self
+        }
+    }
+
+    pub(crate) fn update(&mut self, delta: Self) {
+        self.input_tokens = delta.input_tokens.or(self.input_tokens);
+        self.output_tokens = delta.output_tokens.or(self.output_tokens);
+        self.cache_creation_input_tokens = delta
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.cache_read_input_tokens = delta
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+    }
 }
 
 impl From<MessagesUsage> for ModelUsage {

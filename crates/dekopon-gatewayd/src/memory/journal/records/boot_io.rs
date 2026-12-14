@@ -72,6 +72,12 @@ fn a_partial_boot_append_is_truncated_before_boot_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = running(dir.path());
     let length = fs::metadata(&path).unwrap().len();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"s\":{")
+        .unwrap();
     fail_next_boot_append();
     let failed = boot(dir.path());
     assert!(matches!(failed, Err(JournalError::Io { .. })));

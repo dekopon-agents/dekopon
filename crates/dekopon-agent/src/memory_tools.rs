@@ -55,6 +55,10 @@ fn ids(available: &[Rung]) -> String {
 
 #[derive(Debug, Error)]
 pub enum MemoryRefusal {
+    #[error(
+        "recordId must be a number. `memory recent` returns string IDs for a separate store. Use the number N from [memory #N …] in the conversation history."
+    )]
+    RecordNumberRequired,
     #[error("record unavailable: expired, evicted or unknown")]
     RecordUnknown,
     #[error("record unavailable: expired or changed grant")]
@@ -178,10 +182,17 @@ where
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RecordArgument {
+    Number(u64),
+    Text(String),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RecordArguments {
     #[serde(default, deserialize_with = "present")]
-    record_id: Option<u64>,
+    record_id: Option<RecordArgument>,
     #[serde(default, deserialize_with = "present")]
     asset: Option<AssetNumber>,
     representation_id: String,
@@ -192,7 +203,7 @@ struct RecordArguments {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ClearArguments {
     #[serde(default, deserialize_with = "present")]
-    record_id: Option<u64>,
+    record_id: Option<RecordArgument>,
     #[serde(default, deserialize_with = "present")]
     asset: Option<AssetNumber>,
 }
@@ -200,6 +211,17 @@ pub enum Dispatched {
     NotMemory,
     Served,
     Refused,
+}
+
+fn record_number(tool: &str, argument: Option<RecordArgument>) -> Result<Option<u64>, PromptError> {
+    match argument {
+        Some(RecordArgument::Number(id)) => Ok(Some(id)),
+        Some(RecordArgument::Text(_id)) => Err(PromptError::InvalidArguments {
+            tool: tool.to_owned(),
+            source: serde_json::Error::custom(MemoryRefusal::RecordNumberRequired),
+        }),
+        None => Ok(None),
+    }
 }
 
 pub fn dispatch(
@@ -216,7 +238,8 @@ pub fn dispatch(
                         tool: name.to_owned(),
                         source,
                     })?;
-                let target = Target::parse(memory.attachment_targets(), args.record_id, args.asset)
+                let record = record_number(name, args.record_id)?;
+                let target = Target::parse(memory.attachment_targets(), record, args.asset)
                     .and_then(|target| target.ok_or(TargetError::ExactlyOne))
                     .map_err(|source| PromptError::InvalidArguments {
                         tool: name.to_owned(),
@@ -236,7 +259,8 @@ pub fn dispatch(
                             source,
                         }
                     })?;
-                let target = Target::parse(memory.attachment_targets(), args.record_id, args.asset)
+                let record = record_number(name, args.record_id)?;
+                let target = Target::parse(memory.attachment_targets(), record, args.asset)
                     .map_err(|source| PromptError::InvalidArguments {
                         tool: name.to_owned(),
                         source: serde_json::Error::custom(source),
@@ -247,7 +271,17 @@ pub fn dispatch(
         };
     let (text, dispatched) = match result {
         Ok(text) => (text, Dispatched::Served),
-        Err(refusal) => (refusal.to_string(), Dispatched::Refused),
+        Err(refusal) => match refusal {
+            MemoryRefusal::RecordNumberRequired
+            | MemoryRefusal::UnknownRepresentation { .. }
+            | MemoryRefusal::Range { .. } => return Err(PromptError::InvalidMemory(refusal)),
+            MemoryRefusal::RecordUnknown
+            | MemoryRefusal::RecordIneligible
+            | MemoryRefusal::Storage { .. }
+            | MemoryRefusal::RepresentationUnavailable { .. } => {
+                (refusal.to_string(), Dispatched::Refused)
+            }
+        },
     };
     messages.push(ModelMessage::tool(call.id.clone(), text));
     Ok(dispatched)

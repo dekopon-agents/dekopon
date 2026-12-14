@@ -1,23 +1,25 @@
-use std::{fmt, time::Duration};
+use std::{fmt, num::NonZeroU32, time::Duration};
 
 use dekopon_model::model::{ModelMessage, ModelTool, ModelToolCall};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::prompt::{PromptError, feed_back_rejection, reject_tool_call};
+use crate::prompt::{PromptError, ToolRejection};
 
 pub const WAKE_TOOL_NAME: &str = "wake";
 pub const SCHEDULE_CAPABILITY: &str = "gateway-actions.schedule-wake";
 pub const WATCH_CAPABILITY: &str = "gateway-actions.watch";
+const REPEAT_CAPABILITY: &str = "gateway-actions.repeat";
 pub const DIGEST_CAPABILITY: &str = "gateway-actions.schedule-digest";
 pub const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
 pub const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
 pub const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
 pub const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
-pub const WAKE_CAPABILITIES: [&str; 7] = [
+pub const WAKE_CAPABILITIES: [&str; 8] = [
     SCHEDULE_CAPABILITY,
     WATCH_CAPABILITY,
+    REPEAT_CAPABILITY,
     DIGEST_CAPABILITY,
     LIST_CAPABILITY,
     CANCEL_CAPABILITY,
@@ -36,6 +38,11 @@ impl fmt::Display for WakeId {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WakeRequest {
+    Repeat {
+        note: String,
+        script: Option<String>,
+        every_seconds: NonZeroU32,
+    },
     Digest {
         note: String,
         script: String,
@@ -63,14 +70,24 @@ pub struct WakeSummary {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WatchSummary {
-    pub every: Duration,
-    pub ends_in: Duration,
-    pub last_output: String,
+pub enum WatchSummary {
+    Bounded {
+        every: Duration,
+        ends_in: Duration,
+        last_output: String,
+    },
+    Repeat {
+        every: Duration,
+        last_output: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum WakeRefusal {
+    #[error("repeating wakes require a chat with durable journal storage")]
+    JournalRequired,
+    #[error("repeating wakes cannot stay within the WhatsApp 24-hour window")]
+    WhatsAppWindow,
     #[error("this space already has a daily digest; cancel it first")]
     DigestExists,
     #[error("this agent already has {maximum} PR subscriptions; cancel one first")]
@@ -102,6 +119,8 @@ impl WakeRefusal {
     #[must_use]
     pub const fn telemetry_kind(&self) -> &'static str {
         match self {
+            Self::JournalRequired => "journal-required",
+            Self::WhatsAppWindow => "whatsapp-window",
             Self::DigestExists => "digest-exists",
             Self::SubscriptionsFull { .. } => "subscriptions-full",
             Self::MappedChannelRequired => "mapped-channel-required",
@@ -136,6 +155,11 @@ pub trait WakeRegistrar: Send + Sync {
     rename_all_fields = "camelCase"
 )]
 enum WakeCall {
+    Repeat {
+        note: String,
+        script: Option<String>,
+        every_seconds: NonZeroU32,
+    },
     Digest {
         note: String,
         script: String,
@@ -167,6 +191,7 @@ enum WakeCall {
 enum WakeAction {
     Schedule,
     Watch,
+    Repeat,
     Digest,
     List,
     Cancel,
@@ -178,6 +203,7 @@ impl WakeAction {
     fn required_fields(&self) -> &'static [&'static str] {
         match self {
             Self::Schedule => &["action", "note", "afterSeconds"],
+            Self::Repeat => &["action", "note", "everySeconds"],
             Self::Watch | Self::Digest => {
                 &["action", "note", "script", "everySeconds", "forSeconds"]
             }
@@ -189,9 +215,11 @@ impl WakeAction {
     fn accepts_placeholders(&self) -> bool {
         match self {
             Self::Schedule | Self::List | Self::Cancel => true,
-            Self::Watch | Self::Digest | Self::ListSubscriptions | Self::CancelSubscription => {
-                false
-            }
+            Self::Repeat
+            | Self::Watch
+            | Self::Digest
+            | Self::ListSubscriptions
+            | Self::CancelSubscription => false,
         }
     }
 }
@@ -270,31 +298,41 @@ fn decode_padded_wake_call(
     serde_json::from_value(Value::Object(fields))
 }
 
+pub const PR_CHECKS_SCRIPT: &str = "gh pr checks -R owner/repo 42 > /dev/null; s=$?; \
+    case $s in 0) echo pass;; 1) echo fail;; 8) exit 1;; *) exit $s;; esac";
+
 pub(crate) fn wake_tool() -> ModelTool {
     ModelTool {
         name: WAKE_TOOL_NAME.to_owned(),
-        description: "Come back to this chat later. `schedule` wakes you once after \
-                      `afterSeconds` with your `note`. `watch` runs a read-only `script` every \
-                      `everySeconds` for up to `forSeconds`, with no model: exit 0 wakes you \
-                      with its output, exit 1 keeps waiting, any other exit wakes you with the \
-                      failure. `$PREV` holds the previous run's output; the first run is now and \
-                      only sets it. In mapped channels all new wakes run as the space; anyone freshly authorized \
-                      in the channel can list/cancel them. DMs keep personal wakes. \
-                      `digest` uses the watch arguments for a recurring daily digest in a mapped channel, \
-                      at least 86400 seconds apart, for at most the configured horizon (30 days by default); \
-                      state its expiry, then require a new request to renew it. Only one digest per space. \
-                      Its read-only script prints a stable sorted snapshot of open non-draft PRs inactive \
-                      seven days, outstanding review requests without an answering review, and open \
-                      unassigned issues, using granted repositories and plain GitHub logins. Omit clocks \
-                      and changing ages; emit nothing for no items and propagate read failures. \
-                      Empty/unchanged checks post nothing. `list` shows pending wakes; `cancel` takes an `id`. \
-                      In a mapped channel, `listSubscriptions` lists this channel's PR subscriptions; \
-                      `cancelSubscription` cancels one by `id`."
-            .to_owned(),
+        description: format!(
+            "Come back to this chat later. `schedule` wakes you once after `afterSeconds` with \
+             your `note`. `watch` runs a read-only `script` without a model every `everySeconds` \
+             for up to `forSeconds`. The immediate run sets `$PREV` (previous output) or rejects \
+             the watch. Then exit 1 waits, 0 wakes you with output, any other exit with the error. \
+             After pushing a PR change, use `watch` if granted (replace repo and number): \
+             `{PR_CHECKS_SCRIPT}`. Once registered, say you'll return. Report pass, failure, \
+             read error or timeout here. DMs keep personal wakes. Mapped channel wakes use only \
+             the channel's permissions. Say if they prevent another fix. Anyone freshly authorized \
+             in the channel can list/cancel them. \
+             `digest` uses the watch arguments for a recurring daily digest in a mapped channel, \
+             at least 86400 seconds apart, for at most the configured horizon (30 days by default); \
+             state its expiry, then require a new request to renew it. Only one digest per space. \
+             Its read-only script prints a stable sorted snapshot of open non-draft PRs inactive \
+             seven days, outstanding review requests without an answering review, and open \
+             unassigned issues, using granted repositories and plain GitHub logins. Omit clocks \
+             and changing ages; emit nothing for no items and propagate read failures. \
+             Empty/unchanged checks post nothing. `list` shows pending wakes; `cancel` takes an `id`. \
+             In a mapped channel, `listSubscriptions` lists this channel's PR subscriptions; \
+             `cancelSubscription` cancels one by `id`."
+        ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["schedule", "watch", "digest", "list", "cancel", "listSubscriptions", "cancelSubscription"] },
+                "action": {
+                    "type": "string",
+                    "enum": ["schedule", "watch", "repeat", "digest", "list", "cancel", "listSubscriptions", "cancelSubscription"],
+                    "description": "`repeat` takes `note` and `everySeconds` until cancelled (journal chats only, unavailable on WhatsApp). Omit `script` for a repeating reminder. Supply a watch script for a repeating check. Print a stable finding on exit 0. The baseline and consecutive identical findings stay silent. Exit 1 or blank output clears the finding so its return wakes you again. Report probe failures."
+                },
                 "note": { "type": "string", "description": "What to do when you wake." },
                 "afterSeconds": { "type": "integer", "minimum": 1 },
                 "script": { "type": "string" },
@@ -313,9 +351,8 @@ pub(crate) fn wake_into(
     registrar: &dyn WakeRegistrar,
     call: &ModelToolCall,
     model_turn: u32,
-    first_rejected_turn: &mut Option<u32>,
     authorize: impl FnOnce(&str) -> bool,
-) -> Result<crate::memory::Outcome, PromptError> {
+) -> Result<crate::memory::Outcome, ToolRejection> {
     let request = match decode_wake_call(&call.function.arguments) {
         Ok(request) => request,
         Err((action, source)) => {
@@ -326,28 +363,17 @@ pub(crate) fn wake_into(
                 ),
                 None => format!("dekopon: wake requires a valid action. {source}"),
             };
-            let answered =
-                feed_back_rejection(messages, first_rejected_turn, model_turn, call, feedback);
             let error = PromptError::InvalidWake {
                 tool: call.function.name.clone(),
                 source,
             };
-            reject_tool_call(
-                model_turn,
-                call.id.as_str(),
-                error.telemetry_kind(),
-                answered,
-            );
-            return if answered {
-                Ok(crate::memory::Outcome::Refused)
-            } else {
-                Err(error)
-            };
+            return Err(ToolRejection::new(error, feedback));
         }
     };
     let capability = match request {
         WakeCall::Schedule { .. } => SCHEDULE_CAPABILITY,
         WakeCall::Watch { .. } => WATCH_CAPABILITY,
+        WakeCall::Repeat { .. } => REPEAT_CAPABILITY,
         WakeCall::Digest { .. } => DIGEST_CAPABILITY,
         WakeCall::List {} => LIST_CAPABILITY,
         WakeCall::Cancel { .. } => CANCEL_CAPABILITY,
@@ -367,13 +393,16 @@ pub(crate) fn wake_into(
         return Ok(crate::memory::Outcome::Refused);
     }
     let result = match request {
+        WakeCall::Repeat { note, script, every_seconds } => registrar
+            .schedule(WakeRequest::Repeat { note, script, every_seconds })
+            .map(|summary| format!("Repeating until cancelled.\n{}", render(&summary))),
         WakeCall::Digest { note, script, every_seconds, for_seconds } => registrar
             .schedule(WakeRequest::Digest {
                 note, script,
                 every: Duration::from_secs(every_seconds),
                 until: Duration::from_secs(for_seconds),
             })
-            .map(|summary| format!("Daily digest registered. It expires in {} seconds; request it again after expiry or cancellation to renew. Cancel with wake action cancel and id {}.\n{}", summary.watch.as_ref().map_or(0, |watch| watch.ends_in.as_secs()), summary.id, render(&summary))),
+            .map(|summary| format!("Daily digest registered. It expires in {} seconds; request it again after expiry or cancellation to renew. Cancel with wake action cancel and id {}.\n{}", for_seconds, summary.id, render(&summary))),
         WakeCall::ListSubscriptions {} => registrar.list_subscriptions().map(|summaries| {
             if summaries.is_empty() {
                 "No PR subscriptions.".to_owned()
@@ -429,14 +458,30 @@ pub(crate) fn wake_into(
             .cancel(WakeId(id))
             .map(|()| format!("Cancelled wake {id}.")),
     };
-    let outcome = if result.is_ok() {
-        crate::memory::Outcome::Exit(0)
-    } else {
-        crate::memory::Outcome::Refused
-    };
-    let text = match result {
-        Ok(text) => text,
+    let (text, outcome) = match result {
+        Ok(text) => (text, crate::memory::Outcome::Exit(0)),
         Err(refusal) => {
+            let feedback = format!("Not done: {refusal}.");
+            match refusal {
+                WakeRefusal::NoteTooLong { .. }
+                | WakeRefusal::Horizon { .. }
+                | WakeRefusal::Interval { .. } => {
+                    return Err(ToolRejection::new(
+                        PromptError::InvalidWakeValue(refusal),
+                        feedback,
+                    ));
+                }
+                WakeRefusal::JournalRequired
+                | WakeRefusal::WhatsAppWindow
+                | WakeRefusal::DigestExists
+                | WakeRefusal::SubscriptionsFull { .. }
+                | WakeRefusal::MappedChannelRequired
+                | WakeRefusal::Full { .. }
+                | WakeRefusal::Broken { .. }
+                | WakeRefusal::NotFound
+                | WakeRefusal::Unavailable
+                | WakeRefusal::Store => {}
+            }
             tracing::info!(
                 target: "dekopon_agent::audit",
                 {
@@ -447,7 +492,7 @@ pub(crate) fn wake_into(
                 },
                 "agent.wake.refused"
             );
-            format!("Not done: {refusal}.")
+            (feedback, crate::memory::Outcome::Refused)
         }
     };
     messages.push(ModelMessage::tool(call.id.clone(), text));
@@ -461,13 +506,26 @@ fn render(summary: &WakeSummary) -> String {
         summary.due_in.as_secs(),
         summary.note
     );
-    if let Some(watch) = &summary.watch {
-        text.push_str(&format!(
-            "\nchecks every {} seconds, gives up in {} seconds\nlast output:\n{}",
-            watch.every.as_secs(),
-            watch.ends_in.as_secs(),
-            watch.last_output
-        ));
+    match &summary.watch {
+        Some(WatchSummary::Bounded {
+            every,
+            ends_in,
+            last_output,
+        }) => text.push_str(&format!(
+            "\nchecks every {} seconds, gives up in {} seconds\nlast output:\n{last_output}",
+            every.as_secs(),
+            ends_in.as_secs(),
+        )),
+        Some(WatchSummary::Repeat { every, last_output }) => {
+            text.push_str(&format!(
+                "\nrepeats every {} seconds until cancelled",
+                every.as_secs()
+            ));
+            if let Some(output) = last_output {
+                text.push_str(&format!("\nlast output:\n{output}"));
+            }
+        }
+        None => {}
     }
     text
 }

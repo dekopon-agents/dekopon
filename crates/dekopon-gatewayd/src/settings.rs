@@ -1,3 +1,5 @@
+use std::{collections::BTreeMap, sync::Arc};
+
 use schemars::JsonSchema;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -6,23 +8,47 @@ use serde::{
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::progress::ProgressDetail;
+use crate::{
+    config::ModelConfig,
+    progress::{FooterFields, ProgressDetail},
+};
 
+pub(crate) struct PrivateThread {
+    pub(crate) stem: String,
+    pub(crate) turn: ThreadTurn,
+    pub(crate) choices: Arc<BTreeMap<String, Arc<ModelConfig>>>,
+}
+
+pub(crate) enum ThreadTurn {
+    Opening(Arc<ModelConfig>),
+    Reply,
+    Background,
+}
+
+const THREAD_MODEL: &str = "threadModel";
+const FOOTER: &str = "footer";
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
 
-#[derive(Clone, Copy, Debug, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Defaults {
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) has_authored_prompt: bool,
     pub(crate) private_prompt_overrides: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thread_model: Option<String>,
+    pub(crate) allowed_thread_models: Vec<String>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Effective {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_model: Option<String>,
+    footer: FooterFields,
+    footer_preview: String,
     progress_detail: ProgressDetail,
     prompt_instructions_source: PromptSource,
 }
@@ -39,6 +65,9 @@ enum PromptSource {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Patch {
+    #[serde(default)]
+    #[schemars(description = "Return the proposed values and sample footer without saving.")]
+    pub(crate) preview: bool,
     #[serde(default, deserialize_with = "deserialize_values")]
     set: Values,
     #[serde(default)]
@@ -49,6 +78,20 @@ pub(crate) struct Patch {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(description = "Personal settings for this agent in Slack direct messages.")]
 struct Values {
+    #[serde(default, deserialize_with = "present_string_enum")]
+    #[schemars(
+        with = "String",
+        skip_serializing_if = "Option::is_none",
+        description = "Choose from defaults.allowedThreadModels for new private Slack threads with this agent. An empty list disables switching. Reset threadModel to use the route default. Existing threads keep their model while allowed."
+    )]
+    thread_model: Option<String>,
+    #[serde(default, deserialize_with = "present_footer")]
+    #[schemars(
+        with = "FooterFields",
+        skip_serializing_if = "Option::is_none",
+        description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
+    )]
+    footer: Option<FooterFields>,
     #[serde(default, deserialize_with = "present_string_enum")]
     #[schemars(
         with = "ProgressDetail",
@@ -64,6 +107,12 @@ struct Values {
         description = "Replace the authored instructions for your private Slack turns while the operator enables private prompt overrides. An empty string removes that portion of the prompt. At most 2000 characters, in a request body of at most 4096 bytes."
     )]
     prompt_instructions: Option<String>,
+}
+
+fn present_footer<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FooterFields>, D::Error> {
+    FooterFields::deserialize(deserializer).map(Some)
 }
 
 fn present_prompt_instructions<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -111,6 +160,8 @@ where
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq)]
 #[schemars(rename_all = "camelCase")]
 enum Property {
+    ThreadModel,
+    Footer,
     ProgressDetail,
     PromptInstructions,
 }
@@ -119,11 +170,13 @@ impl<'de> Deserialize<'de> for Property {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
+            THREAD_MODEL => Ok(Self::ThreadModel),
+            FOOTER => Ok(Self::Footer),
             PROGRESS_DETAIL => Ok(Self::ProgressDetail),
             PROMPT_INSTRUCTIONS => Ok(Self::PromptInstructions),
             _ => Err(D::Error::unknown_variant(
                 &value,
-                &[PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
+                &[THREAD_MODEL, FOOTER, PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
             )),
         }
     }
@@ -131,13 +184,21 @@ impl<'de> Deserialize<'de> for Property {
 
 #[derive(Debug, Error)]
 pub(crate) enum PatchError {
-    #[error("{0} appears in both set and reset")]
-    SetAndReset(&'static str),
+    #[error("properties in both set and reset: {0:?}")]
+    SetAndReset(Vec<&'static str>),
     #[error("could not encode a validated setting")]
     Encode(#[from] serde_json::Error),
 }
 
 impl Patch {
+    pub(crate) fn thread_model_allowed(&self, choices: &[String]) -> bool {
+        self.set
+            .thread_model
+            .as_ref()
+            .is_none_or(|model| choices.contains(model))
+            && (!self.reset.contains(&Property::ThreadModel) || !choices.is_empty())
+    }
+
     pub(crate) fn touches_prompt(&self) -> bool {
         self.set.prompt_instructions.is_some() || self.reset.contains(&Property::PromptInstructions)
     }
@@ -145,14 +206,25 @@ impl Patch {
     pub(crate) fn validate(self) -> Result<ValidatedPatch, PatchError> {
         let reset: Vec<_> = self.reset.into_iter().map(Property::key).collect();
         let mut set = Map::new();
+        if let Some(value) = self.set.thread_model {
+            set.insert(THREAD_MODEL.to_owned(), Value::String(value));
+        }
+        if let Some(value) = self.set.footer {
+            set.insert(FOOTER.to_owned(), serde_json::to_value(value)?);
+        }
         if let Some(value) = self.set.progress_detail {
             set.insert(PROGRESS_DETAIL.to_owned(), serde_json::to_value(value)?);
         }
         if let Some(value) = self.set.prompt_instructions {
             set.insert(PROMPT_INSTRUCTIONS.to_owned(), Value::String(value));
         }
-        if let Some(name) = reset.iter().find(|name| set.contains_key(**name)) {
-            return Err(PatchError::SetAndReset(name));
+        let conflicts: Vec<_> = reset
+            .iter()
+            .copied()
+            .filter(|name| set.contains_key(*name))
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(PatchError::SetAndReset(conflicts));
         }
         Ok(ValidatedPatch { set, reset })
     }
@@ -161,6 +233,8 @@ impl Patch {
 impl Property {
     const fn key(self) -> &'static str {
         match self {
+            Self::ThreadModel => THREAD_MODEL,
+            Self::Footer => FOOTER,
             Self::ProgressDetail => PROGRESS_DETAIL,
             Self::PromptInstructions => PROMPT_INSTRUCTIONS,
         }
@@ -205,6 +279,24 @@ impl Overrides {
         self.0.extend(patch.set);
     }
 
+    pub(crate) fn retain_footer(&mut self) {
+        self.0.retain(|key, _| key == FOOTER);
+    }
+
+    pub(crate) fn footer(&self) -> Option<FooterFields> {
+        match FooterFields::deserialize(self.0.get(FOOTER)?) {
+            Ok(fields) => Some(fields),
+            Err(error) => {
+                tracing::warn!(event = "invalid_saved_footer", category = ?error.classify());
+                None
+            }
+        }
+    }
+
+    pub(crate) fn thread_model(&self) -> Option<&str> {
+        self.0.get(THREAD_MODEL)?.as_str()
+    }
+
     pub(crate) fn progress_detail(&self) -> Option<ProgressDetail> {
         deserialize_string_enum(self.0.get(PROGRESS_DETAIL)?).ok()
     }
@@ -231,7 +323,22 @@ impl Overrides {
             (true, false) => OverrideStatus::Dormant,
             (false, _) => OverrideStatus::InvalidValue,
         };
+        let footer = self.footer();
+        let valid_footer = footer.is_some();
+        let footer = footer.unwrap_or_default();
+        let selected = self.thread_model().filter(|name| {
+            defaults
+                .allowed_thread_models
+                .iter()
+                .any(|choice| choice == name)
+        });
+        let active_model = selected.is_some();
         let effective = Effective {
+            thread_model: selected
+                .map(str::to_owned)
+                .or_else(|| defaults.thread_model.clone()),
+            footer_preview: footer.preview(),
+            footer,
             progress_detail: progress.unwrap_or(defaults.progress_detail),
             prompt_instructions_source: match prompt {
                 Some("") => PromptSource::Removed,
@@ -245,6 +352,11 @@ impl Overrides {
             .into_iter()
             .map(|(name, value)| {
                 let status = match name.as_str() {
+                    THREAD_MODEL if active_model => OverrideStatus::Active,
+                    THREAD_MODEL if value.is_string() => OverrideStatus::Dormant,
+                    THREAD_MODEL => OverrideStatus::InvalidValue,
+                    FOOTER if valid_footer => OverrideStatus::Active,
+                    FOOTER => OverrideStatus::InvalidValue,
                     PROGRESS_DETAIL if progress.is_some() => OverrideStatus::Active,
                     PROGRESS_DETAIL => OverrideStatus::InvalidValue,
                     PROMPT_INSTRUCTIONS => prompt_status,
@@ -298,7 +410,16 @@ mod tests {
     #[test]
     fn typed_patch_refuses_bad_inputs_and_reset_inherits_the_authored_default() {
         for bad in [
+            json!({"set": {"threadModel": null}}),
+            json!({"set": {"threadModel": 1}}),
             json!({"set": ["off"]}),
+            json!({"set": {"footer": null}}),
+            json!({"set": {"footer": []}}),
+            json!({"set": {"footer": ["model", "model"]}}),
+            json!({"set": {"footer": ["steps", "bogus"]}}),
+            json!({"set": {"footer": ["model\nsteps"]}}),
+            json!({"set": {"footer": [{"model": null}]}}),
+            json!({"set": {"footer": [["model"], ["steps"]]}}),
             json!({"set": {"progressDetail": {"off": null}}}),
             json!({"set": [{"detailed": null}]}),
             json!({"reset": [{"progressDetail": null}]}),
@@ -318,18 +439,19 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: false,
             private_prompt_overrides: false,
+            ..Defaults::default()
         };
         let mut overrides = Overrides::default();
         let set: Patch =
             serde_json::from_value(json!({"set": {"progressDetail": "detailed"}})).unwrap();
         overrides.apply(set.validate().unwrap());
         let contradictory: Patch = serde_json::from_value(
-            json!({"set": {"progressDetail": "off"}, "reset": ["progressDetail"]}),
+            json!({"set": {"progressDetail": "off", "footer":["steps"]}, "reset": ["progressDetail","footer"]}),
         )
         .unwrap();
         assert!(matches!(
             contradictory.validate(),
-            Err(PatchError::SetAndReset(PROGRESS_DETAIL))
+            Err(PatchError::SetAndReset(names)) if names == [PROGRESS_DETAIL, FOOTER]
         ));
         assert_eq!(overrides.progress_detail(), Some(ProgressDetail::Detailed));
         let reset: Patch = serde_json::from_value(json!({"reset": ["progressDetail"]})).unwrap();
@@ -347,6 +469,7 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: true,
             private_prompt_overrides: true,
+            ..Defaults::default()
         };
         let view = json!(Overrides::default().view(authored));
         let schema = &view["schema"]["properties"]["promptInstructions"];
@@ -386,7 +509,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             overlap.validate(),
-            Err(PatchError::SetAndReset(PROMPT_INSTRUCTIONS))
+            Err(PatchError::SetAndReset(names)) if names == [PROMPT_INSTRUCTIONS]
         ));
     }
 
@@ -396,6 +519,7 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: true,
             private_prompt_overrides: true,
+            ..Defaults::default()
         };
         for (raw, source, status) in [
             (json!("personal text"), "override", "active"),
@@ -408,7 +532,7 @@ mod tests {
             ),
         ] {
             let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
-            let view = json!(Overrides::from_value(stored).view(defaults));
+            let view = json!(Overrides::from_value(stored).view(defaults.clone()));
             assert_eq!(view["defaults"]["privatePromptOverrides"], true);
             assert_eq!(view["effective"]["promptInstructionsSource"], source);
             assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
@@ -428,6 +552,7 @@ mod tests {
                 progress_detail: ProgressDetail::Plain,
                 has_authored_prompt: authored,
                 private_prompt_overrides: false,
+                ..Defaults::default()
             };
             for (raw, status) in [
                 (json!("personal text"), "dormant"),
@@ -437,7 +562,7 @@ mod tests {
                 let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
                 let overrides = Overrides::from_value(stored);
                 assert_eq!(overrides.applied_prompt(false), None);
-                let view = json!(overrides.view(defaults));
+                let view = json!(overrides.view(defaults.clone()));
                 assert_eq!(view["defaults"]["privatePromptOverrides"], false);
                 assert_eq!(view["effective"]["promptInstructionsSource"], source);
                 assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
@@ -458,6 +583,7 @@ mod tests {
             progress_detail: ProgressDetail::Off,
             has_authored_prompt: false,
             private_prompt_overrides: false,
+            ..Defaults::default()
         };
         let view = serde_json::to_value(overrides.view(defaults)).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "off");

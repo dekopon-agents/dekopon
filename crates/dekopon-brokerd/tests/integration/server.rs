@@ -425,7 +425,7 @@ async fn a_direct_unix_peer_holds_no_capability_even_when_policy_names_it() {
         .await
         .expect("inspect the surface");
     assert!(surface.capabilities.is_empty() && surface.command_words.is_empty());
-    assert_eq!(surface.principal, None);
+    assert_eq!(surface.participant, None);
     let result = client
         .invoke(
             None,
@@ -1123,7 +1123,10 @@ async fn attested_capabilities_over_the_socket() {
         "cli-probe.upper"
     );
     assert_eq!(
-        surface.principal.as_ref().map(PrincipalId::as_str),
+        surface
+            .participant
+            .as_ref()
+            .map(|speaker| speaker.principal.as_str()),
         Some("cpetersen"),
         "the attested subject's one principal is named for display"
     );
@@ -1247,7 +1250,10 @@ when { context.via == "caller" && context.agent == "chat-agent" };"#;
         .await
         .unwrap();
     assert_eq!(
-        granted.principal.as_ref().map(PrincipalId::as_str),
+        granted
+            .participant
+            .as_ref()
+            .map(|speaker| speaker.principal.as_str()),
         Some("repo-principal")
     );
     assert_eq!(granted.capabilities.len(), 1);
@@ -1494,7 +1500,7 @@ async fn a_non_invoke_frame_with_descriptors_is_refused_without_a_broker_decisio
     let file = tempfile::tempfile().unwrap();
     stream
         .write_frame(
-            &RequestEnvelope::capabilities(None),
+            &RequestEnvelope::capabilities(None, None),
             &[file.as_fd()],
             limits.frame,
         )
@@ -2825,7 +2831,7 @@ async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: Fra
         );
         if invalid_frame {
             stream
-                .write_frame(&RequestEnvelope::capabilities(None), &[], limits)
+                .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
                 .await
                 .unwrap();
         } else {

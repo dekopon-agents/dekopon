@@ -86,6 +86,9 @@ class Model:
                         message = {"role": "assistant", "content": "A summary.", "tool_calls": []}
                     else:
                         model.calls.append(request)
+                        if "fail this turn" in request["messages"][-1].get("content", ""):
+                            self.send_error(400, "deliberate model refusal")
+                            return
                         message = model.answer(request["messages"])
                     body = json.dumps({"choices": [{"message": message}]}).encode()
                     self.send_response(200)
@@ -224,7 +227,10 @@ def ask(path, subject, text):
         with client.makefile("rb") as reader:
             line = reader.readline(65537)
     expect(line.endswith(b"\n"), "no complete reply line")
-    return json.loads(line)
+    reply = json.loads(line)
+    expect(re.fullmatch(r"[0-9a-f]{32}", reply.get("traceId", "")) and reply["traceId"] != "0" * 32,
+           f"missing or invalid traceId in {reply}")
+    return reply
 
 
 def interrupted(_signum, _frame):
@@ -236,6 +242,7 @@ def validate(binaries, directory):
     model = Model()
     version = workspace_version()
     smoke = directory / "smoke-gatewayd.yaml"
+    restricted = directory / "restricted-gatewayd.yaml"
     wrong_uid = directory / "smoke-wrong-server-uid.yaml"
     broker_config = directory / "broker.yaml"
     gateway_config = directory / "gatewayd.yaml"
@@ -245,8 +252,13 @@ def validate(binaries, directory):
     database = directory / "state" / "state.sqlite"
     state = {}
 
-    def records(name):
-        return [json.loads(line) for line in run.log(name).splitlines() if line.startswith("{")]
+    traces = {}
+
+    def turn(name, subject, text):
+        reply = ask(local, subject, text)
+        expect(reply["traceId"] not in traces.values(), f"{name} reused another message's trace")
+        traces[name] = reply["traceId"]
+        return reply["reply"]
 
     def versions():
         for name in ("dekopon-brokerd", "dekopon-gatewayd"):
@@ -262,7 +274,9 @@ def validate(binaries, directory):
         expect(out.stdout.splitlines()[0] == render.SCOPE, "first output line is not the scope")
         expect(stat.S_IMODE(directory.stat().st_mode) == 0o700, "setup directory is not 0700")
         uid = os.getuid()
-        render.write(smoke, render.gatewayd_yaml(directory, uid, model.models_block()))
+        render.write(restricted, render.gatewayd_yaml(directory, uid, model.models_block(), [UNMAPPED]))
+        render.write(smoke, render.gatewayd_yaml(directory, uid, model.models_block(),
+                                                [render.SUBJECT, UNMAPPED]))
         render.write(wrong_uid, render.gatewayd_yaml(directory, uid + 1, model.models_block()))
 
     def existing_untouched():
@@ -318,24 +332,28 @@ def validate(binaries, directory):
         state["gateway"] = run.start("dekopon-gatewayd", smoke, "gatewayd", stand_in)
         run.ready(state["gateway"], local)
 
+    def unlisted():
+        gateway = run.start("dekopon-gatewayd", restricted, "gatewayd", stand_in)
+        run.ready(gateway, local)
+        reply = turn("unlisted", render.SUBJECT, "shout hello")
+        run.stop(gateway)
+        expect(reply == "This subject is not listed in allowedSubjects.", f"unexpected refusal {reply}")
+        expect(not model.calls and not model.summaries and not model.failures,
+               "model contacted for a broker-mapped but unlisted subject")
+
     def unmapped():
-        before = len(model.calls)
-        reply = ask(local, UNMAPPED, "shout hello")
-        expect(len(model.calls) == before, "model contacted for an unmapped subject")
-        expect("HELLO" not in json.dumps(reply), "unmapped subject got an answer")
-        expect(any(r.get("reason") == "unmapped-subject" and r.get("subject") == UNMAPPED
-                   for r in records("brokerd.log")), "the broker did not refuse the unmapped subject")
-        return f"reply {json.dumps(reply)[:120]}"
+        reply = turn("unmapped", UNMAPPED, "shout hello")
+        expect(not model.calls and not model.summaries and not model.failures,
+               "model contacted for an unmapped subject")
+        expect(reply and "HELLO" not in reply, "unmapped subject got an answer")
 
     def hello():
         before = len(model.calls)
-        reply = ask(local, render.SUBJECT, "shout hello")
+        reply = turn("hello", render.SUBJECT, "shout hello")
         expect(not model.failures, "; ".join(model.failures))
         expect(len(model.calls) - before == 2, f"{len(model.calls) - before} model calls, wanted 2")
-        expect(reply.get("reply") == "HELLO", f"unexpected reply {reply}")
-        expect(any(r.get("audit.event") == "broker.execution" and r.get("capability.id") == "cli-probe.upper"
-                   and r.get("outcome") == "Succeeded" and r.get("principal") == render.PRINCIPAL
-                   for r in records("brokerd.log")), "no successful cli-probe.upper execution in the broker audit")
+        expect(reply == "HELLO", f"unexpected reply {reply}")
+        return traces["hello"]
 
     def journal_exists():
         files = list((directory / "journal" / render.AGENT).glob("*.jsonl"))
@@ -358,12 +376,41 @@ def validate(binaries, directory):
         for path, size in state["journal"].items():
             expect(Path(path).is_file() and Path(path).stat().st_size >= size, f"{path} lost data")
         before = len(model.calls)
-        reply = ask(local, render.SUBJECT, "remember what you said?")
+        reply = turn("recall", render.SUBJECT, "remember what you said?")
         expect(not model.failures, "; ".join(model.failures))
-        expect(reply.get("reply") == REMEMBER, f"unexpected reply after restart {reply}")
+        expect(reply == REMEMBER, f"unexpected reply after restart {reply}")
         expect(len(model.calls) - before == 1, f"{len(model.calls) - before} model calls, wanted 1: "
                + json.dumps([[m.get("role"), (m.get("content") or "")[:60]] for c in model.calls[before:]
                              for m in c["messages"][-2:]]))
+
+    def failed_turn():
+        before = len(model.calls)
+        reply = turn("failure", render.SUBJECT, "fail this turn")
+        expect(len(model.calls) == before + 1 and not model.failures, "expected one model rejection")
+        expect(reply.startswith("Stopped:"), f"unexpected failure reply {reply}")
+        return traces["failure"]
+
+    def correlated():
+        def records(name):
+            return [json.loads(line) for line in run.log(name).splitlines() if line.startswith("{")]
+
+        gateway = records("gatewayd.log")
+        broker = records("brokerd.log")
+        expect(any(r.get("trace_id") == traces["unlisted"] and r.get("reason") == "subject-not-allowed"
+                   for r in gateway), "no gateway refusal for the unlisted subject")
+        expect(not any(r.get("trace_id") == traces["unlisted"] for r in broker),
+               "unlisted subject reached the broker")
+        for name, outcome in (("unmapped", "unauthorized"), ("hello", "answered"),
+                              ("recall", "answered"), ("failure", "failed")):
+            trace = traces[name]
+            expect(any(r.get("trace_id") == trace and r.get("audit.event") == "reply.delivered"
+                       and r.get("outcome") == outcome for r in gateway), f"{name}: missing gateway reply")
+            expect(any(r.get("trace_id") == trace for r in broker), f"{name}: missing broker trace")
+        expect(any(r.get("trace_id") == traces["unmapped"] and r.get("reason") == "unmapped-subject"
+                   and r.get("subject") == UNMAPPED for r in broker), "missing broker refusal")
+        expect(any(r.get("trace_id") == traces["hello"] and r.get("audit.event") == "broker.execution"
+                   and r.get("capability.id") == "cli-probe.upper" and r.get("outcome") == "Succeeded"
+                   and r.get("principal") == render.PRINCIPAL for r in broker), "missing probe execution")
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
@@ -376,6 +423,7 @@ def validate(binaries, directory):
         run.step("refuse: missing model key at boot", missing_key(None))
         run.step("refuse: blank model key at boot", missing_key(""))
         run.step("refuse: wrong serverUid", wrong_server_uid)
+        run.step("refuse: broker-mapped subject absent from the local list before the model", unlisted)
         run.step("gateway starts on the loopback stand-in", start_gateway)
         run.step("refuse: unmapped subject before the model", unmapped)
         run.step("hello comes back HELLO through the broker", hello)
@@ -385,7 +433,9 @@ def validate(binaries, directory):
         run.step("gateway restarts", start_gateway)
         run.step("durable state survives the restart", state_survived)
         run.step("journal recall survives the restart", survived)
+        run.step("model failure returns a trace ID", failed_turn)
         run.step("both stop cleanly after restart", stop_both)
+        run.step("reply trace IDs find the matching daemon logs", correlated)
     except Exception:
         run.kill_all()
         return 1

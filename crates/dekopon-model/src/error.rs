@@ -100,13 +100,17 @@ impl InferenceError {
 
 #[derive(Debug, Error)]
 pub enum RequestError {
+    #[error("invalid Bedrock region")]
+    InvalidBedrockRegion,
     #[error("could not prepare model {model:?}")]
     Unavailable { model: String },
     #[error("invalid model CA bundle")]
     InvalidCaBundle,
     #[error("generation override requires http://127.0.0.1 or http://[::1]")]
     InvalidLoopbackEndpoint,
-    #[error("OpenRouter credential must not be blank")]
+    #[error("invalid API key header")]
+    InvalidApiKey(#[source] http::header::InvalidHeaderValue),
+    #[error("model credential must not be blank")]
     EmptyCredential,
     #[error("explicitPrefix requires a leading system message")]
     CacheAnchor,
@@ -124,8 +128,15 @@ pub enum RequestError {
     InsecureBearer,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Billing {
+    Unspecified,
+    OutOfCredit,
+}
+
 #[derive(Debug, Error)]
 pub struct ProviderFailure {
+    pub(crate) billing: Billing,
     pub phase: FailurePhase,
     pub code: Option<String>,
     pub request_id: Option<String>,
@@ -163,6 +174,7 @@ impl ProviderFailure {
             request_id: None,
             retry_after: None,
             status: Some(status),
+            billing: Billing::Unspecified,
             diagnostic: sanitize_diagnostic(diagnostic),
             source: None,
         }
@@ -179,6 +191,7 @@ impl ProviderFailure {
             request_id: None,
             retry_after,
             status: Some(status),
+            billing: Billing::Unspecified,
             diagnostic: sanitize_diagnostic(&source.to_string()),
             source: Some(Box::new(source)),
         }
@@ -204,7 +217,43 @@ pub enum TransportFailure {
 }
 
 #[derive(Debug, Error)]
+pub enum BedrockFailure {
+    #[error("missing event stream header")]
+    MissingHeader,
+    #[error("expected a string event stream header")]
+    HeaderType,
+    #[error("unexpected message type")]
+    MessageType,
+    #[error("content after messageStop")]
+    AfterStop,
+    #[error("expected assistant role")]
+    Role,
+    #[error("ambiguous delta")]
+    AmbiguousDelta,
+    #[error("missing usage metadata")]
+    MissingUsage,
+    #[error("truncated event stream frame")]
+    TruncatedFrame,
+}
+
+#[derive(Debug, Error)]
+pub enum AnthropicFailure {
+    #[error("unexpected message event order")]
+    EventOrder,
+    #[error("content block does not match its start")]
+    BlockMismatch,
+    #[error("missing token usage")]
+    MissingUsage,
+}
+
+#[derive(Debug, Error)]
 pub enum ProtocolFailure {
+    #[error("invalid Anthropic response: {0}")]
+    Anthropic(AnthropicFailure),
+    #[error("invalid Bedrock response: {0}")]
+    Bedrock(BedrockFailure),
+    #[error("invalid AWS event stream: {0}")]
+    EventStream(#[source] aws_smithy_eventstream::error::Error),
     #[error("{source}")]
     RetryAfter {
         delay: std::time::Duration,
@@ -263,7 +312,21 @@ impl FailurePhase {
 }
 
 #[derive(Debug, Error)]
+pub enum AwsAuthError {
+    #[error("AWS credential resolution failed: {0}")]
+    Credentials(String),
+    #[error("AWS signing parameters: {0}")]
+    SigningParameters(#[source] aws_sigv4::sign::v4::signing_params::BuildError),
+    #[error("AWS request signing failed: {0}")]
+    Signing(#[source] aws_sigv4::http_request::SigningError),
+    #[error("invalid AWS signing header: {0}")]
+    Header(#[source] http::header::InvalidHeaderValue),
+}
+
+#[derive(Debug, Error)]
 pub enum AuthError {
+    #[error(transparent)]
+    Aws(#[from] AwsAuthError),
     #[error("{0}")]
     Credential(#[source] ChatGptError),
     #[error("{0}")]

@@ -1,8 +1,22 @@
 #!/usr/bin/env python3
 
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 from classify_ci_changes import CATEGORIES, classify
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def workflow_step(name: str) -> str:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    step = workflow.split(f"      - name: {name}\n", 1)[1]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
 
 
 class ClassifyCiChangesTests(unittest.TestCase):
@@ -39,6 +53,93 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_rust",
             "run_otel",
         )
+
+    def test_macos_descriptors_only_run_for_the_crate_toolchain_or_ci_controls(self) -> None:
+        for path, expected in (
+            ("crates/dekopon-broker-protocol/src/descriptor.rs", True),
+            ("crates/dekopon-broker-protocol/Cargo.toml", True),
+            ("rust-toolchain.toml", True),
+            (".github/workflows/ci.yml", True),
+            (".github/scripts/classify_ci_changes.py", True),
+            ("crates/dekopon-broker/src/lib.rs", False),
+            ("Cargo.lock", False),
+            (".github/workflows/release.yml", False),
+            (".github/scripts/test_classify_ci_changes.py", False),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(classify([path])["run_macos_descriptors"], expected)
+
+    def test_only_macos_ignores_changes_on_the_base_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org", *args],
+                    cwd=repo, text=True,
+                ).strip()
+
+            git("init", "-q")
+            root = git("commit-tree", git("write-tree"), "-m", "common ancestor")
+            source = repo / "crates/dekopon-broker-protocol/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            git("add", "crates")
+            descriptors = git("commit-tree", git("write-tree"), "-p", root, "-m", "descriptor change")
+            git("read-tree", root)
+            (repo / "README.md").touch()
+            git("add", "README.md")
+            docs = git("commit-tree", git("write-tree"), "-p", root, "-m", "docs change")
+
+            (repo / ".github").symlink_to(ROOT / ".github")
+            for base, head, expected in ((descriptors, docs, "false"), (docs, descriptors, "true")):
+                with self.subTest(expected=expected):
+                    output = repo / f"output-{expected}"
+                    subprocess.run(
+                        ["bash", "-c", workflow_step("Classify changed paths")],
+                        cwd=repo, check=True,
+                        env=dict(
+                            os.environ,
+                            BASE_SHA=base,
+                            HEAD_SHA=head,
+                            GITHUB_EVENT_NAME="pull_request",
+                            GITHUB_OUTPUT=str(output),
+                            GITHUB_STEP_SUMMARY=str(repo / "summary"),
+                            RUNNER_TEMP=directory,
+                        ),
+                    )
+                    flags = dict(line.split("=") for line in output.read_text().splitlines())
+                    self.assertEqual(flags["run_macos_descriptors"], expected)
+                    self.assertEqual(flags["run_rust"], "true")
+                    self.assertEqual(flags["run_docs"], "true")
+
+    def test_quality_requires_selected_macos_descriptors_to_succeed(self) -> None:
+        step = workflow_step("Require stable quality lanes")
+        for event, selected, result, accepted in (
+            ("pull_request", "false", "skipped", True),
+            ("merge_group", "true", "skipped", True),
+            ("pull_request", "true", "success", True),
+            ("pull_request", "true", "failure", False),
+            ("pull_request", "true", "cancelled", False),
+            ("pull_request", "true", "skipped", False),
+            ("pull_request", "", "skipped", False),
+        ):
+            with self.subTest(event=event, selected=selected, result=result):
+                gate = subprocess.run(
+                    ["bash", "-c", step],
+                    env=dict(
+                        os.environ,
+                        EVENT_NAME=event,
+                        RUN_MACOS_DESCRIPTORS=selected,
+                        MACOS_RESULT=result,
+                        RUN_RUST="true",
+                        RUN_DOCS="false",
+                        CHECKS_RESULT="success",
+                        TESTS_RESULT="success",
+                        ARM64_RESULT="success",
+                    ),
+                )
+                self.assertEqual(gate.returncode, 0 if accepted else 1)
 
     def test_lockfile_change_runs_every_rust_metadata_lane(self) -> None:
         self.assert_selected(
@@ -144,15 +245,15 @@ class ClassifyCiChangesTests(unittest.TestCase):
     def test_ci_control_changes_fail_open_to_every_lane(self) -> None:
         self.assert_selected([".github/workflows/ci.yml"], *CATEGORIES)
 
-    def test_gate_scripts_fail_open_to_every_lane(self) -> None:
-        # Gate scripts have no lane of their own; edits must not run nothing at all.
+    def test_gate_scripts_select_every_lane_except_macos_descriptors(self) -> None:
+        expected = [category for category in CATEGORIES if category != "run_macos_descriptors"]
         for path in (
             ".github/scripts/test_daemon_dependency_gates.py",
             ".github/scripts/render-homebrew-formula.py",
             ".github/scripts/test_render_homebrew_formula.py",
         ):
             with self.subTest(path=path):
-                self.assert_selected([path], *CATEGORIES)
+                self.assert_selected([path], *expected)
 
     def test_categories_union_across_paths(self) -> None:
         self.assert_selected(

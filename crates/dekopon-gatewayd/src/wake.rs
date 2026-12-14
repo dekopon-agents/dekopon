@@ -20,7 +20,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
-    store::Durability,
+    store::{CheckOutput, CheckState, Durability},
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
 
@@ -45,6 +45,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
         && match message.message_id {
             MessageId::Wake { .. } => true,
             MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Job { .. } => false,
@@ -54,23 +55,25 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
+    Repeat,
     Subscription(crate::pr_subscription::PullRequestLinkTarget),
-    Digest,
+    Digest(CheckState),
 }
 
 impl WakeOrigin {
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
-            Self::Digest => true,
-            Self::Scheduled | Self::Subscription(_) => false,
+            Self::Digest(_) => true,
+            Self::Scheduled | Self::Repeat | Self::Subscription(_) => false,
         }
     }
 
     pub(crate) const fn admission_trigger(&self) -> Option<&'static str> {
         match self {
             Self::Scheduled => None,
+            Self::Repeat => Some("repeat"),
             Self::Subscription(_) => Some("pr-subscription"),
-            Self::Digest => Some("digest"),
+            Self::Digest(_) => Some("digest"),
         }
     }
 }
@@ -217,7 +220,11 @@ impl Anchor {
             reply: message.reply.clone(),
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
-            durability: Durability::of(route.memory),
+            durability: if route.stores_memory() {
+                Durability::Durable
+            } else {
+                Durability::Memory
+            },
             level: route.claim_level(),
         })
     }
@@ -329,6 +336,7 @@ impl Anchor {
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking: Default::default(),
         }
     }
 
@@ -363,7 +371,7 @@ impl Anchor {
 #[derive(Clone, Debug)]
 pub(crate) struct Probe {
     script: String,
-    prev: String,
+    prev: CheckOutput,
     purpose: WatchPurpose,
 }
 
@@ -371,6 +379,22 @@ pub(crate) struct Probe {
 enum WatchPurpose {
     Ordinary,
     Digest,
+}
+
+impl CheckOutput {
+    fn success(output: String) -> Self {
+        if output.trim().is_empty() {
+            Self::Waiting(output)
+        } else {
+            Self::Finding(output)
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Waiting(output) | Self::Finding(output) => output,
+        }
+    }
 }
 
 impl Probe {
@@ -392,7 +416,7 @@ impl Probe {
     pub(crate) fn scripted_for_test(script: &str) -> Self {
         Self {
             script: script.to_owned(),
-            prev: String::new(),
+            prev: CheckOutput::Waiting(String::new()),
             purpose: WatchPurpose::Ordinary,
         }
     }
@@ -407,21 +431,25 @@ impl Probe {
         } else {
             script
         };
-        match Verdict::from(shell.run(&script, leg)) {
-            Verdict::Fire { output } | Verdict::Wait { output } => Ok(Self {
-                script,
-                prev: output,
-                purpose: WatchPurpose::Ordinary,
-            }),
-            Verdict::Failed { exit, output } => Err(WakeRefusal::Broken {
-                exit: exit.get(),
-                output,
-            }),
-        }
+        let prev = match Verdict::from(shell.run(&script, leg)) {
+            Verdict::Fire { output } => CheckOutput::success(output),
+            Verdict::Wait { output } => CheckOutput::Waiting(output),
+            Verdict::Failed { exit, output } => {
+                return Err(WakeRefusal::Broken {
+                    exit: exit.get(),
+                    output,
+                });
+            }
+        };
+        Ok(Self {
+            script,
+            prev,
+            purpose: WatchPurpose::Ordinary,
+        })
     }
 
     pub(crate) fn tick(&self, leg: &dyn CapabilityInvoker, shell: &Interpreter) -> Verdict {
-        Verdict::from(shell.run_with_prev(&self.script, &self.prev, leg))
+        Verdict::from(shell.run_with_prev(&self.script, self.prev.text(), leg))
     }
 }
 
@@ -522,6 +550,32 @@ impl SessionWakes {
             .ok_or(WakeRefusal::MappedChannelRequired)
     }
 
+    fn baseline(&self, anchor: &Anchor, script: String) -> Result<Probe, WakeRefusal> {
+        let mut leg = anchor
+            .probe_leg(&self.broker, &self.runtime)
+            .ok_or(WakeRefusal::Unavailable)?;
+        if let Some(invitation) = &self.invitation {
+            leg = leg
+                .with_cancel_signal(invitation.signal.clone())
+                .with_send_gate(invitation.gate.clone());
+        }
+        if let Some((jobs, limits)) = self.job_control.as_ref() {
+            leg = leg.with_job_control(Arc::new(
+                crate::jobs::JobContext::from_probe(
+                    Arc::clone(jobs),
+                    anchor.clone(),
+                    self.broker.clone(),
+                    self.runtime.clone(),
+                    *limits,
+                    self.turn_received_at,
+                )
+                .with_invitation(self.invitation.clone())
+                .with_calls(self.calls.clone()),
+            ));
+        }
+        Probe::baseline(script, &leg, &self.shell)
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
@@ -569,9 +623,31 @@ impl WakeRegistrar for SessionWakes {
         };
         let digest = match &request {
             WakeRequest::Digest { .. } => true,
-            WakeRequest::Once { .. } | WakeRequest::Watch { .. } => false,
+            WakeRequest::Once { .. } | WakeRequest::Watch { .. } | WakeRequest::Repeat { .. } => {
+                false
+            }
         };
         let summary = match request {
+            WakeRequest::Repeat {
+                note,
+                script,
+                every_seconds,
+            } => {
+                self.store.check_repeat(&anchor, every_seconds)?;
+                self.check(&note, Duration::ZERO)?;
+                let probe = script
+                    .map(|script| self.baseline(&anchor, script))
+                    .transpose()?;
+                self.store.register(
+                    anchor,
+                    note,
+                    now,
+                    store::Schedule::Repeat {
+                        probe,
+                        every_seconds,
+                    },
+                )?
+            }
             WakeRequest::Once { note, after } => {
                 self.check(&note, after)?;
                 self.store
@@ -601,30 +677,7 @@ impl WakeRegistrar for SessionWakes {
                 if every < minimum || every > until {
                     return Err(WakeRefusal::Interval { minimum });
                 }
-                let mut leg = self
-                    .anchor
-                    .probe_leg(&self.broker, &self.runtime)
-                    .ok_or(WakeRefusal::Unavailable)?;
-                if let Some(invitation) = &self.invitation {
-                    leg = leg
-                        .with_cancel_signal(invitation.signal.clone())
-                        .with_send_gate(invitation.gate.clone());
-                }
-                if let Some((jobs, limits)) = self.job_control.as_ref() {
-                    leg = leg.with_job_control(Arc::new(
-                        crate::jobs::JobContext::from_probe(
-                            Arc::clone(jobs),
-                            self.anchor.clone(),
-                            self.broker.clone(),
-                            self.runtime.clone(),
-                            *limits,
-                            self.turn_received_at,
-                        )
-                        .with_invitation(self.invitation.clone())
-                        .with_calls(self.calls.clone()),
-                    ));
-                }
-                let probe = Probe::baseline(script, &leg, &self.shell)?;
+                let probe = self.baseline(&self.anchor, script)?;
                 let probe = if digest { probe.into_digest() } else { probe };
                 self.store.register(
                     anchor,

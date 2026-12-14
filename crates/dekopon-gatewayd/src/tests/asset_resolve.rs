@@ -94,7 +94,7 @@ fn session(store: &Arc<AssetStore>, access: &AssetAccess, gate: &Arc<Gate>) -> S
         access.clone(),
         Some(Arc::clone(gate) as Arc<dyn AssetFetcher>),
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     )
 }
 
@@ -360,7 +360,7 @@ async fn an_idle_one_shot_releases_its_bytes_before_a_live_resident_is_evicted()
         live.clone(),
         None,
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     );
     let (descriptor, metadata) = received(b"ggg", AssetEncoding::Identity);
     generated
@@ -383,7 +383,7 @@ async fn five_generated_base64_images_spend_their_decoded_length_against_the_mod
         access("decoded"),
         None,
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     ));
     let raw = vec![0; dekopon_core::asset::MAX_DECODED_ASSET_BYTES];
     let encoded = STANDARD.encode(&raw);
@@ -467,7 +467,7 @@ fn a_download_spawned_after_runtime_shutdown_refuses_instead_of_deadlocking() {
         access,
         Some(Gate::open(b"never") as Arc<dyn AssetFetcher>),
         handle,
-        true,
+        NativeInputs::ALL,
     );
     let (done, finished) = std::sync::mpsc::channel();
     let _detached = std::thread::spawn(move || {
@@ -589,7 +589,7 @@ async fn a_platform_refetch_uses_the_full_slack_uri_and_live_grant_once() {
         access,
         Some(Arc::clone(&guarded) as Arc<dyn AssetFetcher>),
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     );
     tokio::task::spawn_blocking(move || {
         let fetched = session.fetch(id).unwrap();
@@ -719,7 +719,7 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
             access.clone(),
             Some(Arc::new(ServiceFailure::new(error))),
             Handle::current(),
-            true,
+            NativeInputs::ALL,
         );
         let expected = if code.ends_with("500") {
             ChatAssetRefusal::Unavailable
@@ -790,7 +790,7 @@ async fn a_refetch_timeout_leaves_evicted_and_the_next_use_retries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn generated_intake_is_silent_and_use_names_evicted_or_store_failed() {
+async fn generated_intake_is_silent_and_use_names_eviction_or_oversize() {
     let store = store(3);
     let access = access("generated-refusal");
     let gate = Gate::open(b"aaa");
@@ -819,7 +819,11 @@ async fn generated_intake_is_silent_and_use_names_evicted_or_store_failed() {
             .await
             .map(|resolved| resolved.blob)
             .unwrap_err(),
-        ChatAssetRefusal::StoreFailed
+        ChatAssetRefusal::AssetTooLarge {
+            asset: not_stored,
+            size: 8,
+            limit: 3
+        }
     );
     let text = tokio::task::spawn_blocking(move || session.fetch(generated).unwrap_err())
         .await
@@ -1011,7 +1015,7 @@ async fn inventory_accounting_matches_the_fitted_note_and_distinct_uses() {
         inventory: store.inventory(&access),
         arrived: vec![second],
     };
-    let note = reference_note(&registered, true, TextReader::AssetCat, 16384);
+    let note = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, 16384);
     session.inventory.lock().note(&note, &registered);
     tokio::task::spawn_blocking(move || {
         let capture = dekopon_test_support::CaptureLayer::workspace();
@@ -1036,7 +1040,11 @@ async fn inventory_accounting_matches_the_fitted_note_and_distinct_uses() {
                 .block_on(session.resolve_input(failed))
                 .map(|resolved| resolved.blob)
                 .unwrap_err(),
-            ChatAssetRefusal::StoreFailed
+            ChatAssetRefusal::AssetTooLarge {
+                asset: failed,
+                size: 7,
+                limit: 6
+            }
         );
         let bytes = note.text.len();
         run_prompt_session(
@@ -1408,7 +1416,7 @@ async fn platform_gone_is_cached_across_later_history_requests() {
         access.clone(),
         Some(Arc::clone(&service) as Arc<dyn AssetFetcher>),
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     );
     tokio::task::spawn_blocking(move || {
         let image = session.fetch(id).unwrap();
@@ -1474,7 +1482,7 @@ async fn a_larger_history_refill_counts_retained_text_against_the_same_byte_budg
         access.clone(),
         Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     );
     tokio::task::spawn_blocking(move || {
         let text_bytes = 256 * 1024;
@@ -1533,7 +1541,7 @@ async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
         access.clone(),
         Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
         Handle::current(),
-        true,
+        NativeInputs::ALL,
     );
     let pending = |name: &str, mime: &str, size| PendingAsset {
         name: name.into(),
@@ -1565,7 +1573,7 @@ async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
     assert!(session.resolve_input(fits).await.is_ok());
     assert!(matches!(
         session.resolve_input(over).await,
-        Err(ChatAssetRefusal::Unavailable)
+        Err(ChatAssetRefusal::AssetTooLarge { asset, size, limit: DOCUMENT }) if asset == over && size == DOCUMENT + 1
     ));
     drop(session.resolve_input(photo).await);
     assert_eq!(

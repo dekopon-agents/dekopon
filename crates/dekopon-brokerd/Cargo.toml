@@ -23,7 +23,7 @@ dekopon-broker.workspace = true
 dekopon-broker-host.workspace = true
 dekopon-http-host.workspace = true
 dekopon-model.workspace = true
-dekopon-broker-protocol.workspace = true
+dekopon-broker-protocol = { workspace = true, features = ["jwks"] }
 dekopon-capability.workspace = true
 dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
 dekopon-storage-host.workspace = true

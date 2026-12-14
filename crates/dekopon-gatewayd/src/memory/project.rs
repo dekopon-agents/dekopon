@@ -3,7 +3,10 @@ use std::{fs::File, num::NonZeroU8, sync::Arc};
 mod assets;
 mod object;
 
-use dekopon_agent::memory_tools::Rung;
+use dekopon_agent::{
+    memory_tools::Rung,
+    prompt::{MemoryNotice, ThreadReader},
+};
 use dekopon_model::{
     body::OpaqueSource,
     model::{Backend, ModelKey, ModelMessage},
@@ -16,7 +19,7 @@ use crate::config::memory::JournalProjection;
 use super::{
     journal::{
         JournalError,
-        records::{Field, Head, NamedTool, Span, Unescaped, escaped_text},
+        records::{Field, Head, NamedTool, Snapshot, Span, Unescaped, escaped_text},
         tools::envelope,
     },
     record::{RecordId, Slot},
@@ -48,6 +51,7 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_turns: usize,
     pub max_bytes: usize,
     pub model: &'a ModelKey,
+    pub thread_reader: Option<(&'a str, ThreadReader)>,
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
 }
 
@@ -76,6 +80,62 @@ pub(crate) struct Projected {
     pub rungs: RungCounts,
     pub bytes: u64,
     pub assets: assets::Counts,
+}
+
+impl Projected {
+    pub(crate) fn remembers_root(&self, snapshot: &Snapshot, root: &str) -> bool {
+        let mut shown = snapshot
+            .records
+            .iter()
+            .zip(&self.prior)
+            .filter(|(_, prior)| content_visible(prior.rung))
+            .map(|(head, _)| head);
+        let Some(first) = shown.next() else {
+            return false;
+        };
+        if first.header.room_message.is_some() {
+            return std::iter::once(first).chain(shown).any(|head| {
+                head.header
+                    .room_message
+                    .as_ref()
+                    .is_some_and(|message| message.message_id == root)
+            });
+        }
+        if first.header.id.0 != std::num::NonZeroU64::MIN {
+            return false;
+        }
+        // Outside Slack rooms only the gateway instruction records that the journal began mid-thread.
+        let Some(span) = first.header.spans.first() else {
+            return false;
+        };
+        let original_bytes = match span.field {
+            Field::Instruction { original_bytes } => original_bytes,
+            Field::User { .. } => return true,
+            Field::Steer { .. }
+            | Field::Assistant { .. }
+            | Field::Plain { .. }
+            | Field::Opaque { .. }
+            | Field::CallId
+            | Field::RejectedTool
+            | Field::Step
+            | Field::Arguments { .. }
+            | Field::Result { .. } => return false,
+        };
+        match instruction_text(&snapshot.file, first, span, MemoryNotice::MAX_BYTES) {
+            Ok(text) => {
+                text.len() as u64 == original_bytes && !MemoryNotice::records_missing_thread(&text)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "gateway_recall_failed",
+                    source = "thread-root",
+                    reason = error.label(),
+                    "gateway.recall.failed"
+                );
+                false
+            }
+        }
+    }
 }
 
 const EARLIER: &str = "[gateway: earlier conversation]";
@@ -182,6 +242,28 @@ struct Native {
     positions: Vec<(u32, usize)>,
 }
 
+impl Native {
+    fn trim_results(&mut self, mut excess: u64) -> Result<(), JournalError> {
+        for message in self.messages.iter_mut().rev() {
+            if excess == 0 {
+                break;
+            }
+            if let ModelMessage::Journal {
+                message: ReplayMessage::Tool { text, .. },
+            } = message
+                && let Text::File { len, .. } = *text
+                && let prefix @ Text::File { len: kept, .. } =
+                    text.prefix(len.saturating_sub(excess))?
+            {
+                *text = prefix;
+                self.bytes -= len - kept;
+                excess = excess.saturating_sub(len - kept);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Step {
     content: Option<Text>,
@@ -224,6 +306,24 @@ fn slice(file: &Arc<File>, head: &Head, rel_offset: u64, len: u64) -> Result<Tex
     })
 }
 
+impl Projected {
+    pub(crate) fn decode_tool_inputs(mut self) -> Result<Self, JournalError> {
+        for message in &mut self.messages {
+            if let ModelMessage::Journal {
+                message: ReplayMessage::Assistant { calls, .. },
+            } = message
+            {
+                for call in calls {
+                    if let Text::File { file, offset, len } = &call.arguments {
+                        call.arguments = Text::Owned(whole(file, *offset, *len)?);
+                    }
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
 fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
     object::is_json_object(Unescaped::new(file, offset, len, 16 * 1024)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
@@ -234,30 +334,45 @@ fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
     })
 }
 
-fn replays_instructions(model: &ModelKey) -> bool {
-    model.is_for(Backend::OpenRouter, model.upstream())
-}
-
-fn replayed_text(field: &Field, model: &ModelKey) -> bool {
-    match field {
-        Field::Instruction { .. } => replays_instructions(model),
-        Field::User { .. } | Field::Steer { .. } | Field::Assistant { .. } => true,
-        Field::Plain { .. }
-        | Field::Opaque { .. }
-        | Field::CallId
-        | Field::RejectedTool
-        | Field::Step
-        | Field::Arguments { .. }
-        | Field::Result { .. } => false,
+fn instruction(
+    input: &ProjectionInput<'_>,
+    head: &Head,
+    span: &Span,
+) -> Result<Option<ModelMessage>, JournalError> {
+    let model = input.model;
+    let anthropic = model.is_for(Backend::Anthropic, model.upstream());
+    if !anthropic && !model.is_for(Backend::OpenRouter, model.upstream()) {
+        return Ok(None);
     }
+    let mut text = instruction_text(input.file, head, span, usize::MAX)?;
+    let reader = input.thread_reader.and_then(|(root, reader)| {
+        head.header
+            .room_message
+            .as_ref()
+            .is_none_or(|message| message.native_root == root)
+            .then_some(reader)
+    });
+    MemoryNotice::filter_thread_hint(&mut text, reader);
+    Ok(Some(if anthropic {
+        ModelMessage::Journal {
+            message: ReplayMessage::User(vec![Text::Owned(text)]),
+        }
+    } else {
+        ModelMessage::system(text)
+    }))
 }
 
-fn instruction(file: &File, head: &Head, span: &Span) -> Result<ModelMessage, JournalError> {
+fn instruction_text(
+    file: &File,
+    head: &Head,
+    span: &Span,
+    cap: usize,
+) -> Result<String, JournalError> {
     let offset = head
         .body_at
         .checked_add(span.rel_offset)
         .ok_or(JournalError::Corrupt)?;
-    whole(file, offset, span.len).map(ModelMessage::system)
+    escaped_text(file, offset, span.len, cap)
 }
 
 fn whole(file: &File, offset: u64, len: u64) -> Result<String, JournalError> {
@@ -277,23 +392,13 @@ fn asset_positions(
         .map(move |asset| (asset.item, at))
 }
 
-fn native(
-    file: &Arc<File>,
-    head: &Head,
-    share: u64,
-    model: &ModelKey,
-    asset_bytes: u64,
-) -> Result<Native, JournalError> {
+fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalError> {
+    let file = input.file;
+    let model = input.model;
     let spans = &head.header.spans;
-    let text_bytes: u64 = spans
-        .iter()
-        .filter(|span| replayed_text(&span.field, model))
-        .map(|span| span.len)
-        .sum();
-    let mut left = share.saturating_sub(text_bytes.saturating_add(asset_bytes));
     let mut out = Vec::new();
     let mut step = Step::default();
-    let mut bytes = text_bytes;
+    let mut bytes = 0_u64;
     let mut opaque_dropped = 0;
     let mut index = 0;
     let mut positions = Vec::new();
@@ -309,13 +414,15 @@ fn native(
         match &first.field {
             Field::Instruction { .. } => {
                 step.flush(&mut out, model);
-                if replays_instructions(model) {
-                    out.push(instruction(file, head, first)?);
+                if let Some(message) = instruction(input, head, first)? {
+                    bytes = bytes.saturating_add(first.len);
+                    out.push(message);
                 }
             }
             Field::Step => step.flush(&mut out, model),
             Field::User { .. } | Field::Steer { .. } => {
                 step.flush(&mut out, model);
+                bytes = bytes.saturating_add(first.len);
                 let text = slice(file, head, first.rel_offset, first.len)?;
                 out.push(ModelMessage::Journal {
                     message: ReplayMessage::User(vec![text]),
@@ -327,6 +434,7 @@ fn native(
                 if step.started() {
                     step.flush(&mut out, model);
                 }
+                bytes = bytes.saturating_add(first.len);
                 step.content = Some(slice(file, head, first.rel_offset, first.len)?);
             }
             Field::Plain { .. } => {
@@ -378,30 +486,18 @@ fn native(
                             if name.is_none() {
                                 name = Some(tool.name().to_owned());
                             }
-                            arguments =
-                                Some(if span.len <= left && is_object(file, offset, span.len)? {
-                                    left -= span.len;
-                                    bytes = bytes.saturating_add(span.len);
-                                    slice(file, head, span.rel_offset, span.len)?
-                                } else {
-                                    let cut =
-                                        serde_json::json!({ "cut": original_bytes }).to_string();
-                                    bytes = bytes.saturating_add(cut.len() as u64);
-                                    Text::Owned(cut)
-                                });
+                            arguments = Some(if is_object(file, offset, span.len)? {
+                                bytes = bytes.saturating_add(span.len);
+                                slice(file, head, span.rel_offset, span.len)?
+                            } else {
+                                let cut = serde_json::json!({ "cut": original_bytes }).to_string();
+                                bytes = bytes.saturating_add(cut.len() as u64);
+                                Text::Owned(cut)
+                            });
                         }
                         Field::Result { .. } => {
-                            let text = slice(file, head, span.rel_offset, span.len)?
-                                .prefix(left)
-                                .map_err(JournalError::from)?;
-                            let used = match &text {
-                                Text::File { len, .. } => *len,
-                                Text::Owned(text) => text.len() as u64,
-                                Text::Opaque(_) => 0,
-                            };
-                            left = left.saturating_sub(used);
-                            bytes = bytes.saturating_add(used);
-                            result = Some(text);
+                            bytes = bytes.saturating_add(span.len);
+                            result = Some(slice(file, head, span.rel_offset, span.len)?);
                         }
                         Field::Instruction { .. }
                         | Field::User { .. }
@@ -463,7 +559,7 @@ fn projected_cost(head: &Head, rung: Option<Rung>, native: &Native, rows: &[asse
     cost(head, rung, native.bytes) + text
 }
 
-fn asset_visible(rung: Option<Rung>) -> bool {
+fn content_visible(rung: Option<Rung>) -> bool {
     match rung {
         Some(Rung::Native | Rung::Summary(_)) => true,
         Some(Rung::Metadata) | None => false,
@@ -472,9 +568,7 @@ fn asset_visible(rung: Option<Rung>) -> bool {
 
 pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalError> {
     let records = input.records;
-    let hot_turns = input.hot_turns.max(1);
     let hot_from = input.hot_from();
-    let share = (input.max_bytes / hot_turns) as u64;
     let prior = match input.prior.first() {
         Some(first) if first.projection == input.projection => input.prior,
         Some(_) | None => &[],
@@ -513,26 +607,25 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         .collect();
     for (index, row) in rows.iter_mut().enumerate() {
         for asset in row {
-            asset.prepare(&records[index], input.assets, asset_visible(rungs[index]));
+            asset.prepare(&records[index], input.assets, content_visible(rungs[index]));
         }
     }
     let mut natives: Vec<_> = records
         .iter()
-        .zip(&rows)
-        .map(|(head, rows)| native(input.file, head, share, input.model, asset_text(rows)))
+        .map(|head| native(input, head))
         .collect::<Result<_, _>>()?;
-    let total = |rungs: &[Option<Rung>], natives: &[Native], rows: &[Vec<assets::Row>]| -> u64 {
+    let total = |rungs: &[Option<Rung>], rows: &[Vec<assets::Row>]| -> u64 {
         records
             .iter()
             .enumerate()
             .map(|(i, head)| projected_cost(head, rungs[i], &natives[i], &rows[i]))
             .sum()
     };
-    fit_natives(input, &rungs, &mut rows, &mut natives, share)?;
+    fit_native_assets(&rungs, &mut rows);
     let budget = input.max_bytes as u64;
     let shown = rungs.iter().filter(|rung| rung.is_some()).count();
     let mut repacked = false;
-    if total(&rungs, &natives, &rows) > budget
+    if total(&rungs, &rows) > budget
         || shown > input.max_turns.saturating_mul(2)
         || (prior.is_empty() && records.len() >= input.max_turns.saturating_mul(2))
     {
@@ -545,7 +638,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         for (i, assets) in rows.iter_mut().enumerate() {
             for asset in assets {
                 asset.reset();
-                asset.prepare(&records[i], input.assets, asset_visible(rungs[i]));
+                asset.prepare(&records[i], input.assets, content_visible(rungs[i]));
             }
         }
         for rung in rungs
@@ -554,81 +647,58 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         {
             *rung = None;
         }
-        fit_natives(input, &rungs, &mut rows, &mut natives, share)?;
-        for (i, head) in records.iter().enumerate() {
-            natives[i] = native(input.file, head, share, input.model, asset_text(&rows[i]))?;
+        fit_native_assets(&rungs, &mut rows);
+        let mut bytes = total(&rungs, &rows);
+        if bytes > budget {
+            let target = budget.saturating_mul(3) / 4;
+            while bytes > target {
+                if !visible_assets(&rungs, &mut rows).any(assets::Row::step) {
+                    let Some(i) = (0..hot_from).find(|i| rungs[*i].is_some()) else {
+                        break;
+                    };
+                    rungs[i] = step_down(&records[i], rungs[i]);
+                }
+                bytes = total(&rungs, &rows);
+            }
         }
-        let target = budget.saturating_mul(3) / 4;
-        while total(&rungs, &natives, &rows) > target {
-            let asset = (0..records.len())
-                .filter(|i| asset_visible(rungs[*i]))
-                .find_map(|i| {
-                    rows[i]
-                        .iter_mut()
-                        .find_map(|asset| asset.step().then_some(i))
-                });
-            if let Some(i) = asset {
-                natives[i] = native(
-                    input.file,
-                    &records[i],
-                    share,
-                    input.model,
-                    asset_text(&rows[i]),
-                )?;
-                continue;
+        for i in hot_from..records.len() {
+            if bytes <= budget {
+                break;
             }
-            if let Some(i) = (0..hot_from).find(|i| rungs[*i].is_some()) {
-                rungs[i] = step_down(&records[i], rungs[i]);
-                continue;
+            if i + 1 == records.len() {
+                natives[i].trim_results(bytes - budget)?;
+                if projected_cost(&records[i], rungs[i], &natives[i], &rows[i]) <= budget {
+                    break;
+                }
             }
-            match (hot_from..records.len()).find(|i| rungs[*i].is_some()) {
-                Some(i) => rungs[i] = None,
-                None => break,
-            }
+            bytes -= projected_cost(&records[i], rungs[i], &natives[i], &rows[i]);
+            rungs[i] = None;
         }
     }
     assemble(input, rungs, rows, natives, repacked)
 }
 
-fn fit_natives(
-    input: &ProjectionInput<'_>,
-    rungs: &[Option<Rung>],
-    rows: &mut [Vec<assets::Row>],
-    natives: &mut [Native],
-    share: u64,
-) -> Result<(), JournalError> {
-    while rows
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| asset_visible(rungs[*i]))
-        .flat_map(|(_, rows)| rows)
-        .map(assets::Row::bytes)
-        .sum::<u64>()
-        > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64
-    {
-        let Some(i) = (0..input.records.len())
-            .filter(|i| asset_visible(rungs[*i]))
-            .find_map(|i| {
-                rows[i]
-                    .iter_mut()
-                    .find(|asset| asset.bytes() > 0)
-                    .map(|asset| {
-                        asset.step();
-                        i
-                    })
-            })
-        else {
+fn visible_assets<'a>(
+    rungs: &'a [Option<Rung>],
+    rows: &'a mut [Vec<assets::Row>],
+) -> impl Iterator<Item = &'a mut assets::Row> {
+    rows.iter_mut()
+        .zip(rungs)
+        .filter(|(_, rung)| content_visible(**rung))
+        .flat_map(|(rows, _)| rows)
+}
+
+fn fit_native_assets(rungs: &[Option<Rung>], rows: &mut [Vec<assets::Row>]) {
+    let mut bytes: u64 = visible_assets(rungs, rows).map(|asset| asset.bytes()).sum();
+    for asset in visible_assets(rungs, rows) {
+        if bytes <= dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64 {
             break;
-        };
-        natives[i] = native(
-            input.file,
-            &input.records[i],
-            share,
-            input.model,
-            asset_text(&rows[i]),
-        )?;
+        }
+        let native = asset.bytes();
+        if native > 0 && asset.step() {
+            bytes -= native;
+        }
     }
-    Ok(())
 }
 
 fn flush_earlier(texts: &mut Vec<Text>, messages: &mut Vec<ModelMessage>) {
@@ -675,7 +745,7 @@ fn assemble(
         bytes += projected_cost(head, *rung, &native, &rows[i]);
         asset_counts.lines += head.asset_lines.len() as u64;
         for asset in &rows[i] {
-            asset.count(&mut asset_counts, asset_visible(*rung));
+            asset.count(&mut asset_counts, content_visible(*rung));
         }
         match rung {
             None => omitted.push(head.header.id),
@@ -709,7 +779,7 @@ fn assemble(
                     text.push('\n');
                     text.push_str(&summary_text(head, *part));
                 }
-                if asset_visible(Some(*rung)) {
+                if content_visible(Some(*rung)) {
                     for asset in &rows[i] {
                         if let Some(line) = asset.line() {
                             text.push('\n');
@@ -719,7 +789,7 @@ fn assemble(
                 }
                 text.push_str(&tool_lines(head));
                 earlier.push(Text::Owned(format!("\n{text}")));
-                if asset_visible(Some(*rung)) {
+                if content_visible(Some(*rung)) {
                     for asset in &mut rows[i] {
                         if asset.shown == Rung::Native
                             && let Some(message) = asset.message()

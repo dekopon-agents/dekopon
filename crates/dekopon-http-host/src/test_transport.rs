@@ -21,7 +21,7 @@ struct State {
 #[derive(Clone, Debug)]
 pub struct Transport {
     api: Arc<(String, Box<[Response]>)>,
-    storage: Arc<(String, Response)>,
+    storage: Option<Arc<(String, Response)>>,
     maximum: u32,
     state: Arc<Mutex<State>>,
 }
@@ -29,8 +29,15 @@ pub struct Transport {
 impl Transport {
     pub fn new(api: (String, Vec<Response>), storage: (String, Response), maximum: u32) -> Self {
         Self {
+            storage: Some(Arc::new(storage)),
+            ..Self::api_only(api, maximum)
+        }
+    }
+
+    pub fn api_only(api: (String, Vec<Response>), maximum: u32) -> Self {
+        Self {
             api: Arc::new((api.0, api.1.into_boxed_slice())),
-            storage: Arc::new(storage),
+            storage: None,
             maximum,
             state: Arc::new(Mutex::new(State {
                 api_next: 0,
@@ -45,10 +52,14 @@ impl Transport {
     }
 
     pub(super) fn admit(&self, url: &Url) -> Result<(), HttpError> {
+        let host = url.host_str().unwrap_or_default();
         if url.scheme() != "https"
             || url.port_or_known_default() != Some(443)
-            || ![self.api.0.as_str(), self.storage.0.as_str()]
-                .contains(&url.host_str().unwrap_or_default())
+            || (host != self.api.0
+                && self
+                    .storage
+                    .as_ref()
+                    .is_none_or(|storage| host != storage.0))
         {
             return Err(http_error(
                 ErrorCode::Denied,
@@ -77,15 +88,17 @@ impl Transport {
                 "test request limit exhausted",
             ));
         }
-        let script = if Some(self.api.0.as_str()) == url.host_str() {
+        let script = if let Some(storage) = &self.storage
+            && url.host_str() != Some(&self.api.0)
+        {
+            &storage.1
+        } else {
             let script =
                 self.api.1.get(state.api_next).ok_or_else(|| {
                     http_error(ErrorCode::Denied, "test API script already consumed")
                 })?;
             state.api_next += 1;
             script
-        } else {
-            &self.storage.1
         };
         let guest = state
             .guest
@@ -112,7 +125,8 @@ impl Transport {
             response = response.header(&header.name, header.value.as_slice());
         }
         let mut bytes = script.body.as_slice();
-        if script.status == 200
+        if self.storage.is_some()
+            && script.status == 200
             && let Some(range) = headers.get("range")
         {
             let (start, end) = range

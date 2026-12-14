@@ -207,28 +207,30 @@ impl LoopbackServer {
             listener
                 .set_nonblocking(true)
                 .expect("poll the fixture listener");
-            let mut connection: Option<TcpStream> = None;
+            let mut connections = Vec::new();
             let mut served = 0;
             let mut deadline = Instant::now() + FIXTURE_TIMEOUT;
             while served < calls && Instant::now() < deadline {
-                if let Some(stream) = connection.as_mut() {
+                for index in (0..connections.len()).rev() {
+                    let stream = &mut connections[index];
                     match peer_state(stream) {
                         PeerState::Request => {
                             let request = read_request(stream);
                             if request.is_empty() {
-                                connection = None;
+                                connections.swap_remove(index);
                                 continue;
                             }
                             sender.send(request).expect("record fixture request");
                             stream.write_all(&response).expect("write fixture response");
                             stream.flush().expect("flush fixture response");
                             served += 1;
+                            if served == calls {
+                                return;
+                            }
                             deadline = Instant::now() + FIXTURE_TIMEOUT;
-                            continue;
                         }
                         PeerState::Closed => {
-                            connection = None;
-                            continue;
+                            connections.swap_remove(index);
                         }
                         PeerState::Idle => {}
                     }
@@ -238,7 +240,7 @@ impl LoopbackServer {
                         stream
                             .set_read_timeout(Some(FIXTURE_TIMEOUT))
                             .expect("set fixture timeout");
-                        connection = Some(stream);
+                        connections.push(stream);
                         deadline = Instant::now() + FIXTURE_TIMEOUT;
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {

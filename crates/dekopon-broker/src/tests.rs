@@ -1155,11 +1155,7 @@ fn stdout_provider_exiting_eight() -> tempfile::NamedTempFile {
     provider
 }
 
-fn provider_succeeding_after_writing_stderr() -> tempfile::NamedTempFile {
-    inline_provider_declaring(&stdio_probe_manifest())
-}
-
-fn inline_provider_declaring(manifest: &str) -> tempfile::NamedTempFile {
+fn inline_provider_declaring(manifest: &str, invoke: &str) -> tempfile::NamedTempFile {
     let wat = format!(
         r#"(component
         (import "dekopon:stdio/streams@0.1.0" (instance $streams
@@ -1175,13 +1171,14 @@ fn inline_provider_declaring(manifest: &str) -> tempfile::NamedTempFile {
             (import "streams" "stderr" (func $stderr (param i32 i32)))
             (data (i32.const 0) "{descriptor}")
             (data (i32.const 64) "{manifest}")
+            (func $init i32.const 3000 i32.const 1 i32.store)
+            (start $init)
             (data (i32.const 2048) "warn\0a")
             (data (i32.const 16) "\00\00")
             (func (export "describe") (result i32) i32.const 0)
             (func (export "command") (param i32 i32 i32) (result i32) i32.const 0)
             (func (export "invoke") (param i32 i32 i32 i32) (result i32)
-                i32.const 2048 i32.const 5 call $stderr
-                i32.const 16))
+                {invoke}))
         (core instance $provider (instantiate $provider
             (with "memory" (instance $memory))
             (with "streams" (instance (export "stderr" (func $stderr))))))
@@ -1881,6 +1878,34 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
 }
 
 #[test]
+fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
+    let disk = BrokerHostError::AssetOverBudget;
+    assert_eq!(public_host_error(&disk), "over-budget");
+    assert_eq!(
+        provider_failure_detail(&disk),
+        Some(ProviderFailureDetail::new(
+            "asset-storage",
+            "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space."
+        ))
+    );
+    let limit = dekopon_broker_protocol::MAX_DECODED_INPUT_BYTES as u64;
+    let size = limit + 1;
+    let input = BrokerHostError::AssetInput {
+        source: dekopon_broker_host::asset::AssetAdmissionError::TooLarge { size },
+    };
+    assert_eq!(public_host_error(&input), "invalid-input");
+    assert_eq!(
+        provider_failure_detail(&input),
+        Some(ProviderFailureDetail::new(
+            "asset-input",
+            &format!(
+                "asset input totals {size} decoded bytes, over the {limit} byte invocation limit. Pass fewer files at a time."
+            )
+        ))
+    );
+}
+
+#[test]
 fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
     let failure = BrokerHostError::HostCallRejected {
         provider: "gh".parse().unwrap(),
@@ -2007,13 +2032,6 @@ fn chat_memory_config_refuses_each_invalid_limit() {
             "{name}"
         );
     }
-}
-
-#[test]
-fn chat_memory_is_enabled_only_for_its_listed_agents() {
-    let config = valid_memory_config();
-    assert!(config.enabled_for(&"reviewer".parse().expect("agent")));
-    assert!(!config.enabled_for(&"stranger".parse().expect("agent")));
 }
 
 #[test]
@@ -2409,6 +2427,7 @@ fn the_http_calls_digest_is_the_digest_of_the_calls() {
         upstream_request_id: None,
         vm_session: None,
         credential_injected: false,
+        usage: None,
     };
     let digest = super::http_calls_digest(&[call(200)]);
     assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);
@@ -3488,6 +3507,190 @@ async fn memory_surface_requires_each_of_its_conditions() {
     );
 }
 
+thread_local! {
+    pub(super) static CAPABILITY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+async fn command_broker(
+    sets: &[(&str, ConstraintSet)],
+    policy: &str,
+    storage: Option<dekopon_storage_host::StorageHost>,
+) -> Broker {
+    let providers = sets
+        .iter()
+        .map(|(_, set)| &set.provider)
+        .collect::<std::collections::BTreeSet<_>>();
+    let registry = dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
+        providers
+            .into_iter()
+            .map(|id| dekopon_test_support::provider_fixture(&format!("{id}-provider.wasm"))),
+        BrokerHostLimits::default(),
+        storage,
+    )
+    .await
+    .expect("command fixtures");
+    let world = PolicyWorld::new(
+        ["maintainer", "reader"].map(|id| id.parse().unwrap()),
+        registry
+            .capabilities()
+            .map(|(provider, cap)| (cap.id.clone(), provider.clone())),
+    )
+    .expect("world");
+    Broker::new(
+        registry,
+        "broker".parse().unwrap(),
+        PolicyEngine::new(policy, &world).expect("policy"),
+        ConstraintCatalog::new(
+            sets.iter()
+                .map(|(id, set)| (id.parse().unwrap(), set.clone())),
+        )
+        .unwrap(),
+        IdentityDirectory::empty(),
+        BrokerLimits::default(),
+    )
+    .expect("broker")
+}
+
+#[tokio::test]
+async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and_scope() {
+    use dekopon_broker_host::CommandRunOutcome;
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let plain = cli_probe_set(
+        dekopon_capability::EffectKind::ReadOnly,
+        dekopon_core::RiskLevel::Low,
+    );
+    let storage = storage_set(
+        "cli-probe",
+        StorageInterface::Jsonl,
+        StorageAccess::ReadOnly,
+        StorageScope::Space,
+        Default::default(),
+        None,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("storage");
+    let host = dekopon_storage_host::StorageHost::open(root, Default::default()).unwrap();
+    let broker = command_broker(
+        &[
+            ("cli-probe.upper", plain.clone()),
+            ("cli-probe.count", plain),
+            ("cli-probe.reverse", storage),
+            ("http-probe.fetch", http_probe_set()),
+        ],
+        r#"
+        @id("review-upper")
+        permit(principal == Dekopon::Principal::"maintainer", action == Dekopon::Action::"cli-probe.upper",
+               resource == Dekopon::Provider::"cli-probe") when { context.agent == "reviewer" };
+        @id("help-count")
+        permit(principal == Dekopon::Principal::"reader", action == Dekopon::Action::"cli-probe.count",
+               resource == Dekopon::Provider::"cli-probe") when { context.agent == "helper" };
+        @id("read-http")
+        permit(principal == Dekopon::Principal::"reader", action == Dekopon::Action::"http-probe.fetch",
+               resource == Dekopon::Provider::"http-probe");
+        @id("space-only")
+        permit(principal == Dekopon::Principal::"reader", action == Dekopon::Action::"cli-probe.reverse",
+               resource == Dekopon::Provider::"cli-probe");
+        "#,
+        Some(host),
+    )
+    .await;
+    let scope = chat_scope(
+        ChatTransportKind::Slack,
+        ConversationKind::Channel,
+        Trigger::Message,
+    );
+    let argv = ["--help".to_owned()];
+    for principal in ["maintainer", "reader"] {
+        for agent in ["reviewer", "helper"] {
+            for chat in [None, Some(scope.clone())] {
+                let context = AuthenticatedContext::build(
+                    principal.parse().unwrap(),
+                    Actor::Agent {
+                        agent: agent.parse().unwrap(),
+                    },
+                    Some("gateway".parse().unwrap()),
+                    Some("drn:slack:user:t0123abc:u9xyz".parse().unwrap()),
+                    chat,
+                )
+                .unwrap();
+                let words = broker.command_words(&context);
+                for word in ["probe", "httpprobe"] {
+                    CAPABILITY_CHECKS.set(0);
+                    let outcome = broker
+                        .run_command(&context, None, None, word, &argv, false)
+                        .await
+                        .unwrap();
+                    if word == "probe" && context.chat_scope().is_none() {
+                        assert_eq!(CAPABILITY_CHECKS.get(), 0);
+                    }
+                    let expected = if words.iter().any(|candidate| candidate == word) {
+                        broker
+                            .registry
+                            .run_command(word, &argv, false)
+                            .await
+                            .unwrap()
+                    } else {
+                        CommandRunOutcome::Rendered {
+                            stdout: String::new(),
+                            stderr: format!(
+                                "dekopon-shell: {word}: not granted in this conversation\n"
+                            ),
+                            status: 127,
+                        }
+                    };
+                    assert_eq!(outcome, expected, "{context:?} {word}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_providers() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    let plain = cli_probe_set(
+        dekopon_capability::EffectKind::ReadOnly,
+        dekopon_core::RiskLevel::Low,
+    );
+    let sets = [
+        ("cli-probe.upper", plain.clone()),
+        ("cli-probe.count", plain),
+        ("http-probe.fetch", http_probe_set()),
+    ];
+    let policy = capability_policy(&[
+        ("cli-probe.upper", "cli-probe"),
+        ("cli-probe.count", "cli-probe"),
+    ]);
+    for entries in [&sets[..2], &sets[..]] {
+        let broker = command_broker(entries, &policy, None).await;
+        CAPABILITY_CHECKS.set(0);
+        assert_eq!(broker.command_words(&context), ["probe"]);
+        assert_eq!(CAPABILITY_CHECKS.get(), entries.len());
+        for _ in 0..2 {
+            CAPABILITY_CHECKS.set(0);
+            let result = broker
+                .run_command(&context, None, None, "probe", &["--help".to_owned()], false)
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                dekopon_broker_host::CommandRunOutcome::Rendered { status: 0, .. }
+            ));
+            assert_eq!(CAPABILITY_CHECKS.get(), 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn reachable_providers_hides_storage_providers_outside_a_chat_scope() {
     use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
@@ -3801,14 +4004,13 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
     );
 }
 
-#[tokio::test]
-async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
+async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::InvocationResult {
     use dekopon_broker_host::BrokerProviderRegistry;
-    use dekopon_capability::{EffectKind, InvocationOutcome};
+    use dekopon_capability::EffectKind;
     use dekopon_core::RiskLevel;
 
-    let provider = provider_succeeding_after_writing_stderr();
-    let registry = BrokerProviderRegistry::load([provider.path()], BrokerHostLimits::default())
+    let provider = inline_provider_declaring(&stdio_probe_manifest(), invoke);
+    let registry = BrokerProviderRegistry::load([provider.path()], limits)
         .await
         .expect("stderr-writing provider loads");
     let principal: PrincipalId = "caller".parse().unwrap();
@@ -3853,7 +4055,7 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
         "drn:slack:user:team:user".parse().unwrap(),
     )
     .unwrap();
-    let result = broker
+    broker
         .invoke(
             &context,
             None,
@@ -3863,7 +4065,56 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
         )
         .await
         .unwrap()
-        .result;
+        .result
+}
+
+#[tokio::test]
+async fn a_trap_logs_its_cause_only_on_the_execution_record() {
+    use tracing_subscriber::prelude::*;
+
+    let low_fuel = BrokerHostLimits {
+        fuel_by_capability: BTreeMap::from([(
+            "stdio-probe.run".parse().unwrap(),
+            std::num::NonZeroU64::MIN,
+        )]),
+        ..BrokerHostLimits::default()
+    };
+    for (limits, public, cause) in [
+        (BrokerHostLimits::default(), "provider-trap", "unreachable"),
+        (low_fuel, "provider-fuel-exhausted", "fuel"),
+    ] {
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(capture.clone()),
+        );
+        let result = invoke_stdio_probe("unreachable", limits).await;
+        assert_eq!(result.error.as_deref(), Some(public));
+        assert!(result.detail.is_none());
+        let events = capture.events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", "broker.execution")],
+        );
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0]
+                .field("error.cause")
+                .is_some_and(|message| message.contains(cause)),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
+    use dekopon_capability::InvocationOutcome;
+
+    let result = invoke_stdio_probe(
+        "i32.const 2048 i32.const 5 call $stderr i32.const 16",
+        BrokerHostLimits::default(),
+    )
+    .await;
     assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
     let detail = result.detail.expect("stderr is kept as detail");
     assert_eq!(detail.code, "provider-stderr");
@@ -3930,7 +4181,7 @@ async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_ri
         ]
     }))
     .unwrap();
-    let provider = inline_provider_declaring(&manifest);
+    let provider = inline_provider_declaring(&manifest, "i32.const 16");
     let root = tempfile::tempdir().expect("tempdir");
     let storage = dekopon_storage_host::StorageHost::open(
         root.path().canonicalize().expect("root").join("storage"),

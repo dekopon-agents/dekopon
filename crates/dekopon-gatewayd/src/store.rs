@@ -28,7 +28,8 @@ pub use record::ConversationKey;
 use record::RecordVersion;
 pub(crate) use record::Snapshot;
 pub(crate) use record::{
-    AnchorRow, Change, FollowRow, JobRow, PendingDelivery, WakeRow, WakeRowKind, WatchRow,
+    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobRow, PendingDelivery, RepeatCheck,
+    RepeatRow, WakeRow, WakeRowKind, WatchRow,
 };
 pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
@@ -121,16 +122,6 @@ impl SyncMode {
 pub(crate) enum Durability {
     Durable,
     Memory,
-}
-
-impl Durability {
-    pub(crate) fn of(memory: crate::config::MemoryPolicy) -> Self {
-        match memory.window().map(|window| window.recall) {
-            Some(crate::config::RecallSource::Journal) => Self::Durable,
-            Some(crate::config::RecallSource::None | crate::config::RecallSource::Platform)
-            | None => Self::Memory,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

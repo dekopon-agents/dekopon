@@ -43,6 +43,14 @@ pub struct Cli {
 /// Isolated operator operations.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Look up a recent Slack message as the running gateway's OS user.
+    MessageStatus {
+        /// Slack Copy Link URL. Quote links containing query parameters.
+        link: String,
+        /// Select a gateway when several run as this user.
+        #[arg(long)]
+        pid: Option<u32>,
+    },
     /// Print the versioned gateway control OpenAPI contract
     ControlOpenapi,
     /// Manage model-account authentication without starting the gateway.
@@ -61,8 +69,7 @@ pub struct CheckArgs {
     /// Agent catalog file or directory to check instead of the configured catalogPath.
     #[arg(long, value_name = "PATH")]
     pub catalog: Option<PathBuf>,
-    /// Send one short completion to the vendor of each changed API-key model, reading its
-    /// credential variable; subscription and proxy-only models are reported as not probed.
+    /// Send one short completion for each changed OpenRouter model using its credential variable.
     #[arg(long)]
     pub probe: bool,
     /// Live configuration file or directory; a model is changed when its name is absent there or

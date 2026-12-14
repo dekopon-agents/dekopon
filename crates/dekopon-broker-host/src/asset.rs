@@ -14,14 +14,21 @@ use dekopon_http_host::{
     asset::{AssetDirectory, AssetFile, AssetIoError, AssetJobs, AssetReader, Spool},
     read_decoded,
 };
+use dekopon_provider_sdk::asset::{AssetError, AssetErrorCode};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
     os::{fd::OwnedFd, unix::fs::FileExt as _},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use wasmtime::component::Resource;
+
+dekopon_core::wit_codes!(wit::ErrorCode => AssetErrorCode {
+    UnknownReference, Denied, SendsExhausted, AlreadySent, NotSeekable, InvalidEncoding, TooLarge,
+    OverBudget, TooManyAssets, Unconfigured, Io, Internal,
+});
 
 const MAX_ASSET_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 const MAX_INVOCATION_BYTES: u64 = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64;
@@ -39,8 +46,10 @@ pub enum AssetAdmissionError {
     UnknownReference,
     #[error("asset descriptor is not a matching read-only file")]
     InvalidDescriptor,
-    #[error("asset input exceeds invocation byte limit")]
-    TooLarge,
+    #[error(
+        "asset input totals {size} decoded bytes, over the {MAX_INPUT_BYTES} byte invocation limit. Pass fewer files at a time."
+    )]
+    TooLarge { size: u64 },
     #[error("asset descriptor inspection failed")]
     Io(#[from] AssetIoError),
 }
@@ -68,7 +77,7 @@ pub struct AssetOutputs {
 struct AssetId(u64);
 
 pub struct HandleResource {
-    digest_recorded: bool,
+    reads: Option<ReadTrace>,
     source: Source,
     info: wit::Info,
 }
@@ -86,6 +95,85 @@ pub struct WriterResource {
     content_type: String,
     encoding: wit::Encoding,
     validator: Validator,
+    trace: WriteTrace,
+}
+
+#[derive(Default)]
+struct WriteTrace {
+    guest: u64,
+    copied: u64,
+    stored: u64,
+    decoded: u64,
+    copy_time: Duration,
+    validate_time: Duration,
+    write_time: Duration,
+    scan_time: Duration,
+    failure: Option<Failure>,
+    attached: Option<String>,
+}
+
+impl Drop for WriterResource {
+    fn drop(&mut self) {
+        let trace = &self.trace;
+        let outcome = match trace.failure {
+            Some(_) => "failed",
+            None if trace.attached.is_some() => "complete",
+            None => "partial",
+        };
+        tracing::info!(
+            "asset.content_type" = self.content_type,
+            "asset.stored" = ?self.encoding,
+            "asset.bytes" = trace.stored,
+            "asset.stored_bytes" = trace.stored,
+            "asset.decoded_bytes" = trace.decoded,
+            "asset.write.guest_bytes" = trace.guest,
+            "asset.write.copied_bytes" = trace.copied,
+            "asset.chunk_limit" = CHUNK_BYTES,
+            "asset.decoded_limit" = MAX_ASSET_BYTES,
+            "asset.invocation_limit" = MAX_INVOCATION_BYTES,
+            "asset.copy_us" = trace.copy_time.as_micros() as u64,
+            "asset.validate_us" = trace.validate_time.as_micros() as u64,
+            "asset.write_us" = trace.write_time.as_micros() as u64,
+            "asset.scan_us" = trace.scan_time.as_micros() as u64,
+            "asset.sha256" = trace.attached.as_deref().filter(|_| trace.failure.is_none()),
+            "error.code" = trace.failure.map(|failure| tracing::field::debug(failure.code)),
+            "error.kind" = trace.failure.and_then(|failure| failure.kind).map(tracing::field::debug),
+            "error.offset" = trace.failure.map(|failure| failure.offset),
+            outcome,
+            "{}", if trace.attached.is_some() { "asset.attached" } else { "asset.write" }
+        );
+    }
+}
+
+impl WriterResource {
+    fn refuse_guest_list(
+        &mut self,
+        assets: &mut AssetState,
+        size: usize,
+    ) -> Result<(), wit::Error> {
+        self.trace.guest += size as u64;
+        self.refuse(
+            assets,
+            too_large("asset write chunk", size as u64, CHUNK_BYTES as u64),
+        )
+    }
+
+    fn io_error(&mut self, cause: AssetIoError) -> wit::Error {
+        Failure::io(&mut self.trace.failure, self.trace.stored, cause)
+    }
+
+    fn refuse<T>(&mut self, assets: &mut AssetState, failure: wit::Error) -> Result<T, wit::Error> {
+        self.record_failure(failure.code);
+        assets.refuse(failure)
+    }
+
+    fn record_failure(&mut self, code: wit::ErrorCode) {
+        self.trace.failure.get_or_insert(Failure {
+            code,
+            kind: None,
+            offset: self.trace.stored,
+        });
+    }
 }
 
 enum WriterSink {
@@ -137,7 +225,7 @@ pub(crate) struct AssetState {
     #[cfg(test)]
     channel_sink: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     origin: String,
-    violation: Option<wit::ErrorCode>,
+    violation: Option<AssetError>,
     active: bool,
     attempted: bool,
     directory: Option<AssetDirectory>,
@@ -169,32 +257,33 @@ impl AssetState {
         }
     }
 
-    pub(crate) fn reject(&mut self, code: wit::ErrorCode) {
+    pub(crate) fn reject(&mut self, code: wit::ErrorCode, message: &str) {
         if self.violation.is_none() || matches!(code, wit::ErrorCode::OverBudget) {
-            self.violation = Some(code);
+            self.violation = Some(AssetError {
+                code: code.into(),
+                message: message.to_owned(),
+            });
         }
     }
 
-    pub(crate) fn violation(&self) -> Option<wit::ErrorCode> {
-        self.violation
+    pub(crate) fn violation(&self) -> Option<&AssetError> {
+        self.violation.as_ref()
     }
 
-    pub(crate) fn refuse<T>(&mut self, failure: wit::Error) -> Result<T, wit::Error> {
-        self.reject(failure.code);
+    fn refuse<T>(&mut self, failure: wit::Error) -> Result<T, wit::Error> {
+        self.reject(failure.code, &failure.message);
         Err(failure)
     }
 
     pub(crate) fn charge_stream(&mut self, decoded_bytes: u64) -> Result<(), wit::Error> {
-        let Some(total) = self
-            .written
-            .checked_add(decoded_bytes)
-            .filter(|bytes| *bytes <= MAX_INVOCATION_BYTES)
-        else {
-            return self.refuse(error(
-                wit::ErrorCode::TooLarge,
-                "streamed asset parts exceed the decoded invocation byte ceiling",
+        let total = self.written.saturating_add(decoded_bytes);
+        if total > MAX_INVOCATION_BYTES {
+            return self.refuse(too_large(
+                "streamed asset parts and writes",
+                total,
+                MAX_INVOCATION_BYTES,
             ));
-        };
+        }
         self.written = total;
         Ok(())
     }
@@ -238,11 +327,9 @@ impl AssetState {
                     return Err(AssetAdmissionError::InvalidDescriptor);
                 }
                 let decoded = file_decoded_length(&file, encoding(row.encoding), metadata.len())?;
-                total = total
-                    .checked_add(decoded)
-                    .ok_or(AssetAdmissionError::TooLarge)?;
+                total = total.saturating_add(decoded);
                 if total > MAX_INPUT_BYTES {
-                    return Err(AssetAdmissionError::TooLarge);
+                    return Err(AssetAdmissionError::TooLarge { size: total });
                 }
                 passed.push((AssetId(id), AssetReader::input(file, jobs.clone())));
             }
@@ -295,8 +382,25 @@ fn error(code: wit::ErrorCode, message: &str) -> wit::Error {
         message: message.to_owned(),
     }
 }
+fn too_large(operation: &str, size: u64, limit: u64) -> wit::Error {
+    error(
+        wit::ErrorCode::TooLarge,
+        &format!(
+            "{operation} would require {size} bytes, over the {limit} byte limit. Process the original in smaller parts."
+        ),
+    )
+}
+
 fn io_error(error_value: AssetIoError) -> wit::Error {
-    match error_value {
+    let (failure, kind) = classify_io(error_value);
+    if let Some(kind) = kind {
+        tracing::warn!(?kind, "asset.io.failed");
+    }
+    failure
+}
+
+fn classify_io(error_value: AssetIoError) -> (wit::Error, Option<std::io::ErrorKind>) {
+    let failure = match error_value {
         AssetIoError::OverBudget => error(
             wit::ErrorCode::OverBudget,
             "broker asset byte budget is exhausted",
@@ -308,11 +412,11 @@ fn io_error(error_value: AssetIoError) -> wit::Error {
             kind: std::io::ErrorKind::InvalidData,
         } => error(wit::ErrorCode::InvalidEncoding, "invalid base64 asset"),
         AssetIoError::Io { kind } => {
-            tracing::warn!(?kind, "asset.io.failed");
-            error(wit::ErrorCode::Io, "asset I/O failed")
+            return (error(wit::ErrorCode::Io, "asset I/O failed"), Some(kind));
         }
         AssetIoError::Worker => error(wit::ErrorCode::Internal, "asset worker failed"),
-    }
+    };
+    (failure, None)
 }
 fn encoding(value: AssetEncoding) -> wit::Encoding {
     match value {
@@ -374,52 +478,121 @@ fn file_decoded_length(
     base64::decoded_len(stored, &tail).map_err(|_invalid| invalid())
 }
 
-impl HandleResource {
-    async fn digest(&self) -> Result<String, wit::Error> {
-        let Source::File { fd, len, .. } = &self.source;
-        let file = fd.clone();
+#[derive(Clone, Copy)]
+struct Failure {
+    code: wit::ErrorCode,
+    kind: Option<std::io::ErrorKind>,
+    offset: u64,
+}
+
+impl Failure {
+    fn io(first: &mut Option<Self>, offset: u64, cause: AssetIoError) -> wit::Error {
+        let (failure, kind) = classify_io(cause);
+        first.get_or_insert(Self {
+            code: failure.code,
+            kind,
+            offset,
+        });
+        failure
+    }
+}
+
+#[derive(Default)]
+struct ReadTrace {
+    digest: Option<String>,
+    scanned: u64,
+    scan_time: Duration,
+    returned: u64,
+    prefix: u64,
+    read_time: Duration,
+    failure: Option<Failure>,
+}
+
+impl Drop for HandleResource {
+    fn drop(&mut self) {
+        let Some(reads) = &self.reads else {
+            return;
+        };
+        let Source::File { len, .. } = self.source;
+        let complete = reads.prefix == len && reads.failure.is_none();
+        let outcome = match reads.failure {
+            Some(_) => "failed",
+            None if complete => "complete",
+            None => "partial",
+        };
+        tracing::info!(
+            "asset.id" = self.info.id,
+            "asset.content_type" = self.info.content_type,
+            "asset.stored" = ?self.info.encoding,
+            "asset.stored_bytes" = self.info.stored_bytes,
+            "asset.expected_bytes" = len,
+            "asset.decoded_bytes" = reads.returned,
+            "asset.prefix_bytes" = reads.prefix,
+            "asset.scan_bytes" = reads.scanned,
+            "asset.chunk_limit" = CHUNK_BYTES,
+            "asset.scan_us" = reads.scan_time.as_micros() as u64,
+            "asset.read_us" = reads.read_time.as_micros() as u64,
+            "asset.sha256" = reads.digest.as_deref().filter(|_| complete),
+            "error.code" = reads.failure.map(|failure| tracing::field::debug(failure.code)),
+            "error.kind" = reads.failure.and_then(|failure| failure.kind).map(tracing::field::debug),
+            "error.offset" = reads.failure.map(|failure| failure.offset),
+            outcome,
+            "asset.consumed"
+        );
+    }
+}
+
+impl Source {
+    async fn digest(&self, encoding: wit::Encoding) -> Result<String, (u64, AssetIoError)> {
+        let Self::File { fd, len, .. } = self;
         let len = *len;
-        let representation = representation(self.info.encoding);
-        let span = tracing::Span::current();
-        file.read(move |file| {
-            span.in_scope(|| {
-                let mut hash = Sha256::new();
-                let mut cursor = 0;
-                while cursor < len {
-                    let bytes = read_decoded(
-                        file,
-                        representation,
-                        cursor,
-                        (len - cursor).min(CHUNK_BYTES as u64) as usize,
-                    )?;
-                    cursor += bytes.len() as u64;
-                    hash.update(&bytes);
-                }
-                Ok::<_, AssetIoError>(
-                    hash.finalize()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect(),
-                )
-            })
+        let representation = representation(encoding);
+        fd.read(move |file| {
+            let mut hash = Sha256::new();
+            let mut cursor = 0;
+            while cursor < len {
+                let bytes = match read_decoded(
+                    file,
+                    representation,
+                    cursor,
+                    (len - cursor).min(CHUNK_BYTES as u64) as usize,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Ok(Err((cursor, AssetIoError::from(error)))),
+                };
+                cursor += bytes.len() as u64;
+                hash.update(&bytes);
+            }
+            Ok(Ok(hash
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()))
         })
         .await
-        .map_err(io_error)
+        .map_err(|failure| (0, failure))?
     }
+}
 
+impl HandleResource {
     async fn read_at(&mut self, offset: u64, count: u32) -> Result<Vec<u8>, wit::Error> {
-        if self.info.id.is_some() && !self.digest_recorded {
-            let digest = self.digest().await?;
-            tracing::info!(
-                "asset.id" = self.info.id,
-                "asset.content_type" = self.info.content_type,
-                "asset.bytes" = self.info.stored_bytes,
-                "asset.sha256" = digest,
-                "asset.consumed"
-            );
-            self.digest_recorded = true;
-        }
         let Source::File { fd, len, .. } = &self.source;
+        let reads = self.reads.get_or_insert_default();
+        if self.info.id.is_some() && reads.digest.is_none() {
+            let started = Instant::now();
+            let result = self.source.digest(self.info.encoding).await;
+            reads.scan_time += started.elapsed();
+            match result {
+                Ok(digest) => {
+                    reads.scanned += len;
+                    reads.digest = Some(digest);
+                }
+                Err((offset, failure)) => {
+                    reads.scanned += offset;
+                    return Err(Failure::io(&mut reads.failure, offset, failure));
+                }
+            }
+        }
         let count = len
             .saturating_sub(offset)
             .min(u64::from(count))
@@ -427,13 +600,20 @@ impl HandleResource {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let file = fd.clone();
         let representation = representation(self.info.encoding);
-        file.read(move |file| {
-            read_decoded(file, representation, offset, count).map_err(AssetIoError::from)
-        })
-        .await
-        .map_err(io_error)
+        let started = Instant::now();
+        let result = fd
+            .read(move |file| {
+                read_decoded(file, representation, offset, count).map_err(AssetIoError::from)
+            })
+            .await;
+        reads.read_time += started.elapsed();
+        let bytes = result.map_err(|cause| Failure::io(&mut reads.failure, offset, cause))?;
+        reads.returned += bytes.len() as u64;
+        if offset <= reads.prefix {
+            reads.prefix = reads.prefix.max(offset + bytes.len() as u64);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn http_part(&self, wire: wit::Encoding) -> FilePart {
@@ -458,7 +638,7 @@ impl HandleResource {
         let fd = AssetReader::output(Arc::new(file));
         let len = decoded_length(fd.clone(), value, stored).await?;
         Ok(Self {
-            digest_recorded: false,
+            reads: None,
             source: Source::File { fd, cursor: 0, len },
             info: wit::Info {
                 id: None,
@@ -498,7 +678,7 @@ impl wit::HostHandle for StoreState {
             *cursor += bytes.len() as u64;
         }
         if let Err(failure) = &result {
-            self.assets.violation.get_or_insert(failure.code);
+            self.assets.reject(failure.code, &failure.message);
         }
         Ok(result)
     }
@@ -511,7 +691,7 @@ impl wit::HostHandle for StoreState {
         self.assets.require_active()?;
         let result = self.table.get_mut(&resource)?.read_at(offset, len).await;
         if let Err(failure) = &result {
-            self.assets.violation.get_or_insert(failure.code);
+            self.assets.reject(failure.code, &failure.message);
         }
         Ok(result)
     }
@@ -535,25 +715,18 @@ pub(crate) fn link_bounded_writer(
             |mut store, (resource, bytes): (Resource<WriterResource>, WasmList<u8>)| {
                 Box::new(async move {
                     if bytes.len() > CHUNK_BYTES {
-                        tracing::info!(
-                            "asset.write.guest_bytes" = bytes.len(),
-                            "asset.write.copied_bytes" = 0,
-                            "asset.list.refused"
-                        );
                         let state = store.data_mut();
                         state.assets.require_active()?;
-                        let result: Result<(), wit::Error> = state.assets.refuse(error(
-                            wit::ErrorCode::TooLarge,
-                            "asset write exceeds its byte ceiling",
-                        ));
-                        return Ok((result,));
+                        let writer = state.table.get_mut(&resource)?;
+                        return Ok((writer.refuse_guest_list(&mut state.assets, bytes.len()),));
                     }
+                    let started = Instant::now();
                     let bytes = bytes.as_le_slice(&store).to_vec();
-                    tracing::info!(
-                        "asset.write.guest_bytes" = bytes.len(),
-                        "asset.write.copied_bytes" = bytes.len(),
-                        "asset.list.copied"
-                    );
+                    let elapsed = started.elapsed();
+                    let trace = &mut store.data_mut().table.get_mut(&resource)?.trace;
+                    trace.guest += bytes.len() as u64;
+                    trace.copied += bytes.len() as u64;
+                    trace.copy_time += elapsed;
                     Ok((wit::HostWriter::write(store.data_mut(), resource, bytes).await?,))
                 })
             },
@@ -571,61 +744,71 @@ impl wit::HostWriter for StoreState {
         self.assets.require_active()?;
         let writer = self.table.get_mut(&resource)?;
         let Some(spool) = writer.spool.take() else {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::Io, "asset writer is closed")));
+            return Ok(writer.refuse(
+                &mut self.assets,
+                error(wit::ErrorCode::Io, "asset writer is closed"),
+            ));
         };
-        let next = spool.len().checked_add(bytes.len() as u64);
+        if bytes.len() > CHUNK_BYTES {
+            return Ok(writer.refuse(
+                &mut self.assets,
+                too_large("asset write chunk", bytes.len() as u64, CHUNK_BYTES as u64),
+            ));
+        }
+        let next = spool.len().saturating_add(bytes.len() as u64);
         let stored_limit = match writer.encoding {
             wit::Encoding::Identity => MAX_ASSET_BYTES,
             wit::Encoding::Base64 => {
                 base64::encoded_len(MAX_ASSET_BYTES).expect("bounded asset length")
             }
         };
-        if bytes.len() > CHUNK_BYTES || next.is_none_or(|len| len > stored_limit) {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::TooLarge,
-                "asset write exceeds its byte ceiling",
-            )));
-        }
-        let previous_decoded = writer.validator.decoded_len();
-        if matches!(writer.encoding, wit::Encoding::Base64) && {
-            let started = std::time::Instant::now();
-            let span = tracing::info_span!(
-                "asset.decode",
-                bytes = bytes.len(),
-                duration_us = tracing::field::Empty
-            );
-            let invalid = span.in_scope(|| writer.validator.write(&bytes).is_err());
-            span.record("duration_us", started.elapsed().as_micros() as u64);
-            invalid
-        } {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::InvalidEncoding,
-                "asset writer is not canonical base64",
-            )));
+        if next > stored_limit {
+            return Ok(writer.refuse(
+                &mut self.assets,
+                too_large("stored asset write", next, stored_limit),
+            ));
         }
         let (decoded, added) = match writer.encoding {
-            wit::Encoding::Identity => (next.expect("stored length checked"), bytes.len() as u64),
-            wit::Encoding::Base64 => (
-                writer.validator.decoded_len(),
-                writer.validator.decoded_len() - previous_decoded,
-            ),
+            wit::Encoding::Identity => (next, bytes.len() as u64),
+            wit::Encoding::Base64 => {
+                let previous = writer.validator.decoded_len();
+                let started = Instant::now();
+                let result = writer.validator.write(&bytes);
+                writer.trace.validate_time += started.elapsed();
+                if result.is_err() {
+                    return Ok(writer.refuse(
+                        &mut self.assets,
+                        error(
+                            wit::ErrorCode::InvalidEncoding,
+                            "asset writer is not canonical base64",
+                        ),
+                    ));
+                }
+                let decoded = writer.validator.decoded_len();
+                (decoded, decoded - previous)
+            }
         };
-        let total = self.assets.written.checked_add(added);
-        if decoded > MAX_ASSET_BYTES || total.is_none_or(|len| len > MAX_INVOCATION_BYTES) {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::TooLarge,
-                "asset write exceeds its decoded byte ceiling",
-            )));
+        if decoded > MAX_ASSET_BYTES {
+            return Ok(writer.refuse(
+                &mut self.assets,
+                too_large("decoded asset write", decoded, MAX_ASSET_BYTES),
+            ));
         }
-        self.assets.written = total.expect("invocation length checked");
-        match spool.write(bytes).await {
+        if let Err(failure) = self.assets.charge_stream(added) {
+            writer.record_failure(failure.code);
+            return Ok(Err(failure));
+        }
+        let started = Instant::now();
+        let result = spool.write(bytes).await;
+        writer.trace.write_time += started.elapsed();
+        match result {
             Ok(spool) => {
+                writer.trace.stored = next;
+                writer.trace.decoded = decoded;
                 writer.spool = Some(spool);
                 Ok(Ok(()))
             }
-            Err(failure) => Ok(self.assets.refuse(io_error(failure))),
+            Err(failure) => Ok(self.assets.refuse(writer.io_error(failure))),
         }
     }
     async fn drop(&mut self, resource: Resource<WriterResource>) -> wasmtime::Result<()> {
@@ -643,23 +826,22 @@ impl wit::Host for StoreState {
         let Some(id) = AssetNumber::parse(&text).map(AssetNumber::get) else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
-                &format!(
-                    "{text} was not handed to this command; write it as its own unquoted word"
-                ),
+                "asset.open requires a chat-asset:<N> reference as its own unquoted word",
             )));
         };
         let Some((_, file)) = self.assets.inputs.iter().find(|(key, _)| key.0 == id) else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
                 &format!(
-                    "{text} was not handed to this command; write it as its own unquoted word"
+                    "chat-asset:{id} was not handed to this command; write it as its own unquoted word"
                 ),
             )));
         };
         if self.assets.outputs.removed.contains(&id) {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::UnknownReference, "asset was removed")));
+            return Ok(self.assets.refuse(error(
+                wit::ErrorCode::UnknownReference,
+                "asset.open failed because the asset was removed",
+            )));
         }
         let Some(row) = self.assets.rows.iter().find(|row| row.id == id) else {
             return Ok(self.assets.refuse(error(
@@ -686,7 +868,7 @@ impl wit::Host for StoreState {
             "asset.opened"
         );
         Ok(Ok(self.table.push(HandleResource {
-            digest_recorded: false,
+            reads: None,
             source: Source::File { fd, cursor: 0, len },
             info,
         })?))
@@ -721,6 +903,7 @@ impl wit::Host for StoreState {
             content_type,
             encoding,
             validator: Validator::default(),
+            trace: WriteTrace::default(),
         })?))
     }
     async fn attach(
@@ -728,33 +911,41 @@ impl wit::Host for StoreState {
         resource: Resource<WriterResource>,
     ) -> wasmtime::Result<Result<Resource<HandleResource>, wit::Error>> {
         self.assets.require_active()?;
-        let writer = self.table.delete(resource)?;
+        let mut writer = self.table.delete(resource)?;
         if !self.assets.grant.attach {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::Denied, "asset.attach is not granted")));
+            return Ok(writer.refuse(
+                &mut self.assets,
+                error(wit::ErrorCode::Denied, "asset.attach is not granted"),
+            ));
         }
         if self.assets.outputs.attached.len() >= MAX_ASSET_DESCRIPTORS {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::TooManyAssets,
-                "at most five assets may be attached",
-            )));
+            return Ok(writer.refuse(
+                &mut self.assets,
+                error(
+                    wit::ErrorCode::TooManyAssets,
+                    "at most five assets may be attached",
+                ),
+            ));
         }
         if matches!(writer.encoding, wit::Encoding::Base64) && writer.validator.finish().is_err() {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::InvalidEncoding,
-                "asset writer has an invalid final quantum",
-            )));
+            return Ok(writer.refuse(
+                &mut self.assets,
+                error(
+                    wit::ErrorCode::InvalidEncoding,
+                    "asset writer has an invalid final quantum",
+                ),
+            ));
         }
-        let Some(spool) = writer.spool else {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::Io, "asset writer is closed")));
+        let Some(spool) = writer.spool.take() else {
+            return Ok(writer.refuse(
+                &mut self.assets,
+                error(wit::ErrorCode::Io, "asset writer is closed"),
+            ));
         };
         let bytes = spool.len();
         let file = match spool.finish().await {
             Ok(file) => file,
-            Err(failure) => return Ok(self.assets.refuse(io_error(failure))),
+            Err(failure) => return Ok(self.assets.refuse(writer.io_error(failure))),
         };
         let handle = match HandleResource::from_output(
             file,
@@ -765,26 +956,26 @@ impl wit::Host for StoreState {
         .await
         {
             Ok(handle) => handle,
-            Err(failure) => return Ok(self.assets.refuse(failure)),
+            Err(failure) => return Ok(writer.refuse(&mut self.assets, failure)),
         };
-        let digest = match handle.digest().await {
+        let started = Instant::now();
+        let digest = handle.source.digest(handle.info.encoding).await;
+        writer.trace.scan_time += started.elapsed();
+        let digest = match digest {
             Ok(digest) => digest,
-            Err(failure) => return Ok(self.assets.refuse(failure)),
+            Err((offset, failure)) => {
+                let failure = Failure::io(&mut writer.trace.failure, offset, failure);
+                return Ok(self.assets.refuse(failure));
+            }
         };
-        tracing::info!(
-            "asset.id" = handle.info.id,
-            "asset.content_type" = handle.info.content_type,
-            "asset.bytes" = bytes,
-            "asset.sha256" = digest,
-            "asset.attached"
-        );
+        writer.trace.attached = Some(digest.clone());
         let Source::File { fd, .. } = &handle.source;
         if let Some(owner) = fd.output_file() {
             self.assets.outputs.files.push(owner);
         }
         self.assets.outputs.attached.push(NewAsset {
             descriptor: self.assets.outputs.attached.len() as u32,
-            content_type: writer.content_type,
+            content_type: writer.content_type.clone(),
             encoding: wire_encoding(writer.encoding),
             bytes,
             sha256: digest,
@@ -820,7 +1011,7 @@ impl wit::Host for StoreState {
         let Some(id) = info.id else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
-                "asset has not joined the conversation table",
+                "asset.remove requires an asset in the conversation table",
             )));
         };
         if info.sent || self.assets.outputs.sent.contains(&id) {
@@ -840,32 +1031,36 @@ impl wit::Host for StoreState {
     ) -> wasmtime::Result<Result<(), wit::Error>> {
         self.assets.require_active()?;
         if !self.assets.grant.send {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::Denied, "asset.send is not granted")));
+            return Ok(self.assets.refuse(error(
+                wit::ErrorCode::Denied,
+                "asset.send is not granted. The original is unchanged. Use a command with send permission or reply in text.",
+            )));
         }
         let info = &self.table.get(&resource)?.info;
         let Some(id) = info.id else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
-                "asset has not joined the conversation table",
+                "asset.send requires an asset in the conversation table",
             )));
         };
         if self.assets.outputs.removed.contains(&id) {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::UnknownReference, "asset was removed")));
-        }
-        if info.sent || self.assets.outputs.sent.contains(&id) {
-            return Ok(Ok(()));
-        }
-        if self.assets.sends_remaining == 0 {
             return Ok(self.assets.refuse(error(
-                wit::ErrorCode::SendsExhausted,
-                "asset send allowance is exhausted",
+                wit::ErrorCode::UnknownReference,
+                "asset.send failed because the asset was removed",
             )));
         }
-        self.assets.sends_remaining -= 1;
+        if self.assets.outputs.sent.contains(&id) {
+            return Ok(Ok(()));
+        }
+        if !info.sent {
+            if self.assets.sends_remaining == 0 {
+                return Ok(self.assets.refuse(error(
+                    wit::ErrorCode::SendsExhausted,
+                    "asset send allowance is exhausted for this reply. Keep the original for a later reply.",
+                )));
+            }
+            self.assets.sends_remaining -= 1;
+        }
         self.assets.outputs.sent.push(id);
         Ok(Ok(()))
     }
@@ -959,6 +1154,29 @@ mod tests {
         assert_eq!(
             failure.message,
             "chat-asset:9 was not handed to this command; write it as its own unquoted word"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_refusal_does_not_echo_an_invalid_guest_reference() {
+        let mut state = state(
+            None,
+            AssetConstraints::default(),
+            AssetInputs::default(),
+            vec![],
+        )
+        .await;
+        for reference in ["untrusted guest text", "chat-asset:9"] {
+            let failure = state.open(reference.to_owned()).await.unwrap().unwrap_err();
+            assert_eq!(failure.code, wit::ErrorCode::UnknownReference);
+        }
+        assert_eq!(
+            state.assets.violation(),
+            Some(&AssetError {
+                code: AssetErrorCode::UnknownReference,
+                message: "asset.open requires a chat-asset:<N> reference as its own unquoted word"
+                    .into()
+            })
         );
     }
 
@@ -1173,7 +1391,10 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.code, http::ErrorCode::RequestTooLarge);
-        assert_eq!(state.assets.violation(), Some(wit::ErrorCode::TooLarge));
+        assert_eq!(
+            state.assets.violation().unwrap().code,
+            AssetErrorCode::TooLarge
+        );
         assert_eq!(state.assets.written, MAX_INVOCATION_BYTES);
         assert_eq!(state.http.into_evidence().len(), 2);
         assert!(server.recorded().is_empty());
@@ -1478,7 +1699,9 @@ mod tests {
             if extra == 0 {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(AssetAdmissionError::TooLarge)));
+                assert!(
+                    matches!(result, Err(AssetAdmissionError::TooLarge { size }) if size == MAX_INPUT_BYTES + 1)
+                );
             }
         }
     }
@@ -1563,6 +1786,205 @@ mod tests {
                 .code,
             wit::ErrorCode::TooLarge
         );
+    }
+
+    fn trace_assets() -> (
+        dekopon_test_support::CaptureLayer,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        (capture, guard)
+    }
+
+    #[tokio::test]
+    async fn read_trace_separates_digest_scans_and_repeated_ranges_from_consumption() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"YWJjZGVm").unwrap();
+        let mut inputs = input(File::open(file.path()).unwrap(), 8, false);
+        inputs.rows[0].encoding = AssetEncoding::Base64;
+        let mut state = state(None, AssetConstraints::default(), inputs, vec![1]).await;
+        for (second, outcome) in [(3, "complete"), (0, "partial")] {
+            let handle = state
+                .open("chat-asset:1".to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            let (capture, _guard) = trace_assets();
+            for offset in [0, second] {
+                state
+                    .read_at(Resource::new_borrow(handle.rep()), offset, 3)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            wit::HostHandle::drop(&mut state, handle).await.unwrap();
+            let records = capture.records();
+            assert_eq!(records.len(), 1);
+            let read = &records[0];
+            assert_eq!(read.field("message"), Some("asset.consumed"));
+            assert_eq!(read.field("asset.scan_bytes"), Some("6"));
+            assert_eq!(read.field("asset.decoded_bytes"), Some("6"));
+            assert_eq!(read.field("asset.stored_bytes"), Some("8"));
+            assert_eq!(read.field("outcome"), Some(outcome));
+            assert_eq!(read.field("asset.sha256").is_some(), outcome == "complete");
+        }
+        let handle = state
+            .open("chat-asset:1".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let (capture, _guard) = trace_assets();
+        state
+            .read(Resource::new_borrow(handle.rep()), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        file.as_file().set_len(0).unwrap();
+        for offset in [2, 4] {
+            assert_eq!(
+                state
+                    .read_at(Resource::new_borrow(handle.rep()), offset, 2)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                wit::ErrorCode::Io
+            );
+        }
+        drop(state);
+        let reads = capture.events_where("dekopon_broker_host::asset", &[]);
+        assert_eq!(reads.len(), 1);
+        let read = &reads[0];
+        assert_eq!(read.field("asset.decoded_bytes"), Some("2"));
+        assert_eq!(read.field("asset.scan_bytes"), Some("6"));
+        assert_eq!(read.field("outcome"), Some("failed"));
+        assert_eq!(read.field("error.offset"), Some("2"));
+        assert_eq!(read.field("error.kind"), Some("UnexpectedEof"));
+        assert_eq!(read.field("asset.sha256"), None);
+    }
+
+    #[tokio::test]
+    async fn writer_trace_counts_accepted_bytes_once_and_keeps_the_first_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state(
+            Some(AssetDirectory::new(root.path().to_owned(), 1024)),
+            AssetConstraints {
+                attach: true,
+                ..Default::default()
+            },
+            AssetInputs::default(),
+            vec![],
+        )
+        .await;
+        for chunk in [40, 4] {
+            let (capture, _guard) = trace_assets();
+            let writer = state
+                .allocate("text/plain".to_owned(), wit::Encoding::Base64)
+                .await
+                .unwrap()
+                .unwrap();
+            for bytes in b"YWJj".repeat(10).chunks(chunk) {
+                state
+                    .write(Resource::new_borrow(writer.rep()), bytes.to_vec())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            state.attach(writer).await.unwrap().unwrap();
+            let records = capture.records();
+            assert_eq!(records.len(), 1);
+            let event = &records[0];
+            assert_eq!(event.field("message"), Some("asset.attached"));
+            assert_eq!(event.field("asset.decoded_bytes"), Some("30"));
+            assert_eq!(event.field("asset.stored_bytes"), Some("40"));
+            assert_eq!(event.field("outcome"), Some("complete"));
+            assert_eq!(
+                event.field("asset.sha256"),
+                Some(state.assets.outputs.attached[0].sha256.as_str())
+            );
+            assert_eq!(
+                event.field("asset.decoded_limit"),
+                Some(MAX_ASSET_BYTES.to_string().as_str())
+            );
+            for field in ["asset.validate_us", "asset.write_us", "asset.scan_us"] {
+                event.field(field).unwrap().parse::<u64>().unwrap();
+            }
+        }
+        let (capture, _guard) = trace_assets();
+        let writer = state
+            .allocate("text/plain".to_owned(), wit::Encoding::Base64)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .write(Resource::new_borrow(writer.rep()), b"YWJj".to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+        for code in [wit::ErrorCode::InvalidEncoding, wit::ErrorCode::Io] {
+            assert_eq!(
+                state
+                    .write(Resource::new_borrow(writer.rep()), b"!!!!".to_vec())
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+        wit::HostWriter::drop(&mut state, writer).await.unwrap();
+        let records = capture.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        let event = &records[0];
+        assert_eq!(event.field("outcome"), Some("failed"));
+        assert_eq!(event.field("asset.decoded_bytes"), Some("3"));
+        assert_eq!(event.field("asset.stored_bytes"), Some("4"));
+        assert_eq!(event.field("error.offset"), Some("4"));
+        assert_eq!(
+            event.field("error.code"),
+            Some("ErrorCode::InvalidEncoding")
+        );
+        assert_eq!(event.field("asset.sha256"), None);
+    }
+
+    #[tokio::test]
+    async fn attaching_after_a_refused_guest_list_does_not_trace_a_complete_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state(
+            Some(AssetDirectory::new(root.path().to_owned(), 1024)),
+            AssetConstraints {
+                attach: true,
+                ..Default::default()
+            },
+            AssetInputs::default(),
+            vec![],
+        )
+        .await;
+        let (capture, _guard) = trace_assets();
+        let writer = state
+            .allocate("text/plain".to_owned(), wit::Encoding::Identity)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .write(Resource::new_borrow(writer.rep()), vec![1])
+            .await
+            .unwrap()
+            .unwrap();
+        let resource = state.table.get_mut(&writer).unwrap();
+        resource
+            .refuse_guest_list(&mut state.assets, CHUNK_BYTES + 1)
+            .unwrap_err();
+        state.attach(writer).await.unwrap().unwrap();
+        let records = capture.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].field("message"), Some("asset.attached"));
+        assert_eq!(records[0].field("outcome"), Some("failed"));
+        assert_eq!(records[0].field("error.offset"), Some("1"));
+        assert_eq!(records[0].field("asset.sha256"), None);
     }
 
     #[tokio::test]
@@ -1690,6 +2112,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_previously_marked_send_reports_the_id_once_without_spending_allowance() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for remaining in [0, 1] {
+            let mut inputs = input(File::open(file.path()).unwrap(), 0, true);
+            inputs.sends_remaining = remaining;
+            let mut state = state(
+                None,
+                AssetConstraints {
+                    send: true,
+                    ..Default::default()
+                },
+                inputs,
+                vec![1],
+            )
+            .await;
+            let handle = state
+                .open("chat-asset:1".to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..2 {
+                state
+                    .send(Resource::new_borrow(handle.rep()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(state.assets.outputs.sent, [1]);
+            assert_eq!(state.assets.sends_remaining, remaining);
+        }
+    }
+
+    #[tokio::test]
     async fn dropping_invocation_resources_removes_unattached_files_and_releases_budget() {
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), 4);
@@ -1784,6 +2239,7 @@ mod tests {
         store.data_mut().assets.channel_sink = Some(sender);
         let capability = "http-probe.fetch".parse().unwrap();
         let constraints = dekopon_capability::ExecutionConstraints::default();
+        let (capture, _guard) = trace_assets();
         {
             let call = provider.execute_in_store(
                 &mut store,
@@ -1805,6 +2261,19 @@ mod tests {
             assert_eq!(receiver.recv().await.unwrap(), b"probe");
         }
         drop(store);
+        let events = capture.events_where("dekopon_broker_host::asset", &[]);
+        assert_eq!(events.len(), 1);
+        let trace = &events[0];
+        assert_eq!(trace.field("asset.write.guest_bytes"), Some("11"));
+        assert_eq!(trace.field("asset.write.copied_bytes"), Some("11"));
+        assert_eq!(trace.field("asset.stored_bytes"), Some("11"));
+        assert_eq!(trace.field("outcome"), Some("partial"));
+        assert_eq!(trace.field("asset.sha256"), None);
+        trace
+            .field("asset.copy_us")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
         assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
     }
     #[tokio::test]
@@ -1849,7 +2318,9 @@ mod tests {
             if bytes == MAX_INPUT_BYTES {
                 assert!(admitted.is_ok());
             } else {
-                assert!(matches!(admitted, Err(AssetAdmissionError::TooLarge)));
+                assert!(
+                    matches!(admitted, Err(AssetAdmissionError::TooLarge { size }) if size == MAX_INPUT_BYTES + 1)
+                );
             }
         }
     }

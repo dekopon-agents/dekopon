@@ -59,10 +59,10 @@ impl OpenRouterClient {
             http: InferenceHttp::new(timeout, extra_ca_bundles)?,
             endpoint: ENDPOINT.into(),
             name: model.clone(),
-            identity: parking_lot::RwLock::new(ModelKey::new(
-                crate::model::Backend::OpenRouter,
-                &model,
-            )),
+            identity: parking_lot::RwLock::new(
+                ModelKey::new(crate::model::Backend::OpenRouter, &model)
+                    .with_reported(Some(model.clone())),
+            ),
             model,
             token: Redacted::new(token),
             settings,
@@ -202,18 +202,7 @@ impl OpenRouterClient {
             }
         }
         if let Some(reasoning) = &self.settings.reasoning {
-            span.record(
-                "reasoning.effort",
-                match reasoning.effort {
-                    settings::Effort::None => "none",
-                    settings::Effort::Minimal => "minimal",
-                    settings::Effort::Low => "low",
-                    settings::Effort::Medium => "medium",
-                    settings::Effort::High => "high",
-                    settings::Effort::Xhigh => "xhigh",
-                    settings::Effort::Max => "max",
-                },
-            );
+            span.record("reasoning.effort", reasoning.effort.label());
         }
         if let Some(routing) = &self.settings.routing {
             if let Some(value) = routing.allow_fallbacks {

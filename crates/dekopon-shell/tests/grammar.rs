@@ -36,6 +36,9 @@ mod ifs;
 #[path = "grammar/assignments.rs"]
 mod assignments;
 
+#[path = "grammar/arrays.rs"]
+mod arrays;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -1046,6 +1049,14 @@ fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
     );
     assert_eq!(output("printf 'a\\nb' | wc -l"), "2");
     assert_eq!(output("printf /w== | base64 -d | wc -c"), "1");
+}
+
+#[test]
+fn base64_round_trips_a_megabyte_with_the_default_budget() {
+    let input = "x".repeat(1024 * 1024);
+    let result = run(&format!("echo -n '{input}' | base64 | base64 -d | wc -c"));
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(result.output, input.len().to_string());
 }
 
 #[test]
@@ -3223,7 +3234,6 @@ fn shell_shapes_this_interpreter_cannot_honor_are_rejected_by_their_own_name() {
             "-o noclobber is not supported",
         ),
         ("i=0; ((i++))", "arithmetic command"),
-        ("arr=(a b c)", "bash array literals"),
         ("for ((i=0; i<3; i++)); do echo $i; done", "C-style"),
         ("(echo hi)", "subshells"),
         ("echo $((2 ** 3))", "`**` is not supported"),
@@ -5234,4 +5244,136 @@ fn prefix_and_suffix_patterns_preserve_nested_default_substitution_newlines() {
     ] {
         assert_eq!(output(script), expected, "{script}");
     }
+}
+
+#[test]
+fn captured_json_arrays_keep_their_dialect_after_indexed_writes() {
+    for (script, expected) in [
+        (
+            "x=$(jq -nc '[1,2]'); x+=(3); x[0]=9; echo $x; echo ${#x}",
+            "9 2 3\n3",
+        ),
+        ("x=$(jq -nc '[1,2]'); x[-1]+=0; echo \"$x\"", "1 20"),
+    ] {
+        let outcome = run(script);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn array_refusals_name_the_form_and_stop_the_script() {
+    for (script, code, expected) in [
+        (
+            "a[0]=(x); echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: syntax error: line 1: cannot assign list to array member: `name[index]=( ... )` puts a list in one element; assign the list to the array, as in `name=( ... )`, or one word to the element",
+        ),
+        (
+            "x=(a) echo hi; echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: syntax error: line 1: array assignments `name=( ... )` and `name[index]=value` cannot come before a command; assign the array on its own line first",
+        ),
+        (
+            "a=(x | y); echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: syntax error: line 1: expected `)` to close the array list `a=( ... )`, found |; a list holds only words and `[subscript]=value` items",
+        ),
+        (
+            "x=$(jq -nc '[1]'); x[3]=y || echo handled; echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: x[3]: a JSON array has no holes; set an index up to 1, or append with `x+=(value)`",
+        ),
+        (
+            "o=$(jq -nc '{}'); o[0]=x; echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: o: cannot index a JSON object as an array",
+        ),
+        (
+            "a[1.5]=x; echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: a[1.5]: an array subscript must be a whole number",
+        ),
+        (
+            "a=(x); a[-3]=y || echo handled; echo next",
+            ExitCode::FAILURE,
+            "dekopon-shell: a[-3]: bad array subscript",
+        ),
+        (
+            "a[]=y || echo handled; echo next",
+            ExitCode::FAILURE,
+            "dekopon-shell: a[]: bad array subscript",
+        ),
+        (
+            "a[1<<2]=x || echo handled; echo after",
+            ExitCode::SYNTAX,
+            "dekopon-shell: a[1<<2]: bitwise operators are not supported; this arithmetic is numeric only, so use `jq` for bit manipulation",
+        ),
+    ] {
+        let outcome = run(script);
+        assert_eq!(
+            (outcome.exit_code, outcome.output.as_str()),
+            (code, expected),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn an_unset_array_refunds_its_bytes() {
+    let element = "x".repeat(32);
+    let twice = |between: &str| {
+        run_with(
+            &format!(
+                "build() {{ i=0; while [ $i -lt 600 ]; do a+=({element}); i=$((i+1)); done; }}; build; {between}; build; echo \"${{#a[@]}}\""
+            ),
+            Limits {
+                max_value_bytes: 48 * 1024,
+                ..Limits::default()
+            },
+        )
+    };
+    let outcome = twice("unset a");
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "600");
+    let kept = twice(":");
+    let refused =
+        ScriptOutcome::refused(dekopon_process::LimitExceeded::ValueBytes { maximum: 48 * 1024 });
+    assert_eq!(
+        (kept.exit_code, kept.output),
+        (refused.exit_code, refused.output)
+    );
+}
+
+#[test]
+fn indexed_array_iteration_preserves_spaces_and_empty_entries() {
+    assert_eq!(
+        output(
+            r#"a=("first result" old); a+=(""); a[1]=new; for v in "${a[@]}"; do echo "[$v]"; done"#
+        ),
+        "[first result]\n[new]\n[]"
+    );
+}
+
+#[test]
+fn background_jobs_edit_their_own_array_snapshots() {
+    let invoker = WithJobs::default();
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"a=("first result" old)
+edit() { a[1]+=child; a+=(""); printf '[%s]\n' "${a[@]}"; }
+edit &
+a+=(parent)
+printf '[%s]\n' "${a[@]}""#,
+        &invoker,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[1]\n[first result]\n[old]\n[parent]");
+    assert_eq!(
+        *invoker.jobs.outputs.lock(),
+        ["[first result]\n[oldchild]\n[]"]
+    );
 }

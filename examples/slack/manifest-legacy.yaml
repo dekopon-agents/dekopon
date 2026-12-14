@@ -18,7 +18,7 @@
 # - `app_mention` events (requires `app_mentions:read`), so channel routes fire only
 #   when the bot is explicitly addressed. Channel-history events also feed active follow invitations.
 # - `channels:read`, `groups:read`, `im:read`, `mpim:read` let the gateway look up a
-#   mention's conversation kind. If the lookup fails, an addressed message uses channel routing.
+#   mention's conversation kind. If the lookup fails, the gateway ignores the mention and logs a warning.
 # - `canvases:read`, so provider-slack's `slack.canvas.read` can read the one canvas pinned in its
 #   provider settings.
 # - `chat:write`, so the gateway can reply.
@@ -78,7 +78,6 @@ oauth_config:
       - files:read
       - files:write
       - groups:read
-      # `*:history` let `memory.recall: platform` read the thread or DM a cold window rebuilds from.
       - channels:history
       - groups:history
       - im:history

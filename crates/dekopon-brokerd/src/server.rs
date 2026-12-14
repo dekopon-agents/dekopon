@@ -31,7 +31,7 @@ use tokio::{
 use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-use crate::{Coordination, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
+use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
 
 #[derive(Clone, Debug)]
 pub struct MappedPeer {
@@ -232,6 +232,7 @@ impl BrokerServer {
                     handle(
                         stream,
                         &generation.ready.broker,
+                        &generation.ready.github_logins,
                         &generation.ready.identities,
                         frame,
                         Some(&coordination),
@@ -244,7 +245,15 @@ impl BrokerServer {
                 let identities = Arc::clone(identities);
                 tasks.spawn(async move {
                     let _permit = permit;
-                    handle(stream, &broker, &identities, frame, None).await
+                    handle(
+                        stream,
+                        &broker,
+                        &GithubLogins::new(),
+                        &identities,
+                        frame,
+                        None,
+                    )
+                    .await
                 });
             }
         }
@@ -429,6 +438,7 @@ fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
 async fn handle(
     stream: UnixStream,
     broker: &Broker,
+    github_logins: &GithubLogins,
     identities: &BTreeMap<u32, MappedPeer>,
     limits: FrameLimits,
     coordination: Option<&Coordination>,
@@ -524,21 +534,50 @@ async fn handle(
     let context = &peer.context;
     let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
     let response = match request.request {
-        BrokerRequest::Capabilities { attestation } => {
+        BrokerRequest::Capabilities {
+            attestation,
+            trace_parent,
+        } => {
             if !claim_is_valid(attestation.as_ref(), None) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
+            let span = trace_parent.map(|parent| {
+                let span = tracing::info_span!("broker.capabilities");
+                adopt_trace_parent(&span, parent);
+                span
+            });
+            let _entered = span.as_ref().map(tracing::Span::enter);
             match broker.session_surface(context, peer.attestor.as_ref(), attestation.as_ref()) {
                 Ok((capabilities, command_words, command_word_help, chat_memory)) => {
+                    if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
+                        tracing::info!(
+                            event = "broker_capabilities_listed",
+                            subject = %claim.subjects.name(),
+                            agent = %claim.agent,
+                            via = %context.principal(),
+                            "broker.capabilities.listed"
+                        );
+                    }
+                    let policy = attestation
+                        .as_ref()
+                        .map(|_| broker.chat_memory().continuity_policy())
+                        .unwrap_or_default();
+                    let principal = attestation
+                        .as_ref()
+                        .and_then(|claim| broker.display_principal(&claim.subjects));
+                    let login = principal
+                        .as_ref()
+                        .and_then(|id| github_logins.get(id))
+                        .cloned();
                     ResponseEnvelope::chat_capabilities(
                         capabilities,
                         command_words,
                         command_word_help,
                         chat_memory,
-                        attestation
-                            .as_ref()
-                            .and_then(|claim| broker.display_principal(&claim.subjects)),
+                        principal,
                     )
+                    .with_continuity_policy(policy)
+                    .with_github_login(login)
                     .with_space(broker.space_grants(
                         context,
                         peer.attestor.as_ref(),
@@ -1369,6 +1408,7 @@ mod generation_tests {
         let serve = Box::pin(handle(
             server,
             &active.ready.broker,
+            &active.ready.github_logins,
             &identities,
             limits,
             Some(coordination),
@@ -1404,6 +1444,7 @@ mod generation_tests {
         let serve = Box::pin(handle(
             server,
             &pinned.ready.broker,
+            &pinned.ready.github_logins,
             &pinned.ready.identities,
             limits,
             Some(coordination),
@@ -1452,6 +1493,7 @@ mod generation_tests {
         let serve = Box::pin(handle(
             server,
             &pinned.ready.broker,
+            &pinned.ready.github_logins,
             &pinned.ready.identities,
             limits,
             Some(coordination),
@@ -1508,6 +1550,7 @@ mod generation_tests {
             let serve = Box::pin(handle(
                 server,
                 &active.ready.broker,
+                &active.ready.github_logins,
                 &active.ready.identities,
                 limits,
                 None,

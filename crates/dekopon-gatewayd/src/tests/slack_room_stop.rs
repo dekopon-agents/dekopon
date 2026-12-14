@@ -26,7 +26,7 @@ async fn room_config(
     doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
+    doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
         "durable": {"path": directory.join("state").join("state.sqlite")}});
     if watch_jobs {
@@ -1012,9 +1012,10 @@ async fn slack_events(
         "/api/conversations.info?channel=g0123abc" => {
             json!({"ok": true, "channel": {"id": ROOM, "is_group": true, "is_private": true}})
         }
-        "/api/reactions.get" => json!({"ok": true, "type": "message", "channel": ROOM,
-            "message": {"user": BOT_USER, "ts": NEXT, "thread_ts": SECOND}}),
-        "/api/users.info" => json!({"ok": true, "user": {"id": BOB, "is_bot": false}}),
+        "/api/reactions.get?channel=g0123abc&timestamp=1700000000.000004" => {
+            json!({"ok": true, "type": "message", "channel": ROOM,
+            "message": {"user": BOT_USER, "ts": NEXT, "thread_ts": SECOND}})
+        }
         _ => standard(path, body),
     });
     let mut transport = crate::transport::slack::SlackTransport::new(
@@ -1113,7 +1114,7 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+    doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
         "durable": {"path": directory.path().join("state").join("state.sqlite")}});
     let config = resolved(directory.path(), &doc).await;
@@ -1179,9 +1180,9 @@ async fn a_private_root_carries_room_text_but_no_follow_and_a_redelivered_root_n
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": "any"});
-    doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
+    doc["routes"][0]["memory"] = json!({"mode": "persistent"});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+    doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
         "durable": {"path": directory.path().join("state").join("state.sqlite")}});
     let config = resolved(directory.path(), &doc).await;

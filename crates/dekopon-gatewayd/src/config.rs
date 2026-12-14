@@ -28,8 +28,8 @@ use thiserror::Error;
 
 pub(crate) mod memory;
 use memory::{
-    CaptureConfig, JournalRecall, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig,
-    SummariesConfig, resolve_knobs, resolve_settings,
+    CaptureConfig, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig, SummariesConfig,
+    resolve_knobs, resolve_settings,
 };
 pub use memory::{MemoryKnobs, MemorySettings, ResolvedSettings};
 
@@ -85,6 +85,7 @@ pub(crate) enum Steering {
     #[default]
     Abort,
     Boundary,
+    Queue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -326,6 +327,13 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn private_thread_models<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<AgentId, Vec<String>>, D::Error> {
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    serde_yaml::from_value(value).map_err(serde::de::Error::custom)
+}
+
 fn keep_alive_from(config: &KeepAliveConfig) -> KeepAlive {
     KeepAlive {
         at: config
@@ -358,6 +366,8 @@ pub struct GatewaydConfig {
     pub system_instructions: Option<String>,
     #[serde(default)]
     pub private_prompt_overrides: bool,
+    #[serde(default, deserialize_with = "private_thread_models")]
+    pub private_thread_models: BTreeMap<AgentId, Vec<String>>,
     #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
@@ -492,6 +502,8 @@ pub enum TransportConfig {
     Local {
         name: String,
         socket_path: PathBuf,
+        #[serde(default, deserialize_with = "null_as_default")]
+        allowed_subjects: BTreeSet<Subject>,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
     },
@@ -612,6 +624,7 @@ impl TransportConfig {
             Self::Local {
                 name: _,
                 socket_path: _,
+                allowed_subjects: _,
                 liveness: _,
             } => Vec::new(),
         }
@@ -650,6 +663,17 @@ impl TransportConfig {
     rename_all_fields = "camelCase"
 )]
 pub enum ModelConfig {
+    Bedrock {
+        #[serde(skip)]
+        ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
+        name: String,
+        region: String,
+        model: String,
+        api_key_env: Option<String>,
+        timeout_ms: u64,
+        #[serde(default)]
+        classes: Vec<String>,
+    },
     OpenaiCompatible {
         #[serde(skip)]
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
@@ -734,6 +758,7 @@ impl ModelConfig {
     pub(crate) fn ca_bundles(&self) -> &[dekopon_core::Redacted<String>] {
         match self {
             Self::OpenaiCompatible { ca_bundles, .. }
+            | Self::Bedrock { ca_bundles, .. }
             | Self::Openrouter { ca_bundles, .. }
             | Self::ChatgptSubscription { ca_bundles, .. }
             | Self::Anthropic { ca_bundles, .. } => ca_bundles,
@@ -743,6 +768,7 @@ impl ModelConfig {
     fn set_ca_bundles(&mut self, bundles: &Arc<[dekopon_core::Redacted<String>]>) {
         match self {
             Self::OpenaiCompatible { ca_bundles, .. }
+            | Self::Bedrock { ca_bundles, .. }
             | Self::Openrouter { ca_bundles, .. }
             | Self::ChatgptSubscription { ca_bundles, .. }
             | Self::Anthropic { ca_bundles, .. } => *ca_bundles = Arc::clone(bundles),
@@ -769,6 +795,7 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { name, .. }
             | Self::ChatgptSubscription { name, .. }
+            | Self::Bedrock { name, .. }
             | Self::Openrouter { name, .. }
             | Self::Anthropic { name, .. } => name,
         }
@@ -778,6 +805,7 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { model, .. }
             | Self::ChatgptSubscription { model, .. }
+            | Self::Bedrock { model, .. }
             | Self::Openrouter { model, .. }
             | Self::Anthropic { model, .. } => model,
         }
@@ -789,7 +817,18 @@ impl ModelConfig {
             Self::OpenaiCompatible { modalities, .. }
             | Self::ChatgptSubscription { modalities, .. }
             | Self::Openrouter { modalities, .. } => modalities.contains(&Modality::Image),
-            Self::Anthropic { .. } => false,
+            Self::Anthropic { .. } => true,
+            Self::Bedrock { .. } => false,
+        }
+    }
+
+    pub(crate) fn accepts_binary_documents(&self) -> bool {
+        match self {
+            Self::Bedrock { .. } => false,
+            Self::OpenaiCompatible { .. }
+            | Self::ChatgptSubscription { .. }
+            | Self::Openrouter { .. }
+            | Self::Anthropic { .. } => true,
         }
     }
 
@@ -798,17 +837,19 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { classes, .. }
             | Self::ChatgptSubscription { classes, .. }
+            | Self::Bedrock { classes, .. }
             | Self::Openrouter { classes, .. } => classes,
             Self::Anthropic { .. } => &[],
         }
     }
 
-    pub(crate) const fn timeout_ms(&self) -> Option<u64> {
+    pub(crate) const fn timeout_ms(&self) -> u64 {
         match self {
             Self::OpenaiCompatible { timeout_ms, .. }
             | Self::ChatgptSubscription { timeout_ms, .. }
-            | Self::Openrouter { timeout_ms, .. } => Some(*timeout_ms),
-            Self::Anthropic { .. } => None,
+            | Self::Bedrock { timeout_ms, .. }
+            | Self::Openrouter { timeout_ms, .. } => *timeout_ms,
+            Self::Anthropic { .. } => 300_000,
         }
     }
 }
@@ -915,7 +956,10 @@ pub enum MemoryLevel {
     rename_all_fields = "camelCase"
 )]
 pub enum MemoryConfig {
-    OneShot {},
+    OneShot {
+        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        retired_recall: Option<serde::de::IgnoredAny>,
+    },
     Persistent {
         #[serde(default, rename = "scope", deserialize_with = "refuse_scope")]
         _retired_scope: (),
@@ -927,8 +971,8 @@ pub enum MemoryConfig {
         max_turns: usize,
         #[serde(default)]
         max_bytes: Option<usize>,
-        #[serde(default)]
-        recall: Option<RecallSource>,
+        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        retired_recall: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         forget_after_ms: Option<u64>,
         #[serde(default)]
@@ -942,12 +986,10 @@ pub enum MemoryConfig {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub enum RecallSource {
-    None,
-    Journal,
-    Platform,
+fn retired_memory_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(Some)
 }
 
 impl Default for MemoryConfig {
@@ -958,7 +1000,7 @@ impl Default for MemoryConfig {
             idle_timeout_ms: default_idle_timeout_ms(),
             max_turns: default_conversation_max_turns(),
             max_bytes: None,
-            recall: None,
+            retired_recall: None,
             forget_after_ms: None,
             hot_turns: None,
             summaries: None,
@@ -997,6 +1039,8 @@ pub(crate) struct MessageTrigger {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
+    #[serde(default)]
+    pub(crate) wake_on_thumbs_up: bool,
     #[serde(default)]
     pub(crate) trigger: Option<MessageTriggerConfig>,
     #[serde(default, rename = "ambient", deserialize_with = "refuse_ambient")]
@@ -1097,7 +1141,6 @@ fn resolve_failover(
     index: usize,
     route: &RouteConfig,
     known_models: &BTreeSet<String>,
-    proxy_only: &BTreeSet<String>,
     problems: &mut Vec<ConfigProblem>,
 ) -> Option<RouteFailover> {
     let reported = problems.len();
@@ -1113,13 +1156,6 @@ fn resolve_failover(
         for (step, config) in configured.iter().enumerate() {
             if !known_models.contains(&config.model) {
                 problems.push(ConfigProblem::UnknownFailoverModel { route: index, step });
-            }
-            if proxy_only.contains(&config.model) {
-                problems.push(ConfigProblem::ProxyOnlyFailoverModel {
-                    route: index,
-                    step,
-                    model: config.model.clone(),
-                });
             }
             steps.push(config.model.clone());
         }
@@ -1164,7 +1200,6 @@ pub struct MemoryWindow {
     pub level: MemoryLevel,
     pub idle_timeout: Duration,
     pub limits: HistoryLimits,
-    pub recall: RecallSource,
     pub forget_after: Duration,
 }
 
@@ -1186,6 +1221,7 @@ impl MemoryPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
+    pub(crate) wake_on_thumbs_up: bool,
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
@@ -1194,6 +1230,7 @@ pub struct ResolvedRoute {
     pub agent: AgentId,
     pub model: Option<String>,
     pub failover: Option<RouteFailover>,
+    pub(crate) thread_models: Vec<String>,
     pub limits: RouteLimits,
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) steering: Steering,
@@ -1279,12 +1316,6 @@ pub struct ResolvedWakes {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct JournalConfig {
-    pub path: PathBuf,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AssetsConfig {
     #[serde(default)]
     pub path: Option<PathBuf>,
@@ -1312,8 +1343,8 @@ pub struct SessionsConfig {
     pub max_conversations: usize,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: usize,
-    #[serde(default)]
-    pub journal: Option<JournalConfig>,
+    #[serde(default, rename = "journal", deserialize_with = "retired_memory_key")]
+    retired_journal: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub assets: Option<AssetsConfig>,
     #[serde(default)]
@@ -1341,7 +1372,7 @@ impl Default for SessionsConfig {
             reply_on_busy: true,
             max_conversations: DEFAULT_MAX_CONVERSATIONS,
             max_jobs: DEFAULT_MAX_JOBS,
-            journal: None,
+            retired_journal: None,
             assets: None,
             memory: MemorySettings::default(),
             wakes: None,
@@ -1888,6 +1919,7 @@ impl GatewaySources {
             ("routes", "routes"),
             ("systemInstructions", "routes"),
             ("privatePromptOverrides", "routes"),
+            ("privateThreadModels", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -2060,7 +2092,7 @@ fn journal_projection_changes_reload_without_restarting_session_infrastructure()
 
 #[cfg(test)]
 #[test]
-fn the_private_prompt_switch_reloads_without_a_restart() {
+fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
     let snapshot = |yaml: &str| GatewaySources {
         config: SourceSnapshot(BTreeMap::from([(
             PathBuf::from("gateway.yaml"),
@@ -2072,7 +2104,13 @@ fn the_private_prompt_switch_reloads_without_a_restart() {
     let omitted = snapshot("systemInstructions: Shared.");
     let enabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: true");
     let disabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: false");
-    for (before, after) in [(&omitted, &enabled), (&enabled, &disabled)] {
+    let choices =
+        snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
+    for (before, after) in [
+        (&omitted, &enabled),
+        (&enabled, &disabled),
+        (&choices, &omitted),
+    ] {
         let changes = before.changes(after).unwrap();
         assert_eq!(changes.swap, ["routes"]);
         assert!(changes.restart_required.is_empty());
@@ -2620,7 +2658,6 @@ pub(crate) fn resolve(
 
 #[expect(
     clippy::too_many_lines,
-    clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
 )]
 fn resolve_with_service(
@@ -2796,11 +2833,22 @@ fn resolve_with_service(
             problems.push(ConfigProblem::DuplicateModel { name });
             continue;
         }
-        if model.timeout_ms() == Some(0) {
+        if model.timeout_ms() == 0 {
             problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
         }
+        if let ModelConfig::Bedrock { region, .. } = model
+            && !dekopon_model::bedrock::valid_region(region)
+        {
+            problems.push(ConfigProblem::InvalidBedrockRegion { name: name.clone() });
+        }
+        if let ModelConfig::Anthropic { model: id, .. }
+        | ModelConfig::Bedrock { model: id, .. }
+        | ModelConfig::Openrouter { model: id, .. } = model
+            && id.trim().is_empty()
+        {
+            problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
+        }
         if let ModelConfig::Openrouter {
-            model: id,
             generation,
             reasoning,
             routing,
@@ -2808,9 +2856,6 @@ fn resolve_with_service(
             ..
         } = model
         {
-            if id.trim().is_empty() {
-                problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
-            }
             let settings = dekopon_model::openrouter::settings::Settings {
                 generation: generation.clone(),
                 reasoning: reasoning.clone(),
@@ -2824,7 +2869,11 @@ fn resolve_with_service(
                 }
             }));
         }
-        if let ModelConfig::OpenaiCompatible {
+        if let ModelConfig::Bedrock {
+            api_key_env: Some(variable),
+            ..
+        }
+        | ModelConfig::OpenaiCompatible {
             api_key_env: Some(variable),
             ..
         }
@@ -2841,12 +2890,6 @@ fn resolve_with_service(
         }
     }
 
-    let proxy_only = config
-        .models
-        .iter()
-        .filter(|model| matches!(model, ModelConfig::Anthropic { .. }))
-        .map(|model| model.name().to_owned())
-        .collect::<BTreeSet<_>>();
     let mut metering_problems = Vec::new();
     let metering = crate::metering::resolve(
         config.metering,
@@ -2879,8 +2922,8 @@ fn resolve_with_service(
         .transpose()
     {
         Ok(resolved) => resolved,
-        Err(error) => {
-            problems.push(ConfigProblem::ControlApi(error));
+        Err(errors) => {
+            problems.extend(errors.into_iter().map(ConfigProblem::ControlApi));
             None
         }
     };
@@ -2893,7 +2936,33 @@ fn resolve_with_service(
         .iter()
         .map(|route| route.agent.clone())
         .collect();
+    if config.sessions.retired_journal.is_some() {
+        problems.push(ConfigProblem::RetiredJournal);
+    }
+    let stored = config.sessions.memory.path.is_some();
     let memory_settings = resolve_settings(&config.sessions.memory, &agent_ids);
+    for (agent, names) in &config.private_thread_models {
+        if !agent_ids.contains(agent) {
+            problems.push(ConfigProblem::UnknownThreadModelAgent {
+                agent: agent.clone(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for model in names {
+            if !seen.insert(model) {
+                problems.push(ConfigProblem::DuplicateThreadModel {
+                    agent: agent.clone(),
+                    model: model.clone(),
+                });
+            }
+            if !model_names.contains(model) {
+                problems.push(ConfigProblem::UnknownThreadModel {
+                    agent: agent.clone(),
+                    model: model.clone(),
+                });
+            }
+        }
+    }
     if let Err(problem) = &memory_settings {
         problems.push(ConfigProblem::MemoryPolicy {
             route: None,
@@ -2955,32 +3024,45 @@ fn resolve_with_service(
                 indicators.insert(kind, Arc::new(resolved));
             }
         }
+        let slack = transport_kinds.get(&route.transport) == Some(&ChatTransportKind::Slack);
+        if route.wake_on_thumbs_up && !slack {
+            problems.push(ConfigProblem::UnsupportedReactionWake { route: index });
+        }
         let trigger = route.trigger.take().and_then(|trigger| {
-            let slack = transports.iter().any(|transport| {
-                matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
-            });
             if !slack
                 || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
                     if kinds.as_slice() == [RouteKind::Channel])
             {
                 problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
-            match regex::RegexBuilder::new(&trigger.pattern).size_limit(256 * 1024).build() {
+            match regex::RegexBuilder::new(&trigger.pattern)
+                .size_limit(256 * 1024)
+                .build()
+            {
                 Ok(pattern) if !trigger.pattern.trim().is_empty() && !pattern.is_match("") => {
-                    Some(MessageTrigger { pattern, instructions: trigger.instructions })
+                    Some(MessageTrigger {
+                        pattern,
+                        instructions: trigger.instructions,
+                    })
                 }
                 Ok(_) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: "pattern must not match empty text".to_owned() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: "pattern must not match empty text".to_owned(),
+                    });
                     None
                 }
                 Err(error) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: error.to_string() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: error.to_string(),
+                    });
                     None
                 }
             }
         });
         // This is a transport precondition, not agent authorization.
-        let follow = config.sessions.journal.is_some() && transports.iter().any(|transport| {
+        let follow = stored && transports.iter().any(|transport| {
             matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
                 || matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport)
         });
@@ -3021,14 +3103,7 @@ fn resolve_with_service(
         {
             problems.push(ConfigProblem::UnknownRouteModel { route: index });
         }
-        if let Some(model) = &route.model
-            && proxy_only.contains(model)
-        {
-            problems.push(ConfigProblem::ProxyOnlyRouteModel {
-                model: model.clone(),
-            });
-        }
-        let failover = resolve_failover(index, &route, &model_names, &proxy_only, &mut problems);
+        let failover = resolve_failover(index, &route, &model_names, &mut problems);
         let model = route.model.clone().or_else(|| {
             route
                 .failover
@@ -3081,32 +3156,32 @@ fn resolve_with_service(
         }
         let agent_memory = config.sessions.memory.agents.get(&route.agent);
         let mut memory_knobs = None;
+        let (MemoryConfig::OneShot { retired_recall }
+        | MemoryConfig::Persistent { retired_recall, .. }) = &route.memory;
+        if retired_recall.is_some() {
+            problems.push(ConfigProblem::RetiredRecall { route: index });
+        }
         let memory = match route.memory {
-            MemoryConfig::OneShot {} => MemoryPolicy::OneShot,
+            MemoryConfig::OneShot { .. } => MemoryPolicy::OneShot,
             MemoryConfig::Persistent {
                 _retired_scope: (),
                 level,
                 idle_timeout_ms,
                 max_turns,
                 max_bytes,
-                recall,
+                retired_recall: _,
                 forget_after_ms,
                 hot_turns,
                 summaries,
                 capture,
                 selection,
             } => {
-                let journaled = config.sessions.journal.is_some();
-                let recall = recall.unwrap_or(if journaled {
-                    RecallSource::Journal
+                let max_bytes = max_bytes.unwrap_or(if stored {
+                    memory::STORED_MEMORY_MAX_BYTES
                 } else {
-                    RecallSource::None
+                    DEFAULT_CONVERSATION_MAX_BYTES
                 });
-                let max_bytes = max_bytes.unwrap_or(match recall {
-                    RecallSource::Journal => memory::JOURNAL_RECALL_MAX_BYTES,
-                    RecallSource::None | RecallSource::Platform => DEFAULT_CONVERSATION_MAX_BYTES,
-                });
-                if journaled && max_turns > 0 {
+                if stored && max_turns > 0 {
                     match resolve_knobs(&KnobInputs {
                         journal_projection: config.sessions.memory.journal_projection,
                         route: &KnobOverrides {
@@ -3117,12 +3192,7 @@ fn resolve_with_service(
                         },
                         agent: agent_memory,
                         max_turns,
-                        journal_recall: match recall {
-                            RecallSource::Journal => JournalRecall::Replays,
-                            RecallSource::None | RecallSource::Platform => JournalRecall::Never,
-                        },
                         models: &model_names,
-                        proxy_only: &proxy_only,
                     }) {
                         Ok(knobs) => {
                             if let Some(summaries) = &knobs.summaries {
@@ -3160,27 +3230,8 @@ fn resolve_with_service(
                         agent: route.agent.to_string(),
                     });
                 }
-                match recall {
-                    RecallSource::Journal if !journaled => {
-                        problems.push(ConfigProblem::JournalRecallWithoutJournal { route: index });
-                    }
-                    RecallSource::Platform => {
-                        if let Some(kind) = transport_kinds.get(&route.transport)
-                            && !matches!(
-                                kind,
-                                ChatTransportKind::Slack | ChatTransportKind::Discord
-                            )
-                        {
-                            problems.push(ConfigProblem::PlatformRecallUnsupported {
-                                route: index,
-                                kind: *kind,
-                            });
-                        }
-                    }
-                    RecallSource::None if forget_after_ms.is_some() => {
-                        problems.push(ConfigProblem::ForgetAfterWithoutRecall { route: index });
-                    }
-                    RecallSource::None | RecallSource::Journal => {}
+                if !stored && forget_after_ms.is_some() {
+                    problems.push(ConfigProblem::ForgetAfterWithoutStorage { route: index });
                 }
                 MemoryPolicy::Persistent(MemoryWindow {
                     level,
@@ -3189,13 +3240,21 @@ fn resolve_with_service(
                         max_turns,
                         max_bytes,
                     },
-                    recall,
                     forget_after: forget_after_ms
                         .map_or(DEFAULT_FORGET_AFTER, Duration::from_millis),
                 })
             }
         };
+        let thread_models = config.private_thread_models.get(&route.agent)
+            .filter(|_| conversation.kind.contains(ConversationKind::DirectMessage)
+                && transports.iter().any(|transport| matches!(transport,
+                    TransportConfig::SlackSocketMode { name, experience: SlackExperience::Agent, .. }
+                    if name == &route.transport)))
+            .cloned()
+            .unwrap_or_default();
         routes.push(ResolvedRoute {
+            thread_models,
+            wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
             conversation,
@@ -3275,31 +3334,20 @@ fn resolve_with_service(
             path: resolve_path(durable.path.clone()),
             sync: durable.sync,
         });
-    let journal = config
-        .sessions
-        .journal
-        .as_ref()
-        .map(|journal| ResolvedJournal {
-            dir: resolve_path(journal.path.clone()),
-            seal_retention: routes
-                .iter()
-                .filter_map(|route| route.memory.window().map(|window| window.forget_after))
-                .max()
-                .unwrap_or(DEFAULT_FORGET_AFTER),
-            retention: routes
-                .iter()
-                .filter_map(|route| match route.memory {
-                    MemoryPolicy::Persistent(window) if window.recall == RecallSource::Journal => {
-                        Some(window.forget_after)
-                    }
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(DEFAULT_FORGET_AFTER)
-                .max(Duration::from_millis(
-                    config.sessions.memory.retention.max_age_ms.get(),
-                )),
-        });
+    let journal = config.sessions.memory.path.as_ref().map(|path| {
+        let seal_retention = routes
+            .iter()
+            .filter_map(|route| route.memory.window().map(|window| window.forget_after))
+            .max()
+            .unwrap_or(DEFAULT_FORGET_AFTER);
+        ResolvedJournal {
+            dir: resolve_path(path.clone()),
+            seal_retention,
+            retention: seal_retention.max(Duration::from_millis(
+                config.sessions.memory.retention.max_age_ms.get(),
+            )),
+        }
+    });
     let assets = resolve_assets(&config.sessions, &resolve_path, &mut problems);
     let shutdown_grace = match config.shutdown_grace_ms {
         Some(0) => {
@@ -3472,14 +3520,6 @@ fn resolve_liveness(
             reason,
         })
     };
-    if matches!(transport, TransportConfig::WhatsappCloudApi { .. })
-        && settings.working != WorkingReaction::Off
-    {
-        unsupported(
-            "reaction.working",
-            "WhatsApp cannot clear a working reaction",
-        );
-    }
     if settings.mode == LivenessMode::Native {
         if settings.status_text
             && !matches!(
@@ -3710,7 +3750,7 @@ fn resolve_assets(
     resolve_path: &impl Fn(PathBuf) -> PathBuf,
     problems: &mut Vec<ConfigProblem>,
 ) -> Option<PathBuf> {
-    let assets = match (&sessions.journal, &sessions.assets) {
+    let assets = match (&sessions.memory.path, &sessions.assets) {
         (Some(_), None) => {
             problems.push(ConfigProblem::AssetsRequired);
             return None;
@@ -3737,8 +3777,8 @@ fn resolve_assets(
             return None;
         }
     };
-    if let Some(journal) = &sessions.journal {
-        match resolve_directory(&resolve_path(journal.path.clone())) {
+    if let Some(journal) = &sessions.memory.path {
+        match resolve_directory(&resolve_path(journal.clone())) {
             Ok(journal) => {
                 if dir == journal {
                     problems.push(ConfigProblem::AssetsPathEqualsJournal);
@@ -3798,19 +3838,19 @@ pub enum ConfigProblem {
     ModelCaBundleSize,
     #[error("extraCABundles requires nonempty PEM certificate bundles")]
     ModelCaBundlePem,
-    #[error("sessions.assets.path is required with sessions.journal")]
+    #[error("sessions.assets.path is required with sessions.memory.path")]
     AssetsRequired,
-    #[error("sessions.assets requires sessions.journal")]
+    #[error("sessions.assets requires sessions.memory.path")]
     AssetsWithoutJournal,
     #[error("sessions.assets.path must be a nonempty path")]
     AssetsPathRequired,
     #[error("sessions.assets.path could not resolve ({kind:?})")]
     AssetsPathUnresolved { kind: io::ErrorKind },
-    #[error("sessions.assets.path equals the journal directory")]
+    #[error("sessions.assets.path equals sessions.memory.path")]
     AssetsPathEqualsJournal,
-    #[error("sessions.assets.path is inside the journal directory")]
+    #[error("sessions.assets.path is inside sessions.memory.path")]
     AssetsPathInsideJournal,
-    #[error("sessions.assets.path contains the journal directory")]
+    #[error("sessions.assets.path contains sessions.memory.path")]
     AssetsPathContainsJournal,
     #[error("memory policy for route {route:?}: {problem}")]
     MemoryPolicy {
@@ -3825,6 +3865,8 @@ pub enum ConfigProblem {
     ControlApi(#[from] crate::control::ConfigError),
     #[error("model {name:?} requires a nonempty model identifier")]
     EmptyModelId { name: String },
+    #[error("model {name:?} requires a valid Bedrock region")]
+    InvalidBedrockRegion { name: String },
     #[error("model {name:?}: {problem}")]
     OpenRouterSetting {
         name: String,
@@ -3873,6 +3915,8 @@ pub enum ConfigProblem {
         "routes[{route}]: trigger requires a Slack route with `kind: [channel]`, whose top-level posts it fires on"
     )]
     UnsupportedMessageTriggerRoute { route: usize },
+    #[error("routes[{route}]: wakeOnThumbsUp requires a Slack route")]
+    UnsupportedReactionWake { route: usize },
     #[error("routes[{route}]: invalid trigger.match: {reason}")]
     InvalidMessageTrigger { route: usize, reason: String },
     #[error(
@@ -3928,24 +3972,18 @@ pub enum ConfigProblem {
     UnknownRouteTransport { route: usize },
     #[error("routes[{route}] names an unknown model")]
     UnknownRouteModel { route: usize },
-    #[error(
-        "route names model {model:?}, whose kind anthropic is served only through the guest model proxy"
-    )]
-    ProxyOnlyRouteModel { model: String },
+    #[error("privateThreadModels names unrouted agent {agent}")]
+    UnknownThreadModelAgent { agent: AgentId },
+    #[error("privateThreadModels.{agent} repeats model {model:?}")]
+    DuplicateThreadModel { agent: AgentId, model: String },
+    #[error("privateThreadModels.{agent} names unknown model {model:?}")]
+    UnknownThreadModel { agent: AgentId, model: String },
     #[error("routes[{route}] sets both model and failover; failover's first step is the model")]
     FailoverWithModel { route: usize },
     #[error("routes[{route}].failover must name at least one step")]
     EmptyFailover { route: usize },
     #[error("routes[{route}].failover[{step}] names an unknown model")]
     UnknownFailoverModel { route: usize, step: usize },
-    #[error(
-        "routes[{route}].failover[{step}] names model {model:?}, whose kind anthropic is served only through the guest model proxy"
-    )]
-    ProxyOnlyFailoverModel {
-        route: usize,
-        step: usize,
-        model: String,
-    },
     #[error("routes[{route}] has more than one failover step and no failoverSticky")]
     MissingFailoverSticky { route: usize },
     #[error(
@@ -4017,19 +4055,16 @@ pub enum ConfigProblem {
         "sessions.wakes.maxPerSubject, minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
-    #[error("routes[{route}]: `memory.recall: journal` needs `sessions.journal`")]
-    JournalRecallWithoutJournal { route: usize },
     #[error(
-        "routes[{route}]: `memory.recall: platform` needs a chat service with a history API; {kind} has none, so use `journal`"
+        "sessions.journal was removed. Move sessions.journal.path to sessions.memory.path and keep the same directory"
     )]
-    PlatformRecallUnsupported {
-        route: usize,
-        kind: ChatTransportKind,
-    },
+    RetiredJournal,
     #[error(
-        "routes[{route}]: `memory.forgetAfterMs` bounds recall, and this route recalls nothing; set `recall` or remove it"
+        "routes[{route}].memory.recall was removed. Omit recall for persistent memory or use memory.mode: oneShot to remember nothing"
     )]
-    ForgetAfterWithoutRecall { route: usize },
+    RetiredRecall { route: usize },
+    #[error("routes[{route}].memory.forgetAfterMs requires sessions.memory.path")]
+    ForgetAfterWithoutStorage { route: usize },
     #[error(
         "an environment variable name is not valid; transports and models name variables, never secrets"
     )]
@@ -4531,9 +4566,9 @@ routes:
     fn durable_assets_require_a_journal_and_a_separate_resolvable_path() {
         use super::ConfigProblem;
         for (sessions, expected) in [
-            ("journal: {path: journal}", ConfigProblem::AssetsRequired),
+            ("memory: {path: journal}", ConfigProblem::AssetsRequired),
             (
-                "journal: {path: journal}, assets: null",
+                "memory: {path: journal}, assets: null",
                 ConfigProblem::AssetsRequired,
             ),
             (
@@ -4541,27 +4576,27 @@ routes:
                 ConfigProblem::AssetsWithoutJournal,
             ),
             (
-                "journal: {path: journal}, assets: {}",
+                "memory: {path: journal}, assets: {}",
                 ConfigProblem::AssetsPathRequired,
             ),
             (
-                "journal: {path: journal}, assets: {path: ''}",
+                "memory: {path: journal}, assets: {path: ''}",
                 ConfigProblem::AssetsPathRequired,
             ),
             (
-                "journal: {path: journal}, assets: {path: journal}",
+                "memory: {path: journal}, assets: {path: journal}",
                 ConfigProblem::AssetsPathEqualsJournal,
             ),
             (
-                "journal: {path: journal}, assets: {path: journal/assets}",
+                "memory: {path: journal}, assets: {path: journal/assets}",
                 ConfigProblem::AssetsPathInsideJournal,
             ),
             (
-                "journal: {path: journal/records}, assets: {path: journal}",
+                "memory: {path: journal/records}, assets: {path: journal}",
                 ConfigProblem::AssetsPathContainsJournal,
             ),
             (
-                "journal: {path: journal}, assets: {path: /dev/null/assets}",
+                "memory: {path: journal}, assets: {path: /dev/null/assets}",
                 ConfigProblem::AssetsPathUnresolved {
                     kind: std::io::ErrorKind::NotADirectory,
                 },
@@ -4583,7 +4618,7 @@ routes:
             );
         }
         let config = resolved(&format!(
-            "{TAIL}\nsessions: {{journal: {{path: journal}}, assets: {{path: assets}}}}\n"
+            "{TAIL}\nsessions: {{memory: {{path: journal}}, assets: {{path: assets}}}}\n"
         ))
         .unwrap();
         assert_eq!(
@@ -5139,7 +5174,7 @@ routes:
 
     #[test]
     fn follow_transport_support_is_derived_and_obsolete_key_is_refused() {
-        let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
+        let journal = "sessions:\n  memory: { path: journal }\n  assets: { path: assets }\n";
         let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
         let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel] }\n    agent: reviewer\n";
         assert!(
@@ -5232,12 +5267,15 @@ routes:
     }
 
     #[test]
-    fn whatsapp_working_refuses_both_on_and_auto_even_when_typing_exists() {
-        for working in ["on", "auto"] {
-            let error = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).unwrap_err();
-            assert!(
-                matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "reaction.working", .. })))
-            );
+    fn whatsapp_routes_can_add_a_working_reaction_or_use_it_as_a_fallback() {
+        use super::WorkingReaction;
+        use dekopon_broker_protocol::ConversationKind;
+
+        for (working, expected) in [("on", WorkingReaction::On), ("auto", WorkingReaction::Auto)] {
+            let config = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).expect("WhatsApp supports working reactions");
+            let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
+            assert_eq!(settings.working, expected);
+            assert_eq!(settings.seen, SeenReaction::Off);
         }
     }
 
@@ -5444,6 +5482,35 @@ routes:
     }
 
     #[test]
+    fn bedrock_collects_invalid_region_model_timeout_and_credential_reference() {
+        use super::ConfigProblem;
+        let document = router_document("bedrock", "    region: 'bad/region'\n")
+            .replace("any/model", "''")
+            .replace("1000", "0")
+            .replace("OPENROUTER_API_KEY", "bad key");
+        let error = resolve(
+            super::decode(document.as_bytes()).unwrap(),
+            PathBuf::from("/tmp/gateway.yaml"),
+            &BrokerSocketDiscovery::new(None, None, Some(PathBuf::from("/run/user/501")), None),
+            501,
+            LoadMode::Boot,
+        )
+        .unwrap_err();
+        let ConfigError::Invalid { problems, .. } = error else {
+            panic!("expected semantic problems");
+        };
+        assert!(matches!(
+            problems.as_slice(),
+            [
+                ConfigProblem::InvalidModelTimeout { .. },
+                ConfigProblem::InvalidBedrockRegion { .. },
+                ConfigProblem::EmptyModelId { .. },
+                ConfigProblem::InvalidEnvironmentName,
+            ]
+        ));
+    }
+
+    #[test]
     fn openrouter_defaults_and_every_authored_block_decode_without_new_legacy_keys() {
         let default = super::decode(router_document("openrouter", "").as_bytes()).unwrap();
         assert!(
@@ -5537,6 +5604,7 @@ routes:
             Some(
                 ModelConfig::OpenaiCompatible { .. }
                 | ModelConfig::ChatgptSubscription { .. }
+                | ModelConfig::Bedrock { .. }
                 | ModelConfig::Anthropic { .. },
             )
             | None => panic!("the fixture resolves one openrouter model"),
@@ -5676,6 +5744,7 @@ routes:
                 ModelConfig::OpenaiCompatible { stream, .. } => Some(*stream),
                 ModelConfig::ChatgptSubscription { .. }
                 | ModelConfig::Openrouter { .. }
+                | ModelConfig::Bedrock { .. }
                 | ModelConfig::Anthropic { .. } => None,
             })
             .collect();
@@ -5787,7 +5856,7 @@ routes:
     }
 
     const FAILOVER_MODELS: &str = "\x20 - {name: sol, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
-         \x20 - {name: proxied, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
+         \x20 - {name: direct, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
          transports:\n\
          \x20 - name: dev\n\
          \x20   kind: local\n\
@@ -5808,6 +5877,35 @@ routes:
             Err(ConfigError::Invalid { problems, .. }) => problems,
             other => panic!("semantic refusals expected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn private_thread_models_refuse_duplicate_agent_keys() {
+        let document = format!(
+            "{PREAMBLE}{}privateThreadModels: {{reviewer: [m], reviewer: [sol]}}",
+            failover_document(&["model: m"])
+        );
+        assert!(matches!(
+            super::decode(document.as_bytes()),
+            Err(ConfigError::Decode { .. })
+        ));
+    }
+
+    #[test]
+    fn private_thread_models_report_all_invalid_agents_and_choices() {
+        use super::ConfigProblem;
+        let mut document = failover_document(&["model: m"]);
+        document.push_str(
+            "privateThreadModels: {reviewer: [sol, sol, unknown, direct], writer: [m]}\n",
+        );
+        let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
+            panic!("expected invalid thread models");
+        };
+        assert!(matches!(problems.as_slice(), [
+            ConfigProblem::DuplicateThreadModel {model: duplicate, ..},
+            ConfigProblem::UnknownThreadModel {model: missing, ..},
+            ConfigProblem::UnknownThreadModelAgent {agent},
+        ] if duplicate == "sol" && missing == "unknown" && agent.as_str() == "writer"));
     }
 
     #[test]
@@ -5883,15 +5981,6 @@ routes:
     }
 
     #[test]
-    fn a_proxy_only_failover_step_is_refused() {
-        assert!(matches!(
-            failover_problems(&["failover: [{model: m}, {model: proxied}]\nfailoverSticky: conversation"])
-            .as_slice(),
-            [super::ConfigProblem::ProxyOnlyFailoverModel { route: 0, step: 1, model }] if model == "proxied"
-        ));
-    }
-
-    #[test]
     fn model_retries_are_not_configurable_on_the_route() {
         for keys in [
             "failover: [{model: m, attempts: 2}]",
@@ -5934,7 +6023,7 @@ routes:
     fn every_failover_refusal_is_reported_together() {
         use super::ConfigProblem;
         let problems = failover_problems(&[
-            "model: m\nfailover: [{model: ghost}, {model: proxied}]",
+            "model: m\nfailover: [{model: ghost}, {model: direct}]",
             "failover: []",
             "failoverSticky: conversation",
             "failover: [{model: m}]\nfailoverSticky: {idleTimeoutMs: 0}",
@@ -5945,11 +6034,6 @@ routes:
                 [
                     ConfigProblem::FailoverWithModel { route: 0 },
                     ConfigProblem::UnknownFailoverModel { route: 0, step: 0 },
-                    ConfigProblem::ProxyOnlyFailoverModel {
-                        route: 0,
-                        step: 1,
-                        ..
-                    },
                     ConfigProblem::MissingFailoverSticky { route: 0 },
                     ConfigProblem::EmptyFailover { route: 1 },
                     ConfigProblem::FailoverStickyWithoutFailover { route: 2 },
@@ -5986,7 +6070,7 @@ routes:
     #[test]
     fn route_summaries_check_images_against_failover_step_one() {
         let problems = resolved(&format!(
-            "{}sessions: {{journal: {{path: journal}}, assets: {{path: assets}}}}\n",
+            "{}sessions: {{memory: {{path: journal}}, assets: {{path: assets}}}}\n",
             failover_document(&[
                 "failover: [{model: m}]\nmemory: {mode: persistent, summaries: {attachments: {images: summarize}}}"
             ])

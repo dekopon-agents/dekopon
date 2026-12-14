@@ -1,0 +1,8 @@
+apiVersion: dekopon.dev/provider-set/v1alpha1
+providers:
+  - source: ghcr.io/dekopon-agents/provider-ripgrep@sha256:6c01093407f48f003bf62f4fb76542e17d5212e0e4233d97653a4316c9b5916f
+  - source: ghcr.io/dekopon-agents/provider-turso-sql@sha256:3255b4c4cac4359af324685b9238476b7b87512b1d5b62763785776393fdaba5
+  - source: ghcr.io/dekopon-agents/provider-gh@sha256:74857a6a6d5921de83e27cf7351899f88def1989c8de5415cc0444ff3ed7bafb
+  - source: ghcr.io/dekopon-agents/provider-python@sha256:e970b7a20ad2d322bcd1311ae30aecd86e7e66dc721d4f1d43d6da49bc819e3b
+  - source: ghcr.io/dekopon-agents/provider-exa-search@sha256:bd7b8a4867783ec1fbee952b5c1e4717b44f0af4aa5f93d8453a7766bf7ca4a2
+  - source: ghcr.io/dekopon-agents/provider-slack@sha256:11a9e4ff6ab10e5307d3b8b0bf148eee15b11ccd3c41d33999cf5f0f17a43264

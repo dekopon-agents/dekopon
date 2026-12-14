@@ -157,6 +157,7 @@ impl ChatTransport for FauxlackTransport {
                     native_group: None,
                     constituents: Vec::new(),
                     folded: Vec::new(),
+                    tracking: Default::default(),
                 })));
             }
         })
@@ -344,8 +345,9 @@ impl AssetFetcher for Driver {
         Box::pin(async move {
             let file = file.ok_or(TransportError::Response)?;
             if file.bytes.len() as u64 > max_bytes {
-                return Err(TransportError::Service {
-                    code: "asset-too-large".into(),
+                return Err(TransportError::AssetTooLarge {
+                    size: file.bytes.len() as u64,
+                    limit: max_bytes,
                 });
             }
             Ok(file.bytes)

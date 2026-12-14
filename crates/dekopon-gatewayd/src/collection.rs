@@ -427,6 +427,7 @@ pub(crate) mod tests {
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking: Default::default(),
         }
     }
     #[tokio::test(start_paused = true)]

@@ -1,16 +1,12 @@
 use axum::{Router, http::header::AUTHORIZATION};
-use dekopon_broker_protocol::gateway_control::{SETTINGS_PATH, Signer, Verifier};
+use dekopon_broker_protocol::gateway_control::{ConfirmedKey, SETTINGS_PATH};
 use dekopon_core::Redacted;
-use ring::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
-};
 use serde_json::Value;
 
 use crate::{
     control::{
         router,
-        tests::{ISSUER, routes, routes_with_authored_prompt, scope},
+        tests::{AUDIENCE, routes, routes_with_authored_prompt, scope, signing_fixture},
     },
     store::{DurableSettings, LegacyInputs, SyncMode},
 };
@@ -19,11 +15,11 @@ use super::*;
 
 const SET_DETAILED: &[u8] = br#"{"set":{"progressDetail":"detailed"}}"#;
 
-fn signed(signer: &Signer, operation: &str, scope: Scope, body: Option<&[u8]>) -> Redacted {
+fn signed(signer: &ConfirmedKey, operation: &str, scope: Scope, body: Option<&[u8]>) -> Redacted {
     let now = clock().unwrap().as_secs();
     let hash = body.map(|bytes| Sha256::digest(bytes).into());
     signer
-        .sign_http(operation, scope, now, now + 15, hash)
+        .sign_http(AUDIENCE, operation, &scope, now..now + 15, hash)
         .unwrap()
 }
 
@@ -66,23 +62,15 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     )
     .unwrap();
     let store = acquired.store;
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let audience = "https://gateway.example";
-    let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), audience.to_owned()).unwrap();
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
     let router = router(
         routes().await,
-        Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
+        verifier,
         Some(Arc::clone(&store)),
         crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
-    owner.transport_kind = Some(ChatTransportKind::Slack);
+    owner.transport_kind = ChatTransportKind::Slack;
     owner.conversation.container = Some("t0123abc".to_owned());
     let read = signed(&signer, SETTINGS_READ_OPERATION, owner.clone(), None);
     let before =
@@ -97,7 +85,20 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
         .unwrap();
     assert_eq!(count, 0);
 
+    let preview =
+        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens"]}}"#;
+    let proposed = json(patch(&router, &signer, &owner, preview).await).await;
+    assert_eq!(
+        proposed["effective"]["footerPreview"],
+        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens"
+    );
+    assert_eq!(
+        before["effective"]["footerPreview"],
+        "model-a · 2 steps · 10 s"
+    );
+    assert!(before["schema"]["properties"]["footer"]["description"].is_string());
     assert_refuses_invalid_requests(&router, &owner, &signer).await;
+    assert_refuses_unlisted_models(&router, &owner, &signer).await;
     assert!(
         store
             .settings(&owner.principal, &owner.agent)
@@ -159,7 +160,32 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     assert!(after["overrides"].as_object().unwrap().is_empty());
 }
 
-async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer: &Signer) {
+async fn assert_refuses_unlisted_models(router: &Router, classic: &Scope, signer: &ConfirmedKey) {
+    let mut threaded = classic.clone();
+    threaded.conversation.thread = Some("1700000000.000001".to_owned());
+    let mut disabled = threaded.clone();
+    disabled.agent = "writer".parse().unwrap();
+    disabled.conversation.id = "second".to_owned();
+    let alternate = br#"{"set":{"threadModel":"second-model"}}"#.as_slice();
+    let unlisted = br#"{"set":{"threadModel":"local-qwen","progressDetail":"off"}}"#.as_slice();
+    for (scope, body) in [
+        (classic, alternate),
+        (&disabled, alternate),
+        (&threaded, unlisted),
+    ] {
+        assert_eq!(
+            patch(router, signer, scope, body).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let conflict = br#"{"set":{"threadModel":"second-model"},"reset":["threadModel"]}"#;
+    assert_eq!(
+        patch(router, signer, &threaded, conflict).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer: &ConfirmedKey) {
     let changed = br#"{"set":{"progressDetail":"plain"}}"#;
     let duplicates = br#"{"set":{"progressDetail":"plain"},"set":{}}"#;
     let unknown = br#"{"owner":"bob"}"#;
@@ -208,7 +234,7 @@ async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer:
         Some(SET_DETAILED),
     );
     let mut synthetic = owner.clone();
-    synthetic.transport_kind = Some(ChatTransportKind::Local);
+    synthetic.transport_kind = ChatTransportKind::Local;
     let synthetic_patch = signed(
         signer,
         SETTINGS_PATCH_OPERATION,
@@ -323,23 +349,15 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     )
     .unwrap()
     .store;
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let audience = "https://gateway.example";
-    let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), audience.to_owned()).unwrap();
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
     let router = router(
         routes_with_authored_prompt(AUTHORED, true).await,
-        Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
+        verifier,
         Some(Arc::clone(&store)),
         crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
-    owner.transport_kind = Some(ChatTransportKind::Slack);
+    owner.transport_kind = ChatTransportKind::Slack;
     owner.conversation.container = Some("t0123abc".to_owned());
     let saved = serde_json::from_value(serde_json::json!({"set": {"promptInstructions": PRIVATE}}));
     store
@@ -395,7 +413,12 @@ fn saved_row(store: &DurableStore) -> rusqlite::types::Value {
         .unwrap()
 }
 
-async fn patch(router: &Router, signer: &Signer, owner: &Scope, body: &'static [u8]) -> Response {
+async fn patch(
+    router: &Router,
+    signer: &ConfirmedKey,
+    owner: &Scope,
+    body: &'static [u8],
+) -> Response {
     let token = signed(signer, SETTINGS_PATCH_OPERATION, owner.clone(), Some(body));
     send(
         router,
@@ -421,15 +444,7 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
     )
     .unwrap()
     .store;
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let audience = "https://gateway.example";
-    let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), audience.to_owned()).unwrap();
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
     let generation = routes_with_authored_prompt(AUTHORED, false).await;
     let enabled = Arc::clone(
         &routes_with_authored_prompt(AUTHORED, true)
@@ -439,12 +454,12 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
     );
     let router = router(
         generation.clone(),
-        Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
+        verifier,
         Some(Arc::clone(&store)),
         crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
-    owner.transport_kind = Some(ChatTransportKind::Slack);
+    owner.transport_kind = ChatTransportKind::Slack;
     owner.conversation.container = Some("t0123abc".to_owned());
     let saved = serde_json::json!({"set": {"promptInstructions": PRIVATE}});
     store

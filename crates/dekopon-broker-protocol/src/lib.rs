@@ -17,7 +17,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use dekopon_capability::{ConversationLevel, InvocationOutcome, InvocationResult};
+pub use dekopon_capability::{
+    ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult,
+};
 pub use dekopon_core::ProviderFailureDetail;
 
 mod conversation;
@@ -44,7 +46,7 @@ use conversation::{
 };
 use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, ProviderId,
-    SecretUseProposal, TraceId, TraceIdError, TransportId,
+    SecretUseProposal, TraceId, TraceIdError, TransportId, github::GithubLogin,
 };
 use dekopon_provider_sdk::ProviderCapability;
 pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
@@ -781,13 +783,20 @@ pub struct ChatMemorySurface {
     pub prompt_note: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionParticipant {
+    pub principal: PrincipalId,
+    pub github_login: Option<GithubLogin>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSurface {
     pub capabilities: Vec<AvailableCapability>,
     pub command_words: Vec<String>,
     pub command_word_help: BTreeMap<String, String>,
     pub chat_memory: Option<ChatMemorySurface>,
-    pub principal: Option<PrincipalId>,
+    pub continuity_policy: ContinuityPolicy,
+    pub participant: Option<SessionParticipant>,
     pub space: Option<Vec<CapabilityId>>,
 }
 
@@ -807,10 +816,16 @@ pub struct RequestEnvelope {
 
 impl RequestEnvelope {
     #[must_use]
-    pub const fn capabilities(attestation: Option<Attestation>) -> Self {
+    pub const fn capabilities(
+        attestation: Option<Attestation>,
+        trace_parent: Option<TraceParent>,
+    ) -> Self {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Capabilities { attestation },
+            request: BrokerRequest::Capabilities {
+                attestation,
+                trace_parent,
+            },
         }
     }
 
@@ -871,6 +886,12 @@ pub enum BrokerRequest {
     Capabilities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attestation: Option<Attestation>,
+        #[serde(
+            default,
+            rename = "traceParent",
+            skip_serializing_if = "Option::is_none"
+        )]
+        trace_parent: Option<TraceParent>,
     },
     Run {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1385,6 +1406,36 @@ pub struct ResponseEnvelope {
 
 impl ResponseEnvelope {
     #[must_use]
+    pub fn with_continuity_policy(mut self, policy: ContinuityPolicy) -> Self {
+        match &mut self.response {
+            BrokerResponse::Capabilities {
+                continuity_policy, ..
+            } => *continuity_policy = policy,
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Error { .. }
+            | BrokerResponse::Generation { .. } => {}
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_github_login(mut self, login: Option<GithubLogin>) -> Self {
+        match &mut self.response {
+            BrokerResponse::Capabilities { github_login, .. } => *github_login = login,
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Error { .. }
+            | BrokerResponse::Generation { .. } => {}
+        }
+        self
+    }
+
+    #[must_use]
     pub fn with_space(mut self, grants: Option<Vec<CapabilityId>>) -> Self {
         match &mut self.response {
             BrokerResponse::Capabilities { space, .. } => *space = grants,
@@ -1412,7 +1463,9 @@ impl ResponseEnvelope {
                 command_word_help,
                 chat_memory: None,
                 principal: None,
+                github_login: None,
                 space: None,
+                continuity_policy: ContinuityPolicy::Paranoid,
             },
         }
     }
@@ -1433,7 +1486,9 @@ impl ResponseEnvelope {
                 command_word_help,
                 chat_memory,
                 principal,
+                github_login: None,
                 space: None,
+                continuity_policy: ContinuityPolicy::Paranoid,
             },
         }
     }
@@ -1524,7 +1579,11 @@ pub enum BrokerResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         principal: Option<PrincipalId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        github_login: Option<GithubLogin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<Vec<CapabilityId>>,
+        #[serde(default, skip_serializing_if = "ContinuityPolicy::is_paranoid")]
+        continuity_policy: ContinuityPolicy,
     },
     Invocation {
         result: InvocationResult,
@@ -1973,8 +2032,16 @@ impl BrokerClient {
         &self,
         attestation: Option<Attestation>,
     ) -> Result<SessionSurface, ClientError> {
+        self.session_surface_with_trace(attestation, None).await
+    }
+
+    pub async fn session_surface_with_trace(
+        &self,
+        attestation: Option<Attestation>,
+        trace_parent: Option<TraceParent>,
+    ) -> Result<SessionSurface, ClientError> {
         match self
-            .exchange(RequestEnvelope::capabilities(attestation))
+            .exchange(RequestEnvelope::capabilities(attestation, trace_parent))
             .await?
         {
             BrokerResponse::Capabilities {
@@ -1983,14 +2050,20 @@ impl BrokerClient {
                 command_word_help,
                 chat_memory,
                 principal,
+                github_login,
                 space,
+                continuity_policy,
             } => Ok(SessionSurface {
                 capabilities,
                 command_words,
                 command_word_help,
                 chat_memory,
-                principal,
+                participant: principal.map(|principal| SessionParticipant {
+                    principal,
+                    github_login,
+                }),
                 space,
+                continuity_policy,
             }),
             BrokerResponse::Error { code, message } => {
                 match SessionRefusal::from_error(&code, &message) {

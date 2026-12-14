@@ -25,7 +25,7 @@ use crate::{
     token_issuer::{IssueError, SelfSignedIssuer, SignedJwtConfig, thumbprint},
 };
 
-const KEY: &[u8] = include_bytes!("../../tests/fixture/github-app-test-only.pem");
+pub(crate) const KEY: &[u8] = include_bytes!("../../tests/fixture/github-app-test-only.pem");
 const HELPER_BYTES: &[u8] = b"login helper fixture";
 const RUNNER: &str = "runner.example.test";
 const ISSUER: &str = "https://issuer.example.test";
@@ -50,7 +50,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn published() -> (String, Value) {
+pub(crate) fn published() -> (String, Value) {
     let key = GithubAppKey::from_pem(KEY).expect("fixture key");
     let components = key.components();
     let n = URL_SAFE_NO_PAD.encode(&components.n);

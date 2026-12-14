@@ -43,12 +43,91 @@ async fn finish(task: tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn slack_previews_follow_intervening_people_and_identify_their_posts() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![listing("alice", true), listing("bob", true)],
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("draft"), answer("final")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut route = shared_route();
+    route.steering = crate::config::Steering::Boundary;
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let first = speaker(1, "first link");
+    let second = speaker(2, "second link");
+    let task = tokio::spawn(run(first.clone()));
+    models.wait_until_entered().await;
+    run(second.clone()).await;
+    let mut question = speaker(1, "one more question");
+    question.message_id = MessageId::Native("1700000000.000003".into());
+    run(question).await;
+    for (mut post, title) in [(first, "first title"), (second, "second title")] {
+        post.text = format!("[quoted Slack forward]\n{title}\n[/quoted Slack forward]");
+        post.received_at = tokio::time::Instant::now();
+        runner.gate.enrich(Box::new(post)).unwrap();
+    }
+    models.release();
+    finish(task).await;
+
+    let users = models
+        .prompt(1)
+        .into_iter()
+        .filter_map(|(role, text)| (role == "user").then_some(text))
+        .collect::<Vec<_>>();
+    let [opening, link, question, first_preview, second_preview] = users.as_slice() else {
+        panic!("unexpected contributions {users:?}");
+    };
+    assert!(opening.contains("first link"));
+    assert!(link.contains("bob, handle p2") && link.contains("second link"));
+    assert!(link.contains("Slack post 1700000000.000002"));
+    assert!(
+        question.contains("one more question") && question.contains("sent while you were working")
+    );
+    for (preview, target, title) in [
+        (
+            first_preview,
+            "the opening post (1700000000.000001)",
+            "first title",
+        ),
+        (
+            second_preview,
+            "Slack post 1700000000.000002",
+            "second title",
+        ),
+    ] {
+        assert!(
+            preview.starts_with(&format!(
+                "[gateway: Slack added a link preview to {target},"
+            )),
+            "{preview}"
+        );
+        assert!(preview.contains(title));
+        assert!(!preview.contains("sent while you were working"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_join_lines() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![listing("asker", true), listing("ana", true)],
+        vec![
+            listing("asker", true),
+            listing("ana", true).with_github_login(Some(
+                dekopon_core::github::GithubLogin::new("ana-dev").unwrap(),
+            )),
+        ],
     )
     .await;
     let models = InterruptibleModel::new([answer("draft"), answer("final")]);
@@ -107,7 +186,9 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         .iter()
         .filter(|(role, text)| {
             role == "user"
-                && text.starts_with("[gateway: authenticated participant: ana, handle p2]\n")
+                && text.starts_with(
+                    "[gateway: authenticated participant: ana, GitHub login: ana-dev, handle p2]\n",
+                )
         })
         .map(|(_, text)| text)
         .collect::<Vec<_>>();
@@ -121,15 +202,15 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
     assert!(ana[0].contains("channel-downscoped capabilities: cli-probe: read"));
     assert!(ana[0].contains("Ana's request"));
     assert!(ana[1].contains("Ana's followup"));
-    assert!(
-        ana.iter()
-            .all(|text| text.starts_with("[gateway: authenticated participant: ana, handle p2]\n"))
-    );
+    assert!(prompt.iter().any(|(role, text)| role == "user"
+        && text.starts_with("[gateway: authenticated participant: asker, handle p1]\n")
+        && text.contains("asker request")));
     let requests = std::iter::from_fn(|| observed.try_recv().ok()).collect::<Vec<_>>();
     assert_eq!(requests.len(), 2);
     for (request, index) in requests.iter().zip([9, 8]) {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = &request.request
         else {
             panic!("lookup expected")
@@ -190,7 +271,8 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
         let models = InterruptibleModel::new([answer("final"), answer("next")]);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let driver = Arc::new(RecordingDriver::default());
-        let route = shared_route();
+        let mut route = shared_route();
+        route.steering = crate::config::Steering::Boundary;
         let task = tokio::spawn(
             run_session(
                 Arc::clone(&runner),
@@ -208,10 +290,11 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
         run_session(
             Arc::clone(&runner),
             route.clone(),
-            refused,
+            refused.clone(),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
+        runner.gate.enrich(Box::new(refused)).unwrap();
         models.release();
         finish(task).await;
         assert_eq!(models.requests(), 1);
@@ -492,6 +575,7 @@ async fn final_step_leftovers_never_fold_an_unchecked_participant_into_another_s
         for (request, subject) in requests.iter().zip([9, 8, 7]) {
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } = &request.request
             else {
                 panic!("each leftover must get its own capability lookup");
@@ -771,58 +855,17 @@ async fn participant_broker(
     directory: &Path,
     stopped: tokio::sync::oneshot::Receiver<()>,
 ) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
-    let socket = directory.join("broker.sock");
-    let config_path = directory.join("broker.json");
-    let policy_path = directory.join("policies.cedar");
-    fs::write(
-        &policy_path,
-        r#"
+    let policy = r#"
         @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
         @id("capability") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource);
-    "#,
-    )
-    .unwrap();
-    fs::write(&config_path, serde_json::to_vec(&json!({
-        "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
-        "socketPath": socket, "policiesPath": policy_path,
+    "#;
+    let config = json!({
         "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
-        "identities": [{"uid": crate::current_uid(), "principal": "gateway",
-            "actor": {"type":"service", "principal":"gateway"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}],
         "principals": {"asker":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
             "ana":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}, "space":{"subjects":["drn:slack:channel:t0123abc:c0123abc"]}},
         "capabilities":{"cli-probe":{"constraints":{"timeoutMs":30000}, "capabilities":{"cli-probe.upper":{}}}}
-    })).unwrap()).unwrap();
-    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
-    dekopon_brokerd::enable_test_component_memoization();
-    let broker_task = tokio::spawn(
-        async move {
-            dekopon_brokerd::run(
-                config_path,
-                async move {
-                    stopped.await.unwrap();
-                },
-                dekopon_brokerd::ShutdownDeadline::default(),
-            )
-            .await
-            .expect("broker runs");
-        }
-        .with_current_subscriber(),
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !socket.exists() {
-            assert!(!broker_task.is_finished(), "broker starts");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("broker socket ready");
-    let broker = ResolvedBroker {
-        socket_path: socket,
-        server_uid: crate::current_uid(),
-        frame: FrameLimits::default(),
-    };
-    (broker, broker_task)
+    });
+    start_chat_broker(directory, policy, config, stopped).await
 }
 
 #[tokio::test]
@@ -1005,7 +1048,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
     models.wait_until_entered().await;
     let initial = observed.recv().await.unwrap();
     assert!(
-        matches!(initial.request,BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }) } if subjects == first.subject)
+        matches!(initial.request,BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == first.subject)
     );
     run_session(
         Arc::clone(&runner),
@@ -1039,7 +1082,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
         matches!(&requests[0].request,BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == first.subject)
     );
     assert!(
-        matches!(&requests[1].request,BrokerRequest::Capabilities { attestation: Some(claim) } if claim.subjects == other.subject)
+        matches!(&requests[1].request,BrokerRequest::Capabilities { attestation: Some(claim), .. } if claim.subjects == other.subject)
     );
     assert!(
         matches!(&requests[2].request,BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == other.subject)
@@ -1048,9 +1091,12 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_forward_reaches_a_mapped_thread_turn_through_the_participant_drain() {
-    for flavor in [
-        crate::config::Steering::Abort,
-        crate::config::Steering::Boundary,
+    for (flavor, turns) in [
+        (crate::config::Steering::Abort, vec![answer("seen")]),
+        (
+            crate::config::Steering::Boundary,
+            vec![answer("draft"), answer("seen")],
+        ),
     ] {
         let (capture, _guard) = capture_spans();
         let directory = temporary();
@@ -1059,10 +1105,7 @@ async fn a_late_forward_reaches_a_mapped_thread_turn_through_the_participant_dra
             vec![listing("asker", true), listing("asker", true)],
         )
         .await;
-        let turns = match flavor {
-            crate::config::Steering::Abort => vec![answer("seen")],
-            crate::config::Steering::Boundary => vec![answer("draft"), answer("seen")],
-        };
+
         let models = InterruptibleModel::new(turns);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let driver = Arc::new(RecordingDriver::default());

@@ -11,15 +11,16 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    BrokerHostLimits, BrokerProviderRegistry, TestImports, TestWorkspace, TestWorkspaceSession,
-    UpcallExit, UpcallRequest, UpcallStdin,
+    BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerProviderRegistry,
+    HostCallRejection, TestImports, TestWorkspace, TestWorkspaceSession, UpcallExit, UpcallRequest,
+    UpcallStdin,
 };
 use dekopon_capability::{
     AssetConstraints, ChatSlot, ChatSlotValues, ExecutionConstraints, HttpConstraints,
     ProposedInvocation, RequestTemplate, StorageAccess, broker::AuthorizationGate,
 };
 use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId, offload};
-use dekopon_http_host::LoopbackHttpsPin;
+use dekopon_http_host::{LoopbackHttpsPin, PolicyViolation, test_transport::Transport};
 use dekopon_provider_sdk::provider::{
     self, Exit, Header, HttpError, HttpErrorCode, NativeChild, NativeChildStdin, NativeExit,
     NativeStdio, NativeWorkspace, Port, Provider, Request, Response, StreamedRequest,
@@ -120,6 +121,42 @@ pub enum ChildInput {
     Reader(Vec<u8>),
 }
 
+enum HttpFixture {
+    Single(ScriptServer),
+    Signed(crate::signed_download::Scenario),
+    Ordered(Exchanges),
+}
+
+impl HttpFixture {
+    fn configure(
+        &self,
+        imports: &mut TestImports,
+        templates: Vec<RequestTemplate>,
+    ) -> Result<Option<HttpConstraints>, HarnessError> {
+        Ok(match self {
+            Self::Single(server) => {
+                imports.loopback_https_pin = Some(server.pin.clone());
+                Some(http_constraints(
+                    server.authority.clone(),
+                    vec![server.method.clone()],
+                    1,
+                    templates,
+                ))
+            }
+            Self::Signed(signed) => {
+                signed.validate()?;
+                imports.credential = Some(signed.credential()?);
+                imports.http_transport = Some(signed.transport.clone());
+                Some(signed.constraints(templates))
+            }
+            Self::Ordered(ordered) => {
+                imports.http_transport = Some(ordered.transport.clone());
+                ordered.constraints(templates)
+            }
+        })
+    }
+}
+
 pub struct Run<P: Provider> {
     component: PathBuf,
     limits: BrokerHostLimits,
@@ -127,8 +164,7 @@ pub struct Run<P: Provider> {
     settings: Option<Value>,
     slots: ChatSlotValues,
     templates: Vec<RequestTemplate>,
-    http: Option<Result<ScriptServer, HarnessError>>,
-    signed: Option<crate::signed_download::Scenario>,
+    http: Option<Result<HttpFixture, HarnessError>>,
     assets: Option<AssetConstraints>,
     input_assets: Vec<InputAsset>,
     stdin: Option<Vec<u8>>,
@@ -150,7 +186,6 @@ impl<P: Provider> Harness<P> {
             slots: ChatSlotValues::default(),
             templates: Vec::new(),
             http: None,
-            signed: None,
             assets: None,
             input_assets: Vec::new(),
             stdin: None,
@@ -173,11 +208,28 @@ impl<P: Provider> Harness<P> {
 }
 
 #[derive(Debug, thiserror::Error)]
+pub enum HttpMismatch {
+    #[error("missing request")]
+    Missing,
+    #[error("extra request")]
+    Extra,
+    #[error("request differs from script")]
+    Changed,
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
+    #[error("HTTP step {step}: {problem}")]
+    HttpExchange {
+        step: usize,
+        problem: HttpMismatch,
+        #[source]
+        failure: Option<Box<BrokerInvocationFailure>>,
+    },
     #[error("component host failed: {0}")]
-    Host(#[from] dekopon_broker_host::BrokerHostError),
+    Host(#[from] BrokerHostError),
     #[error("invocation failed: {0}")]
-    Invocation(#[from] Box<dekopon_broker_host::BrokerInvocationFailure>),
+    Invocation(#[from] Box<BrokerInvocationFailure>),
     #[error("invalid fixture: {0}")]
     Fixture(&'static str),
     #[error("authorization failed: {0}")]
@@ -249,19 +301,25 @@ impl<P: Provider> Run<P> {
         storage: HttpScript,
         max_requests: u32,
     ) -> Self {
-        self.http = None;
-        self.signed = Some(crate::signed_download::Scenario::new(
-            api.into_iter().collect(),
-            storage,
-            max_requests,
-        ));
+        self.http = Some(Ok(HttpFixture::Signed(
+            crate::signed_download::Scenario::new(api.into_iter().collect(), storage, max_requests),
+        )));
         self
     }
 
     #[must_use]
     pub fn http(mut self, script: HttpScript) -> Self {
-        self.signed = None;
-        self.http = Some(serve_https(script));
+        self.http = Some(serve_https(script).map(HttpFixture::Single));
+        self
+    }
+
+    #[must_use]
+    pub fn http_sequence(
+        mut self,
+        hostname: impl Into<String>,
+        exchanges: impl IntoIterator<Item = (Request, Response)>,
+    ) -> Self {
+        self.http = Some(Exchanges::new(hostname.into(), exchanges).map(HttpFixture::Ordered));
         self
     }
 
@@ -284,10 +342,11 @@ impl<P: Provider> Run<P> {
     }
 
     pub fn requests(&self) -> impl Fn() -> Vec<crate::ObservedRequest> + use<P> {
-        let transport = self
-            .signed
-            .as_ref()
-            .map(|scenario| scenario.transport.clone());
+        let transport = match self.http.as_ref().and_then(|script| script.as_ref().ok()) {
+            Some(HttpFixture::Signed(signed)) => Some(signed.transport.clone()),
+            Some(HttpFixture::Ordered(ordered)) => Some(ordered.transport.clone()),
+            Some(HttpFixture::Single(_)) | None => None,
+        };
         move || {
             transport
                 .as_ref()
@@ -297,13 +356,11 @@ impl<P: Provider> Run<P> {
 
     #[must_use]
     pub fn origin(&self) -> Option<&str> {
-        if let Some(signed) = &self.signed {
-            return Some(&signed.origin);
+        match self.http.as_ref()?.as_ref().ok()? {
+            HttpFixture::Signed(signed) => Some(&signed.origin),
+            HttpFixture::Ordered(ordered) => Some(&ordered.origin),
+            HttpFixture::Single(server) => Some(&server.origin),
         }
-        self.http
-            .as_ref()
-            .and_then(|server| server.as_ref().ok())
-            .map(|server| server.origin.as_str())
     }
 
     #[expect(
@@ -313,7 +370,11 @@ impl<P: Provider> Run<P> {
     pub fn call(self, capability: &str, input: Value) -> Result<ComponentOutput, HarnessError> {
         let component = self.component.canonicalize()?;
         let registry = cached_registry::<P>(component, self.limits.clone())?;
-        let signed_assets = self.signed.as_ref().map(|_| AssetConstraints::default());
+        let mut fixture = self.http.transpose()?;
+        let signed_assets = match &fixture {
+            Some(HttpFixture::Signed(_)) => Some(AssetConstraints::default()),
+            Some(HttpFixture::Single(_) | HttpFixture::Ordered(_)) | None => None,
+        };
         let fixtures = Fixtures::new(
             self.assets.as_ref().or(signed_assets.as_ref()),
             self.input_assets,
@@ -327,24 +388,13 @@ impl<P: Provider> Run<P> {
             assets: fixtures.as_ref().map(|fixtures| fixtures.directory.clone()),
             clock: self.clock,
             settings: self.settings.as_ref().map(Value::to_string),
-            loopback_https_pin: None,
-            http_transport: None,
-            credential: None,
+            ..TestImports::default()
         };
-        let mut http = None;
-        let mut server = None;
-        if let Some(script) = self.http {
-            let started = script?;
-            imports.loopback_https_pin = Some(started.pin.clone());
-            http = Some(started.constraints(self.templates.clone()));
-            server = Some(started);
-        }
-        if let Some(signed) = self.signed {
-            signed.validate()?;
-            http = Some(signed.constraints(self.templates));
-            imports.credential = Some(signed.credential()?);
-            imports.http_transport = Some(signed.transport);
-        }
+        let http = fixture
+            .as_ref()
+            .map(|fixture| fixture.configure(&mut imports, self.templates))
+            .transpose()?
+            .flatten();
         let proposal = ProposedInvocation::new(
             "typed-testkit-call".parse::<InvocationId>()?,
             capability.parse()?,
@@ -412,12 +462,20 @@ impl<P: Provider> Run<P> {
             };
             Ok::<_, HarnessError>((result, captured, fed, children))
         })?;
-        let http_request = server
-            .as_mut()
-            .map(|server| server.finish(self.limits.max_timeout))
-            .transpose()
-            .map(Option::flatten);
-        drop(server);
+        let http_request = match &mut fixture {
+            Some(HttpFixture::Single(server)) => server.finish(self.limits.max_timeout),
+            Some(HttpFixture::Ordered(ordered)) => {
+                if let Some((step, problem)) = ordered.mismatch(result.as_ref().err()) {
+                    return Err(HarnessError::HttpExchange {
+                        step,
+                        problem,
+                        failure: result.err().map(Box::new),
+                    });
+                }
+                Ok(None)
+            }
+            Some(HttpFixture::Signed(_)) | None => Ok(None),
+        };
         if fed.is_some_and(|result| result.is_err()) {
             return Err(HarnessError::Fixture("stdin feeder"));
         }
@@ -429,17 +487,15 @@ impl<P: Provider> Run<P> {
         let (status, stderr, http_calls, assets) = match result {
             Ok(output) => (0, output.stderr, output.http_calls, output.assets),
             Err(failure) => match *failure.error {
-                dekopon_broker_host::BrokerHostError::ProviderFailure {
-                    status, stderr, ..
-                } => (status, stderr, failure.http_calls, Default::default()),
+                BrokerHostError::ProviderFailure { status, stderr, .. } => {
+                    (status, stderr, failure.http_calls, Default::default())
+                }
                 error => {
-                    return Err(HarnessError::Invocation(Box::new(
-                        dekopon_broker_host::BrokerInvocationFailure {
-                            error: Box::new(error),
-                            http_calls: failure.http_calls,
-                            storage: failure.storage,
-                        },
-                    )));
+                    return Err(Box::new(BrokerInvocationFailure {
+                        error: Box::new(error),
+                        ..failure
+                    })
+                    .into());
                 }
             },
         };
@@ -553,6 +609,91 @@ pub struct ComponentOutput {
     pub children: Vec<ChildRun>,
 }
 
+struct Exchanges {
+    origin: String,
+    hostname: String,
+    expected: Vec<dekopon_http_host::Request>,
+    transport: Transport,
+    maximum: u32,
+}
+
+impl Exchanges {
+    fn new(
+        hostname: String,
+        exchanges: impl IntoIterator<Item = (Request, Response)>,
+    ) -> Result<Self, HarnessError> {
+        let origin = format!("https://{hostname}");
+        let mut expected = Vec::new();
+        let mut replies = Vec::new();
+        for (mut request, response) in exchanges {
+            validate_response(&response)?;
+            if !request.uri.starts_with('/') {
+                return Err(HarnessError::Fixture(
+                    "expected a request path starting with /",
+                ));
+            }
+            request.uri.insert_str(0, &origin);
+            expected.push(crate::signed_download::host_request(request));
+            replies.push(crate::signed_download::native_response(&response));
+        }
+        let maximum = u32::try_from(expected.len())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let transport = Transport::api_only((hostname.clone(), replies), maximum);
+        Ok(Self {
+            origin,
+            hostname,
+            expected,
+            transport,
+            maximum,
+        })
+    }
+
+    fn constraints(&self, templates: Vec<RequestTemplate>) -> Option<HttpConstraints> {
+        let mut methods = Vec::new();
+        for request in &self.expected {
+            if !methods.contains(&request.method) {
+                methods.push(request.method.clone());
+            }
+        }
+        (!methods.is_empty())
+            .then(|| http_constraints(self.hostname.clone(), methods, self.maximum, templates))
+    }
+
+    fn mismatch(&self, failure: Option<&BrokerInvocationFailure>) -> Option<(usize, HttpMismatch)> {
+        let requests = self.transport.requests();
+        if let Some(index) = self
+            .expected
+            .iter()
+            .zip(&requests)
+            .position(|(expected, actual)| expected != &actual.guest)
+        {
+            return Some((index + 1, HttpMismatch::Changed));
+        }
+        let rejection = if let Some(BrokerHostError::HostCallRejected {
+            reason: HostCallRejection::Http(reason),
+            ..
+        }) = failure.map(|failure| failure.error.as_ref())
+        {
+            Some(*reason)
+        } else {
+            None
+        };
+        let problem = if requests.len() < self.expected.len() {
+            match rejection {
+                Some(_) => HttpMismatch::Changed,
+                None => HttpMismatch::Missing,
+            }
+        } else if rejection == Some(PolicyViolation::HostCallLimit)
+            || (self.expected.is_empty() && rejection == Some(PolicyViolation::Denied))
+        {
+            HttpMismatch::Extra
+        } else {
+            return None;
+        };
+        Some((requests.len() + 1, problem))
+    }
+}
+
 struct ScriptServer {
     authority: String,
     origin: String,
@@ -577,19 +718,24 @@ impl ScriptServer {
         }
         Ok(request)
     }
+}
 
-    fn constraints(&self, templates: Vec<RequestTemplate>) -> HttpConstraints {
-        HttpConstraints {
-            allowed_hosts: vec![self.authority.clone()],
-            allowed_methods: vec![self.method.clone()],
-            max_requests: 1,
-            max_request_bytes: HTTP_BYTES as u64,
-            max_response_bytes: HTTP_BYTES as u64,
-            allow_plaintext_loopback: false,
-            propagate_trace: false,
-            signed_download: None,
-            request_templates: templates,
-        }
+fn http_constraints(
+    authority: String,
+    allowed_methods: Vec<String>,
+    max_requests: u32,
+    templates: Vec<RequestTemplate>,
+) -> HttpConstraints {
+    HttpConstraints {
+        allowed_hosts: vec![authority],
+        allowed_methods,
+        max_requests,
+        max_request_bytes: HTTP_BYTES as u64,
+        max_response_bytes: HTTP_BYTES as u64,
+        allow_plaintext_loopback: false,
+        propagate_trace: false,
+        signed_download: None,
+        request_templates: templates,
     }
 }
 

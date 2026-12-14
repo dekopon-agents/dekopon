@@ -2508,7 +2508,7 @@ async fn real_guest_asset_effects_exist_only_on_success_and_caught_denials_stay_
             "catch-denied" => assert!(matches!(
                 *result.unwrap_err().error,
                 BrokerHostError::HostCallRejected {
-                    reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+                    reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
                     ..
                 }
             )),

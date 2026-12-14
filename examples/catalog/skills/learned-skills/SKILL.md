@@ -1,6 +1,6 @@
 ---
 name: learned-skills
-description: Use when a task looks like one you have done before, when someone refers to how it was done last time, or after working out a procedure worth reusing. Use this skill only in direct messages. Your own skills are rows in your turso database; list them with `turso 'SELECT name, description FROM agent_skill'`, read the one that fits, and save new ones there.
+description: Use only in direct messages to read a matching saved procedure, repeat an earlier task or save a procedure worth reusing in turso.
 license: MIT OR Apache-2.0
 metadata:
   author: dekopon
@@ -20,8 +20,8 @@ asked for.
 
 ## Find one
 
-When the task looks like one you have done before, or someone refers to how it was done last time,
-list names and descriptions. Leave bodies out of this call:
+Check the saved procedures supplied with the current message. If the list is missing, ask for
+names and descriptions only.
 
 ```sh
 turso 'SELECT name, description FROM agent_skill ORDER BY name'

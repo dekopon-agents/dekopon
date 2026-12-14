@@ -131,6 +131,41 @@ pub(crate) enum Kind {
 pub(crate) struct Snapshot {
     pub file: Arc<File>,
     pub records: Vec<Head>,
+    pub(super) tail: Tail,
+}
+
+pub(super) enum Tail {
+    Clean,
+    Torn { at: u64, bytes: u64 },
+}
+
+impl Tail {
+    fn new(at: u64, end: u64) -> Self {
+        if at == end {
+            Self::Clean
+        } else {
+            Self::Torn {
+                at,
+                bytes: end - at,
+            }
+        }
+    }
+
+    pub(super) fn trim(&self, path: &std::path::Path) -> Result<u64, JournalError> {
+        match *self {
+            Self::Clean => Ok(0),
+            Self::Torn { at, bytes } => {
+                OpenOptions::new().write(true).open(path)?.set_len(at)?;
+                tracing::warn!(
+                    event = "gateway_journal_tail_truncated",
+                    reason = "incomplete-record",
+                    memory.discarded_bytes = bytes,
+                    "gateway.journal.tail.truncated"
+                );
+                Ok(bytes)
+            }
+        }
+    }
 }
 
 impl Snapshot {
@@ -657,10 +692,10 @@ impl Journal {
         }) {
             return Ok(false);
         }
-        OpenOptions::new()
-            .append(true)
-            .open(self.path(stem))?
-            .write_all(&bytes)?;
+        let path = self.path(stem);
+        snapshot.tail.trim(&path)?;
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        append_to(&mut file, |file| Ok(file.write_all(&bytes)?))?;
         Ok(true)
     }
 
@@ -679,6 +714,28 @@ impl Journal {
 pub(crate) struct Adopted {
     pub copied: usize,
     pub skipped: usize,
+}
+
+fn order_room_rows(rows: &mut [(&Arc<File>, &Head)]) -> Result<u64, JournalError> {
+    // Attachment side lines name record ids this renumbering moves.
+    if rows
+        .iter()
+        .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
+    {
+        return Err(JournalError::Corrupt);
+    }
+    let next_asset_id = rows
+        .iter()
+        .map(|(_, head)| head.header.next_asset_id())
+        .max()
+        .unwrap_or(1);
+    rows.sort_by_cached_key(|(_, head)| {
+        head.header
+            .room_message
+            .as_ref()
+            .map(|room| room.message_id.clone())
+    });
+    Ok(next_asset_id)
 }
 
 impl Journal {
@@ -743,19 +800,8 @@ impl Journal {
         if adopted.copied == 0 {
             return Ok(adopted);
         }
-        // Room records carry no assets; their side lines name record ids this renumbering moves.
-        if rows
-            .iter()
-            .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
-        {
-            return Err(JournalError::Corrupt);
-        }
-        rows.sort_by_cached_key(|(_, head)| {
-            head.header
-                .room_message
-                .as_ref()
-                .map(|room| room.message_id.clone())
-        });
+        let next_asset_id = order_room_rows(&mut rows)?;
+        let destination = held.as_ref().and_then(|snapshot| snapshot.records.last());
         let first = held
             .as_ref()
             .and_then(|snapshot| snapshot.records.first())
@@ -786,6 +832,16 @@ impl Journal {
                 header.id = RecordId(id);
                 header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
                 let carried = std::ptr::eq(*file, &source.file);
+                // A copied turn can mention old numbers, but its inventory belongs to another room.
+                if carried {
+                    header.assets.clear();
+                }
+                if index + 1 == rows.len() {
+                    header.next_asset_id = next_asset_id;
+                    if let Some(latest) = destination {
+                        header.assets.clone_from(&latest.header.assets);
+                    }
+                }
                 let renumbered = carried || header.id != head.header.id;
                 if renumbered {
                     header.summaries.iter_mut().for_each(Slot::requeue);
@@ -1116,6 +1172,7 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
             if strict {
                 return Err(JournalError::Corrupt);
             }
+            offset = at;
             break;
         }
         if is_body {
@@ -1172,24 +1229,43 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
     if strict && body.is_some() {
         return Err(JournalError::Corrupt);
     }
-    Ok(Snapshot { file, records })
+    Ok(Snapshot {
+        file,
+        records,
+        tail: Tail::new(body.map_or(offset, |(at, _)| at), end),
+    })
 }
 
 pub(crate) fn scan_path(path: &std::path::Path) -> Result<Snapshot, JournalError> {
-    scan(File::open(path)?, true, None)
+    scan(File::open(path)?, false, None)
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Audience {
     Grant(GrantDigest),
-    SlackRoom,
+    Relaxed(GrantDigest),
+    SlackRoom(GrantDigest),
 }
 
 impl Audience {
     pub(crate) fn matches(&self, header: &Header) -> bool {
         match self {
             Self::Grant(grant) => header.room_message.is_none() && header.grant == *grant,
-            Self::SlackRoom => header.room_message.is_some(),
+            Self::Relaxed(_) => header.room_message.is_none(),
+            Self::SlackRoom(_) => header.room_message.is_some(),
+        }
+    }
+
+    pub(super) fn filter_reasoning(&self, header: &mut Header) {
+        if let Self::SlackRoom(grant) = self
+            && header.grant != *grant
+        {
+            for span in &mut header.spans {
+                if let Field::Opaque { .. } = span.field {
+                    span.field = Field::Step;
+                    span.len = 0;
+                }
+            }
         }
     }
 
@@ -1716,7 +1792,7 @@ impl Journal {
                 drop(marker_file);
                 let loaded = marked
                     .map_err(JournalError::from)
-                    .and_then(|()| self.record_snapshot(&stem, true));
+                    .and_then(|()| self.record_snapshot(&stem, false));
                 let booted = match loaded {
                     Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot),
                     Ok(None) => Ok(()),
@@ -1745,16 +1821,32 @@ fn boot_file(
     queue: NonZeroUsize,
     boot: &mut Boot,
 ) -> Result<(), JournalError> {
+    snapshot.tail.trim(path)?;
     let mut append = OpenOptions::new().append(true).open(path)?;
-    let length = append.metadata()?.len();
-    let appended = snapshot
-        .records
-        .iter()
-        .try_for_each(|head| boot_record(&mut append, stem, head, queue, boot));
-    if appended.is_err() {
-        append.set_len(length)?;
+    append_to(&mut append, |file| {
+        snapshot
+            .records
+            .iter()
+            .try_for_each(|head| boot_record(file, stem, head, queue, boot))
+    })
+}
+
+pub(super) fn append_to<T>(
+    file: &mut File,
+    write: impl FnOnce(&mut File) -> Result<T, JournalError>,
+) -> Result<T, JournalError> {
+    let length = file.metadata()?.len();
+    let result = write(file);
+    if result.is_err()
+        && let Err(error) = file.set_len(length)
+    {
+        tracing::warn!(
+            event = "gateway_journal_truncate_failed",
+            error.kind = ?error.kind(),
+            "gateway.journal.truncate.failed"
+        );
     }
-    appended
+    result
 }
 
 fn boot_record(

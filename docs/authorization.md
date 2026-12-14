@@ -1,19 +1,21 @@
 # Authorization
 
-How `dekopon-brokerd` decides whether an action happens and how far it reaches
-(`crates/dekopon-policy`, `crates/dekopon-broker`).
+From the checkout, list prompt and tool access per route.
+
+```console
+cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
+```
+
+Find the gateway's peer UID. Wildcards cover chats left after earlier routes and named rooms.
+Message sessions only. Wake and job grants may differ.
+[Secret](#secretuse-and-public-drns) and [HTTP checks](#each-outbound-request-is-checked-again) still apply.
 
 ## Cedar decides who; constraint sets decide how far
 
-Cedar answers one question: may this principal take this action on this resource, in this context?
-The owner's constraint sets answer the rest: which hosts and methods, how many requests and bytes,
-the timeout, the credential, the storage scope. Policy can't reach them. A Cedar decision is allow
-or deny and nothing else, so a policy edit can broaden who may act but can't widen a timeout, add a
-host or bind a credential.
-
-A declarative policy language suits "who may do what" and is the wrong place for a byte ceiling.
-Constraint sets are checked at startup against what Cedar never sees: the loaded provider manifests,
-the host's own ceilings and the credential store.
+[Cedar](../crates/dekopon-policy) decides whether a principal may act on a resource in context.
+It cannot add hosts, raise limits or bind credentials. At startup the
+[broker](../crates/dekopon-broker) checks constraint sets against provider manifests,
+host limits and credential bindings.
 
 A capability without a constraint set is denied before Cedar runs. A watch probe and its jobs may
 only read because they run unattended. Storage needs a chat scope. Space storage requires a mapped
@@ -25,16 +27,13 @@ misspelled agent loads and matches nothing.
 
 ## Subjects, attestation and principals
 
-The gateway relays who the chat service said someone is. The broker authenticates the gateway by its
-Unix peer UID; a peer the owner gave an attestor grant may attach an attestation to a request: a
-subject such as `drn:slack:user:t0123abc:u9xyz`, the agent answering and the chat scope. The broker
-checks that the grant covers every form, then maps them to one principal through the subject map
-(`crates/dekopon-brokerd/src/config.rs`).
+The broker authenticates the gateway by Unix peer UID. The gateway attests to the sender
+(`drn:slack:user:t0123abc:u9xyz`), the agent and the chat scope. Its grant must cover every
+subject form. The [subject map](../crates/dekopon-brokerd/src/config.rs) must match at least
+one form and resolve all matches to one principal.
 
-Policy sees the attestor's principal as `context.via` and the agent as `context.agent`, and every
-action requires both. A direct peer has no `via`, so its request fails Cedar's schema check: every
-capability runs inside an attested agent session. Pinning `context.via` means a second gateway
-inherits no grant written for the first.
+Pin the gateway (`context.via`) and agent (`context.agent`) so a second gateway or agent inherits
+nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's schema check.
 
 A channel subject may map to a principal of kind `space`. Then each decision in that channel must
 allow both the person and the space, and a wake created in the space runs as the space alone.
@@ -79,28 +78,59 @@ unless { context has transportKind && context.transportKind == "slack"
 A timestamp is unique only within a channel, so the fence pins the channel too. It
 fences that capability only, not the agent's Slack replies.
 
+## Limit reads to the current thread
+
+In a fresh checkout's `examples/thread-reader`, check [broker.yaml](../examples/thread-reader/broker.yaml)
+and [policies.cedar](../examples/thread-reader/policies.cedar). Install the
+[example map](../examples/thread-reader/secret-map.yaml.example) to check bindings.
+
+```sh
+install -m 600 secret-map.yaml.example secret-map.yaml
+dekopon-brokerd check broker.yaml
+```
+
+Replace the UID, Slack IDs and paths before deployment. Use one workspace's credentials.
+Ask the agent for replies in a Slack thread.
+
+```sh
+httpprobe fetch --uri 'https://slack.com/api/conversations.replies?limit=5'
+```
+
+`requestTemplates` pins method and path. The broker fills `channel` and `ts` from the attested
+channel and thread, refusing threadless calls. Providers control `limit`, `cursor` and
+permitted headers. The broker rejects other provider query keys (including pinned ones) and GET
+bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
+`/channels/{conversation.apiChannel}/messages`, the broker replaces the provider's literal placeholder.
+
+| Reads only | All provider actions, including writes |
+|---|---|
+| `action in Dekopon::Action::"http-probe:read-only"` | `action in Dekopon::Action::"http-probe:*"` |
+
+Replace broader permits with `:read-only`. Only `fetch` has constraints here. In the
+[conditional writer](../examples/conditional-write/broker.yaml), `:*` also allows `http-probe.conditional-write`.
+
 ## `secret.use` and public DRNs
 
-A DRN (`drn:secret:<path>`) publicly names a secret; knowing one grants nothing. Cedar `secret.use`
-says who may use a secret. The owner's private secret map alone says how: each binding fixes the
-capabilities, sink, hosts, methods, path rules, query and injection count, inside the capability's
-own HTTP authority and the entry's `destinations`.
+The provider's `defaultSecretUse` selects `drn:secret:slack/team` for `reader`.
+`agents.archivist.secrets` swaps it for `drn:secret:slack/archive` on `archivist` alone.
+Both defaults need exactly one binding per capability and sink or startup fails.
+The private map limits hosts, methods, paths, queries and injection count within the capability's
+authority. Both bindings allow the query the broker adds.
 
-When the model names no DRN, the broker uses the capability's default, after the acting agent's
-swap. A default needs no grant: the broker's own permit, under the reserved id prefix
-`dekopon-broker-`, allows `secret.use` when `context.selection == "default"`, so a default works
-whenever its capability does. An owner `forbid` still narrows it. The model may name another DRN
-on a provider command's argv, which the command step returns as a typed proposal beside the
-capability and input. A proposal equal to the effective default on DRN, sink and username is the
-default; any other is `proposed` and needs an owner `permit`, so an agent cannot reach a secret
-swapped away from it.
+The broker's own `secret.use` permit applies when the command names no secret or names the
+effective default (same DRN, sink and Basic username). An owner `forbid` still wins.
 
-Every refusal looks the same, so guessing names reveals nothing about the map, though a DRN's public
-path can reveal what the secret is for.
+As `reader`, append `--bearer drn:secret:slack/archive`. Non-default choices require an owner
+grant (here `reader-may-select-archive`) and a matching binding. Otherwise the broker denies
+the call without fallback.
+Refusals conceal which names exist, but a public DRN can reveal its purpose.
+Only the broker injects credentials.
 
-Trace a default in the [conditional-write example](../examples/conditional-write/): the provider's
-`defaultSecretUse` names the DRN and sink. Match them to the private map's example binding.
-The broker injects the value only on a matching request; the guest receives the API response.
+For two GitHub organizations, install the app in each. Create two `githubApp` entries with
+distinct installation IDs and DRNs. Bind both to the required GitHub capabilities. Default to
+one and grant `secret.use` for the other. Select the second DRN with `--secret` when targeting
+its repositories. The [GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
+covers `githubApp` and `--secret`.
 
 ## Each outbound request is checked again
 

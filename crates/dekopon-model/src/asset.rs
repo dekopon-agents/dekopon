@@ -235,6 +235,11 @@ pub(crate) enum Preparation {
     ReleaseNotice,
 }
 
+pub(crate) enum Prepared {
+    Original(Vec<u8>),
+    ReleaseNotice(String),
+}
+
 pub struct BlobReference {
     source: Arc<dyn BlobSource>,
     bytes: usize,
@@ -278,6 +283,25 @@ impl BlobReference {
     }
     pub fn sha256(&self) -> Option<&str> {
         self.sha256.get().map(String::as_str)
+    }
+    pub(crate) async fn prepare(&self) -> Result<Prepared, crate::error::InferenceError> {
+        let reference = self.clone();
+        let span = tracing::Span::current();
+        match dekopon_core::offload(move || span.in_scope(|| reference.read()))
+            .await
+            .map_err(|source| {
+                crate::error::TransportFailure::Blocking(dekopon_core::TaskOutcome::from(source))
+            })? {
+            Ok(bytes) => {
+                self.record_preparation(Preparation::Original);
+                Ok(Prepared::Original(bytes))
+            }
+            Err(BlobError::Reclaimed | BlobError::Unauthorized) => {
+                self.record_preparation(Preparation::ReleaseNotice);
+                Ok(Prepared::ReleaseNotice(self.release_notice()))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
     pub(crate) fn record_preparation(&self, preparation: Preparation) {
         *self.preparation.lock() = preparation;

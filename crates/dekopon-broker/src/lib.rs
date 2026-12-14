@@ -28,6 +28,9 @@ use std::{
     time::Instant,
 };
 
+mod access;
+pub use access::{SessionAccess, ToolAccess};
+pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
 mod egress;
 
@@ -47,7 +50,7 @@ use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
     ProviderCapability, StorageRejection,
 };
-use dekopon_broker_protocol::gateway_control::{Scope, Signer};
+use dekopon_broker_protocol::gateway_control::{ConfirmedKey, Scope};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatMemorySurface, ChatScopeClaim, ChatTransportKind,
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
@@ -99,6 +102,37 @@ const MEMORY_RECORD_FIXED_HOST_CALLS: u64 = 3;
 const MEMORY_FUEL_BASE: u64 = 10_000_000;
 const MEMORY_FUEL_PER_WORK_BYTE: u64 = 256;
 const MEMORY_READ_CHUNK_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub enum ChatMemory {
+    Journal { continuity_policy: ContinuityPolicy },
+    Durable(ChatMemoryConfig),
+}
+
+impl ChatMemory {
+    #[must_use]
+    pub fn durable(&self) -> Option<&ChatMemoryConfig> {
+        match self {
+            Self::Journal { .. } => None,
+            Self::Durable(config) => Some(config),
+        }
+    }
+
+    #[must_use]
+    pub fn continuity_policy(&self) -> ContinuityPolicy {
+        match self {
+            Self::Journal { continuity_policy } => *continuity_policy,
+            Self::Durable(config) => config.continuity_policy,
+        }
+    }
+}
+
+impl From<ChatMemoryConfig> for ChatMemory {
+    fn from(config: ChatMemoryConfig) -> Self {
+        Self::Durable(config)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -939,7 +973,13 @@ pub struct SecretMaterial {
     bytes: SecretBytes,
     chatgpt_account: Option<Redacted<String>>,
     jwt: Option<IssuedJwt>,
-    http_assertion: Option<(Arc<Signer>, Arc<str>)>,
+    control: Option<ControlSigning>,
+}
+
+#[derive(Clone)]
+struct ControlSigning {
+    key: ConfirmedKey,
+    operations: Arc<BTreeMap<String, Arc<str>>>,
 }
 
 #[derive(Clone)]
@@ -956,7 +996,7 @@ impl SecretMaterial {
             bytes: SecretBytes::new(bytes),
             chatgpt_account: None,
             jwt: None,
-            http_assertion: None,
+            control: None,
         }
     }
 
@@ -965,7 +1005,7 @@ impl SecretMaterial {
         Self {
             bytes: token,
             chatgpt_account: None,
-            http_assertion: None,
+            control: None,
             jwt: Some(IssuedJwt {
                 jti,
                 exp,
@@ -975,9 +1015,9 @@ impl SecretMaterial {
     }
 
     #[must_use]
-    pub fn http_assertion(signer: Arc<Signer>, operation: Arc<str>) -> Self {
+    pub fn control(key: ConfirmedKey, operations: Arc<BTreeMap<String, Arc<str>>>) -> Self {
         Self {
-            http_assertion: Some((signer, operation)),
+            control: Some(ControlSigning { key, operations }),
             ..Self::new(Vec::new())
         }
     }
@@ -1290,11 +1330,14 @@ impl AttestorGrant {
 
     #[must_use]
     pub fn permits(&self, subjects: &AttestedSubject) -> bool {
-        subjects.forms().all(|subject| {
-            self.namespaces
-                .as_ref()
-                .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
-        })
+        subjects.forms().all(|subject| self.covers(subject))
+    }
+
+    #[must_use]
+    pub fn covers(&self, subject: &Subject) -> bool {
+        self.namespaces
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
     }
 }
 
@@ -1384,21 +1427,44 @@ impl Default for BrokerLimits {
     }
 }
 
-fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
-    match scope.conversation.kind {
+impl ConstraintSet {
+    fn policy_target(&self, capability: &CapabilityId) -> PolicyTarget {
+        PolicyTarget::Capability {
+            capability: capability.clone(),
+            provider: self.provider.clone(),
+            effect: self.effect,
+            risk: self.risk,
+        }
+    }
+
+    fn available_in(&self, context: &AuthenticatedContext) -> bool {
+        self.route.is_generic()
+            && storage_scope_permits(context, self)
+            && (self.constraints.storage.is_none() || context.chat_scope().is_some())
+            && render_chat_slots(self.constraints.http.as_ref(), context.chat_scope()).is_ok()
+            && probe_permits(context, self.effect)
+    }
+}
+
+fn space_kind(transport: ChatTransportKind, conversation: ConversationKind) -> Option<SubjectKind> {
+    match conversation {
         ConversationKind::Channel | ConversationKind::Thread => {}
-        ConversationKind::GroupDirectMessage if scope.kind == ChatTransportKind::Slack => {}
+        ConversationKind::GroupDirectMessage if transport == ChatTransportKind::Slack => {}
         ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => return None,
     }
-    let kind = match scope.kind {
-        ChatTransportKind::Fauxlack => SubjectKind::FauxlackChannel,
-        ChatTransportKind::Slack => SubjectKind::SlackChannel,
-        ChatTransportKind::Discord => SubjectKind::DiscordChannel,
+    match transport {
+        ChatTransportKind::Fauxlack => Some(SubjectKind::FauxlackChannel),
+        ChatTransportKind::Slack => Some(SubjectKind::SlackChannel),
+        ChatTransportKind::Discord => Some(SubjectKind::DiscordChannel),
         ChatTransportKind::Telegram
         | ChatTransportKind::Whatsapp
         | ChatTransportKind::Github
-        | ChatTransportKind::Local => return None,
-    };
+        | ChatTransportKind::Local => None,
+    }
+}
+
+fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
+    let kind = space_kind(scope.kind, scope.conversation.kind)?;
     let container = scope.conversation.container.as_deref()?;
     Subject::new(kind, container, &scope.conversation.id).ok()
 }
@@ -1853,6 +1919,7 @@ pub(crate) enum AuditEvent {
         duration_ms: u64,
         error: Option<String>,
         error_detail: Option<ProviderFailureDetail>,
+        error_cause: Option<dekopon_core::BoundedDisplay>,
         http_calls: Vec<HttpCallEvidence>,
         storage_scope_commitment: Option<StorageScopeCommitment>,
         storage: Option<StorageEvidence>,
@@ -1869,7 +1936,7 @@ pub struct Broker {
     identities: IdentityDirectory,
     broker_principal: PrincipalId,
     gate: AuthorizationGate,
-    chat_memory: Option<ChatMemoryConfig>,
+    chat_memory: ChatMemory,
     continuity: Option<ContinuityState>,
     console_smoke_nonce: [u8; 16],
 }
@@ -1964,7 +2031,9 @@ impl Broker {
                 identities,
                 broker_principal,
                 gate: AuthorizationGate::new(),
-                chat_memory: None,
+                chat_memory: ChatMemory::Journal {
+                    continuity_policy: ContinuityPolicy::default(),
+                },
                 continuity: None,
                 console_smoke_nonce,
             },
@@ -1990,7 +2059,20 @@ impl Broker {
             .expect("validated storage retention policy")
     }
 
-    pub fn with_chat_memory(mut self, config: ChatMemoryConfig) -> Result<Self, BrokerBuildError> {
+    #[must_use]
+    pub fn chat_memory(&self) -> &ChatMemory {
+        &self.chat_memory
+    }
+
+    pub fn with_chat_memory(
+        mut self,
+        memory: impl Into<ChatMemory>,
+    ) -> Result<Self, BrokerBuildError> {
+        self.chat_memory = memory.into();
+        let Some(config) = self.chat_memory.durable() else {
+            self.continuity = None;
+            return Ok(self);
+        };
         let storage = self
             .registry
             .storage_limits()
@@ -2061,7 +2143,6 @@ impl Broker {
         if declared != routed {
             return Err(BrokerBuildError::InvalidChatMemory);
         }
-        self.chat_memory = Some(config);
         #[allow(
             clippy::map_err_ignore,
             reason = "the only failure is missing storage limits, which this method refused above"
@@ -2069,11 +2150,8 @@ impl Broker {
         let current = self
             .current_operational()
             .map_err(|_| BrokerBuildError::InvalidChatMemory)?;
-        let migration = self
-            .chat_memory
-            .as_ref()
-            .and_then(|memory| memory.continuity_migration.clone());
-        self.continuity = Some(self.continuity_state(&current, migration.as_ref()));
+        self.continuity =
+            Some(self.continuity_state(&current, config.continuity_migration.as_ref()));
         Ok(self)
     }
 
@@ -2243,14 +2321,11 @@ impl Broker {
         set: &ConstraintSet,
         facts: Option<dekopon_policy::HttpRequestFacts>,
     ) -> EvaluatedDecision {
+        #[cfg(test)]
+        tests::CAPABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         let request = PolicyRequest {
             principal: context.principal().clone(),
-            target: PolicyTarget::Capability {
-                capability: capability.clone(),
-                provider: set.provider.clone(),
-                effect: set.effect,
-                risk: set.risk,
-            },
+            target: set.policy_target(capability),
             context: policy_context(context),
         };
         Self::evaluate(
@@ -2404,23 +2479,25 @@ impl Broker {
         )
     }
 
+    fn set_authorized(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+    ) -> bool {
+        set.available_in(context)
+            && self
+                .authorize_capability(context, capability, set, None)
+                .allowed
+    }
+
     fn authorized_sets(
         &self,
         context: &AuthenticatedContext,
     ) -> Vec<(&CapabilityId, &ConstraintSet)> {
         self.constraints
             .iter()
-            .filter(|(capability, set)| {
-                set.route.is_generic()
-                    && storage_scope_permits(context, set)
-                    && (set.constraints.storage.is_none() || context.chat_scope().is_some())
-                    && render_chat_slots(set.constraints.http.as_ref(), context.chat_scope())
-                        .is_ok()
-                    && probe_permits(context, set.effect)
-                    && self
-                        .authorize_capability(context, capability, set, None)
-                        .allowed
-            })
+            .filter(|(capability, set)| self.set_authorized(context, capability, set))
             .collect()
     }
 
@@ -2520,23 +2597,37 @@ impl Broker {
             }
             None => None,
         };
-        let memory_word = self.is_chat_memory_word(word);
-        let context = attested.as_ref().map_or(peer, |(context, _)| context);
-        let installed = self
+        let owner = self
             .registry
-            .command_words_by_provider()
-            .into_iter()
-            .any(|(_, words)| words.iter().any(|candidate| candidate == word));
+            .manifests()
+            .find(|manifest| {
+                manifest
+                    .command_words
+                    .iter()
+                    .any(|candidate| candidate == word)
+            })
+            .ok_or_else(|| BrokerHostError::UnknownCommandWord {
+                word: word.to_owned(),
+            })?;
+        let sets = || {
+            owner.capabilities.iter().filter_map(|capability| {
+                self.constraints
+                    .get(&capability.id)
+                    .map(|set| (&capability.id, set))
+            })
+        };
+        let memory_word = sets().any(|(_, set)| set.route.is_chat_memory());
         let reachable = if memory_word {
             attested.as_ref().is_some_and(|(context, claim)| {
                 self.memory_surface(context, &claim.agent).is_some()
             })
         } else {
-            self.command_words(context)
-                .iter()
-                .any(|candidate| candidate == word)
+            let context = attested.as_ref().map_or(peer, |(context, _)| context);
+            (context.chat_scope().is_some()
+                || !sets().any(|(_, set)| set.constraints.storage.is_some()))
+                && sets().any(|(id, set)| self.set_authorized(context, id, set))
         };
-        if installed && !reachable {
+        if !reachable {
             return Ok(CommandRunOutcome::Rendered {
                 stdout: String::new(),
                 stderr: format!("dekopon-shell: {word}: not granted in this conversation\n"),
@@ -2647,7 +2738,7 @@ impl Broker {
 
     #[must_use]
     pub fn chat_memory_ceiling(&self) -> Option<ChatMemorySurface> {
-        let config = self.chat_memory.as_ref()?;
+        let config = self.chat_memory.durable()?;
         Some(ChatMemorySurface {
             max_lookback_turns: config.max_lookback_turns,
             prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
@@ -3180,8 +3271,19 @@ impl Broker {
             .collect()
     }
 
-    fn is_chat_memory_word(&self, word: &str) -> bool {
-        self.chat_memory_words().iter().any(|value| value == word)
+    fn configured_memory(
+        &self,
+        context: &AuthenticatedContext,
+        agent: &AgentId,
+    ) -> Option<ChatMemorySurface> {
+        let config = self.chat_memory.durable()?;
+        if !config.enabled_for(agent) || context.chat_scope().is_none() {
+            return None;
+        }
+        Some(ChatMemorySurface {
+            max_lookback_turns: config.max_lookback_turns,
+            prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
+        })
     }
 
     fn memory_surface(
@@ -3189,10 +3291,7 @@ impl Broker {
         context: &AuthenticatedContext,
         agent: &AgentId,
     ) -> Option<ChatMemorySurface> {
-        let config = self.chat_memory.as_ref()?;
-        if !config.enabled_for(agent) || context.chat_scope().is_none() {
-            return None;
-        }
+        let surface = self.configured_memory(context, agent)?;
         for route in CapabilityRoute::CHAT_MEMORY {
             let (capability, set) = self.constraints.routed(route)?;
             if !self
@@ -3202,10 +3301,7 @@ impl Broker {
                 return None;
             }
         }
-        Some(ChatMemorySurface {
-            max_lookback_turns: config.max_lookback_turns,
-            prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
-        })
+        Some(surface)
     }
 
     fn available_capability(&self, capability: &CapabilityId) -> Option<AvailableCapability> {
@@ -3283,7 +3379,7 @@ impl Broker {
                 .storage_limits()
                 .ok_or(BrokerError::MemoryUnavailable)?
                 .clone(),
-            memory: self.chat_memory.clone(),
+            memory: self.chat_memory.durable().cloned(),
         })
     }
 
@@ -3424,19 +3520,14 @@ impl Broker {
         };
         let memory_route = set.route.is_chat_memory();
         let (policy, authority, memory) = if memory_route {
-            let memory = match self
-                .chat_memory
-                .as_ref()
-                .map_or(ContinuityPolicy::Paranoid, |config| {
-                    config.continuity_policy
-                }) {
+            let memory = match self.chat_memory.continuity_policy() {
                 ContinuityPolicy::Relaxed => MemoryContinuity::Relaxed,
                 ContinuityPolicy::Paranoid => MemoryContinuity::Paranoid {
                     surface: self.memory_surface_v2(context)?,
                     legacy: self.legacy_continuity(context)?,
                     on_unproven: self
                         .chat_memory
-                        .as_ref()
+                        .durable()
                         .and_then(|config| config.continuity_migration.as_ref())
                         .map(|migration| migration.on_unproven)
                         .unwrap_or_default(),
@@ -3501,7 +3592,7 @@ impl Broker {
         route: CapabilityRoute,
         request: &mut InvocationRequest,
     ) -> Result<(), &'static str> {
-        let config = self.chat_memory.as_ref().ok_or("memory-unavailable")?;
+        let config = self.chat_memory.durable().ok_or("memory-unavailable")?;
         request.input = match route {
             CapabilityRoute::ChatMemoryRecent => {
                 let last = request
@@ -3812,9 +3903,13 @@ impl Broker {
             bytes,
             chatgpt_account,
             jwt,
-            http_assertion,
+            control,
         } = self.secrets.resolver.resolve(proposal.secret()).await?;
-        if let Some((signer, operation)) = http_assertion {
+        if let Some(ControlSigning { key, operations }) = control {
+            let operation = operations
+                .get(&grant.binding_id)
+                .cloned()
+                .ok_or(CredentialFailure::Binding)?;
             let chat = context.chat_scope().ok_or(CredentialFailure::Binding)?;
             if chat.transport.as_str() == CONSOLE_SMOKE_TRANSPORT {
                 return Err(CredentialFailure::Binding);
@@ -3830,19 +3925,20 @@ impl Broker {
                     .clone(),
                 agent: agent.clone(),
                 transport: chat.transport.clone(),
-                transport_kind: Some(chat.kind),
+                transport_kind: chat.kind,
                 conversation: chat.conversation.clone(),
                 invocation: invocation.clone(),
             };
-            let audience = signer.audience().to_owned();
-            let issue = Arc::new(move |now, deadline, body_sha256| {
-                signer
-                    .sign_http(&operation, scope.clone(), now, deadline, body_sha256)
-                    .ok()
+            let issue = Arc::new(move |origin: &str, window, body_sha256| {
+                match key.sign_http(origin, &operation, &scope, window, body_sha256) {
+                    Ok(token) => Some(token),
+                    Err(error) => {
+                        tracing::warn!(event = "gateway_control_signing_failed", error = %error);
+                        None
+                    }
+                }
             });
-            return Ok(Some(BoundCredential::attested_bearer(
-                grant, audience, issue,
-            )?));
+            return Ok(Some(BoundCredential::attested_bearer(grant, issue)?));
         }
         let credential = match proposal.sink() {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
@@ -3959,7 +4055,7 @@ impl Broker {
         if set.route == CapabilityRoute::ChatMemoryRecord {
             let config = self
                 .chat_memory
-                .as_ref()
+                .durable()
                 .ok_or(BrokerError::MemoryUnavailable)?;
             let object = request
                 .input
@@ -4402,6 +4498,9 @@ impl Broker {
                 )
             }
             Err(failure) => {
+                if let BrokerHostError::Storage { source } = failure.error.as_ref() {
+                    source.trace_io_failure();
+                }
                 let error = public_host_error(&failure.error).to_owned();
                 let detail = provider_failure_detail(&failure.error);
                 let mut evidence = vec![policy_evidence];
@@ -5216,6 +5315,11 @@ fn emit_audit_event(event: &AuditEvent) {
     }
 }
 
+fn usage_count(mut values: impl Iterator<Item = u64>) -> Option<u64> {
+    let first = values.next()?;
+    values.try_fold(first, u64::checked_add)
+}
+
 fn emit_audit_event_record(event: &AuditEvent) {
     match event {
         AuditEvent::Decision {
@@ -5310,48 +5414,62 @@ fn emit_audit_event_record(event: &AuditEvent) {
             duration_ms,
             error,
             error_detail,
+            error_cause,
             http_calls,
             storage_scope_commitment,
             storage,
-        } => tracing::info!(
-            target: "dekopon_broker::audit",
-            {
-                audit.event = "broker.execution",
-                invocation.id = %invocation,
-                capability.id = %capability,
-                decision.id = decision_id.as_str(),
-                principal = principal.as_ref().map(ToString::to_string),
-                actor.kind = actor.as_ref().map(actor_kind),
-                actor.id = actor.as_ref().map(actor_id),
-                via = via.as_ref().map(ToString::to_string),
-                subject = attested_subject.as_ref().map(ToString::to_string),
-                provider = provider.as_ref().map(ToString::to_string),
-                authorized.by = authorized_by.as_ref().map(ToString::to_string),
-                policy.ids = joined(policy_ids),
-                policy.digest = policy_digest.as_deref(),
-                provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
-                secret = secret.as_ref().map(ToString::to_string),
-                secret.sink = secret_sink.as_ref().map(ToString::to_string),
-                effect = ?effect,
-                risk = ?risk,
-                outcome = ?outcome,
-                process.exit.code = exit_status.map(std::num::NonZeroU8::get),
-                duration_ms = duration_ms,
-                error = error.as_deref(),
-                error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
-                error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
-                http.calls = rendered(http_calls),
-                vm.session = http_calls
-                    .iter()
-                    .find_map(|call| call.vm_session.as_ref())
-                    .map(dekopon_core::VmSession::as_str),
-                storage.scope_commitment = storage_scope_commitment
-                    .as_ref()
-                    .map(StorageScopeCommitment::as_str),
-                storage.evidence = storage.as_ref().and_then(rendered),
-            },
-            "broker.execution"
-        ),
+        } => {
+            let receipts = || http_calls.iter().filter_map(|call| call.usage.as_ref());
+            let estimated_cost = receipts()
+                .filter_map(|usage| usage.estimated_cost_usd.as_ref()?.as_f64())
+                .reduce(|a, b| a + b)
+                .filter(|sum| sum.is_finite());
+            tracing::info!(
+                target: "dekopon_broker::audit",
+                {
+                    audit.event = "broker.execution",
+                    invocation.id = %invocation,
+                    capability.id = %capability,
+                    decision.id = decision_id.as_str(),
+                    principal = principal.as_ref().map(ToString::to_string),
+                    actor.kind = actor.as_ref().map(actor_kind),
+                    actor.id = actor.as_ref().map(actor_id),
+                    via = via.as_ref().map(ToString::to_string),
+                    subject = attested_subject.as_ref().map(ToString::to_string),
+                    provider = provider.as_ref().map(ToString::to_string),
+                    authorized.by = authorized_by.as_ref().map(ToString::to_string),
+                    policy.ids = joined(policy_ids),
+                    policy.digest = policy_digest.as_deref(),
+                    provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
+                    secret = secret.as_ref().map(ToString::to_string),
+                    secret.sink = secret_sink.as_ref().map(ToString::to_string),
+                    effect = ?effect,
+                    risk = ?risk,
+                    outcome = ?outcome,
+                    process.exit.code = exit_status.map(std::num::NonZeroU8::get),
+                    duration_ms = duration_ms,
+                    error = error.as_deref(),
+                    error.cause = error_cause.as_ref().map(dekopon_core::BoundedDisplay::text),
+                    error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
+                    error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
+                    http.calls = rendered(http_calls),
+                    usage.result_count = usage_count(receipts().filter_map(|usage| usage.result_count)),
+                    usage.estimated_cost_usd = estimated_cost,
+                    usage.input_tokens = usage_count(receipts().filter_map(|usage| usage.input_tokens)),
+                    usage.output_tokens = usage_count(receipts().filter_map(|usage| usage.output_tokens)),
+                    usage.total_tokens = usage_count(receipts().filter_map(|usage| usage.total_tokens)),
+                    vm.session = http_calls
+                        .iter()
+                        .find_map(|call| call.vm_session.as_ref())
+                        .map(dekopon_core::VmSession::as_str),
+                    storage.scope_commitment = storage_scope_commitment
+                        .as_ref()
+                        .map(StorageScopeCommitment::as_str),
+                    storage.evidence = storage.as_ref().and_then(rendered),
+                },
+                "broker.execution"
+            );
+        }
     }
 }
 
@@ -5461,6 +5579,15 @@ fn execution_event(
         duration_ms,
         error,
         error_detail,
+        error_cause: provider_failure.and_then(|failure| {
+            if let BrokerHostError::Invoke { source, .. }
+            | BrokerHostError::Instantiate { source, .. } = failure
+            {
+                Some(dekopon_core::bounded_display(&source.root_cause()))
+            } else {
+                None
+            }
+        }),
         http_calls,
         storage_scope_commitment,
         storage,
@@ -5476,6 +5603,21 @@ fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDet
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
         }
+        BrokerHostError::HostCallRejected {
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(detail),
+            ..
+        } => Some(ProviderFailureDetail::new(
+            detail.code.as_str(),
+            &detail.message,
+        )),
+        BrokerHostError::AssetOverBudget => Some(ProviderFailureDetail::new(
+            "asset-storage",
+            "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space.",
+        )),
+        BrokerHostError::AssetInput { source } => Some(ProviderFailureDetail::new(
+            "asset-input",
+            &source.to_string(),
+        )),
         BrokerHostError::HostCallRejected {
             reason:
                 dekopon_broker_host::HostCallRejection::Http(
@@ -5687,13 +5829,7 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidCommandRun { .. } => "command-rewrite-failed",
         BrokerHostError::Timeout { .. } => "provider-timeout",
         BrokerHostError::PeerDisconnected => "peer-disconnected",
-        BrokerHostError::HostCallRejected { reason, .. } => match reason {
-            dekopon_broker_host::HostCallRejection::Http(violation) => violation.label(),
-            dekopon_broker_host::HostCallRejection::MonotonicOverflow
-            | dekopon_broker_host::HostCallRejection::RandomTooLarge
-            | dekopon_broker_host::HostCallRejection::RandomEntropy
-            | dekopon_broker_host::HostCallRejection::AssetCallRejected => reason.label(),
-        },
+        BrokerHostError::HostCallRejected { reason, .. } => reason.label(),
         BrokerHostError::StorageCallRejected { reason, .. } => match reason {
             StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
             StorageRejection::Class(StorageFailureClass::Timeout) => "storage-timeout",

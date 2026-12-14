@@ -1405,6 +1405,37 @@ fn host_limits_deserialize_positive_exact_capability_fuel_overrides() {
 }
 
 #[tokio::test]
+async fn a_journal_only_policy_reaches_the_session_without_granting_durable_memory() {
+    use dekopon_broker_protocol::{BrokerClient, ContinuityPolicy, FrameLimits};
+    let fixture = ManagedBroker::gateway();
+    fixture.publish_lock('1');
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config()).unwrap()).unwrap();
+    for invalid in [
+        json!({"continuityPolicy": "unknown"}),
+        json!({"continuityPolicy": "relaxed", "enabledAgents": ["chat-agent"]}),
+    ] {
+        document["chatMemory"] = invalid;
+        assert!(serde_json::from_value::<config::BrokerdConfig>(document.clone()).is_err());
+    }
+    document["chatMemory"] = json!({"continuityPolicy": "relaxed"});
+    write_config(&fixture.config(), &document);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = fixture.serve(async { stopped.await.unwrap() });
+    fixture.ready(&task).await;
+    let client =
+        BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let session = client
+        .session_surface(Some(mapped_slack_channel_claim()))
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(session.continuity_policy, ContinuityPolicy::Relaxed);
+    assert!(session.chat_memory.is_none());
+}
+
+#[tokio::test]
 async fn chat_memory_rejects_a_host_fuel_ceiling_that_cannot_reach_compaction() {
     let uid = current_uid();
     let directory = tempfile::tempdir().expect("configuration fixture");
@@ -1635,17 +1666,19 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         .space_grants(&gateway, Some(&attestor), Some(&claim))
         .expect("mapped channel grants");
     assert_eq!(actual_space, ids);
+    let login = dekopon_core::github::GithubLogin::new("alice-dev").unwrap();
+    let principal = broker.display_principal(&claim.subjects).unwrap();
+    let logins = BTreeMap::from([(principal.clone(), login.clone())]);
     let actual_response = ResponseEnvelope::chat_capabilities(
         actual,
         actual_words,
         actual_help,
         memory,
-        broker.display_principal(&claim.subjects),
+        Some(principal),
     )
+    .with_github_login(Some(login.clone()))
     .with_space(Some(actual_space));
-    let actual_bytes = serde_json::to_vec(&actual_response)
-        .expect("mapped response")
-        .len();
+    let actual_bytes = super::encoded_capability_response(&actual_response).unwrap();
 
     let ceiling_bytes = serde_json::to_vec(
         &ResponseEnvelope::chat_capabilities(
@@ -1655,6 +1688,7 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             broker.chat_memory_ceiling(),
             broker.principal_ceiling(),
         )
+        .with_github_login(Some(login))
         .with_space(Some(ids)),
     )
     .expect("ceiling response encodes")
@@ -1662,18 +1696,18 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     assert!(ceiling_bytes > peer_bytes);
     assert!(ceiling_bytes >= actual_bytes);
     assert!(matches!(
-        validate_capability_responses(&broker, &identities, actual_bytes - 1),
+        validate_capability_responses(&broker, &identities, &logins, actual_bytes - 1),
         Err(BrokerdError::CapabilityCeilingTooLarge { .. })
     ));
 
-    let error = validate_capability_responses(&broker, &identities, peer_bytes)
+    let error = validate_capability_responses(&broker, &identities, &logins, peer_bytes)
         .expect_err("a frame that cannot carry a session's answer must refuse to start");
     assert!(
         matches!(error, BrokerdError::CapabilityCeilingTooLarge { length, maximum }
             if length == ceiling_bytes && maximum == peer_bytes),
         "{error}"
     );
-    validate_capability_responses(&broker, &identities, ceiling_bytes)
+    validate_capability_responses(&broker, &identities, &logins, ceiling_bytes)
         .expect("a frame that carries the widest answer starts");
 }
 
@@ -1919,14 +1953,14 @@ async fn a_configuration_directory_merges_fragments_and_refuses_every_collision(
     }
     write_config(&directory.join("host.yaml"), &host);
     write_config(
-        &directory.join("people.yaml"),
+        &directory.join(".people.yaml"),
         &json!({"apiVersion": config::CONFIG_API_VERSION, "principals": principals}),
     );
     write_config(
         &directory.join("probe.yaml"),
         &json!({"apiVersion": config::CONFIG_API_VERSION, "capabilities": capabilities}),
     );
-    write_owner_only(&directory.join("probe.cedar"), POLICIES.as_bytes());
+    write_owner_only(&directory.join(".probe.cedar"), POLICIES.as_bytes());
 
     let resolved = config::load(&directory, uid)
         .await
@@ -3330,6 +3364,158 @@ pub(super) fn generation_invocation(
     }
 }
 
+thread_local! {
+    pub(super) static READ_ONLY_MOUNT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test]
+async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_last_policy() {
+    use std::os::unix::fs::symlink;
+
+    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits, GenerationOutcome};
+    use tracing_subscriber::prelude::*;
+
+    let fixture = ManagedBroker::gateway();
+    fixture.publish_lock('1');
+    let root = fixture.directory.path().join("broker.d");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut host: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config()).unwrap()).unwrap();
+    let peers = host.as_object_mut().unwrap().remove("identities").unwrap();
+    host.as_object_mut().unwrap().remove("policiesPath");
+    host["socketPath"] = json!("../broker.sock");
+    host["providerSet"] = json!({"lockPath": "../providers.lock.yaml", "storePath": "../store"});
+    let policy = fs::read_to_string(fixture.directory.path().join("policies.cedar")).unwrap();
+    let (prompt, grant) = policy.split_at(policy.find("@id(\"chat-agent-upper\")").unwrap());
+    let publish = |name: &str, extra: &[(&str, &str)]| {
+        let generation = root.join(name);
+        fs::create_dir(&generation).unwrap();
+        write_config(&generation.join("host.yaml"), &host);
+        write_config(
+            &generation.join("peers@chart.yaml"),
+            &json!({"apiVersion": config::CONFIG_API_VERSION, "identities": peers}),
+        );
+        fs::write(generation.join("prompt.cedar"), prompt).unwrap();
+        for (key, body) in extra {
+            fs::write(generation.join(key), body).unwrap();
+        }
+        symlink(name, root.join("..data_tmp")).unwrap();
+        fs::rename(root.join("..data_tmp"), root.join("..data")).unwrap();
+        for entry in fs::read_dir(&generation).unwrap() {
+            let key = entry.unwrap().file_name();
+            fs::set_permissions(generation.join(&key), fs::Permissions::from_mode(0o444)).unwrap();
+            if !root.join(&key).is_symlink() {
+                symlink(Path::new("..data").join(&key), root.join(key)).unwrap();
+            }
+        }
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_symlink() && !path.exists() {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    };
+
+    publish("..initial", &[(".disabled.cedar", grant)]);
+    assert!(matches!(
+        config::load(&root, current_uid()).await,
+        Err(config::ConfigError::Projection(
+            dekopon_core::projection::ProjectionError::Untrusted { .. }
+        ))
+    ));
+    READ_ONLY_MOUNT.set(Some(root.clone()));
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(super::serve(
+        root.clone(),
+        async { stopped.await.unwrap() },
+        super::ShutdownDeadline::default(),
+        LOCK_POLL,
+    ));
+    fixture.ready(&task).await;
+    let client =
+        BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let granted = async || {
+        let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
+        let surface = client.session_surface(Some(claim)).await.unwrap();
+        surface
+            .capabilities
+            .iter()
+            .any(|item| item.capability.id.as_str() == "cli-probe.upper")
+    };
+    let apply = async || {
+        let (old, _) = client.observe_generation().await.unwrap();
+        let (next, outcome) = client.prepare_generation(old).await.unwrap();
+        assert_eq!(outcome, GenerationOutcome::Prepared);
+        assert_eq!(
+            client.commit_generation(next).await.unwrap(),
+            GenerationOutcome::Applied
+        );
+    };
+
+    assert!(!granted().await);
+    publish("..added", &[("grant.cedar", grant)]);
+    assert!(!granted().await);
+    apply().await;
+    assert!(granted().await);
+    publish(
+        "..removed",
+        &[
+            (".disabled.cedar", grant),
+            (".disabled.yaml", "socketPath: /elsewhere.sock"),
+            ("README", "notes"),
+        ],
+    );
+    apply().await;
+    assert!(!granted().await);
+
+    let (active, _) = client.observe_generation().await.unwrap();
+    for (name, key, body, reason) in [
+        (
+            "..collision",
+            "peers.yaml",
+            "{}",
+            "broker configuration is invalid: peers.yaml collides with the chart-rendered identities. Rename it or set broker.configDirectory.peers=false",
+        ),
+        (
+            "..resident",
+            "limits.yaml",
+            "serverLimits: {maxConnections: 12}",
+            r#"broker configuration changed restart-required categories: ["serverLimits"]"#,
+        ),
+        (
+            "..invalid-policy",
+            "bad.cedar",
+            "permit(principal, action, resource);",
+            "policy is missing an @id annotation",
+        ),
+        (
+            "..broken",
+            "bad.yaml",
+            "strict: \"open\n",
+            "broker configuration is invalid: broker configuration is not strict valid YAML/JSON (line 2, column 1)",
+        ),
+    ] {
+        publish(name, &[("grant.cedar", grant), (key, body)]);
+        assert_eq!(
+            client.prepare_generation(active.clone()).await.unwrap(),
+            (active.clone(), GenerationOutcome::Refused)
+        );
+        assert!(!granted().await);
+        let errors = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
+        assert_eq!(errors.last().unwrap().field("error"), Some(reason));
+    }
+    publish("..repaired", &[("grant.cedar", grant)]);
+    apply().await;
+    assert!(granted().await);
+    stop.send(()).unwrap();
+    stopped_within(task).await.unwrap();
+    READ_ONLY_MOUNT.set(None);
+}
+
 #[tokio::test]
 async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() {
     use dekopon_broker_protocol::{
@@ -3477,6 +3663,95 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
     let mut output = Vec::new();
     std::io::Read::read_to_end(&mut receiver, &mut output).unwrap();
     assert_eq!(output, b"{\"text\":\"HELLOHELLO\"}\n");
+    stop.send(()).unwrap();
+    stopped_within(task).await.unwrap();
+}
+
+#[tokio::test]
+async fn github_login_edits_leave_tools_and_broker_decisions_unchanged() {
+    use dekopon_broker_protocol::{
+        Attestation, BrokerClient, ClientError, FrameLimits, GenerationOutcome, InvocationOutcome,
+        InvokeAssets, SessionRefusal, Streams,
+    };
+    let fixture = ManagedBroker::gateway();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config()).unwrap()).unwrap();
+    document["principals"]["bob"] = json!({
+        "subjects": ["drn:slack:user:t0123abc:ubob"], "githubLogin": "bob-dev"
+    });
+    write_config(&fixture.config(), &document);
+    fixture.publish_lock('1');
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = fixture.serve(async { stopped.await.unwrap() });
+    fixture.ready(&task).await;
+    let client =
+        BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
+    let baseline = client.session_surface(Some(claim.clone())).await.unwrap();
+    let speaker = baseline.participant.as_ref().unwrap();
+    assert_eq!(speaker.github_login, None);
+    assert_eq!(baseline.capabilities.len(), 1);
+    assert_eq!(
+        baseline.capabilities[0].capability.id.as_str(),
+        "cli-probe.upper"
+    );
+    for (index, login) in [None, Some("alice-dev"), Some("Alice-New"), None]
+        .into_iter()
+        .enumerate()
+    {
+        if index != 0 {
+            let entry = &mut document["principals"][speaker.principal.as_str()];
+            if let Some(login) = login {
+                entry["githubLogin"] = json!(login);
+            } else {
+                entry.as_object_mut().unwrap().remove("githubLogin");
+            }
+            write_config(&fixture.config(), &document);
+            let (old, _) = client.observe_generation().await.unwrap();
+            let (next, prepared) = client.prepare_generation(old).await.unwrap();
+            assert_eq!(prepared, GenerationOutcome::Prepared);
+            assert_eq!(
+                client.commit_generation(next).await.unwrap(),
+                GenerationOutcome::Applied
+            );
+        }
+        let mut surface = client.session_surface(Some(claim.clone())).await.unwrap();
+        let actual = surface.participant.as_mut().unwrap().github_login.take();
+        assert_eq!(actual.as_ref().map(|name| name.as_str()), login);
+        assert_eq!(surface, baseline);
+        let github = dekopon_core::AttestedSubject::github_user("alice-dev", 42).unwrap();
+        assert!(matches!(
+            client
+                .session_surface(Some(Attestation::for_subject(github, claim.agent.clone())))
+                .await,
+            Err(ClientError::SessionRefused(SessionRefusal::UnmappedSubject))
+        ));
+        for (agent, outcome) in [
+            ("chat-agent", InvocationOutcome::Succeeded),
+            ("other-agent", InvocationOutcome::Denied),
+        ] {
+            let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let result = client
+                .invoke(
+                    Some(Attestation::for_subject(
+                        slack_subjects(),
+                        agent.parse().unwrap(),
+                    )),
+                    generation_invocation(&format!("login-{agent}-{index}"), false),
+                    InvokeAssets {
+                        streams: Some(Streams {
+                            stdin: None,
+                            stdout: stdout.into(),
+                        }),
+                        ..Default::default()
+                    },
+                    async |_upcall| unreachable!(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.result.outcome, outcome);
+        }
+    }
     stop.send(()).unwrap();
     stopped_within(task).await.unwrap();
 }
@@ -4669,9 +4944,13 @@ async fn a_changed_lock_closes_admission_at_once_and_a_connected_call_still_fini
     );
 
     let limits = FrameLimits::default();
-    write_frame(&mut connected, &RequestEnvelope::capabilities(None), limits)
-        .await
-        .expect("send on the connection opened before the change");
+    write_frame(
+        &mut connected,
+        &RequestEnvelope::capabilities(None, None),
+        limits,
+    )
+    .await
+    .expect("send on the connection opened before the change");
     let response = read_frame::<_, ResponseEnvelope>(&mut connected, limits)
         .await
         .expect("the draining broker answers");
@@ -5180,5 +5459,220 @@ async fn each_storage_fs_quota_conflict_fails_at_boot() {
             )
         };
         assert!(matched, "{conflict}: {error}");
+    }
+}
+
+struct UsageProbe {
+    execution: dekopon_test_support::Record,
+    call: serde_json::Value,
+    output: Vec<u8>,
+}
+
+async fn probe_usage(
+    format: Option<&str>,
+    body: &str,
+    input: serde_json::Value,
+    expected: dekopon_capability::InvocationOutcome,
+) -> UsageProbe {
+    use dekopon_broker_host::{Streams, asset::AssetInputs};
+    use dekopon_test_support::{CaptureLayer, LoopbackServer};
+    use tokio::io::AsyncReadExt as _;
+    use tracing_subscriber::prelude::*;
+
+    let fixture = WorkflowFixture::new();
+    let server = LoopbackServer::once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).as_bytes());
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    document["identities"] = json!([document["identities"][1]]);
+    document["identities"][0]["uid"] = json!(current_uid());
+    if let Some(format) = format {
+        document["http"] = json!({"usageReceipts": {"http-probe": format}});
+    }
+    document["assets"] = json!({"rootPath":"assets", "maxInFlightBytes": 1_048_576});
+    document["capabilities"]["http-probe"]["constraints"]["http"] = json!({
+        "allowedHosts":[server.authority()], "allowPlaintextLoopback":true,
+        "allowedMethods":["POST"], "maxRequests":1, "maxRequestBytes":1024,
+        "maxResponseBytes":1_048_576
+    });
+    write_config(&fixture.config, &document);
+    let (candidate, report) = candidate_or_refusal(&fixture.config, super::Mode::Boot).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let ready = candidate.unwrap().ready;
+    let peer = &ready.identities[&current_uid()];
+    let mut request = generation_invocation("usage-probe", false);
+    request.capability = "http-probe.fetch".parse().unwrap();
+    request.input = input;
+    request.input["uri"] = json!(format!("{}/v1/probe", server.url()));
+    let claim =
+        dekopon_broker::Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap())
+            .bound_to(request.id.clone());
+    let capture = CaptureLayer::workspace();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (stdout, mut reader) = tokio::net::UnixStream::pair().unwrap();
+    let assets = AssetInputs {
+        streams: Some(Streams {
+            stdin: None,
+            stdout: stdout.into_std().unwrap().into(),
+        }),
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    let (result, read) = tokio::join!(
+        ready.broker.invoke(
+            &peer.context,
+            peer.attestor.as_ref(),
+            Some(&claim),
+            request,
+            assets
+        ),
+        reader.read_to_end(&mut output)
+    );
+    read.unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.result.outcome, expected, "{:?}", result.result);
+    let wire = server.request_text();
+    assert!(wire.starts_with("POST /v1/probe HTTP/1.1\r\n"));
+    let headers = wire.to_ascii_lowercase();
+    assert!(headers.contains(&format!("\r\nhost: {}\r\n", server.authority())));
+    assert!(!headers.contains("authorization:") && !headers.contains("cookie:"));
+    assert!(server.recorded().is_empty());
+    server.join();
+    let records = capture.events_where(
+        "dekopon_broker::audit",
+        &[
+            ("audit.event", "broker.execution"),
+            ("invocation.id", "usage-probe"),
+        ],
+    );
+    let [execution] = records.try_into().expect("one execution");
+    let calls: Vec<serde_json::Value> =
+        serde_json::from_str(execution.field("http.calls").unwrap()).unwrap();
+    let [call] = calls.try_into().expect("one HTTP request");
+    assert_eq!(call["status"], 200);
+    assert_eq!(execution.field("capability.id"), Some("http-probe.fetch"));
+    assert_eq!(
+        execution.field("principal"),
+        document["principals"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .map(String::as_str)
+    );
+    assert!(!format!("{execution:?}").contains("PRIVATE"));
+    UsageProbe {
+        execution,
+        call,
+        output,
+    }
+}
+
+#[tokio::test]
+async fn exa_usage_survives_truncated_probe_output() {
+    let body = format!(
+        r#"{{"results":[{{"text":"PRIVATE{}"}},{{}}],"costDollars":{{"total":0.007}}}}"#,
+        "x".repeat(65536)
+    );
+    let UsageProbe {
+        execution,
+        call,
+        output,
+    } = probe_usage(
+        Some("exa"),
+        &body,
+        json!({"method":"POST"}),
+        dekopon_capability::InvocationOutcome::Succeeded,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["bodyTruncated"], true);
+    assert_eq!(
+        call["usage"],
+        json!({"resultCount": 2, "estimatedCostUsd": 0.007})
+    );
+    assert_eq!(execution.field("usage.result_count"), Some("2"));
+    assert_eq!(execution.field("usage.estimated_cost_usd"), Some("0.007"));
+    assert_eq!(execution.field("usage.input_tokens"), None);
+}
+
+#[tokio::test]
+async fn image_usage_survives_a_denied_attachment_after_streaming() {
+    let body = format!(
+        r#"{{"data":[{{"b64_json":"PRIVATE{}"}}],"usage":{{"input_tokens":3,"output_tokens":5,"total_tokens":8,"extra":"PRIVATE"}}}}"#,
+        "A".repeat(131072)
+    );
+    let UsageProbe {
+        execution, call, ..
+    } = probe_usage(
+        Some("gptImage"),
+        &body,
+        json!({"assetMode":"stream","references":[]}),
+        dekopon_capability::InvocationOutcome::Failed,
+    )
+    .await;
+    assert_eq!(execution.field("outcome"), Some("Failed"));
+    assert_eq!(execution.field("error.code"), Some("denied"));
+    assert_eq!(
+        call["usage"],
+        json!({"inputTokens": 3, "outputTokens": 5, "totalTokens": 8})
+    );
+    assert_eq!(execution.field("usage.input_tokens"), Some("3"));
+    assert_eq!(execution.field("usage.output_tokens"), Some("5"));
+    assert_eq!(execution.field("usage.total_tokens"), Some("8"));
+    assert_eq!(execution.field("usage.result_count"), None);
+}
+
+#[tokio::test]
+async fn partial_image_usage_keeps_zero_and_omits_the_missing_total() {
+    let UsageProbe {
+        execution, call, ..
+    } = probe_usage(
+        Some("gptImage"),
+        r#"{"usage":{"input_tokens":0,"output_tokens":42},"results":[{}]}"#,
+        json!({"method":"POST"}),
+        dekopon_capability::InvocationOutcome::Succeeded,
+    )
+    .await;
+    assert_eq!(call["usage"], json!({"inputTokens":0, "outputTokens":42}));
+    assert_eq!(execution.field("usage.input_tokens"), Some("0"));
+    assert_eq!(execution.field("usage.output_tokens"), Some("42"));
+    assert_eq!(execution.field("usage.total_tokens"), None);
+    assert_eq!(execution.field("usage.result_count"), None);
+}
+
+#[tokio::test]
+async fn unconfigured_or_unreadable_usage_leaves_execution_unchanged() {
+    for (format, body) in [
+        (
+            None,
+            r#"{"results":[],"costDollars":{"total":2},"usage":{"total_tokens":9}}"#,
+        ),
+        (Some("exa"), r#"{"text":"PRIVATE"}"#),
+        (Some("gptImage"), r#"{"usage":{"input_tokens":"PRIVATE"}}"#),
+        (Some("exa"), r#"{"results":[],"costDollars":"#),
+    ] {
+        let UsageProbe {
+            execution, call, ..
+        } = probe_usage(
+            format,
+            body,
+            json!({"method":"POST"}),
+            dekopon_capability::InvocationOutcome::Succeeded,
+        )
+        .await;
+        for key in [
+            "usage.result_count",
+            "usage.estimated_cost_usd",
+            "usage.input_tokens",
+            "usage.output_tokens",
+            "usage.total_tokens",
+        ] {
+            assert_eq!(execution.field(key), None, "{execution:?}");
+        }
+        assert!(call.get("usage").is_none());
     }
 }

@@ -6,12 +6,12 @@ use tracing::Instrument as _;
 
 use super::{
     engine::{Sender, SlotTask},
-    journal::{self, CorruptStem, Keep},
+    journal::{self, CorruptStem},
     record::{ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage, SummaryPlan, TurnId},
 };
 use crate::{
-    asset::AssetAccess,
-    config::{RecallSource, memory::SummaryModel},
+    asset::{AssetAccess, AssetSourceRef},
+    config::memory::SummaryModel,
     conversation::ConversationKey,
     follow::PendingFollow,
     routes::BoundRoute,
@@ -26,7 +26,7 @@ pub(crate) struct PostReply {
     pub captured: CapturedTurn,
     pub arrivals: Vec<Vec<u64>>,
     pub attachments: crate::config::memory::AttachmentSummaries,
-    pub keep: Keep,
+    pub room_message: Option<RoomMessage>,
     pub plan: Option<SummaryPlan>,
     pub recalled: Option<journal::records::Snapshot>,
 }
@@ -52,25 +52,13 @@ pub(crate) fn plan(route: &BoundRoute) -> Option<SummaryPlan> {
     })
 }
 
-pub(crate) fn keep(recall: RecallSource, source: Option<RoomMessage>) -> Keep {
-    match recall {
-        RecallSource::Journal => Keep::Journal(source),
-        RecallSource::None | RecallSource::Platform => Keep::ExchangesOnly,
-    }
-}
-
 pub(crate) fn report_policy(route: &BoundRoute) {
-    let (Some(window), Some(knobs)) = (route.memory.window(), route.memory_knobs.as_ref()) else {
+    let Some(knobs) = route.memory_knobs.as_ref() else {
         return;
     };
     let summaries = plan(route);
     tracing::info!(
         event = "gateway_memory_policy",
-        recall = match window.recall {
-            RecallSource::None => "none",
-            RecallSource::Journal => "journal",
-            RecallSource::Platform => "platform",
-        },
         memory.hot_turns = knobs.hot_turns.get(),
         memory.summaries.parts = knobs.summaries.as_ref().map_or(0, |plan| plan.parts.len()),
         memory.summaries.model = summaries.as_ref().map(|plan| plan.model.as_str()),
@@ -175,16 +163,22 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 captured,
                 arrivals,
                 attachments,
-                keep,
+                room_message,
                 plan,
                 recalled,
             } = reply;
             let stem = key.journal_stem();
-            let (next_asset_id, inventory) = match &keep {
-                Keep::Journal(Some(_)) => (1, Vec::new()),
-                Keep::Journal(None) | Keep::ExchangesOnly => {
-                    (access.next_asset_id(), store.inventory(&access))
+            let next_asset_id = access.next_asset_id();
+            let mut inventory = store.inventory(&access);
+            let pending_end = match &room_message {
+                Some(_) => {
+                    inventory.retain(|asset| {
+                        matches!(asset.source, Some(AssetSourceRef::Generated { .. }))
+                    });
+                    // Room uploads live only in the active room and must survive journal maintenance.
+                    1
                 }
+                None => next_asset_id,
             };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();
@@ -196,7 +190,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                     captured: &captured,
                     arrivals: &arrivals,
                     attachments,
-                    keep,
+                    room_message,
                     plan,
                     inventory: &inventory,
                     next_asset_id,
@@ -208,11 +202,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             let appended = match appended {
                 Ok(appended) => appended,
                 Err(error) => {
-                    tracing::warn!(
-                        event = "gateway_journal_append_failed",
-                        reason = error.label(),
-                        "gateway.journal.append.failed"
-                    );
+                    error.report();
                     None
                 }
             };
@@ -232,7 +222,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 .as_ref()
                 .filter(|_| planned)
                 .map(|header| (header.id, header.turn));
-            maintain(&journal, summaries.as_ref(), &stem, record, next_asset_id);
+            maintain(&journal, summaries.as_ref(), &stem, record, pending_end);
             Some(Persisted {
                 stem,
                 access,

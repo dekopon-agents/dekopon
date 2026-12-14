@@ -107,23 +107,23 @@ pub(crate) mod bindings {
     });
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostCallRejection {
     Http(dekopon_http_host::PolicyViolation),
     MonotonicOverflow,
     RandomTooLarge,
     RandomEntropy,
-    AssetCallRejected,
+    AssetCallRejected(dekopon_provider_sdk::asset::AssetError),
 }
 
 impl HostCallRejection {
-    pub const fn label(self) -> &'static str {
+    pub const fn label(&self) -> &'static str {
         match self {
             Self::Http(violation) => violation.label(),
             Self::MonotonicOverflow => "monotonic-overflow",
             Self::RandomTooLarge => "random-too-large",
             Self::RandomEntropy => "random-entropy",
-            Self::AssetCallRejected => "asset-call-rejected",
+            Self::AssetCallRejected(_) => "asset-call-rejected",
         }
     }
 }
@@ -247,6 +247,7 @@ pub struct BrokerHostOptions {
     pub plaintext_hosts: PlaintextHosts,
     pub extra_ca_bundles: Arc<Vec<Vec<u8>>>,
     pub non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
+    pub usage_receipts: Arc<BTreeMap<ProviderId, dekopon_http_host::UsageFormat>>,
     pub provider_settings: Arc<BTreeMap<ProviderId, String>>,
     pub test_clock: Option<std::time::SystemTime>,
     pub loopback_https_pin: Option<dekopon_http_host::LoopbackHttpsPin>,
@@ -261,6 +262,7 @@ impl Default for BrokerHostOptions {
             plaintext_hosts: PlaintextHosts::default(),
             extra_ca_bundles: Arc::new(Vec::new()),
             non_public_https: Arc::new(Vec::new()),
+            usage_receipts: Arc::default(),
             provider_settings: Arc::new(BTreeMap::new()),
             test_clock: None,
             loopback_https_pin: None,
@@ -354,7 +356,8 @@ impl From<LockedProviderSource> for ProviderSource {
     }
 }
 
-const MAX_FUEL_YIELD_INTERVAL: u64 = 10_000;
+// In the shell benchmark, 50k sped up two Python workers without delaying Slack posts, while 1M delayed them.
+const MAX_FUEL_YIELD_INTERVAL: u64 = 50_000;
 
 const fn fuel_yield_interval(fuel: u64) -> u64 {
     if fuel < MAX_FUEL_YIELD_INTERVAL {
@@ -450,6 +453,7 @@ struct Runtime {
     plaintext_hosts: PlaintextHosts,
     extra_ca_bundles: Arc<Vec<Vec<u8>>>,
     non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
+    usage_receipts: Arc<BTreeMap<ProviderId, dekopon_http_host::UsageFormat>>,
     provider_settings: Arc<BTreeMap<ProviderId, String>>,
     test_clock: Option<std::time::SystemTime>,
     loopback_https_pin: Option<dekopon_http_host::LoopbackHttpsPin>,
@@ -497,6 +501,7 @@ impl Runtime {
             plaintext_hosts: options.plaintext_hosts.clone(),
             extra_ca_bundles: Arc::clone(&options.extra_ca_bundles),
             non_public_https: Arc::clone(&options.non_public_https),
+            usage_receipts: Arc::clone(&options.usage_receipts),
             provider_settings: Arc::clone(&options.provider_settings),
             test_clock: options.test_clock,
             loopback_https_pin: options.loopback_https_pin.clone(),
@@ -638,8 +643,10 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
     > {
         use bindings::dekopon::http1_1_0::client as wit;
         let Some(directory) = self.assets.directory()? else {
-            self.assets
-                .reject(bindings::dekopon::asset::asset::ErrorCode::Unconfigured);
+            self.assets.reject(
+                bindings::dekopon::asset::asset::ErrorCode::Unconfigured,
+                "configure assets.rootPath before streaming HTTP",
+            );
             return Ok(Err(wit::HttpError {
                 code: wit::ErrorCode::Internal,
                 message: "unconfigured: configure assets.rootPath before streaming HTTP".to_owned(),
@@ -685,11 +692,15 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
             Ok(response) => response,
             Err(error) => {
                 if self.http.client.asset_over_budget() {
-                    self.assets
-                        .reject(bindings::dekopon::asset::asset::ErrorCode::OverBudget);
+                    self.assets.reject(
+                        bindings::dekopon::asset::asset::ErrorCode::OverBudget,
+                        "broker asset disk capacity exhausted",
+                    );
                 } else if self.http.client.asset_spool_failed() {
-                    self.assets
-                        .reject(bindings::dekopon::asset::asset::ErrorCode::Io);
+                    self.assets.reject(
+                        bindings::dekopon::asset::asset::ErrorCode::Io,
+                        "could not store the streamed HTTP response",
+                    );
                 }
                 return Ok(Err(http::map_error(error)));
             }
@@ -711,7 +722,7 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
         {
             Ok(handle) => handle,
             Err(error) => {
-                self.assets.reject(error.code);
+                self.assets.reject(error.code, &error.message);
                 return Ok(Err(wit::HttpError {
                     code: wit::ErrorCode::Internal,
                     message: error.message,
@@ -1308,7 +1319,7 @@ impl BrokerWasmProvider {
         if let Some(pin) = test_imports.and_then(|imports| imports.loopback_https_pin.as_ref()) {
             ceilings.loopback_https_pin = Some(pin.clone());
         }
-        let http = match HttpState::invoke(
+        let mut http = match HttpState::invoke(
             constraints.http.clone(),
             constraints.secret_use.clone(),
             credential,
@@ -1322,6 +1333,9 @@ impl BrokerWasmProvider {
             Ok(http) => http,
             Err(source) => return Err(BrokerHostError::HttpConfiguration { source }.into()),
         };
+        if let Some(&format) = self.runtime.usage_receipts.get(&self.manifest.id) {
+            http.client.set_usage_format(format);
+        }
         #[cfg(feature = "native-test")]
         let http = match test_imports.and_then(|imports| imports.http_transport.clone()) {
             Some(transport) => HttpState {
@@ -1389,8 +1403,8 @@ impl BrokerWasmProvider {
         // A caught, typed disk failure stays terminal even if later guest work times out or is
         // refused; never infer exhaustion from cancellation itself.
         if matches!(
-            store.data().assets.violation(),
-            Some(bindings::dekopon::asset::asset::ErrorCode::OverBudget)
+            store.data().assets.violation().map(|failure| failure.code),
+            Some(dekopon_provider_sdk::asset::AssetErrorCode::OverBudget)
         ) {
             executed = Err(BrokerHostError::AssetOverBudget);
         }
@@ -1556,11 +1570,11 @@ impl BrokerWasmProvider {
                 reason: HostCallRejection::Http(reason),
             });
         }
-        if store.data().assets.violation().is_some() {
+        if let Some(failure) = store.data().assets.violation() {
             return Err(BrokerHostError::HostCallRejected {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
-                reason: HostCallRejection::AssetCallRejected,
+                reason: HostCallRejection::AssetCallRejected(failure.clone()),
             });
         }
         if let Some(reason) = store.data().storage.violation() {
@@ -1979,6 +1993,14 @@ impl BrokerProviderRegistry {
                 source: provider.source.clone(),
                 artifact_bytes: provider.artifact_bytes,
                 artifact_sha256: provider.artifact_sha256.clone(),
+                imports: provider
+                    .pre
+                    .instance_pre()
+                    .component()
+                    .component_type()
+                    .imports(&provider.runtime.engine)
+                    .map(|(name, _)| name.to_owned())
+                    .collect(),
                 manifest: provider.manifest.clone(),
             })
     }
@@ -2214,7 +2236,7 @@ impl BrokerProviderRegistry {
                     .storage_host()
                     .ok_or(BrokerHostError::StorageDisabled)?;
                 Some(
-                    offload(move || {
+                    storage::offload_storage(move || {
                         if grant.interface() == StorageInterface::Workspace {
                             host.begin_workspace(grant)
                                 .map(|session| storage::Transaction::Workspace(Box::new(session)))

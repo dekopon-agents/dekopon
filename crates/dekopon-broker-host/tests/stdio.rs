@@ -228,6 +228,54 @@ async fn a_0_3_0_component_is_refused_at_load_on_the_invoke_type() {
     assert!(format!("{source:?}").contains("invoke"), "{source:?}");
 }
 
+#[tokio::test]
+async fn a_spinning_guest_yields_to_its_deadline_and_peer_cancellation() {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::time::{Instant, timeout_at};
+
+    let component = component(
+        "call $stdout i32.const 3072 i32.const 5 i32.const 56 call $write
+         (loop $spin br $spin) call $ok",
+    );
+    let limits = BrokerHostLimits::default();
+    assert_eq!(limits.fuel_yield_interval(), 50_000);
+    let registry = BrokerProviderRegistry::load([component.path()], limits)
+        .await
+        .unwrap();
+    for cancel in [false, true] {
+        let (stdout, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let mut assets = streams(None, stdout);
+        assets.cancel = Some(receiver);
+        let timeout_ms = if cancel { 5_000 } else { 50 };
+        let invocation = registry.invoke(authorized(timeout_ms), None, assets);
+        tokio::pin!(invocation);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut ready = [0; 5];
+        tokio::select! {
+            result = &mut invocation => panic!("guest never started spinning: {result:?}"),
+            result = peer.read_exact(&mut ready) => result.unwrap(),
+        };
+        assert_eq!(&ready, b"boom\n");
+        let stop = if cancel {
+            sender.send(true).unwrap();
+            Instant::now()
+        } else {
+            deadline
+        };
+        let failure = timeout_at(stop + Duration::from_millis(100), invocation)
+            .await
+            .expect("guest stops within 100 ms")
+            .expect_err("spinning guest cannot succeed");
+        assert!(matches!(
+            (cancel, *failure.error),
+            (true, BrokerHostError::PeerDisconnected) | (false, BrokerHostError::Timeout { .. })
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disconnected_peer_cancels_a_parked_read_and_closes_stdout() {
     let (stdin, _writer) = UnixStream::pair().unwrap();

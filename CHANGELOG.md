@@ -7,6 +7,91 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.122.0] - 2026-12-14
+
+### Added
+
+- The gateway-control provider lets agents pipe a task to a named model with `dekopon agent spawn` and receive the answer in the same turn.
+- Operators can look up a Slack message's live stage, elapsed time and outcome with `dekopon-gatewayd message-status`.
+- Agents granted gateway-actions.post can send separate messages and files to the current Slack conversation while working.
+- People can choose an operator-approved model for new private Slack threads without changing existing conversations.
+- Suggest an optional history command when the start of a Slack or Discord thread is missing and the speaker can read it.
+- Local replies include a trace ID for finding turns in daemon logs, including failed turns.
+- Chat agents can use Claude directly with an Anthropic API key and switch models when credit runs out.
+- A worked example for restricting provider reads to the current thread and selecting credentials per agent.
+- Preview, save and reset a personal Slack and Discord answer footer with model, effort, steps, tokens, timing, retry and cache details.
+- Shell scripts can build, update and iterate over Bash indexed arrays while preserving spaces and empty entries.
+- Operators can configure a GitHub login per person so the model can identify whose PRs and issues to look up in shared and direct chats.
+- Slack receive traces show the connection's first envelope receipt time and any retry count and reason Slack supplied.
+- Chat agents can stream answers and use tools directly through Amazon Bedrock with a Bedrock token or AWS credentials.
+- Agents can repeat reminders and checks until cancelled, investigate quietly and report a finding again when it returns.
+- Slack agents can show a live checklist for longer tasks and deliver the full answer separately.
+- WhatsApp routes can mark the message being answered with 🍊 and clear it when the turn ends.
+- List prompt and tool access by route with the offline access command.
+- Operators can opt into Exa result counts and estimated costs and image token counts on broker execution records.
+- Direct messages recall saved facts and procedure summaries from mounted learning skills before the first model request.
+- Slack agents can ask a multiple-choice question and resume the task when the requester selects an answer.
+- WhatsApp accepts DOC, DOCX, XLSX, PPTX, RTF, CSV and TXT files for questions in captions or follow-up messages.
+- Slack routes can opt into thumbs-up wakes on individual answers.
+- Heart and fire reactions privately rate Slack answers without a model call.
+- Routes can queue follow-ups as separate turns or let compatible Slack corrections steer the active turn.
+- Provider authors can check ordered HTTP exchanges against a built component and inspect requests after a failed call.
+- Failover routes continue unanswered calls on the next model after retries, including streams cut off mid-JSON or mid-UTF-8.
+- Live chat progress shows when model retries will stop and clears when the model starts answering.
+
+### Changed
+
+- Gateway controls use published RSA keys and identify the acting agent and principal. Replace httpAssertion with signedJwt and per-binding operation, and controlApi.verifierKey with controlApi.jwksUri.
+- Broker logs explain provider traps, disk errors, HTTP transport failures and refused OAuth refreshes.
+- Persistent chats use gateway memory automatically. Move sessions.journal.path to sessions.memory.path and remove memory.recall.
+- Slack group DM threads with separate histories can answer concurrently while channel memory keeps turns in arrival order.
+- Discord streams a compact preview and expands it into the finished reply with a step summary and footer.
+- Local sockets require listed subjects for messages and stops.
+- File transfer traces summarize byte counts, timing and failures once per transfer or writer.
+- The gateway warns when a failed Slack conversation lookup drops a mention and identifies missing read permissions.
+- Slack group DMs and private threads can reuse cached OpenRouter tool steps after restart for participants with matching grants.
+- Kubernetes broker.d reloads preserve the chart’s file selection, keeping hidden grants inactive and ignoring unrelated ConfigMap keys.
+- Reject GitHub ID-form patterns in Cedar context.subject like comparisons.
+- Agents with watch access are prompted to report PR check results in the original chat after pushing a fix.
+- The broker's relaxed continuity policy now preserves journal replay and record reads across tool changes.
+- Slack Agent keeps Working and Stop visible through accepted work and delivery without posting generic activity messages.
+- File tool errors explain missing permissions, exhausted send allowances and size limits, with guidance on using the original.
+- Slack link previews identify the post they expand, and shared room history remembers when Slack supplied a preview without replaying the quote.
+- Shell output now reports how many lines were omitted and shows how to search or select a line range.
+- Waiting Slack follow-ups no longer become history-only entries after 30 seconds.
+- Busy replies now explain that the request wasn't kept and ask you to resend the whole request, including the link.
+- Long Slack text answers continue across messages. Stop interrupts delivery between posts, and history keeps the confirmed text.
+- Slack reports interrupted answers in the original conversation and remembers only the confirmed answer text.
+
+### Removed
+
+- Failover step attempts and route failoverBackoff settings. Each model controls its own retries.
+
+### Fixed
+
+- An interrupted chat journal write no longer erases earlier turns during cleanup or restart.
+- Discord retries slow or rate-limited channel lookups while continuing to receive messages.
+- A slow Discord upload no longer delays replies, history reads or attachments in other channels.
+- Long Telegram group replies now finish even when Telegram includes a thread ID on an ordinary reply.
+- Telegram and WhatsApp retry a rate-limited reply part once and log the reason if it still fails.
+- Long cut selections and Base64 pipelines no longer exhaust the default script step budget on ordinary files.
+- Pressing Stop on someone else’s Discord reply leaves the partial answer and controls intact.
+- Journal replay keeps fitting reviews intact and trims oversized tool results before omitting the newest turn.
+- Repeated file sends now tell the agent when the current reply will omit the file.
+- Generated pictures remain editable by their original numbers after idle cleanup or a gateway restart while journal history and storage allow.
+- Unanswered messages keep active conversations from triggering a pause reminder.
+
+### Security
+
+- Provider sync requires approval for new host imports and write capabilities relabeled read-only.
+
+## [dekopon-chart-0.99.11] - 2026-12-14
+
+### Changed
+
+- Chart 0.99.11 targets core v0.122.0 and renders the `v0.122.0` image tag.
+- Kubernetes broker.d reloads preserve the chart’s file selection, keeping hidden grants inactive and ignoring unrelated ConfigMap keys.
+
 ## [0.121.0] - 2026-12-14
 
 ### Added

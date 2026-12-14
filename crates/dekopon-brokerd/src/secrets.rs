@@ -16,7 +16,9 @@ use dekopon_broker::{
     BrokerBuildError, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial, SecretResolutionError,
     SecretResolver, SecretUseBinding,
 };
-use dekopon_broker_protocol::gateway_control::Signer;
+use dekopon_broker_protocol::gateway_control::{
+    INSPECT_OPERATION, SETTINGS_PATCH_OPERATION, SETTINGS_READ_OPERATION, SPAWN_OPERATION,
+};
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_core::OffloadTrace;
 use dekopon_core::{
@@ -53,7 +55,7 @@ use crate::github_app::{
     Installation,
 };
 
-use crate::token_issuer::{SelfSignedIssuer, SignedJwtConfig, SignedJwtConfigError};
+use crate::token_issuer::{Issuer, JwtSource, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
 pub(crate) mod oauth2;
@@ -98,7 +100,6 @@ impl RefreshError {
 }
 
 type HmacSha256 = Hmac<Sha256>;
-const MAX_HTTP_ASSERTION_KEY_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 enum SecretMapApiVersion {
@@ -275,13 +276,7 @@ enum SecretSource {
         permissions: Option<BTreeMap<String, String>>,
     },
     #[serde(rename = "signedJwt")]
-    SignedJwt(Box<SignedJwtConfig>),
-    HttpAssertion {
-        private_key: PathBuf,
-        issuer: String,
-        audience: String,
-        operation: String,
-    },
+    SignedJwt(Box<JwtSource>),
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -347,6 +342,7 @@ enum DocumentFormat {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Binding {
+    operation: Option<String>,
     id: String,
     capabilities: BTreeSet<CapabilityId>,
     sink: SecretSinkKind,
@@ -381,11 +377,7 @@ struct ResolvedEntry {
 enum Minted {
     Chatgpt(chatgpt::ChatGptSubscription),
     GithubApp(Box<GithubAppCredential>),
-    SignedJwt(Box<SelfSignedIssuer>),
-    HttpAssertion {
-        signer: Arc<Signer>,
-        operation: Arc<str>,
-    },
+    SignedJwt(Issuer),
 }
 
 impl Minted {
@@ -396,24 +388,14 @@ impl Minted {
                 .resolve()
                 .await
                 .map(|token| SecretMaterial::new(token.into_inner().into_bytes())),
-            Self::HttpAssertion { signer, operation } => Ok(SecretMaterial::http_assertion(
-                Arc::clone(signer),
-                Arc::clone(operation),
-            )),
-            Self::SignedJwt(source) => source
-                .issue()
-                .await
-                .map(|issued| {
-                    SecretMaterial::issued_jwt(
-                        issued.token,
-                        issued.jti,
-                        issued.exp,
-                        issued.helper_path,
-                    )
-                })
-                .map_err(|error| RefreshError::Unavailable {
-                    category: error.category(),
-                }),
+            Self::SignedJwt(source) => {
+                source
+                    .resolve()
+                    .await
+                    .map_err(|error| RefreshError::Unavailable {
+                        category: error.category(),
+                    })
+            }
         }
     }
 }
@@ -616,8 +598,7 @@ impl ScheduledCatalog {
                 | SecretSource::KubernetesApi { .. }
                 | SecretSource::ChatgptSubscription { .. }
                 | SecretSource::GithubApp { .. }
-                | SecretSource::SignedJwt(_)
-                | SecretSource::HttpAssertion { .. } => None,
+                | SecretSource::SignedJwt(_) => None,
             })
             .collect()
     }
@@ -695,8 +676,7 @@ impl SecretResolver for MapResolver {
         })?;
         let source = match entry.minted.as_deref() {
             Some(Minted::Chatgpt(source)) => source,
-            Some(Minted::GithubApp(_) | Minted::SignedJwt(_) | Minted::HttpAssertion { .. })
-            | None => {
+            Some(Minted::GithubApp(_) | Minted::SignedJwt(_)) | None => {
                 return Err(SecretResolutionError {
                     category: "egress-profile-unsupported",
                 });
@@ -750,8 +730,7 @@ impl SecretResolver for MapResolver {
             | SecretSource::KubernetesApi { .. }
             | SecretSource::ChatgptSubscription { .. }
             | SecretSource::GithubApp { .. }
-            | SecretSource::SignedJwt(_)
-            | SecretSource::HttpAssertion { .. } => tracing::Span::none(),
+            | SecretSource::SignedJwt(_) => tracing::Span::none(),
         };
         if let Some(minted) = &entry.minted {
             return minted.resolve().await.map_err(|error| {
@@ -820,8 +799,7 @@ impl MapResolver {
         match source {
             SecretSource::ChatgptSubscription { .. }
             | SecretSource::GithubApp { .. }
-            | SecretSource::SignedJwt(_)
-            | SecretSource::HttpAssertion { .. } => Err(SourceError::Config),
+            | SecretSource::SignedJwt(_) => Err(SourceError::Config),
             SecretSource::SecureFile { path } => {
                 read_private_file(path, self.expected_uid, HARD_MAX_SOURCE_RESPONSE_BYTES).await
             }
@@ -1430,10 +1408,8 @@ impl SecretSource {
                 credentials_file, ..
             } => Some(credentials_file.clone()),
             Self::OAuth2Refresh { seed_path, .. } => seed_path.clone(),
-            Self::GithubApp { private_key, .. } | Self::HttpAssertion { private_key, .. } => {
-                Some(private_key.clone())
-            }
-            Self::SignedJwt(config) => Some(config.private_key.clone()),
+            Self::GithubApp { private_key, .. } => Some(private_key.clone()),
+            Self::SignedJwt(config) => Some(config.private_key().to_path_buf()),
             Self::ChatgptSubscription { auth_file } => Some(auth_file.clone()),
             Self::SecureFile { .. } | Self::KubernetesProjection { .. } => None,
         }
@@ -1469,7 +1445,6 @@ impl SecretSource {
             Self::ChatgptSubscription { .. } => "chatgpt-subscription",
             Self::GithubApp { .. } => "github-app",
             Self::SignedJwt(_) => "signed-jwt",
-            Self::HttpAssertion { .. } => "http-assertion",
         }
     }
 
@@ -1491,30 +1466,6 @@ impl SecretSource {
                 vec![Some(Absolute(path))]
             }
             Self::SignedJwt(_) => Vec::new(),
-            Self::HttpAssertion {
-                private_key,
-                issuer,
-                audience,
-                operation,
-            } => {
-                let origin = |value: &str| {
-                    Url::parse(value).is_ok_and(|url| {
-                        url.scheme() == "https" && url.origin().ascii_serialization() == value
-                    })
-                };
-                vec![
-                    Some(Absolute(private_key)),
-                    (!origin(issuer) || !origin(audience)).then_some(Refuse(
-                        "HTTP assertion issuer and audience must be exact HTTPS origins",
-                    )),
-                    (operation.is_empty()
-                        || operation.len() > 128
-                        || !operation.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-                        }))
-                    .then_some(Refuse("invalid HTTP assertion operation")),
-                ]
-            }
             Self::GithubApp {
                 app_id: _,
                 installation_id: _,
@@ -1895,8 +1846,7 @@ async fn lint_entries(entries: &[SecretEntry], uid: u32) -> Vec<String> {
             | SecretSource::KubernetesApi { .. }
             | SecretSource::ChatgptSubscription { .. }
             | SecretSource::GithubApp { .. }
-            | SecretSource::SignedJwt(_)
-            | SecretSource::HttpAssertion { .. } => continue,
+            | SecretSource::SignedJwt(_) => continue,
         };
         let Ok(bytes) = bytes else { continue };
         let capabilities = entry
@@ -1955,7 +1905,9 @@ fn signed_jwt_runners<'a>(
     sources: impl IntoIterator<Item = (&'a SecretDrn, &'a SecretSource)>,
 ) -> impl Iterator<Item = (SecretDrn, SecretDrn)> {
     sources.into_iter().filter_map(|(drn, source)| {
-        if let SecretSource::SignedJwt(config) = source {
+        if let SecretSource::SignedJwt(config) = source
+            && let JwtSource::Persona(config) = config.as_ref()
+        {
             Some((drn.clone(), config.runner_secret.clone()))
         } else {
             None
@@ -1982,34 +1934,9 @@ async fn check_material(
         SecretSource::GithubApp { private_key, .. } => check_github_app_key(&private_key, uid)
             .await
             .map_err(|reason| failure("privateKey", private_key, reason)),
-        SecretSource::HttpAssertion {
-            private_key,
-            issuer,
-            audience,
-            ..
-        } => {
-            let key = read_private_file(&private_key, uid, MAX_HTTP_ASSERTION_KEY_BYTES)
-                .await
-                .map_err(|source| {
-                    failure(
-                        "privateKey",
-                        private_key.clone(),
-                        MaterialError::Source(source),
-                    )
-                })?;
-            Signer::from_pkcs8(&key, issuer, audience)
-                .map(drop)
-                .map_err(|_error| {
-                    failure(
-                        "privateKey",
-                        private_key,
-                        MaterialError::Config("expected Ed25519 PKCS#8 DER"),
-                    )
-                })
-        }
         SecretSource::SignedJwt(config) => {
-            let path = config.private_key.clone();
-            offload(move || SelfSignedIssuer::open(*config, uid, &mut Sha256::new()))
+            let path = config.private_key().to_path_buf();
+            offload(move || config.open(uid, &mut Sha256::new()))
                 .await
                 .map_err(|error| failure("privateKey", path, MaterialError::Task(error.into())))?
                 .map(drop)
@@ -2080,7 +2007,7 @@ async fn check_github_app_key(path: &Path, uid: u32) -> Result<(), MaterialError
 }
 
 fn entry_bindings(
-    entry: SecretEntry,
+    mut entry: SecretEntry,
     problems: &mut Vec<String>,
 ) -> ((SecretDrn, SecretSource, Projection), Vec<SecretUseBinding>) {
     if entry.destinations.is_empty()
@@ -2094,29 +2021,61 @@ fn entry_bindings(
             entry.drn
         ));
     }
-    if matches!(entry.source, SecretSource::HttpAssertion { .. })
-        && (entry.bindings.is_empty()
-            || entry.bindings.iter().any(|binding| {
-                binding.sink != SecretSinkKind::HttpBearer
-                    || dekopon_http_host::attested_scope(
-                        &binding.allowed_methods,
-                        &binding.allowed_paths,
-                    )
-                    .is_none()
-                    || binding.max_injections != 1
-                    || binding.allow_query
-            })
-            || !matches!(entry.projection.format, DocumentFormat::Raw)
-            || entry.projection.pointer.is_some()
-            || entry.projection.decode_base64)
-    {
-        problems.push(format!(
-            "{} HTTP assertion requires one exact GET or PATCH, or one segment-prefix POST, per bearer binding and raw key material",
-            entry.drn
-        ));
-    }
+    let mut control = match &mut entry.source {
+        SecretSource::SignedJwt(config) => match config.as_mut() {
+            JwtSource::Control(config) => Some(config),
+            JwtSource::Persona(_) => None,
+        },
+        SecretSource::SecureFile { .. }
+        | SecretSource::KubernetesProjection { .. }
+        | SecretSource::OnePasswordConnect { .. }
+        | SecretSource::VaultKv1 { .. }
+        | SecretSource::VaultKv2 { .. }
+        | SecretSource::AwsSecretsManager { .. }
+        | SecretSource::AwsSsmParameter { .. }
+        | SecretSource::GcpSecretManager { .. }
+        | SecretSource::AzureKeyVault { .. }
+        | SecretSource::KubernetesTokenRequest { .. }
+        | SecretSource::KubernetesApi { .. }
+        | SecretSource::ChatgptSubscription { .. }
+        | SecretSource::GithubApp { .. }
+        | SecretSource::OAuth2Refresh { .. } => None,
+    };
     let mut bindings = Vec::with_capacity(entry.bindings.len());
     for (position, binding) in entry.bindings.into_iter().enumerate() {
+        if let Some(config) = &mut control {
+            let method = match binding.operation.as_deref() {
+                Some(INSPECT_OPERATION | SETTINGS_READ_OPERATION) => Some("GET"),
+                Some(SETTINGS_PATCH_OPERATION) => Some("PATCH"),
+                Some(SPAWN_OPERATION) => Some("POST"),
+                _ => None,
+            };
+            if binding.sink != SecretSinkKind::HttpBearer
+                || dekopon_http_host::attested_scope(
+                    &binding.allowed_methods,
+                    &binding.allowed_paths,
+                )
+                .is_none()
+                || method.is_none()
+                || method != binding.allowed_methods.first().map(String::as_str)
+                || binding.max_injections != 1
+                || binding.allow_query
+            {
+                problems.push(format!("{} binding #{} requires a signedJwt control operation matching one exact GET or PATCH, or one segment-prefix POST, with one httpBearer injection and no query", entry.drn, position + 1));
+            }
+            if let Some(operation) = binding.operation {
+                config
+                    .operations
+                    .insert(binding.id.clone(), operation.into());
+            }
+        } else if binding.operation.is_some() {
+            problems.push(format!(
+                "{} binding #{} operation requires signedJwt without runnerSecret",
+                entry.drn,
+                position + 1
+            ));
+        }
+
         if let Some(host) = binding
             .allowed_hosts
             .iter()
@@ -2222,13 +2181,14 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
         .iter()
         .filter_map(|entry| {
             let source = entry.get("source")?;
-            if source.get("kind")?.as_str()? != "signedJwt" {
-                return None;
-            }
-            source.get("kid")?;
+            let problem = match source.get("kind")?.as_str()? {
+                "httpAssertion" => SignedJwtConfigError::AssertionRemoved,
+                "signedJwt" if source.get("kid").is_some() => SignedJwtConfigError::KidRemoved,
+                _ => return None,
+            };
             Some(SignedJwtProblem {
                 secret: entry.get("drn")?.as_str()?.parse().ok()?,
-                source: SignedJwtConfigError::KidRemoved,
+                source: problem,
             })
         })
         .collect();
@@ -2420,9 +2380,6 @@ async fn validate_map(
     let runners = signed_jwt_runners(entries.iter().map(|(drn, (source, _))| (drn, source)))
         .collect::<Vec<_>>();
     let jwt_problems = signed_jwt_binding_problems(&runners, &bindings);
-    if runners.is_empty() && jwt_problems.is_empty() && !problems.is_empty() {
-        return Err(SecretMapError::Validation { problems });
-    }
     let minting = entries
         .iter()
         .filter(|(_, (source, _))| {
@@ -2431,9 +2388,7 @@ async fn validate_map(
                     && jwt_problems.is_empty()
                     && matches!(
                         source,
-                        SecretSource::ChatgptSubscription { .. }
-                            | SecretSource::GithubApp { .. }
-                            | SecretSource::HttpAssertion { .. }
+                        SecretSource::ChatgptSubscription { .. } | SecretSource::GithubApp { .. }
                     ))
         })
         .map(|(drn, (source, _))| (drn.clone(), source.clone()))
@@ -2601,26 +2556,9 @@ fn mint_sources(
                 },
             )
             .map(|credential| Minted::GithubApp(Box::new(credential))),
-            SecretSource::HttpAssertion {
-                private_key,
-                issuer,
-                audience,
-                operation,
-            } => open_http_assertion(
-                &private_key,
-                expected_uid,
-                issuer,
-                audience,
-                &mut minted_digest,
-            )
-            .map(|signer| Minted::HttpAssertion {
-                signer: Arc::new(signer),
-                operation: operation.into(),
-            })
-            .map_err(|error| format!("{drn} privateKey {}: {error}", private_key.display())),
             SecretSource::SignedJwt(config) => {
-                match SelfSignedIssuer::open(*config, expected_uid, &mut minted_digest) {
-                    Ok(issuer) => Ok(Minted::SignedJwt(Box::new(issuer))),
+                match config.open(expected_uid, &mut minted_digest) {
+                    Ok(issuer) => Ok(Minted::SignedJwt(issuer)),
                     Err(errors) => {
                         jwt_problems.extend(errors.into_iter().map(|source| SignedJwtProblem {
                             secret: drn.clone(),
@@ -2664,21 +2602,6 @@ fn mint_sources(
         chatgpt,
         minted_digest: minted_digest.finalize().into(),
     })
-}
-
-fn open_http_assertion(
-    path: &Path,
-    uid: u32,
-    issuer: String,
-    audience: String,
-    digest: &mut Sha256,
-) -> Result<Signer, String> {
-    let key = read_trusted_file(path, uid, FileTier::Private, MAX_HTTP_ASSERTION_KEY_BYTES)
-        .map_err(|error| error.to_string())?;
-    let signer = Signer::from_pkcs8(&key, issuer, audience).map_err(|error| error.to_string())?;
-    digest.update([4]);
-    digest.update(Sha256::digest(key));
-    Ok(signer)
 }
 
 fn read_github_app_pem(path: &Path, uid: u32) -> Result<Vec<u8>, FileHygieneError> {
@@ -3531,7 +3454,7 @@ mod push_token_tests;
 #[cfg(test)]
 mod record_path_exclusivity;
 #[cfg(test)]
-mod signed_jwt_tests;
+pub(crate) mod signed_jwt_tests;
 #[cfg(test)]
 mod source_row_tests;
 #[cfg(test)]
@@ -3858,50 +3781,30 @@ secrets:
     }
 
     #[tokio::test]
-    async fn gateway_assertion_source_loads_its_key_and_rejects_a_broad_binding() {
-        use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
-
-        let directory = tempfile::tempdir().expect("tempdir");
-        let key = directory.path().join("key");
+    async fn the_retired_assertion_source_names_the_new_binding() {
+        let directory = tempfile::tempdir().unwrap();
         let map = directory.path().join("map.yaml");
-        let document = format!(
-            r#"apiVersion: dekopon.dev/secret-map/v1alpha1
+        write(
+            &map,
+            br"apiVersion: dekopon.dev/secret-map/v1alpha1
 mapRevision: test
 secrets:
   - drn: drn:secret:gateway/assertion
-    source:
-      kind: httpAssertion
-      privateKey: {}
-      issuer: https://broker.example
-      audience: https://gateway.example
-      operation: agent.inspect
-    destinations: [gateway.example]
-    bindings:
-      - id: inspect
-        capabilities: [gateway-control.agent.inspect]
-        sink: httpBearer
-        allowedHosts: [gateway.example]
-        allowedMethods: [GET]
-        allowedPaths: [{{ match: exact, path: /v1/agent }}]
-"#,
-            key.display()
-        );
-        write(&map, document.as_bytes()).await;
-        write(&key, b"invalid PKCS#8").await;
+    source: {kind: httpAssertion}
+    bindings: []
+",
+        )
+        .await;
+        let Err(SecretMapError::SignedJwtValidation { jwt_problems, .. }) = load(&map, uid()).await
+        else {
+            panic!("expected replacement diagnostic")
+        };
         assert!(matches!(
-            load(&map, uid()).await,
-            Err(SecretMapError::Validation { .. })
-        ));
-
-        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        write(&key, private.as_ref()).await;
-        assert_eq!(load(&map, uid()).await.unwrap().drns().count(), 1);
-
-        let broad = document.replace("match: exact", "match: segmentPrefix");
-        write(&map, broad.as_bytes()).await;
-        assert!(matches!(
-            load(&map, uid()).await,
-            Err(SecretMapError::Validation { .. })
+            jwt_problems.as_slice(),
+            [super::SignedJwtProblem {
+                source: super::SignedJwtConfigError::AssertionRemoved,
+                ..
+            }]
         ));
     }
 

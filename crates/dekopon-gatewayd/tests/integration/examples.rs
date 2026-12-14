@@ -69,7 +69,6 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
             idle_timeout_ms: 900_000,
             max_turns: 12,
             max_bytes: Some(65_536),
-            recall: None,
             forget_after_ms: None,
             hot_turns: None,
             summaries: None,
@@ -221,6 +220,51 @@ fn write_gateway_fixture(path: &std::path::Path, contents: &str) {
 }
 
 #[test]
+fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
+    use serde_json::json;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("gatewayd.yaml");
+    write_gateway_fixture(
+        &temporary.path().join("dekopon.yaml"),
+        &read("dekopon.yaml"),
+    );
+    for (mode, recall) in [
+        ("persistent", json!("journal")),
+        ("persistent", json!("platform")),
+        ("persistent", json!("none")),
+        ("oneShot", json!(null)),
+    ] {
+        let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+        config["routes"][0]["memory"] = json!({"mode": mode, "recall": recall});
+        config["sessions"]["journal"] = json!({"path": "journal"});
+        write_gateway_fixture(&path, &config.to_string());
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+            .arg("check")
+            .arg(&path)
+            .args(["--output", "json"])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let problems = report["problems"].as_array().unwrap();
+        for (key, replacement) in [
+            ("sessions.journal", "sessions.memory.path"),
+            ("memory.recall", "Omit recall"),
+            ("memory.recall", "oneShot"),
+        ] {
+            assert!(
+                problems.iter().any(|problem| problem
+                    .as_str()
+                    .is_some_and(|text| text.contains(key) && text.contains(replacement))),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn standalone_gateway_examples_pass_check_offline() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let catalog = root.join("examples/native-readonly/catalog.yaml");
@@ -261,7 +305,10 @@ fn standalone_gateway_examples_pass_check_offline() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 6, "one example per transport kind");
+    assert_eq!(
+        checked, 7,
+        "one example per transport kind and one for Bedrock"
+    );
 }
 
 fn gateway_diff(

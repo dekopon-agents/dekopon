@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use dekopon_agent::{
-    BrokerLeg, ProgressEvent, ProgressNote, ShellRuntime,
+    BrokerLeg, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::BrokerClient;
@@ -100,7 +100,6 @@ impl Children {
             .routes
             .models
             .get(model)
-            .filter(|config| served(config))
             .cloned()
             .ok_or(ChildRefusal::UnknownModel)?;
         if !self
@@ -181,10 +180,7 @@ impl Children {
         let prompt = prompt(task);
         let span = tracing::Span::current();
         if let Some(progress) = &parent.origin.progress {
-            progress.emit(ProgressEvent::Note {
-                text: ProgressNote::working(config.name()),
-                eta: None,
-            });
+            progress.child_started(config.name());
         }
         let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
@@ -192,7 +188,7 @@ impl Children {
                     let model = models
                         .client_bound(&config, model_runtime, signal.watch())
                         .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config);
+                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
                     let upstream = model.model_key().upstream().to_owned();
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
@@ -217,15 +213,6 @@ impl Children {
             progress.child_answered(&upstream);
         }
         Ok(answer)
-    }
-}
-
-const fn served(config: &ModelConfig) -> bool {
-    match config {
-        ModelConfig::OpenaiCompatible { .. }
-        | ModelConfig::ChatgptSubscription { .. }
-        | ModelConfig::Openrouter { .. } => true,
-        ModelConfig::Anthropic { .. } => false,
     }
 }
 
@@ -623,7 +610,7 @@ pub(crate) mod tests {
             subject: claim.subjects.name().clone(),
             agent: claim.agent.clone(),
             transport: chat.transport.clone(),
-            transport_kind: Some(chat.kind),
+            transport_kind: chat.kind,
             conversation: chat.conversation.clone(),
             invocation: invocation.clone(),
         }

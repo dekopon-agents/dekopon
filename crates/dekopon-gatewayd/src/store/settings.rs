@@ -1,8 +1,13 @@
+use std::sync::Arc;
+
 use dekopon_core::{AgentId, PrincipalId};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use thiserror::Error;
 
-use crate::settings::{Overrides, Patch, PatchError, ValidatedPatch};
+use crate::{
+    config::ModelConfig,
+    settings::{Overrides, Patch, PatchError, PrivateThread, ThreadTurn, ValidatedPatch},
+};
 
 use super::{DurableStore, StoreError, StoreFailed};
 
@@ -26,13 +31,64 @@ impl DurableStore {
         })
     }
 
+    pub(crate) fn thread_settings(
+        &self,
+        principal: &PrincipalId,
+        agent: &AgentId,
+        thread: &PrivateThread,
+    ) -> Result<(Overrides, Option<Arc<ModelConfig>>), StoreFailed> {
+        if self.fatal.first.lock().is_none() {
+            return Err(StoreFailed);
+        }
+        let connection = self.connection.lock();
+        let settings = match thread.turn {
+            ThreadTurn::Opening(_) | ThreadTurn::Reply => load(&connection, principal, agent),
+            ThreadTurn::Background => Ok(Overrides::default()),
+        };
+        let result = settings.and_then(|overrides| {
+            let pinned: Option<String> = connection
+                .query_row(
+                    "SELECT model FROM private_thread_models WHERE principal = ?1 AND conversation = ?2",
+                    params![principal.as_str(), thread.stem],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let model = match (pinned, &thread.turn) {
+                (Some(name), _) => thread.choices.get(&name),
+                (None, ThreadTurn::Reply | ThreadTurn::Background) => None,
+                (None, ThreadTurn::Opening(default)) => {
+                    let model = overrides.thread_model().and_then(|name| thread.choices.get(name));
+                    connection.execute(
+                        "INSERT INTO private_thread_models (principal, conversation, model) VALUES (?1, ?2, ?3)",
+                        params![principal.as_str(), thread.stem, model.unwrap_or(default).name()],
+                    )?;
+                    model
+                }
+            };
+            Ok((overrides, model.cloned()))
+        });
+        drop(connection);
+        result.map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
     pub(crate) fn patch_settings(
         &self,
         principal: &PrincipalId,
         agent: &AgentId,
         patch: Patch,
     ) -> Result<Overrides, SettingsWriteError> {
+        let preview = patch.preview;
         let patch = patch.validate()?;
+        if preview {
+            let mut overrides = self
+                .settings(principal, agent)
+                .map_err(|StoreFailed| SettingsWriteError::Store)?;
+            overrides.apply(patch);
+            return Ok(overrides);
+        }
         self.commit_settings(principal, agent, patch)
     }
 
@@ -118,6 +174,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_thread_pin_stops_the_turn_and_reports_the_store_error() {
+        use crate::store::{DurableSettings, LegacyInputs, SyncMode};
+        let directory = tempfile::tempdir().unwrap();
+        let mut acquired = DurableStore::acquire(
+            &DurableSettings {
+                path: directory.path().join("state.sqlite"),
+                sync: SyncMode::Normal,
+            },
+            &LegacyInputs::default(),
+        )
+        .unwrap();
+        let thread = PrivateThread {
+            stem: "reviewer/thread".to_owned(),
+            turn: ThreadTurn::Opening(crate::tests::journal_route().model),
+            choices: Arc::default(),
+        };
+        acquired
+            .store
+            .hold_for_test()
+            .pragma_update(None, "query_only", true)
+            .unwrap();
+        assert!(matches!(
+            acquired.store.thread_settings(
+                &"alice".parse().unwrap(),
+                &"reviewer".parse().unwrap(),
+                &thread
+            ),
+            Err(StoreFailed)
+        ));
+        assert!(matches!(
+            acquired.fatal.0.try_recv(),
+            Ok(StoreError::Sqlite { code: Some(_) })
+        ));
+    }
+
+    #[test]
     fn settings_migration_preserves_prior_data_and_patches_only_the_owned_row() {
         let mut db = Connection::open_in_memory().unwrap();
         let transaction = db.transaction().unwrap();
@@ -164,7 +256,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             invalid.validate(),
-            Err(PatchError::SetAndReset("progressDetail"))
+            Err(PatchError::SetAndReset(names)) if names == ["progressDetail"]
         ));
         assert_eq!(
             load(&db, &alice, &agent).unwrap().progress_detail(),
@@ -211,6 +303,7 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: false,
             private_prompt_overrides: false,
+            ..Defaults::default()
         }));
         assert_eq!(view["effective"]["progressDetail"], "plain");
         assert_eq!(view["overrides"]["progressDetail"]["value"], "retired");

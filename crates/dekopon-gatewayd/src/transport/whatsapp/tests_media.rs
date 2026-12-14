@@ -177,6 +177,10 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
         (heic, ["document", "image/heic", "admitted"]),
         (
+            document_webhook(json!({"id":"789", "mime_type":"Text/CSV; charset=utf-8"})),
+            ["document", "text/csv", "admitted"],
+        ),
+        (
             photo_webhook("image/heif", Some(CAPTION)),
             ["image", "image/heif", "admitted"],
         ),
@@ -404,11 +408,11 @@ async fn media_errors_are_bounded_and_name_the_failed_check() {
     for (case, reason) in [
         ("status", "http-401"),
         ("metadata-large", "response-too-large"),
-        ("length", "image-too-large"),
+        ("length", "5000001 bytes"),
         ("mime", "asset-metadata"),
         ("id", "asset-metadata"),
         ("signature", "image-signature"),
-        ("stream", "response-too-large"),
+        ("stream", "5000001 bytes"),
         ("size", "media-size-mismatch"),
         ("json", "valid JSON"),
     ] {
@@ -446,11 +450,12 @@ async fn media_errors_are_bounded_and_name_the_failed_check() {
 async fn whatsapp_heif_refuses_wrong_brands_and_oversized_downloads() {
     const AVIF: &[u8] = b"\0\0\0\x14ftypavif\0\0\0\0mif1";
     let oversized = vec![0; media::MAX_IMAGE_BYTES + 1];
-    for (advertised, body, reason, requests) in [
-        (AVIF, AVIF, "image-signature", 2),
-        (oversized.as_slice(), HEIC, "image-too-large", 1),
-        (HEIC, oversized.as_slice(), "response-too-large", 2),
+    for (advertised, body, requests) in [
+        (AVIF, AVIF, 2),
+        (oversized.as_slice(), HEIC, 1),
+        (HEIC, oversized.as_slice(), 2),
     ] {
+        let wrong_brand = advertised == AVIF;
         let (advertised, body) = (advertised.to_vec(), body.to_vec());
         let peer = MediaPeer::new(move |origin, index| match index {
             0 => metadata(origin, "image/heif", &advertised),
@@ -461,7 +466,19 @@ async fn whatsapp_heif_refuses_wrong_brands_and_oversized_downloads() {
         let result = driver(&peer.origin)
             .fetch(&source("image/heif"), 8_000_000)
             .await;
-        assert!(matches!(result, Err(TransportError::Service { code }) if code == reason));
+        if wrong_brand {
+            assert!(
+                matches!(result, Err(TransportError::Service { code }) if code == "image-signature")
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(TransportError::AssetTooLarge {
+                    size: 5_000_001,
+                    limit: 5_000_000
+                })
+            ));
+        }
         assert_eq!(peer.requests.lock().len(), requests);
         peer.finish().await;
     }
@@ -534,6 +551,91 @@ async fn image_upload_is_multipart_and_only_message_acceptance_is_delivery() {
                 assert_eq!(sent["text"]["body"], caption);
             }
         }
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn whatsapp_retries_only_the_throttled_upload_message_or_text_part() {
+    let peer = MediaPeer::new(|_, index| match index {
+        0 => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response(),
+        1 => json_reply(json!({"id":"987"})),
+        2 | 5 => (
+            StatusCode::BAD_REQUEST,
+            [("retry-after", "0")],
+            json_reply(json!({
+                "error": {"code": if index == 2 { 130429 } else { 131056 }}
+            })),
+        )
+            .into_response(),
+        _ => accepted(),
+    })
+    .await;
+    let text = format!("{}tail", "a".repeat(4096));
+    driver(&peer.origin)
+        .reply(
+            &target(),
+            OutboundReply::with_images(text.clone(), vec![png()]),
+        )
+        .await
+        .expect("the image and both parts arrive");
+    {
+        let requests = peer.requests.lock();
+        assert_eq!(requests.len(), 7);
+        for request in &requests[..2] {
+            assert_eq!(request.path, "/v25.0/456/media");
+            assert!(request.body.windows(PNG.len()).any(|part| part == PNG));
+        }
+        let messages = requests[2..]
+            .iter()
+            .map(|request| {
+                assert_eq!(request.path, "/v25.0/456/messages");
+                serde_json::from_slice::<Value>(&request.body).expect("message")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages[0], messages[1]);
+        assert_eq!(messages[1]["image"]["id"], "987");
+        assert_eq!(messages[3], messages[4]);
+        assert_eq!(messages[2]["text"]["body"], &text[..4096]);
+        assert_eq!(messages[4]["text"]["body"], "tail");
+    }
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
+    use tracing_subscriber::prelude::*;
+
+    for (status, code, attempts) in [
+        (StatusCode::TOO_MANY_REQUESTS, 130429, 2),
+        (StatusCode::BAD_REQUEST, 100, 1),
+    ] {
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let peer = MediaPeer::new(move |_, index| {
+            let message = if index + 1 == attempts {
+                "final refusal TOKEN_SENTINEL"
+            } else {
+                "first refusal"
+            };
+            (
+                status,
+                json_reply(json!({"error":{"code":code, "message":message}, "unused":"raw body"})),
+            )
+                .into_response()
+        })
+        .await;
+        let error = driver(&peer.origin)
+            .reply(&target(), OutboundReply::text("answer"))
+            .await
+            .expect_err("refused");
+        assert!(matches!(error, TransportError::Service { .. }));
+        assert_eq!(peer.requests.lock().len(), attempts);
+        let log = capture.events_text();
+        assert!(log.contains("final refusal"), "{log}");
+        assert!(!log.contains("TOKEN_SENTINEL") && !log.contains("raw body"));
         peer.finish().await;
     }
 }
@@ -771,7 +873,8 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
             error,
             TransportError::MediaSend(MediaSendRefusal::WhatsappSize {
                 asset: AttachmentReference::ReplyAttachment(2),
-                megabytes: 5,
+                size: 5_000_001,
+                limit: 5_000_000,
                 ..
             })
         ));
@@ -793,13 +896,14 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
         error,
         TransportError::MediaSend(MediaSendRefusal::WhatsappSize {
             asset: AttachmentReference::ReplyAttachment(1),
-            megabytes: 16,
+            size: 16_000_001,
+            limit: 16_000_000,
             ..
         })
     ));
     assert_eq!(
         error.to_string(),
-        "WhatsApp caps audio and video at 16 MB. Ask the user for a smaller copy of attachment 1."
+        "WhatsApp cannot send attachment 1 (16000001 bytes). The limit for audio and video is 16000000 bytes. Ask for a smaller copy."
     );
     assert!(peer.requests.lock().is_empty());
     peer.finish().await;
@@ -1050,7 +1154,10 @@ async fn pdf_fetch_refusals_carry_their_typed_cause_without_the_token_url_or_bod
             .await
             .expect_err(case);
         let expected = match case {
-            "advertised" | "streamed" => TransportError::AssetTooLarge { size: LIMIT + 1 },
+            "advertised" | "streamed" => TransportError::AssetTooLarge {
+                size: LIMIT + 1,
+                limit: LIMIT,
+            },
             "signature" => TransportError::AssetRefused {
                 cause: MediaRefusal::Signature,
             },
@@ -1075,11 +1182,11 @@ async fn pdf_fetch_refusals_carry_their_typed_cause_without_the_token_url_or_bod
 
 #[tokio::test]
 async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched() {
-    for case in ["word", "media-id", "no-mime", "caption"] {
+    for case in ["archive", "media-id", "no-mime", "caption"] {
         let peer = MediaPeer::new(|_, _| panic!("a refused document is never fetched")).await;
         let mut document = json!({"id":"789", "mime_type":"application/pdf", "filename":"a.pdf"});
         match case {
-            "word" => document["mime_type"] = json!("application/msword"),
+            "archive" => document["mime_type"] = json!("application/zip"),
             "media-id" => document["id"] = json!("../trap?token"),
             "no-mime" => document = json!({"id":"789"}),
             _ => document["caption"] = json!(32),

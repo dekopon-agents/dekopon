@@ -598,6 +598,7 @@ impl Notice {
             }),
             MessageId::Github(_)
             | MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Wake { .. } => None,
         }
@@ -722,7 +723,7 @@ impl JobContext {
         limits: ShellLimits,
     ) -> Self {
         let participant_delivery = match &message.message_id {
-            MessageId::Native(id) | MessageId::Follow(id, _) => {
+            MessageId::Native(id) | MessageId::QuestionAnswer(id) | MessageId::Follow(id, _) => {
                 crate::session::delivery_identity(message, id, &anchor.claim(Trigger::Job))
             }
             MessageId::Job { .. } | MessageId::Wake { .. } | MessageId::Github(_) => None,

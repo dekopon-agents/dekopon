@@ -121,12 +121,10 @@ async fn templated_requests_trace_the_rebuilt_url(captured: &CaptureLayer) {
     );
 }
 
-async fn refusals_carry_their_failure_class_and_are_still_accounted(captured: &CaptureLayer) {
-    captured.clear();
-
-    let mut client = BufferedHttpClient::authorized(
+fn get_client(authority: &str) -> BufferedHttpClient {
+    BufferedHttpClient::authorized(
         HttpConstraints {
-            allowed_hosts: vec!["127.0.0.1:9".to_owned()],
+            allowed_hosts: vec![authority.to_owned()],
             propagate_trace: false,
             allowed_methods: vec!["GET".to_owned()],
             max_requests: 2,
@@ -139,8 +137,13 @@ async fn refusals_carry_their_failure_class_and_are_still_accounted(captured: &C
         HttpHostCeilings::default(),
         Duration::from_secs(5),
     )
-    .expect("authorized fixture client");
+    .expect("authorized fixture client")
+}
 
+async fn refusals_carry_their_failure_class_and_are_still_accounted(captured: &CaptureLayer) {
+    captured.clear();
+
+    let mut client = get_client("127.0.0.1:9");
     let error = client
         .send(Request {
             method: "GET".to_owned(),
@@ -164,10 +167,12 @@ async fn refusals_carry_their_failure_class_and_are_still_accounted(captured: &C
     assert!(recorded.contains("denied"), "{recorded}");
     assert!(recorded.contains("accounting.http.request"), "{recorded}");
     assert!(!recorded.contains("status_code"), "{recorded}");
-    assert!(recorded.contains("REFUSED_PATH"), "{recorded}");
-    assert!(recorded.contains("REFUSED_QUERY"), "{recorded}");
-
-    for sentinel in ["REFUSED_SECRET_HEADER", "REFUSED_SECRET_BODY"] {
+    for sentinel in [
+        "REFUSED_PATH",
+        "REFUSED_QUERY",
+        "REFUSED_SECRET_HEADER",
+        "REFUSED_SECRET_BODY",
+    ] {
         assert!(
             !recorded.contains(sentinel),
             "{sentinel} leaked into failure telemetry: {recorded}"
@@ -186,5 +191,99 @@ fn redacted_values_never_render_their_secret() {
         !serde_json::to_string(&secret)
             .expect("redacted serializes")
             .contains("sk-live")
+    );
+}
+
+#[tokio::test]
+async fn a_broken_connection_logs_the_cause_without_the_request_url() {
+    use dekopon_http_host::{StreamedRequest, asset::AssetDirectory};
+    use tokio::io::AsyncReadExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let assets = AssetDirectory::new(dir.path().to_owned(), 65536);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_current_span(true)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(log.reopen().unwrap())
+            .finish(),
+    );
+    let uri = format!("http://{authority}/private-path?key=private-value");
+    let mut client = get_client(&authority);
+    let requests = async {
+        let buffered = client
+            .send(Request {
+                method: "GET".to_owned(),
+                uri: uri.clone(),
+                headers: vec![],
+                body: vec![],
+            })
+            .await
+            .unwrap_err();
+        let streamed = client
+            .stream(
+                StreamedRequest {
+                    method: "GET".to_owned(),
+                    uri,
+                    headers: vec![],
+                    body: vec![],
+                },
+                &assets,
+            )
+            .await
+            .err()
+            .expect("stream fails");
+        for error in [buffered, streamed] {
+            assert_eq!(error.code, ErrorCode::Protocol);
+            assert_eq!(error.message, "HTTP transport failed");
+        }
+    };
+    let peer = async {
+        for reset in [true, false] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 1024];
+            let mut used = 0;
+            while !buffer[..used].ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut buffer[used..]).await.unwrap();
+                assert_ne!(read, 0);
+                used += read;
+            }
+            if reset {
+                stream.set_zero_linger().unwrap();
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(requests, peer)
+    })
+    .await
+    .unwrap();
+    let records = std::fs::read_to_string(log.path()).unwrap();
+    for private in [
+        "private-path",
+        "private-value",
+        authority.as_str(),
+        "http://",
+    ] {
+        assert!(!records.contains(private));
+    }
+    let events: Vec<serde_json::Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &serde_json::Value| event["audit.event"] == "accounting.http.request")
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0]["error.cause"],
+        std::io::ErrorKind::ConnectionReset.to_string()
+    );
+    assert_eq!(
+        events[1]["error.cause"],
+        "connection closed before message completed"
     );
 }

@@ -149,9 +149,9 @@ def configure(root, slack_endpoint, port):
             "conversation": {"kind": "any", "container": TEAM, "ids": [CHANNEL.lower()]},
             "agent": "fixture", "model": "stub",
             "limits": {"maxSteps": 4, "maxCapabilityCalls": 1, "maxDurationMs": 30000},
-            "memory": {"mode": "persistent", "recall": "journal", "summaries": "off"},
+            "memory": {"mode": "persistent", "summaries": "off"},
         }],
-        "sessions": {"journal": {"path": "journal"}, "assets": {"path": "assets"},
+        "sessions": {"memory": {"path": "journal"}, "assets": {"path": "assets"},
                      "maxConcurrent": 4, "maxConversations": 16},
         "shutdownGraceMs": 10000,
     })

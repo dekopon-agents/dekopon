@@ -30,7 +30,15 @@ struct Spawn {
 }
 
 pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
-    let assertion = match verify(&state, &request, SPAWN_OPERATION, RequestBody::Sha256) {
+    let assertion = match verify(
+        &state,
+        request.uri(),
+        request.headers(),
+        SPAWN_OPERATION,
+        RequestBody::Sha256,
+    )
+    .await
+    {
         Ok(assertion) => assertion,
         Err(status) => return status.into_response(),
     };
@@ -198,4 +206,52 @@ pub(super) fn openapi() -> serde_json::Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
+    use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
+
+    let provider = BrokerProviderRegistry::load(
+        [dekopon_test_support::provider_fixture(
+            "gateway-control-provider.wasm",
+        )],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .unwrap();
+    for model in [
+        "1.a_b-2",
+        ".hidden",
+        "a/b",
+        "a%2fb",
+        "a?b",
+        "a#b",
+        "Mixed",
+        &"a".repeat(MODEL_NAME_BYTES),
+        &"a".repeat(MODEL_NAME_BYTES + 1),
+    ] {
+        let args = ["agent", "spawn", "--model", model, "review"].map(str::to_owned);
+        let proposed = match provider.run_command("dekopon", &args, true).await.unwrap() {
+            CommandRunOutcome::Proposed {
+                capability,
+                input,
+                secret_use,
+            } => {
+                assert_eq!(
+                    capability.as_str(),
+                    format!("gateway-control.{SPAWN_OPERATION}")
+                );
+                assert_eq!(input["model"], model);
+                assert!(secret_use.is_none());
+                true
+            }
+            CommandRunOutcome::Rendered { status: 2, .. } => false,
+            other @ (CommandRunOutcome::Rendered { .. } | CommandRunOutcome::Failed { .. }) => {
+                panic!("unexpected command result for {model}: {other:?}")
+            }
+        };
+        assert_eq!(proposed, named(model), "{model}");
+    }
 }

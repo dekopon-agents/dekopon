@@ -1,10 +1,22 @@
+use std::{sync::Arc, time::Duration};
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_core::{AgentId, InvocationId, PrincipalId, Redacted, Subject, TransportId};
-use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
+#[cfg(feature = "jwks")]
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
+use ring::{
+    digest,
+    rand::{SecureRandom as _, SystemRandom},
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::time::Instant;
 
 use crate::{ChatTransportKind, Conversation};
+
+#[cfg(feature = "jwks")]
+pub mod jwks;
 
 pub const INSPECT_PATH: &str = "/v1/agent";
 pub const SETTINGS_PATH: &str = "/v1/settings";
@@ -16,33 +28,59 @@ pub const SPAWN_OPERATION: &str = "agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
 
-const PROTECTED_HEADER: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6ImRla29wb24tY29udHJvbCtqd3QifQ";
+const CONTROL_TYPE: &str = "dekopon-control+jwt";
+const PUBLICATION_WINDOW: Duration = Duration::from_secs(300);
 const ASSERTION_MAX_BYTES: usize = 4096;
 
 pub const INSPECT_OPERATION: &str = "agent.inspect";
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Scope {
     pub principal: PrincipalId,
-    pub subject: Subject,
     pub agent: AgentId,
+    pub subject: Subject,
     pub transport: TransportId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport_kind: Option<ChatTransportKind>,
+    pub transport_kind: ChatTransportKind,
     pub conversation: Conversation,
     pub invocation: InvocationId,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Call {
+    subject: Subject,
+    transport: TransportId,
+    transport_kind: ChatTransportKind,
+    conversation: Conversation,
+    invocation: InvocationId,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Actor {
+    sub: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    alg: String,
+    typ: String,
+    kid: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Assertion {
     iss: String,
+    sub: String,
+    act: Actor,
     aud: String,
     iat: u64,
     exp: u64,
+    jti: String,
     operation: String,
-    scope: Scope,
+    scope: Call,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_sha256: Option<[u8; 32]>,
 }
@@ -59,8 +97,12 @@ pub struct AgentInspection {
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum AssertionError {
-    #[error("invalid gateway control signing key")]
-    Key,
+    #[error("JWKS publication confirmation expired")]
+    Stale,
+    #[error("could not generate a token identifier")]
+    Random,
+    #[error("RS256 signing failed")]
+    Signing,
     #[error("invalid gateway control assertion")]
     Invalid,
     #[error("gateway control assertion expired or outside its lifetime")]
@@ -69,6 +111,10 @@ pub enum AssertionError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
+    Clock,
+    Unreachable,
+    InvalidSet,
+    UnknownKey,
     Malformed,
     Signature,
     Issuer,
@@ -85,6 +131,10 @@ impl Refusal {
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
+            Self::Clock => "clock",
+            Self::Unreachable => "jwks-unreachable",
+            Self::InvalidSet => "jwks-malformed",
+            Self::UnknownKey => "jwks-kid-not-served",
             Self::Malformed => "malformed",
             Self::Signature => "signature",
             Self::Issuer => "issuer",
@@ -99,77 +149,166 @@ impl Refusal {
     }
 }
 
-pub struct Signer {
-    key: Ed25519KeyPair,
-    issuer: String,
-    audience: String,
+#[must_use]
+pub fn thumbprint(n: &str, e: &str) -> String {
+    let canonical = format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#);
+    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, canonical.as_bytes()))
 }
 
-impl Signer {
-    pub fn from_pkcs8(
-        key: &[u8],
-        issuer: String,
-        audience: String,
-    ) -> Result<Self, AssertionError> {
-        // OpenSSL emits PKCS#8 v1 without a public key. ring verifies consistency whenever one is present.
-        let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(key)
-            .map_err(|_rejected| AssertionError::Key)?;
-        Ok(Self {
-            key,
-            issuer,
-            audience,
+#[derive(Deserialize)]
+pub struct KeySet {
+    keys: Vec<PublishedKey>,
+    #[serde(skip, default = "Instant::now")]
+    fetched: Instant,
+}
+
+#[derive(Deserialize)]
+struct PublishedKey {
+    kty: String,
+    kid: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+    alg: Option<String>,
+    #[serde(rename = "use")]
+    usage: Option<String>,
+}
+
+impl KeySet {
+    fn fresh(&self) -> bool {
+        self.fetched.elapsed() < PUBLICATION_WINDOW
+    }
+
+    fn find(&self, kid: &str) -> Option<(&str, &str)> {
+        self.keys.iter().find_map(|key| {
+            let (n, e) = (key.n.as_deref()?, key.e.as_deref()?);
+            (key.kty == "RSA"
+                && key.kid.as_deref() == Some(kid)
+                && key.alg.as_deref().is_none_or(|alg| alg == "RS256")
+                && key.usage.as_deref().is_none_or(|usage| usage == "sig")
+                && thumbprint(n, e) == kid)
+                .then_some((n, e))
         })
     }
 
     #[must_use]
-    pub fn audience(&self) -> &str {
-        &self.audience
+    pub fn serves(&self, kid: &str) -> bool {
+        self.fresh() && self.find(kid).is_some()
+    }
+}
+
+pub struct ControlKey {
+    pair: RsaKeyPair,
+    issuer: String,
+    kid: String,
+}
+
+impl ControlKey {
+    #[must_use]
+    pub fn new(key: RsaKeyPair, issuer: String) -> Self {
+        let components = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(key.public());
+        let kid = thumbprint(
+            &URL_SAFE_NO_PAD.encode(components.n),
+            &URL_SAFE_NO_PAD.encode(components.e),
+        );
+        Self {
+            pair: key,
+            issuer,
+            kid,
+        }
     }
 
-    pub fn sign(
-        &self,
-        operation: &str,
-        scope: Scope,
-        now: u64,
-        request_deadline: u64,
-    ) -> Result<Redacted<String>, AssertionError> {
-        self.sign_http(operation, scope, now, request_deadline, None)
+    #[must_use]
+    pub fn confirmed(self: &Arc<Self>, keys: &KeySet) -> Option<ConfirmedKey> {
+        keys.serves(&self.kid).then(|| ConfirmedKey {
+            key: Arc::clone(self),
+            confirmed: keys.fetched,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct ConfirmedKey {
+    key: Arc<ControlKey>,
+    confirmed: Instant,
+}
+
+impl ConfirmedKey {
+    #[must_use]
+    pub fn fresh(&self) -> bool {
+        self.confirmed.elapsed() < PUBLICATION_WINDOW
     }
 
     pub fn sign_http(
         &self,
+        audience: &str,
         operation: &str,
-        scope: Scope,
-        now: u64,
-        request_deadline: u64,
+        scope: &Scope,
+        window: std::ops::Range<u64>,
         body_sha256: Option<[u8; 32]>,
     ) -> Result<Redacted<String>, AssertionError> {
-        let expires = request_deadline.min(now.saturating_add(ASSERTION_LIFETIME_SECONDS));
+        let now = window.start;
+        let expires = window
+            .end
+            .min(now.saturating_add(ASSERTION_LIFETIME_SECONDS));
         if expires <= now {
             return Err(AssertionError::Lifetime);
         }
-        self.encode(&Assertion {
-            iss: self.issuer.clone(),
-            aud: self.audience.clone(),
+        let mut id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_random| AssertionError::Random)?;
+        let claims = Assertion {
+            iss: self.key.issuer.clone(),
+            aud: audience.to_owned(),
+            sub: format!("drn:principal:{}", scope.principal),
+            act: Actor {
+                sub: format!("drn:agent:{}", scope.agent),
+            },
             iat: now,
             exp: expires,
+            jti: URL_SAFE_NO_PAD.encode(id),
             operation: operation.to_owned(),
-            scope,
+            scope: Call {
+                subject: scope.subject.clone(),
+                transport: scope.transport.clone(),
+                transport_kind: scope.transport_kind,
+                conversation: scope.conversation.clone(),
+                invocation: scope.invocation.clone(),
+            },
             body_sha256,
-        })
-    }
-
-    fn encode(&self, claims: &Assertion) -> Result<Redacted<String>, AssertionError> {
-        let encoded = serde_json::to_vec(claims).map_err(|_error| AssertionError::Invalid)?;
-        let mut message = format!("{PROTECTED_HEADER}.{}", URL_SAFE_NO_PAD.encode(encoded));
-        let signature = self.key.sign(message.as_bytes());
+        };
+        let header = Header {
+            alg: "RS256".into(),
+            typ: CONTROL_TYPE.into(),
+            kid: self.key.kid.clone(),
+        };
+        let mut message = format!("{}.{}", encode(&header)?, encode(&claims)?);
+        let mut signature = vec![0; self.key.pair.public().modulus_len()];
+        if !self.fresh() {
+            return Err(AssertionError::Stale);
+        }
+        self.key
+            .pair
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message.as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_sign| AssertionError::Signing)?;
         message.push('.');
-        URL_SAFE_NO_PAD.encode_string(signature.as_ref(), &mut message);
+        URL_SAFE_NO_PAD.encode_string(signature, &mut message);
         if message.len() > ASSERTION_MAX_BYTES {
             return Err(AssertionError::Invalid);
         }
         Ok(Redacted::new(message))
     }
+}
+
+fn encode(value: &impl Serialize) -> Result<String, AssertionError> {
+    serde_json::to_vec(value)
+        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        .map_err(|_json| AssertionError::Invalid)
 }
 
 #[derive(Clone, Copy)]
@@ -184,53 +323,86 @@ pub struct VerifiedAssertion {
     pub expires_at: u64,
 }
 
+#[cfg(feature = "jwks")]
+struct Signed<'a> {
+    kid: String,
+    input: &'a str,
+    payload: &'a str,
+    signature: Vec<u8>,
+}
+
+#[cfg(feature = "jwks")]
+fn decode(input: &str) -> Result<Vec<u8>, Refusal> {
+    URL_SAFE_NO_PAD
+        .decode(input)
+        .map_err(|_base64| Refusal::Malformed)
+}
+
+#[cfg(feature = "jwks")]
+impl<'a> Signed<'a> {
+    fn parse(token: &'a str) -> Result<Self, Refusal> {
+        if token.len() > ASSERTION_MAX_BYTES {
+            return Err(Refusal::Malformed);
+        }
+        let (input, signature) = token.rsplit_once('.').ok_or(Refusal::Malformed)?;
+        let (header, payload) = input.split_once('.').ok_or(Refusal::Malformed)?;
+        let header: Header =
+            serde_json::from_slice(&decode(header)?).map_err(|_json| Refusal::Malformed)?;
+        if header.alg != "RS256" || header.typ != CONTROL_TYPE || header.kid.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        Ok(Self {
+            kid: header.kid,
+            input,
+            payload,
+            signature: decode(signature)?,
+        })
+    }
+
+    fn authenticate(&self, keys: &KeySet) -> Result<Assertion, Refusal> {
+        let (n, e) = keys.find(&self.kid).ok_or(Refusal::UnknownKey)?;
+        RsaPublicKeyComponents {
+            n: decode(n)?,
+            e: decode(e)?,
+        }
+        .verify(
+            &RSA_PKCS1_2048_8192_SHA256,
+            self.input.as_bytes(),
+            &self.signature,
+        )
+        .map_err(|_signature| Refusal::Signature)?;
+        serde_json::from_slice(&decode(self.payload)?).map_err(|_json| Refusal::Malformed)
+    }
+}
+
+#[cfg(feature = "jwks")]
 pub struct Verifier {
     issuer: String,
     audience: String,
-    key: UnparsedPublicKey<[u8; 32]>,
+    keys: jwks::PublishedKeys,
 }
 
+#[cfg(feature = "jwks")]
 impl Verifier {
     #[must_use]
-    pub fn new(issuer: String, audience: String, public_key: [u8; 32]) -> Self {
+    pub fn new(issuer: String, audience: String, keys: jwks::PublishedKeys) -> Self {
         Self {
             issuer,
             audience,
-            key: UnparsedPublicKey::new(&ED25519, public_key),
+            keys,
         }
     }
 
-    pub fn verify(&self, token: &str, operation: &str, now: u64) -> Result<Scope, Refusal> {
-        self.verify_http(token, operation, now, RequestBody::Empty)
-            .map(|assertion| assertion.scope)
-    }
-
-    pub fn verify_http(
+    fn check(
         &self,
-        token: &str,
+        assertion: Assertion,
         operation: &str,
         now: u64,
         request_body: RequestBody,
     ) -> Result<VerifiedAssertion, Refusal> {
-        if token.len() > ASSERTION_MAX_BYTES {
+        if decode(&assertion.jti)?.len() != 16 {
             return Err(Refusal::Malformed);
         }
-        let (signed, signature) = token.rsplit_once('.').ok_or(Refusal::Malformed)?;
-        let body = signed
-            .strip_prefix(PROTECTED_HEADER)
-            .and_then(|remaining| remaining.strip_prefix('.'))
-            .ok_or(Refusal::Malformed)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(signature)
-            .map_err(|_error| Refusal::Malformed)?;
-        self.key
-            .verify(signed.as_bytes(), &signature)
-            .map_err(|_error| Refusal::Signature)?;
-        let body = URL_SAFE_NO_PAD
-            .decode(body)
-            .map_err(|_error| Refusal::Malformed)?;
-        let assertion: Assertion =
-            serde_json::from_slice(&body).map_err(|_error| Refusal::Malformed)?;
         let expects_digest = match request_body {
             RequestBody::Empty => false,
             RequestBody::Sha256 => true,
@@ -253,143 +425,28 @@ impl Verifier {
             return Err(refusal);
         }
         Ok(VerifiedAssertion {
-            scope: assertion.scope,
+            scope: Scope {
+                principal: assertion
+                    .sub
+                    .strip_prefix("drn:principal:")
+                    .ok_or(Refusal::Malformed)?
+                    .parse()
+                    .map_err(|_id| Refusal::Malformed)?,
+                agent: assertion
+                    .act
+                    .sub
+                    .strip_prefix("drn:agent:")
+                    .ok_or(Refusal::Malformed)?
+                    .parse()
+                    .map_err(|_id| Refusal::Malformed)?,
+                subject: assertion.scope.subject,
+                transport: assertion.scope.transport,
+                transport_kind: assertion.scope.transport_kind,
+                conversation: assertion.scope.conversation,
+                invocation: assertion.scope.invocation,
+            },
             body_sha256: assertion.body_sha256,
             expires_at: assertion.exp,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ring::{rand::SystemRandom, signature::KeyPair as _};
-
-    use super::*;
-
-    fn scope() -> Scope {
-        Scope {
-            principal: "alice".parse().unwrap(),
-            subject: "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-            agent: "reviewer".parse().unwrap(),
-            transport: "slack".parse().unwrap(),
-            transport_kind: Some(ChatTransportKind::Slack),
-            conversation: Conversation {
-                kind: crate::ConversationKind::DirectMessage,
-                container: Some("t0123abc".to_owned()),
-                id: "d123".to_owned(),
-                thread: None,
-            },
-            invocation: "inspect-test".parse().unwrap(),
-        }
-    }
-
-    #[test]
-    fn an_assertion_binds_the_service_scope_and_expires_at_the_request_deadline() {
-        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let issuer = "https://broker.example";
-        let audience = "https://gateway.example";
-        let signer =
-            Signer::from_pkcs8(key.as_ref(), issuer.to_owned(), audience.to_owned()).unwrap();
-        let public = signer.key.public_key().as_ref().try_into().unwrap();
-        let expected_scope = scope();
-        let verifier = Verifier::new(issuer.to_owned(), audience.to_owned(), public);
-        let assertion = signer
-            .sign(INSPECT_OPERATION, expected_scope.clone(), 100, 110)
-            .unwrap();
-        assert_eq!(
-            verifier.verify(assertion.expose(), INSPECT_OPERATION, 109),
-            Ok(expected_scope)
-        );
-        assert_eq!(
-            verifier.verify(assertion.expose(), INSPECT_OPERATION, 110),
-            Err(Refusal::Expired)
-        );
-    }
-
-    #[test]
-    fn each_refused_assertion_names_its_own_reason() {
-        use RequestBody::{Empty, Sha256};
-
-        const OTHER: &str = "https://other.example";
-        let issuer = "https://broker.example";
-        let audience = "https://gateway.example";
-        let signer =
-            |key: &[u8]| Signer::from_pkcs8(key, issuer.to_owned(), audience.to_owned()).unwrap();
-        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let stranger = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let (signer, stranger) = (signer(key.as_ref()), signer(stranger.as_ref()));
-        let verifier = Verifier::new(
-            issuer.to_owned(),
-            audience.to_owned(),
-            signer.key.public_key().as_ref().try_into().unwrap(),
-        );
-        let claims = |edit: fn(&mut Assertion)| {
-            let mut claims = Assertion {
-                iss: issuer.to_owned(),
-                aud: audience.to_owned(),
-                iat: 100,
-                exp: 110,
-                operation: INSPECT_OPERATION.to_owned(),
-                scope: scope(),
-                body_sha256: None,
-            };
-            edit(&mut claims);
-            claims
-        };
-        let refusal = |token: Redacted<String>, now, body| {
-            verifier
-                .verify_http(token.expose(), INSPECT_OPERATION, now, body)
-                .err()
-        };
-        let signed = |edit| signer.encode(&claims(edit)).unwrap();
-        let cases = [
-            (
-                refusal(Redacted::new("garbage".to_owned()), 105, Empty),
-                Refusal::Malformed,
-            ),
-            (
-                refusal(stranger.encode(&claims(|_| {})).unwrap(), 105, Empty),
-                Refusal::Signature,
-            ),
-            (
-                refusal(signed(|claims| claims.iss = OTHER.to_owned()), 105, Empty),
-                Refusal::Issuer,
-            ),
-            (
-                refusal(signed(|claims| claims.aud = OTHER.to_owned()), 105, Empty),
-                Refusal::Audience,
-            ),
-            (
-                refusal(
-                    signed(|claims| claims.operation = OTHER.to_owned()),
-                    105,
-                    Empty,
-                ),
-                Refusal::Operation,
-            ),
-            (refusal(signed(|_| {}), 110, Empty), Refusal::Expired),
-            (refusal(signed(|_| {}), 99, Empty), Refusal::NotYetValid),
-            (
-                refusal(signed(|claims| claims.exp = 116), 105, Empty),
-                Refusal::LifetimeTooLong,
-            ),
-            (refusal(signed(|_| {}), 105, Sha256), Refusal::DigestMissing),
-            (
-                refusal(
-                    signed(|claims| claims.body_sha256 = Some([0; 32])),
-                    105,
-                    Empty,
-                ),
-                Refusal::DigestUnexpected,
-            ),
-        ];
-        for (refused, expected) in cases {
-            assert_eq!(refused, Some(expected), "{}", expected.reason());
-        }
-        let reasons = cases
-            .iter()
-            .map(|(_, expected)| expected.reason())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(reasons.len(), cases.len());
     }
 }

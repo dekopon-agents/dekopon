@@ -16,7 +16,9 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
-    gateway_control::{SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, Signer},
+    gateway_control::{
+        ConfirmedKey, ControlKey, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
+    },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_config::LocalCatalog;
@@ -24,13 +26,58 @@ use dekopon_core::{Actor, AttestedSubject, CapabilityId, PrincipalId, SecretDrn,
 use dekopon_http_host::LoopbackHttpsPin;
 use ring::{
     rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
 use serde_json::json;
 
 use super::*;
 
-pub(super) const ISSUER: &str = "https://broker.example";
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+
+pub(crate) const ISSUER: &str = "https://broker.example/identity";
+pub(crate) const RSA_FIXTURE: &[u8] =
+    include_bytes!("../../../dekopon-brokerd/tests/fixture/github-app-test-only.pem");
+pub(super) const AUDIENCE: &str = "https://gateway.example";
+
+fn rsa() -> RsaKeyPair {
+    let pem = std::str::from_utf8(RSA_FIXTURE).unwrap();
+    let body = pem
+        .lines()
+        .filter(|line| !line.starts_with('-'))
+        .collect::<String>();
+    RsaKeyPair::from_der(&STANDARD.decode(body).unwrap()).unwrap()
+}
+
+pub(crate) fn key_list(root: &Path) -> PathBuf {
+    let components = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(rsa().public());
+    let n = URL_SAFE_NO_PAD.encode(components.n);
+    let e = URL_SAFE_NO_PAD.encode(components.e);
+    let keys = json!({"keys":[{"kty":"RSA","alg":"RS256","kid":thumbprint(&n, &e),"n":n,"e":e}]});
+    let path = root.join("jwks.json");
+    std::fs::write(&path, keys.to_string()).unwrap();
+    path
+}
+
+pub(crate) fn verifier(path: &Path, audience: &str) -> Verifier {
+    Verifier::new(
+        ISSUER.to_owned(),
+        audience.to_owned(),
+        PublishedKeys::new(Location::File(path.to_owned()), reqwest::Client::new()),
+    )
+}
+
+pub(super) fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
+    let path = key_list(root);
+    let keys = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let signer = Arc::new(ControlKey::new(rsa(), ISSUER.to_owned()))
+        .confirmed(&keys)
+        .unwrap();
+    (signer, verifier(&path, audience))
+}
+
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 const CAPABILITY: &str = "gateway-control.agent.inspect";
 const SECRET: &str = "drn:secret:control/assertion";
@@ -48,6 +95,10 @@ pub(super) async fn routes_with_authored_prompt(
     if private_prompt_overrides {
         document["privatePromptOverrides"] = json!(true);
     }
+    document["transports"][0] = json!({
+        "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"
+    });
+    document["privateThreadModels"] = json!({"reviewer":["second-model"]});
     let mut model = document["models"][0].clone();
     model["name"] = json!("second-model");
     document["models"].as_array_mut().unwrap().push(model);
@@ -79,7 +130,7 @@ pub(super) fn scope(agent: &str, conversation: &str) -> Scope {
         subject: SUBJECT.parse().unwrap(),
         agent: agent.parse().unwrap(),
         transport: "dev".parse().unwrap(),
-        transport_kind: Some(ChatTransportKind::Local),
+        transport_kind: ChatTransportKind::Local,
         conversation: Conversation {
             kind: ConversationKind::DirectMessage,
             container: None,
@@ -113,19 +164,12 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
 
 #[tokio::test]
 async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authorization() {
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let audience = "https://gateway.example";
-    let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), audience.to_owned()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
     let now = unix_seconds();
     let router = router(
         routes().await,
-        Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
+        verifier,
         None,
         crate::children::tests::idle(),
     );
@@ -134,7 +178,13 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         ("writer", "second", "second-model"),
     ] {
         let token = signer
-            .sign(INSPECT_OPERATION, scope(agent, conversation), now, now + 15)
+            .sign_http(
+                AUDIENCE,
+                INSPECT_OPERATION,
+                &scope(agent, conversation),
+                now..now + 15,
+                None,
+            )
             .unwrap();
         let result = response(&router, token.expose(), INSPECT_PATH, false).await;
         assert_eq!(result.status(), StatusCode::OK);
@@ -145,17 +195,19 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         assert_eq!(view.configured_model, model);
         assert_eq!(view.agent.as_str(), agent);
     }
-    let valid = signer
-        .sign(INSPECT_OPERATION, scope("reviewer", "first"), now, now + 15)
-        .unwrap();
-    let mismatched = signer
-        .sign(
-            INSPECT_OPERATION,
-            scope("reviewer", "second"),
-            now,
-            now + 15,
-        )
-        .unwrap();
+    let token = |audience, agent, conversation, now, deadline| {
+        signer
+            .sign_http(
+                audience,
+                INSPECT_OPERATION,
+                &scope(agent, conversation),
+                now..deadline,
+                None,
+            )
+            .unwrap()
+    };
+    let valid = token(AUDIENCE, "reviewer", "first", now, now + 15);
+    let mismatched = token(AUDIENCE, "reviewer", "second", now, now + 15);
     assert_eq!(
         response(&router, mismatched.expose(), INSPECT_PATH, false)
             .await
@@ -175,46 +227,24 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         StatusCode::UNAUTHORIZED
     );
 
-    let wrong_audience = Signer::from_pkcs8(
-        key.as_ref(),
-        ISSUER.to_owned(),
-        "https://other.example".to_owned(),
-    )
-    .unwrap();
-    let other = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let wrong_key =
-        Signer::from_pkcs8(other.as_ref(), ISSUER.to_owned(), audience.to_owned()).unwrap();
-    let expired = signer
-        .sign(
-            INSPECT_OPERATION,
-            scope("reviewer", "first"),
-            now - 10,
-            now - 1,
-        )
-        .unwrap();
     for token in [
-        wrong_audience
-            .sign(INSPECT_OPERATION, scope("reviewer", "first"), now, now + 15)
-            .unwrap(),
-        wrong_key
-            .sign(INSPECT_OPERATION, scope("reviewer", "first"), now, now + 15)
-            .unwrap(),
-        expired,
-        signed_variant(
-            &key,
-            valid.expose(),
-            "agent.write",
-            "dekopon-control+jwt",
-            "EdDSA",
-        ),
-        signed_variant(&key, valid.expose(), "agent.inspect", "JWT", "EdDSA"),
-        signed_variant(
-            &key,
-            valid.expose(),
-            "agent.inspect",
-            "dekopon-control+jwt",
-            "RS256",
-        ),
+        token("https://other.example", "reviewer", "first", now, now + 15),
+        token(AUDIENCE, "reviewer", "first", now - 10, now - 1),
+        signed_variant(valid.expose(), |_, claims| {
+            claims["operation"] = json!("settings.read")
+        }),
+        signed_variant(valid.expose(), |_, claims| {
+            claims.as_object_mut().unwrap().remove("operation");
+        }),
+        signed_variant(valid.expose(), |header, _| header["typ"] = json!("JWT")),
+        signed_variant(valid.expose(), |header, _| header["alg"] = json!("EdDSA")),
+        signed_variant(valid.expose(), |header, _| {
+            header["kid"] = json!("unlisted")
+        }),
+        signed_variant(valid.expose(), |_, claims| claims["sub"] = json!("alice")),
+        signed_variant(valid.expose(), |_, claims| {
+            claims["act"]["sub"] = json!("reviewer")
+        }),
     ] {
         assert_eq!(
             response(&router, token.expose(), INSPECT_PATH, false)
@@ -228,30 +258,35 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
 }
 
 fn signed_variant(
-    key: &ring::pkcs8::Document,
     token: &str,
-    operation: &str,
-    profile: &str,
-    algorithm: &str,
+    edit: fn(&mut serde_json::Value, &mut serde_json::Value),
 ) -> dekopon_core::Redacted<String> {
-    let body = token.split('.').nth(1).unwrap();
-    let mut claims: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
-    claims["operation"] = json!(operation);
-    let header = json!({"alg":algorithm,"typ":profile});
+    let mut parts = token.split('.');
+    let mut next =
+        || serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts.next().unwrap()).unwrap()).unwrap();
+    let mut header = next();
+    let mut claims = next();
+    edit(&mut header, &mut claims);
     let mut message = format!(
         "{}.{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
     );
-    let key = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
-    let signature = key.sign(message.as_bytes());
+    let key = rsa();
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        message.as_bytes(),
+        &mut signature,
+    )
+    .unwrap();
     message.push('.');
-    URL_SAFE_NO_PAD.encode_string(signature.as_ref(), &mut message);
+    URL_SAFE_NO_PAD.encode_string(signature, &mut message);
     dekopon_core::Redacted::new(message)
 }
 
-struct FixtureResolver(Arc<Signer>);
+struct FixtureResolver(ConfirmedKey);
 
 impl std::fmt::Debug for FixtureResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -263,9 +298,12 @@ impl std::fmt::Debug for FixtureResolver {
 impl SecretResolver for FixtureResolver {
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         assert_eq!(secret.as_str(), SECRET);
-        Ok(SecretMaterial::http_assertion(
-            Arc::clone(&self.0),
-            INSPECT_OPERATION.into(),
+        Ok(SecretMaterial::control(
+            self.0.clone(),
+            Arc::new(BTreeMap::from([(
+                "control".into(),
+                INSPECT_OPERATION.into(),
+            )])),
         ))
     }
 }
@@ -284,6 +322,7 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
         count,
         observed,
         server,
+        _directory,
     } = mounted_inspection(artifact, subscriber.clone()).await;
     let capability: CapabilityId = CAPABILITY.parse().unwrap();
     let gateway_principal: PrincipalId = "gateway".parse().unwrap();
@@ -393,10 +432,11 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
             "{conversation}"
         );
         assert_inspect_outcome(agent, expected, &result, &bytes, &capture);
-        if matches!(expected, Expected::Redirect | Expected::Echo) {
+        if sent_http {
             let observed = observed.lock();
             let bearer = observed[before].strip_prefix("Bearer ").unwrap();
             assert_assertion_is_hidden(&capture, &result, bearer);
+            assert!(!String::from_utf8_lossy(&bytes).contains(bearer));
         }
     }
     server.abort();
@@ -510,6 +550,7 @@ fn assert_assertion_is_hidden(
 }
 
 struct MountedInspection {
+    _directory: tempfile::TempDir,
     broker: Broker,
     count: Arc<AtomicUsize>,
     observed: Arc<parking_lot::Mutex<Vec<String>>>,
@@ -536,21 +577,14 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let authority = format!("control.test:{}", address.port());
     let origin = format!("https://{authority}");
 
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), origin.clone()).unwrap();
+    let (signer, verifier) = signing_fixture(directory.path(), &origin);
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
     let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let observed_tokens = Arc::clone(&observed);
     let app = router(
         routes().await,
-        Verifier::new(ISSUER.to_owned(), origin.clone(), public),
+        verifier,
         None,
         crate::children::tests::idle(),
     )
@@ -589,6 +623,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
     let broker = mounted_broker(artifact, authority, origin, pin, signer).await;
     MountedInspection {
+        _directory: directory,
         broker,
         count,
         observed,
@@ -601,7 +636,7 @@ async fn mounted_broker(
     authority: String,
     origin: String,
     pin: LoopbackHttpsPin,
-    signer: Signer,
+    signer: ConfirmedKey,
 ) -> Broker {
     let capability: CapabilityId = CAPABILITY.parse().unwrap();
     let actor = "alice".parse::<PrincipalId>().unwrap();
@@ -700,7 +735,7 @@ async fn mounted_broker(
                 allow_query: false,
                 max_injections: 1,
             }],
-            Arc::new(FixtureResolver(Arc::new(signer))),
+            Arc::new(FixtureResolver(signer)),
         )
         .unwrap(),
     )
@@ -711,7 +746,7 @@ struct Subagents {
     router: Router,
     client: reqwest::Client,
     origin: String,
-    signer: Signer,
+    signer: ConfirmedKey,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
@@ -739,17 +774,10 @@ impl Subagents {
         .unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("https://control.test:{}", address.port());
-        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-            .unwrap()
-            .public_key()
-            .as_ref()
-            .try_into()
-            .unwrap();
-        let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), origin.clone()).unwrap();
+        let (signer, verifier) = signing_fixture(directory.path(), &origin);
         let router = router(
             routes().await,
-            Verifier::new(ISSUER.to_owned(), origin.clone(), public),
+            verifier,
             None,
             (Arc::clone(&fixture.live), Arc::clone(&fixture.children)),
         );
@@ -773,7 +801,13 @@ impl Subagents {
         let now = unix_seconds();
         let digest = <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(signed));
         self.signer
-            .sign_http(SPAWN_OPERATION, scope, now, now + 15, Some(digest))
+            .sign_http(
+                &self.origin,
+                SPAWN_OPERATION,
+                &scope,
+                now..now + 15,
+                Some(digest),
+            )
             .unwrap()
             .expose()
             .clone()
@@ -982,4 +1016,164 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
 
     assert_eq!(refused, (429, "busy".to_owned()));
     assert_eq!(waiting, (502, "cancelled".to_owned()));
+}
+
+#[tokio::test]
+async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_key_list() {
+    let directory = crate::tests::temporary();
+    let root = directory.path();
+    let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    std::fs::write(root.join("cert.pem"), tls.cert.pem()).unwrap();
+    std::fs::write(root.join("key.pem"), tls.signing_key.serialize_pem()).unwrap();
+    std::fs::write(
+        root.join("dekopon.yaml"),
+        crate::tests::catalog_text(true, Some("reasoning")),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut document = crate::tests::document(root);
+    document["controlApi"] = json!({
+        "bind":"127.0.0.1:0", "certFile":"cert.pem","keyFile":"key.pem",
+        "issuer":ISSUER,"audience":AUDIENCE,
+        "jwksUri":format!("http://{}/jwks",listener.local_addr().unwrap())
+    });
+    let config = crate::tests::load(root, &document).await.unwrap();
+    let report = crate::check(root.join("dekopon-gatewayd.json"), None, None).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let mut tasks = JoinSet::new();
+    config
+        .control_api
+        .unwrap()
+        .listen(
+            routes().await,
+            None,
+            crate::children::tests::idle(),
+            &mut tasks,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    tasks.shutdown().await;
+
+    let control = &mut document["controlApi"];
+    control["audience"] = json!("https://gateway.example/path");
+    control["verifierKey"] = json!("retired");
+    control.as_object_mut().unwrap().remove("jwksUri");
+    let config: ControlConfig = serde_json::from_value(control.take()).unwrap();
+    assert!(matches!(
+        config
+            .resolve(|path| root.join(path))
+            .unwrap_err()
+            .as_slice(),
+        [ConfigError::KeyRemoved, ConfigError::Audience]
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn verification_refreshes_unknown_keys_at_most_once_a_minute_and_never_uses_a_stale_set() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (signer, verifier) = signing_fixture(root, AUDIENCE);
+    let path = root.join("jwks.json");
+    let now = unix_seconds();
+    let token = signer
+        .sign_http(
+            AUDIENCE,
+            INSPECT_OPERATION,
+            &scope("reviewer", "first"),
+            now..now + 60,
+            None,
+        )
+        .unwrap();
+    let verify = || verifier.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
+    std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    key_list(root);
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(verify().await.unwrap().expires_at, now + 15);
+    std::fs::rename(&path, root.join("offline")).unwrap();
+    assert!(verify().await.is_ok());
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert_eq!(verify().await.err(), Some(Refusal::Unreachable));
+    std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+}
+
+#[tokio::test]
+async fn verification_distinguishes_bad_signatures_issuers_times_and_digests() {
+    let directory = tempfile::tempdir().unwrap();
+    let (key, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let now = unix_seconds();
+    let token = key
+        .sign_http(
+            AUDIENCE,
+            INSPECT_OPERATION,
+            &scope("reviewer", "first"),
+            now..now + 10,
+            None,
+        )
+        .unwrap();
+    let verify = |token, body| verifier.verify_http(token, INSPECT_OPERATION, body);
+    assert_eq!(
+        verify(token.expose(), RequestBody::Empty)
+            .await
+            .unwrap()
+            .expires_at,
+        now + 10
+    );
+    assert_eq!(
+        verify(token.expose(), RequestBody::Sha256).await.err(),
+        Some(Refusal::DigestMissing)
+    );
+    let (input, _) = token.expose().rsplit_once('.').unwrap();
+    assert_eq!(
+        verifier
+            .verify_http(
+                &format!("{input}.AAAA"),
+                INSPECT_OPERATION,
+                RequestBody::Empty
+            )
+            .await
+            .err(),
+        Some(Refusal::Signature)
+    );
+    for (variant, reason) in [
+        (
+            signed_variant(token.expose(), |_, claims| {
+                claims["iss"] = json!("https://other.example")
+            }),
+            Refusal::Issuer,
+        ),
+        (
+            signed_variant(token.expose(), |_, claims| claims["iat"] = json!(u64::MAX)),
+            Refusal::NotYetValid,
+        ),
+        (
+            signed_variant(token.expose(), |_, claims| claims["exp"] = json!(u64::MAX)),
+            Refusal::LifetimeTooLong,
+        ),
+        (
+            signed_variant(token.expose(), |_, claims| {
+                claims["bodySha256"] = json!(vec![0; 32])
+            }),
+            Refusal::DigestUnexpected,
+        ),
+        (
+            signed_variant(token.expose(), |_, claims| claims["jti"] = json!("short")),
+            Refusal::Malformed,
+        ),
+    ] {
+        assert_eq!(
+            verifier
+                .verify_http(variant.expose(), INSPECT_OPERATION, RequestBody::Empty)
+                .await
+                .err(),
+            Some(reason)
+        );
+    }
 }

@@ -24,8 +24,10 @@ mod gateway;
 mod jobs;
 mod memory;
 use memory::journal;
+mod message_status;
 mod meter_restore;
 mod metering;
+pub use message_status::{LookupError, lookup as message_status};
 mod probe;
 mod progress;
 mod proxy;
@@ -59,11 +61,11 @@ use tokio::{sync::mpsc, task::JoinSet};
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, JournalConfig, KeepAliveConfig, LivenessConfig,
-    LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy,
-    MemoryWindow, ProgressSurface, ReactionConfig, RecallSource, ResolvedConfig, ResolvedJournal,
-    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
-    TemplateOverrides, TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, LivenessConfig, LivenessMode,
+    LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy, MemoryWindow,
+    ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal, ResolvedRoute,
+    ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig, TemplateOverrides,
+    TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -397,6 +399,14 @@ where
         Arc::clone(&thread_owner),
         runner_threads.clone(),
     ));
+    if config
+        .transports
+        .iter()
+        .any(|transport| transport.chat_kind() == dekopon_broker_protocol::ChatTransportKind::Slack)
+    {
+        message_status::listen(Arc::clone(generation.messages()), &mut owned_tasks)
+            .map_err(GatewaydError::MessageStatus)?;
+    }
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -484,9 +494,6 @@ where
             );
             Ok(())
         }
-        // Exiting successfully here would let a gateway that lost every workspace to a revoked
-        // token look like a clean run to whatever supervises it, so this is reported as a failure
-        // instead.
         ServeOutcome::TransportsLost => {
             tracing::error!(
                 event = "gateway_stopped",
@@ -598,10 +605,7 @@ async fn acquire_store(
                 &anchor.conversation,
                 &anchor.subject,
             )
-            .is_some_and(|(_, route)| {
-                route.agent == anchor.agent
-                    && store::Durability::of(route.memory) == store::Durability::Durable
-            })
+            .is_some_and(|(_, route)| route.agent == anchor.agent && route.stores_memory())
     };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
@@ -629,7 +633,7 @@ async fn acquire_store(
             routes.routes().iter().any(|route| {
                 route.follow
                     && route.transport == transport.as_str()
-                    && store::Durability::of(route.memory) == store::Durability::Durable
+                    && route.stores_memory()
                     && follow::follow_key(
                         &route.transport,
                         route.agent.as_str(),
@@ -653,9 +657,7 @@ async fn acquire_store(
             .is_some_and(|(transport, subject)| {
                 routes
                     .find(transport.as_str(), &claim.conversation(), &subject)
-                    .is_some_and(|(_, route)| {
-                        store::Durability::of(route.memory) == store::Durability::Durable
-                    })
+                    .is_some_and(|(_, route)| route.stores_memory())
             });
         if durable {
             restored.ownership.push((key, claim));
@@ -807,7 +809,9 @@ pub enum CheckWarning {
     TransportCredential { transport: String, variable: String },
     #[error("model {model} reads {variable} from the environment at boot")]
     ModelCredential { model: String, variable: String },
-    #[error("persistent memory has no journal: window-only, memory tools unavailable")]
+    #[error(
+        "sessions.memory.path is unset. History expires on idle or restart and memory tools are unavailable"
+    )]
     MemoryWithoutJournal,
     #[error(
         "proxy guest {subject:?} lists models, which is deprecated: drop the key to run it on its agent's model"
@@ -857,6 +861,45 @@ pub async fn check(
     )
     .await
     .1
+}
+
+pub struct CheckedRoutes {
+    config: ResolvedConfig,
+    routes: RoutingTable,
+}
+
+impl CheckedRoutes {
+    pub async fn load(config: &Path, catalog: Option<&Path>) -> Result<Self, GatewaydError> {
+        let (candidate, report) =
+            load_candidate(config, catalog, config::LoadMode::Check, None).await;
+        let candidate = candidate.ok_or_else(|| GatewaydError::from_problems(report.problems))?;
+        Ok(Self {
+            config: candidate.config,
+            routes: candidate.routes,
+        })
+    }
+
+    pub fn routes(&self) -> impl Iterator<Item = (&ResolvedRoute, &TransportConfig)> {
+        self.config.routes.iter().filter_map(|route| {
+            self.config
+                .transports
+                .iter()
+                .find(|transport| transport.name() == route.transport)
+                .map(|transport| (route, transport))
+        })
+    }
+
+    #[must_use]
+    pub fn selected(
+        &self,
+        transport: &str,
+        conversation: &dekopon_broker_protocol::Conversation,
+        subject: &dekopon_core::Subject,
+    ) -> Option<usize> {
+        self.routes
+            .find(transport, conversation, subject)
+            .map(|(index, _)| index)
+    }
 }
 
 pub async fn check_diff(
@@ -1304,34 +1347,63 @@ fn register_transport(
     transport
 }
 
+const DOWN_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 async fn read_transport(
     mut transport: Box<dyn ChatTransport>,
     sender: mpsc::Sender<TransportEvent>,
 ) -> Result<(), TransportConnectProblem> {
-    let result = async {
-        let identity = transport.connect().await?;
-        if sender
-            .send(TransportEvent::Connected {
-                name: transport.name().to_owned(),
-                identity,
-            })
-            .await
-            .is_err()
-        {
-            return Ok(());
+    let name = transport.name().to_owned();
+    let identity = match transport.connect().await {
+        Ok(identity) => identity,
+        Err(source) => {
+            return Err(TransportConnectProblem {
+                transport: name,
+                source,
+            });
         }
-        loop {
-            let event = transport.next().await?;
-            if sender.send(event).await.is_err() {
-                return Ok(());
-            }
-        }
+    };
+    if sender
+        .send(TransportEvent::Connected {
+            name: name.clone(),
+            identity,
+        })
+        .await
+        .is_err()
+    {
+        return Ok(());
     }
-    .await;
-    result.map_err(|source| TransportConnectProblem {
-        transport: transport.name().to_owned(),
-        source,
-    })
+    let error = loop {
+        match transport.next().await {
+            Ok(event) => {
+                if sender.send(event).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Err(error) => break error,
+        }
+    };
+    let since = humantime::format_rfc3339_seconds(SystemTime::now());
+    let sibling = transport.sibling_driver().map(|(sibling, _)| sibling);
+    drop(transport);
+    let cause = if let TransportError::RecoveryExhausted { source, .. } = &error {
+        source.as_ref()
+    } else {
+        &error
+    };
+    loop {
+        for transport in std::iter::once(&name).chain(&sibling) {
+            tracing::error!(
+                event = "gateway_transport_down",
+                transport = %transport,
+                category = cause.category(),
+                error = %dekopon_core::error_chain(&error),
+                since = %since,
+                "gateway.transport.down"
+            );
+        }
+        tokio::time::sleep(DOWN_REPORT_INTERVAL).await;
+    }
 }
 
 async fn supervise_transports<F>(
@@ -1605,7 +1677,6 @@ fn build_transport(
             bot_token_env,
             liveness,
             endpoint,
-            ..
         } => Box::new(TelegramTransport::new(
             name.clone(),
             endpoint
@@ -1617,10 +1688,12 @@ fn build_transport(
         TransportConfig::Local {
             name,
             socket_path,
+            allowed_subjects,
             liveness,
         } => Box::new(LocalTransport::new(
             name.clone(),
             socket_path.clone(),
+            allowed_subjects.clone(),
             surface(liveness),
         )),
     })
@@ -1660,6 +1733,8 @@ pub enum GatewaydError {
     Store(#[from] StoreError),
     #[error("guest model proxy could not start")]
     Proxy(#[source] proxy::ProxyStartError),
+    #[error("could not open the Slack message status socket")]
+    MessageStatus(#[source] std::io::Error),
     #[error("could not start the gateway control API")]
     ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
     #[error(transparent)]

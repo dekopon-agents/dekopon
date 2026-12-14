@@ -68,6 +68,8 @@ async fn a_vm_meter_record_and_its_launching_execution_export_the_same_session()
         writer: dekopon_telemetry::ConsoleWriter::Stderr,
         filter: dekopon_telemetry::ConsoleFilter::Directive("off".into()),
     })
+    // Use local trace IDs so compiling the probe doesn't route compiler logs through tracing.
+    .with_trace_settings(None, "vm-session-join-test", BROKERD_LOG_FILTER)
     .with_logs(
         SdkLoggerProvider::builder()
             .with_simple_exporter(exported.clone())

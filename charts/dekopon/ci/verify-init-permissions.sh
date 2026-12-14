@@ -985,7 +985,8 @@ storage:
   startupMaxEntries: 100000
 YAML
   printf "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: ghcr.io/dekopon-agents/provider-date@sha256:f67568692751c4d42b23afadb5b66844b026c4c596d8d9423b70cb3b9f1c66f9\n" > /p/..fixture/providers.yaml
-  chmod 0400 /b/..fixture/broker.yaml /p/..fixture/providers.yaml
+  chmod 0444 /b/..fixture/broker.yaml
+  chmod 0400 /p/..fixture/providers.yaml
   ln -s ..data/broker.yaml /b/broker.yaml
   ln -s ..data/providers.yaml /p/providers.yaml'
 render "$work/config-check-render.yaml" \
@@ -1008,11 +1009,12 @@ assert init["securityContext"] == {
 assert pod["securityContext"]["runAsUser"] == pod["securityContext"]["runAsGroup"] == 65532
 assert pod["securityContext"]["supplementalGroups"] == [65534]
 assert {m["name"]: m["mountPath"] for m in init["volumeMounts"]} == {
-    "check": "/check", "tmp": "/tmp", "broker-source": "/source/broker.d",
+    "check": "/check", "tmp": "/tmp",
     "provider-set-source": "/source/provider-set", "state": "/var/lib/dekopon"}
 assert "chmod 1777 /tmp" in init["args"][0]
 assert next(v for v in pod["volumes"] if v["name"] == "tmp")["emptyDir"] == {}
 broker = next(c for c in pod["containers"] if c["name"] == "check-broker")
+assert {"name": "broker-source", "mountPath": "/check/broker.d", "readOnly": True} in broker["volumeMounts"]
 assert any(m["name"] == "tmp" and m["mountPath"] == "/tmp" for m in broker["volumeMounts"])
 assert broker["command"] == ["dekopon-brokerd"] and broker["args"][0:2] == ["check", "/check/broker.d"]
 assert broker["securityContext"]["runAsUser"] == broker["securityContext"]["runAsGroup"] == 65532
@@ -1033,7 +1035,6 @@ docker run --rm --platform "$platform" \
   --user 0:0 --group-add=65534 --cap-drop=ALL --cap-add=CHOWN --cap-add=FOWNER \
   --security-opt=no-new-privileges --read-only \
   -v "${resource}-check":/check \
-  -v "${resource}-check-broker-src":/source/broker.d:ro \
   -v "${resource}-check-set-src":/source/provider-set:ro \
   -v "${resource}-state":/var/lib/dekopon \
   --mount "type=bind,source=/dev/shm/$resource,target=/tmp" \
@@ -1044,6 +1045,7 @@ docker run --rm --platform "$platform" \
   --user 65532:65532 --group-add=65534 --cap-drop=ALL \
   --security-opt=no-new-privileges --read-only \
   -v "${resource}-check":/check:ro \
+  -v "${resource}-check-broker-src":/check/broker.d:ro \
   --mount "type=volume,source=${resource}-state,target=/var/lib/dekopon/config-check,volume-subpath=config-check" \
   --mount "type=bind,source=/dev/shm/$resource,target=/tmp" \
   --mount "type=bind,source=$broker_binary,target=/usr/local/bin/dekopon-brokerd,readonly" \

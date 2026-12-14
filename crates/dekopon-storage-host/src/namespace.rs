@@ -18,8 +18,8 @@ use crate::{
         random_bytes, token,
     },
     layout::{
-        Directory, ENTRY_CHARGE, EntryKind, EntryMetadata, Layout, Usage, scan_root_usage,
-        scan_usage, usage_with_directory_entry,
+        Directory, ENTRY_CHARGE, EntryKind, EntryMetadata, Layout, Usage, is_temporary_name,
+        scan_root_usage, scan_usage, usage_with_directory_entry,
     },
     namespace_token, resolve_storage_root_path,
 };
@@ -787,7 +787,12 @@ fn retained_generation(
         }
         let _ = generation.open_private("lease.lock", false)?;
         for token in data.entries_bounded(maximum_entries)? {
-            logical_file(&data, &token)?;
+            // The base lease is held, so no live replace can still own this temporary.
+            if is_temporary_name(&token) {
+                data.remove_file(&token)?;
+            } else {
+                logical_file(&data, &token)?;
+            }
         }
         Ok(Some(
             usage_with_directory_entry(scan_usage(&generation, maximum_entries)?)?.bytes,
@@ -995,7 +1000,10 @@ fn lease_lock_failure(error: TryLockError, expired: bool) -> Option<StorageHostE
     match error {
         TryLockError::WouldBlock if !expired => None,
         TryLockError::WouldBlock => Some(StorageHostError::Timeout),
-        TryLockError::Error(_) => Some(StorageHostError::Io),
+        TryLockError::Error(source) => {
+            crate::trace_io_failure(&source);
+            Some(StorageHostError::Io)
+        }
     }
 }
 
@@ -1044,6 +1052,14 @@ mod tests {
 
     #[test]
     fn a_lock_failure_that_is_not_contention_is_io_at_either_side_of_the_deadline() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = dekopon_test_support::CaptureLayer::new();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(capture.clone()),
+        );
         assert!(lease_lock_failure(TryLockError::WouldBlock, false).is_none());
         assert!(matches!(
             lease_lock_failure(TryLockError::WouldBlock, true),
@@ -1057,5 +1073,7 @@ mod tests {
             );
             assert!(matches!(failure, Some(StorageHostError::Io)), "{failure:?}");
         }
+        let events = capture.events_where("dekopon_storage_host", &[("error.kind", "Unsupported")]);
+        assert_eq!(events.len(), 2);
     }
 }

@@ -146,6 +146,7 @@ fn gateway_config_with(
             {
                 "name": "dev",
                 "kind": "local",
+                "allowedSubjects": [MAPPED_SUBJECT, OTHER_MAPPED_SUBJECT, UNMAPPED_SUBJECT],
                 "socketPath": directory.join("dev.sock"),
                 "indicators": {
                     "mode": "native",
@@ -804,6 +805,8 @@ struct Timing {
     fauxlack_servers: Vec<String>,
     #[cfg(feature = "fauxlack")]
     fauxlack_memory: bool,
+    #[cfg(feature = "fauxlack")]
+    asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
@@ -853,6 +856,7 @@ fn configure_gateway_actions(
         actions.extend([
             "schedule-wake",
             "watch",
+            "repeat",
             "schedule-digest",
             "list-wakes",
             "cancel-wake",
@@ -910,6 +914,9 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
             &mut policies,
             &timing.fauxlack_servers,
         );
+        if let Some(grant) = &timing.asset_grant {
+            broker_document["capabilities"]["http-probe"]["constraints"]["asset"] = json!(grant);
+        }
     }
     #[cfg(feature = "fauxlack")]
     if let Some(settings) = &timing.subscriptions {
@@ -2332,10 +2339,10 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     let state = directory.join("state");
     config["sessions"]["wakes"] = json!({});
     config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
-    config["sessions"]["journal"] = json!({"path": directory.join("journal")});
+    config["sessions"]["memory"] = json!({"path": directory.join("journal")});
     config["sessions"]["assets"] = json!({"path": directory.join("assets")});
     for route in config["routes"].as_array_mut().unwrap() {
-        route["memory"] = json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
+        route["memory"] = json!({"mode": "persistent", "summaries": "off"});
     }
     fs::create_dir_all(&state).unwrap();
     for name in [

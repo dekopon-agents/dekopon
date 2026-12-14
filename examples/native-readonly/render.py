@@ -70,7 +70,7 @@ when {{ context has via && context.via == "dekopon-gatewayd"
      && context has agent && context.agent == "{AGENT}" }};
 """
 
-def gatewayd_yaml(directory, uid, models=OPENROUTER):
+def gatewayd_yaml(directory, uid, models=OPENROUTER, allowed_subjects=(SUBJECT,)):
     return f"""\
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
@@ -80,16 +80,17 @@ broker:
 transports:
   - name: local
     kind: local
+    allowedSubjects: {json.dumps(allowed_subjects)}
     socketPath: {q(directory / "local.sock")}
 models:
 {models}routes:
   - transport: local
     conversation: {{kind: [directMessage]}}
     agent: {AGENT}
-    memory: {{mode: persistent, recall: journal}}
+    memory: {{mode: persistent}}
 sessions:
   maxConcurrent: 1
-  journal: {{path: {q(directory / "journal")}}}
+  memory: {{path: {q(directory / "journal")}}}
   assets: {{path: {q(directory / "assets")}}}
   durable: {{path: {q(directory / "state" / "state.sqlite")}}}
 shutdownGraceMs: 15000

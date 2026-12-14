@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_agent::prompt::ScriptRuntime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber as _;
@@ -52,17 +53,14 @@ impl Table {
     }
 }
 
-pub(super) struct Runtime<I> {
+pub(super) struct Runtime<'a, I> {
+    pub tracking: &'a Tracking,
     pub asker: ShellRuntime<I>,
     pub table: Option<Arc<Mutex<Table>>>,
 }
 
-impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime for Runtime<I> {
-    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
-        self.asker.authorize_host_action(capability, input)
-    }
-
-    fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
+    fn run_as(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self.asker.run_script(script, None);
         };
@@ -93,6 +91,19 @@ impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime f
                 steps: 0,
             },
         }
+    }
+}
+
+impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.asker.authorize_host_action(capability, input)
+    }
+
+    fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+        self.tracking.set(Stage::Command);
+        let outcome = self.run_as(script, participant);
+        self.tracking.set(Stage::Processing);
+        outcome
     }
 
     fn capability_calls_used(&self) -> u32 {
@@ -152,14 +163,17 @@ fn chat_transport(message: &InboundMessage) -> bool {
 }
 
 pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
+    if message.reaction_agent().is_some() {
+        return false;
+    }
     chat_transport(message)
-        && !message.is_slack_group_dm()
         && match message.message_id {
             MessageId::Native(_) => true,
-            MessageId::Github(_)
+            MessageId::Follow(..) => message.transport_kind == ChatTransportKind::Slack,
+            MessageId::QuestionAnswer(_)
+            | MessageId::Github(_)
             | MessageId::Wake { .. }
-            | MessageId::Job { .. }
-            | MessageId::Follow(..) => false,
+            | MessageId::Job { .. } => false,
         }
 }
 
@@ -171,8 +185,11 @@ impl SessionGate {
         mapped: bool,
     ) {
         let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(running)) = entries.get_mut(key)
-            && Arc::ptr_eq(&running.cancellation.state, &cancellation.state)
+        if let Some(Holder::Session(mailbox)) = entries.get_mut(key)
+            && let Some(running) = mailbox
+                .active
+                .iter_mut()
+                .find(|running| running.owns(cancellation))
             && running.mapping == Mapping::Pending
         {
             running.mapping = if mapped {
@@ -181,14 +198,14 @@ impl SessionGate {
                 Mapping::Unmapped
             };
             let mut remaining = VecDeque::new();
-            while let Some(mut queued) = running.follow_ups.pop_front() {
+            while let Some(mut queued) = mailbox.follow_ups.pop_front() {
                 if queued.kind == FollowUpKind::MappingPending {
                     queued.kind = FollowUpKind::Turn;
                     if mapped
                         && running.participation == TurnParticipation::Ordinary
                         && running.cancellation.running()
                     {
-                        running.queue_request(queued.message);
+                        running.queue_request(queued.arrival, queued.message, queued.admitted_at);
                         queued.receipts.finish(MessageOutcome::Steered);
                         continue;
                     }
@@ -198,20 +215,23 @@ impl SessionGate {
                 }
                 remaining.push_back(queued);
             }
-            running.follow_ups = remaining;
+            mailbox.follow_ups = remaining;
             running
                 .steers
                 .make_contiguous()
-                .sort_by_key(|queued| queued.message().received_at);
+                .sort_by_key(|(_, queued)| queued.message().received_at);
         }
     }
 }
 
-pub(super) struct Authorized {
-    pub message: InboundMessage,
-    pub principal: Option<PrincipalId>,
-    pub join: Option<String>,
-    pub handle: Option<Handle>,
+pub(super) enum Authorized {
+    Request {
+        message: InboundMessage,
+        participant: Option<SessionParticipant>,
+        join: Option<String>,
+        handle: Option<Handle>,
+    },
+    Preview(InboundMessage),
 }
 
 pub(super) struct Ready {
@@ -393,8 +413,11 @@ struct InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         let mut entries = self.gate.in_flight.lock();
-        if let Some(Holder::Session(running)) = entries.get_mut(&self.key)
-            && Arc::ptr_eq(&running.cancellation.state, &self.state)
+        if let Some(Holder::Session(mailbox)) = entries.get_mut(&self.key)
+            && let Some(running) = mailbox
+                .active
+                .iter_mut()
+                .find(|running| Arc::ptr_eq(&running.cancellation.state, &self.state))
         {
             running.authorizing -= self.count;
         }
@@ -410,19 +433,17 @@ async fn authorize(
     let messages = {
         let mut entries = inputs.gate.in_flight.lock();
         match entries.get_mut(&inputs.key) {
-            Some(Holder::Session(running)) => {
+            Some(Holder::Session(mailbox)) => {
+                let Some(running) = mailbox.turn(&inputs.cancellation) else {
+                    return Batch::Sealed(Seal::Stopped);
+                };
                 if running.cancellation.is_cancelled() {
                     return Batch::Sealed(Seal::Stopped);
                 }
                 if mode.seals() && running.steers.is_empty() {
                     return Batch::Sealed(seal_locked(&entries, &inputs.key, &inputs.cancellation));
                 }
-                running.cancellation.rearm_model();
-                let messages = running
-                    .steers
-                    .drain(..)
-                    .map(Queued::into_message)
-                    .collect::<Vec<_>>();
+                let messages = running.drain_steers();
                 running.authorizing += messages.len();
                 messages
             }
@@ -436,7 +457,18 @@ async fn authorize(
         count: messages.len(),
     };
     let mut ready = Vec::new();
-    for message in messages {
+    for queued in messages {
+        let message = match queued {
+            Queued::Request(message, _) => message,
+            Queued::Enrichment(late) => {
+                if joined.contains(late.subject.name()) {
+                    ready.push(Authorized::Preview(late));
+                } else {
+                    late.unheld();
+                }
+                continue;
+            }
+        };
         let existing = table
             .lock()
             .entries
@@ -447,7 +479,7 @@ async fn authorize(
             Some(existing) => existing,
             None => {
                 let leg = match open(inputs, &message).await {
-                    Ok(leg) if !leg.granted().is_empty() && leg.principal().is_some() => leg,
+                    Ok(leg) if !leg.granted().is_empty() && leg.participant().is_some() => leg,
                     Ok(_) => {
                         participant_admission(&message, "unauthorized", Some("empty-grant"));
                         continue;
@@ -479,7 +511,7 @@ async fn authorize(
         if inputs.cancellation.is_cancelled() {
             return Batch::Sealed(Seal::Stopped);
         }
-        let principal = leg.principal().cloned();
+        let participant = leg.participant().cloned();
         let join = if joined.insert(message.subject.name().clone()) {
             Some(join_line(&leg))
         } else {
@@ -492,9 +524,9 @@ async fn authorize(
                 handle.is_none().then_some("participant-limit"),
             );
         }
-        ready.push(Authorized {
+        ready.push(Authorized::Request {
             message,
-            principal,
+            participant,
             join,
             handle,
         });
@@ -597,8 +629,7 @@ fn refusal_reason(error: &SessionError) -> &'static str {
         | SessionError::TransportId(_)
         | SessionError::Model(_)
         | SessionError::ModelCredential(_)
-        | SessionError::Prompt(_)
-        | SessionError::ProxyOnlyModel { .. } => error.category(),
+        | SessionError::Prompt(_) => error.category(),
     }
 }
 
@@ -673,7 +704,7 @@ mod tests {
             ),
             None,
             tokio::runtime::Handle::current(),
-            true,
+            crate::asset::NativeInputs::ALL,
         ));
         let inputs = Inputs {
             broker: resolved(&broker),

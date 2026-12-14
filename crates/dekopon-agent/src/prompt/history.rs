@@ -43,10 +43,17 @@ impl From<&str> for RawAnswer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadRoot {
+    Included,
+    Absent,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversationTurn {
     user: String,
     answer: Option<RawAnswer>,
+    thread_root: ThreadRoot,
 }
 
 impl ConversationTurn {
@@ -54,6 +61,7 @@ impl ConversationTurn {
     pub fn completed(user: impl Into<String>, answer: impl Into<RawAnswer>) -> Self {
         Self {
             user: user.into(),
+            thread_root: ThreadRoot::Absent,
             answer: Some(answer.into()),
         }
     }
@@ -62,6 +70,7 @@ impl ConversationTurn {
     pub fn unanswered(user: impl Into<String>) -> Self {
         Self {
             user: user.into(),
+            thread_root: ThreadRoot::Absent,
             answer: None,
         }
     }
@@ -89,7 +98,19 @@ impl ConversationTurn {
         Self {
             user,
             answer: answer.map(RawAnswer::from),
+            thread_root: ThreadRoot::Absent,
         }
+    }
+
+    #[must_use]
+    pub fn with_thread_root(mut self, root: ThreadRoot) -> Self {
+        self.thread_root = root;
+        self
+    }
+
+    #[must_use]
+    pub fn includes_thread_root(&self) -> bool {
+        self.thread_root == ThreadRoot::Included
     }
 
     #[must_use]

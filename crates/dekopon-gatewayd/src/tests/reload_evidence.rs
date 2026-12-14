@@ -444,7 +444,7 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
         "reviewer": {"meteredModels": [MODEL], "meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]}
     }});
     config["metering"]["budgets"][KEY] = meter;
-    config["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
+    config["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
     config["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": {"model": ROUTINE}});
     write_config(root.path(), &config);
     let report = crate::check(&path, None, None).await;

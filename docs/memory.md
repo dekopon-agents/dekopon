@@ -7,14 +7,14 @@ block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
 
 ## The journal and its summaries
 
-On a route that recalls from `sessions.journal`, the gateway appends one record per turn after the
+With storage configured, the gateway appends one record per persistent turn after the
 reply: the message as the model received it, with its gateway notices, time sample, memory notes and
 reply-mode instruction, then the answer, reasoning, and every tool call with its result. A message
 that lists the conversation's files keeps the person's text and arrival markers instead. A Slack
-room record keeps authored text, delivered replies, tool calls with their results and gateway
-notices about the room's own turns, never reasoning or undelivered text; it keeps the message as
-sent only when the message carries no forwarded text and no file list. Records are plaintext files
-under the gateway's UID, with no encryption at rest, evicted whole by age and per-agent size.
+room record keeps authored text, delivered replies, tool exchanges and room notices. It excludes
+unsent drafts and keeps the message as sent only without forwarded text or a file list.
+Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
+by age and per-agent size.
 
 Background summaries are off by default. Set `summaries: {}` on the route or agent to enable them.
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
@@ -25,8 +25,8 @@ them.
 
 ## The ladder
 
-The newest records, the hot window, replay as originals, tool results cut to fit. An older record
-replays at one rung: the original, then each summary from fullest to shortest, then a metadata line
+The newest records, the hot window, replay as originals. An older record replays at one rung.
+The ladder descends from the original through summaries of decreasing detail to a metadata line
 (number, time, size, and each tool call's outcome). Summary and metadata rungs are text in one
 leading `[gateway: earlier conversation]` message, never executable tool calls.
 
@@ -37,19 +37,18 @@ original. It changes rung only when:
 - it leaves the hot window;
 - the model changes its pin.
 
-A repack runs when the history outgrows the route's byte or turn bounds. It keeps the newest
-`maxTurns` records and steps down attachments, then older records one rung at a time, then hot
-records whole, until the history fits three quarters of `maxBytes`. A record with no rung left is
-omitted and the model is told which, never silently lost.
+A repack starts with the newest `maxTurns` records. If they exceed their shared byte budget,
+the gateway steps down attachments, then older records, aiming to leave a quarter free.
+Hot records can use the full budget. The gateway drops them oldest first until they fit.
+If the newest record alone is too large, it trims tool results before dropping that record.
+The model sees which records were omitted.
 
 **Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
 summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
 than the hot edge is byte-identical from one request to the next, and a summary that finishes late
-waits for the next repack rather than rewriting a record in place. A repack changes those bytes, and
-with a hot window of four or more turns the quarter of headroom means one never follows another. The
-memory notice before the history describes the route's replay and is the same on every turn. Notes
-about a turn's own memory sit just before its message and replay with that turn when it was recorded
-as sent and replays natively on OpenRouter.
+waits for the next repack. The memory notice before the history describes the route's replay and
+is the same on every turn. Notes about a turn's own memory sit just before its message and replay
+with that turn when it was recorded as sent and replays natively on OpenRouter.
 
 On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
 models default to `explicitPrefix`), a turn whose record reached the journal, with no steer, job
@@ -57,8 +56,8 @@ notice, file list or natively shown fetched file, replays its instruction, messa
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. In shared Slack history the match can
-end where the gateway removes forwarded text, private reasoning or an undelivered reply.
+and that last request was not a retry without reasoning. In shared Slack history, removing
+forwarded text or a file list drops the turn's reasoning. An unsent draft breaks the match at its step.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
@@ -94,13 +93,19 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-Direct messages belong to their sender. Other conversations normally share history across
-participants with matching grants.
+`chatMemory.continuityPolicy` governs every agent's journal replay and record reads.
+Direct messages belong to their sender. Ordinary channels share history.
+Both require matching grants under `paranoid`.
 
-On journal routes, registered participants in a Slack group DM or invited or followed private
-thread share retained turns across grant changes. This includes tool results and record reads.
-Private threads stay separate. Group DMs share by thread unless `memory.level: channel` pools
-them. Only the current file list identifies usable files.
+With `relaxed`, you keep your conversation as tools change. Shared threads replay other
+people's tool results even to participants with fewer tools. Text a tool fetched can
+steer the model on another person's later turn.
+
+With storage, registered participants in a Slack group DM or invited or followed private
+thread share retained turns, including tool results and record reads, across grant changes.
+Tool-step reasoning replays only with matching grants. Private threads stay separate. Group DMs
+share by thread unless `memory.level: channel` pools them. Only the current file list identifies
+usable files.
 
 ## Durable memory
 
@@ -110,9 +115,10 @@ the chat service accepted the answer, and the model may retrieve but never recor
 turns never enter a prompt on their own. Recording does not deduplicate, and there is no deletion,
 export or encryption at rest.
 
-`continuityPolicy: paranoid` starts a new durable-memory generation when the sender's effective
-authority changes, even between turns whose GitHub facts or trigger a policy reads, though message
-and probe turns share one; `relaxed` never does.
+Only agents in `enabledAgents` get durable memory.
+[`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective
+authority changes, including GitHub facts or triggers a policy reads. Message and probe
+turns share one. `relaxed` never rotates.
 
 | `paranoid` [rotates](../crates/dekopon-broker/src/continuity.rs) on | Neither rotates on |
 |---|---|

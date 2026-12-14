@@ -15,15 +15,18 @@ async fn finish_run(task: tokio::task::JoinHandle<()>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn both_steering_flavors_consume_the_second_message_before_one_final_reply() {
-    for flavor in [Steering::Abort, Steering::Boundary] {
+    for (flavor, turns) in [
+        (Steering::Abort, vec![answer("final")]),
+        (
+            Steering::Boundary,
+            vec![answer("discarded draft"), answer("final")],
+        ),
+    ] {
         let (capture, _subscriber) = capture_spans();
         let directory = temporary();
         let (broker, mut observed) =
             stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let turns = match flavor {
-            Steering::Abort => vec![answer("final")],
-            Steering::Boundary => vec![answer("discarded draft"), answer("final")],
-        };
+
         let models = InterruptibleModel::new(turns);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let driver = Arc::new(RecordingDriver::default());
@@ -389,6 +392,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
     while let Ok(request) = observed.try_recv() {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = request.request
         else {
             panic!("a fresh attested listing per sender");

@@ -11,7 +11,7 @@ documentation = "https://docs.rs/dekopon-gatewayd"
 readme = "README.md"
 keywords = ["agents", "daemon", "slack", "llm", "orchestration"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**", "tests/**", "README.md", "Cargo.toml"]
+include = ["src/**", "examples/access/**", "tests/**", "README.md", "Cargo.toml"]
 
 [features]
 fauxlack = []
@@ -25,7 +25,7 @@ axum = { workspace = true, features = ["json"] }
 base64.workspace = true
 clap.workspace = true
 dekopon-agent.workspace = true
-dekopon-broker-protocol.workspace = true
+dekopon-broker-protocol = { workspace = true, features = ["jwks"] }
 dekopon-config.workspace = true
 dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
 dekopon-model.workspace = true
@@ -63,6 +63,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 wat = "=1.262.0"
+aws-smithy-eventstream = "0.61.6"
+aws-smithy-types = "1.10.0"
+dekopon-model = { workspace = true, features = ["test-support"] }
 tower-service = "0.3.3"
 dekopon-broker.workspace = true
 dekopon-broker-host.workspace = true
@@ -84,3 +87,7 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "access"
+test = true

@@ -192,91 +192,6 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
     }
 }
 
-async fn cold_recall(
-    transport_kind: ChatTransportKind,
-    prior: Vec<crate::transport::PastMessage>,
-) -> Vec<(String, String)> {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([answer("done")]);
-    let driver = HistoryDriver::new(Ok(prior));
-    let mut incoming = message("continue");
-    incoming.transport_kind = transport_kind;
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        persistent_route(model_config(), recall_window(RecallSource::Platform)),
-        incoming,
-        driver as Arc<dyn ChatDriver>,
-    )
-    .await;
-    models.prompt(0)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn native_history_drops_the_bot_footer_before_the_model_sees_it() {
-    let user = "literal\n\n-# model · 1 step · 7 s";
-    let prompt = cold_recall(
-        ChatTransportKind::Discord,
-        vec![
-            past("0000000001", "U1", "drn:tel:number::16035550101", user),
-            bot_past("0000000002", "Earlier answer.\n\n-# model · 1 step · 7 s"),
-            bot_past("0000000003", "-# model · 1 step · 7 s"),
-        ],
-    )
-    .await;
-    assert_eq!(
-        prompt
-            .iter()
-            .filter(|(role, _)| role == "assistant")
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>(),
-        ["Earlier answer."]
-    );
-    assert!(
-        prompt
-            .iter()
-            .any(|(role, text)| role == "user" && text.ends_with(user))
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_discord_subtext_answer_keeps_its_text_without_the_footer_on_cold_recall() {
-    let prompt = cold_recall(
-        ChatTransportKind::Discord,
-        vec![bot_past(
-            "0000000001",
-            "-# brief answer\n\n-# model-a · 1 step · 7 s",
-        )],
-    )
-    .await;
-    assert_eq!(
-        prompt
-            .iter()
-            .filter(|(role, _)| role == "assistant")
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>(),
-        ["-# brief answer"]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn slack_cold_recall_preserves_footer_shaped_answer_text() {
-    let answer = "Example footer:\n\n-# model-a · 1 step · 7 s";
-    let prompt = cold_recall(
-        ChatTransportKind::Slack,
-        vec![bot_past("0000000001", answer)],
-    )
-    .await;
-    assert_eq!(
-        prompt
-            .iter()
-            .filter(|(role, _)| role == "assistant")
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>(),
-        [answer]
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn github_webhook_and_local_answers_carry_no_footer() {
     let directory = temporary();
@@ -452,7 +367,8 @@ async fn a_short_slack_image_answer_is_one_file_share_ending_with_its_footer() {
 async fn a_short_telegram_image_answer_is_one_captioned_message_ending_with_its_footer() {
     let http = spawn_http_mock(|_, _| {
         json!({"ok":true,"result":{
-            "message_id":12,"chat":{"id":-1001},"message_thread_id":77,"photo":[{"file_id":"photo"}]
+            "message_id":12,"chat":{"id":-1001},"message_thread_id":77,"is_topic_message":true,
+            "photo":[{"file_id":"photo"}]
         }})
     });
     telegram(&http.base)
@@ -578,4 +494,237 @@ async fn a_telegram_footer_that_outgrows_the_caption_leaves_the_answer_on_the_im
         footer["entities"],
         json!([{"type":"italic","offset":0,"length":22}])
     );
+}
+
+fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {
+    crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: directory.join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .unwrap()
+    .store
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_a_pending_call_does_not_count_as_a_failed_model_attempt() {
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let directory = temporary();
+    let store = footer_store(directory.path());
+    let patch = json!({"set":{"footer":["retries","failedAttempts","cache","tokens","steps"]}});
+    store
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &"reviewer".parse().unwrap(),
+            serde_json::from_value(patch).unwrap(),
+        )
+        .unwrap();
+    let (broker, _requests) = stub_broker(directory.path(), principal_listings(&["alice"])).await;
+    let mut reply = answer("final");
+    reply.usage = Some(dekopon_model_token_governor::ModelUsage {
+        total_tokens: Some(45),
+        cached_input_tokens: Some(20),
+        ..Default::default()
+    });
+    let models = InterruptibleModel::new([reply]);
+    let mut runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    Arc::get_mut(&mut runner).unwrap().durable = Some(store);
+    let route = route(model_config());
+    let driver = slack(&http.base).driver();
+    let running = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        wakes::slack_message("first"),
+        Arc::clone(&driver),
+    ));
+    models.wait_until_entered().await;
+    let mut follow_up = wakes::slack_message("second");
+    follow_up.message_id = MessageId::Native("second".into());
+    run_session(runner, route, follow_up, driver).await;
+    running.await.unwrap();
+    assert_eq!(models.interrupted.load(Ordering::SeqCst), 1);
+    assert_eq!(models.requests(), 2);
+    let posts = http
+        .calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.postMessage")
+        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["text"], "final");
+    assert_eq!(
+        posts[0]["blocks"][1]["elements"][0]["text"],
+        "› retries 0 · failed 0 · ? · ? tokens · 1 step"
+    );
+}
+
+async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTransportKind) {
+    use tokio::{io::AsyncWriteExt as _, time::advance};
+    let mut requests = Vec::new();
+    for (status, delay, text) in [
+        (200, 180, "first"),
+        (503, 0, ""),
+        (200, 8, "answer"),
+        (200, 0, "reset"),
+    ] {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (path, _, body) = read_http_request_parts(&mut stream).await.unwrap();
+        assert_eq!(path, "/v1/chat/completions");
+        requests.push(body);
+        advance(Duration::from_secs(delay)).await;
+        let body = json!({"choices":[{"message":answer(text),"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":40,"completion_tokens":5,"total_tokens":45,"prompt_tokens_details":{"cached_tokens":0}}});
+        let body = if status == 503 {
+            "{}".to_owned()
+        } else {
+            body.to_string()
+        };
+        let response = format!(
+            "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+    assert_eq!(requests[1], requests[2]);
+    assert!(requests[1].contains("queued"));
+    assert_eq!(
+        requests[1].contains("Slack DM only"),
+        kind == ChatTransportKind::Slack
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_request() {
+    use tokio::time::advance;
+
+    for (kind, target, http) in [
+        (
+            ChatTransportKind::Slack,
+            ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: None,
+            },
+            spawn_http_mock(slack_handler(Vec::new())),
+        ),
+        (
+            ChatTransportKind::Discord,
+            ReplyTarget::Discord {
+                channel_id: DISCORD_CHANNEL.into(),
+                reply_to: None,
+            },
+            spawn_http_mock(discord_handler(String::new())),
+        ),
+    ] {
+        let driver = if kind == ChatTransportKind::Slack {
+            slack(&http.base).driver()
+        } else {
+            discord(&http.base).driver()
+        };
+        let directory = temporary();
+        let owner = "alice".parse().unwrap();
+        let agent = "reviewer".parse().unwrap();
+        let patch = json!({"set":{"footer":["queueWait","workTime","retries","failedAttempts","retryWait","cache","tokens","effort"],"promptInstructions":"Slack DM only"}});
+        footer_store(directory.path())
+            .patch_settings(&owner, &agent, serde_json::from_value(patch).unwrap())
+            .unwrap();
+        let store = footer_store(directory.path());
+        let (broker, _requests) = stub_broker(
+            directory.path(),
+            principal_listings(&["bob", "alice", "alice"]),
+        )
+        .await;
+        let mut runner = runner_with(
+            broker,
+            Arc::new(crate::session::ConfiguredModels::default()),
+            4,
+        );
+        Arc::get_mut(&mut runner).unwrap().durable = Some(Arc::clone(&store));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("http://{}/v1", listener.local_addr().unwrap()),
+            "stream": false, "timeoutMs": 300_000
+        }))
+        .unwrap();
+        let mut route = route(model);
+        route.private_prompt_overrides = true;
+        route.steering = crate::config::Steering::Queue;
+        let incoming = |name: &str| {
+            let mut inbound = message(name);
+            inbound.transport_kind = kind;
+            inbound.reply = target.clone();
+            inbound.message_id = MessageId::Native(name.to_owned());
+            inbound.received_at -= Duration::from_secs(30);
+            inbound
+        };
+        let mut first = incoming("first");
+        first.subject =
+            dekopon_core::AttestedSubject::one("drn:tel:number::16035550101".parse().unwrap())
+                .unwrap();
+        let running = run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            first,
+            Arc::clone(&driver),
+        );
+        advance(Duration::from_secs(60)).await;
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            incoming("queued"),
+            Arc::clone(&driver),
+        )
+        .await;
+        let sessions = async {
+            running.await;
+            store
+                .patch_settings(
+                    &owner,
+                    &agent,
+                    serde_json::from_value(json!({"reset":["footer"]})).unwrap(),
+                )
+                .unwrap();
+            run_session(runner, route, incoming("reset"), driver).await;
+        };
+        let provider = serve_footer_turns(listener, kind);
+        let mut exchange = std::pin::pin!(async { tokio::join!(sessions, provider) });
+        let start = tokio::time::Instant::now();
+        while futures_util::poll!(&mut exchange).is_pending() {
+            assert!(
+                start.elapsed() < Duration::from_secs(205),
+                "{:?}",
+                http.calls()
+            );
+            advance(Duration::from_micros(100)).await;
+        }
+        let posts = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path.ends_with("/messages") || path.ends_with("/chat.postMessage"))
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 3, "{posts:?}");
+        let line = "queue 180 s · 10 s · retries 1 · failed 1 · retry wait 2 s · ? (retry ☃️) · ? tokens · effort ?";
+        if kind == ChatTransportKind::Slack {
+            assert_eq!(
+                posts[1]["blocks"][1]["elements"][0]["text"],
+                format!("› {line}")
+            );
+            assert!(
+                posts[1]["blocks"][1]["block_id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("dekopon-footer:v2:")
+            );
+            assert_slack_footer_block(&posts[2]["blocks"][1], "fixture · 1 step · 0 s");
+        } else {
+            assert_eq!(
+                posts[1]["content"],
+                format!("answer\n\n-# \u{2063}{line}\u{2063}")
+            );
+            assert_eq!(posts[2]["content"], "reset\n\n-# fixture · 1 step · 0 s");
+        }
+    }
 }

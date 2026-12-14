@@ -482,38 +482,18 @@ fn emit_cut(
             if !line.contains(delimiter) {
                 return super::sed::emit_chunks(line.as_bytes(), budget, emit);
             }
-            let mut first = true;
-            let mut encoded = [0; 4];
-            let mut cursor = selection.cursor();
-            for (index, field) in line.split(delimiter).enumerate() {
-                if !cursor.includes(index + 1) {
-                    continue;
-                }
-                if !first
-                    && !super::sed::emit_chunks(
-                        delimiter.encode_utf8(&mut encoded).as_bytes(),
-                        budget,
-                        emit,
-                    )?
-                {
+            let boundaries = std::iter::once(0..0)
+                .chain(line.match_indices(delimiter).map(|(i, d)| i..i + d.len()));
+            for span in selection.spans(boundaries, line.len()) {
+                if !super::sed::emit_chunks(&line.as_bytes()[span], budget, emit)? {
                     return Ok(false);
                 }
-                if !super::sed::emit_chunks(field.as_bytes(), budget, emit)? {
-                    return Ok(false);
-                }
-                first = false;
             }
         }
         CutMode::Characters(selection) => {
-            let mut cursor = selection.cursor();
-            for (index, (start, character)) in line.char_indices().enumerate() {
-                if cursor.includes(index + 1)
-                    && !super::sed::emit_chunks(
-                        &line.as_bytes()[start..start + character.len_utf8()],
-                        budget,
-                        emit,
-                    )?
-                {
+            let starts = line.char_indices().map(|(i, _)| i..i);
+            for span in selection.spans(starts, line.len()) {
+                if !super::sed::emit_chunks(&line.as_bytes()[span], budget, emit)? {
                     return Ok(false);
                 }
             }
