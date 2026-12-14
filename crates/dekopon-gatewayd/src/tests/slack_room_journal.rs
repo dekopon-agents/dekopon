@@ -707,39 +707,137 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
     }
 }
 
-struct PauseAfterFirstExchange {
-    script: ScriptedModel,
-    parked: tokio::sync::Notify,
-    release: Mutex<std::sync::mpsc::Receiver<()>>,
+fn owner_grant() -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        vec!["probe".into()],
+        BTreeMap::new(),
+        None,
+        Some("alice".parse().unwrap()),
+    )
 }
 
-impl ModelFactory for Arc<PauseAfterFirstExchange> {
-    fn build_bound(
-        &self,
-        _model: &Arc<ModelConfig>,
-        _runtime: tokio::runtime::Handle,
-        _cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<SharedModel, SessionError> {
-        Ok(Arc::clone(self) as SharedModel)
-    }
-}
-
-impl ChatModel for PauseAfterFirstExchange {
-    fn complete(
-        &self,
-        messages: &[ModelMessage],
-        tools: &[ModelTool],
-        options: &CompletionOptions,
-        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-    ) -> Result<AssistantTurn, InferenceError> {
-        if self.script.0.requests() == 1 {
-            self.parked.notify_one();
-            self.release
-                .lock()
-                .recv_timeout(Duration::from_secs(10))
-                .expect("queue supplied while the model was parked");
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread_input() {
+    for steering in [
+        crate::config::Steering::Abort,
+        crate::config::Steering::Boundary,
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let hold = Arc::new(HeldRun::default());
+        let (broker, mut observed) = scripted_broker(
+            directory.path(),
+            [
+                owner_grant(),
+                upper_proposal("first"),
+                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                mapped("alice", "cli-probe.upper"),
+            ]
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+            &[],
+            Some(Arc::clone(&hold)),
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text first"),
+            answer("Corrected."),
+            answer("Separate."),
+        ]);
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let (mut route, first) = followed_room(&mut runner, "Run the lookup.");
+        route.steering = steering;
+        let MessageId::Follow(root, invitation) = &first.message_id else {
+            panic!("followed root")
+        };
+        let follow = |id: &str, thread: &str, text| {
+            let mut msg = room_message("u1", id, thread, text);
+            msg.message_id = MessageId::Follow(id.into(), *invitation);
+            msg.addressed = Some(false);
+            msg
+        };
+        let driver = Arc::new(RoomDriver::default());
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        let active = tokio::spawn(run(first.clone()));
+        tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+            .await
+            .unwrap();
+        let corrections = [
+            ("1700000000.000002", "Change the month."),
+            ("1700000000.000003", "Change the year."),
+        ];
+        for (id, text) in corrections {
+            run(follow(id, root, text)).await;
         }
-        self.script.complete(messages, tools, options, on_event)
+        let other = "1700000000.000004";
+        let sibling = follow(other, other, "Another thread.");
+        run(sibling.clone()).await;
+        hold.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), active)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(models.requests(), 3);
+        let prompt = models.prompt(1);
+        assert!(!joined(&prompt).contains(&sibling.text));
+        let fresh = prompt
+            .iter()
+            .filter(|(role, text)| role == "user" && text.contains("sent while you were working"))
+            .collect::<Vec<_>>();
+        assert_eq!(fresh.len(), 2, "{prompt:?}");
+        for ((_, input), (file, text)) in fresh.into_iter().zip(corrections) {
+            assert!(input.starts_with("[gateway: authenticated participant: alice]"));
+            assert!(input.contains(text));
+            let attached = input
+                .lines()
+                .filter(|line| line.contains("attached to this message"))
+                .collect::<Vec<_>>();
+            assert_eq!(attached.len(), 1, "{input}");
+            assert!(attached[0].contains(file));
+        }
+        let rows = room_rows(journal.path(), &route, &first);
+        assert_eq!(rows.len(), 2);
+        let kept = rows[0]
+            .1
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["steer"]["text"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept,
+            corrections
+                .map(|(_, text)| format!("[gateway: authenticated participant: alice]\n{text}"))
+        );
+        let replay = joined(&models.prompt(2));
+        for (_, text) in corrections {
+            assert_eq!(replay.matches(text).count(), 1, "{replay}");
+        }
+        assert_eq!(
+            driver.0.lock().as_slice(),
+            [
+                (first.reply, "Corrected.".into()),
+                (sibling.reply, "Separate.".into())
+            ]
+        );
+        assert!(matches!(
+            observed.try_recv().unwrap().request,
+            BrokerRequest::Capabilities { .. }
+        ));
+        assert!(
+            matches!(observed.try_recv().unwrap().request, BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == first.subject)
+        );
+        assert_eq!(capability_listings(&mut observed), 1);
     }
 }
 
@@ -748,29 +846,28 @@ impl ChatModel for PauseAfterFirstExchange {
     clippy::too_many_lines,
     reason = "one replay observes the broker, Slack targets and journal"
 )]
-async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_burst() {
+async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_turn() {
     let directory = temporary();
     let journal = temporary();
-    let owner_grant = ResponseEnvelope::chat_capabilities(
-        vec![capability("cli-probe.upper")],
-        vec!["probe".into()],
-        BTreeMap::new(),
-        None,
-        Some("alice".parse().unwrap()),
-    );
-    let (broker, mut observed) = stub_broker(
+    let hold = Arc::new(HeldRun::default());
+    let (broker, mut observed) = scripted_broker(
         directory.path(),
-        vec![
-            owner_grant,
+        [
+            owner_grant(),
             upper_proposal("first"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             upper_proposal("after-objection"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            mapped("bob", "cli-probe.reverse"),
+            mapped("alice", "cli-probe.upper"),
             mapped("alice", "cli-probe.upper"),
             mapped("bob", "cli-probe.reverse"),
             mapped("alice", "cli-probe.upper"),
-        ],
+        ]
+        .into_iter()
+        .map(|response| (response, vec![]))
+        .collect(),
+        &[],
+        Some(Arc::clone(&hold)),
     )
     .await;
     let models = ModelScript::results([
@@ -784,63 +881,34 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
                 "reading the synthetic response body failed",
             ),
         )),
-        Ok(answer("Only the latest ambient message gets an answer.")),
+        Ok(answer("Objection noted.")),
+        Ok(answer("Suggestion withdrawn.")),
+        Ok(answer("Here is what ran.")),
         Ok(answer("The explicit request gets its own answer.")),
-        Ok(answer("An unwanted stale reply.")),
-        Ok(answer("Another unwanted stale reply.")),
     ]);
-    let (unblock, release) = std::sync::mpsc::channel();
-    let parked = Arc::new(PauseAfterFirstExchange {
-        script: ScriptedModel(Arc::clone(&models)),
-        parked: tokio::sync::Notify::new(),
-        release: Mutex::new(release),
-    });
-    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&parked)), journal.path());
-    let follow = Arc::new(crate::follow::FollowTable::restored(
-        None,
-        Vec::new(),
-        SystemTime::now(),
-    ));
-    Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&follow));
-    let mut route = room_route();
-    route.follow = true;
-
-    let root = "1700000000.000001";
-    let mut first = room_message("u1", root, root, "Run the synthetic lookup.");
-    first.addressed = Some(false);
-    first.assets.clear();
+    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let (mut route, first) = followed_room(&mut runner, "Run the synthetic lookup.");
+    route.steering = crate::config::Steering::Queue;
+    let MessageId::Follow(root, invitation) = &first.message_id else {
+        panic!("followed root")
+    };
+    let follow = runner.follow.as_ref().unwrap();
     let follow_key = route.follow_key(&first.conversation);
-    follow
-        .stay_and_write(
-            &follow_key,
-            crate::follow::FollowHome::Memory,
-            SystemTime::now(),
-        )
-        .unwrap();
-    let invitation = follow
-        .ticket(&follow_key, SystemTime::now())
-        .invitation()
-        .unwrap();
-    first.message_id = MessageId::Follow(root.into(), invitation);
-
-    let ambient = |user, id: &str, text, old| {
+    let ambient = |user, id: &str, text| {
         let mut msg = room_message(user, id, root, text);
         msg.addressed = Some(false);
         msg.assets.clear();
-        msg.message_id = MessageId::Follow(id.into(), invitation);
-        if old {
-            msg.received_at -= Duration::from_secs(45);
-        }
+        msg.message_id = MessageId::Follow(id.into(), *invitation);
+        msg.received_at -= Duration::from_secs(45);
         msg
     };
-    let objection = ambient("u2", "1700000000.000002", "I object to that search.", true);
-    let stale = ambient(
+    let objection = ambient("u1", "1700000000.000002", "I object to that search.");
+    let correction = ambient(
         "u1",
         "1700000000.000003",
         "Disregard my earlier suggestion.",
-        true,
     );
-    let newest = ambient("u2", "1700000000.000004", "What actually ran?", false);
+    let newest = ambient("u2", "1700000000.000004", "What actually ran?");
     let other_root = "1700000000.000005";
     let mut addressed = room_message("u1", other_root, other_root, "A separate explicit request");
     addressed.addressed = Some(true);
@@ -857,12 +925,12 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         )
     };
     let active = tokio::spawn(run(first.clone()));
-    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
         .await
-        .expect("turn reached second model call");
+        .expect("turn reached the first tool");
     tokio::join!(
         run(objection.clone()),
-        run(stale.clone()),
+        run(correction.clone()),
         run(newest.clone()),
         run(addressed.clone())
     );
@@ -872,46 +940,50 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         "queued speakers do not borrow the active leg"
     );
     assert!(driver.0.lock().is_empty());
-    unblock.send(()).unwrap();
+    hold.release.notify_one();
     tokio::time::timeout(Duration::from_secs(10), active)
         .await
         .unwrap()
         .unwrap();
 
     let replies = driver.0.lock();
-    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies.len(), 5, "{replies:?}");
     assert_eq!(replies[0].0, first.reply);
     assert!(
         replies[0]
             .1
             .contains("Anything I already did was not undone.")
     );
-    assert_eq!(
-        replies[1],
-        (
-            newest.reply.clone(),
-            "Only the latest ambient message gets an answer.".into()
-        )
-    );
-    assert_eq!(
-        replies[2],
-        (
-            addressed.reply.clone(),
-            "The explicit request gets its own answer.".into()
-        )
-    );
-    assert_eq!(models.requests(), 5);
+    assert_eq!(models.requests(), 7);
+    for (index, (inbound, answer)) in [
+        (&objection, "Objection noted."),
+        (&correction, "Suggestion withdrawn."),
+        (&newest, "Here is what ran."),
+        (&addressed, "The explicit request gets its own answer."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            replies[index + 1],
+            (inbound.reply.clone(), answer.to_owned())
+        );
+        let prompt = models.prompt(index + 3);
+        assert!(
+            prompt
+                .iter()
+                .rev()
+                .find(|(role, _)| role == "user")
+                .unwrap()
+                .1
+                .contains(&inbound.text)
+        );
+    }
     assert_eq!(
         follow.ticket(&follow_key, SystemTime::now()).invitation(),
-        Some(invitation)
+        Some(*invitation)
     );
-
-    let prompt = models
-        .prompt(3)
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let prompt = joined(&models.prompt(5));
     assert!(prompt.contains("LATER-TOOL-RESULT"), "{prompt}");
     assert!(
         prompt.contains("Messages can arrive during an earlier turn."),
@@ -921,14 +993,9 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         prompt.contains("Anything I already did was not undone."),
         "{prompt}"
     );
-    assert_eq!(
-        prompt
-            .matches("was kept as context; it did not start a turn")
-            .count(),
-        2,
-        "{prompt}"
+    assert!(
+        prompt.contains("[gateway: authenticated participant: alice]\nI object to that search.")
     );
-    assert!(prompt.contains("[gateway: authenticated participant: bob]\nI object to that search."));
     assert!(
         prompt.contains(
             "[gateway: authenticated participant: alice]\nDisregard my earlier suggestion."
@@ -970,19 +1037,16 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         [
             first.subject.clone(),
             objection.subject.clone(),
-            stale.subject.clone(),
+            correction.subject.clone(),
             newest.subject.clone(),
             addressed.subject.clone()
         ]
     );
-    let stem = ConversationKey::of(&route.agent, &route.transport, &first.conversation, None)
-        .slack_room(None)
-        .journal_stem();
-    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    let rows = room_rows(journal.path(), &route, &first);
     assert_eq!(rows.len(), 5);
-    for ((header, _), inbound) in rows
-        .iter()
-        .zip([&first, &objection, &stale, &newest, &addressed])
+    for ((header, _), inbound) in
+        rows.iter()
+            .zip([&first, &objection, &correction, &newest, &addressed])
     {
         assert_eq!(
             header["roomMessage"]["messageId"],
@@ -996,8 +1060,12 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         json!({"Exit": 0})
     );
     assert_eq!(failed[5]["assistant"]["text"], replies[0].1);
-    assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
-    assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
+    for (row, reply) in rows[1..].iter().zip(&replies[1..]) {
+        assert_eq!(
+            row.1.as_array().unwrap().last().unwrap()["assistant"]["text"],
+            reply.1
+        );
+    }
 }
 
 fn followed_room(

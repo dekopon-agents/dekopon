@@ -2,8 +2,7 @@ use super::*;
 use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 
 pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
-    (message.is_slack_group_dm() || independent_follow_thread(route, message))
-        && journal_recall(route)
+    message.is_slack_room() && journal_recall(route)
 }
 
 fn journal_recall(route: &BoundRoute) -> bool {
@@ -18,8 +17,7 @@ fn journal_recall(route: &BoundRoute) -> bool {
 
 fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &Deferred) -> bool {
     !deferred.follows.is_empty()
-        && !message.is_slack_group_dm()
-        && !independent_follow_thread(route, message)
+        && !message.is_slack_room()
         && message.slack_room_text.is_some()
         && journal_recall(route)
 }
@@ -64,7 +62,7 @@ pub(super) async fn record_refusal(
         message,
         principal,
     };
-    record_message(runner, route, room, "", None).await;
+    record_message(runner, route, room, None).await;
 }
 
 #[derive(Clone, Copy)]
@@ -115,7 +113,7 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.principal.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        record_message(runner, route, room, "", reply).await;
+        record_message(runner, route, room, reply).await;
         return;
     }
     let Some(reply) = reply else {
@@ -143,7 +141,7 @@ pub(super) async fn keep_reply(
                     "gateway.journal.reset.failed"
                 );
             }
-            record_message(runner, route, room, "", Some(reply)).await;
+            record_message(runner, route, room, Some(reply)).await;
         }
         None => {}
     }
@@ -158,35 +156,12 @@ fn capture_cap(route: &BoundRoute) -> usize {
         })
 }
 
-pub(super) async fn record_context(
-    runner: &SessionRunner,
-    route: &BoundRoute,
-    key: &ConversationKey,
-    message: &InboundMessage,
-    principal: Option<&PrincipalId>,
-) -> bool {
-    let room = Room {
-        key,
-        message,
-        principal,
-    };
-    record_message(
-        runner,
-        route,
-        room,
-        "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
-        None,
-    )
-    .await
-}
-
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
     room: Room<'_>,
-    prefix: &str,
     delivered_reply: Option<&str>,
-) -> bool {
+) {
     let Room {
         key,
         message,
@@ -198,14 +173,14 @@ async fn record_message(
         source(message),
         route_model_key(route),
     ) else {
-        return false;
+        return;
     };
     let text = match principal {
         Some(principal) => {
             let Some(authored) = &message.slack_room_text else {
-                return false;
+                return;
             };
-            format!("{prefix}{}", attributed_prompt(Some(principal), authored))
+            attributed_prompt(Some(principal), authored)
         }
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
@@ -241,15 +216,12 @@ async fn record_message(
         Ok::<_, &'static str>(())
     })
     .await;
-    if matches!(result, Ok(Ok(()))) {
-        true
-    } else {
+    if !matches!(result, Ok(Ok(()))) {
         tracing::warn!(
             event = "gateway_room_message_write_failed",
             ?result,
             "gateway.room.message.write.failed"
         );
-        false
     }
 }
 

@@ -151,14 +151,14 @@ async fn a_late_forward_for_a_turn_queued_behind_another_is_merged_into_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_forward_for_a_running_turn_is_taken_into_it_under_either_steering_mode() {
-    for flavor in [Steering::Abort, Steering::Boundary] {
+    for (flavor, turns) in [
+        (Steering::Abort, vec![answer("seen")]),
+        (Steering::Boundary, vec![answer("draft"), answer("seen")]),
+    ] {
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let turns = match flavor {
-            Steering::Abort => vec![answer("seen")],
-            Steering::Boundary => vec![answer("draft"), answer("seen")],
-        };
+
         let models = InterruptibleModel::new(turns);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let driver = Arc::new(RecordingDriver::default());

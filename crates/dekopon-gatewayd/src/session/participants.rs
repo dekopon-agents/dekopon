@@ -153,13 +153,10 @@ fn chat_transport(message: &InboundMessage) -> bool {
 
 pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
     chat_transport(message)
-        && !message.is_slack_group_dm()
         && match message.message_id {
             MessageId::Native(_) => true,
-            MessageId::Github(_)
-            | MessageId::Wake { .. }
-            | MessageId::Job { .. }
-            | MessageId::Follow(..) => false,
+            MessageId::Follow(..) => message.transport_kind == ChatTransportKind::Slack,
+            MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => false,
         }
 }
 
