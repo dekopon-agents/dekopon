@@ -108,6 +108,12 @@ fn history_lines(turn: &str, count: usize) -> Vec<u8> {
         .into_bytes()
 }
 
+fn line_of_size(bytes: usize) -> Vec<u8> {
+    let line = serde_json::to_vec(&"x".repeat(bytes - 3)).expect("line");
+    assert_eq!(line.len() + 1, bytes);
+    line
+}
+
 fn limits_filled_by(history: &[u8]) -> StorageLimits {
     let (_temporary, root) = fixture();
     let host = StorageHost::open(&root, StorageLimits::default()).expect("reference host");
@@ -163,7 +169,8 @@ fn a_save_that_fails_partway_keeps_the_history_and_its_accounting() {
     };
     let root = Path::new(&root);
     let seed = history_lines("a", 4);
-    let line = br#"{"turn":"after the disk had room again"}"#;
+    // The line outweighs the temporary that the replace has to reserve.
+    let line = &line_of_size(8_192)[..];
     let limits = limits_filled_by(&[&seed[..], line, b"\n"].concat());
     let host = StorageHost::open(root, limits).expect("host");
 
@@ -211,19 +218,27 @@ fn a_save_that_fails_partway_keeps_the_history_and_its_accounting() {
 }
 
 #[test]
-fn a_replace_killed_partway_keeps_the_history_and_its_accounting() {
+fn a_replace_killed_partway_at_the_root_limits_keeps_the_history_and_its_accounting() {
     let seed = history_lines("a", 4);
+    let shorter = history_lines("b", 2);
+    // Filling the root after the replace takes exactly the bytes that the replace peaks at.
+    let line = line_of_size(4_096 + seed.len());
+    let limits = StorageLimits {
+        // The eleven entries around and including one history file, then the temporary.
+        startup_max_entries: 12,
+        max_files_per_namespace: 4,
+        ..limits_filled_by(&[&shorter[..], &line, b"\n"].concat())
+    };
     if let Some(root) = std::env::var_os(CUT_WRITE_ROOT) {
-        let host = StorageHost::open(root, StorageLimits::default()).expect("host");
+        let host = StorageHost::open(root, limits).expect("host");
         let mut writer = history_writer(&host, "killed-replace");
         limit_file_size(Some(700));
-        let outcome =
-            writer.jsonl_replace("turns.jsonl", seed.len() as u64, &history_lines("b", 2));
+        let outcome = writer.jsonl_replace("turns.jsonl", seed.len() as u64, &shorter);
         unreachable!("SIGXFSZ kills the process inside the write: {outcome:?}");
     }
     let _turn = SPAWNING.lock();
     let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
+    let host = StorageHost::open(&root, limits.clone()).expect("host");
     let mut writer = history_writer(&host, "seed");
     writer
         .jsonl_replace("turns.jsonl", 0, &seed)
@@ -231,10 +246,33 @@ fn a_replace_killed_partway_keeps_the_history_and_its_accounting() {
     writer.commit().expect("commit");
     drop(host);
 
+    for too_small in [
+        StorageLimits {
+            max_root_bytes: limits.max_root_bytes - 1,
+            max_namespace_bytes: limits.max_root_bytes - 1,
+            max_file_bytes: limits.max_root_bytes - 1,
+            ..limits.clone()
+        },
+        StorageLimits {
+            startup_max_entries: limits.startup_max_entries - 1,
+            ..limits.clone()
+        },
+    ] {
+        let host = StorageHost::open(&root, too_small).expect("host without room to replace");
+        let mut writer = history_writer(&host, "refused-replace");
+        let refused = writer.jsonl_replace("turns.jsonl", seed.len() as u64, &shorter);
+        assert!(
+            matches!(refused, Err(StorageHostError::QuotaExceeded)),
+            "{refused:?}"
+        );
+        drop(writer);
+        assert_eq!(history(&host), seed);
+    }
+
     // macOS can deliver SIGXFSZ after the failed write has already removed its temporary.
     let abandoned = (0..32).any(|_| {
         let output = cut_write_child(
-            "a_replace_killed_partway_keeps_the_history_and_its_accounting",
+            "a_replace_killed_partway_at_the_root_limits_keeps_the_history_and_its_accounting",
             &root,
             "",
         );
@@ -247,19 +285,14 @@ fn a_replace_killed_partway_keeps_the_history_and_its_accounting() {
     });
     assert!(abandoned, "no kill left a temporary");
 
-    // The last line outweighs the abandoned temporary, which the root still holds when it opens.
-    let line = serde_json::to_vec(&"x".repeat(8_192)).expect("line");
-    let limits = limits_filled_by(&[&seed[..], &line, b"\n"].concat());
-    let host = StorageHost::open(&root, limits).expect("restart");
+    let host = StorageHost::open(&root, limits).expect("restart within unchanged limits");
     assert_eq!(history(&host), seed);
     assert_eq!(history_files(&root).len(), 1);
-    fill_root_exactly(&host, &seed, &line);
 
     let mut writer = history_writer(&host, "replace-after-restart");
-    let size = (seed.len() + line.len() + 1) as u64;
     writer
-        .jsonl_replace("turns.jsonl", size, &history_lines("b", 2))
+        .jsonl_replace("turns.jsonl", seed.len() as u64, &shorter)
         .expect("replace after the restart");
     writer.commit().expect("commit");
-    assert_eq!(history(&host), history_lines("b", 2));
+    fill_root_exactly(&host, &shorter, &line);
 }

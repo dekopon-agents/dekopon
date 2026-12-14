@@ -138,7 +138,8 @@ impl StorageHandle {
             return Err(StorageHostError::Busy);
         }
         let planned = self.reserve_candidate(&[(&token, Some(contents.len() as u64))])?;
-        self.replace_direct(&token, contents, planned)?;
+        let before = self.entries[&token].size();
+        self.replace_direct(&token, before, contents, planned)?;
         self.entries
             .get_mut(&token)
             .expect("loaded entry")

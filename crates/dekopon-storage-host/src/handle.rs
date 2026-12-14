@@ -500,9 +500,21 @@ impl StorageHandle {
     pub(crate) fn replace_direct(
         &mut self,
         token: &str,
+        before: Option<u64>,
         bytes: &[u8],
         mut planned: PlannedMutation,
     ) -> Result<(), StorageHostError> {
+        // A kill can leave the old file beside a whole temporary, and that root must still open
+        // within its limits; `planned` covers only the growth that outlives the rename.
+        let (peak_bytes, peak_entries) = match before {
+            Some(length) => (ENTRY_CHARGE + length.min(bytes.len() as u64), 1),
+            None => (0, 0),
+        };
+        let peak = self.ledger.reserve_root(peak_bytes, peak_entries);
+        if matches!(peak, Err(StorageHostError::QuotaExceeded)) {
+            self.note_quota_denial();
+        }
+        let peak = peak?;
         let directory = &self.namespace.data_directory;
         let temporary = directory.unique_temporary_name()?;
         let result = directory.replace_unsynced(&temporary, token, bytes);
@@ -513,7 +525,11 @@ impl StorageHandle {
             before: None,
             after: None,
         });
-        self.after_mutation(result, planned)
+        let result = self.after_mutation(result, planned);
+        if self.reservation.is_none() {
+            peak.retain();
+        }
+        result
     }
 
     pub(crate) fn write_range(
