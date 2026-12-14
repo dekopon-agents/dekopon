@@ -560,7 +560,7 @@ async fn handle(
                     }
                     let policy = attestation
                         .as_ref()
-                        .map(|claim| broker.chat_memory().continuity_for(&claim.agent))
+                        .map(|_| broker.chat_memory().continuity_policy())
                         .unwrap_or_default();
                     let principal = attestation
                         .as_ref()

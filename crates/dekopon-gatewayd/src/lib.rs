@@ -495,9 +495,6 @@ where
             );
             Ok(())
         }
-        // Exiting successfully here would let a gateway that lost every workspace to a revoked
-        // token look like a clean run to whatever supervises it, so this is reported as a failure
-        // instead.
         ServeOutcome::TransportsLost => {
             tracing::error!(
                 event = "gateway_stopped",
@@ -1351,34 +1348,63 @@ fn register_transport(
     transport
 }
 
+const DOWN_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 async fn read_transport(
     mut transport: Box<dyn ChatTransport>,
     sender: mpsc::Sender<TransportEvent>,
 ) -> Result<(), TransportConnectProblem> {
-    let result = async {
-        let identity = transport.connect().await?;
-        if sender
-            .send(TransportEvent::Connected {
-                name: transport.name().to_owned(),
-                identity,
-            })
-            .await
-            .is_err()
-        {
-            return Ok(());
+    let name = transport.name().to_owned();
+    let identity = match transport.connect().await {
+        Ok(identity) => identity,
+        Err(source) => {
+            return Err(TransportConnectProblem {
+                transport: name,
+                source,
+            });
         }
-        loop {
-            let event = transport.next().await?;
-            if sender.send(event).await.is_err() {
-                return Ok(());
-            }
-        }
+    };
+    if sender
+        .send(TransportEvent::Connected {
+            name: name.clone(),
+            identity,
+        })
+        .await
+        .is_err()
+    {
+        return Ok(());
     }
-    .await;
-    result.map_err(|source| TransportConnectProblem {
-        transport: transport.name().to_owned(),
-        source,
-    })
+    let error = loop {
+        match transport.next().await {
+            Ok(event) => {
+                if sender.send(event).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Err(error) => break error,
+        }
+    };
+    let since = humantime::format_rfc3339_seconds(SystemTime::now());
+    let sibling = transport.sibling_driver().map(|(sibling, _)| sibling);
+    drop(transport);
+    let cause = if let TransportError::RecoveryExhausted { source, .. } = &error {
+        source.as_ref()
+    } else {
+        &error
+    };
+    loop {
+        for transport in std::iter::once(&name).chain(&sibling) {
+            tracing::error!(
+                event = "gateway_transport_down",
+                transport = %transport,
+                category = cause.category(),
+                error = %dekopon_core::error_chain(&error),
+                since = %since,
+                "gateway.transport.down"
+            );
+        }
+        tokio::time::sleep(DOWN_REPORT_INTERVAL).await;
+    }
 }
 
 async fn supervise_transports<F>(

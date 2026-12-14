@@ -10137,7 +10137,7 @@ impl ChatTransport for FakeTransport {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_transport_reader_forwards_messages_and_stops_when_the_transport_does() {
+async fn a_transport_reader_forwards_messages() {
     let (sender, inbound) = mpsc::unbounded_channel();
     let transport = FakeTransport {
         name: "dev".to_owned(),
@@ -10160,13 +10160,7 @@ async fn a_transport_reader_forwards_messages_and_stops_when_the_transport_does(
     };
     assert_eq!(received.text, "first");
 
-    drop(sender);
-    let error = reader
-        .await
-        .expect("reader joined")
-        .expect_err("closed input is fatal");
-    assert_eq!(error.transport, "dev");
-    assert!(matches!(error.source, TransportError::Closed));
+    reader.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14271,7 +14265,7 @@ async fn empty_grant_removal_blocks_stale_metadata_and_byte_fetches() {
         vec![pending("secret.png", "image/png", 10)],
         now,
     );
-    assert!(fetchable(&registered, true));
+    assert!(fetchable(&registered, asset::NativeInputs::ALL));
     let first_cache_key = first.cache_key.clone();
     commit_owned(
         first.lease,
@@ -14286,7 +14280,7 @@ async fn empty_grant_removal_blocks_stale_metadata_and_byte_fetches() {
         old_access.clone(),
         Some(Arc::new(CountingFetcher(Arc::clone(&fetch_calls))) as Arc<dyn AssetFetcher>),
         tokio::runtime::Handle::current(),
-        true,
+        asset::NativeInputs::ALL,
     );
     assert!(conversations.remove(&key, EvictionReason::GrantChanged));
     assert!(
@@ -14384,7 +14378,7 @@ async fn bytes_finishing_after_generation_retirement_are_discarded() {
             release: Arc::clone(&release),
         }) as Arc<dyn AssetFetcher>),
         tokio::runtime::Handle::current(),
-        true,
+        asset::NativeInputs::ALL,
     );
     let fetch = tokio::task::spawn_blocking(move || session_assets.fetch(1));
     entered_receive.await.expect("transport fetch starts");
@@ -14419,11 +14413,11 @@ fn the_asset_store_debug_view_exposes_only_counts() {
     }
 }
 
-fn fetchable(registered: &asset::Registered, images_supported: bool) -> bool {
+fn fetchable(registered: &asset::Registered, inputs: asset::NativeInputs) -> bool {
     registered
         .inventory
         .iter()
-        .any(|asset| asset.is_fetchable(images_supported))
+        .any(|asset| asset.is_fetchable(inputs))
 }
 
 #[test]
@@ -15531,11 +15525,14 @@ fn an_asset_note_numbers_what_the_model_cannot_fetch() {
             file_id: "doc-1".to_owned(),
         }),
     };
-    for (case, assets, images, any_fetchable, present, absent) in [
+    for (case, assets, inputs, any_fetchable, present, absent) in [
         (
             "a document without the image modality",
             vec![pdf, pending("shot.png", "image/png", 2048)],
-            false,
+            asset::NativeInputs {
+                images: false,
+                documents: true,
+            },
             true,
             &[
                 "chat-asset:1 — spec.pdf",
@@ -15547,7 +15544,7 @@ fn an_asset_note_numbers_what_the_model_cannot_fetch() {
         (
             "an unsupported media type",
             vec![pending("clip.mp4", "video/mp4", 1024)],
-            true,
+            asset::NativeInputs::ALL,
             false,
             &["video (video/mp4, 1 KB)", "chat-asset:"][..],
             &["fetch_chat_asset"][..],
@@ -15561,19 +15558,19 @@ fn an_asset_note_numbers_what_the_model_cannot_fetch() {
         );
         let note = asset::reference_note(
             &registered,
-            images,
+            inputs,
             crate::asset::TextReader::AssetCat,
             crate::transport::MAX_INBOUND_TEXT_BYTES,
         )
         .text;
 
-        assert_eq!(fetchable(&registered, images), any_fetchable, "{case}");
+        assert_eq!(fetchable(&registered, inputs), any_fetchable, "{case}");
         assert!(
             !registered
                 .inventory
                 .last()
                 .expect("a registered asset")
-                .is_fetchable(images),
+                .is_fetchable(inputs),
             "{case}"
         );
         for text in present {
@@ -18785,7 +18782,10 @@ async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
                 access,
                 transport.asset_fetcher(),
                 tokio::runtime::Handle::current(),
-                false,
+                asset::NativeInputs {
+                    images: false,
+                    documents: true,
+                },
             );
             let input = assets
                 .resolve_input(id)
@@ -19160,7 +19160,7 @@ async fn whatsapp_asset_numbers_cannot_cross_conversations_or_retired_generation
             access,
             transport.asset_fetcher(),
             tokio::runtime::Handle::current(),
-            true,
+            asset::NativeInputs::ALL,
         );
         assert!(assets.resolve_input(1).await.is_err());
     }
@@ -19841,6 +19841,116 @@ async fn fatal_transport_supervision_bounds_the_drain_of_a_parked_session() {
         driver.delivered().is_empty(),
         "aborting a drain must not replay delivery"
     );
+}
+
+struct RevokedTransport;
+
+impl ChatTransport for RevokedTransport {
+    fn name(&self) -> &str {
+        "revoked"
+    }
+
+    fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
+        Box::pin(async { Ok(TransportIdentity::default()) })
+    }
+
+    fn retryable(&self, _: &TransportError) -> bool {
+        false
+    }
+
+    fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
+        Box::pin(async {
+            Err(TransportError::Service {
+                code: "gateway-close-4004".to_owned(),
+            })
+        })
+    }
+
+    fn driver(&self) -> Arc<dyn ChatDriver> {
+        Arc::new(RecordingDriver::default())
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_gives_up_leaves_the_others_answering() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes =
+        Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("routes"));
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = runner(broker, ModelScript::new([answer("still here")]), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    let drivers = Arc::new(BTreeMap::from([(
+        "dev".to_owned(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )]));
+    let (people, inbound) = mpsc::unbounded_channel();
+    let healthy = FakeTransport {
+        name: "dev".to_owned(),
+        inbound,
+        driver: Arc::clone(&driver),
+    };
+    let (sender, receiver) = mpsc::channel(4);
+    let mut readers = tokio::task::JoinSet::new();
+    for transport in [
+        Box::new(RevokedTransport) as Box<dyn ChatTransport>,
+        Box::new(healthy),
+    ] {
+        readers.spawn(crate::read_transport(
+            Box::new(crate::transport::recovery::RecoveringTransport::new(
+                transport,
+            )),
+            sender.clone(),
+        ));
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut terminal = Ok(());
+    let serving = crate::serve(
+        runner,
+        routes,
+        Arc::new(BTreeMap::new()),
+        drivers,
+        Arc::new(NO_STOP_WORDS.to_vec()),
+        receiver,
+        async {
+            terminal = crate::supervise_transports(&mut readers, async {
+                stopped.await.expect("the test asks for shutdown");
+            })
+            .await;
+        },
+        Duration::from_secs(1),
+        crate::collection::Collector::new(&[], 4),
+    );
+    let asking = async {
+        let down = [
+            ("event", "gateway_transport_down"),
+            ("transport", "revoked"),
+            ("category", "service"),
+            (
+                "error",
+                "chat service returned an error: gateway-close-4004",
+            ),
+        ];
+        while capture.events_where("dekopon_gatewayd", &down).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        people.send(message("anyone there?")).expect("sent");
+        while driver.replies().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.send(()).expect("still serving after the answer");
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serving, asking)
+    })
+    .await
+    .expect("the healthy service answers");
+    assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
+    terminal.expect("a service that gave up does not fail the gateway");
+    assert_eq!(driver.replies(), ["still here"]);
+    readers.shutdown().await;
 }
 
 #[test]
@@ -24207,7 +24317,7 @@ async fn stopping_a_first_journaled_turn_keeps_its_downloaded_upload() {
         access,
         Some(Arc::new(Upload)),
         tokio::runtime::Handle::current(),
-        true,
+        asset::NativeInputs::ALL,
     );
     tokio::task::spawn_blocking(move || assets.fetch(1))
         .await

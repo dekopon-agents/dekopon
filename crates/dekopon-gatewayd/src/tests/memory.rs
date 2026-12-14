@@ -8,6 +8,61 @@ use crate::memory::{
 mod learned;
 
 #[tokio::test]
+async fn a_partial_turn_write_loses_only_that_turn_and_logs_the_io_kind() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let journal_dir = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        answer("first answer"),
+        answer("lost answer"),
+        answer("last answer"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
+    let route = persistent_route(model_config(), window());
+    let driver = Arc::new(RecordingDriver::default());
+    let path = journal_path(journal_dir.path(), &dev_stem());
+    for question in ["first", "lost", "last"] {
+        if question == "lost" {
+            runner.journal.as_ref().unwrap().fail_next_append();
+        }
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(question),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        if question == "lost" {
+            assert_eq!(journal_records(&path).len(), 1);
+        }
+    }
+    assert_eq!(
+        driver.replies(),
+        ["first answer", "lost answer", "last answer"]
+    );
+    assert_eq!(
+        models.prompt(2)[2..],
+        transcript(&[
+            ("user", "[gateway: unmapped participant]\nfirst"),
+            ("assistant", "first answer"),
+            ("user", "[gateway: unmapped participant]\nlast"),
+        ])
+    );
+    let records = journal_records(&path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].0["id"], 2);
+    assert_eq!(records[1].1[1]["assistant"]["text"], "last answer");
+    let failures = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_journal_append_failed")],
+    );
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].field("error.kind"), Some("StorageFull"));
+    assert_eq!(failures[0].field("memory.turn.lost"), Some("true"));
+}
+
+#[tokio::test]
 async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
     if std::env::var_os("DEKOPON_TEST_MEMORY_PERSIST_SUBSCRIBER").is_none() {
         let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -2393,7 +2448,7 @@ async fn no_journal_write_precedes_delivery() {
     assert!(!journal_path(journal_dir.path(), &stem).exists());
 }
 
-struct ChatFiles;
+pub(super) struct ChatFiles;
 
 impl AssetFetcher for ChatFiles {
     fn fetch(
@@ -2407,6 +2462,7 @@ impl AssetFetcher for ChatFiles {
         let bytes = match file_id.as_str() {
             "F-chart.png" => b"\x89PNG\r\n\x1a\nchart-pixels".to_vec(),
             "F-report.pdf" => b"%PDF-1.4 report-bytes".to_vec(),
+            "F-data.csv" => b"item,price\npear,2".to_vec(),
             _ => b"text-asset-content".to_vec(),
         };
         Box::pin(async move { Ok(bytes) })
@@ -3202,7 +3258,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     .with_assets(MemoryAssets {
         store: &world.store,
         access: &world.access,
-        images_supported: true,
+        native_inputs: crate::asset::NativeInputs::ALL,
     });
     for asset in &header.arrived {
         tools
@@ -3228,7 +3284,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             assets: Some(MemoryAssets {
                 store: &world.store,
                 access: &world.access,
-                images_supported: true,
+                native_inputs: crate::asset::NativeInputs::ALL,
             }),
         })
         .unwrap()
@@ -3248,7 +3304,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             world.access.clone(),
             None,
             tokio::runtime::Handle::current(),
-            true,
+            crate::asset::NativeInputs::ALL,
         )
     };
     let current = tokio::runtime::Handle::current();
@@ -3851,7 +3907,7 @@ async fn an_operator_stopped_first_turn_reclaims_its_downloaded_upload() {
         access,
         Some(Arc::new(Upload)),
         tokio::runtime::Handle::current(),
-        true,
+        crate::asset::NativeInputs::ALL,
     );
     tokio::task::spawn_blocking(move || fetching.fetch(1))
         .await

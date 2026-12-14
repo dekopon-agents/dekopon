@@ -250,7 +250,7 @@ impl World {
             self.access.clone(),
             Some(Arc::clone(fetcher) as Arc<dyn crate::transport::AssetFetcher>),
             tokio::runtime::Handle::current(),
-            true,
+            crate::asset::NativeInputs::ALL,
         )
     }
 }
@@ -984,4 +984,43 @@ async fn a_document_at_the_attachment_ceiling_reaches_the_summary_model_whole() 
         world.slots(&header, 0),
         [Slot::Generated("a scanne".into())]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bedrock_summarizes_text_but_never_receives_binary_documents() {
+    let world = World::new();
+    let pdf = world.arrive(&["application/pdf"], Some(b"%PDF-1.4 report"), 3);
+    world.write(&pdf, 0, 3, Slot::Generated("kept".into()));
+    let csv = world.arrive(&["text/csv"], Some(b"fruit,count\npear,2"), 1);
+    let (mut resources, script) = world.resources([Action::Text("csv")]);
+    let mut routes = RoutingTable::default();
+    let model = serde_json::from_value(serde_json::json!({
+        "kind":"bedrock","name":"summary","region":"us-west-2","model":"fixture","timeoutMs":1000
+    }))
+    .unwrap();
+    routes.models.insert("summary".into(), Arc::new(model));
+    resources.current = CurrentGeneration::boot(Arc::new(routes), Arc::default());
+    let resources = Arc::new(resources);
+    for header in [&pdf, &csv] {
+        let _next = run(
+            Arc::clone(&resources),
+            Queued {
+                task: world.task(header, 0),
+                since: Instant::now(),
+            },
+            watch::channel(false).1,
+        )
+        .await;
+    }
+    let slots = world.slots(&pdf, 0);
+    assert!(
+        slots[..2]
+            .iter()
+            .all(|slot| failed(slot, SummaryFailure::Unconfigured))
+    );
+    assert_eq!(slots[2], Slot::Generated("kept".into()));
+    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
+    assert!(script.parts.lock().is_empty());
+    assert!(script.inputs.lock()[0].contains("fruit,count\npear,2"));
+    assert_eq!(world.slots(&csv, 0), [Slot::Generated("csv".into())]);
 }

@@ -32,7 +32,7 @@ struct Target {
 }
 
 fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
-    if scope.transport_kind != Some(ChatTransportKind::Slack)
+    if scope.transport_kind != ChatTransportKind::Slack
         || scope.conversation.kind != ConversationKind::DirectMessage
     {
         return Err(StatusCode::FORBIDDEN);
@@ -80,10 +80,12 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
     }
     let result = verify(
         &state,
-        &request,
+        request.uri(),
+        request.headers(),
         SETTINGS_READ_OPERATION,
         RequestBody::Empty,
     )
+    .await
     .and_then(|assertion| target(&state, assertion.scope));
     let target = match result {
         Ok(target) => target,
@@ -102,10 +104,13 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
 pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
     let assertion = match verify(
         &state,
-        &request,
+        request.uri(),
+        request.headers(),
         SETTINGS_PATCH_OPERATION,
         RequestBody::Sha256,
-    ) {
+    )
+    .await
+    {
         Ok(assertion) => assertion,
         Err(status) => return status.into_response(),
     };

@@ -202,11 +202,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             let appended = match appended {
                 Ok(appended) => appended,
                 Err(error) => {
-                    tracing::warn!(
-                        event = "gateway_journal_append_failed",
-                        reason = error.label(),
-                        "gateway.journal.append.failed"
-                    );
+                    error.report();
                     None
                 }
             };

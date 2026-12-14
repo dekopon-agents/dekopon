@@ -62,6 +62,10 @@ impl GithubAppKey {
             })
     }
 
+    pub(crate) fn into_key_pair(self) -> RsaKeyPair {
+        self.0
+    }
+
     #[cfg(test)]
     pub(crate) fn public_key(&self) -> &[u8] {
         self.0.public().as_ref()

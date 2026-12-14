@@ -17,12 +17,13 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::{get, post},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker_protocol::gateway_control::{
     AgentInspection, INSPECT_OPERATION, INSPECT_PATH, Refusal, RequestBody, SETTINGS_PATH,
     SUBAGENTS_PATH, VerifiedAssertion, Verifier,
+    jwks::{Location, PublishedKeys, valid_issuer},
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
+use dekopon_telemetry::egress::{Timeout, client_builder};
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -39,7 +40,8 @@ pub struct ControlConfig {
     key_file: PathBuf,
     issuer: String,
     audience: String,
-    verifier_key: String,
+    verifier_key: Option<serde::de::IgnoredAny>,
+    jwks_uri: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,15 +51,22 @@ pub struct ResolvedControl {
     key_file: PathBuf,
     issuer: String,
     audience: String,
-    key: [u8; 32],
+    location: Location,
+    client: reqwest::Client,
 }
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("controlApi.issuer and controlApi.audience must be exact HTTPS origins")]
-    Origin,
-    #[error("controlApi.verifierKey must be a base64url Ed25519 public key")]
-    Key,
+    #[error("controlApi.issuer must be an absolute HTTPS URL")]
+    Issuer,
+    #[error("controlApi.audience must be an exact HTTPS origin")]
+    Audience,
+    #[error("replace controlApi.verifierKey with controlApi.jwksUri")]
+    KeyRemoved,
+    #[error("controlApi.jwksUri must be HTTPS, loopback HTTP or an absolute local file")]
+    Location,
+    #[error("could not build the controlApi.jwksUri client")]
+    Client(#[source] reqwest::Error),
     #[error("controlApi TLS configuration is invalid")]
     Tls(#[source] TlsError),
 }
@@ -66,30 +75,49 @@ impl ControlConfig {
     pub(crate) fn resolve(
         self,
         resolve_path: impl Fn(PathBuf) -> PathBuf,
-    ) -> Result<ResolvedControl, ConfigError> {
-        let origin = |value: &str| {
-            reqwest::Url::parse(value).is_ok_and(|url| {
-                url.scheme() == "https" && url.origin().ascii_serialization() == value
-            })
-        };
-        if !origin(&self.issuer) || !origin(&self.audience) {
-            return Err(ConfigError::Origin);
+    ) -> Result<ResolvedControl, Vec<ConfigError>> {
+        let mut problems = Vec::new();
+        if self.verifier_key.is_some() {
+            problems.push(ConfigError::KeyRemoved);
         }
-        let key = URL_SAFE_NO_PAD
-            .decode(self.verifier_key)
-            .map_err(|_error| ConfigError::Key)?
-            .try_into()
-            .map_err(|_bytes| ConfigError::Key)?;
+        if !valid_issuer(&self.issuer) {
+            problems.push(ConfigError::Issuer);
+        }
+        if !reqwest::Url::parse(&self.audience).is_ok_and(|url| {
+            url.scheme() == "https" && url.origin().ascii_serialization() == self.audience
+        }) {
+            problems.push(ConfigError::Audience);
+        }
         let cert_file = resolve_path(self.cert_file);
         let key_file = resolve_path(self.key_file);
-        server_only_config(&cert_file, &key_file).map_err(ConfigError::Tls)?;
+        if let Err(error) = server_only_config(&cert_file, &key_file) {
+            problems.push(ConfigError::Tls(error));
+        }
+        let Some(location) = self.jwks_uri.as_deref().and_then(Location::parse) else {
+            if self.verifier_key.is_none() || self.jwks_uri.is_some() {
+                problems.push(ConfigError::Location);
+            }
+            return Err(problems);
+        };
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let client = client_builder(
+            reqwest::Client::builder(),
+            Timeout::Request(Duration::from_secs(5)),
+            crate::EGRESS_USER_AGENT,
+            [],
+        )
+        .build()
+        .map_err(|error| vec![ConfigError::Client(error)])?;
         Ok(ResolvedControl {
             bind: self.bind,
             cert_file,
             key_file,
             issuer: self.issuer,
             audience: self.audience,
-            key,
+            location,
+            client,
         })
     }
 }
@@ -106,7 +134,11 @@ impl ResolvedControl {
             Listener::bind_server_files(self.bind, self.cert_file, self.key_file).await?;
         let app = router(
             generation,
-            Verifier::new(self.issuer, self.audience, self.key),
+            Verifier::new(
+                self.issuer,
+                self.audience,
+                PublishedKeys::new(self.location, self.client),
+            ),
             durable,
             (calls, children),
         );
@@ -262,16 +294,17 @@ fn refuse(refused: Refused) -> StatusCode {
     StatusCode::UNAUTHORIZED
 }
 
-fn verify(
+async fn verify(
     state: &Control,
-    request: &Request<Body>,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
     operation: &str,
     body: RequestBody,
 ) -> Result<VerifiedAssertion, StatusCode> {
-    if request.uri().query().is_some() {
+    if uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut headers = request.headers().get_all(AUTHORIZATION).iter();
+    let mut headers = headers.get_all(AUTHORIZATION).iter();
     let header = match (headers.next(), headers.next()) {
         (Some(header), None) => header,
         (None, _) => return Err(refuse(Refused::Missing)),
@@ -286,15 +319,30 @@ fn verify(
     };
     state
         .verifier
-        .verify_http(bearer, operation, clock()?.as_secs(), body)
-        .map_err(|refusal| refuse(Refused::Assertion(refusal)))
+        .verify_http(bearer, operation, body)
+        .await
+        .map_err(|refusal| {
+            if refusal == Refusal::Clock {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                refuse(Refused::Assertion(refusal))
+            }
+        })
 }
 
 async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
     if request.method() != Method::GET || !request.body().is_end_stream() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let scope = match verify(&state, &request, INSPECT_OPERATION, RequestBody::Empty) {
+    let scope = match verify(
+        &state,
+        request.uri(),
+        request.headers(),
+        INSPECT_OPERATION,
+        RequestBody::Empty,
+    )
+    .await
+    {
         Ok(assertion) => assertion.scope,
         Err(status) => return status.into_response(),
     };
@@ -320,4 +368,4 @@ async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> R
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

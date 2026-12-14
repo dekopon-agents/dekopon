@@ -82,7 +82,7 @@ pub(crate) fn usage_with_directory_entry(mut usage: Usage) -> Result<Usage, Stor
 const LOST_AND_FOUND: &str = "lost+found";
 pub(crate) const WORKSPACE: &str = "workspace";
 
-fn is_temporary_name(name: &str) -> bool {
+pub(crate) fn is_temporary_name(name: &str) -> bool {
     name.strip_prefix("tmp-").is_some_and(|suffix| {
         suffix.len() == 32
             && suffix
@@ -561,6 +561,29 @@ impl Directory {
                           reservation the next scan still charges"
             )]
             let _ = self.remove_file_if_exists(&temporary);
+        }
+        result
+    }
+
+    pub(crate) fn replace_unsynced(
+        &self,
+        temporary: &str,
+        target: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageHostError> {
+        let result = (|| {
+            self.create_private(temporary)?
+                .write_all(bytes)
+                .map_err(|source| self.io_error(source))?;
+            self.rename_to(temporary, self, target)
+        })();
+        if result.is_err()
+            && let Err(error) = self.remove_file_if_exists(temporary)
+        {
+            tracing::warn!(
+                error = %dekopon_core::error_chain(&error),
+                "storage.replace.cleanup"
+            );
         }
         result
     }

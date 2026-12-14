@@ -33,7 +33,7 @@ use super::{
     record::{RecordId, Slot, SlotLine, Subject, SummaryError, SummaryFailure, TurnId},
 };
 use crate::{
-    asset::{AssetAccess, AssetStore},
+    asset::{AssetAccess, AssetStore, SummaryInput},
     gateway::CurrentGeneration,
     session::ModelCache,
 };
@@ -558,6 +558,25 @@ async fn run(
     }
 }
 
+fn unconfigured(journal: &Journal, task: &SlotTask, reason: &str) -> Next {
+    if let Err(error) = mark_later(
+        journal,
+        task,
+        task.turn,
+        SummaryFailure::Unconfigured,
+        reason,
+    ) {
+        tracing::warn!(
+            event = "gateway_memory_summary_write_failed",
+            memory.record.id = task.record.0.get(),
+            memory.summary.part = task.part.get(),
+            error = %error,
+            "could not persist summary refusal"
+        );
+    }
+    Next::Stop
+}
+
 fn summarize(
     resources: &Resources,
     task: &SlotTask,
@@ -627,29 +646,17 @@ fn summarize(
     }
     let current = resources.current.load();
     let Some(model) = current.routes.models.get(&plan.model) else {
-        let _written = mark_later(
-            journal,
-            task,
-            expected,
-            SummaryFailure::Unconfigured,
-            "summary model is no longer configured",
-        );
-        return Next::Stop;
+        return unconfigured(journal, task, "summary model is no longer configured");
     };
-    let image = match &asset_input {
-        Some(crate::asset::SummaryInput::Image { .. }) => true,
-        Some(crate::asset::SummaryInput::Text(_) | crate::asset::SummaryInput::Binary { .. })
-        | None => false,
-    };
-    if image && !model.accepts_images() {
-        let _written = mark_later(
-            journal,
-            task,
-            expected,
-            SummaryFailure::Unconfigured,
-            "summary model no longer accepts images",
-        );
-        return Next::Stop;
+    match &asset_input {
+        Some(SummaryInput::Image { .. }) if !model.accepts_images() => {
+            return unconfigured(journal, task, "summary model no longer accepts images");
+        }
+        Some(SummaryInput::Binary { .. }) if !model.accepts_binary_documents() => {
+            return unconfigured(journal, task, "summary model cannot be shown documents");
+        }
+        Some(SummaryInput::Image { .. } | SummaryInput::Binary { .. } | SummaryInput::Text(_))
+        | None => {}
     }
     let client = match resources.models.client_bound(model, runtime, cancel) {
         Ok(client) => client,

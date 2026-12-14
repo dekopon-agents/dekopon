@@ -1928,7 +1928,7 @@ impl PromptFrame<'_> {
         &self,
         text: &str,
         registered: &asset::Registered,
-        images_supported: bool,
+        native_inputs: asset::NativeInputs,
         reader: asset::TextReader,
         notice_bytes: usize,
     ) -> String {
@@ -1940,7 +1940,7 @@ impl PromptFrame<'_> {
             .saturating_sub(separator.len())
             .saturating_sub(attribution_header(self.participant).len())
             .saturating_sub(notice_bytes);
-        let note = asset::reference_note(registered, images_supported, reader, budget);
+        let note = asset::reference_note(registered, native_inputs, reader, budget);
         if let Some(inventory) = self.inventory {
             inventory.lock().note(&note, registered);
         }
@@ -1957,13 +1957,13 @@ impl PromptFrame<'_> {
         &self,
         text: &str,
         registered: &asset::Registered,
-        images_supported: bool,
+        native_inputs: asset::NativeInputs,
         reader: asset::TextReader,
         path: InventoryPath,
     ) -> String {
         let reserved = self.delivery.map_or(0, |notice| notice.len() + 1)
             + self.stop.map_or(0, |notice| notice.len() + 1);
-        let text = self.inventory_prompt(text, registered, images_supported, reader, reserved);
+        let text = self.inventory_prompt(text, registered, native_inputs, reader, reserved);
         let text = match path {
             InventoryPath::Turn | InventoryPath::Follow => match self.stop {
                 Some(notice) => bound_inbound(&format!("{notice}\n{text}")),
@@ -2289,7 +2289,11 @@ async fn run_admitted(
     }
     let cancellation = admission.cancellation();
     message.tracking.set(Stage::Processing);
-    let Ended { outcome, deferred } = session(
+    let Ended {
+        outcome,
+        deferred,
+        delivery,
+    } = session(
         runner,
         route,
         &message,
@@ -2324,9 +2328,7 @@ async fn run_admitted(
     if outcome.is_error() {
         span.record("otel.status_code", "error");
     }
-    receipts
-        .settle(crate::wake::DeliveryDisposition::Handled)
-        .await;
+    receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
     admission
@@ -2335,6 +2337,7 @@ async fn run_admitted(
 struct Ended {
     outcome: MessageOutcome,
     deferred: Deferred,
+    delivery: crate::wake::DeliveryDisposition,
 }
 
 impl From<MessageOutcome> for Ended {
@@ -2342,6 +2345,7 @@ impl From<MessageOutcome> for Ended {
         Self {
             outcome,
             deferred: Deferred::default(),
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     }
 }
@@ -2393,7 +2397,7 @@ struct SessionSteers {
     cancellation: SessionCancellation,
     store: Arc<AssetStore>,
     access: AssetAccess,
-    images_supported: bool,
+    native_inputs: asset::NativeInputs,
     text_reader: asset::TextReader,
     delivery_notice: Option<&'static str>,
     stop_notice: Option<String>,
@@ -2495,13 +2499,7 @@ impl SessionSteers {
             delivery: None,
             stop: None,
         }
-        .inventory_prompt(
-            &text,
-            &registered,
-            self.images_supported,
-            self.text_reader,
-            0,
-        );
+        .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
         self.raw_texts.lock().push(TakenSteer {
             room_text: None,
             text: late.text,
@@ -2552,7 +2550,7 @@ impl SessionSteers {
         .inventory(
             &text,
             &registered,
-            self.images_supported,
+            self.native_inputs,
             self.text_reader,
             InventoryPath::Steer,
         );
@@ -2706,7 +2704,7 @@ async fn session_turn(
         Some(
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Subscription(_)
-            | crate::wake::WakeOrigin::Digest,
+            | crate::wake::WakeOrigin::Digest(_),
         )
         | None => false,
     };
@@ -2714,6 +2712,16 @@ async fn session_turn(
         .message_id
         .wake_origin()
         .is_some_and(crate::wake::WakeOrigin::is_digest);
+    let failed_digest = match message.message_id.wake_origin() {
+        Some(crate::wake::WakeOrigin::Digest(crate::store::CheckState::Failed)) => true,
+        Some(
+            crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
+            | crate::wake::WakeOrigin::Scheduled
+            | crate::wake::WakeOrigin::Repeat
+            | crate::wake::WakeOrigin::Subscription(_),
+        )
+        | None => false,
+    };
     let follow = runner.follow.as_ref().filter(|_| route.follow);
     if message.is_slack_room()
         && matches!(
@@ -2881,7 +2889,15 @@ async fn session_turn(
             if !is_follow && !is_space_wake && answer(driver, message, FAILURE_REPLY).await {
                 reply_delivered(MessageOutcome::Failed);
             }
-            return MessageOutcome::Failed.into();
+            return Ended {
+                // The outage that failed the check can still be on, and only this note reports it.
+                delivery: if failed_digest {
+                    crate::wake::DeliveryDisposition::Rejected
+                } else {
+                    crate::wake::DeliveryDisposition::Handled
+                },
+                ..MessageOutcome::Failed.into()
+            };
         }
     };
     let identifiers = IdSequence::for_session();
@@ -3243,7 +3259,12 @@ async fn session_turn(
     .collect::<Vec<_>>()
     .join("\n\n");
     let mut remaining_models = candidates.iter().skip(start);
-    let images_supported = remaining_models.clone().all(|model| model.accepts_images());
+    let native_inputs = asset::NativeInputs {
+        images: remaining_models.clone().all(|model| model.accepts_images()),
+        documents: remaining_models
+            .clone()
+            .all(|model| model.accepts_binary_documents()),
+    };
     let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
         ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
         ModelConfig::ChatgptSubscription { .. }
@@ -3313,7 +3334,7 @@ async fn session_turn(
     .inventory(
         &message.text,
         &registered,
-        images_supported,
+        native_inputs,
         text_reader,
         if is_follow {
             InventoryPath::Follow
@@ -3363,7 +3384,7 @@ async fn session_turn(
         asset_access.clone(),
         runner.asset_fetchers.get(&message.transport).cloned(),
         tokio::runtime::Handle::current(),
-        images_supported,
+        native_inputs,
     )
     .requested_by(principal.cloned());
     assets.inventory = Arc::clone(&inventory);
@@ -3376,7 +3397,7 @@ async fn session_turn(
         cancellation: cancellation.clone(),
         store: Arc::clone(&runner.assets),
         access: asset_access,
-        images_supported,
+        native_inputs,
         text_reader,
         delivery_notice,
         stop_notice,
@@ -3587,7 +3608,7 @@ async fn session_turn(
             crate::wake::WakeOrigin::Subscription(_) => true,
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat
-            | crate::wake::WakeOrigin::Digest => false,
+            | crate::wake::WakeOrigin::Digest(_) => false,
         })
         .then(|| Arc::new(ReviewProgress::default()));
     let subscriptions = if let (
@@ -4081,7 +4102,7 @@ async fn session_turn(
             inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
-            } else if is_digest {
+            } else if is_digest && !failed_digest {
                 inputs = inputs.with_quiet_digest();
             } else if repeating_check {
                 inputs = inputs.with_quiet_repeat();
@@ -4214,6 +4235,7 @@ async fn session_turn(
                     MessageOutcome::ReplyFailed
                 },
                 deferred,
+                delivery: crate::wake::DeliveryDisposition::Handled,
             };
         }
     };
@@ -4375,6 +4397,7 @@ async fn session_turn(
         return Ended {
             outcome: MessageOutcome::Declined,
             deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         };
     }
 
@@ -4513,7 +4536,11 @@ async fn session_turn(
                     | PromptError::WakeReasonArgumentsNotEmpty { .. }
                     | PromptError::WakeReasonSerialization(_)
                     | PromptError::DeclineReplyArgumentsNotEmpty { .. }
-                    | PromptError::MissingCommand { .. }
+                    | PromptError::InvalidBash(_)
+                    | PromptError::UnknownSkill
+                    | PromptError::UnknownSkillResource
+                    | PromptError::InvalidMemory(_)
+                    | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
@@ -4724,6 +4751,7 @@ async fn session_turn(
         Ended {
             outcome: completed_outcome,
             deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     } else {
         Ended {
@@ -4733,6 +4761,7 @@ async fn session_turn(
                 MessageOutcome::ReplyFailed
             },
             deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     }
 }
@@ -5916,7 +5945,13 @@ mod inventory_prompt_tests {
             delivery: Some(delivery),
             stop: Some(&stop),
         }
-        .inventory(&text, &registered, true, asset::TextReader::AssetCat, path);
+        .inventory(
+            &text,
+            &registered,
+            asset::NativeInputs::ALL,
+            asset::TextReader::AssetCat,
+            path,
+        );
         assert_eq!(bound_inbound(&prompt), prompt);
         assert!(prompt.len() <= MAX_INBOUND_TEXT_BYTES);
         assert!(!prompt.contains("[message truncated by the gateway]"));
@@ -5972,7 +6007,7 @@ mod inventory_prompt_tests {
         .inventory(
             &text,
             &registered,
-            true,
+            asset::NativeInputs::ALL,
             asset::TextReader::AssetCat,
             InventoryPath::Turn,
         );

@@ -525,9 +525,6 @@ impl Gateway {
         }
 
         loop {
-            while let Some(result) = sessions.try_join_next() {
-                observe_session(result);
-            }
             let deadline = collector.deadline();
             let follow_deadline = follow_pending.deadline();
             let wake_deadline = wakes.as_ref().and_then(|store| store.next_at()).map(|at| {
@@ -551,6 +548,10 @@ impl Gateway {
                     break;
                 },
                 Some(ended) = controls.join_next(), if !controls.is_empty() => {
+                    observe_session(ended);
+                },
+                // A session settles its wake, which can move the next wake deadline.
+                Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
                     observe_session(ended);
                 },
                 () = async {

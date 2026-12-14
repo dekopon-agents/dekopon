@@ -32,9 +32,10 @@ impl ReverseLines<'_> {
 
 pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, JournalError> {
     let file = Arc::new(file);
+    let end = file.metadata()?.len();
     let mut lines = ReverseLines {
         file: &file,
-        end: file.metadata()?.len(),
+        end,
         buffer: [0; BUFFER],
     };
     if lines.end > 0 {
@@ -133,41 +134,9 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
             cursor = *end;
         }
     }
-    Ok(Snapshot { file, records })
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Tail {
-    Clean,
-    Torn,
-}
-
-pub(crate) fn tail(file: &File) -> Result<Tail, JournalError> {
-    let end = file.metadata()?.len();
-    if end == 0 {
-        return Ok(Tail::Clean);
-    }
-    let mut byte = [0];
-    file.read_exact_at(&mut byte, end - 1)?;
-    if byte[0] != b'\n' {
-        return Ok(Tail::Torn);
-    }
-    let mut lines = ReverseLines {
+    Ok(Snapshot {
         file,
-        end,
-        buffer: [0; BUFFER],
-    };
-    let Some((at, len)) = lines.previous()? else {
-        return Ok(Tail::Clean);
-    };
-    let mut tag = [0; 5];
-    if len < tag.len() as u64 {
-        return Ok(Tail::Torn);
-    }
-    file.read_exact_at(&mut tag, at)?;
-    Ok(if &tag == b"{\"b\":" {
-        Tail::Torn
-    } else {
-        Tail::Clean
+        records,
+        tail: Tail::new(extent, end),
     })
 }

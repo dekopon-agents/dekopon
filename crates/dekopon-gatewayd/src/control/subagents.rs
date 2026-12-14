@@ -30,7 +30,15 @@ struct Spawn {
 }
 
 pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
-    let assertion = match verify(&state, &request, SPAWN_OPERATION, RequestBody::Sha256) {
+    let assertion = match verify(
+        &state,
+        request.uri(),
+        request.headers(),
+        SPAWN_OPERATION,
+        RequestBody::Sha256,
+    )
+    .await
+    {
         Ok(assertion) => assertion,
         Err(status) => return status.into_response(),
     };

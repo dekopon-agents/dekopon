@@ -822,6 +822,16 @@ impl ModelConfig {
         }
     }
 
+    pub(crate) fn accepts_binary_documents(&self) -> bool {
+        match self {
+            Self::Bedrock { .. } => false,
+            Self::OpenaiCompatible { .. }
+            | Self::ChatgptSubscription { .. }
+            | Self::Openrouter { .. }
+            | Self::Anthropic { .. } => true,
+        }
+    }
+
     #[must_use]
     pub fn classes(&self) -> &[String] {
         match self {
@@ -2912,8 +2922,8 @@ fn resolve_with_service(
         .transpose()
     {
         Ok(resolved) => resolved,
-        Err(error) => {
-            problems.push(ConfigProblem::ControlApi(error));
+        Err(errors) => {
+            problems.extend(errors.into_iter().map(ConfigProblem::ControlApi));
             None
         }
     };
