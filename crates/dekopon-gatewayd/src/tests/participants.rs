@@ -1048,9 +1048,12 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_forward_reaches_a_mapped_thread_turn_through_the_participant_drain() {
-    for flavor in [
-        crate::config::Steering::Abort,
-        crate::config::Steering::Boundary,
+    for (flavor, turns) in [
+        (crate::config::Steering::Abort, vec![answer("seen")]),
+        (
+            crate::config::Steering::Boundary,
+            vec![answer("draft"), answer("seen")],
+        ),
     ] {
         let (capture, _guard) = capture_spans();
         let directory = temporary();
@@ -1059,10 +1062,7 @@ async fn a_late_forward_reaches_a_mapped_thread_turn_through_the_participant_dra
             vec![listing("asker", true), listing("asker", true)],
         )
         .await;
-        let turns = match flavor {
-            crate::config::Steering::Abort => vec![answer("seen")],
-            crate::config::Steering::Boundary => vec![answer("draft"), answer("seen")],
-        };
+
         let models = InterruptibleModel::new(turns);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let driver = Arc::new(RecordingDriver::default());

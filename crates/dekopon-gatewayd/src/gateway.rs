@@ -754,7 +754,7 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         collector: &mut collection::Collector,
         follow_pending: &mut follow::Debounce,
-        message: InboundMessage,
+        mut message: InboundMessage,
     ) {
         // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
@@ -940,6 +940,14 @@ impl Gateway {
             {
                 let key = route.follow_key(&message.conversation);
                 match table.ticket(&key, SystemTime::now()) {
+                    follow::FollowTicket::Active { invitation, .. }
+                        if message.transport_kind == ChatTransportKind::Slack
+                            && message.conversation.kind == ConversationKind::Thread
+                            && self.runner.gate.has_session(&message)
+                            && let MessageId::Native(id) = &mut message.message_id =>
+                    {
+                        message.message_id = MessageId::Follow(std::mem::take(id), invitation);
+                    }
                     follow::FollowTicket::Active { invitation, .. } => {
                         if !follow_pending.offer(
                             key,
@@ -970,7 +978,9 @@ impl Gateway {
                     follow::FollowTicket::Absent => {}
                 }
             }
-            if !inherited_thread || message.is_slack_group_dm() {
+            if !matches!(message.message_id, MessageId::Follow(..))
+                && (!inherited_thread || message.is_slack_group_dm())
+            {
                 tracing::debug!(
                     event = "gateway_message_ignored",
                     transport = %message.transport,

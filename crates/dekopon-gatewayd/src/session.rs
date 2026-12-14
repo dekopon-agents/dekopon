@@ -492,12 +492,15 @@ enum Holder {
 enum TurnParticipation {
     Ordinary,
     PosterOnly,
+    SlackRoom,
 }
 
 impl TurnParticipation {
     fn of(message: &InboundMessage) -> Self {
         if message.trigger_instructions.is_some() {
             Self::PosterOnly
+        } else if message.is_slack_room() && message.message_id.native_id().is_some() {
+            Self::SlackRoom
         } else {
             Self::Ordinary
         }
@@ -507,7 +510,8 @@ impl TurnParticipation {
 struct Running {
     agent: dekopon_core::AgentId,
     participation: TurnParticipation,
-    native_conversation: String,
+    route_index: usize,
+    native_conversation: dekopon_broker_protocol::Conversation,
     subject: dekopon_core::Subject,
     follow_invitation: Option<(String, u64)>,
     cancellation: SessionCancellation,
@@ -576,42 +580,11 @@ fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(Stri
     }
 }
 
-// Only old ambient text with a waiting successor in the same Slack thread can become context.
-const STALE_FOLLOW_WAIT: Duration = Duration::from_secs(30);
-
-fn superseded_follow(route: &BoundRoute, message: &InboundMessage, successor: &FollowUp) -> bool {
-    let ambient_text = |item: &InboundMessage| {
-        item.is_slack_group_dm()
-            && item.addressed == Some(false)
-            && item.slack_room_text.as_deref() == Some(item.text.as_str())
-            && item.assets.is_empty()
-            && !item.asset_overflow
-            && item.input_refusal.is_none()
-    };
-    route.supports_follow(&message.conversation)
-        && slack_history::enabled(route, message)
-        && ambient_text(message)
-        && ambient_text(&successor.message)
-        && message.received_at.elapsed() >= STALE_FOLLOW_WAIT
-        && message.conversation.thread == successor.message.conversation.thread
-        && message.conversation.thread.is_some()
-        && route.route_index == successor.route.route_index
-        && route.agent == successor.route.agent
-        && matches!(
-            (&message.message_id, &successor.message.message_id),
-            (MessageId::Follow(_, first), MessageId::Follow(_, next)) if first == next
-        )
-}
-
-fn independent_follow_thread(_route: &BoundRoute, message: &InboundMessage) -> bool {
-    message.slack_private_follow
-}
-
 impl Running {
     pub(crate) fn queue_request(&mut self, message: InboundMessage) {
-        if let MessageId::Native(id) = &message.message_id {
+        if let Some(id) = message.message_id.native_id() {
             self.turn.push_back(TurnId {
-                id: id.clone(),
+                id: id.to_owned(),
                 subject: message.subject.name().clone(),
             });
             if self.turn.len() > MAILBOX_CAPACITY {
@@ -626,7 +599,8 @@ impl Running {
             agent: route.agent.clone(),
             subject: message.subject.name().clone(),
             follow_invitation: turn_invitation(route, message),
-            native_conversation: message.conversation.key(),
+            route_index: route.route_index,
+            native_conversation: message.conversation.clone(),
             cancellation: SessionCancellation::new(),
             steering: route.steering,
             aborts: 0,
@@ -683,7 +657,6 @@ pub(crate) enum MessageOutcome {
     Sealed,
     Unauthorized,
     FollowInactive,
-    ContextOnly,
     Steered,
     Queued,
     Busy,
@@ -702,7 +675,6 @@ impl MessageOutcome {
             Self::Sealed => "sealed",
             Self::Unauthorized => "unauthorized",
             Self::FollowInactive => "follow-inactive",
-            Self::ContextOnly => "context-only",
             Self::Steered => "steered",
             Self::Queued => "queued",
             Self::Busy => "busy",
@@ -720,7 +692,6 @@ impl MessageOutcome {
             | Self::Sealed
             | Self::Unauthorized
             | Self::FollowInactive
-            | Self::ContextOnly
             | Self::Steered
             | Self::Queued
             | Self::Busy
@@ -792,6 +763,13 @@ impl SessionGate {
         self.refusals.resize(max_concurrent);
     }
 
+    pub(crate) fn has_session(&self, message: &InboundMessage) -> bool {
+        match self.in_flight.lock().get(&admission_key(message)) {
+            Some(Holder::Session(_)) => true,
+            Some(Holder::Probe) | None => false,
+        }
+    }
+
     pub(crate) fn admit(
         &self,
         route: &BoundRoute,
@@ -829,55 +807,51 @@ impl SessionGate {
                 );
                 return Admit::Full(message, receipts);
             }
-            let participant = running.participation == TurnParticipation::Ordinary
-                && !independent_follow_thread(route, &message)
-                && message.subject.name() != &running.subject
+            let active = running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING;
+            let same_sender = message.subject.name() == &running.subject;
+            let chat = active
+                && running.steering != Steering::Queue
+                && route.steering != Steering::Queue
+                && running.route_index == route.route_index
+                && running.agent == route.agent
+                && running.native_conversation == message.conversation
+                && running.participation == TurnParticipation::of(&message)
                 && participants::steerable_chat(&message)
-                && match running.mapping {
-                    participants::Mapping::Mapped => true,
-                    participants::Mapping::Pending | participants::Mapping::Unmapped => false,
-                };
-            if participant && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
-            {
+                && running.follow_invitation == turn_invitation(route, &message);
+            let participant = chat
+                && !same_sender
+                && running.participation == TurnParticipation::Ordinary
+                && running.follow_invitation.is_none();
+            if participant && running.mapping == participants::Mapping::Mapped {
                 running.queue_request(message);
                 return Admit::Steered(receipts);
             }
-            if message.subject.name() == &running.subject
-                && (!slack_history::enabled(route, &message) || running.follow_ups.is_empty())
-                && !independent_follow_thread(route, &message)
-                && match message.message_id {
-                    MessageId::Native(_) => participants::steerable_chat(&message),
-                    MessageId::Job { ref agent, .. } => {
-                        receipts.deliveries.is_empty()
-                            && agent == &running.agent
-                            && running.native_conversation == message.conversation.key()
-                    }
-                    MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(..) => false,
+            let notice = match &message.message_id {
+                MessageId::Job { agent, .. } => {
+                    active
+                        && receipts.deliveries.is_empty()
+                        && agent == &running.agent
+                        && !message.slack_private_follow
+                        && running.native_conversation == message.conversation
                 }
-                && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
+                MessageId::Native(_)
+                | MessageId::Follow(..)
+                | MessageId::Github(_)
+                | MessageId::Wake { .. } => false,
+            };
+            if same_sender
+                && (chat || notice)
+                && (!message.is_slack_room() || running.follow_ups.is_empty())
             {
-                let interrupts = match message.message_id {
-                    MessageId::Native(_) | MessageId::Wake { .. } => true,
-                    MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(..) => false,
-                };
                 record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
                 running.queue_request(message);
-                if running.steering == Steering::Abort
-                    && interrupts
-                    && running.aborts < MAX_INTERRUPTS
-                {
+                if running.steering == Steering::Abort && chat && running.aborts < MAX_INTERRUPTS {
                     running.aborts += 1;
                     running.cancellation.interrupt_model();
                 }
                 return Admit::Steered(receipts);
             }
-            let kind = if running.participation == TurnParticipation::Ordinary
-                && running.mapping == participants::Mapping::Pending
-                && !independent_follow_thread(route, &message)
-                && participants::steerable_chat(&message)
-                && message.subject.name() != &running.subject
-                && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
-            {
+            let kind = if participant && running.mapping == participants::Mapping::Pending {
                 FollowUpKind::MappingPending
             } else {
                 record_admission(&message, MessageOutcome::Queued.label(), depth + 1, None);
@@ -901,7 +875,6 @@ impl SessionGate {
         Admit::Admitted(
             SessionAdmission {
                 kind: TurnAdmission::New,
-                work: TurnWork::Run,
                 _permit: permit,
                 key,
                 in_flight: Arc::clone(&self.in_flight),
@@ -979,7 +952,7 @@ impl SessionGate {
         }
         let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
         if running.cancellation.state.load(Ordering::Acquire) != SESSION_RUNNING
-            || (late.is_slack_group_dm() && running.native_conversation != late.conversation.key())
+            || running.native_conversation != late.conversation
             || depth >= MAILBOX_CAPACITY
             || !running
                 .turn
@@ -1133,7 +1106,7 @@ impl Running {
         let own_root = scope.includes(
             self.received_at.into_std(),
             self.follow_invitation.is_some(),
-        ) && self.native_conversation == request.conversation_id;
+        ) && self.native_conversation.key() == request.conversation_id;
         if own_root {
             self.turn
                 .retain(|turn| turn.subject.canonical() != request.subject);
@@ -1195,16 +1168,9 @@ impl SessionGate {
     }
 }
 
-#[derive(Clone, Copy)]
-enum TurnWork {
-    Run,
-    ContextOnly,
-}
-
 struct TurnStart {
     cancellation: SessionCancellation,
     admission: TurnAdmission,
-    work: TurnWork,
     calls: Option<TurnCalls>,
 }
 
@@ -1215,7 +1181,6 @@ pub(crate) struct Serving {
 
 pub(crate) struct SessionAdmission {
     kind: TurnAdmission,
-    work: TurnWork,
     _permit: OwnedSemaphorePermit,
     key: AdmissionKey,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
@@ -1269,12 +1234,7 @@ impl SessionAdmission {
             }
             let mut leftovers = Vec::new();
             while let Some(mut message) = requests.pop_front() {
-                let folds = match message.message_id {
-                    MessageId::Native(_) => !independent_follow_thread(&self.route, &message),
-                    MessageId::Wake { .. } => true,
-                    MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(..) => false,
-                };
-                if folds {
+                if folds_in(&message) {
                     let mut grouped = Vec::new();
                     while let Some(next) = requests
                         .pop_front_if(|steer| folds_in(steer) && steer.subject == message.subject)
@@ -1308,10 +1268,15 @@ impl SessionAdmission {
                     next.receipts.finish(MessageOutcome::RouteLost);
                     continue;
                 }
-                if !independent_follow_thread(&route, &next.message) && folds_in(&next.message) {
+                if route.steering != Steering::Queue
+                    && next.route.steering != Steering::Queue
+                    && folds_in(&next.message)
+                {
                     let mut grouped = Vec::new();
                     while let Some(mut same) = running.follow_ups.pop_front_if(|queued| {
-                        folds_in(&queued.message) && queued.message.subject == next.message.subject
+                        queued.route.steering != Steering::Queue
+                            && folds_in(&queued.message)
+                            && queued.message.subject == next.message.subject
                     }) {
                         next.receipts.absorb(&mut same.receipts);
                         grouped.push(same.message);
@@ -1321,26 +1286,11 @@ impl SessionAdmission {
                     }
                 }
                 next.route = route;
-                running.agent.clone_from(&next.route.agent);
-                running.native_conversation = next.message.conversation.key();
-                running.subject = next.message.subject.name().clone();
-                running.follow_invitation = turn_invitation(&next.route, &next.message);
-                running.cancellation = SessionCancellation::new();
-                running.steering = next.route.steering;
-                running.aborts = 0;
-                running.mapping = participants::Mapping::for_turn(&next.message);
-                running.participation = TurnParticipation::of(&next.message);
-                running.authorizing = 0;
-                running.received_at = next.message.received_at;
-                running.turn = turn_ids(&next.message);
-                self.kind = TurnAdmission::FollowUp;
-                self.work = if running.follow_ups.front().is_some_and(|successor| {
-                    superseded_follow(&next.route, &next.message, successor)
-                }) {
-                    TurnWork::ContextOnly
-                } else {
-                    TurnWork::Run
+                **running = Running {
+                    follow_ups: std::mem::take(&mut running.follow_ups),
+                    ..Running::new(&next.route, &next.message)
                 };
+                self.kind = TurnAdmission::FollowUp;
                 self.cancellation = running.cancellation.clone();
                 *self.route = next.route.clone();
                 found = Some((next, evidence));
@@ -1361,7 +1311,7 @@ impl SessionAdmission {
 
 fn folds_in(message: &InboundMessage) -> bool {
     match message.message_id {
-        MessageId::Native(_) => !message.is_slack_group_dm(),
+        MessageId::Native(_) => !message.is_slack_room(),
         MessageId::Wake { .. }
         | MessageId::Github(_)
         | MessageId::Job { .. }
@@ -2346,7 +2296,6 @@ async fn run_admitted(
         TurnStart {
             cancellation,
             admission: admission.kind,
-            work: admission.work,
             calls: serving.calls.clone(),
         },
     )
@@ -2508,8 +2457,10 @@ impl SessionSteers {
                         MessageId::Job { .. } => {
                             return Steer::Notice(std::mem::take(&mut steer.text));
                         }
-                        MessageId::Native(id) => self.taken.lock().push(id.clone()),
-                        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(..) => {}
+                        MessageId::Native(id) | MessageId::Follow(id, _) => {
+                            self.taken.lock().push(id.clone())
+                        }
+                        MessageId::Github(_) | MessageId::Wake { .. } => {}
                     }
                     self.taken.lock().append(&mut steer.folded);
                     let seconds = steer
@@ -2645,7 +2596,6 @@ async fn session_turn(
     TurnStart {
         cancellation,
         admission,
-        work,
         calls: turn_calls,
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
@@ -2685,7 +2635,7 @@ async fn session_turn(
         .wake_origin()
         .is_some_and(crate::wake::WakeOrigin::is_digest);
     let follow = runner.follow.as_ref().filter(|_| route.follow);
-    if (message.is_slack_group_dm() || independent_follow_thread(route, message))
+    if message.is_slack_room()
         && matches!(
             message.message_id,
             MessageId::Native(_) | MessageId::Follow(..)
@@ -2963,15 +2913,6 @@ async fn session_turn(
             reply_delivered(MessageOutcome::Unauthorized);
         }
         return MessageOutcome::Unauthorized.into();
-    }
-    let context_only = match work {
-        TurnWork::Run => false,
-        TurnWork::ContextOnly => true,
-    };
-    if context_only
-        && slack_history::record_context(runner, route, &key, message, leg.principal()).await
-    {
-        return MessageOutcome::ContextOnly.into();
     }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
@@ -3568,7 +3509,7 @@ async fn session_turn(
                 (
                     Arc::clone(table),
                     route.follow_key(&message.conversation),
-                    if message.is_slack_group_dm() || independent_follow_thread(route, message) {
+                    if message.is_slack_room() {
                         crate::follow::FollowHome::Retained
                     } else {
                         durable_home(route, message).map_or(
@@ -4441,7 +4382,6 @@ async fn session_turn(
             | MessageOutcome::Sealed
             | MessageOutcome::Unauthorized
             | MessageOutcome::FollowInactive
-            | MessageOutcome::ContextOnly
             | MessageOutcome::Steered
             | MessageOutcome::Queued
             | MessageOutcome::Busy

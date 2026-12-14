@@ -75,6 +75,10 @@ impl InboundMessage {
                 == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
     }
 
+    pub(crate) fn is_slack_room(&self) -> bool {
+        self.is_slack_group_dm() || self.slack_private_follow
+    }
+
     pub(crate) fn control_text(&self) -> &str {
         self.control_text.as_deref().unwrap_or(&self.text)
     }

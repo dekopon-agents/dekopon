@@ -179,13 +179,16 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wake_reason_counts_consumed_person_steers() {
-    for steering in [config::Steering::Abort, config::Steering::Boundary] {
+    for (steering, turns) in [
+        (config::Steering::Abort, vec![call(), answer("done")]),
+        (
+            config::Steering::Boundary,
+            vec![answer("draft"), call(), answer("done")],
+        ),
+    ] {
         let directory = temporary();
         let (broker, _observed) = stub_broker(directory.path(), principal_listings(&["ana"])).await;
-        let turns = match steering {
-            config::Steering::Abort => vec![call(), answer("done")],
-            config::Steering::Boundary => vec![answer("draft"), call(), answer("done")],
-        };
+
         let models = InterruptibleModel::new(turns);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let mut route = route(model_config());
