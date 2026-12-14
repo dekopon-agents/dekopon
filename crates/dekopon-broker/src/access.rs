@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use dekopon_core::{CapabilityId, PrincipalId, Subject};
-use dekopon_policy::{Access, PolicyRequest, PolicyTarget, RequestError, Unknown};
+use dekopon_policy::{Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, Unknown};
 
 use crate::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, CapabilityRoute, policy_context,
@@ -9,6 +9,7 @@ use crate::{
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct SessionAccess {
+    pub principal: Option<PrincipalId>,
     pub prompt: Access,
     pub space: Option<PrincipalId>,
     pub tools: BTreeMap<CapabilityId, ToolAccess>,
@@ -35,8 +36,13 @@ impl Broker {
             .filter_map(move |(subject, _)| (Some(subject.kind()) == kind).then_some(subject))
     }
 
+    pub fn chat_partition(&self) -> Result<ChatPartition, RequestError> {
+        self.policy.chat_partition()
+    }
+
     pub fn preview_session(
         &self,
+        chats: &ChatPartition,
         peer: &AuthenticatedContext,
         grant: &AttestorGrant,
         claim: &Attestation,
@@ -44,6 +50,7 @@ impl Broker {
     ) -> Result<SessionAccess, RequestError> {
         let (context, refusal) = self.resolve_context(peer, Some(grant), claim);
         let mut session = SessionAccess {
+            principal: context.via().map(|_| context.principal().clone()),
             prompt: Access::Denied,
             space: context.space.clone(),
             tools: BTreeMap::new(),
@@ -60,7 +67,7 @@ impl Broker {
                     target: target.clone(),
                     context: policy_context(&context),
                 };
-                access = access.intersect(self.policy.preview(request, fields)?);
+                access = access.intersect(self.policy.preview(chats, request, fields)?);
             }
             Ok::<_, RequestError>(access)
         };

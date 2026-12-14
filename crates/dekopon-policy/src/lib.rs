@@ -68,6 +68,8 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 mod continuity;
+mod preview;
+pub use preview::ChatPartition;
 mod github;
 mod request;
 pub use continuity::RequestOutcome;
@@ -757,6 +759,7 @@ impl PolicyEngine {
 
     pub fn preview(
         &self,
+        chats: &ChatPartition,
         mut request: PolicyRequest,
         unknown: &[Unknown],
     ) -> Result<Access, RequestError> {
@@ -789,27 +792,46 @@ impl PolicyEngine {
             })?;
             extra.push(("conversation".to_owned(), record));
         }
-        for key in [Unknown::Github, Unknown::Request] {
+        if unknown.contains(&Unknown::Subject) {
+            request.context.subject = None;
+        }
+        for key in [Unknown::Subject, Unknown::Github, Unknown::Request] {
             let name = key.name();
             if unknown.contains(&key) {
                 extra.push((name.to_owned(), RestrictedExpression::new_unknown(name)));
             }
         }
         let (request, _) = self.build_request(request, RequestFacts::Preview(extra))?;
-        let response =
-            self.authorizer
-                .is_authorized_partial(&request, &self.policies, &self.entities);
-        if response.definitely_errored().next().is_some()
-            || response.decision() == Some(Decision::Deny)
-        {
+        let mut access = Access::Allowed;
+        for policies in chats.policies(unknown) {
+            let response =
+                self.authorizer
+                    .is_authorized_partial(&request, policies, &self.entities);
+            access = access.intersect(Self::preview_decision(&response, unknown)?);
+        }
+        Ok(access)
+    }
+
+    fn preview_decision(
+        response: &cedar_policy::PartialResponse,
+        unknown: &[Unknown],
+    ) -> Result<Access, RequestError> {
+        if response.definitely_errored().next().is_some() {
             return Ok(Access::Denied);
         }
-        let mut residuals = response.nontrivial_residuals().peekable();
-        if residuals.peek().is_none() && response.decision() == Some(Decision::Allow) {
-            return Ok(Access::Allowed);
+        match response.decision() {
+            Some(Decision::Deny) => return Ok(Access::Denied),
+            Some(Decision::Allow) => return Ok(Access::Allowed),
+            None => {}
         }
+        let permitted = response
+            .definitely_satisfied()
+            .any(|policy| policy.effect() == Effect::Permit);
         let mut pending = BTreeSet::new();
-        for residual in residuals {
+        for residual in response.nontrivial_residuals() {
+            if permitted && residual.effect() == Effect::Permit {
+                continue;
+            }
             let expr = residual
                 .to_json()
                 .map_err(|source| RequestError::Residual {
@@ -1009,6 +1031,7 @@ pub enum Unknown {
     Id,
     Container,
     Thread,
+    Subject,
     Github,
     Request,
 }
@@ -1019,6 +1042,7 @@ impl Unknown {
             Self::Id => "id",
             Self::Container => "container",
             Self::Thread => "thread",
+            Self::Subject => "subject",
             Self::Github => "github",
             Self::Request => "request",
         }

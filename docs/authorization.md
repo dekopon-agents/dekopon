@@ -6,8 +6,10 @@ From the checkout, list who can prompt each agent and which tools they get per r
 cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
 ```
 
-Read the rows for the gateway's peer UID. Wildcards cover chats left after earlier routes and
-mapped rooms. Conditional grants depend on the chat, thread or request.
+Read the rows for the gateway's peer UID. A wildcard covers the chats left after earlier routes
+and named rooms. The list shows message sessions. Wakes and jobs can have different grants.
+A listed tool can still fail a [secret check](#secretuse-and-public-drns) or an
+[HTTP check](#each-outbound-request-is-checked-again).
 
 ## Cedar decides who; constraint sets decide how far
 

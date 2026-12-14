@@ -6,6 +6,8 @@
     )
 )]
 
+mod github;
+
 use std::{
     collections::BTreeSet,
     io::{self, Write},
@@ -15,11 +17,11 @@ use std::{
 
 use clap::Parser;
 use dekopon_broker::{
-    Access, Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind,
-    ConversationKindMatch, SessionAccess, Trigger, Unknown,
+    Access, Attestation, ChatPartition, ChatScopeClaim, ChatTransportKind, Conversation,
+    ConversationKind, ConversationKindMatch, SessionAccess, Trigger, Unknown,
 };
 use dekopon_brokerd::{AccessSnapshot, sample_conversation};
-use dekopon_core::{AttestedSubject, Namespace, PrincipalKind, Subject, SubjectKind, error_chain};
+use dekopon_core::{AttestedSubject, Namespace, PrincipalKind, Subject, error_chain};
 use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, SlackExperience, TransportConfig};
 use thiserror::Error;
 
@@ -42,6 +44,10 @@ enum Error {
     Broker(#[from] dekopon_brokerd::BrokerdError),
     #[error("invalid transport")]
     Transport(#[from] dekopon_core::IdentifierError),
+    #[error("invalid repository attestation")]
+    Repository(#[from] dekopon_core::SubjectError),
+    #[error("could not display the GitHub event")]
+    Event(#[from] serde_json::Error),
     #[error("could not evaluate access")]
     Policy(#[from] dekopon_broker::RequestError),
     #[error("could not write access report")]
@@ -76,11 +82,30 @@ async fn run(args: Args) -> Result<(), Error> {
 }
 
 // Wildcard rows must not accidentally select an earlier explicit route or a mapped space.
-fn unused_part(routes: &CheckedRoutes, snapshot: &AccessSnapshot) -> String {
+fn unused_part(routes: &CheckedRoutes, snapshot: &AccessSnapshot, chats: &ChatPartition) -> String {
     let mut used = BTreeSet::new();
     for (route, _) in routes.routes() {
         used.extend(route.conversation.container.as_deref());
-        used.extend(route.conversation.ids.iter().flatten().map(String::as_str));
+    }
+    for id in routes
+        .routes()
+        .flat_map(|(route, _)| route.conversation.ids.iter().flatten())
+        .chain(&chats.ids)
+    {
+        used.insert(id);
+        if let Some((owner, repo)) = id.split_once('.') {
+            used.extend([owner, repo]);
+        }
+    }
+    for grant in snapshot
+        .peers
+        .values()
+        .filter_map(|peer| peer.attestor.as_ref())
+    {
+        for scope in grant.namespaces.iter().flatten() {
+            used.extend(scope.tenant());
+            used.extend(scope.id());
+        }
     }
     for (subject, _) in snapshot.broker.subjects() {
         used.extend(subject.tenant());
@@ -113,14 +138,13 @@ fn write_route(out: &mut impl Write, index: usize, route: &ResolvedRoute) -> io:
             .ids
             .as_ref()
             .map_or_else(|| "*".to_owned(), |ids| ids.join(","))
-    )?;
-    if route.github_events.is_some() {
-        writeln!(
-            out,
-            "  GitHub access also depends on the event and the repository name/ID pair."
-        )?;
-    }
-    Ok(())
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Pairing {
+    Known,
+    Unknown,
 }
 
 fn report(
@@ -129,42 +153,70 @@ fn report(
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let broker = &snapshot.broker;
-    let unused = unused_part(routes, snapshot);
+    let chats = broker.chat_partition()?;
+    let unused = unused_part(routes, snapshot, &chats);
+    let listing = Listing {
+        routes,
+        snapshot,
+        unused: &unused,
+    };
     for (index, (route, transport)) in routes.routes().enumerate() {
-        let selector = &route.conversation;
         write_route(out, index, route)?;
+        if let Some(events) = &route.github_events {
+            for &event in events {
+                writeln!(out, "  event={}", serde_json::to_string(&event)?)?;
+                listing.route(
+                    out,
+                    index,
+                    route,
+                    transport,
+                    &chats.for_github_event(event)?,
+                )?;
+            }
+        } else {
+            listing.route(out, index, route, transport, &chats)?;
+        }
+    }
+    Ok(())
+}
+
+struct Listing<'a> {
+    routes: &'a CheckedRoutes,
+    snapshot: &'a AccessSnapshot,
+    unused: &'a str,
+}
+
+impl Listing<'_> {
+    fn route(
+        &self,
+        out: &mut impl Write,
+        index: usize,
+        route: &ResolvedRoute,
+        transport: &TransportConfig,
+        chats: &ChatPartition,
+    ) -> Result<(), Error> {
+        let broker = &self.snapshot.broker;
+        let unused = self.unused;
         let mut any = false;
-        for (&uid, peer) in &snapshot.peers {
+        for (&uid, peer) in &self.snapshot.peers {
             let Some(grant) = &peer.attestor else {
                 continue;
             };
-            for (subject, principal) in broker.subjects() {
-                if subject.principal_kind() == PrincipalKind::Space {
-                    continue;
-                }
-                let subjects = AttestedSubject::configured(subject.clone());
+            let mut visit = |subjects: AttestedSubject, pairing: Pairing| -> Result<(), Error> {
+                let subject = subjects.name();
                 if !grant.permits(&subjects) {
-                    continue;
-                }
-                if transport.chat_kind() == ChatTransportKind::Github
-                    && subject.kind() == SubjectKind::GithubRepoId
-                {
-                    writeln!(
-                        out,
-                        "  {subject} -> {principal} via {} (uid {uid})  prompt and tools depend on repository name",
-                        peer.context.principal()
-                    )?;
-                    any = true;
-                    continue;
+                    return Ok(());
                 }
                 for kind in ConversationKind::ALL {
-                    if !selector.kind.contains(kind) || !transport.chat_kind().produces(kind) {
+                    if !route.conversation.kind.contains(kind)
+                        || !transport.chat_kind().produces(kind)
+                    {
                         continue;
                     }
-                    for case in conversations(route, transport, kind, subject, snapshot, &unused) {
+                    for case in self.conversations(route, transport, kind, subject, chats) {
                         let chat = &case.conversation;
                         if !chat.is_canonical_for(transport.chat_kind(), subject)
-                            || routes.selected(&route.transport, chat, subject) != Some(index)
+                            || self.routes.selected(&route.transport, chat, subject) != Some(index)
                         {
                             continue;
                         }
@@ -183,25 +235,42 @@ fn report(
                             }),
                             invocation: None,
                         };
-                        let session =
-                            broker.preview_session(&peer.context, grant, &claim, &case.unknown)?;
+                        let session = broker.preview_session(
+                            chats,
+                            &peer.context,
+                            grant,
+                            &claim,
+                            &case.unknown,
+                        )?;
+                        write_chat(out, &case, &subjects, unused)?;
                         write!(
                             out,
-                            "  {kind} {}/{}  {subject} -> {principal} via {} (uid {uid})",
-                            if case.unknown.contains(&Unknown::Container) {
-                                "*"
-                            } else {
-                                chat.container.as_deref().unwrap_or("-")
-                            },
-                            if case.unknown.contains(&Unknown::Id) {
-                                "*"
-                            } else {
-                                &chat.id
-                            },
+                            " -> {} via {} (uid {uid})",
+                            session
+                                .principal
+                                .as_ref()
+                                .map_or("unresolved", |p| p.as_str()),
                             peer.context.principal()
                         )?;
-                        write_session(out, &session)?;
+                        write_session(out, &session, pairing)?;
                         any = true;
+                    }
+                }
+                Ok(())
+            };
+            if transport.chat_kind() == ChatTransportKind::Github {
+                let repositories = github::Repositories::new(route, broker, grant, chats, unused)?;
+                for pair in repositories.pairs() {
+                    let pair = pair?;
+                    let pairing = repositories.pairing(&pair, unused);
+                    visit(pair, pairing)?;
+                }
+            } else {
+                for (subject, _) in broker.subjects() {
+                    if subject.principal_kind() != PrincipalKind::Space
+                        && subject.namespace() != Namespace::Github
+                    {
+                        visit(AttestedSubject::one(subject.clone())?, Pairing::Known)?;
                     }
                 }
             }
@@ -209,6 +278,45 @@ fn report(
         if !any {
             writeln!(out, "  no matching attested subjects")?;
         }
+        Ok(())
+    }
+}
+
+fn write_chat(
+    out: &mut impl Write,
+    case: &Case,
+    subjects: &AttestedSubject,
+    unused: &str,
+) -> io::Result<()> {
+    let chat = &case.conversation;
+    let container = if case.unknown.contains(&Unknown::Container) {
+        "*"
+    } else {
+        chat.container.as_deref().unwrap_or("-")
+    };
+    let id = if case.unknown.contains(&Unknown::Id) {
+        "*"
+    } else {
+        &chat.id
+    };
+    write!(out, "  {} {container}/{id}  ", chat.kind)?;
+    if let Some(number) = subjects.id_form() {
+        let repo = if subjects.name().id() == unused {
+            "*"
+        } else {
+            subjects.name().id()
+        };
+        let number = if number.id() == unused {
+            "*"
+        } else {
+            number.id()
+        };
+        write!(
+            out,
+            "drn:github:repo:{container}:{repo} + drn:github:repo-id::{number}"
+        )?;
+    } else {
+        write!(out, "{subjects}")?;
     }
     Ok(())
 }
@@ -220,6 +328,7 @@ fn condition(unknown: &BTreeSet<Unknown>) -> String {
             Unknown::Id => "chat",
             Unknown::Container => "container",
             Unknown::Thread => "thread",
+            Unknown::Subject => "repository name",
             Unknown::Github => "GitHub event",
             Unknown::Request => "request",
         })
@@ -227,14 +336,28 @@ fn condition(unknown: &BTreeSet<Unknown>) -> String {
         .join("/")
 }
 
-fn write_session(out: &mut impl Write, session: &SessionAccess) -> io::Result<()> {
+fn write_session(
+    out: &mut impl Write,
+    session: &SessionAccess,
+    pairing: Pairing,
+) -> io::Result<()> {
     if let Some(space) = &session.space {
         write!(out, " space={space}")?;
     }
-    match &session.prompt {
-        Access::Denied => return writeln!(out, "  prompt=denied"),
-        Access::Conditional(fields) => write!(out, "  prompt=conditional({})", condition(fields))?,
-        Access::Allowed => write!(out, "  prompt=allowed")?,
+    match (&session.prompt, pairing) {
+        (Access::Denied, _) => return writeln!(out, "  prompt=denied"),
+        (Access::Conditional(fields), Pairing::Known) => {
+            write!(out, "  prompt=conditional({})", condition(fields))?
+        }
+        (Access::Conditional(fields), Pairing::Unknown) => write!(
+            out,
+            "  prompt=conditional(repository pairing/{})",
+            condition(fields)
+        )?,
+        (Access::Allowed, Pairing::Unknown) => {
+            write!(out, "  prompt=conditional(repository pairing)")?
+        }
+        (Access::Allowed, Pairing::Known) => write!(out, "  prompt=allowed")?,
     }
     write!(out, "  tools=")?;
     if session.tools.is_empty() {
@@ -250,7 +373,9 @@ fn write_session(out: &mut impl Write, session: &SessionAccess) -> io::Result<()
         }
         match &tool.http {
             Some(Access::Denied) => write!(out, " (HTTP requests denied)")?,
-            Some(Access::Conditional(fields)) if fields.contains(&Unknown::Request) => {
+            Some(Access::Conditional(fields))
+                if fields.len() == 1 && fields.contains(&Unknown::Request) =>
+            {
                 write!(out, " (request conditional)")?
             }
             Some(access @ Access::Conditional(fields)) if access != &tool.grant => {
@@ -267,116 +392,153 @@ struct Case {
     unknown: Vec<Unknown>,
 }
 
-fn conversations(
-    route: &ResolvedRoute,
-    transport: &TransportConfig,
-    kind: ConversationKind,
-    subject: &Subject,
-    snapshot: &AccessSnapshot,
-    unused: &str,
-) -> Vec<Case> {
-    let chat = transport.chat_kind();
-    let mut conversation = sample_conversation(chat, kind, subject);
-    let mut unknown = Vec::new();
-    match transport {
-        TransportConfig::SlackSocketMode { experience, .. } => {
-            if kind == ConversationKind::DirectMessage && *experience == SlackExperience::Classic {
-                conversation.thread = None;
+impl Case {
+    fn sample(
+        transport: &TransportConfig,
+        kind: ConversationKind,
+        subject: &Subject,
+        unused: &str,
+    ) -> Self {
+        let chat = transport.chat_kind();
+        let mut conversation = sample_conversation(chat, kind, subject);
+        let mut unknown = Vec::new();
+        match transport {
+            TransportConfig::SlackSocketMode { experience, .. } => {
+                if kind == ConversationKind::DirectMessage
+                    && *experience == SlackExperience::Classic
+                {
+                    conversation.thread = None;
+                }
             }
+            TransportConfig::Fauxlack { server, .. } => {
+                conversation.container = Some(server.clone())
+            }
+            TransportConfig::WhatsappCloudApi {
+                waba_id,
+                phone_number_id,
+                ..
+            } => {
+                conversation.container = Some(format!("{waba_id}:{phone_number_id}"));
+            }
+            TransportConfig::GithubWebhook { .. } => {
+                unknown.push(Unknown::Github);
+                if subject.tenant() == Some(unused) {
+                    unknown.push(Unknown::Container);
+                }
+                if subject.id() == unused || subject.tenant() == Some(unused) {
+                    unknown.extend([Unknown::Id, Unknown::Subject]);
+                }
+            }
+            TransportConfig::DiscordGateway { .. }
+            | TransportConfig::TelegramLongPoll { .. }
+            | TransportConfig::Local { .. } => {}
         }
-        TransportConfig::Fauxlack { server, .. } => conversation.container = Some(server.clone()),
-        TransportConfig::WhatsappCloudApi {
-            waba_id,
-            phone_number_id,
-            ..
-        } => {
-            conversation.container = Some(format!("{waba_id}:{phone_number_id}"));
+        if conversation.thread.is_some() {
+            unknown.push(Unknown::Thread);
         }
-        TransportConfig::GithubWebhook { .. } => unknown.push(Unknown::Github),
-        TransportConfig::Local { .. } if subject.namespace() == Namespace::Github => {
-            return Vec::new();
-        }
-        TransportConfig::DiscordGateway { .. }
-        | TransportConfig::TelegramLongPoll { .. }
-        | TransportConfig::Local { .. } => {}
-    }
-    if conversation.thread.is_some() {
-        unknown.push(Unknown::Thread);
-    }
-    let selector = &route.conversation;
-    let mut cases = Vec::new();
-    let variable_container = chat == ChatTransportKind::Local
-        || (chat == ChatTransportKind::Discord && kind != ConversationKind::DirectMessage);
-    if variable_container {
-        if let Some(container) = &selector.container {
-            conversation.container = Some(container.clone());
-        } else if chat == ChatTransportKind::Discord {
-            conversation.container = Some(unused.to_owned());
-            unknown.push(Unknown::Container);
-        }
-    }
-    if chat == ChatTransportKind::Whatsapp
-        || chat == ChatTransportKind::Github
-        || (chat == ChatTransportKind::Telegram && kind == ConversationKind::DirectMessage)
-    {
-        return vec![Case {
+        Self {
             conversation,
             unknown,
-        }];
+        }
     }
-    if selector.ids.is_none() || unknown.contains(&Unknown::Container) {
-        for space in snapshot.broker.spaces(chat, kind) {
-            if !unknown.contains(&Unknown::Container)
-                && space.tenant() != conversation.container.as_deref()
-            {
-                continue;
+}
+
+impl Listing<'_> {
+    fn conversations(
+        &self,
+        route: &ResolvedRoute,
+        transport: &TransportConfig,
+        kind: ConversationKind,
+        subject: &Subject,
+        chats: &ChatPartition,
+    ) -> Vec<Case> {
+        let unused = self.unused;
+        let chat = transport.chat_kind();
+        let Case {
+            mut conversation,
+            mut unknown,
+        } = Case::sample(transport, kind, subject, unused);
+        let selector = &route.conversation;
+        let mut cases = Vec::new();
+        let variable_container = chat == ChatTransportKind::Local
+            || (chat == ChatTransportKind::Discord && kind != ConversationKind::DirectMessage);
+        if variable_container {
+            if let Some(container) = &selector.container {
+                conversation.container = Some(container.clone());
+            } else if chat == ChatTransportKind::Discord {
+                conversation.container = Some(unused.to_owned());
+                unknown.push(Unknown::Container);
             }
-            let mut mapped = conversation.clone();
-            mapped.container = space.tenant().map(str::to_owned);
-            mapped.id = space.id().to_owned();
-            if selector.matches(&mapped) {
+        }
+        if chat == ChatTransportKind::Whatsapp
+            || chat == ChatTransportKind::Github
+            || (chat == ChatTransportKind::Telegram && kind == ConversationKind::DirectMessage)
+        {
+            return vec![Case {
+                conversation,
+                unknown,
+            }];
+        }
+        let mut ids = BTreeSet::new();
+        if let Some(selected) = &selector.ids {
+            ids.extend(selected.iter().map(String::as_str));
+        } else {
+            ids.extend(chats.ids.iter().map(String::as_str));
+        }
+        for space in self.snapshot.broker.spaces(chat, kind) {
+            if unknown.contains(&Unknown::Container) {
+                let mut mapped = conversation.clone();
+                mapped.container = space.tenant().map(str::to_owned);
+                mapped.id = space.id().to_owned();
+                if selector.matches(&mapped) {
+                    cases.push(Case {
+                        conversation: mapped,
+                        unknown: unknown
+                            .iter()
+                            .copied()
+                            .filter(|field| *field != Unknown::Container)
+                            .collect(),
+                    });
+                }
+            } else if selector.ids.is_none() && space.tenant() == conversation.container.as_deref()
+            {
+                ids.insert(space.id());
+            }
+        }
+        for id in ids
+            .into_iter()
+            .map(Some)
+            .chain(selector.ids.is_none().then_some(None))
+        {
+            let mut base = conversation.clone();
+            let mut unknown = unknown.clone();
+            if let Some(id) = id {
+                base.id = id.to_owned();
+            } else {
+                base.id = if chat == ChatTransportKind::Telegram {
+                    format!("-{unused}")
+                } else {
+                    unused.to_owned()
+                };
+                unknown.push(Unknown::Id);
+            }
+            if chat == ChatTransportKind::Local && selector.container.is_none() {
+                let mut with_container = base.clone();
+                with_container.container = Some(unused.to_owned());
+                let mut fields = unknown.clone();
+                fields.push(Unknown::Container);
                 cases.push(Case {
-                    conversation: mapped,
-                    unknown: unknown
-                        .iter()
-                        .copied()
-                        .filter(|field| *field != Unknown::Container)
-                        .collect(),
+                    conversation: with_container,
+                    unknown: fields,
                 });
             }
-        }
-    }
-    if selector.ids.is_none() {
-        conversation.id = if chat == ChatTransportKind::Telegram {
-            format!("-{unused}")
-        } else {
-            unused.to_owned()
-        };
-        unknown.push(Unknown::Id);
-    }
-    let ids = selector
-        .ids
-        .as_deref()
-        .unwrap_or_else(|| std::slice::from_ref(&conversation.id));
-    for id in ids {
-        let mut base = conversation.clone();
-        base.id.clone_from(id);
-        if chat == ChatTransportKind::Local && selector.container.is_none() {
-            let mut with_container = base.clone();
-            with_container.container = Some(unused.to_owned());
-            let mut fields = unknown.clone();
-            fields.push(Unknown::Container);
             cases.push(Case {
-                conversation: with_container,
-                unknown: fields,
+                conversation: base,
+                unknown,
             });
         }
-        cases.push(Case {
-            conversation: base,
-            unknown: unknown.clone(),
-        });
+        cases
     }
-    cases
 }
 
 #[cfg(test)]

@@ -470,7 +470,12 @@ pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
             broker: candidate.ready.broker,
             peers: candidate.ready.identities,
         }),
-        Some(Loaded::Diff(_) | Loaded::Unchanged) | None => Err(ConfigError::NoProviders.into()),
+        Some(Loaded::Diff(snapshot)) if snapshot.managed_set_validation_skipped => {
+            Err(BrokerdError::MissingProviderArtifacts)
+        }
+        Some(Loaded::Diff(_) | Loaded::Unchanged) | None => Err(BrokerdError::DiffIncomplete {
+            path: path.to_path_buf(),
+        }),
     }
 }
 
@@ -2225,6 +2230,10 @@ pub enum BrokerdError {
     RestartRequired { categories: Vec<String> },
     #[error("configuration validation did not complete for {}", path.display())]
     DiffIncomplete { path: PathBuf },
+    #[error(
+        "the configured providerSet lock and store are both absent; sync the providers before checking access"
+    )]
+    MissingProviderArtifacts,
     #[error("the configuration names a providerSet; check it with --provider-set and --store")]
     ProviderSetRequired,
     #[error("the configuration names provider paths; --provider-set does not apply to it")]

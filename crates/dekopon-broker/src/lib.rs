@@ -30,7 +30,7 @@ use std::{
 
 mod access;
 pub use access::{SessionAccess, ToolAccess};
-pub use dekopon_policy::{Access, RequestError, Unknown};
+pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
 mod egress;
 
@@ -1293,11 +1293,14 @@ impl AttestorGrant {
 
     #[must_use]
     pub fn permits(&self, subjects: &AttestedSubject) -> bool {
-        subjects.forms().all(|subject| {
-            self.namespaces
-                .as_ref()
-                .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
-        })
+        subjects.forms().all(|subject| self.covers(subject))
+    }
+
+    #[must_use]
+    pub fn covers(&self, subject: &Subject) -> bool {
+        self.namespaces
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
     }
 }
 
