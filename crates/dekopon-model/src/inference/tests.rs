@@ -19,17 +19,14 @@ impl ReplayModel for CancelledBeforeModel {
     async fn exchange<'a>(
         &'a self,
         _request: GenerateRequest<'a>,
-        observe: &'a mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &'a mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         _control: &'a TurnControl,
         _progress: &'a mut Progress,
         _identity: &'a ModelKey,
     ) -> Result<AssistantTurn, InferenceError> {
         for text in ["partial ", "answer canary"] {
             assert!(
-                observe(ReplayEvent::Text(TurnEvent::TextDelta(
-                    ModelText::from_model(text.to_owned())
-                )))
-                .is_continue()
+                observe(StreamEvent::Text(ModelText::from_model(text.to_owned()))).is_continue()
             );
         }
         Err(InferenceError::Cancelled)
@@ -73,6 +70,38 @@ async fn cancellation_with_admitted_opaque_reasoning_flushes_all_held_text_once(
     assert_eq!(text.as_str(), "partial answer canary");
 }
 
+#[tokio::test(start_paused = true)]
+async fn held_text_ends_the_retry_before_model_verification() {
+    let turn = control(600);
+    let attempt = turn.for_attempt(Some(Instant::now() + RETRY_BUDGET));
+    let mut stream = ReplayStream::Holding(String::new());
+    let mut events = Vec::new();
+    let mut collect = |event| {
+        events.push(event);
+        ControlFlow::Continue(())
+    };
+    assert!(
+        stream
+            .observe(
+                StreamEvent::Text(ModelText::from_model("answer".into())),
+                &attempt,
+                &mut collect
+            )
+            .is_continue()
+    );
+    time::advance(Duration::from_secs(81)).await;
+    attempt.check().unwrap();
+    assert!(
+        stream
+            .observe(StreamEvent::ModelVerified, &attempt, &mut collect)
+            .is_continue()
+    );
+    let [TurnEvent::RetryAnswered, TurnEvent::TextDelta(text)] = events.as_slice() else {
+        panic!("one notice followed by verified text");
+    };
+    assert_eq!(text.as_str(), "answer");
+}
+
 struct MismatchAfterVerification(std::sync::atomic::AtomicUsize);
 
 impl ReplayModel for MismatchAfterVerification {
@@ -82,15 +111,15 @@ impl ReplayModel for MismatchAfterVerification {
     async fn exchange<'a>(
         &'a self,
         _request: GenerateRequest<'a>,
-        observe: &'a mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &'a mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         _control: &'a TurnControl,
         _progress: &'a mut Progress,
         _identity: &'a ModelKey,
     ) -> Result<AssistantTurn, InferenceError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _flow = observe(ReplayEvent::ModelVerified);
-        let _flow = observe(ReplayEvent::Text(TurnEvent::TextDelta(
-            ModelText::from_model("visible".to_owned()),
+        let _flow = observe(StreamEvent::ModelVerified);
+        let _flow = observe(StreamEvent::Text(ModelText::from_model(
+            "visible".to_owned(),
         )));
         Err(crate::error::ProtocolFailure::ContinuationMismatch.into())
     }
@@ -386,24 +415,62 @@ async fn a_stalled_retry_returns_the_latest_cause_at_the_original_limit_plus_pro
     assert_eq!(server.connections(), 3);
 }
 
+const TOOL_START: &str = concat!(
+    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"run","arguments":"{"}}]}}]}"#,
+    "\n\n"
+);
+const TOOL_END: &str = concat!(
+    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_only_retry_can_finish_past_the_retry_limit() {
+    let (answer, _ready, release) =
+        MockResponse::sse(&format!("{TOOL_START}{TOOL_END}")).stalled_after(TOOL_START.len());
+    let server = MockServer::start(vec![failure(503), answer]);
+    let mut call = ModelCall::default();
+    let turn = call.finish_slow_retry(&compatible(&server), release).await;
+    assert!(call.text.is_empty());
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].function.arguments, "{}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_starts_answering_can_finish_past_the_retry_limit() {
-    let (answer, _ready, release) =
-        MockResponse::sse(&format!("{PARTIAL}{ANSWER}")).stalled_after(PARTIAL.len());
-    let server = MockServer::start(vec![failure(503), answer]);
-    let client = compatible(&server);
-    let control = control(600);
+    for (prefix, expected) in [
+        (PARTIAL, "partialdone"),
+        (
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+            "done",
+        ),
+    ] {
+        let (answer, _ready, release) =
+            MockResponse::sse(&format!("{prefix}{ANSWER}")).stalled_after(prefix.len());
+        let server = MockServer::start(vec![failure(503), answer]);
+        let mut call = ModelCall::default();
+        let turn = call.finish_slow_retry(&compatible(&server), release).await;
+        assert_eq!(turn.content.as_deref(), Some(expected));
+        assert_eq!(call.text.concat(), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_tool_fragment_on_retry_still_allows_the_last_attempt() {
+    let server = MockServer::start(vec![
+        failure(503),
+        MockResponse::sse(TOOL_START),
+        MockResponse::sse(ANSWER),
+    ]);
     let mut call = ModelCall::default();
-    let trace = call.trace.clone();
-    let (result, ()) = tokio::join!(call.run(&client, &control, &[2]), async {
-        while trace.field("stream.first_delta_ms").is_none() {
-            tokio::task::yield_now().await;
-        }
-        time::advance(Duration::from_secs(81)).await;
-        release.send(()).unwrap();
-    });
-    assert_eq!(result.unwrap().content.as_deref(), Some("partialdone"));
-    assert_eq!(call.text, ["partial", "done"]);
+    let turn = call
+        .run(&compatible(&server), &control(600), &[2, 5])
+        .await
+        .unwrap();
+    assert!(turn.tool_calls.is_empty());
+    assert_eq!(call.text, ["done"]);
+    assert_eq!(call.answered_retries, 2);
+    assert_eq!(server.connections(), 3);
 }
 
 #[tokio::test(start_paused = true)]

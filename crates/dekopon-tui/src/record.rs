@@ -373,6 +373,7 @@ impl ProgressSink for RecordingProgress {
             } => format!("{outcome:?} · {turns} model turns · {tool_calls} tools"),
             ProgressEvent::Started { .. }
             | ProgressEvent::Retrying { .. }
+            | ProgressEvent::RetryAnswered
             | ProgressEvent::Steered { .. }
             | ProgressEvent::Answered { .. }
             | ProgressEvent::TextDelta { .. }

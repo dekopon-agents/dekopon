@@ -396,11 +396,35 @@ fn read_request(stream: &mut impl Read) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ModelCall {
     pub(crate) text: Vec<String>,
+    pub(crate) answered_retries: usize,
     pub(crate) retries: Vec<tokio::time::Instant>,
     pub(crate) trace: crate::trace_capture::TraceCapture,
 }
 
 impl ModelCall {
+    pub(crate) async fn finish_slow_retry(
+        &mut self,
+        client: &crate::inference::ModelClient,
+        release: std::sync::mpsc::Sender<()>,
+    ) -> crate::model::AssistantTurn {
+        let control = crate::control::TurnControl::new(
+            tokio::sync::watch::channel(false).1,
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let trace = self.trace.clone();
+        let (result, ()) = tokio::join!(self.run(client, &control, &[2]), async {
+            while trace.field("timing.first_event_ms").is_none() {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(81)).await;
+            release.send(()).unwrap();
+        });
+        let turn = result.unwrap();
+        assert_eq!(self.answered_retries, 1);
+        turn
+    }
+
     pub(crate) async fn generate(
         &mut self,
         client: &crate::inference::ModelClient,
@@ -423,6 +447,7 @@ impl ModelCall {
                 &mut |event| {
                     match event {
                         TurnEvent::TextDelta(delta) => self.text.push(delta.as_str().to_owned()),
+                        TurnEvent::RetryAnswered => self.answered_retries += 1,
                         TurnEvent::Retrying { deadline } => self.retries.push(deadline),
                     }
                     std::ops::ControlFlow::Continue(())

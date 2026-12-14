@@ -10,7 +10,7 @@ pub struct TurnControl {
     cancel: watch::Receiver<bool>,
     deadline: Instant,
     retry_until: Option<Instant>,
-    observed: AtomicBool,
+    answered: AtomicBool,
 }
 
 impl TurnControl {
@@ -25,7 +25,7 @@ impl TurnControl {
             cancel,
             deadline,
             retry_until: None,
-            observed: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
         })
     }
 
@@ -34,21 +34,17 @@ impl TurnControl {
             cancel: self.cancel.clone(),
             deadline: self.deadline,
             retry_until,
-            observed: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn observe_output(&self) {
-        self.observed.store(true, Ordering::Relaxed);
-    }
-
-    pub(crate) fn observed(&self) -> bool {
-        self.observed.load(Ordering::Relaxed)
+    pub(crate) fn begin_retry_answer(&self) -> bool {
+        self.retry_until.is_some() && !self.answered.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn deadline(&self) -> Instant {
         match self.retry_until {
-            Some(until) if !self.observed() => until.min(self.deadline),
+            Some(until) if !self.answered.load(Ordering::Relaxed) => until.min(self.deadline),
             Some(_) | None => self.deadline,
         }
     }

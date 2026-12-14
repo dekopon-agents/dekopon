@@ -6,7 +6,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{FailurePhase, InferenceError, ProtocolFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
-    inference::{Attempt, GenerateRequest, Provider, ReplayEvent},
+    inference::{Attempt, GenerateRequest, Provider, StreamEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, ModelToolCall},
     openai::{
         CacheControl, ChunkError, FinishReason, OpenAiTool, WireMessage, WireToolCall,
@@ -250,7 +250,7 @@ impl OpenRouterClient {
     async fn exchange(
         &self,
         request: GenerateRequest<'_>,
-        observe: &mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         control: &TurnControl,
         progress: &mut Progress,
         identity: &ModelKey,
@@ -303,15 +303,13 @@ impl OpenRouterClient {
                             return Err(ProtocolFailure::ContinuationMismatch.into());
                         }
                         verified = true;
-                        if observe(ReplayEvent::ModelVerified).is_break() {
+                        if observe(StreamEvent::ModelVerified).is_break() {
                             return Err(InferenceError::Cancelled);
                         }
                     }
                     state.apply(
                         chunk,
-                        &mut |event| {
-                            progress.observe(event, &mut |event| observe(ReplayEvent::Text(event)))
-                        },
+                        &mut |event| progress.observe(event, observe),
                         secrets,
                     )?;
                     Ok(ControlFlow::Continue(()))
@@ -341,7 +339,7 @@ impl crate::inference::ReplayModel for OpenRouterClient {
     async fn exchange<'a>(
         &'a self,
         request: GenerateRequest<'a>,
-        observe: &'a mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &'a mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
         progress: &'a mut Progress,
         identity: &'a ModelKey,
@@ -553,6 +551,9 @@ struct RouterChoice {
 #[derive(Default, Deserialize)]
 struct Delta {
     content: Option<String>,
+    reasoning: Option<Value>,
+    reasoning_content: Option<Value>,
+    refusal: Option<Value>,
     #[serde(default)]
     reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
@@ -639,7 +640,7 @@ impl RouterStream {
     fn apply(
         &mut self,
         chunk: RouterChunk,
-        observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         secrets: DiagnosticSecrets<'_>,
     ) -> Result<(), InferenceError> {
         if let Some(error) = chunk.error {
@@ -682,11 +683,23 @@ impl RouterStream {
             }
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 self.content.push_str(&text);
-                if observe(TurnEvent::TextDelta(ModelText::from_model(text))).is_break() {
+                if observe(StreamEvent::Text(ModelText::from_model(text))).is_break() {
                     return Err(InferenceError::Cancelled);
                 }
             }
-            for item in delta.reasoning_details.unwrap_or_default() {
+            let details = delta.reasoning_details.unwrap_or_default();
+            let calls = delta.tool_calls.unwrap_or_default();
+            if (!details.is_empty()
+                || !calls.is_empty()
+                || [delta.reasoning, delta.reasoning_content, delta.refusal]
+                    .iter()
+                    .flatten()
+                    .any(crate::openai::has_output))
+                && observe(StreamEvent::NonText).is_break()
+            {
+                return Err(InferenceError::Cancelled);
+            }
+            for item in details {
                 merge_reasoning(
                     &mut self.replay.reasoning,
                     &mut self.reasoning_positions,
@@ -694,7 +707,7 @@ impl RouterStream {
                     secrets,
                 )?;
             }
-            for item in delta.tool_calls.unwrap_or_default() {
+            for item in calls {
                 merge_tool(&mut self.calls, &mut self.call_positions, item, secrets)?;
             }
         }

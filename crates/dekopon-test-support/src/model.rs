@@ -125,7 +125,7 @@ pub fn scripted_text(events: &[TurnEvent]) -> ModelText {
     for event in events {
         match event {
             TurnEvent::TextDelta(delta) => text.push(delta),
-            TurnEvent::Retrying { .. } => {}
+            TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => {}
         }
     }
     text

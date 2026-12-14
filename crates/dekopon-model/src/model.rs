@@ -683,7 +683,7 @@ pub trait ChatModel: Send + Sync {
             &mut |event| {
                 match &event {
                     TurnEvent::TextDelta(text) => admission.observe_text(text.len()),
-                    TurnEvent::Retrying { .. } => {}
+                    TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => {}
                 }
                 on_event(event)
             },

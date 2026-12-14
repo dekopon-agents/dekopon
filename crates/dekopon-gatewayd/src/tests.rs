@@ -23216,7 +23216,7 @@ async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
         let model = serde_json::from_value(json!({
             "kind": "openaiCompatible", "name": "local", "model": "fixture",
             "endpoint": format!("http://{}/v1", listener.local_addr().unwrap()),
-            "stream": false, "timeoutMs": 300_000
+            "stream": answer, "timeoutMs": 300_000
         }))
         .unwrap();
         let directory = temporary();
@@ -23251,12 +23251,21 @@ async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
             let (mut retry, _) = listener.accept().await.unwrap();
             assert_eq!(read_http_request_parts(&mut retry).await.unwrap().0, path);
             if answer {
-                let body = r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"#;
+                let prefix =
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n";
+                let end = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prefix}",
+                    prefix.len() + end.len()
                 );
                 retry.write_all(response.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                assert_eq!(
+                    driver.rendered().last().unwrap(),
+                    "progress.edit:Working on it…"
+                );
+                advance(Duration::from_secs(81)).await;
+                retry.write_all(end.as_bytes()).await.unwrap();
             } else {
                 advance(Duration::from_secs(76)).await;
             }

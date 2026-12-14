@@ -97,6 +97,18 @@ fn requests_have_only_the_authored_headers(server: &MockServer) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reasoning_details_lift_the_retry_limit_before_tool_calls() {
+    let (answer, _ready, release) =
+        MockResponse::sse(TOOL).stalled_after(TOOL.find("\n\n").unwrap() + 2);
+    let server = MockServer::start(vec![MockResponse::failure(503, json!({})), answer]);
+    let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
+    let mut call = crate::mock::ModelCall::default();
+    let turn = call.finish_slow_retry(&client, release).await;
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert!(call.text.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_silent_retry_discards_unfinished_tool_calls() {
     let delta = json!({"tool_calls":[{"index":0,"id":"partial","type":"function",
         "function":{"name":"run","arguments":"{"}}]});
@@ -1253,11 +1265,11 @@ async fn a_turn_of_only_unknown_tool_items_completes_empty_and_counts_the_skip()
 async fn unrecognized_delta_keys_are_named_on_the_span_never_valued() {
     let chunks = [
         json!({"choices":[{"delta":{
-            "reasoning":"secret words", "z-last":"secret words",
+            "other":"secret words", "z-last":"secret words",
             "x":null, "w":[], "v":{}, "u":true, "t":1, "s":"secret words"
         }}]}),
         json!({"choices":[{"delta":{
-            "b":"secret words", "a-synthetic-key":"secret words", "reasoning":"secret words"
+            "b":"secret words", "a-synthetic-key":"secret words", "other":"secret words"
         },"finish_reason":"stop"}]}),
     ];
     let body: String = chunks
@@ -1274,7 +1286,7 @@ async fn unrecognized_delta_keys_are_named_on_the_span_never_valued() {
     assert!(turn.tool_calls.is_empty());
     assert_eq!(
         trace.field("delta.unrecognized").as_deref(),
-        Some("\"a-[REDACTED],b,reasoning,s,t,u,v,w\"")
+        Some("\"a-[REDACTED],b,other,s,t,u,v,w\"")
     );
     assert_eq!(trace.text().matches("delta.unrecognized=").count(), 1);
     assert!(!trace.text().contains("secret words"));
@@ -1382,7 +1394,7 @@ async fn a_reported_model_drift_retries_once_without_opaque_reasoning() {
         .iter()
         .map(|event| match event {
             TurnEvent::TextDelta(text) => text.as_str(),
-            TurnEvent::Retrying { .. } => panic!("unexpected retry"),
+            TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => panic!("unexpected retry"),
         })
         .collect();
     assert_eq!(text, "done");

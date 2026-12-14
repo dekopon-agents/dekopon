@@ -7,7 +7,7 @@ use crate::{
     http::StreamEnd,
     model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
     openai::OpenAiClient,
-    stream::TurnEvent,
+    stream::{ModelText, TurnEvent},
 };
 use dekopon_model_token_governor::{Admission, Call, Estimate, Metering, ModelUsage, Outcome};
 use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
@@ -232,15 +232,16 @@ impl ModelClient {
         loop {
             let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
             let admission = budget.as_ref().map(CallBudget::admit).transpose()?;
+            let mut emitted_text = false;
             let mut forward = |event: TurnEvent| {
                 match &event {
                     TurnEvent::TextDelta(text) => {
-                        attempt_control.observe_output();
+                        emitted_text = true;
                         if let Some(admission) = &admission {
                             admission.observe_text(text.len());
                         }
                     }
-                    TurnEvent::Retrying { .. } => {}
+                    TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => {}
                 }
                 observe(event)
             };
@@ -267,11 +268,11 @@ impl ModelClient {
             }
             let error = match attempt.result {
                 Ok(turn) => return Ok(turn),
-                Err(error) if attempt_control.observed() => return Err(error),
                 Err(InferenceError::DeadlineExceeded) => {
                     control.check()?;
                     return Err(retry.map_or(InferenceError::DeadlineExceeded, |retry| retry.cause));
                 }
+                Err(error) if emitted_text => return Err(error),
                 Err(error) => error,
             };
             let Some(delay) = retry_delay(&error, attempt.stream) else {
@@ -312,45 +313,63 @@ impl ModelClient {
     }
 }
 
-pub(crate) enum ReplayEvent {
+pub(crate) enum StreamEvent {
     ModelVerified,
-    Text(TurnEvent),
+    NonText,
+    Text(ModelText),
 }
 
-struct ReplayStream {
-    verified: bool,
-    held: String,
+impl StreamEvent {
+    pub(crate) fn deliver(
+        self,
+        observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> ControlFlow<()> {
+        match self {
+            Self::Text(text) => observe(TurnEvent::TextDelta(text)),
+            Self::ModelVerified | Self::NonText => ControlFlow::Continue(()),
+        }
+    }
+}
+
+pub(crate) enum ReplayStream {
+    Holding(String),
+    Verified,
 }
 
 impl ReplayStream {
-    fn observe(
+    pub(crate) fn observe(
         &mut self,
-        event: ReplayEvent,
+        event: StreamEvent,
+        control: &TurnControl,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        match event {
-            ReplayEvent::ModelVerified => {
-                self.verified = true;
-                self.flush(observe)
-            }
-            ReplayEvent::Text(TurnEvent::TextDelta(text)) if !self.verified => {
-                self.held.push_str(text.as_str());
-                ControlFlow::Continue(())
-            }
-            ReplayEvent::Text(event) => observe(event),
+        let text = match event {
+            StreamEvent::ModelVerified => return self.flush(observe),
+            StreamEvent::NonText => None,
+            StreamEvent::Text(text) => Some(text),
+        };
+        if control.begin_retry_answer() && observe(TurnEvent::RetryAnswered).is_break() {
+            return ControlFlow::Break(());
         }
+        if let Some(text) = text {
+            match self {
+                Self::Holding(held) => held.push_str(text.as_str()),
+                Self::Verified => return observe(TurnEvent::TextDelta(text)),
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     fn flush(
         &mut self,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        if self.held.is_empty() {
-            return ControlFlow::Continue(());
+        match std::mem::replace(self, Self::Verified) {
+            Self::Holding(text) if !text.is_empty() => {
+                observe(TurnEvent::TextDelta(ModelText::from_model(text)))
+            }
+            Self::Holding(_) | Self::Verified => ControlFlow::Continue(()),
         }
-        observe(TurnEvent::TextDelta(crate::stream::ModelText::from_model(
-            std::mem::take(&mut self.held),
-        )))
     }
 }
 
@@ -359,7 +378,7 @@ pub(crate) trait ReplayModel {
     fn exchange<'a>(
         &'a self,
         request: GenerateRequest<'a>,
-        observe: &'a mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &'a mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
         progress: &'a mut crate::http::Progress,
         identity: &'a crate::model::ModelKey,
@@ -378,21 +397,21 @@ pub(crate) async fn retry_opaque(
         .messages
         .iter()
         .any(|message| message.admits_opaque(&identity));
-    let mut stream = ReplayStream {
-        verified: !admitted,
-        held: String::new(),
+    let mut stream = if admitted {
+        ReplayStream::Holding(String::new())
+    } else {
+        ReplayStream::Verified
     };
     let result = model
         .exchange(
             GenerateRequest { ..request },
-            &mut |event| stream.observe(event, observe),
+            &mut |event| stream.observe(event, control, observe),
             control,
             progress,
             &identity,
         )
         .await;
-    if admitted
-        && !stream.verified
+    if let ReplayStream::Holding(_) = stream
         && matches!(
             result,
             Err(InferenceError::Protocol(
@@ -415,16 +434,14 @@ pub(crate) async fn retry_opaque(
                 | ModelMessage::ToolResults { .. } => message.clone(),
             })
             .collect();
+        let mut portable_stream = ReplayStream::Verified;
         model
             .exchange(
                 GenerateRequest {
                     messages: &portable,
                     ..request
                 },
-                &mut |event| match event {
-                    ReplayEvent::ModelVerified => ControlFlow::Continue(()),
-                    ReplayEvent::Text(event) => observe(event),
-                },
+                &mut |event| portable_stream.observe(event, control, observe),
                 control,
                 progress,
                 &identity,

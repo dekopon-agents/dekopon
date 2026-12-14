@@ -27,6 +27,7 @@ pub enum ProgressEvent {
     Retrying {
         deadline: tokio::time::Instant,
     },
+    RetryAnswered,
     Steered {
         turn: u32,
     },

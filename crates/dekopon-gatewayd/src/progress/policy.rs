@@ -525,7 +525,7 @@ struct Live {
     counters: Arc<ProgressCounters>,
     state: RenderState,
     started: Instant,
-    deadline: Deadline,
+    deadline: Option<Instant>,
     retry_until: Option<Instant>,
     retry_refresh: Deadline,
     message: Option<MessageRef>,
@@ -572,7 +572,7 @@ impl Live {
             counters,
             state: RenderState::default(),
             started: now,
-            deadline: Deadline::new(now, inputs.max_duration),
+            deadline: inputs.max_duration.map(|duration| now + duration),
             retry_until: None,
             retry_refresh: Deadline(None),
             message: None,
@@ -643,9 +643,9 @@ impl Live {
         }
     }
 
-    fn clear_retry(&mut self) -> bool {
+    fn clear_retry(&mut self) {
         self.retry_refresh.0 = None;
-        self.retry_until.take().is_some()
+        self.retry_until = None;
     }
 
     async fn on_event(&mut self, queued: QueuedEvent) {
@@ -658,9 +658,12 @@ impl Live {
                 self.state.of = max_steps;
             }
             ProgressEvent::Retrying { deadline } => {
-                self.retry_until =
-                    Some(self.deadline.0.map_or(deadline, |turn| turn.min(deadline)));
+                self.retry_until = Some(self.deadline.map_or(deadline, |turn| turn.min(deadline)));
                 self.render(Line::Status, true).await;
+            }
+            ProgressEvent::RetryAnswered => {
+                self.clear_retry();
+                self.render(Line::Status, false).await;
             }
             ProgressEvent::ModelTurn { turn, of } => {
                 self.clear_retry();
@@ -765,9 +768,6 @@ impl Live {
     }
 
     async fn on_text(&mut self) {
-        if self.clear_retry() {
-            self.render(Line::Status, false).await;
-        }
         if self.visibility.defers_activity() {
             return;
         }
@@ -915,6 +915,10 @@ impl Live {
         if (self.message.is_some() || self.status_text != StatusTextState::Waiting)
             && self.edit.ready(line).is_none()
         {
+            return;
+        }
+        if self.retry_until.is_some() && self.edits == MAX_EDITS - 1 {
+            self.edit.clear();
             return;
         }
         if self.edits >= MAX_EDITS {
@@ -1465,12 +1469,12 @@ fn ended(partial: &str, ending: &str) -> String {
 async fn run(
     pending: Pending,
     mut events: mpsc::Receiver<QueuedEvent>,
-    mut text: watch::Receiver<StreamedText>,
+    text: watch::Receiver<StreamedText>,
     mut terminal: oneshot::Receiver<TerminalRequest>,
     cancellation: SessionCancellation,
 ) {
     let coordination = Arc::clone(&pending.coordination);
-    let mut surface = loop {
+    let surface = loop {
         tokio::select! {
             biased;
             request = &mut terminal => {
@@ -1498,6 +1502,7 @@ async fn run(
                     }
                     ProgressEvent::ModelTurn { .. }
                     | ProgressEvent::Retrying { .. }
+                    | ProgressEvent::RetryAnswered
                     | ProgressEvent::Answered { .. }
                     | ProgressEvent::ToolStarted { .. }
                     | ProgressEvent::ToolFinished { .. }
@@ -1514,6 +1519,36 @@ async fn run(
             },
         }
     };
+    let mut deadline = Deadline(surface.deadline);
+    let transport = surface.transport.clone();
+    let mut live = std::pin::pin!(run_live(
+        surface,
+        events,
+        text,
+        terminal,
+        &cancellation,
+        &coordination
+    ));
+    tokio::select! {
+        biased;
+        () = deadline.fired() => {
+            if coordination.running() && cancellation.cancel(CancelSource::Budget { limit: BudgetLimit::WallClock }) {
+                tracing::info!(event = "gateway_session_stop_requested", transport = %transport, via = "wall-clock", "gateway.session.stop.requested");
+            }
+            live.await;
+        }
+        () = &mut live => {}
+    }
+}
+
+async fn run_live(
+    mut surface: Live,
+    mut events: mpsc::Receiver<QueuedEvent>,
+    mut text: watch::Receiver<StreamedText>,
+    mut terminal: oneshot::Receiver<TerminalRequest>,
+    cancellation: &SessionCancellation,
+    coordination: &Coordination,
+) {
     let mut events_open = true;
     let mut text_open = true;
     loop {
@@ -1534,11 +1569,6 @@ async fn run(
                 return;
             }
             () = coordination.finished() => break,
-            () = surface.deadline.fired() => {
-                if cancellation.cancel(CancelSource::Budget { limit: BudgetLimit::WallClock }) {
-                    tracing::info!(event = "gateway_session_stop_requested", transport = %surface.transport, via = "wall-clock", "gateway.session.stop.requested");
-                }
-            }
             () = surface.activity.fired() => {
                 surface.open_indicators().await;
                 surface.render(Line::Status, true).await;

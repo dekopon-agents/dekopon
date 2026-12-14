@@ -181,7 +181,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             { audit.event = "gateway.progress", kind = "note", note = text.as_str(), note.eta_s = eta.map(|eta| eta.as_secs()) },
             "gateway.progress"
         ),
-        ProgressEvent::TextDelta { .. } => {}
+        ProgressEvent::RetryAnswered | ProgressEvent::TextDelta { .. } => {}
         ProgressEvent::Answered {
             turn,
             tool_calls,

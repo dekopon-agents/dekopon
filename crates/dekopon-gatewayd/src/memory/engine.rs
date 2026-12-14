@@ -844,7 +844,8 @@ fn complete_request(
     let result = client.complete(messages, &[], &CompletionOptions::default(), &mut |event| {
         match event {
             dekopon_model::TurnEvent::TextDelta(text) => meter.observe_text(text.len()),
-            dekopon_model::TurnEvent::Retrying { .. } => {}
+            dekopon_model::TurnEvent::Retrying { .. } | dekopon_model::TurnEvent::RetryAnswered => {
+            }
         }
         ControlFlow::Continue(())
     });
