@@ -1,3 +1,4 @@
+pub(crate) mod question;
 mod trailer;
 
 use parking_lot::Mutex;
@@ -175,6 +176,7 @@ impl SlackTransport {
                 agent_status_available: AtomicBool::new(true),
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
+                questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
                 progress_cooldown_until: Mutex::new(None),
                 bot_user: OnceLock::new(),
@@ -281,6 +283,11 @@ impl SlackTransport {
                 .map_err(|source| TransportError::Request(Box::new(source)))?;
         }
         if frame["type"].as_str() == Some("interactive") {
+            if let Some(press) = self.question_press(&frame, &received)? {
+                self.pending
+                    .push_back(TransportEvent::Question(Box::new(press)));
+                return Ok(());
+            }
             return self
                 .cancel_pressed(&frame)
                 .instrument(received.clone())
@@ -1302,6 +1309,7 @@ pub(crate) struct SlackReplier {
     agent_status_available: AtomicBool,
     assistant_status_available: AtomicBool,
     reaction_available: AtomicBool,
+    questions: Mutex<Tracked<question::State>>,
     added_reactions: Mutex<Tracked<()>>,
     progress_cooldown_until: Mutex<Option<Instant>>,
     bot_user: OnceLock<String>,
@@ -1390,6 +1398,10 @@ fn smaller_markdown_budget(text: &str) -> Option<usize> {
 
 #[async_trait]
 impl ChatDriver for SlackReplier {
+    fn slack(&self) -> Option<&SlackReplier> {
+        Some(self)
+    }
+
     fn text_posts<'a>(&'a self, reply: &'a OutboundReply) -> Option<TextPosts<'a>> {
         reply.images.is_empty().then_some(TextPosts {
             driver: self,
@@ -3850,6 +3862,7 @@ mod driver_tests {
             agent_status_available: AtomicBool::new(true),
             assistant_status_available: AtomicBool::new(true),
             reaction_available: AtomicBool::new(true),
+            questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
             progress_cooldown_until: Mutex::new(None),
             bot_user: OnceLock::from(BOT_USER.to_owned()),
@@ -4754,6 +4767,55 @@ mod driver_tests {
             "Tier 3 is counted per app per workspace, so the second call is not made at all: {:?}",
             mock.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_slack_posts_a_question_closes_it_before_any_press_can_resume() {
+        let installed = Arc::new(OnceLock::<Arc<SlackReplier>>::new());
+        let driver = Arc::clone(&installed);
+        let mock = spawn_slack_mock(move |path, body| {
+            if path == "/api/chat.postMessage" {
+                let replier = driver.get().unwrap();
+                replier.cancel_questions(
+                    &super::CancelRequest {
+                        transport: replier.name.clone(),
+                        conversation_id: CONVERSATION.to_owned(),
+                        subject: SUBJECT.to_owned(),
+                        via: CancelVia::Button,
+                    },
+                    crate::transport::OwnerStop::All,
+                );
+            }
+            accepting(path, body)
+        });
+        let slack =
+            installed.get_or_init(|| Arc::new(replier(&mock.base, SlackExperience::Classic)));
+        let task = super::question::Pending {
+            question: dekopon_agent::prompt::Question {
+                question: "Which format?".to_owned(),
+                choices: vec!["Text".to_owned(), "JSON".to_owned()],
+                snippet: None,
+                diff_url: None,
+            },
+            request: "Format the result".to_owned(),
+            agent: "reviewer".parse().unwrap(),
+            received: std::time::Instant::now(),
+            conversation: thread_conversation(),
+            subject: SUBJECT.parse().unwrap(),
+            room: false,
+            private_follow: false,
+        };
+        slack.ask(&target(), Box::new(task)).await.unwrap();
+        let edit = mock.body("/api/chat.update");
+        assert_eq!(edit["ts"], POSTED_TS);
+        assert_eq!(edit["text"], "Question cancelled.");
+        assert!(matches!(
+            slack
+                .questions
+                .lock()
+                .get(&format!("{CHANNEL}:{INBOUND_TS}")),
+            Some(super::question::State::Closed)
+        ));
     }
 
     #[tokio::test]

@@ -55,6 +55,7 @@ const FINISHED: u8 = 2;
 #[derive(Debug)]
 pub(crate) enum Terminal {
     Answered(OutboundReply),
+    Question(Box<crate::transport::slack::question::Pending>),
     Failed(String),
     Stopped(StopCause),
     Silent,
@@ -95,7 +96,7 @@ impl Visibility {
                 | Self::FollowActivity
                 | Self::FollowWork
                 | Self::QuietFollowWork,
-                terminal @ (Terminal::Answered(_) | Terminal::Silent),
+                terminal @ (Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent),
             )
             | (
                 Self::Normal | Self::FollowActivity | Self::FollowWork,
@@ -1121,6 +1122,7 @@ impl Live {
                 Terminal::Silent
             }
             terminal @ (Terminal::Answered(_)
+            | Terminal::Question(_)
             | Terminal::Failed(_)
             | Terminal::Stopped(_)
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
@@ -1197,7 +1199,7 @@ impl Live {
             delivery
         } else {
             match &terminal {
-                Terminal::Answered(_) => self.prepare_answer().await,
+                Terminal::Answered(_) | Terminal::Question(_) => self.prepare_answer().await,
                 Terminal::Stopped(_) | Terminal::Silent | Terminal::Failed(_) => {
                     self.clear_status_text().await
                 }
@@ -1234,7 +1236,7 @@ impl Live {
         let line = match notice {
             Some(Terminal::Stopped(cause)) => cause.line(&self.liveness.templates),
             Some(Terminal::Failed(line)) => line,
-            Some(Terminal::Silent | Terminal::Answered(_)) | None => return,
+            Some(Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_)) | None => return,
         };
         self.finalize_in_place(OutboundReply::text(line), generation)
             .await;
@@ -1249,6 +1251,14 @@ impl Live {
         record_terminal(&terminal, &self.counters, self.edits, self.keep_alives);
         match terminal {
             Terminal::Answered(reply) => self.finalize(reply, generation).await,
+            Terminal::Question(task) => {
+                let (Some(slack), Some(target)) = (self.driver.slack(), self.target.as_ref())
+                else {
+                    return Delivery::NotDelivered;
+                };
+                self.sent = Some(task.question.text());
+                Delivery::of(slack.ask(target, task).await)
+            }
             Terminal::Failed(line) if self.visibility.defers_activity() => {
                 self.finalize(OutboundReply::text(line), generation).await
             }
@@ -1567,7 +1577,7 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
         {
             audit.event = "gateway.progress",
             kind = match terminal {
-                Terminal::Answered(_) => "terminal_answered",
+                Terminal::Answered(_) | Terminal::Question(_) => "terminal_answered",
                 Terminal::Stopped(StopCause::Cancelled(_)) => "terminal_cancelled",
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Failed(_) => "terminal_failed",
@@ -1576,7 +1586,7 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
             by = match terminal {
                 Terminal::Stopped(StopCause::Cancelled(by)) => Some(cancel_label(*by)),
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
-                | Terminal::Answered(_) | Terminal::Failed(_) | Terminal::Silent => None,
+                | Terminal::Answered(_) | Terminal::Question(_) | Terminal::Failed(_) | Terminal::Silent => None,
             },
             edits = edits,
             keep_alives = keep_alives,

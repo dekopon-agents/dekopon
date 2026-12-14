@@ -107,6 +107,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
     for inspect in [false, true] {
         for id in [
             message("native").message_id,
+            MessageId::QuestionAnswer("1700000000.000103".to_owned()),
             MessageId::Wake {
                 id: WakeId(42),
                 notice: "scheduled".into(),
@@ -146,6 +147,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
                     inbound.conversation.thread = Some("repository".into());
                 }
                 MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => {}
