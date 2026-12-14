@@ -21,8 +21,10 @@ impl wit::Host for StoreState {
         request: wit::Request,
     ) -> wasmtime::Result<Result<wit::Response, wit::DownloadError>> {
         let Some(directory) = self.assets.directory()? else {
-            self.assets
-                .reject(crate::bindings::dekopon::asset::asset::ErrorCode::Unconfigured);
+            self.assets.reject(
+                crate::bindings::dekopon::asset::asset::ErrorCode::Unconfigured,
+                "configure assets.rootPath before downloading assets",
+            );
             return Ok(Err(wit::DownloadError {
                 code: wit::ErrorCode::Internal,
             }));
@@ -43,8 +45,10 @@ impl wit::Host for StoreState {
             Ok(response) => response,
             Err(error) => {
                 if self.http.client.asset_over_budget() {
-                    self.assets
-                        .reject(crate::bindings::dekopon::asset::asset::ErrorCode::OverBudget);
+                    self.assets.reject(
+                        crate::bindings::dekopon::asset::asset::ErrorCode::OverBudget,
+                        "broker asset disk capacity exhausted",
+                    );
                 }
                 return Ok(Err(wit::DownloadError {
                     code: match error {
@@ -90,7 +94,7 @@ impl wit::Host for StoreState {
                         let handle = match handle {
                             Ok(handle) => handle,
                             Err(error) => {
-                                self.assets.reject(error.code);
+                                self.assets.reject(error.code, &error.message);
                                 return Ok(Err(wit::DownloadError {
                                     code: wit::ErrorCode::Internal,
                                 }));

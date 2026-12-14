@@ -1923,9 +1923,11 @@ impl DiscordDriver {
             .await
             .map_err(|source| TransportError::Request(Box::new(source)))?
         {
-            if body.len().saturating_add(chunk.len()) as u64 > max_bytes {
-                return Err(TransportError::Service {
-                    code: "asset-too-large".to_owned(),
+            let size = body.len().saturating_add(chunk.len()) as u64;
+            if size > max_bytes {
+                return Err(TransportError::AssetTooLarge {
+                    size,
+                    limit: max_bytes,
                 });
             }
             reserve_for_chunk(&mut body, chunk.len(), limit);

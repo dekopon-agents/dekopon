@@ -897,8 +897,8 @@ pub enum TransportError {
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
     Service { code: String },
-    #[error("chat service media is {size} bytes, over the limit the gateway will read")]
-    AssetTooLarge { size: u64 },
+    #[error("chat service media is at least {size} bytes, over the {limit} byte download limit")]
+    AssetTooLarge { size: u64, limit: u64 },
     #[error("chat service media was refused: {cause:?}")]
     AssetRefused { cause: MediaRefusal },
     #[error(

@@ -5477,6 +5477,21 @@ fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDet
             Some(ProviderFailureDetail::new("provider-exit", stderr))
         }
         BrokerHostError::HostCallRejected {
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(detail),
+            ..
+        } => Some(ProviderFailureDetail::new(
+            detail.code.as_str(),
+            &detail.message,
+        )),
+        BrokerHostError::AssetOverBudget => Some(ProviderFailureDetail::new(
+            "asset-storage",
+            "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space.",
+        )),
+        BrokerHostError::AssetInput { source } => Some(ProviderFailureDetail::new(
+            "asset-input",
+            &source.to_string(),
+        )),
+        BrokerHostError::HostCallRejected {
             reason:
                 dekopon_broker_host::HostCallRejection::Http(
                     dekopon_broker_host::PolicyViolation::RedirectRefused,
@@ -5687,13 +5702,7 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidCommandRun { .. } => "command-rewrite-failed",
         BrokerHostError::Timeout { .. } => "provider-timeout",
         BrokerHostError::PeerDisconnected => "peer-disconnected",
-        BrokerHostError::HostCallRejected { reason, .. } => match reason {
-            dekopon_broker_host::HostCallRejection::Http(violation) => violation.label(),
-            dekopon_broker_host::HostCallRejection::MonotonicOverflow
-            | dekopon_broker_host::HostCallRejection::RandomTooLarge
-            | dekopon_broker_host::HostCallRejection::RandomEntropy
-            | dekopon_broker_host::HostCallRejection::AssetCallRejected => reason.label(),
-        },
+        BrokerHostError::HostCallRejected { reason, .. } => reason.label(),
         BrokerHostError::StorageCallRejected { reason, .. } => match reason {
             StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
             StorageRejection::Class(StorageFailureClass::Timeout) => "storage-timeout",

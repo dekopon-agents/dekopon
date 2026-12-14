@@ -801,6 +801,8 @@ struct Timing {
     fauxlack_servers: Vec<String>,
     #[cfg(feature = "fauxlack")]
     fauxlack_memory: bool,
+    #[cfg(feature = "fauxlack")]
+    asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
@@ -901,6 +903,9 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
             &mut policies,
             &timing.fauxlack_servers,
         );
+        if let Some(grant) = &timing.asset_grant {
+            broker_document["capabilities"]["http-probe"]["constraints"]["asset"] = json!(grant);
+        }
     }
     #[cfg(feature = "fauxlack")]
     if let Some(settings) = &timing.subscriptions {

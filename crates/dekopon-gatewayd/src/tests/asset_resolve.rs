@@ -790,7 +790,7 @@ async fn a_refetch_timeout_leaves_evicted_and_the_next_use_retries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn generated_intake_is_silent_and_use_names_evicted_or_store_failed() {
+async fn generated_intake_is_silent_and_use_names_eviction_or_oversize() {
     let store = store(3);
     let access = access("generated-refusal");
     let gate = Gate::open(b"aaa");
@@ -819,7 +819,11 @@ async fn generated_intake_is_silent_and_use_names_evicted_or_store_failed() {
             .await
             .map(|resolved| resolved.blob)
             .unwrap_err(),
-        ChatAssetRefusal::StoreFailed
+        ChatAssetRefusal::AssetTooLarge {
+            asset: not_stored,
+            size: 8,
+            limit: 3
+        }
     );
     let text = tokio::task::spawn_blocking(move || session.fetch(generated).unwrap_err())
         .await
@@ -1036,7 +1040,11 @@ async fn inventory_accounting_matches_the_fitted_note_and_distinct_uses() {
                 .block_on(session.resolve_input(failed))
                 .map(|resolved| resolved.blob)
                 .unwrap_err(),
-            ChatAssetRefusal::StoreFailed
+            ChatAssetRefusal::AssetTooLarge {
+                asset: failed,
+                size: 7,
+                limit: 6
+            }
         );
         let bytes = note.text.len();
         run_prompt_session(
@@ -1565,7 +1573,7 @@ async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
     assert!(session.resolve_input(fits).await.is_ok());
     assert!(matches!(
         session.resolve_input(over).await,
-        Err(ChatAssetRefusal::Unavailable)
+        Err(ChatAssetRefusal::AssetTooLarge { asset, size, limit: DOCUMENT }) if asset == over && size == DOCUMENT + 1
     ));
     drop(session.resolve_input(photo).await);
     assert_eq!(
