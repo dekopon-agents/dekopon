@@ -270,27 +270,33 @@ fn decode_padded_wake_call(
     serde_json::from_value(Value::Object(fields))
 }
 
+pub const PR_CHECKS_SCRIPT: &str = "gh pr checks -R owner/repo 42 > /dev/null; s=$?; \
+    case $s in 0) echo pass;; 1) echo fail;; 8) exit 1;; *) exit $s;; esac";
+
 pub(crate) fn wake_tool() -> ModelTool {
     ModelTool {
         name: WAKE_TOOL_NAME.to_owned(),
-        description: "Come back to this chat later. `schedule` wakes you once after \
-                      `afterSeconds` with your `note`. `watch` runs a read-only `script` every \
-                      `everySeconds` for up to `forSeconds`, with no model: exit 0 wakes you \
-                      with its output, exit 1 keeps waiting, any other exit wakes you with the \
-                      failure. `$PREV` holds the previous run's output; the first run is now and \
-                      only sets it. In mapped channels all new wakes run as the space; anyone freshly authorized \
-                      in the channel can list/cancel them. DMs keep personal wakes. \
-                      `digest` uses the watch arguments for a recurring daily digest in a mapped channel, \
-                      at least 86400 seconds apart, for at most the configured horizon (30 days by default); \
-                      state its expiry, then require a new request to renew it. Only one digest per space. \
-                      Its read-only script prints a stable sorted snapshot of open non-draft PRs inactive \
-                      seven days, outstanding review requests without an answering review, and open \
-                      unassigned issues, using granted repositories and plain GitHub logins. Omit clocks \
-                      and changing ages; emit nothing for no items and propagate read failures. \
-                      Empty/unchanged checks post nothing. `list` shows pending wakes; `cancel` takes an `id`. \
-                      In a mapped channel, `listSubscriptions` lists this channel's PR subscriptions; \
-                      `cancelSubscription` cancels one by `id`."
-            .to_owned(),
+        description: format!(
+            "Come back to this chat later. `schedule` wakes you once after `afterSeconds` with \
+             your `note`. `watch` runs a read-only `script` without a model every `everySeconds` \
+             for up to `forSeconds`. The immediate run sets `$PREV` (previous output) or rejects \
+             the watch. Then exit 1 waits, 0 wakes you with output, any other exit with the error. \
+             After pushing a PR change, use `watch` if granted (replace repo and number): \
+             `{PR_CHECKS_SCRIPT}`. Once registered, say you'll return. Report pass, failure, \
+             read error or timeout here. DMs keep personal wakes. Mapped channel wakes use only \
+             the channel's permissions. Say if they prevent another fix. Anyone freshly authorized \
+             in the channel can list/cancel them. \
+             `digest` uses the watch arguments for a recurring daily digest in a mapped channel, \
+             at least 86400 seconds apart, for at most the configured horizon (30 days by default); \
+             state its expiry, then require a new request to renew it. Only one digest per space. \
+             Its read-only script prints a stable sorted snapshot of open non-draft PRs inactive \
+             seven days, outstanding review requests without an answering review, and open \
+             unassigned issues, using granted repositories and plain GitHub logins. Omit clocks \
+             and changing ages; emit nothing for no items and propagate read failures. \
+             Empty/unchanged checks post nothing. `list` shows pending wakes; `cancel` takes an `id`. \
+             In a mapped channel, `listSubscriptions` lists this channel's PR subscriptions; \
+             `cancelSubscription` cancels one by `id`."
+        ),
         parameters: json!({
             "type": "object",
             "properties": {

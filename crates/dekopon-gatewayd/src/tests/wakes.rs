@@ -15,7 +15,7 @@ async fn host_stub_broker(
 
 use std::time::SystemTime;
 
-use dekopon_agent::wake::{WAKE_TOOL_NAME, WakeId, WakeRefusal};
+use dekopon_agent::wake::{PR_CHECKS_SCRIPT, WAKE_TOOL_NAME, WakeId, WakeRefusal};
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::ExitCode;
 use dekopon_shell::ScriptOutcome;
@@ -237,23 +237,6 @@ fn a_baseline_never_fires_and_a_broken_probe_is_never_stored() {
 
 struct ChecksStatus(u8);
 
-impl ChecksStatus {
-    fn parse_command(
-        &self,
-        word: &str,
-        argv: &[String],
-        _stdin_piped: bool,
-    ) -> Option<Result<dekopon_shell::CommandProposal, dekopon_shell::CommandRun>> {
-        assert_eq!(word, "gh");
-        assert_eq!(argv, ["pr", "checks", "-R", "owner/repo", "42"]);
-        Some(Err(dekopon_shell::CommandRun::Rendered {
-            stdout: "check table must not enter the probe".to_owned(),
-            stderr: String::new(),
-            status: self.0,
-        }))
-    }
-}
-
 impl dekopon_shell::CapabilityInvoker for ChecksStatus {
     fn granted(&self) -> Vec<String> {
         Vec::new()
@@ -267,40 +250,21 @@ impl dekopon_shell::CapabilityInvoker for ChecksStatus {
         &self,
         call: dekopon_shell::RunCall,
         streams: dekopon_shell::Streams,
-        tree: &dekopon_process::TreeContext,
+        _tree: &dekopon_process::TreeContext,
     ) -> dekopon_shell::RunResult {
+        assert_eq!(call.word, "gh");
         let argv = call
             .argv
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-            Some(Ok(proposal)) => {
-                let capability = proposal.capability.clone();
-                let input = proposal.input.clone();
-                let secret_use = proposal.secret_use.clone();
-                if !self.is_granted(&capability) {
-                    return dekopon_shell::render_command(
-                        streams,
-                        "",
-                        format!(
-                            "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                            call.word, capability
-                        ),
-                        127,
-                    );
-                }
-                let result = self.invoke(proposal, streams, tree);
-                dekopon_shell::RunResult::Invoked {
-                    capability,
-                    input,
-                    secret_use,
-                    result,
-                }
-            }
-            Some(Err(rendered)) => dekopon_shell::render_run(call, Some(rendered), streams),
-            None => dekopon_shell::render_run(call, None, streams),
-        }
+        assert_eq!(argv, ["pr", "checks", "-R", "owner/repo", "42"]);
+        let stderr = if self.0 == 2 {
+            "checks unavailable"
+        } else {
+            ""
+        };
+        dekopon_shell::render_command(streams, "check table", stderr.to_owned(), self.0)
     }
 
     fn invoke(
@@ -315,61 +279,68 @@ impl dekopon_shell::CapabilityInvoker for ChecksStatus {
 
 #[test]
 fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
-    let script = "gh pr checks -R owner/repo 42 > /dev/null; s=$?; case $s in 0) echo pass; exit 0;; 1) echo fail; exit 0;; 8) exit 1;; *) exit $s;; esac";
-    let limits = &dekopon_shell::Interpreter::new(
+    let shell = &dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     );
-    for (status, word) in [(0, "pass"), (1, "fail")] {
-        let probe = Probe::baseline(script.to_owned(), &ChecksStatus(8), limits).expect("wait");
-        assert_eq!(
-            probe.tick(&ChecksStatus(status), limits),
-            Verdict::Fire {
-                output: word.to_owned()
-            }
-        );
-    }
-    let probe = Probe::baseline(script.to_owned(), &ChecksStatus(8), limits).expect("wait");
-    assert_eq!(
-        probe.tick(&ChecksStatus(8), limits),
-        Verdict::Wait {
-            output: String::new()
-        }
+    let baseline =
+        |status| Probe::baseline(PR_CHECKS_SCRIPT.to_owned(), &ChecksStatus(status), shell);
+    assert!(
+        matches!(baseline(2), Err(WakeRefusal::Broken { exit: 2, output }) if output.contains("checks unavailable"))
     );
-    let directory = temporary();
-    let store = wake_store(directory.path());
-    let now = SystemTime::now();
-    store
-        .register(
-            anchor(),
-            "check the PR".to_owned(),
-            now,
-            Schedule::Watch {
-                probe,
-                every: Duration::from_secs(60),
-                until: Duration::from_secs(600),
-            },
-        )
-        .expect("registered");
-    let due = now + Duration::from_secs(61);
-    let tick = store
-        .take_due(due)
-        .expect("readable")
-        .ticks
-        .pop()
-        .expect("due");
-    let verdict = tick.run(&ChecksStatus(2), limits);
-    assert!(matches!(&verdict, Verdict::Failed { exit, .. } if exit.get() == 2));
-    let Resolved::Fired(fired) = tick.resolve(&store, verdict, due).expect("resolved") else {
-        panic!("a failed check must retire the watch")
-    };
-    let inbound = fired.fired.into_inbound();
-    assert!(inbound.text.contains("stopped because its probe exited 2"));
-    assert!(matches!(&inbound.message_id, MessageId::Wake { notice, .. }
-        if notice.starts_with("check the PR") && !notice.ends_with("\n\npass") && !notice.ends_with("\n\nfail")));
-    assert!(!inbound.text.contains("[gateway: the probe printed:]\npass"));
-    assert!(!inbound.text.contains("[gateway: the probe printed:]\nfail"));
-    assert!(store.list(anchor().subject(), due).is_empty());
+
+    for (status, seconds, reason, output) in [
+        (0, 120, "fired", "pass"),
+        (1, 120, "fired", "fail"),
+        (
+            2,
+            120,
+            "stopped because its probe exited 2",
+            "checks unavailable",
+        ),
+        (8, 600, "gave up waiting", ""),
+    ] {
+        let directory = temporary();
+        let store = wake_store(directory.path());
+        let now = SystemTime::now();
+        store
+            .register(
+                anchor(),
+                "check the PR".to_owned(),
+                now,
+                Schedule::Watch {
+                    probe: baseline(8).expect("pending registers"),
+                    every: Duration::from_secs(60),
+                    until: Duration::from_secs(600),
+                },
+            )
+            .expect("registered");
+        let check = |status, seconds| {
+            let due = now + Duration::from_secs(seconds);
+            let tick = store
+                .take_due(due)
+                .expect("readable")
+                .ticks
+                .pop()
+                .expect("due");
+            let verdict = tick.run(&ChecksStatus(status), shell);
+            tick.resolve(&store, verdict, due).expect("resolved")
+        };
+        assert!(matches!(check(8, 60), Resolved::Rearmed));
+        let Resolved::Fired(fired) = check(status, seconds) else {
+            panic!("status {status} must retire the watch")
+        };
+        let inbound = fired.fired.into_inbound();
+        assert_eq!(
+            inbound.text,
+            format!(
+                "[gateway: wake 1 {reason}. Your note from when it was scheduled:]\ncheck the PR\n[gateway: the probe printed:]\n{output}"
+            )
+        );
+        assert!(matches!(&inbound.message_id, MessageId::Wake { notice, .. }
+            if notice == &format!("check the PR\n\n{output}")));
+        assert!(store.list(anchor().subject(), now).is_empty());
+    }
 }
 
 #[test]
@@ -586,6 +557,139 @@ fn a_pending_watch_restarts_with_its_probe_and_original_chat_anchor() {
     assert!(inbound.text.contains("pass"));
 }
 
+async fn run_next_tick(runner: &SessionRunner) -> Option<crate::wake::Delivery> {
+    let store = runner.wakes.as_ref().expect("wakes enabled");
+    let now = store.next_at().expect("registered");
+    let tick = store
+        .take_due(now)
+        .expect("readable")
+        .ticks
+        .pop()
+        .expect("the watch is due");
+    let (store, broker) = (Arc::clone(store), runner.broker.clone());
+    let runtime = tokio::runtime::Handle::current();
+    delivered(
+        tokio::task::spawn_blocking(move || {
+            run_tick(
+                tick,
+                &store,
+                &broker,
+                &runtime,
+                Some(dekopon_shell::Interpreter::new(
+                    dekopon_process::Limits::default(),
+                    dekopon_test_support::shell_threads(),
+                )),
+                None,
+            )
+        })
+        .await
+        .expect("tick joined"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_pr_checks_resume_the_dm_with_the_request_and_promised_follow_up() {
+    let directory = temporary();
+    let listing = || ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new());
+    let checks = |status| {
+        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+            stdout: "check table".into(),
+            stderr: String::new(),
+            status,
+        })
+    };
+    let (broker, mut observed) = host_stub_broker(
+        directory.path(),
+        vec![
+            listing(),
+            listing(),
+            checks(8),
+            listing(),
+            checks(1),
+            listing(),
+        ],
+    )
+    .await;
+    let request = "Fix the build on PR 42.";
+    let promise = "Pushed a fix. I'll report back when the checks finish.";
+    let models = ModelScript::new([
+        wake_call(&json!({
+            "action": "watch",
+            "note": "Report checks on PR 42",
+            "script": PR_CHECKS_SCRIPT,
+            "everySeconds": 60,
+            "forSeconds": 3600,
+        })),
+        answer(promise),
+        answer("Checks failed."),
+    ]);
+    let store = wake_store(directory.path());
+    let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+    let driver = Arc::new(RecordingDriver::default());
+    let route = persistent_route(model_config(), window());
+    let dm = slack_message(request);
+    let target = dm.reply.clone();
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        dm,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    {
+        let tools = models.tools.lock();
+        let wake = tools[0]
+            .iter()
+            .find(|tool| tool.name == WAKE_TOOL_NAME)
+            .expect("wake offered");
+        for instruction in [
+            "After pushing a PR change, use `watch`",
+            PR_CHECKS_SCRIPT,
+            "Once registered, say you'll return",
+            "the channel's permissions. Say if they prevent another fix",
+        ] {
+            assert!(wake.description.contains(instruction), "{instruction}");
+        }
+    }
+    assert!(tool_message(&models, 1).starts_with("Watching."));
+    assert_eq!(driver.replies(), [promise]);
+    let delivery = run_next_tick(&runner).await.expect("failure fires");
+    let inbound = delivery.fired.into_inbound();
+    assert_eq!(inbound.reply, target);
+    crate::session::run_session_resolving(
+        runner,
+        route,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    let prompt = models.prompt(2);
+    let [.., (user, original), (assistant, reply), (wake, result)] = prompt.as_slice() else {
+        panic!("missing DM history: {prompt:?}");
+    };
+    assert_eq!(user, "user");
+    assert!(original.ends_with(request), "{original}");
+    assert_eq!(assistant, "assistant");
+    assert_eq!(reply, promise);
+    assert_eq!(wake, "user");
+    assert!(
+        result.ends_with("Report checks on PR 42\n[gateway: the probe printed:]\nfail"),
+        "{result}"
+    );
+    assert_eq!(driver.replies(), [promise, "Checks failed."]);
+    assert_eq!(
+        triggers(&mut observed),
+        [
+            Trigger::Message,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Wake
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_carries_prev_between_read_only_ticks_and_fires_once() {
     let directory = temporary();
@@ -629,42 +733,12 @@ echo "after $PREV""#;
     let receipt = tool_message(&models, 1);
     assert!(receipt.contains("last output:\none"), "{receipt}");
 
-    let mut now = SystemTime::now();
-    let mut fired = Vec::new();
-    for _ in 0..2 {
-        now += Duration::from_secs(61);
-        let tick = store
-            .take_due(now)
-            .expect("readable")
-            .ticks
-            .pop()
-            .expect("the watch is due");
-        let (store, broker) = (Arc::clone(&store), runner.broker.clone());
-        let runtime = tokio::runtime::Handle::current();
-        fired.extend(delivered(
-            tokio::task::spawn_blocking(move || {
-                run_tick(
-                    tick,
-                    &store,
-                    &broker,
-                    &runtime,
-                    Some(dekopon_shell::Interpreter::new(
-                        dekopon_process::Limits::default(),
-                        dekopon_test_support::shell_threads(),
-                    )),
-                    None,
-                )
-            })
-            .await
-            .expect("tick joined"),
-        ));
-    }
-
-    assert_eq!(fired.len(), 1, "the first tick waits and the second fires");
-    let text = fired.pop().expect("fired").fired.into_inbound().text;
+    assert!(run_next_tick(&runner).await.is_none());
+    let delivery = run_next_tick(&runner).await.expect("the second tick fires");
+    let text = delivery.fired.into_inbound().text;
     assert!(text.contains("tell them it is green"), "{text}");
     assert!(text.contains("after two"), "{text}");
-    assert!(store.list(anchor().subject(), now).is_empty());
+    assert!(store.list(anchor().subject(), SystemTime::now()).is_empty());
     assert_eq!(
         triggers(&mut observed),
         [
