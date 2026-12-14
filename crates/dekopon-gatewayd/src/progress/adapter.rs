@@ -46,6 +46,7 @@ struct Switch {
 }
 
 pub(crate) struct ProgressAdapter {
+    tracking: crate::message_status::Tracking,
     transport: String,
     events: mpsc::Sender<QueuedEvent>,
     text: watch::Sender<StreamedText>,
@@ -58,12 +59,14 @@ pub(crate) struct ProgressAdapter {
 
 impl ProgressAdapter {
     pub(crate) fn new(
+        tracking: crate::message_status::Tracking,
         transport: String,
         events: mpsc::Sender<QueuedEvent>,
         text: watch::Sender<StreamedText>,
         counters: Arc<ProgressCounters>,
     ) -> Self {
         Self {
+            tracking,
             transport,
             events,
             text,
@@ -158,6 +161,7 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
+        self.tracking.progress(&event);
         if matches!(
             event,
             ProgressEvent::Note { .. }

@@ -157,6 +157,7 @@ impl ChatTransport for FauxlackTransport {
                     native_group: None,
                     constituents: Vec::new(),
                     folded: Vec::new(),
+                    tracking: Default::default(),
                 })));
             }
         })

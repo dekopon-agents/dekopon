@@ -148,6 +148,7 @@ pub(crate) struct SlackTransport {
     socket: Option<Socket>,
     identity: TransportIdentity,
     team_id: Option<String>,
+    workspace: Option<String>,
     seen: SeenIds,
     receipts: Tracked<Receipt>,
     channel_kinds: Tracked<SlackChannelKind>,
@@ -194,6 +195,7 @@ impl SlackTransport {
             socket: None,
             identity: TransportIdentity::default(),
             team_id: None,
+            workspace: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
             receipts: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
@@ -217,7 +219,7 @@ impl SlackTransport {
         self
     }
 
-    async fn auth_test(&self) -> Result<(String, String), TransportError> {
+    async fn auth_test(&mut self) -> Result<(String, String), TransportError> {
         let body = post_form(
             &self.http,
             &format!("{}/api/auth.test", self.endpoint),
@@ -226,6 +228,15 @@ impl SlackTransport {
         .await?;
         let user_id = body["user_id"].as_str().ok_or(TransportError::Response)?;
         let team_id = body["team_id"].as_str().ok_or(TransportError::Response)?;
+        self.workspace = body["url"]
+            .as_str()
+            .and_then(|url| match reqwest::Url::parse(url) {
+                Ok(url) => url.host_str().map(str::to_owned),
+                Err(error) => {
+                    tracing::warn!(%error, "slack.workspace_url.invalid");
+                    None
+                }
+            });
         Ok((user_id.to_owned(), team_id.to_owned()))
     }
 
@@ -745,6 +756,19 @@ impl SlackTransport {
         ) else {
             return Ok(None);
         };
+        let delivery_key = format!("{team}:{channel}:{ts}");
+        if self.seen.contains(&delivery_key) {
+            return Ok(None);
+        }
+        let tracking = match (&self.generation, &self.workspace) {
+            (Some(generation), Some(workspace))
+                if canonical_timestamp(ts)
+                    && matches!(event["type"].as_str(), Some("message" | "app_mention")) =>
+            {
+                generation.messages().receive(workspace, channel, ts)
+            }
+            _ => Default::default(),
+        };
         if !matches!(event["type"].as_str(), Some("message" | "app_mention"))
             || !event["bot_id"].is_null()
             || self.identity.user_id.as_deref() == Some(user)
@@ -767,10 +791,6 @@ impl SlackTransport {
         // the authoritative app_mention event arrives.
         let explicitly_addressed = event["type"].as_str() == Some("app_mention")
             || self.identity.is_addressed(&bound_inbound(top_text));
-        let delivery_key = format!("{team}:{channel}:{ts}");
-        if self.seen.contains(&delivery_key) {
-            return Ok(None);
-        }
         let mention_ts = explicitly_addressed.then_some(ts);
         let Some(posted_in) = self
             .channel_kind(team, channel, event, received, mention_ts)
@@ -937,6 +957,7 @@ impl SlackTransport {
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking,
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
         }))
@@ -1026,6 +1047,7 @@ impl SlackTransport {
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking: Default::default(),
             asset_overflow: file_count > MAX_ATTACHMENTS,
             input_refusal: None,
         }))
@@ -4448,6 +4470,7 @@ mod driver_tests {
             conversation_id: CONVERSATION.to_owned(),
         };
         ProgressInputs {
+            tracking: Default::default(),
             driver: Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
             target: Some(target),
             reply: ReplyTarget::Slack {

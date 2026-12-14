@@ -623,6 +623,7 @@ fn parse_delivery(
                     native_group: None,
                     constituents: Vec::new(),
                     folded: Vec::new(),
+                    tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: refusal,
                 });
@@ -1855,6 +1856,7 @@ mod tests {
             ..ResolvedLiveness::default()
         });
         ProgressInputs {
+            tracking: Default::default(),
             driver: Arc::new(driver(endpoint)),
             target: message.liveness,
             reply: message.reply,

@@ -280,6 +280,7 @@ impl SlackTransport {
                 native_group: None,
                 constituents: Vec::new(),
                 folded: Vec::new(),
+                tracking: Default::default(),
             })));
         Ok(())
     }

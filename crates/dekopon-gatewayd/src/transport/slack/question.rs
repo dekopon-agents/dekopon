@@ -328,6 +328,7 @@ impl SlackReplier {
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking: Default::default(),
         };
         Some(Resolution {
             edit,

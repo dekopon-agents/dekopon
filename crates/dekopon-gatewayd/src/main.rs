@@ -51,22 +51,14 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
-    if cli.log.log_file.is_some() {
-        match &cli.command {
-            None => {}
-            Some(cli::Command::Auth(_) | cli::Command::Check(_) | cli::Command::ControlOpenapi) => {
-                eprintln!("dekopon-gatewayd: --log-file is accepted only when serving");
-                return ExitCode::from(2);
-            }
-        }
+    if cli.log.log_file.is_some() && cli.command.is_some() {
+        eprintln!("dekopon-gatewayd: --log-file is accepted only when serving");
+        return ExitCode::from(2);
     }
     if let Some(env_file) = &cli.env_file {
-        match &cli.command {
-            None => {}
-            Some(cli::Command::Auth(_) | cli::Command::Check(_) | cli::Command::ControlOpenapi) => {
-                eprintln!("dekopon-gatewayd: --env-file is accepted only when serving");
-                return ExitCode::from(2);
-            }
+        if cli.command.is_some() {
+            eprintln!("dekopon-gatewayd: --env-file is accepted only when serving");
+            return ExitCode::from(2);
         }
         let error = dekopon_core::env_file::reexec(env_file, dekopon_gatewayd::current_uid());
         eprintln!("dekopon-gatewayd: {}", error_chain(&error));
@@ -77,6 +69,30 @@ fn main() -> ExitCode {
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
     match &cli.command {
+        Some(cli::Command::MessageStatus { link, pid }) => {
+            return match bounded_runtime(
+                builder,
+                BLOCKING_EXIT_TIMEOUT,
+                dekopon_gatewayd::message_status(link, *pid),
+            ) {
+                Ok(Ok(status)) => {
+                    use std::io::Write as _;
+                    if let Err(error) = writeln!(io::stdout().lock(), "{status}") {
+                        eprintln!("dekopon-gatewayd: could not write the message status: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(Err(error)) => {
+                    eprintln!("dekopon-gatewayd: {}", error_chain(&error));
+                    ExitCode::FAILURE
+                }
+                Err(error) => {
+                    eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(cli::Command::ControlOpenapi) => {
             use std::io::Write as _;
             let mut stdout = io::stdout().lock();
@@ -342,6 +358,7 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::MessageStatus(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. }
         | GatewaydError::ReloadTask(_) => error_chain(problem),
