@@ -150,7 +150,7 @@ How the owner shapes names, config keys, grammars and policy. Bring a design alr
   bump affected published contracts. Rebuild generated Wasm with pinned build scripts;
   regenerate Cargo locks with Cargo, never hand-edit them.
 - When `Cargo.lock` changes, update `.cargo/wasmtime-optimization.lock` too, or the release build fails:
-  `mkdir -p target && cp Cargo.lock target/stock.lock && cp .cargo/wasmtime-optimization.lock Cargo.lock && cargo --config .cargo/wasmtime-optimization.toml update --workspace && cp Cargo.lock .cargo/wasmtime-optimization.lock; cp target/stock.lock Cargo.lock`
+  `(b=$(mktemp) && cp Cargo.lock "$b" && trap 'cp "$b" Cargo.lock && rm "$b" || exit 1' EXIT && trap 'exit 130' HUP INT TERM && cp .cargo/wasmtime-optimization.lock Cargo.lock && cargo --config .cargo/wasmtime-optimization.toml update --workspace && cp Cargo.lock .cargo/wasmtime-optimization.lock)`
 - Start with `git diff --check`, then the applicable [validation](docs/development.md#validation).
   Use `--locked`; root Cargo commands do not cover separate provider workspaces.
   Markdown-only work runs the word-budget step of the `docs` job in `.github/workflows/ci.yml`, not Rust builds.
