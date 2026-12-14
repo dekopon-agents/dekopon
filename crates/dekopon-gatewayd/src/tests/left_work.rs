@@ -559,6 +559,66 @@ async fn stop_ends_a_job_the_turn_waited_on_only_when_the_same_conversation_star
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_full_list_of_jobs_never_gives_one_persons_job_to_another() {
+    let room = Room::open_for(ALL, &["ann", "ben"]).await;
+    let letters = || (b'a'..=b'z').chain(b'0'..=b'9').map(char::from);
+    let others: Vec<String> = letters()
+        .flat_map(|first| letters().map(move |second| format!("{first}{second}")))
+        .filter(|job| job != "a1")
+        .take(1024)
+        .collect();
+    let fill = format!("for job in {}; do farm start $job; done", others.join(" "));
+    let runner = room.runner([
+        script_call("farm start a1"),
+        answer("a1 runs"),
+        script_call(&fill),
+        answer("they run"),
+        script_call("farm start a1; sleep 3600"),
+        script_call("farm wait a1"),
+    ]);
+    Room::finish_turn(&runner, from("a", "start")).await;
+    let mut roomy = job_route(LONG, LONG);
+    roomy.limits.max_capability_calls = 1024;
+    run_session(
+        Arc::clone(&runner),
+        roomy,
+        from("a", "fill"),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let starts = |farm: &Farm| farm.starts.load(Ordering::SeqCst);
+    assert_eq!(starts(&room.farm), 1 + others.len());
+
+    let driver = room
+        .stop_turn(&runner, from("b", "start"), |farm| {
+            starts(farm) == 2 + others.len()
+        })
+        .await;
+    room.settle(&runner).await;
+    assert!(stopped(&driver), "{:?}", driver.rendered());
+    assert!(room.farm.runs("a1"), "another person's Stop ended the job");
+    room.assert_no_cancel_sent();
+    let refused = room.events("gateway_left_work_not_remembered");
+    let [refused] = refused.as_slice() else {
+        panic!("one job too many: {refused:?}");
+    };
+    assert_eq!(refused.field("capability"), Some("farm.cancel"));
+
+    room.stop_turn(&runner, from("a", "wait"), |farm| {
+        !farm.waits.lock().is_empty()
+    })
+    .await;
+    room.settle(&runner).await;
+    assert_eq!(
+        room.farm.cancels(),
+        ["a1"],
+        "its owner's Stop still ends it"
+    );
+    assert!(!room.farm.runs("a1"));
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ungranted_cancel_still_stops_the_turn_and_traces_the_refusal() {
     let room = Room::open(&["farm.start", "farm.wait"]).await;
     let runner = room.runner([script_call("farm start a1; sleep 3600")]);

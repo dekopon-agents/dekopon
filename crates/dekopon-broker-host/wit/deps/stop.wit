@@ -19,7 +19,7 @@ interface work {
     /// pair is about the same work. Stop makes that call as the same person and agent, so it needs
     /// the grant it always needs, and it may arrive after the work has ended by itself.
     ///
-    /// Work belongs to whoever started it first until it is declared ended, and only their Stop
+    /// Work belongs to whoever started it first until they declare it ended, and only their Stop
     /// ends it. Give each piece of work a name of its own and never use one again: the gateway
     /// cannot tell a second use from the first.
     ///

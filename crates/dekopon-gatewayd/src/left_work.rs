@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, future::poll_fn, sync::Arc};
+use std::{future::poll_fn, sync::Arc};
 
 use dekopon_agent::IdSequence;
 use dekopon_broker_protocol::{
@@ -52,17 +52,24 @@ struct Work {
     input: Value,
 }
 
+enum Phase {
+    Running,
+    Cancelling(InvocationId),
+    // Over, but the cancel still on its way would end whatever took the name next.
+    Ended(InvocationId),
+}
+
 struct Held {
     work: Work,
     owner: Owner,
-    ending: Option<InvocationId>,
+    phase: Phase,
 }
 
 // Outlives the turns. Work has the one owner who started it until it is over, even while a cancel
 // is running, so nobody else's Stop can reach it by naming it again.
 #[derive(Default)]
 pub(crate) struct LeftWork {
-    held: Mutex<VecDeque<Held>>,
+    held: Mutex<Vec<Held>>,
     cancels: Mutex<JoinSet<()>>,
 }
 
@@ -72,23 +79,24 @@ impl LeftWork {
         if let Some(known) = held.iter_mut().find(|known| known.work == *work) {
             let own = known.owner == *owner;
             if own {
-                known.ending = None;
+                known.phase = Phase::Running;
             }
             return own;
         }
-        if held.len() >= MAX_HELD
-            && let Some(oldest) = held.pop_front()
-        {
+        // Outside work has no deadline, so however old an entry is, its job may still be running.
+        if held.len() >= MAX_HELD {
             tracing::warn!(
-                event = "gateway_left_work_forgotten",
-                capability = %oldest.work.capability,
-                "gateway.left_work.forgotten"
+                event = "gateway_left_work_not_remembered",
+                capability = %work.capability,
+                held = held.len(),
+                "gateway.left_work.not_remembered"
             );
+            return false;
         }
-        held.push_back(Held {
+        held.push(Held {
             work: work.clone(),
             owner: owner.clone(),
-            ending: None,
+            phase: Phase::Running,
         });
         true
     }
@@ -100,37 +108,58 @@ impl LeftWork {
             .any(|known| known.work == *work && known.owner == *owner)
     }
 
-    fn over(&self, work: &Work) {
-        self.held
-            .lock()
-            .retain(|known| known.work != *work || known.ending.is_some());
+    fn over(&self, work: &Work, owner: &Owner) {
+        self.held.lock().retain_mut(|known| {
+            if known.work != *work || known.owner != *owner {
+                return true;
+            }
+            match &known.phase {
+                Phase::Running => false,
+                Phase::Cancelling(by) => {
+                    known.phase = Phase::Ended(by.clone());
+                    true
+                }
+                Phase::Ended(_) => true,
+            }
+        });
     }
 
     fn begin_cancel(&self, work: &Work, owner: &Owner, by: &InvocationId) -> bool {
         let mut held = self.held.lock();
         let Some(known) = held
             .iter_mut()
-            .find(|known| known.work == *work && known.owner == *owner && known.ending.is_none())
+            .find(|known| known.work == *work && known.owner == *owner)
         else {
             return false;
         };
-        known.ending = Some(by.clone());
-        true
+        match known.phase {
+            Phase::Running => {
+                known.phase = Phase::Cancelling(by.clone());
+                true
+            }
+            Phase::Cancelling(_) | Phase::Ended(_) => false,
+        }
     }
 
     // A cancel answers only for the start it was sent to end; a newer start cleared its mark.
     fn cancelled(&self, by: &InvocationId) {
-        self.held
-            .lock()
-            .retain(|known| known.ending.as_ref() != Some(by));
+        self.held.lock().retain(|known| match &known.phase {
+            Phase::Cancelling(id) | Phase::Ended(id) => id != by,
+            Phase::Running => true,
+        });
     }
 
     fn cancel_failed(&self, by: &InvocationId) {
-        for known in self.held.lock().iter_mut() {
-            if known.ending.as_ref() == Some(by) {
-                known.ending = None;
+        self.held.lock().retain_mut(|known| match &known.phase {
+            Phase::Cancelling(id) => {
+                if id == by {
+                    known.phase = Phase::Running;
+                }
+                true
             }
-        }
+            Phase::Ended(id) => id != by,
+            Phase::Running => true,
+        });
     }
 
     pub(crate) async fn drain(&self) {
@@ -212,7 +241,7 @@ impl WorkScope {
             WorkPhase::Started => self.left.start(&work, &owner),
             WorkPhase::Waiting => self.left.is_held_by(&work, &owner),
             WorkPhase::Ended => {
-                self.left.over(&work);
+                self.left.over(&work, &owner);
                 false
             }
         };
@@ -240,7 +269,7 @@ impl WorkScope {
                 State::Running(endings) => {
                     endings.retain(|known| known.work != ending.work);
                     if endings.len() >= MAX_HELD {
-                        endings.remove(0);
+                        endings.retain(|known| self.left.is_held_by(&known.work, &known.owner));
                     }
                     endings.push(ending);
                     return;
@@ -537,8 +566,6 @@ mod tests {
         assert!(refused(&anns));
         assert!(left.begin_cancel(&work, &bens, &first));
         assert!(refused(&anns));
-        left.over(&work);
-        assert!(refused(&anns), "the cancel has not answered");
         assert!(!left.begin_cancel(&work, &bens, &second), "one is enough");
         left.cancel_failed(&first);
         assert!(refused(&anns));
@@ -553,8 +580,40 @@ mod tests {
         left.cancelled(&last);
         assert!(!left.is_held_by(&work, &bens));
         assert!(left.start(&work, &anns));
-        left.over(&work);
+        left.over(&work, &anns);
         assert!(left.start(&work, &bens));
+
+        for answer in [LeftWork::cancelled, LeftWork::cancel_failed] {
+            let by = ids.next_invocation();
+            assert!(left.begin_cancel(&work, &bens, &by));
+            left.over(&work, &bens);
+            assert!(refused(&anns), "the cancel has not answered");
+            answer(&left, &by);
+            assert!(left.held.lock().is_empty(), "its owner said it is over");
+            assert!(left.start(&work, &bens));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_declares_work_ended() {
+        let left = Arc::default();
+        let (ann, ben) = (claim("16030000001"), claim("16030000002"));
+        let (anns, bens) = (scope(&left, &ann), scope(&left, &ben));
+        let declared = |phase| Declared {
+            phase,
+            ..started(1)
+        };
+        anns.declare(&ann, declared(WorkPhase::Started));
+        bens.declare(&ben, declared(WorkPhase::Ended));
+        bens.declare(&ben, declared(WorkPhase::Started));
+        assert_eq!(attached(&bens), 0, "the work is still another person's");
+        let later = scope(&left, &ann);
+        later.declare(&ann, declared(WorkPhase::Waiting));
+        assert_eq!(attached(&later), 1);
+
+        anns.declare(&ann, declared(WorkPhase::Ended));
+        bens.declare(&ben, declared(WorkPhase::Started));
+        assert_eq!(attached(&bens), 1);
     }
 
     #[test]
@@ -585,18 +644,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_ledger_keeps_the_newest_work() {
-        let left = Arc::default();
+    async fn a_full_ledger_takes_new_work_only_once_some_is_over() {
+        let left: Arc<LeftWork> = Arc::default();
         let owner = claim("16030000001");
         let turn = scope(&left, &owner);
-        for job in 0..=MAX_HELD {
+        let ended = |job| Declared {
+            phase: WorkPhase::Ended,
+            ..started(job)
+        };
+        let remembers = |job| {
             turn.declare(&owner, started(job));
-            turn.declare(&owner, started(job));
-        }
-        assert_eq!(attached(&turn), MAX_HELD);
-        let held = left.held.lock();
-        assert_eq!(held.len(), MAX_HELD);
-        assert_eq!(held[0].work.input, json!({"job": 1}));
-        assert_eq!(held[MAX_HELD - 1].work.input, json!({"job": MAX_HELD}));
+            let held = left.held.lock();
+            assert_eq!(held[0].work.input, json!({"job": 0}), "the oldest stays");
+            held.iter()
+                .any(|known| known.work.input == json!({"job": job}))
+        };
+        assert!((0..MAX_HELD).all(remembers));
+        assert!(!remembers(MAX_HELD));
+        assert!(remembers(1), "its owner starts it again");
+
+        turn.declare(&owner, ended(1));
+        assert!(remembers(MAX_HELD), "the owner declared one ended");
+
+        let Declared {
+            capability, input, ..
+        } = started(2);
+        let work = Work { capability, input };
+        let owns = Owner::of(&owner).unwrap();
+        let ids = IdSequence::for_session();
+        let (failing, landing) = (ids.next_invocation(), ids.next_invocation());
+        assert!(left.begin_cancel(&work, &owns, &failing));
+        assert!(!remembers(MAX_HELD + 1), "the cancel has not answered");
+        left.cancel_failed(&failing);
+        assert!(!remembers(MAX_HELD + 1), "the job may still run");
+        assert!(left.begin_cancel(&work, &owns, &landing));
+        left.cancelled(&landing);
+        assert!(remembers(MAX_HELD + 1), "a cancel succeeded");
+
+        let state = turn.state.lock();
+        let State::Running(endings) = &*state else {
+            panic!("the turn runs");
+        };
+        assert_eq!(endings.len(), MAX_HELD);
+        assert!(
+            endings
+                .iter()
+                .any(|known| known.work.input == json!({"job": 0})),
+            "the turn's Stop still reaches its oldest job"
+        );
     }
 }
