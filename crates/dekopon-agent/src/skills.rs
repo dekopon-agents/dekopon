@@ -4,7 +4,7 @@ use dekopon_config::Skill;
 use dekopon_model::model::{ModelMessage, ModelTool, ModelToolCall};
 use serde_json::{Value, json};
 
-use crate::prompt::{PromptError, reject_tool_call};
+use crate::prompt::PromptError;
 
 pub const SKILL_TOOL_NAME: &str = "read_skill";
 
@@ -58,13 +58,7 @@ pub(crate) fn read_skill_into(
     call: &ModelToolCall,
     model_turn: u32,
 ) -> Result<crate::memory::Outcome, PromptError> {
-    let (name, resource) = match skill_arguments(&call.function.name, &call.function.arguments) {
-        Ok(arguments) => arguments,
-        Err(error) => {
-            reject_tool_call(model_turn, call.id.as_str(), error.telemetry_kind(), false);
-            return Err(error);
-        }
-    };
+    let (name, resource) = skill_arguments(&call.function.name, &call.function.arguments)?;
     // Never copy the model-chosen skill name into telemetry, since it is untrusted text an operator
     // may read.
     let Some(skill) = skills.iter().find(|skill| skill.name().as_str() == name) else {

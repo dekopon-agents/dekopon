@@ -235,14 +235,23 @@ fn strict_wake_calls_run_or_return_actionable_feedback() {
     first
         .tool_calls
         .extend(wake_call("parallel", r#"{"action":"watch"}"#).tool_calls);
-    let model = ScriptedModel::new([first, wake_call("retry", r#"{"action":"cancel"}"#)]);
+    let model = ScriptedModel::new([
+        first,
+        wake_call("retry", r#"{"action":"cancel"}"#),
+        wake_call("last", r#"{"action":"schedule"}"#),
+    ]);
     let (result, records) = run_wake_session(&model, &registrar);
     assert!(matches!(result, Err(PromptError::InvalidWake { source, .. }) if source.is_data()));
-    assert_eq!(model.tool_messages().len(), 2);
+    assert_eq!(super::last_tool_results(&model).len(), 3);
     assert!(registrar.list().is_empty());
     assert_eq!(
         wake_rejections(&records),
-        [("first", "true"), ("parallel", "true"), ("retry", "false")],
+        [
+            ("first", "true"),
+            ("parallel", "true"),
+            ("retry", "true"),
+            ("last", "false")
+        ],
     );
 }
 

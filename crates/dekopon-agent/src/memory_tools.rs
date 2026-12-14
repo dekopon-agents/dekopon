@@ -213,12 +213,15 @@ pub enum Dispatched {
     Refused,
 }
 
-fn refuse_record_id(messages: &mut Vec<ModelMessage>, call: &ModelToolCall) -> Dispatched {
-    messages.push(ModelMessage::tool(
-        call.id.clone(),
-        MemoryRefusal::RecordNumberRequired.to_string(),
-    ));
-    Dispatched::Refused
+fn record_number(tool: &str, argument: Option<RecordArgument>) -> Result<Option<u64>, PromptError> {
+    match argument {
+        Some(RecordArgument::Number(id)) => Ok(Some(id)),
+        Some(RecordArgument::Text(_id)) => Err(PromptError::InvalidArguments {
+            tool: tool.to_owned(),
+            source: serde_json::Error::custom(MemoryRefusal::RecordNumberRequired),
+        }),
+        None => Ok(None),
+    }
 }
 
 pub fn dispatch(
@@ -235,11 +238,7 @@ pub fn dispatch(
                         tool: name.to_owned(),
                         source,
                     })?;
-                let record = match args.record_id {
-                    Some(RecordArgument::Number(id)) => Some(id),
-                    Some(RecordArgument::Text(_id)) => return Ok(refuse_record_id(messages, call)),
-                    None => None,
-                };
+                let record = record_number(name, args.record_id)?;
                 let target = Target::parse(memory.attachment_targets(), record, args.asset)
                     .and_then(|target| target.ok_or(TargetError::ExactlyOne))
                     .map_err(|source| PromptError::InvalidArguments {
@@ -260,11 +259,7 @@ pub fn dispatch(
                             source,
                         }
                     })?;
-                let record = match args.record_id {
-                    Some(RecordArgument::Number(id)) => Some(id),
-                    Some(RecordArgument::Text(_id)) => return Ok(refuse_record_id(messages, call)),
-                    None => None,
-                };
+                let record = record_number(name, args.record_id)?;
                 let target = Target::parse(memory.attachment_targets(), record, args.asset)
                     .map_err(|source| PromptError::InvalidArguments {
                         tool: name.to_owned(),
