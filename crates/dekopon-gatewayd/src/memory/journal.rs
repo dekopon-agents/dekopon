@@ -47,7 +47,7 @@ struct MovedThrough {
 
 #[derive(Debug, Error)]
 pub(crate) enum JournalError {
-    #[error("could not read or write the conversation journal")]
+    #[error("could not read or write the conversation journal ({kind})")]
     Io { kind: io::ErrorKind },
     #[error("a conversation journal file did not parse and was discarded")]
     Corrupt,
@@ -65,6 +65,40 @@ impl JournalError {
             Self::Io { .. } => "io",
             Self::Corrupt => "corrupt",
         }
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum AppendError {
+    #[error(transparent)]
+    Lost(#[from] JournalError),
+    #[error("could not sync a written conversation turn")]
+    Sync(#[source] JournalError),
+}
+
+impl From<io::Error> for AppendError {
+    fn from(error: io::Error) -> Self {
+        Self::Lost(error.into())
+    }
+}
+
+impl AppendError {
+    pub(crate) fn report(&self) {
+        let (error, lost) = match self {
+            Self::Lost(error) => (error, true),
+            Self::Sync(error) => (error, false),
+        };
+        let kind = match error {
+            JournalError::Io { kind } => Some(kind),
+            JournalError::Corrupt => None,
+        };
+        tracing::warn!(
+            event = "gateway_journal_append_failed",
+            reason = error.label(),
+            error.kind = kind.map(tracing::field::debug),
+            memory.turn.lost = lost,
+            "gateway.journal.append.failed"
+        );
     }
 }
 
@@ -279,6 +313,8 @@ pub(crate) struct Journal {
     retention: Duration,
     seal_retention: Duration,
     lock: Mutex<()>,
+    #[cfg(test)]
+    fail_next_append: std::sync::atomic::AtomicBool,
     assets: Mutex<Option<std::sync::Weak<Mutex<crate::asset::Retention>>>>,
 }
 
@@ -347,6 +383,8 @@ impl Journal {
             retention,
             seal_retention,
             lock: Mutex::new(()),
+            #[cfg(test)]
+            fail_next_append: Default::default(),
             assets: Mutex::new(None),
         })
     }
@@ -626,22 +664,21 @@ impl Journal {
         &self,
         stem: &str,
         entry: &Entry<'_>,
-    ) -> Result<Option<records::Header>, JournalError> {
+    ) -> Result<Option<records::Header>, AppendError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         let path = self.path(stem);
         let next_record_id = match File::open(&path) {
-            Ok(file) => match walk::tail(&file) {
-                Ok(walk::Tail::Clean) => match walk::window(file, NonZeroUsize::MIN) {
-                    Ok(snapshot) => snapshot
+            Ok(file) => match walk::window(file, NonZeroUsize::MIN) {
+                Ok(snapshot) => {
+                    snapshot.tail.trim(&path)?;
+                    snapshot
                         .records
                         .last()
-                        .map_or(NonZeroU64::MIN, |head| head.header.next_record_id),
-                    Err(JournalError::Corrupt) => reset_file(&path),
-                    Err(error) => return Err(error),
-                },
-                Ok(walk::Tail::Torn) | Err(JournalError::Corrupt) => reset_file(&path),
-                Err(error) => return Err(error),
+                        .map_or(NonZeroU64::MIN, |head| head.header.next_record_id)
+                }
+                Err(JournalError::Corrupt) => reset_file(&path),
+                Err(error) => return Err(error.into()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => NonZeroU64::MIN,
             Err(error) => return Err(error.into()),
@@ -670,16 +707,30 @@ impl Journal {
             .append(true)
             .mode(0o600)
             .open(&path)?;
-        let mut buffered = io::BufWriter::with_capacity(64 * 1024, &mut file);
         let assets_arrived = arrived.len();
         let slots_queued = record.summaries.len()
             + arrived
                 .iter()
                 .map(|asset| asset.summaries.len())
                 .sum::<usize>();
-        let header = records::encode_record(&mut buffered, &record, arrived)?;
-        buffered.flush()?;
-        drop(buffered);
+        let header = records::append_to(&mut file, |file| {
+            let mut buffered = io::BufWriter::with_capacity(64 * 1024, file);
+            let result =
+                records::encode_record(&mut buffered, &record, arrived).and_then(|header| {
+                    #[cfg(test)]
+                    if self.fail_next_append.swap(false, Ordering::Relaxed) {
+                        let bytes = buffered.buffer();
+                        let mut out: &File = buffered.get_ref();
+                        out.write_all(&bytes[..bytes.len() / 2])?;
+                        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+                    }
+                    buffered.flush()?;
+                    Ok(header)
+                });
+            // A drop-time flush could publish a complete header just before rollback.
+            drop(buffered.into_parts());
+            result
+        })?;
         // Ownership transfers before fallible scans can encounter another corrupt journal file.
         if let Some(assets) = self
             .assets
@@ -689,11 +740,14 @@ impl Journal {
         {
             assets.lock().retain_record(header.stored_keys(stem));
         }
-        file.sync_all()?;
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
-        File::open(&self.dir)?.sync_all()?;
+        let sync = || {
+            file.sync_all()?;
+            if let Some(parent) = path.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+            File::open(&self.dir)?.sync_all()
+        };
+        sync().map_err(|error| AppendError::Sync(error.into()))?;
         tracing::info!(
             event = "gateway_memory_published",
             memory.record.id = record.id.0.get(),
@@ -796,6 +850,7 @@ impl Journal {
                 }
                 Err(error) => return Err(error),
             };
+            total = total.saturating_sub(snapshot.tail.trim(path)?);
             for head in snapshot.records {
                 let cost = head
                     .header
@@ -1082,10 +1137,13 @@ fn duration_millis(duration: Duration) -> u64 {
 
 fn sweep_file(path: &Path, horizon: u64) -> Result<records::Rewritten, JournalError> {
     let current = match records::scan_path(path) {
-        Ok(snapshot) => snapshot
-            .records
-            .iter()
-            .all(|head| head.header.at_ms >= horizon),
+        Ok(snapshot) => {
+            snapshot.tail.trim(path)?;
+            snapshot
+                .records
+                .iter()
+                .all(|head| head.header.at_ms >= horizon)
+        }
         Err(JournalError::Io {
             kind: io::ErrorKind::NotFound,
         }) => true,
@@ -1136,6 +1194,10 @@ fn expired(evicted: &[RecordId], reason: Expiry) {
 
 #[cfg(test)]
 impl Journal {
+    pub(crate) fn fail_next_append(&self) {
+        self.fail_next_append.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn hold_io_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.lock.lock()
     }
