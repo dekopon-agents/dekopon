@@ -19,7 +19,9 @@ mod tests;
 
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
-pub(crate) use policy::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded};
+pub(crate) use policy::{
+    Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded, session_status_renewal,
+};
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 
 pub(crate) fn switch(to: &str, from: &str) -> String {

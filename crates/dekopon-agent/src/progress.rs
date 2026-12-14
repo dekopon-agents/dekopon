@@ -5,6 +5,7 @@ use dekopon_model::{ModelText, error::InferenceError};
 use crate::prompt::PromptError;
 
 pub(crate) const STREAMED_TEXT_BOUND_BYTES: usize = 8 * 1024;
+pub const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 
 const MAX_COMMAND_WORD_CHARS: usize = 32;
 const MAX_NOTE_CHARS: usize = 100;
@@ -254,6 +255,10 @@ pub enum CancelSource {
 // Synchronous so a sink never slows the session: an implementation never blocks, awaits or fails.
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
+
+    fn work_started(&self) {}
+
+    fn child_started(&self, _model: &str) {}
 
     fn child_answered(&self, _upstream: &str) {}
 }

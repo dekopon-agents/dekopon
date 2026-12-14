@@ -736,6 +736,10 @@ pub(crate) trait ChatDriver: Send + Sync {
         None
     }
 
+    fn session_status_renewal(&self) -> Option<Duration> {
+        None
+    }
+
     fn status_text(&self) -> Option<&dyn StatusText> {
         None
     }
