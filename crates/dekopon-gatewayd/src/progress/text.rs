@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::{config::TemplateOverrides, session::STOPPED_REPLY};
+use crate::{config::TemplateOverrides, session::STOPPED_REPLY, transport::slack::plan::Plan};
 
 const MAX_WORD_CHARS: usize = 32;
 const WORD_MARKER: char = '…';
@@ -17,27 +17,37 @@ const DEFAULT_NOTE: &str = "{note}…";
 const DEFAULT_NOTE_ETA: &str = "{note} (~{eta_s} s)…";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProgressText(String);
+pub(crate) enum ProgressText {
+    Line(String),
+    Plan { plan: Plan, fallback: String },
+}
+
+impl From<Plan> for ProgressText {
+    fn from(plan: Plan) -> Self {
+        Self::Plan {
+            fallback: plan.fallback(),
+            plan,
+        }
+    }
+}
 
 impl ProgressText {
-    fn new(text: String) -> Self {
-        Self(text)
-    }
-
     pub(super) fn retrying(remaining: Duration) -> Self {
         let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-        Self::new(format!(
+        Self::Line(format!(
             "The model provider is having trouble. Retrying, hang tight. Giving up in {seconds} seconds."
         ))
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        match self {
+            Self::Line(text) | Self::Plan { fallback: text, .. } => text,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(text: &str) -> Self {
-        Self::new(text.to_owned())
+        Self::Line(text.to_owned())
     }
 }
 
@@ -243,7 +253,7 @@ impl Templates {
                 state.elapsed.as_secs()
             ));
         }
-        ProgressText::new(rendered)
+        ProgressText::Line(rendered)
     }
 }
 

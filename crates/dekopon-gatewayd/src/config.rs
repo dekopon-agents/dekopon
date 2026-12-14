@@ -999,6 +999,8 @@ pub(crate) struct MessageTrigger {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
     #[serde(default)]
+    pub(crate) wake_on_thumbs_up: bool,
+    #[serde(default)]
     pub(crate) trigger: Option<MessageTriggerConfig>,
     #[serde(default, rename = "ambient", deserialize_with = "refuse_ambient")]
     _retired_ambient: (),
@@ -1187,6 +1189,7 @@ impl MemoryPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
+    pub(crate) wake_on_thumbs_up: bool,
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
@@ -2956,26 +2959,39 @@ fn resolve_with_service(
                 indicators.insert(kind, Arc::new(resolved));
             }
         }
+        let slack = transport_kinds.get(&route.transport) == Some(&ChatTransportKind::Slack);
+        if route.wake_on_thumbs_up && !slack {
+            problems.push(ConfigProblem::UnsupportedReactionWake { route: index });
+        }
         let trigger = route.trigger.take().and_then(|trigger| {
-            let slack = transports.iter().any(|transport| {
-                matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
-            });
             if !slack
                 || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
                     if kinds.as_slice() == [RouteKind::Channel])
             {
                 problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
-            match regex::RegexBuilder::new(&trigger.pattern).size_limit(256 * 1024).build() {
+            match regex::RegexBuilder::new(&trigger.pattern)
+                .size_limit(256 * 1024)
+                .build()
+            {
                 Ok(pattern) if !trigger.pattern.trim().is_empty() && !pattern.is_match("") => {
-                    Some(MessageTrigger { pattern, instructions: trigger.instructions })
+                    Some(MessageTrigger {
+                        pattern,
+                        instructions: trigger.instructions,
+                    })
                 }
                 Ok(_) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: "pattern must not match empty text".to_owned() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: "pattern must not match empty text".to_owned(),
+                    });
                     None
                 }
                 Err(error) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: error.to_string() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: error.to_string(),
+                    });
                     None
                 }
             }
@@ -3197,6 +3213,7 @@ fn resolve_with_service(
             }
         };
         routes.push(ResolvedRoute {
+            wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
             conversation,
@@ -3473,14 +3490,6 @@ fn resolve_liveness(
             reason,
         })
     };
-    if matches!(transport, TransportConfig::WhatsappCloudApi { .. })
-        && settings.working != WorkingReaction::Off
-    {
-        unsupported(
-            "reaction.working",
-            "WhatsApp cannot clear a working reaction",
-        );
-    }
     if settings.mode == LivenessMode::Native {
         if settings.status_text
             && !matches!(
@@ -3874,6 +3883,8 @@ pub enum ConfigProblem {
         "routes[{route}]: trigger requires a Slack route with `kind: [channel]`, whose top-level posts it fires on"
     )]
     UnsupportedMessageTriggerRoute { route: usize },
+    #[error("routes[{route}]: wakeOnThumbsUp requires a Slack route")]
+    UnsupportedReactionWake { route: usize },
     #[error("routes[{route}]: invalid trigger.match: {reason}")]
     InvalidMessageTrigger { route: usize, reason: String },
     #[error(
@@ -5233,12 +5244,15 @@ routes:
     }
 
     #[test]
-    fn whatsapp_working_refuses_both_on_and_auto_even_when_typing_exists() {
-        for working in ["on", "auto"] {
-            let error = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).unwrap_err();
-            assert!(
-                matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "reaction.working", .. })))
-            );
+    fn whatsapp_routes_can_add_a_working_reaction_or_use_it_as_a_fallback() {
+        use super::WorkingReaction;
+        use dekopon_broker_protocol::ConversationKind;
+
+        for (working, expected) in [("on", WorkingReaction::On), ("auto", WorkingReaction::Auto)] {
+            let config = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).expect("WhatsApp supports working reactions");
+            let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
+            assert_eq!(settings.working, expected);
+            assert_eq!(settings.seen, SeenReaction::Off);
         }
     }
 

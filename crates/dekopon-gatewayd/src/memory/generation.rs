@@ -10,7 +10,7 @@ use super::{
     record::{ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage, SummaryPlan, TurnId},
 };
 use crate::{
-    asset::AssetAccess,
+    asset::{AssetAccess, AssetSourceRef},
     config::{RecallSource, memory::SummaryModel},
     conversation::ConversationKey,
     follow::PendingFollow,
@@ -180,11 +180,17 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 recalled,
             } = reply;
             let stem = key.journal_stem();
-            let (next_asset_id, inventory) = match &keep {
-                Keep::Journal(Some(_)) => (1, Vec::new()),
-                Keep::Journal(None) | Keep::ExchangesOnly => {
-                    (access.next_asset_id(), store.inventory(&access))
+            let next_asset_id = access.next_asset_id();
+            let mut inventory = store.inventory(&access);
+            let pending_end = match &keep {
+                Keep::Journal(Some(_)) => {
+                    inventory.retain(|asset| {
+                        matches!(asset.source, Some(AssetSourceRef::Generated { .. }))
+                    });
+                    // Room uploads live only in the active room and must survive journal maintenance.
+                    1
                 }
+                Keep::Journal(None) | Keep::ExchangesOnly => next_asset_id,
             };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();
@@ -232,7 +238,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 .as_ref()
                 .filter(|_| planned)
                 .map(|header| (header.id, header.turn));
-            maintain(&journal, summaries.as_ref(), &stem, record, next_asset_id);
+            maintain(&journal, summaries.as_ref(), &stem, record, pending_end);
             Some(Persisted {
                 stem,
                 access,

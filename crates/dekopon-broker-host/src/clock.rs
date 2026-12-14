@@ -28,9 +28,9 @@ impl ClockState {
         }
     }
 
-    pub(crate) const fn failure(&self) -> Option<HostCallRejection> {
+    pub(crate) fn failure(&self) -> Option<HostCallRejection> {
         match self {
-            Self::Granted { failure, .. } => *failure,
+            Self::Granted { failure, .. } => failure.clone(),
             Self::Refused { .. } => None,
         }
     }

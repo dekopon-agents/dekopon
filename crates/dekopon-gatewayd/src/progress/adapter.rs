@@ -19,6 +19,8 @@ const MAX_NOTES_PER_SESSION: u32 = 24;
 
 #[derive(Debug, Default)]
 pub(crate) struct ProgressCounters {
+    pub session_renewal: Option<std::time::Duration>,
+    pub accepted: tokio::sync::Notify,
     pub steers: AtomicU32,
     pub dropped: AtomicU32,
     pub notes_dropped: AtomicU32,
@@ -103,11 +105,36 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
+    fn work_started(&self) {
+        self.counters.accepted.notify_one();
+    }
+
+    fn child_started(&self, model: &str) {
+        if self.counters.session_renewal.is_some() {
+            self.work_started();
+        } else {
+            self.emit(ProgressEvent::Note {
+                text: dekopon_agent::ProgressNote::working(model),
+                eta: None,
+            });
+        }
+    }
+
     fn child_answered(&self, upstream: &str) {
         self.models.lock().children.push(upstream.to_owned());
     }
 
     fn emit(&self, mut event: ProgressEvent) {
+        if matches!(
+            event,
+            ProgressEvent::Note { .. }
+                | ProgressEvent::Finished {
+                    outcome: SessionOutcome::Answered,
+                    ..
+                }
+        ) {
+            self.work_started();
+        }
         if let ProgressEvent::Finished {
             models,
             outcome,
@@ -172,10 +199,10 @@ impl ProgressSink for ProgressAdapter {
             });
             return;
         }
-        let note_generation = if matches!(
-            event,
-            ProgressEvent::ModelTurn { .. } | ProgressEvent::Steered { .. }
-        ) {
+        let note_generation = if matches!(event, ProgressEvent::Steered { .. })
+            || (self.counters.session_renewal.is_none()
+                && matches!(event, ProgressEvent::ModelTurn { .. }))
+        {
             self.counters
                 .note_generation
                 .fetch_add(1, Ordering::AcqRel)

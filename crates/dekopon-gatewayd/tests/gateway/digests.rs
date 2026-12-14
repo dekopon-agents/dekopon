@@ -935,3 +935,58 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
     assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
     fixture.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_repeat_baselines_as_the_space_and_a_reminder_needs_no_script() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_digests(
+        &chat,
+        temporary(),
+        vec![
+            meta(
+                "check",
+                "wake",
+                json!({
+                    "action":"repeat", "note":"check builds", "everySeconds":600,
+                    "script":"probe upper --text waiting | jq -r .text"
+                }),
+            ),
+            meta(
+                "reminder",
+                "wake",
+                json!({
+                    "action":"repeat", "note":"stretch", "everySeconds":900
+                }),
+            ),
+            meta("pending", "wake", json!({"action":"list"})),
+            final_answer("Set."),
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    let root = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "<@udekopon> check builds and remind us to stretch")
+        .await
+        .unwrap();
+    assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
+    assert_space_read(&audit, "cli-probe.upper", "probe", root.id());
+    let pending = fixture.tool_result("pending");
+    assert!(
+        pending.contains(
+            "check builds\nrepeats every 600 seconds until cancelled\nlast output:\nWAITING"
+        ),
+        "{pending}"
+    );
+    assert!(
+        pending.contains("stretch\nrepeats every 900 seconds until cancelled"),
+        "{pending}"
+    );
+    let directory = fixture.shutdown().await;
+    let rows = stored(directory.path());
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["run_as"] == "space"));
+}

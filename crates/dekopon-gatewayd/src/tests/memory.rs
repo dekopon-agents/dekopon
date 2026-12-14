@@ -4,6 +4,9 @@ use crate::memory::{
     record::{Slot, SummaryFailure},
 };
 
+#[path = "learned.rs"]
+mod learned;
+
 #[tokio::test]
 async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
     if std::env::var_os("DEKOPON_TEST_MEMORY_PERSIST_SUBSCRIBER").is_none() {

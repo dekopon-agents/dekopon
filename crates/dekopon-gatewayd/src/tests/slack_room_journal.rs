@@ -2396,21 +2396,6 @@ async fn group_threads_write_one_room_journal_each_unless_the_route_pools_the_ch
     }
 }
 
-fn read_record(id: &str, record: u64) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: id.into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: "read_memory_record".to_owned(),
-                arguments: json!({"recordId": record, "representationId": "native"}).to_string(),
-            },
-        }],
-        None,
-    )
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
     for (sender, principal) in [("u1", "alice"), ("u2", "bob")] {
@@ -4049,7 +4034,7 @@ impl AssetFetcher for Uploads {
 }
 
 struct SharedRoom {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     journal: tempfile::TempDir,
     broker: ResolvedBroker,
     inputs: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
@@ -4060,6 +4045,32 @@ struct SharedRoom {
 }
 
 impl SharedRoom {
+    fn open(
+        broker: &ResolvedBroker,
+        models: &Arc<ModelScript>,
+        journal: &Path,
+        directory: &Path,
+    ) -> Arc<SessionRunner> {
+        let mut runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(models)), journal);
+        let store = AssetStore::new(1024, Duration::from_secs(3600))
+            .with_storage(&directory.join("assets"))
+            .unwrap();
+        store
+            .attach_journal(runner.journal.as_ref().unwrap())
+            .unwrap();
+        Arc::get_mut(&mut runner).unwrap().assets = Arc::new(store);
+        runner
+    }
+
+    fn restart(&mut self) {
+        self.runner = Self::open(
+            &self.broker,
+            &self.models,
+            self.journal.path(),
+            self.directory.path(),
+        );
+    }
+
     async fn new(
         route: crate::routes::BoundRoute,
         replies: Vec<Reply>,
@@ -4069,13 +4080,9 @@ impl SharedRoom {
         let journal = temporary();
         let (broker, inputs) = input_broker(directory.path(), replies).await;
         let models = ModelScript::new(turns);
-        let runner = journaled_runner(
-            broker.clone(),
-            Arc::new(Arc::clone(&models)),
-            journal.path(),
-        );
+        let runner = Self::open(&broker, &models, journal.path(), directory.path());
         Self {
-            _directory: directory,
+            directory,
             journal,
             broker,
             inputs,
@@ -4211,32 +4218,125 @@ async fn a_participant_whose_slot_idled_out_rejoins_the_live_room_list() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_ends_the_room_and_numbering_starts_again_at_1001() {
-    let mut room = SharedRoom::with_three_outputs(
-        [alice()].into_iter().chain(edit(LATER)).collect(),
+async fn private_edits_receive_the_original_generated_bytes_after_idle_and_restart() {
+    let mut chat = SharedRoom::new(
+        persistent_route(
+            model_config(),
+            MemoryWindow {
+                idle_timeout: Duration::ZERO,
+                ..recall_window(RecallSource::Journal)
+            },
+        ),
+        [alice()]
+            .into_iter()
+            .chain(edit(ALICE_SENT))
+            .chain(send(1))
+            .chain([alice()])
+            .chain(edit(BOB_KEPT))
+            .chain([alice()])
+            .chain(edit(LATER))
+            .collect(),
         vec![
             edit_call(None),
-            edit_call(Some(1003)),
-            answer("after restart"),
+            script_call("gpt-image send"),
+            answer("made one"),
+            edit_call(Some(1)),
+            answer("edited after idle"),
+            edit_call(Some(1)),
+            answer("edited after restart"),
         ],
     )
     .await;
-    room.inputs();
-    let restarted = journaled_runner(
-        room.broker.clone(),
-        Arc::new(Arc::clone(&room.models)),
-        room.journal.path(),
-    );
-    room.turn_on(
-        &restarted,
-        &room.route,
-        said("u1", "1700000000.000003", ROOT, "after restart"),
+    chat.turn(message("make one")).await;
+    chat.turn(message("edit it")).await;
+    assert_eq!(chat.inputs(), [(1, ALICE_SENT.to_vec())]);
+    assert!(minted(&chat.models, 4, 2));
+    chat.restart();
+    chat.turn(message("edit the original again")).await;
+    assert_eq!(chat.inputs(), [(1, ALICE_SENT.to_vec())]);
+    assert!(minted(&chat.models, 6, 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_speaker_edits_unsent_work_after_the_last_room_slot_expires() {
+    let mut room = SharedRoom::new(
+        room_route(),
+        [bob()]
+            .into_iter()
+            .chain(edit(BOB_KEPT))
+            .chain([alice()])
+            .chain(edit(LATER))
+            .collect(),
+        vec![
+            edit_call(None),
+            answer("kept one"),
+            edit_call(Some(1001)),
+            answer("edited"),
+        ],
     )
     .await;
-    assert!(listed(&room.models.prompt(7)).is_empty());
-    assert!(minted(&room.models, 8, 1001));
-    assert!(unknown_asset(&room.models, 9));
-    assert!(room.inputs().is_empty());
+    let first = said("u2", ROOT, ROOT, "make one");
+    let key = ConversationKey::of(
+        &room.route.agent,
+        &room.route.transport,
+        &first.conversation,
+        None,
+    )
+    .slack_room_participant(first.subject.name());
+    room.turn(first).await;
+    assert!(
+        room.runner
+            .conversations
+            .remove(&key, crate::conversation::EvictionReason::Idle)
+    );
+    room.turn(said("u1", "1700000000.000002", ROOT, "edit it"))
+        .await;
+    assert_eq!(listed(&room.models.prompt(2)), [1001]);
+    assert_eq!(room.inputs(), [(1001, BOB_KEPT.to_vec())]);
+    assert!(minted(&room.models, 3, 1002));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_room_keeps_generated_numbers_across_speakers_and_skips_uploads() {
+    let mut room = SharedRoom::with_three_outputs(
+        [
+            plain_response(ResponseEnvelope::session_refused(
+                &SessionRefusal::UnmappedSubject,
+            )),
+            alice(),
+        ]
+        .into_iter()
+        .chain(edit(LATER))
+        .chain([bob()])
+        .chain(edit(LATER))
+        .collect(),
+        vec![
+            edit_call(Some(1004)),
+            answer("after restart"),
+            edit_call(Some(1002)),
+            answer("another edit"),
+        ],
+    )
+    .await;
+    room.turn(said("u3", "1700000000.000003", ROOT, "unregistered"))
+        .await;
+    room.restart();
+    room.turn(said("u1", "1700000000.000004", ROOT, "edit the draft"))
+        .await;
+    assert_eq!(listed(&room.models.prompt(7)), [1002, 1003, 1004]);
+    assert!(minted(&room.models, 8, 1005));
+    room.turn(said(
+        "u2",
+        "1700000000.000005",
+        ROOT,
+        "edit the sent picture",
+    ))
+    .await;
+    assert_eq!(listed(&room.models.prompt(9)), [1002, 1003, 1004, 1005]);
+    assert_eq!(
+        room.inputs(),
+        [(1004, BOB_KEPT.to_vec()), (1002, ALICE_SENT.to_vec())]
+    );
 }
 
 fn legacy_room(
@@ -4246,8 +4346,8 @@ fn legacy_room(
 ) {
     use dekopon_agent::memory::{CapturedTurn, Kept};
     let stem = room_stem(route, inbound, None);
-    for number in 1..=9 {
-        let id = format!("1600000000.00000{number}");
+    for number in [3, 1001] {
+        let id = format!("1600000000.{number:06}");
         runner
             .journal
             .as_ref()
@@ -4290,13 +4390,18 @@ fn legacy_room(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_none() {
+async fn legacy_room_numbers_never_select_a_new_picture() {
     let mut room = SharedRoom::new(
         room_route(),
-        [alice()].into_iter().chain(edit(LATER)).collect(),
+        [alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain(edit(BOB_KEPT))
+            .collect(),
         vec![
             edit_call(None),
             edit_call(Some(3)),
+            edit_call(Some(1001)),
             answer("after the upgrade"),
         ],
     )
@@ -4305,11 +4410,50 @@ async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_no
     legacy_room(&room.runner, &room.route, &inbound);
     room.turn(inbound).await;
     let prompt = room.models.prompt(0);
-    assert!(joined(&prompt).contains("Edited chat-asset:9."));
+    assert!(joined(&prompt).contains("Edited chat-asset:1001."));
     assert!(listed(&prompt).is_empty());
-    assert!(minted(&room.models, 1, 1001));
     assert!(unknown_asset(&room.models, 2));
     assert!(room.inputs().is_empty());
+    assert!(unknown_asset(&room.models, 3));
+    assert!(minted(&room.models, 1, 1 << 32));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_legacy_turns_raise_the_next_number_in_a_live_room() {
+    let mut room = SharedRoom::new(
+        room_route(),
+        [alice(), alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain(edit(BOB_KEPT))
+            .collect(),
+        vec![
+            answer("ready"),
+            edit_call(None),
+            edit_call(Some(1001)),
+            answer("after the move"),
+        ],
+    )
+    .await;
+    room.turn(said("u1", ROOT, ROOT, "hello")).await;
+    let inbound = said("u1", "1700000000.000002", ROOT, "edit the original");
+    let source = in_group(inbound.clone(), SOURCE);
+    legacy_room(&room.runner, &room.route, &source);
+    let journal = room.runner.journal.as_ref().unwrap();
+    journal
+        .adopt(
+            &room_stem(&room.route, &source, None),
+            &room_stem(&room.route, &inbound, None),
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |_| {},
+        )
+        .unwrap();
+    room.turn(inbound).await;
+    assert!(joined(&room.models.prompt(1)).contains("Edited chat-asset:1001."));
+    assert!(room.inputs().is_empty());
+    assert!(unknown_asset(&room.models, 3));
+    assert!(minted(&room.models, 2, 1 << 32));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4405,21 +4549,9 @@ async fn a_room_upload_used_in_its_own_turn_stays_on_disk_for_the_next_participa
         ],
     )
     .await;
-    let assets = temporary();
     let uploads = Uploads::new(&[("photo.png", PHOTO)]);
     {
         let runner = Arc::get_mut(&mut room.runner).unwrap();
-        let store = AssetStore::with_retention(
-            1024,
-            Duration::from_secs(3600),
-            crate::config::DEFAULT_ASSET_RETENTION_BYTES,
-        )
-        .with_storage(assets.path())
-        .unwrap();
-        store
-            .attach_journal(runner.journal.as_ref().unwrap())
-            .unwrap();
-        runner.assets = Arc::new(store);
         runner.asset_fetchers.insert(
             "dev".to_owned(),
             Arc::clone(&uploads) as Arc<dyn AssetFetcher>,

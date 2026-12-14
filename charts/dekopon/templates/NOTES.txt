@@ -17,10 +17,17 @@ Image: {{ include "dekopon.image" . }}
 
 The broker refuses to start rather than serving with a path it does not trust, so read the
 prepare-files and broker logs before assuming the image or the network is at fault.
-{{- if or .Values.broker.configDirectory.configMap .Values.broker.secretBootstrapFiles .Values.broker.privateFiles (and (not .Values.gateway.enabled) (or .Values.broker.config.existingSecret .Values.broker.policies.existingSecret .Values.broker.secretMap.existingSecret)) }}
+{{- if .Values.gateway.enabled }}
 
-To apply edits to broker directory fragments, credential files copied by the init container, or
-existing broker Secrets while the gateway is disabled, restart the pod:
+The gateway drives broker reloads. Restart the pod for changes the broker reports as restart-required.
+{{- end }}
+{{- if or (not .Values.gateway.enabled) .Values.broker.secretBootstrapFiles .Values.broker.privateFiles }}
+
+{{ if .Values.gateway.enabled -}}
+Restart the pod after changing credentials copied by prepare-files.
+{{- else -}}
+With the gateway disabled, restart the pod after any broker configuration or credential edit.
+{{- end }}
 
   kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ include "dekopon.fullname" . }}
 {{- end }}

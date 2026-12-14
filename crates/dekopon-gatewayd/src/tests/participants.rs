@@ -847,58 +847,17 @@ async fn participant_broker(
     directory: &Path,
     stopped: tokio::sync::oneshot::Receiver<()>,
 ) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
-    let socket = directory.join("broker.sock");
-    let config_path = directory.join("broker.json");
-    let policy_path = directory.join("policies.cedar");
-    fs::write(
-        &policy_path,
-        r#"
+    let policy = r#"
         @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
         @id("capability") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource);
-    "#,
-    )
-    .unwrap();
-    fs::write(&config_path, serde_json::to_vec(&json!({
-        "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
-        "socketPath": socket, "policiesPath": policy_path,
+    "#;
+    let config = json!({
         "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
-        "identities": [{"uid": crate::current_uid(), "principal": "gateway",
-            "actor": {"type":"service", "principal":"gateway"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}],
         "principals": {"asker":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
             "ana":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}, "space":{"subjects":["drn:slack:channel:t0123abc:c0123abc"]}},
         "capabilities":{"cli-probe":{"constraints":{"timeoutMs":30000}, "capabilities":{"cli-probe.upper":{}}}}
-    })).unwrap()).unwrap();
-    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
-    dekopon_brokerd::enable_test_component_memoization();
-    let broker_task = tokio::spawn(
-        async move {
-            dekopon_brokerd::run(
-                config_path,
-                async move {
-                    stopped.await.unwrap();
-                },
-                dekopon_brokerd::ShutdownDeadline::default(),
-            )
-            .await
-            .expect("broker runs");
-        }
-        .with_current_subscriber(),
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !socket.exists() {
-            assert!(!broker_task.is_finished(), "broker starts");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("broker socket ready");
-    let broker = ResolvedBroker {
-        socket_path: socket,
-        server_uid: crate::current_uid(),
-        frame: FrameLimits::default(),
-    };
-    (broker, broker_task)
+    });
+    start_chat_broker(directory, policy, config, stopped).await
 }
 
 #[tokio::test]
