@@ -149,6 +149,19 @@ pub(crate) fn suggest_improvement_into(
     model_turn: u32,
 ) -> Result<crate::memory::Outcome, ToolRejection> {
     let raw = raw_suggestion(&call.function.name, &call.function.arguments)?;
+    let suggestion = match validate(raw) {
+        Ok(suggestion) => suggestion,
+        Err((reason, message)) => {
+            return Err(ToolRejection::new(
+                PromptError::InvalidSuggestion {
+                    tool: call.function.name.clone(),
+                    reason,
+                    source: serde_json::Error::custom(&message),
+                },
+                format!("Suggestion not recorded: {message} Fix it and call again, or continue."),
+            ));
+        }
+    };
     if suggestions.len() >= MAX_SUGGESTIONS_PER_EXECUTION {
         refuse(model_turn, call.id.as_str(), "session-limit");
         messages.push(ModelMessage::tool(
@@ -157,19 +170,6 @@ pub(crate) fn suggest_improvement_into(
         ));
         return Ok(crate::memory::Outcome::Refused);
     }
-    let suggestion = match validate(raw) {
-        Ok(suggestion) => suggestion,
-        Err((reason, message)) => {
-            refuse(model_turn, call.id.as_str(), reason);
-            return Err(ToolRejection::new(
-                PromptError::InvalidSuggestion {
-                    tool: call.function.name.clone(),
-                    source: serde_json::Error::custom(&message),
-                },
-                format!("Suggestion not recorded: {message} Fix it and call again, or continue."),
-            ));
-        }
-    };
     let index = suggestions.len() + 1;
     tracing::info!(
         target: "dekopon_agent::audit",
@@ -223,6 +223,7 @@ fn raw_suggestion(tool: &str, arguments: &str) -> Result<RawSuggestion, PromptEr
     serde_json::from_value::<RawSuggestion>(value).map_err(|source| {
         PromptError::InvalidSuggestion {
             tool: tool.to_owned(),
+            reason: "invalid-suggestion",
             source,
         }
     })

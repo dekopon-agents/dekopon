@@ -4,7 +4,7 @@ use dekopon_config::Skill;
 use dekopon_model::model::{ModelMessage, ModelTool, ModelToolCall};
 use serde_json::{Value, json};
 
-use crate::prompt::PromptError;
+use crate::prompt::{PromptError, ToolRejection};
 
 pub const SKILL_TOOL_NAME: &str = "read_skill";
 
@@ -57,22 +57,20 @@ pub(crate) fn read_skill_into(
     reads: &mut SkillReads,
     call: &ModelToolCall,
     model_turn: u32,
-) -> Result<crate::memory::Outcome, PromptError> {
+) -> Result<crate::memory::Outcome, ToolRejection> {
     let (name, resource) = skill_arguments(&call.function.name, &call.function.arguments)?;
     // Never copy the model-chosen skill name into telemetry, since it is untrusted text an operator
     // may read.
     let Some(skill) = skills.iter().find(|skill| skill.name().as_str() == name) else {
-        refuse(model_turn, call.id.as_str(), "unknown-skill");
         let mounted = skills
             .iter()
             .map(|skill| skill.name().as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        messages.push(ModelMessage::tool(
-            call.id.clone(),
+        return Err(ToolRejection::new(
+            PromptError::UnknownSkill,
             format!("No skill by that name is mounted for this agent. Mounted skills: {mounted}."),
         ));
-        return Ok(crate::memory::Outcome::Refused);
     };
     let (result, resource_path) = match resource {
         None => (render_skill(skill), None),
@@ -82,16 +80,14 @@ pub(crate) fn read_skill_into(
                 Some(resource.path.clone()),
             ),
             None => {
-                refuse(model_turn, call.id.as_str(), "unknown-resource");
-                messages.push(ModelMessage::tool(
-                    call.id.clone(),
+                return Err(ToolRejection::new(
+                    PromptError::UnknownSkillResource,
                     format!(
                         "Skill `{}` has no resource by that path. {}",
                         skill.name(),
                         resource_listing(skill)
                     ),
                 ));
-                return Ok(crate::memory::Outcome::Refused);
             }
         },
     };
@@ -117,19 +113,6 @@ pub(crate) fn read_skill_into(
     );
     messages.push(ModelMessage::tool(call.id.clone(), result));
     Ok(crate::memory::Outcome::Exit(0))
-}
-
-fn refuse(model_turn: u32, call_id: &str, reason: &'static str) {
-    tracing::info!(
-        target: "dekopon_agent::audit",
-        {
-            audit.event = "agent.skill.refused",
-            model.turn = model_turn,
-            gen_ai.tool.call.id = dekopon_core::bounded_attribute(call_id).as_ref(),
-            reason = reason,
-        },
-        "agent.skill.refused"
-    );
 }
 
 fn render_skill(skill: &Skill) -> String {

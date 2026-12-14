@@ -1002,7 +1002,7 @@ where
         text: 0,
     };
     let mut agent_config_shown = false;
-    let mut rejections = Rejections::default();
+    let mut rejected_turns = 0;
     let mut skill_reads = SkillReads::default();
     let mut suggestions = Vec::new();
 
@@ -1235,7 +1235,12 @@ where
         record.assistant(&turn);
         messages.push(assistant_message(&turn));
 
-        rejections.begin_turn(model_turns, turn.tool_calls.len());
+        let mut rejections = Rejections {
+            model_turn: model_turns,
+            consecutive: &mut rejected_turns,
+            remaining: turn.tool_calls.len(),
+            pending: Vec::new(),
+        };
         let asked = if question.is_some()
             && turn.tool_calls.len() <= MAX_TOOL_CALLS_PER_TURN
             && turn
@@ -1267,6 +1272,7 @@ where
             None
         };
         if turn.tool_calls.is_empty() || asked.is_some() {
+            rejected_turns = 0;
             check_cancelled(cancellation)?;
             let seal = if model_turns < limits.max_steps {
                 let staged = lease.staged.len();
@@ -1401,6 +1407,7 @@ where
             if model_turns == limits.max_steps && ran > 0 {
                 return Err(PromptError::UnreportedCapabilityWork);
             }
+            rejected_turns = 0;
             for call in &turn.tool_calls {
                 messages.push(ModelMessage::tool(
                     call.id.clone(),
@@ -1412,7 +1419,7 @@ where
         }
 
         let mut media = Vec::new();
-        for (position, call) in turn.tool_calls.into_iter().enumerate() {
+        for (position, call) in turn.tool_calls.iter().enumerate() {
             check_cancelled(cancellation)?;
             if call.id.as_str().trim().is_empty() {
                 reject_empty_tool_call(model_turns, position + 1);
@@ -1426,7 +1433,7 @@ where
                 inspect_agent_config_into(
                     &mut messages,
                     config,
-                    &call,
+                    call,
                     model_turns,
                     &mut agent_config_shown,
                     || {
@@ -1451,19 +1458,18 @@ where
                     }
                 }
             } else if name == SKILL_TOOL_NAME && !skills.is_empty() {
-                skills::read_skill_into(&mut messages, skills, &mut skill_reads, &call, model_turns)
-                    .map_err(ToolRejection::from)
+                skills::read_skill_into(&mut messages, skills, &mut skill_reads, call, model_turns)
             } else if name == IMPROVEMENT_TOOL_NAME {
                 improvement::suggest_improvement_into(
                     &mut messages,
                     &mut suggestions,
-                    &call,
+                    call,
                     model_turns,
                 )
             } else if name == WAKE_TOOL_NAME
                 && let Some(registrar) = wakes
             {
-                wake::wake_into(&mut messages, registrar, &call, model_turns, |capability| {
+                wake::wake_into(&mut messages, registrar, call, model_turns, |capability| {
                     !authorize_wakes || runtime.authorize_host_action(capability, json!({}))
                 })
             } else if name == ASSET_TOOL_NAME
@@ -1473,12 +1479,13 @@ where
                     &mut messages,
                     &media,
                     source,
-                    &call,
+                    call,
                     model_turns,
                     &mut asset_bytes,
                 ) {
                     Ok(AssetResult::Media { id, message }) => {
-                        record.exchange(&call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
+                        rejections.accept(record);
+                        record.exchange(call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
                         media.push(message);
                         continue;
                     }
@@ -1494,12 +1501,13 @@ where
                         rejections.answer(
                             &mut messages,
                             record,
-                            std::slice::from_ref(&call),
+                            std::slice::from_ref(call),
                             rejection,
                         )?;
                         continue;
                     }
                 };
+                rejections.accept(record);
                 let remaining = limits
                     .max_capability_calls
                     .saturating_sub(runtime.capability_calls_used());
@@ -1543,13 +1551,13 @@ where
                 check_cancelled(cancellation)?;
                 script_calls = script_calls.saturating_add(1);
                 let text = format_script_outcome(&outcome);
-                record.exchange(&call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
-                messages.push(ModelMessage::tool(call.id, text));
+                record.exchange(call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
+                messages.push(ModelMessage::tool(call.id.clone(), text));
                 continue;
             } else {
                 use crate::memory_tools::Dispatched;
                 match memory_tools.map_or(Ok(Dispatched::NotMemory), |memory| {
-                    crate::memory_tools::dispatch(&mut messages, memory, &call)
+                    crate::memory_tools::dispatch(&mut messages, memory, call)
                 }) {
                     Ok(Dispatched::Served) => Ok(RecordedOutcome::Exit(0)),
                     Ok(Dispatched::Refused) => Ok(RecordedOutcome::Refused),
@@ -1561,11 +1569,14 @@ where
                 }
             };
             match result {
-                Ok(outcome) => record.result(&call, &messages, outcome),
+                Ok(outcome) => {
+                    rejections.accept(record);
+                    record.result(call, &messages, outcome);
+                }
                 Err(rejection) => rejections.answer(
                     &mut messages,
                     record,
-                    std::slice::from_ref(&call),
+                    std::slice::from_ref(call),
                     rejection,
                 )?,
             }
@@ -1753,35 +1764,61 @@ impl From<PromptError> for ToolRejection {
     }
 }
 
-#[derive(Default)]
-struct Rejections {
+struct Rejections<'a> {
     model_turn: u32,
-    unrejected_calls: usize,
-    consecutive_turns: u8,
+    consecutive: &'a mut u8,
+    remaining: usize,
+    pending: Vec<(&'a ModelToolCall, ToolRejection)>,
 }
 
-impl Rejections {
-    fn begin_turn(&mut self, model_turn: u32, calls: usize) {
-        if self.unrejected_calls != 0 || calls == 0 {
-            self.consecutive_turns = 0;
+impl<'a> Rejections<'a> {
+    fn accept(&mut self, record: &mut RecordBuilder) {
+        *self.consecutive = 0;
+        for (call, rejection) in self.pending.drain(..) {
+            reject_tool_call(
+                self.model_turn,
+                call.id.as_str(),
+                rejection.error.telemetry_kind(),
+                true,
+            );
+            record.exchange(call, &rejection.feedback, RecordedOutcome::Refused);
         }
-        self.model_turn = model_turn;
-        self.unrejected_calls = calls;
     }
 
     fn answer(
         &mut self,
         messages: &mut Vec<ModelMessage>,
         record: &mut RecordBuilder,
-        calls: &[ModelToolCall],
-        ToolRejection { error, feedback }: ToolRejection,
+        calls: &'a [ModelToolCall],
+        rejection: ToolRejection,
     ) -> Result<(), PromptError> {
         const MAX_REJECTED_TURNS: u8 = 3;
-        self.unrejected_calls -= calls.len();
-        if self.unrejected_calls == 0 {
-            self.consecutive_turns += 1;
+        self.remaining -= calls.len();
+        // A valid sibling can still rescue the batch until the last call is rejected.
+        if *self.consecutive + 1 == MAX_REJECTED_TURNS
+            && self.remaining > 0
+            && let [call] = calls
+        {
+            messages.push(ModelMessage::tool(
+                call.id.clone(),
+                rejection.feedback.clone(),
+            ));
+            self.pending.push((call, rejection));
+            return Ok(());
         }
-        let answered = self.consecutive_turns < MAX_REJECTED_TURNS;
+        if self.remaining == 0 {
+            *self.consecutive += 1;
+        }
+        let answered = *self.consecutive < MAX_REJECTED_TURNS;
+        for (call, pending) in self.pending.drain(..) {
+            reject_tool_call(
+                self.model_turn,
+                call.id.as_str(),
+                pending.error.telemetry_kind(),
+                false,
+            );
+        }
+        let ToolRejection { error, feedback } = rejection;
         for call in calls {
             reject_tool_call(
                 self.model_turn,
@@ -2244,11 +2281,7 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
             tool: tool.to_owned(),
         });
     };
-    BashArguments::deserialize(Value::Object(arguments)).map_err(|_missing| {
-        PromptError::MissingCommand {
-            tool: tool.to_owned(),
-        }
-    })
+    BashArguments::deserialize(Value::Object(arguments)).map_err(PromptError::InvalidBash)
 }
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
@@ -2306,8 +2339,8 @@ pub enum PromptError {
     WakeReasonSerialization(#[source] serde_json::Error),
     #[error("model arguments for tool {tool:?} must be an empty object")]
     DeclineReplyArgumentsNotEmpty { tool: String },
-    #[error("model arguments for tool {tool:?} must include a string \"command\" field")]
-    MissingCommand { tool: String },
+    #[error("model arguments for bash must include a string command and may include a string `as`")]
+    InvalidBash(#[source] serde_json::Error),
     #[error("model arguments for tool {tool:?} must include an integer \"id\" field")]
     MissingAssetId { tool: String },
     #[error("model arguments for tool {tool:?} must include a non-empty string \"name\" field")]
@@ -2316,9 +2349,18 @@ pub enum PromptError {
         "model arguments for tool {tool:?} accept only a string `name` and an optional string `resource`"
     )]
     UnexpectedSkillArguments { tool: String },
+    #[error("no skill by that name is mounted for this agent")]
+    UnknownSkill,
+    #[error("the skill has no resource by that path")]
+    UnknownSkillResource,
+    #[error(transparent)]
+    InvalidMemory(crate::memory_tools::MemoryRefusal),
+    #[error(transparent)]
+    InvalidWakeValue(wake::WakeRefusal),
     #[error("model arguments for tool {tool:?} do not match the suggestion schema")]
     InvalidSuggestion {
         tool: String,
+        reason: &'static str,
         #[source]
         source: serde_json::Error,
     },
@@ -2352,11 +2394,15 @@ impl PromptError {
             Self::WakeReasonArgumentsNotEmpty { .. } => "wake-reason-arguments-not-empty",
             Self::WakeReasonSerialization(_) => "wake-reason-serialization",
             Self::DeclineReplyArgumentsNotEmpty { .. } => "decline-reply-arguments-not-empty",
-            Self::MissingCommand { .. } => "missing-command",
+            Self::InvalidBash(_) => "invalid-bash",
             Self::MissingAssetId { .. } => "missing-asset-id",
             Self::MissingSkillName { .. } => "missing-skill-name",
             Self::UnexpectedSkillArguments { .. } => "unexpected-skill-arguments",
-            Self::InvalidSuggestion { .. } => "invalid-suggestion",
+            Self::UnknownSkill => "unknown-skill",
+            Self::UnknownSkillResource => "unknown-resource",
+            Self::InvalidMemory(_) => "invalid-memory-arguments",
+            Self::InvalidWakeValue(refusal) => refusal.telemetry_kind(),
+            Self::InvalidSuggestion { reason, .. } => reason,
             Self::InvalidWake { .. } => "invalid-wake",
             Self::UnreportedCapabilityWork => "unreported-capability-work",
             Self::EmptyAnswer => "empty-answer",
@@ -6608,6 +6654,39 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_batch_of_bad_participant_types_keeps_the_cause_and_no_partial_feedback() {
+        let model = ScriptedModel::new((1..=3).map(|turn| {
+            let bad = |id| {
+                tool_call(
+                    &format!("{turn}-{id}"),
+                    SCRIPT_TOOL_NAME,
+                    json!({"command":"true","as":42}),
+                )
+            };
+            let mut batch = bad(1);
+            batch.tool_calls.extend(bad(2).tool_calls);
+            batch
+        }));
+        let runtime = RecordingRuntime::new(0);
+        let (result, captured) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("go", limits(100, 32)),
+            &[],
+        );
+        assert!(matches!(result, Err(PromptError::InvalidBash(source)) if source.is_data()));
+        assert!(runtime.scripts.lock().is_empty());
+        let captured = captured.unwrap();
+        assert_eq!(
+            exchanges(&captured)
+                .iter()
+                .map(|exchange| exchange.call.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1-1", "1-2", "2-1", "2-2"]
+        );
+    }
+
+    #[test]
     fn accepts_ten_tool_calls_in_one_model_turn() {
         assert_eq!(MAX_TOOL_CALLS_PER_TURN, 10);
         let tool_calls = (0..MAX_TOOL_CALLS_PER_TURN)
@@ -7119,6 +7198,9 @@ mod tests {
             representation: &str,
             range: Option<(u64, u64)>,
         ) -> Result<String, MemoryRefusal> {
+            if range == Some((5, 2)) {
+                return Err(MemoryRefusal::Range { len: 8 });
+            }
             assert_eq!(
                 (id, representation, range),
                 (self.0, "summary", Some((0, 4)))
@@ -7128,8 +7210,13 @@ mod tests {
         fn set_pin(
             &self,
             _: crate::memory_tools::Target,
-            _: &str,
+            representation: &str,
         ) -> Result<String, MemoryRefusal> {
+            if representation == "bogus" {
+                return Err(MemoryRefusal::UnknownRepresentation {
+                    available: vec![crate::memory_tools::Rung::Native],
+                });
+            }
             Ok("pinned".into())
         }
         fn clear_pin(
@@ -7258,6 +7345,65 @@ mod tests {
             assert!(
                 feedback[0].contains(tool) && feedback[0].contains(guidance),
                 "{feedback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_invalid_memory_and_skill_values_stop_before_the_step_limit() {
+        let (_root, skill) = mounted_skill();
+        let skills = [skill];
+        let memory = LocalMemory(crate::memory_tools::Target::Record(7));
+        for (tool, arguments, guidance) in [
+            (
+                "read_memory_record",
+                json!({"recordId":7,"representationId":"native","range":[5,2]}),
+                "range unavailable",
+            ),
+            (
+                "set_memory_pin",
+                json!({"recordId":7,"representationId":"bogus"}),
+                "eligible representation IDs: native",
+            ),
+            (
+                SKILL_TOOL_NAME,
+                json!({"name":"absent"}),
+                "Mounted skills: pull-request-review",
+            ),
+            (
+                SKILL_TOOL_NAME,
+                json!({"name":"pull-request-review","resource":"absent"}),
+                "references/checklist.md",
+            ),
+        ] {
+            let model = ScriptedModel::new(
+                (1..=8).map(|id| tool_call(&id.to_string(), tool, arguments.clone())),
+            );
+            let (result, _) = run_prompt_session(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("review", limits(100, 32))
+                    .with_memory_tools(&memory)
+                    .with_skills(&skills),
+                &[],
+            );
+            assert_eq!(
+                model.observed_messages.lock().len(),
+                3,
+                "{tool}: {arguments}"
+            );
+            assert!(matches!(
+                result,
+                Err(PromptError::InvalidMemory(
+                    MemoryRefusal::Range { .. } | MemoryRefusal::UnknownRepresentation { .. }
+                ) | PromptError::UnknownSkill
+                    | PromptError::UnknownSkillResource)
+            ));
+            let results = last_tool_results(&model);
+            assert_eq!(results.len(), 2);
+            assert!(
+                results.iter().all(|text| text.contains(guidance)),
+                "{results:?}"
             );
         }
     }
@@ -7413,13 +7559,21 @@ mod tests {
         }
         let refused = capture.events_where(
             "dekopon_agent::audit",
-            &[("audit.event", "agent.improvement.refused")],
+            &[("audit.event", "agent.tool.rejected")],
+        );
+        assert!(
+            capture
+                .events_where(
+                    "dekopon_agent::audit",
+                    &[("audit.event", "agent.improvement.refused")]
+                )
+                .is_empty()
         );
         let [event] = refused.as_slice() else {
             panic!("expected one refusal event")
         };
         assert_eq!(event.field("gen_ai.tool.call.id"), Some("refused"));
-        assert_eq!(event.field("reason"), Some("field-too-long"));
+        assert_eq!(event.field("error.type"), Some("field-too-long"));
     }
 
     #[test]
@@ -7564,6 +7718,24 @@ mod tests {
                 (Some("s-11"), Some("session-limit")),
                 (Some("s-12"), Some("session-limit")),
             ]
+        );
+    }
+
+    #[test]
+    fn invalid_suggestions_still_count_after_the_quota_is_full() {
+        let model = ScriptedModel::new(
+            (1..=10)
+                .map(|index| suggestion(&format!("s-{index}"), "gh.issue.read"))
+                .chain((11..=16).map(|index| suggestion(&format!("s-{index}"), ""))),
+        );
+        let result = run_prompt(&model, &RecordingRuntime::new(0), "go", None, limits(16, 2));
+        assert!(matches!(result, Err(PromptError::InvalidSuggestion { .. })));
+        assert_eq!(model.observed_messages.lock().len(), 13);
+        assert!(
+            last_tool_results(&model)
+                .last()
+                .unwrap()
+                .contains("`target` must not be empty")
         );
     }
 

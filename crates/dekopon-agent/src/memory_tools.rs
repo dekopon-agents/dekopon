@@ -271,7 +271,17 @@ pub fn dispatch(
         };
     let (text, dispatched) = match result {
         Ok(text) => (text, Dispatched::Served),
-        Err(refusal) => (refusal.to_string(), Dispatched::Refused),
+        Err(refusal) => match refusal {
+            MemoryRefusal::RecordNumberRequired
+            | MemoryRefusal::UnknownRepresentation { .. }
+            | MemoryRefusal::Range { .. } => return Err(PromptError::InvalidMemory(refusal)),
+            MemoryRefusal::RecordUnknown
+            | MemoryRefusal::RecordIneligible
+            | MemoryRefusal::Storage { .. }
+            | MemoryRefusal::RepresentationUnavailable { .. } => {
+                (refusal.to_string(), Dispatched::Refused)
+            }
+        },
     };
     messages.push(ModelMessage::tool(call.id.clone(), text));
     Ok(dispatched)

@@ -458,14 +458,30 @@ pub(crate) fn wake_into(
             .cancel(WakeId(id))
             .map(|()| format!("Cancelled wake {id}.")),
     };
-    let outcome = if result.is_ok() {
-        crate::memory::Outcome::Exit(0)
-    } else {
-        crate::memory::Outcome::Refused
-    };
-    let text = match result {
-        Ok(text) => text,
+    let (text, outcome) = match result {
+        Ok(text) => (text, crate::memory::Outcome::Exit(0)),
         Err(refusal) => {
+            let feedback = format!("Not done: {refusal}.");
+            match refusal {
+                WakeRefusal::NoteTooLong { .. }
+                | WakeRefusal::Horizon { .. }
+                | WakeRefusal::Interval { .. } => {
+                    return Err(ToolRejection::new(
+                        PromptError::InvalidWakeValue(refusal),
+                        feedback,
+                    ));
+                }
+                WakeRefusal::JournalRequired
+                | WakeRefusal::WhatsAppWindow
+                | WakeRefusal::DigestExists
+                | WakeRefusal::SubscriptionsFull { .. }
+                | WakeRefusal::MappedChannelRequired
+                | WakeRefusal::Full { .. }
+                | WakeRefusal::Broken { .. }
+                | WakeRefusal::NotFound
+                | WakeRefusal::Unavailable
+                | WakeRefusal::Store => {}
+            }
             tracing::info!(
                 target: "dekopon_agent::audit",
                 {
@@ -476,7 +492,7 @@ pub(crate) fn wake_into(
                 },
                 "agent.wake.refused"
             );
-            format!("Not done: {refusal}.")
+            (feedback, crate::memory::Outcome::Refused)
         }
     };
     messages.push(ModelMessage::tool(call.id.clone(), text));
