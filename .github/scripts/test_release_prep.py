@@ -123,6 +123,25 @@ version = "0.100.0"
             "Reload chart configuration.",
         ])
 
+    def test_a_message_without_a_final_newline_does_not_run_into_the_next_commit(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            git("init", "--quiet")
+            git("config", "user.name", "Release prep tests")
+            git("config", "user.email", "release-prep@example.invalid")
+            CHART.parent.mkdir(parents=True)
+            head = None
+            for number in range(3):
+                CHART.write_text(f"version: 0.88.{number}\n", encoding="utf-8")
+                git("add", str(CHART))
+                message = Path(directory, "message")
+                message.write_text(f"feat(chart): change {number}\n\nChangelog: Changed: Entry {number}.", encoding="utf-8")
+                parent = ["-p", head] if head else []
+                head = git("commit-tree", git("write-tree").strip(), *parent, "-F", str(message)).strip()
+
+            entries = chart_entries(head, "0.102.0", "0.89.0")
+
+        self.assertEqual(entries["Changed"][1:], ["Entry 2.", "Entry 1.", "Entry 0."])
+
     def test_chart_version_must_differ_from_the_previous_release(self):
         responses = {
             "describe": "v0.101.0\n",
