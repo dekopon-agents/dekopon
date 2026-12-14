@@ -1,24 +1,27 @@
-use std::{fmt, io::Write as _};
+mod spawn;
+
+use std::{
+    fmt,
+    io::{self, Write as _},
+};
 
 use dekopon_provider_sdk::{
     EffectKind, RiskLevel,
     clap::{Parser, Subcommand},
     provider::{
-        Capability, Code, Failure, Header, Http, Proposal, Provider, Request, Settings, Stdout,
-        Usage, endpoint::Base,
+        Capability, Code, Failure, Header, Http, HttpBuildError, HttpErrorCode, Proposal, Provider,
+        Request, Settings, Stdout, Usage,
+        endpoint::{Base, InvalidBase},
     },
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use spawn::{Spawn, SpawnInput};
 
 struct Control;
 
 #[derive(Parser)]
-#[command(
-    name = "dekopon",
-    version,
-    about = "Inspect and configure the current Dekopon agent"
-)]
+#[command(name = "dekopon", version, about = Control::DESCRIPTION)]
 struct Command {
     #[command(subcommand)]
     resource: Resource,
@@ -26,7 +29,7 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the current agent
+    /// Inspect the current agent or delegate a task
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,
@@ -42,6 +45,8 @@ enum Resource {
 enum AgentOperation {
     /// Read the configured model and limits for this agent's current route
     Inspect,
+    /// Run a task on another model with optional text from stdin and print its answer
+    Spawn(SpawnInput),
 }
 
 #[derive(Subcommand)]
@@ -59,25 +64,30 @@ enum SettingsOperation {
 impl Provider for Control {
     const ID: &'static str = "gateway-control";
     const COMMAND_WORDS: &'static [&'static str] = &["dekopon"];
-    const DESCRIPTION: &'static str = "Inspect the agent and manage its personal settings";
+    const DESCRIPTION: &'static str =
+        "Inspect the agent, delegate tasks and manage personal settings";
     type Args = Command;
-    type Capabilities = (Inspect, ReadSettings, PatchSettings);
+    type Capabilities = (Inspect, ReadSettings, PatchSettings, Spawn);
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
-        if stdin_piped {
-            return Err(Usage::new("dekopon does not read stdin"));
-        }
-        match args.resource {
+        let proposal = match args.resource {
+            Resource::Agent {
+                operation: AgentOperation::Spawn(input),
+            } => return Ok(Proposal::to::<Spawn>(input)),
             Resource::Agent {
                 operation: AgentOperation::Inspect,
-            } => Ok(Proposal::to::<Inspect>(Input {})),
+            } => Proposal::to::<Inspect>(Input {}),
             Resource::Settings {
                 operation: SettingsOperation::Show,
-            } => Ok(Proposal::to::<ReadSettings>(Input {})),
+            } => Proposal::to::<ReadSettings>(Input {}),
             Resource::Settings {
                 operation: SettingsOperation::Patch { json },
-            } => Ok(Proposal::to::<PatchSettings>(PatchInput { json })),
+            } => Proposal::to::<PatchSettings>(PatchInput { json }),
+        };
+        if stdin_piped {
+            return Err(Usage::new("only dekopon agent spawn reads stdin"));
         }
+        Ok(proposal)
     }
 }
 
@@ -109,7 +119,7 @@ impl Capability for Inspect {
         out: &mut Stdout,
     ) -> Result<(), ControlError> {
         let request = gateway_request("GET", "/v1/agent", settings)?;
-        send(&http, request, out)
+        send(&http, request, Reply::Json, out)
     }
 }
 
@@ -131,7 +141,7 @@ impl Capability for ReadSettings {
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
         let request = gateway_request("GET", "/v1/settings", settings)?;
-        send(&http, request, out)
+        send(&http, request, Reply::Json, out)
     }
 }
 
@@ -159,12 +169,8 @@ impl Capability for PatchSettings {
         (http, settings): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
-        let json = Header::text("content-type", "application/json")
-            .map_err(|_error| ControlError::Endpoint)?;
-        let request = gateway_request("PATCH", "/v1/settings", settings)?
-            .with_header(json)
-            .with_body(input.json.into_bytes());
-        send(&http, request, out)
+        let request = json_request("PATCH", "/v1/settings", settings, input.json.into_bytes())?;
+        send(&http, request, Reply::Json, out)
     }
 }
 
@@ -177,50 +183,100 @@ fn gateway_request(
         .into_inner()
         .origin
         .join(path)
-        .map_err(|_error| ControlError::Endpoint)?;
-    Request::new(method, endpoint.as_str()).map_err(|_error| ControlError::Endpoint)
+        .map_err(ControlError::Endpoint)?;
+    Request::new(method, endpoint).map_err(ControlError::Build)
 }
 
-fn send(http: &Http, request: Request, out: &mut Stdout) -> Result<(), ControlError> {
-    let response = http.send(request).map_err(|_error| ControlError::Request)?;
+fn json_request(
+    method: &str,
+    path: &str,
+    settings: Settings<Endpoint>,
+    body: Vec<u8>,
+) -> Result<Request, ControlError> {
+    let json = Header::text("content-type", "application/json").map_err(ControlError::Build)?;
+    Ok(gateway_request(method, path, settings)?
+        .with_header(json)
+        .with_body(body))
+}
+
+enum Reply {
+    Json,
+    Answer,
+}
+
+fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result<(), ControlError> {
+    let response = http
+        .send(request)
+        .map_err(|error| ControlError::Request(error.code))?;
     if response.status != 200 {
-        return Err(ControlError::Refused(response.status));
+        return Err(match reply {
+            Reply::Json => ControlError::Refused(response.status),
+            Reply::Answer => spawn::refusal(response),
+        });
     }
     out.write_all(&response.body)
         .and_then(|()| out.write_all(b"\n"))
-        .map_err(|_error| ControlError::Output)
+        .map_err(|error| ControlError::Output(error.kind()))
 }
 
 #[derive(Debug)]
 enum ControlError {
-    Endpoint,
-    Request,
+    Endpoint(InvalidBase),
+    Build(HttpBuildError),
+    Request(HttpErrorCode),
     Refused(u16),
-    Output,
+    InvalidModel,
+    Input(io::ErrorKind),
+    TooLarge,
+    Encode(serde_json::Error),
+    SpawnRefused(u16, String),
+    Output(io::ErrorKind),
 }
 
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Endpoint => f.write_str("invalid gateway endpoint"),
-            Self::Request => f.write_str("the broker could not send the gateway control request"),
+            Self::Endpoint(error) => write!(f, "invalid gateway endpoint: {error}"),
+            Self::Build(error) => write!(f, "invalid gateway request: {error}"),
+            Self::Request(code) => write!(
+                f,
+                "the broker could not send the gateway control request: {code}"
+            ),
+            Self::InvalidModel => {
+                f.write_str("model must match [a-z0-9][a-z0-9._-]* and be at most 64 bytes")
+            }
+            Self::Input(kind) => write!(f, "could not read UTF-8 text from stdin: {kind}"),
+            Self::TooLarge => {
+                f.write_str("the task and input exceed the gateway request size limit")
+            }
+            Self::Encode(error) => write!(f, "could not encode the task and input: {error}"),
+            Self::SpawnRefused(_, reason) => f.write_str(reason),
             Self::Refused(status) => {
                 write!(f, "gateway request failed with HTTP status {status}")
             }
-            Self::Output => f.write_str("could not write gateway output"),
+            Self::Output(kind) => write!(f, "could not write gateway output: {kind}"),
         }
     }
 }
 
+impl std::error::Error for ControlError {}
+
 impl Failure for ControlError {
     fn code(&self) -> Code {
         Code::new(match self {
-            Self::Endpoint => "invalid-endpoint",
-            Self::Request => "http-failed",
-            Self::Refused(_) => "gateway-refused",
-            Self::Output => "output-failed",
+            Self::Endpoint(_) | Self::Build(_) => "invalid-endpoint",
+            Self::Request(_) => "http-failed",
+            Self::InvalidModel | Self::Input(_) | Self::TooLarge | Self::SpawnRefused(400, _) => {
+                return Code::INVALID_INPUT;
+            }
+            Self::Encode(_) => "encoding-failed",
+            Self::Refused(_) | Self::SpawnRefused(_, _) => "gateway-refused",
+            Self::Output(_) => "output-failed",
         })
     }
 }
 
 dekopon_provider_sdk::export!(Control);
+
+#[cfg(test)]
+mod tests;

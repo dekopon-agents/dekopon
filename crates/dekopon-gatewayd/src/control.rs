@@ -198,7 +198,7 @@ fn settings_openapi() -> serde_json::Value {
     })
 }
 
-fn router(
+pub(crate) fn router(
     generation: CurrentGeneration,
     verifier: Verifier,
     durable: Option<Arc<DurableStore>>,
