@@ -4,6 +4,7 @@ capabilities:
     constraints: { timeoutMs: 2000 } # broker authorization component, not the job runtime
     capabilities:
       gateway-actions.progress: {} # chat-progress TEXT [--eta SECONDS]
+      gateway-actions.post: {} # chat-progress --post [TEXT]
       gateway-actions.inspect-agent-config: {} # bounded effective settings for this turn
       gateway-actions.start-job: {} # start a job with Bash &
       gateway-actions.list-jobs: {} # list the caller's jobs
