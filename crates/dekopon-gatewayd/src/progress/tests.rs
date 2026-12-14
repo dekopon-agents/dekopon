@@ -650,7 +650,7 @@ fn recorded_delta() -> ModelText {
     dekopon_test_support::scripted_text(&events)
 }
 
-async fn note_event(text: &str, eta: Option<Duration>) -> ProgressEvent {
+pub(crate) async fn note_event(text: &str, eta: Option<Duration>) -> ProgressEvent {
     producer_events(text, eta, None).await.pop().unwrap()
 }
 
@@ -759,7 +759,7 @@ async fn a_note_masks_tool_events_until_the_next_model_turn() {
 
 #[tokio::test]
 async fn a_later_note_replaces_the_line_and_steering_clears_it() {
-    let first = note_event("first", None).await;
+    let first = note_event("plan: Read | Write", None).await;
     let second = note_event("second", None).await;
     tokio::time::pause();
     let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
@@ -768,9 +768,9 @@ async fn a_later_note_replaces_the_line_and_steering_clears_it() {
     settle().await;
     harness.sink.emit(second);
     settle().await;
-    assert_eq!(harness.recorder.texts(), ["first…"]);
+    assert_eq!(harness.recorder.texts(), ["plan: Read | Write…"]);
     advance(Duration::from_secs(4)).await;
-    assert_eq!(harness.recorder.texts(), ["first…", "second…"]);
+    assert_eq!(harness.recorder.texts(), ["plan: Read | Write…", "second…"]);
     harness.sink.emit(ProgressEvent::Steered { turn: 1 });
     settle().await;
     advance(Duration::from_secs(4)).await;

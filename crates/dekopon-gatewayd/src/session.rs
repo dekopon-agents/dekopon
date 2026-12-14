@@ -3233,7 +3233,7 @@ async fn session_turn(
         | crate::transport::ReplyTarget::WhatsApp { .. } => Some(RESTRICTED_REPLY_ASSETS_NOTE),
         _ => None,
     };
-    let instructions = [
+    let mut instructions = [
         authored_instructions,
         memory_surface
             .as_ref()
@@ -3473,6 +3473,15 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    if settings.mode == crate::config::LivenessMode::Native
+        && driver.slack().is_some()
+        && message.liveness.is_some()
+        && leg.is_granted("gateway-actions.progress")
+        && leg.has_command_word("chat-progress")
+    {
+        instructions.push_str("\n\n");
+        instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
+    }
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
