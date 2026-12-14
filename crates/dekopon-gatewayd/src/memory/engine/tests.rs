@@ -1766,8 +1766,8 @@ fn native_only_retains_originals_across_the_hot_edge_and_reload() {
 
     let pressure = projection_in_mode(&journal, &appended.prior, 8, 36, NativeOnly);
     assert!(pressure.repacked);
-    assert_eq!(pressure.omitted.len(), 2);
-    assert_eq!(projected_text(&pressure), "appended original");
+    assert_eq!(pressure.omitted, [older.id]);
+    assert_eq!(projected_text(&pressure), "newer originalappended original");
     assert_eq!(
         summaries_of(&journal, 1),
         vec![Slot::Generated("stored summary".to_owned())],
@@ -1967,7 +1967,7 @@ fn consecutive_turns_differ_at_the_hot_edge_only() {
         let prior = previous
             .as_ref()
             .map_or(&[][..], |projected| &projected.prior);
-        let (projected, _ids) = window_projection(&journal, prior, (2, MAX_TURNS, 1_500));
+        let (projected, _ids) = window_projection(&journal, prior, (2, MAX_TURNS, 1_200));
         if let Some(previous) = &previous {
             assert!(
                 !(previous.repacked && projected.repacked),

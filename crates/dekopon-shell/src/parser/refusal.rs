@@ -18,6 +18,13 @@ impl ParseError {
     pub(crate) fn lexical(line: usize, refusal: LexError) -> Self {
         Self::Lex { line, refusal }
     }
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Lex { refusal, .. } => refusal.to_string(),
+            Self::Refused { refusal, .. } => refusal.to_string(),
+            Self::TooDeep { refusal, .. } => refusal.to_string(),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn line(&self) -> usize {
         match self {
@@ -116,8 +123,12 @@ pub(crate) enum Refusal {
         source: Stream,
         target: Stream,
     },
-    ArrayLiteral,
-    ElementAssignment,
+    ListToElement,
+    ArrayBeforeCommand,
+    UnclosedList {
+        name: String,
+        found: Found,
+    },
     ArithmeticCommand,
     Subshell,
     MultipleHereDocuments,
@@ -197,8 +208,9 @@ impl std::fmt::Display for Refusal {
             Self::ConditionalPattern { character } => write!(formatter, "`[[ == ]]` patterns are literal: `{character}` is not supported; quote it as `'{character}'` or use `jq`"),
             Self::ExpectedRedirectBuffer => formatter.write_str("expected an in-memory buffer name after a redirection operator"),
             Self::SelfDuplication { source, target } => write!(formatter, "`{}>&{}` redirects a stream onto itself and would do nothing", source.descriptor(), target.descriptor()),
-            Self::ArrayLiteral => formatter.write_str("bash array literals `name=(a b c)` and `name+=(d)`: arrays are not supported yet; keep the array as JSON, as in `name='[\"a\",\"b\",\"c\"]'` or `name=$(... | jq ...)`, and index it with `${name[0]}`"),
-            Self::ElementAssignment => formatter.write_str("element assignments `name[index]=value` and `name[index]+=value`: arrays are not supported yet; rebuild the JSON value with `jq`, as in `name=$(printf '%s' \"$name\" | jq -c '.[0] = \"x\"')`"),
+            Self::ListToElement => formatter.write_str("cannot assign list to array member: `name[index]=( ... )` puts a list in one element; assign the list to the array, as in `name=( ... )`, or one word to the element"),
+            Self::ArrayBeforeCommand => formatter.write_str("array assignments `name=( ... )` and `name[index]=value` cannot come before a command; assign the array on its own line first"),
+            Self::UnclosedList { name, found } => write!(formatter, "expected `)` to close the array list `{name}=( ... )`, found {found}; a list holds only words and `[subscript]=value` items"),
             Self::ArithmeticCommand => formatter.write_str("the arithmetic command `(( ... ))` is not supported; use the arithmetic expansion `x=$(( ... ))`, or `[ ... ]` to test a value"),
             Self::Subshell => formatter.write_str("subshells `( ... )` are not supported: this shell forks no processes; use a function instead"),
             Self::MultipleHereDocuments => formatter.write_str("a command accepts at most one here-document"),

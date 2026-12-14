@@ -400,6 +400,7 @@ enum Continuation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
+    Bedrock,
     Codex,
     OpenRouter,
     OpenAiCompatible,
@@ -688,7 +689,7 @@ pub trait ChatModel: Send + Sync {
                 on_event(event)
             },
         );
-        settle(admission, &result, None);
+        settle(&budget, admission, None, &result, None);
         result
     }
 

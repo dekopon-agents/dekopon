@@ -10,6 +10,7 @@
 )]
 pub mod asset;
 
+pub mod bedrock;
 pub mod blocking;
 pub mod body;
 pub mod chatgpt;

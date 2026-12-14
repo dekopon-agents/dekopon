@@ -261,7 +261,10 @@ fn standalone_gateway_examples_pass_check_offline() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 6, "one example per transport kind");
+    assert_eq!(
+        checked, 7,
+        "one example per transport kind and one for Bedrock"
+    );
 }
 
 fn gateway_diff(

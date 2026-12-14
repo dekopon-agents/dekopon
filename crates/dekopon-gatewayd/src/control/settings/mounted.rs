@@ -214,8 +214,36 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
             before + usize::from(reaches_gateway)
         );
     }
+    assert_footer_settings(&broker).await;
     server.abort();
     let _stopped = server.await;
+}
+
+async fn assert_footer_settings(broker: &Broker) {
+    let sample = "queue 180 s · 10 s · 🔥 (retry ☃️)";
+    let standard = "model-a · 2 steps · 10 s";
+    for (index, (patch, line)) in [
+        (
+            Some(r#"{"preview":true,"set":{"footer":["queueWait","workTime","cache"]}}"#),
+            sample,
+        ),
+        (None, standard),
+        (
+            Some(r#"{"set":{"footer":["queueWait","workTime","cache"]}}"#),
+            sample,
+        ),
+        (None, sample),
+        (Some(r#"{"reset":["footer"]}"#), standard),
+        (None, standard),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (result, bytes) = invoke(broker, patch, index + 100).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["effective"]["footerPreview"], line);
+    }
 }
 
 fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden: &[&str]) {

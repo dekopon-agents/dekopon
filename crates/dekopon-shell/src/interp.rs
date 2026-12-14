@@ -4,6 +4,8 @@ use dekopon_process::{
     CallBudget, ExitCode, JOBS_OFF, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
     TreeContext,
 };
+mod array;
+use array::Binding;
 mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
@@ -29,9 +31,9 @@ use serde_json::Value;
 use crate::{
     CapabilityCallResult, CapabilityInvoker, JobSeed, ScriptOutcome,
     ast::{
-        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assignment, Background,
+        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
         CaseStatement, Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument,
-        IfStatement, Index, Modifier, Parameter, Pattern, Pipeline, Program, Redirect,
+        IfStatement, Index, ListItem, Modifier, Parameter, Pattern, Pipeline, Program, Redirect,
         RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
@@ -40,7 +42,7 @@ use crate::{
     },
     job::ScriptJobs,
     limits::{Budget, OutputBuffer},
-    parser::{expanded_pattern, parse, pattern_metacharacter},
+    parser::{Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter},
     value::{self, display},
 };
 
@@ -578,7 +580,7 @@ enum FrameKind {
 #[derive(Debug, Default)]
 struct Frame {
     kind: FrameKind,
-    locals: BTreeMap<String, Option<Value>>,
+    locals: BTreeMap<String, Option<Binding>>,
     positional: Vec<Value>,
     local_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     _positional_charges: Vec<dekopon_process::RetainedBytes>,
@@ -638,6 +640,7 @@ pub(crate) fn run_with_tree(
             prev.map(|prev| ("PREV".to_owned(), Value::String(prev.to_owned())))
                 .into_iter()
                 .chain([("IFS".to_owned(), Value::String(DEFAULT_IFS.to_owned()))])
+                .map(|(name, value)| (name, Binding::Scalar(value)))
                 .collect(),
         ),
         global_charges: BTreeMap::new(),
@@ -763,6 +766,11 @@ fn conclude(
     }
 }
 
+enum IndexKeys {
+    Element(usize),
+    Path(Vec<String>),
+}
+
 #[derive(Clone, Copy)]
 enum ExpansionOutput {
     Legacy,
@@ -817,7 +825,7 @@ struct Evaluator<'a> {
     nesting: nesting::Nesting,
     limits: Limits,
     output: OutputBuffer,
-    globals: Arc<BTreeMap<String, Value>>,
+    globals: Arc<BTreeMap<String, Binding>>,
     global_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     buffer_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     frames: Vec<Frame>,
@@ -877,7 +885,7 @@ struct HeldTail<'a> {
 }
 
 pub(crate) struct JobScope {
-    globals: Arc<BTreeMap<String, Value>>,
+    globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, Vec<u8>>>,
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
@@ -1016,45 +1024,95 @@ impl<'a> Evaluator<'a> {
             || self.globals.contains_key(name)
     }
 
-    fn lookup(&self, name: &str) -> Option<&Value> {
+    fn binding(&self, name: &str) -> Option<&Binding> {
         for frame in self.frames.iter().rev() {
-            if let Some(value) = frame.locals.get(name) {
-                return value.as_ref();
+            if let Some(binding) = frame.locals.get(name) {
+                return binding.as_ref();
             }
         }
         self.globals.get(name)
     }
 
+    fn lookup(&self, name: &str) -> Option<&Value> {
+        self.binding(name).and_then(Binding::first)
+    }
+
     fn assign(&mut self, name: &str, mut result: CommandResult) -> Result<(), LimitExceeded> {
-        if let Some(frame) = self
-            .frames
-            .iter_mut()
-            .rev()
-            .find(|frame| frame.locals.contains_key(name))
-        {
-            frame.locals.remove(name);
-            frame.local_charges.remove(name);
-            retain_value(&self.budget, &result.value, &mut result.retained)?;
-            frame.locals.insert(name.to_owned(), Some(result.value));
-            frame.local_charges.insert(name.to_owned(), result.retained);
-        } else {
-            self.unshare_globals()?;
-            Arc::make_mut(&mut self.globals).remove(name);
-            self.global_charges.remove(name);
-            retain_value(&self.budget, &result.value, &mut result.retained)?;
-            Arc::make_mut(&mut self.globals).insert(name.to_owned(), result.value);
-            self.global_charges.insert(name.to_owned(), result.retained);
-        }
-        Ok(())
+        self.with_binding(name, |budget, slot, charges| match slot {
+            Some(Binding::Indexed { items, count }) => {
+                result.retained.clear();
+                array::Elements::indexed(items, count).put(
+                    budget,
+                    charges,
+                    0,
+                    into_text(result.value),
+                    false,
+                )
+            }
+            Some(Binding::Scalar(_)) | None => {
+                charges.clear();
+                retain_value(budget, &result.value, &mut result.retained)?;
+                *slot = Some(Binding::Scalar(result.value));
+                *charges = result.retained;
+                Ok(())
+            }
+        })
     }
 
     fn assignment(&mut self, assignment: &Assignment) -> Result<(), CommandFailure> {
-        let result = self.expanded_assignment(&assignment.value)?;
-        if assignment.append {
-            return self.append(&assignment.name, &assignment.value, result);
+        let name = &assignment.name;
+        let word = match &assignment.value {
+            Assigned::Word(word) => word,
+            Assigned::Element { subscript, value } => {
+                return self.assign_element(name, subscript, value, assignment.append);
+            }
+            Assigned::List(items) => return self.assign_list(name, items, assignment.append),
+        };
+        let result = self.expanded_assignment(word)?;
+        if let Some(binding) = self.binding(name) {
+            if assignment.append {
+                return self.append(name, result);
+            }
+            if let Binding::Indexed { .. } = binding {
+                return Ok(self.assign(name, result)?);
+            }
         }
-        let value = self.captured(&assignment.value, result)?;
-        Ok(self.assign(&assignment.name, value)?)
+        let value = self.captured(word, result)?;
+        Ok(self.assign(name, value)?)
+    }
+
+    fn with_binding<E: From<LimitExceeded>>(
+        &mut self,
+        name: &str,
+        change: impl FnOnce(
+            &mut Budget,
+            &mut Option<Binding>,
+            &mut Vec<dekopon_process::RetainedBytes>,
+        ) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let budget = &mut self.budget;
+        let local = self.frames.iter_mut().rev().find_map(|frame| {
+            let Frame {
+                locals,
+                local_charges,
+                ..
+            } = frame;
+            locals
+                .get_mut(name)
+                .map(|slot| (slot, local_charges.entry(name.to_owned()).or_default()))
+        });
+        if let Some((slot, charges)) = local {
+            return change(budget, slot, charges);
+        }
+        self.unshare_globals()?;
+        let globals = Arc::make_mut(&mut self.globals);
+        let mut slot = globals.remove(name);
+        let charges = self.global_charges.entry(name.to_owned()).or_default();
+        let changed = change(&mut self.budget, &mut slot, charges);
+        if let Some(binding) = slot {
+            globals.insert(name.to_owned(), binding);
+        }
+        changed
     }
 
     fn prefix_assignment(
@@ -1062,66 +1120,51 @@ impl<'a> Evaluator<'a> {
         assignment: &Assignment,
         restore: &mut Option<usize>,
     ) -> Result<(), CommandFailure> {
+        let word = match &assignment.value {
+            Assigned::Word(word) => word,
+            Assigned::Element { .. } | Assigned::List(_) => {
+                return Err(CommandFailure::Fatal(FatalError::Unsupported(
+                    Refusal::ArrayBeforeCommand.to_string(),
+                )));
+            }
+        };
         let appends = assignment.append && self.declared(&assignment.name);
-        let result = self.expanded_assignment(&assignment.value)?;
+        let result = self.expanded_assignment(word)?;
         let value = match self.lookup(&assignment.name) {
             Some(current) if appends => {
                 prefix_append(&self.budget, &assignment.name, current, result)?
             }
-            Some(_) | None => self.captured(&assignment.value, result)?,
+            Some(_) | None => self.captured(word, result)?,
         };
         Ok(self.assign_prefix(&assignment.name, value, restore)?)
     }
 
-    fn append(
-        &mut self,
-        name: &str,
-        word: &Word,
-        mut result: CommandResult,
-    ) -> Result<(), CommandFailure> {
-        let local = self
-            .frames
-            .iter()
-            .rposition(|frame| frame.locals.contains_key(name));
-        if local.is_none() {
-            self.unshare_globals()?;
-        }
-        let (slot, charges) = match local {
-            Some(index) => {
-                let frame = &mut self.frames[index];
-                (
-                    frame.locals.get_mut(name).and_then(Option::as_mut),
-                    frame.local_charges.entry(name.to_owned()).or_default(),
-                )
+    fn append(&mut self, name: &str, mut result: CommandResult) -> Result<(), CommandFailure> {
+        self.with_binding(name, |budget, slot, charges| {
+            let text = appended_text(budget, &mut result)?;
+            result.retained.clear();
+            match slot {
+                Some(Binding::Indexed { items, count }) => {
+                    array::Elements::indexed(items, count).put(budget, charges, 0, text, true)?;
+                }
+                Some(Binding::Scalar(Value::Array(_) | Value::Object(_))) => {
+                    return Err(json_append(name));
+                }
+                Some(Binding::Scalar(value)) => {
+                    let before = value_bytes(value);
+                    let mut current = into_text(std::mem::take(value));
+                    let after = VALUE_NODE_BYTES + (current.len() + text.len()) as u64;
+                    grow_charge(budget, charges, after - before)?;
+                    current.push_str(&text);
+                    *value = Value::String(current);
+                }
+                None => {
+                    grow_charge(budget, charges, VALUE_NODE_BYTES + text.len() as u64)?;
+                    *slot = Some(Binding::Scalar(Value::String(text)));
+                }
             }
-            None => (
-                Arc::make_mut(&mut self.globals).get_mut(name),
-                self.global_charges.entry(name.to_owned()).or_default(),
-            ),
-        };
-        let Some(slot) = slot else {
-            let value = self.captured(word, result)?;
-            return Ok(self.assign(name, value)?);
-        };
-        let rendered = match &*slot {
-            Value::String(_) => None,
-            Value::Null | Value::Bool(_) | Value::Number(_) => Some(display(slot)),
-            Value::Array(_) | Value::Object(_) => return Err(json_append(name)),
-        };
-        let text = appended_text(&self.budget, &mut result)?;
-        result.retained.clear();
-        let added = (text.len() + rendered.as_ref().map_or(0, String::len)) as u64;
-        match charges.last_mut() {
-            Some(charge) => charge.grow(added)?,
-            None => charges.push(self.budget.charge_value_bytes(added)?),
-        }
-        if let Some(rendered) = rendered {
-            *slot = Value::String(rendered);
-        }
-        if let Value::String(current) = slot {
-            current.push_str(&text);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn unshare_globals(&mut self) -> Result<(), LimitExceeded> {
@@ -1129,8 +1172,8 @@ impl<'a> Evaluator<'a> {
             let copied = self
                 .globals
                 .iter()
-                .map(|(name, value)| {
-                    let charge = self.budget.charge_value_bytes(value_bytes(value))?;
+                .map(|(name, binding)| {
+                    let charge = self.budget.charge_value_bytes(binding.bytes())?;
                     Ok((name.clone(), vec![charge]))
                 })
                 .collect::<Result<BTreeMap<_, _>, LimitExceeded>>()?;
@@ -1188,12 +1231,13 @@ impl<'a> Evaluator<'a> {
         if value.is_none() && prefix.is_none() && self.frames[index].locals.contains_key(name) {
             return Ok(());
         }
+        let value = value.map(Binding::Scalar);
         let borrowed = value
             .as_ref()
             .or_else(|| prefix.and_then(|frame| frame.locals.get(name).and_then(Option::as_ref)));
         let charge = self
             .budget
-            .charge_value_bytes(borrowed.map_or(0, value_bytes))?;
+            .charge_value_bytes(borrowed.map_or(0, Binding::bytes))?;
         let value =
             value.or_else(|| prefix.and_then(|frame| frame.locals.get(name).cloned().flatten()));
         let frame = &mut self.frames[index];
@@ -1638,7 +1682,7 @@ impl<'a> Evaluator<'a> {
         );
         self.global_charges.remove("PIPESTATUS");
         let charge = self.budget.charge_value_bytes(value_bytes(&value))?;
-        Arc::make_mut(&mut self.globals).insert("PIPESTATUS".to_owned(), value);
+        Arc::make_mut(&mut self.globals).insert("PIPESTATUS".to_owned(), Binding::Scalar(value));
         self.global_charges
             .insert("PIPESTATUS".to_owned(), vec![charge]);
         Ok(())
@@ -1956,7 +2000,7 @@ impl<'a> Evaluator<'a> {
                     name.clone(),
                     vec![
                         self.budget
-                            .charge_value_bytes(value.as_ref().map_or(0, value_bytes))?,
+                            .charge_value_bytes(value.as_ref().map_or(0, Binding::bytes))?,
                     ],
                 );
             }
@@ -2019,8 +2063,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn adopt(&mut self) -> Result<(), LimitExceeded> {
-        for (name, value) in self.globals.iter() {
-            let charge = self.budget.charge_value_bytes(value_bytes(value))?;
+        for (name, binding) in self.globals.iter() {
+            let charge = self.budget.charge_value_bytes(binding.bytes())?;
             self.global_charges.insert(name.clone(), vec![charge]);
         }
         for (name, bytes) in self.buffers.iter() {
@@ -3400,13 +3444,22 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    fn joins_array_assignment(&self, parameter: &Parameter) -> bool {
+        if let Parameter::Named { name, .. } = parameter
+            && splits_inside_quotes(parameter)
+        {
+            return matches!(self.binding(name), Some(Binding::Indexed { .. }));
+        }
+        false
+    }
+
     fn expanded_assignment(&mut self, word: &Word) -> Result<CommandResult, CommandFailure> {
         if let [WordPart::CommandSubstitution(program)] = word.parts.as_slice() {
             return self.run_substitution(program);
         }
         let start = self.expansion_charges.len();
         let value = match word.parts.as_slice() {
-            [WordPart::Parameter(parameter)] => {
+            [WordPart::Parameter(parameter)] if !self.joins_array_assignment(parameter) => {
                 let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
                 let charge = self.charge_uncovered(&value, start)?;
                 self.expansion_charges.push(charge);
@@ -4686,12 +4739,27 @@ impl<'a> Evaluator<'a> {
         output: ExpansionOutput,
     ) -> Result<(Value, bool), CommandFailure> {
         let mark = self.expansion_charges.len();
-        let keys = self.index_keys(indices)?;
-        let (selected, bound) = self.selected(name, &keys);
         let joins = match output {
             ExpansionOutput::Fields => false,
             ExpansionOutput::Legacy | ExpansionOutput::Unsplit | ExpansionOutput::Value => true,
         };
+        if let (Some(Binding::Indexed { items, .. }), [index @ (Index::All | Index::AllJoined)]) =
+            (self.binding(name), indices)
+        {
+            let values: Vec<_> = items
+                .iter()
+                .filter(|value| !value.is_null())
+                .cloned()
+                .collect();
+            if let Index::AllJoined = index
+                && joins
+            {
+                return Ok((Value::String(self.ifs_join(&values)?), true));
+            }
+            return Ok((Value::Array(values), true));
+        }
+        let keys = self.index_keys(name, indices)?;
+        let (selected, bound) = self.selected(name, &keys);
         let (value, joined) = match indices.last() {
             Some(Index::AllJoined) if joins => {
                 let values = match selected {
@@ -4717,8 +4785,13 @@ impl<'a> Evaluator<'a> {
     }
 
     fn named_length(&mut self, name: &str, indices: &[Index]) -> Result<Value, CommandFailure> {
+        if let (Some(Binding::Indexed { count, .. }), [Index::All | Index::AllJoined]) =
+            (self.binding(name), indices)
+        {
+            return Ok(Value::from(*count));
+        }
         let mark = self.expansion_charges.len();
-        let keys = self.index_keys(indices)?;
+        let keys = self.index_keys(name, indices)?;
         let (selected, bound) = self.selected(name, &keys);
         if self.options.nounset && !bound {
             return Err(unbound(name));
@@ -4728,7 +4801,14 @@ impl<'a> Evaluator<'a> {
         Ok(length)
     }
 
-    fn index_keys(&mut self, indices: &[Index]) -> Result<Vec<String>, CommandFailure> {
+    fn index_keys(&mut self, name: &str, indices: &[Index]) -> Result<IndexKeys, CommandFailure> {
+        if let [Index::At(word)] = indices
+            && let Some(Binding::Indexed { items, .. }) = self.binding(name)
+        {
+            let length = items.len();
+            let index = self.subscript(name, word)?;
+            return Ok(IndexKeys::Element(array::resolve(name, index, length)?));
+        }
         let mut keys = Vec::new();
         for index in indices {
             match index {
@@ -4740,18 +4820,26 @@ impl<'a> Evaluator<'a> {
                 Index::All | Index::AllJoined => {}
             }
         }
-        Ok(keys)
+        Ok(IndexKeys::Path(keys))
     }
 
-    fn selected(&self, name: &str, keys: &[String]) -> (Option<&Value>, bool) {
-        let root = self.lookup(name);
-        if keys.is_empty() {
-            return (root, root.is_some());
-        }
-        let selected = root.and_then(|root| {
-            keys.iter()
-                .try_fold(root, |value, key| value::index(value, key))
-        });
+    fn selected(&self, name: &str, keys: &IndexKeys) -> (Option<&Value>, bool) {
+        let selected = match keys {
+            IndexKeys::Element(index) => match self.binding(name) {
+                Some(Binding::Indexed { items, .. }) => items.get(*index),
+                Some(Binding::Scalar(_)) | None => None,
+            },
+            IndexKeys::Path(keys) => {
+                let root = self.lookup(name);
+                if keys.is_empty() {
+                    return (root, root.is_some());
+                }
+                root.and_then(|root| {
+                    keys.iter()
+                        .try_fold(root, |value, key| value::index(value, key))
+                })
+            }
+        };
         (selected, selected.is_some_and(|value| !value.is_null()))
     }
 
@@ -5153,15 +5241,35 @@ fn retain_value(
     if needed > charged {
         charges.push(budget.charge_value_bytes(needed - charged)?);
     } else {
-        let mut excess = charged - needed;
-        for charge in charges.iter_mut().rev() {
-            let refund = excess.min(charge.bytes());
-            charge.shrink(refund);
-            excess -= refund;
-        }
-        charges.retain(|charge| charge.bytes() > 0);
+        refund_charge(charges, charged - needed);
     }
     Ok(())
+}
+
+fn grow_charge(
+    budget: &Budget,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    bytes: u64,
+) -> Result<(), LimitExceeded> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    match charges.last_mut() {
+        Some(charge) => charge.grow(bytes),
+        None => {
+            charges.push(budget.charge_value_bytes(bytes)?);
+            Ok(())
+        }
+    }
+}
+
+fn refund_charge(charges: &mut Vec<dekopon_process::RetainedBytes>, mut bytes: u64) {
+    for charge in charges.iter_mut().rev() {
+        let refund = bytes.min(charge.bytes());
+        charge.shrink(refund);
+        bytes -= refund;
+    }
+    charges.retain(|charge| charge.bytes() > 0);
 }
 
 fn capture_charges(captured: &mut [CommandResult]) -> Vec<dekopon_process::RetainedBytes> {

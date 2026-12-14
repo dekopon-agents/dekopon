@@ -4,7 +4,13 @@ use super::{FOOTER_MARKER, is_uuid_v4};
 
 const MAX_BLOCKS: usize = 3;
 const MAX_FIELDS: usize = 4;
-const MAX_BYTES: usize = 1024;
+pub(super) const MAX_BYTES: usize = 1024;
+
+const VERSION: &str = "v2:";
+
+pub(super) fn single_id(uuid: &str) -> String {
+    format!("{FOOTER_MARKER}{VERSION}{uuid}:1/1")
+}
 
 pub(super) fn group_size(last: &Value) -> Option<usize> {
     let (_, position, count) = marker(last)?;
@@ -47,7 +53,7 @@ fn marker(block: &Value) -> Option<(&str, usize, usize)> {
         .get("block_id")?
         .as_str()?
         .strip_prefix(FOOTER_MARKER)?;
-    let (uuid, order) = id.strip_prefix("v2:")?.split_once(':')?;
+    let (uuid, order) = id.strip_prefix(VERSION)?.split_once(':')?;
     if !is_uuid_v4(uuid) || uuid.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return None;
     }
