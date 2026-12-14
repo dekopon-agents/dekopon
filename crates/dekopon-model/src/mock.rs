@@ -131,6 +131,14 @@ impl MockResponse {
         }
     }
 
+    pub(crate) fn event_stream(body: Vec<u8>) -> Self {
+        Self {
+            body,
+            content_type: "application/vnd.amazon.eventstream",
+            ..Self::sse_bytes(&[])
+        }
+    }
+
     pub(crate) fn failure(status: u16, body: Value) -> Self {
         Self {
             status,

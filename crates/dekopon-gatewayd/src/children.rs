@@ -221,6 +221,7 @@ const fn served(config: &ModelConfig) -> bool {
     match config {
         ModelConfig::OpenaiCompatible { .. }
         | ModelConfig::ChatgptSubscription { .. }
+        | ModelConfig::Bedrock { .. }
         | ModelConfig::Openrouter { .. } => true,
         ModelConfig::Anthropic { .. } => false,
     }

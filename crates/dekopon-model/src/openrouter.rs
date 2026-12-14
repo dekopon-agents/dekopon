@@ -59,10 +59,10 @@ impl OpenRouterClient {
             http: InferenceHttp::new(timeout, extra_ca_bundles)?,
             endpoint: ENDPOINT.into(),
             name: model.clone(),
-            identity: parking_lot::RwLock::new(ModelKey::new(
-                crate::model::Backend::OpenRouter,
-                &model,
-            )),
+            identity: parking_lot::RwLock::new(
+                ModelKey::new(crate::model::Backend::OpenRouter, &model)
+                    .with_reported(Some(model.clone())),
+            ),
             model,
             token: Redacted::new(token),
             settings,
