@@ -147,6 +147,34 @@ impl CapabilityInvoker for Processes {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn jq_does_not_keep_provider_streams_open() {
+    dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into())
+        .expect("set jq worker");
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let shell = Interpreter::new(
+                    Limits {
+                        timeout: std::time::Duration::from_secs(5),
+                        ..Limits::default()
+                    },
+                    shell_threads(),
+                );
+                for _ in 0..125 {
+                    let outcome = shell.run(
+                        "echo '[1,2]' | relay | jq length; echo ${PIPESTATUS[@]}",
+                        &Processes::default(),
+                    );
+                    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+                    assert_eq!(outcome.output, "2\n0 0 0", "{outcome:?}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn an_asset_note_is_stage_stderr_not_piped_stdout() {
     let processes = Processes::default();
     let outcome =
