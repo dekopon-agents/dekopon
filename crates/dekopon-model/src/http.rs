@@ -224,7 +224,9 @@ impl InferenceHttp {
                         Some(context)
                     }
                     InferenceError::Cancelled => None,
-                    InferenceError::Authentication(AuthError::Credential(_))
+                    InferenceError::Authentication(
+                        AuthError::Credential(_) | AuthError::Aws(_),
+                    )
                     | InferenceError::Transport(
                         TransportFailure::Blocking(_)
                         | TransportFailure::Body(_)
@@ -246,7 +248,9 @@ impl InferenceHttp {
                     error,
                     InferenceError::InvalidRequest(_)
                         | InferenceError::Attachment(_)
-                        | InferenceError::Authentication(AuthError::Credential(_))
+                        | InferenceError::Authentication(
+                            AuthError::Credential(_) | AuthError::Aws(_)
+                        )
                         | InferenceError::Transport(
                             TransportFailure::Encoding(_)
                                 | TransportFailure::Blocking(_)
@@ -257,20 +261,24 @@ impl InferenceHttp {
                     span.record("error.phase", FailurePhase::BeforeSend.as_str());
                 }
                 if let Some(context) = context {
-                    span.record("error.phase", context.phase.as_str());
-                    if let Some(status) = context.status {
-                        span.record("http.status", status);
-                    }
-                    if let Some(code) = &context.code {
-                        span.record("provider.code", code);
-                    }
-                    if let Some(id) = &context.request_id {
-                        span.record("provider.request_id", id);
-                    }
+                    record_provider_failure(&span, context);
                 }
             }
         }
         progress.finish(&span, result)
+    }
+}
+
+fn record_provider_failure(span: &tracing::Span, context: &ProviderFailure) {
+    span.record("error.phase", context.phase.as_str());
+    if let Some(status) = context.status {
+        span.record("http.status", status);
+    }
+    if let Some(code) = &context.code {
+        span.record("provider.code", code);
+    }
+    if let Some(id) = &context.request_id {
+        span.record("provider.request_id", id);
     }
 }
 
@@ -280,6 +288,16 @@ pub(crate) struct InferenceResponse {
 }
 
 impl InferenceResponse {
+    pub(crate) async fn chunk(
+        &mut self,
+        control: &TurnControl,
+    ) -> Result<Option<bytes::Bytes>, InferenceError> {
+        control
+            .run(self.response.chunk())
+            .await?
+            .map_err(|source| http_failure(FailurePhase::ReadingBody, self.context.status, source))
+    }
+
     pub(crate) fn status(&self) -> u16 {
         self.response.status().as_u16()
     }
@@ -525,7 +543,7 @@ impl Progress {
             deltas: 0,
         }
     }
-    fn event(&mut self) {
+    pub(crate) fn event(&mut self) {
         if self.events == 0 {
             tracing::Span::current()
                 .record("timing.first_event_ms", millis(self.started.elapsed()));

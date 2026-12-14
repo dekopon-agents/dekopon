@@ -19863,6 +19863,7 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
 
 #[path = "tests/attribution.rs"]
 mod attribution;
+mod bedrock;
 #[path = "tests/durable_store.rs"]
 mod durable_store;
 mod github_burst;
