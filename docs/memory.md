@@ -93,10 +93,13 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-Direct messages belong to their sender. Ordinary channels share history among participants
-with matching grants. With [relaxed continuity](#durable-memory), journal replay and record
-reads cross grant changes within the conversation. A participant can recall results from
-tools they cannot run.
+`chatMemory.continuityPolicy` governs every agent's journal replay and record reads.
+Direct messages belong to their sender. Ordinary channels share history.
+Both require matching grants under `paranoid`.
+
+With `relaxed`, you keep your conversation as tools change. Shared threads replay other
+people's tool results even to participants with fewer tools. Text a tool fetched can
+steer the model on another person's later turn.
 
 With storage, registered participants in a Slack group DM or invited or followed private
 thread share retained turns, including tool results and record reads, across grant changes.
@@ -112,10 +115,10 @@ the chat service accepted the answer, and the model may retrieve but never recor
 turns never enter a prompt on their own. Recording does not deduplicate, and there is no deletion,
 export or encryption at rest.
 
-The broker's `chatMemory.continuityPolicy` covers journals and durable memory for the enabled
-agents. Set it alone for journals on all agents without durable storage.
-`paranoid` starts a new durable generation when effective authority changes, including GitHub
-facts or triggers a policy reads. Message and probe turns share one. `relaxed` never rotates.
+Only agents in `enabledAgents` get durable memory.
+[`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective
+authority changes, including GitHub facts or triggers a policy reads. Message and probe
+turns share one. `relaxed` never rotates.
 
 | `paranoid` [rotates](../crates/dekopon-broker/src/continuity.rs) on | Neither rotates on |
 |---|---|

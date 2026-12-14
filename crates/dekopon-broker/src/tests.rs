@@ -2035,20 +2035,6 @@ fn chat_memory_config_refuses_each_invalid_limit() {
 }
 
 #[test]
-fn relaxed_continuity_applies_only_to_the_enabled_agents() {
-    use dekopon_storage_host::ContinuityPolicy::{Paranoid, Relaxed};
-    let memory = super::ChatMemory::Durable(ChatMemoryConfig {
-        continuity_policy: Relaxed,
-        ..valid_memory_config()
-    });
-    assert_eq!(memory.continuity_for(&"reviewer".parse().unwrap()), Relaxed);
-    assert_eq!(
-        memory.continuity_for(&"stranger".parse().unwrap()),
-        Paranoid
-    );
-}
-
-#[test]
 fn round_up_rounds_a_value_to_the_next_multiple() {
     assert_eq!(super::round_up(300_000, 262_144).unwrap(), 524_288);
     assert_eq!(super::round_up(262_144, 262_144).unwrap(), 262_144);
