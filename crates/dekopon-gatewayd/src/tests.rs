@@ -8272,6 +8272,11 @@ async fn slack_delivers_the_whole_model_answer_with_one_final_footer() {
         ("😸".repeat(12_000), 1),
         (long, 2),
         ("1.\n".repeat(4_000), 2),
+        (
+            format!("{}1.\n{}\nmore", "x".repeat(12_000), "b".repeat(11_996)),
+            4,
+        ),
+        (format!("{}\n", "x".repeat(12_000)), 2),
     ] {
         let directory = temporary();
         let (broker, _observed) =
@@ -8304,7 +8309,12 @@ async fn slack_delivers_the_whole_model_answer_with_one_final_footer() {
             let rendered = post["blocks"][0]["text"].as_str().unwrap();
             assert!(rendered.chars().count() <= 12_000);
             let part = post["text"].as_str().unwrap();
-            assert_eq!(rendered, part.replace("1.\n", "1\\.\n"));
+            assert!(!part.trim().is_empty());
+            let expected: String = part
+                .split_inclusive('\n')
+                .map(|line| if line == "1.\n" { "1\\.\n" } else { line })
+                .collect();
+            assert_eq!(rendered, expected);
             received.push_str(part);
             let blocks = post["blocks"].as_array().unwrap();
             if index + 1 == count {
@@ -12888,6 +12898,93 @@ async fn slack_agent_status_uses_thread_sessions_and_explicit_lifecycle_states()
     assert_eq!(status_calls[0]["initiator_user_id"], "u9xyz");
     assert_eq!(status_calls[1]["status"], "active");
     assert!(status_calls[1].get("initiator_user_id").is_none());
+}
+
+#[tokio::test]
+async fn slack_agent_opens_or_restores_native_stop_before_the_first_answer_part() {
+    use crate::progress::{ProgressInputs, ProgressPolicy, Terminal, Visibility};
+    use dekopon_agent::{ProgressEvent, ProgressSink};
+
+    for handover in [false, true] {
+        let shown = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&shown);
+        let http = spawn_http_mock(move |path, _| {
+            if path == "/api/assistant.threads.setStatus" {
+                notify.notify_one();
+            }
+            json!({"ok":true, "channel":"C1", "ts":"1700000000.000002"})
+        });
+        let root = "1700000000.000001";
+        let transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        );
+        let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
+            driver: transport.driver(),
+            target: Some(LivenessTarget::Slack {
+                channel_id: "C1".into(),
+                thread_ts: root.into(),
+                message_ts: root.into(),
+                initiator_user_id: "U1".into(),
+                conversation_id: format!("C1:{root}"),
+            }),
+            reply: ReplyTarget::Slack {
+                channel: "C1".into(),
+                thread_ts: Some(root.into()),
+            },
+            transport: "slack".into(),
+            detail: ProgressDetail::Plain,
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                status_text: true,
+                ..LivenessSettings::default()
+            },
+            keep_alive: KeepAlive::default(),
+            liveness: Arc::new(ResolvedLiveness::default()),
+            cancellation: crate::session::SessionCancellation::new(),
+            max_duration: None,
+            visibility: Visibility::Normal,
+        });
+        if handover {
+            sink.emit(ProgressEvent::Started {
+                agent: "tester".into(),
+                max_steps: 8,
+            });
+            sink.emit(ProgressEvent::Retrying {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            });
+            tokio::time::timeout(Duration::from_secs(5), shown.notified())
+                .await
+                .expect("retry takes over status");
+        }
+        let answer = OutboundReply::text("x".repeat(15_000));
+        assert!(policy.terminal(Terminal::Answered(answer)).await.accepted());
+        let calls = http.calls();
+        let events: Vec<_> = calls
+            .iter()
+            .map(|(path, body)| match path.as_str() {
+                "/api/chat.postMessage" => "post".to_owned(),
+                "/api/agents.sessions.setStatus" => {
+                    serde_json::from_str::<Value>(body).unwrap()["status"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                }
+                "/api/assistant.threads.setStatus" => "status text".to_owned(),
+                other => panic!("unexpected call {other}"),
+            })
+            .collect();
+        assert!(
+            events.ends_with(&[
+                "processing".into(),
+                "post".into(),
+                "post".into(),
+                "active".into()
+            ]),
+            "{events:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

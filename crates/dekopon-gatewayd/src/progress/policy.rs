@@ -729,10 +729,6 @@ impl Live {
         if !self.native() || !self.coordination.running() {
             return;
         }
-        let Some(target) = self.target.clone() else {
-            return;
-        };
-        let driver = Arc::clone(&self.driver);
         let auto = self.settings.progress == ProgressSurface::Auto;
         if self.settings.working == WorkingReaction::On {
             self.open_reaction().await;
@@ -740,13 +736,7 @@ impl Live {
         if !auto && self.settings.typing == IndicatorSurface::Auto {
             self.renew_typing().await;
         }
-        if let Some(status) = native_status(&*driver, &self.settings) {
-            self.status_attempted = true;
-            let outcome = bounded(status.set(&target, Status::Working)).await;
-            self.status_active = outcome.is_ok();
-            self.indicator_active |= self.status_active;
-            self.observe(outcome, "status");
-        }
+        self.show_working().await;
         if auto && self.settings.typing == IndicatorSurface::Auto && !self.status_active {
             self.renew_typing().await;
         }
@@ -1013,12 +1003,18 @@ impl Live {
             return;
         }
         self.status_text = StatusTextState::RestoreAttempted;
+        self.show_working().await;
+    }
+
+    async fn show_working(&mut self) {
         let driver = Arc::clone(&self.driver);
         if let (Some(target), Some(status)) =
             (&self.target, native_status(&*driver, &self.settings))
         {
             self.status_attempted = true;
             let outcome = bounded(status.set(target, Status::Working)).await;
+            self.status_active = outcome.is_ok();
+            self.indicator_active |= self.status_active;
             self.observe(outcome, "status");
         }
     }
@@ -1132,28 +1128,39 @@ impl Live {
         self.coordination.seal();
         let driver = Arc::clone(&self.driver);
         let delivered = if let Terminal::Answered(reply) = &mut terminal
-            && let Some(parts) = driver.multipart(reply)
+            && let Some(parts) = driver.text_posts(reply)
+            && (self.message.is_none() || !parts.fits_update())
         {
             self.cancellation.start_delivery();
-            self.ensure_stop_button().await;
+            if self.native()
+                && (!self.status_attempted || self.status_text == StatusTextState::HandedOver)
+            {
+                self.clear_status_text().await;
+                self.show_working().await;
+            }
+            if parts.needs_split() {
+                self.ensure_stop_button().await;
+            }
             let result = parts.send(&self.reply, &self.cancellation.signal()).await;
             self.cancellation.finish_delivery();
             let delivery = Delivery::of(result);
-            self.sent = Some(std::mem::take(&mut reply.text));
-            self.report_parts(&terminal, &delivery).await;
+            self.coordination
+                .accept(&delivery, Some(std::mem::take(&mut reply.text)));
+            self.report_parts(&terminal, &delivery, generation).await;
             delivery
         } else {
             self.clear_status_text().await;
-            self.send_terminal(terminal, generation, streamed).await
+            let delivery = self.send_terminal(terminal, generation, streamed).await;
+            self.coordination.accept(&delivery, self.sent.take());
+            delivery
         };
-        self.coordination.accept(&delivered, self.sent.take());
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
         self.coordination.finish();
         delivered
     }
 
-    async fn report_parts(&mut self, terminal: &Terminal, delivery: &Delivery) {
+    async fn report_parts(&mut self, terminal: &Terminal, delivery: &Delivery, generation: u64) {
         let notice = match delivery {
             Delivery::Delivered | Delivery::MissingAttachments(_) => None,
             Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
@@ -1177,15 +1184,8 @@ impl Live {
             Some(Terminal::Failed(line)) => line,
             Some(Terminal::Silent | Terminal::Answered(_)) | None => return,
         };
-        if let Some(message) = self.message.as_ref()
-            && let Some(progress) = self.driver.progress()
-        {
-            let outcome = bounded(progress.finalize(message, &OutboundReply::text(line))).await;
-            if outcome.is_ok() {
-                self.message = None;
-            }
-            self.observe(outcome, "finalize");
-        }
+        self.finalize_in_place(OutboundReply::text(line), generation)
+            .await;
     }
 
     async fn send_terminal(

@@ -1302,24 +1302,47 @@ pub(crate) struct SlackReplier {
     bot_user: OnceLock<String>,
 }
 
-pub(crate) struct Multipart<'a> {
+pub(crate) struct TextPosts<'a> {
     driver: &'a SlackReplier,
     reply: &'a OutboundReply,
-    max_chars: usize,
 }
 
-impl Multipart<'_> {
+impl TextPosts<'_> {
+    pub(crate) fn fits_update(&self) -> bool {
+        fits_update(&self.reply.text)
+    }
+
+    pub(crate) fn needs_split(&self) -> bool {
+        self.reply.text.chars().nth(MARKDOWN_MAX_CHARS).is_some()
+            || smaller_markdown_budget(&self.reply.text).is_some()
+    }
+
     pub(crate) async fn send(
         self,
         target: &ReplyTarget,
         stop: &CancelSignal,
     ) -> Result<(), TransportError> {
-        let mut parts =
-            super::message_parts(&self.reply.text, self.max_chars, super::TextUnit::Scalar)
-                .peekable();
-        let mut confirmed = 0;
-        while let Some(part) = parts.next() {
-            let footer = if parts.peek().is_none() {
+        if !self.needs_split() {
+            return self
+                .driver
+                .post_answer(
+                    target,
+                    &self.reply.text,
+                    self.reply.footer.as_ref(),
+                    stop,
+                    0,
+                )
+                .await;
+        }
+        let parts = super::message_parts(
+            &self.reply.text,
+            MARKDOWN_MAX_CHARS,
+            super::TextUnit::Scalar,
+            smaller_markdown_budget,
+        );
+        for part in parts {
+            let confirmed = part.source.start;
+            let footer = if part.source.end == self.reply.text.len() {
                 self.reply.footer.as_ref()
             } else {
                 None
@@ -1329,7 +1352,7 @@ impl Multipart<'_> {
                 .post_answer(target, &part.text, footer, stop, confirmed)
                 .await;
             match result {
-                Ok(()) => confirmed = part.end,
+                Ok(()) => {}
                 Err(error @ TransportError::AnswerStopped { .. }) => return Err(error),
                 Err(source) if confirmed > 0 => {
                     return Err(TransportError::PartialText {
@@ -1344,35 +1367,28 @@ impl Multipart<'_> {
     }
 }
 
+fn fits_update(text: &str) -> bool {
+    text.chars().nth(PROGRESS_MAX_CHARS).is_none()
+}
+
+fn smaller_markdown_budget(text: &str) -> Option<usize> {
+    // Escaping a bare "1." line can add one backslash per three characters.
+    const ESCAPED_MAX: usize = MARKDOWN_MAX_CHARS * 3 / 4;
+    (text.len() > ESCAPED_MAX
+        && text.contains(['.', ')'])
+        && escape_bare_list_markers(text)
+            .chars()
+            .nth(MARKDOWN_MAX_CHARS)
+            .is_some())
+    .then_some(ESCAPED_MAX)
+}
+
 #[async_trait]
 impl ChatDriver for SlackReplier {
-    fn multipart<'a>(&'a self, reply: &'a OutboundReply) -> Option<Multipart<'a>> {
-        // Escaping a bare "1." line can add one backslash per three characters.
-        const ESCAPED_MAX: usize = MARKDOWN_MAX_CHARS * 3 / 4;
-        let text = &reply.text;
-        if !reply.images.is_empty() || text.len() <= ESCAPED_MAX {
-            return None;
-        }
-        let escapes = text
-            .lines()
-            .any(|line| bare_list_marker(line.trim_start_matches(' ')).is_some());
-        if text.chars().nth(MARKDOWN_MAX_CHARS).is_none()
-            && (!escapes
-                || escape_bare_list_markers(text)
-                    .chars()
-                    .nth(MARKDOWN_MAX_CHARS)
-                    .is_none())
-        {
-            return None;
-        }
-        Some(Multipart {
+    fn text_posts<'a>(&'a self, reply: &'a OutboundReply) -> Option<TextPosts<'a>> {
+        reply.images.is_empty().then_some(TextPosts {
             driver: self,
             reply,
-            max_chars: if escapes {
-                ESCAPED_MAX
-            } else {
-                MARKDOWN_MAX_CHARS
-            },
         })
     }
 
@@ -1390,7 +1406,7 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        if let Some(parts) = self.multipart(&reply) {
+        if let Some(parts) = self.text_posts(&reply) {
             return parts.send(target, &CancelSignal::never()).await;
         }
         let OutboundReply {
@@ -1403,19 +1419,14 @@ impl ChatDriver for SlackReplier {
         let ReplyTarget::Slack { channel, thread_ts } = target else {
             return Err(TransportError::Response);
         };
-        if !images.is_empty() {
-            return self
-                .upload_attachments(
-                    channel.clone(),
-                    thread_ts.clone(),
-                    text,
-                    images,
-                    footer.as_ref(),
-                )
-                .await;
-        }
-        self.post_answer(target, &text, footer.as_ref(), &CancelSignal::never(), 0)
-            .await
+        self.upload_attachments(
+            channel.clone(),
+            thread_ts.clone(),
+            text,
+            images,
+            footer.as_ref(),
+        )
+        .await
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
@@ -1927,7 +1938,7 @@ impl ProgressMessage for SlackReplier {
                 code: "answer-has-attachments".to_owned(),
             });
         }
-        if reply.text.chars().count() > PROGRESS_MAX_CHARS {
+        if !fits_update(&reply.text) {
             return Err(TransportError::Service {
                 code: "answer-too-long".to_owned(),
             });
