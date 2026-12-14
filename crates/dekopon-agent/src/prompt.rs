@@ -1568,6 +1568,10 @@ impl<'a> TurnStream<'a> {
     fn observe(&mut self, event: TurnEvent) -> ControlFlow<()> {
         match event {
             TurnEvent::TextDelta(delta) => self.append(delta),
+            TurnEvent::RetryAnswered => emit(self.progress, ProgressEvent::RetryAnswered),
+            TurnEvent::Retrying { deadline } => {
+                emit(self.progress, ProgressEvent::Retrying { deadline })
+            }
         }
         if self
             .cancellation
@@ -2722,6 +2726,8 @@ mod tests {
                 format!("started {agent} of {max_steps}")
             }
             ProgressEvent::ModelTurn { turn, of } => format!("model-turn {turn}/{of}"),
+            ProgressEvent::Retrying { .. } => "retrying".to_owned(),
+            ProgressEvent::RetryAnswered => "retry_answered".to_owned(),
             ProgressEvent::Steered { turn } => format!("steered {turn}"),
             ProgressEvent::Note { text, eta } => format!("note {:?} {eta:?}", text.as_str()),
             ProgressEvent::TextDelta {

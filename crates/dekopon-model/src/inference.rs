@@ -7,10 +7,11 @@ use crate::{
     http::StreamEnd,
     model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
     openai::OpenAiClient,
-    stream::TurnEvent,
+    stream::{ModelText, TurnEvent},
 };
 use dekopon_model_token_governor::{Admission, Call, Estimate, Metering, ModelUsage, Outcome};
 use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep_until};
 
 pub struct GenerateRequest<'a> {
     pub messages: &'a [ModelMessage],
@@ -100,6 +101,12 @@ pub(crate) struct Attempt {
     pub(crate) usage: Option<ModelUsage>,
 }
 
+struct Retry {
+    deadline: Instant,
+    cause: InferenceError,
+}
+
+const RETRY_BUDGET: Duration = Duration::from_secs(80);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 
 impl InferenceError {
@@ -221,31 +228,51 @@ impl ModelClient {
         budget: Option<CallBudget<'_>>,
     ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
+        let mut retry: Option<Retry> = None;
         loop {
+            let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
             let admission = budget.as_ref().map(CallBudget::admit).transpose()?;
-            let mut observed = false;
+            let mut emitted_text = false;
             let mut forward = |event: TurnEvent| {
-                observed = true;
-                if let Some(admission) = &admission {
-                    let TurnEvent::TextDelta(text) = &event;
-                    admission.observe_text(text.len());
+                match &event {
+                    TurnEvent::TextDelta(text) => {
+                        emitted_text = true;
+                        if let Some(admission) = &admission {
+                            admission.observe_text(text.len());
+                        }
+                    }
+                    TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => {}
                 }
                 observe(event)
             };
             let request = GenerateRequest { ..request };
             let attempt = match self {
-                Self::Codex(client) => client.attempt(request, &mut forward, control).await,
-                Self::OpenAiCompatible(client) => {
-                    client.attempt(request, &mut forward, control).await
+                Self::Codex(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
                 }
-                Self::OpenRouter(client) => client.attempt(request, &mut forward, control).await,
+                Self::OpenAiCompatible(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
+                Self::OpenRouter(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
             };
             if let Some(admission) = admission {
                 settle(admission, &attempt.result, attempt.usage);
             }
             let error = match attempt.result {
                 Ok(turn) => return Ok(turn),
-                Err(error) if observed => return Err(error),
+                Err(InferenceError::DeadlineExceeded) => {
+                    control.check()?;
+                    return Err(retry.map_or(InferenceError::DeadlineExceeded, |retry| retry.cause));
+                }
+                Err(error) if emitted_text => return Err(error),
                 Err(error) => error,
             };
             let Some(delay) = retry_delay(&error, attempt.stream) else {
@@ -264,54 +291,85 @@ impl ModelClient {
             let Some(backoff) = backoffs.next() else {
                 return Err(error);
             };
-            control.wait_to_retry(backoff.max(delay), error).await?;
+            let now = Instant::now();
+            let wake = now + backoff.max(delay);
+            if wake >= control.deadline() {
+                return Err(error);
+            }
+            let deadline = (retry.map_or(now + RETRY_BUDGET, |retry| retry.deadline) + delay)
+                .min(control.deadline());
+            if observe(TurnEvent::Retrying { deadline }).is_break() {
+                return Err(InferenceError::Cancelled);
+            }
+            control.run(sleep_until(wake.min(deadline))).await?;
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+            retry = Some(Retry {
+                deadline,
+                cause: error,
+            });
         }
     }
 }
 
-pub(crate) enum ReplayEvent {
+pub(crate) enum StreamEvent {
     ModelVerified,
-    Text(TurnEvent),
+    NonText,
+    Text(ModelText),
 }
 
-struct ReplayStream {
-    verified: bool,
-    held: String,
+impl StreamEvent {
+    pub(crate) fn deliver(
+        self,
+        observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> ControlFlow<()> {
+        match self {
+            Self::Text(text) => observe(TurnEvent::TextDelta(text)),
+            Self::ModelVerified | Self::NonText => ControlFlow::Continue(()),
+        }
+    }
+}
+
+pub(crate) enum ReplayStream {
+    Holding(String),
+    Verified,
 }
 
 impl ReplayStream {
-    fn observe(
+    pub(crate) fn observe(
         &mut self,
-        event: ReplayEvent,
+        event: StreamEvent,
+        control: &TurnControl,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        match event {
-            ReplayEvent::ModelVerified => {
-                self.verified = true;
-                self.flush(observe)
-            }
-            ReplayEvent::Text(event) => {
-                if self.verified {
-                    observe(event)
-                } else {
-                    let TurnEvent::TextDelta(text) = event;
-                    self.held.push_str(text.as_str());
-                    ControlFlow::Continue(())
-                }
+        let text = match event {
+            StreamEvent::ModelVerified => return self.flush(observe),
+            StreamEvent::NonText => None,
+            StreamEvent::Text(text) => Some(text),
+        };
+        if control.begin_retry_answer() && observe(TurnEvent::RetryAnswered).is_break() {
+            return ControlFlow::Break(());
+        }
+        if let Some(text) = text {
+            match self {
+                Self::Holding(held) => held.push_str(text.as_str()),
+                Self::Verified => return observe(TurnEvent::TextDelta(text)),
             }
         }
+        ControlFlow::Continue(())
     }
 
     fn flush(
         &mut self,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        if self.held.is_empty() {
-            return ControlFlow::Continue(());
+        match std::mem::replace(self, Self::Verified) {
+            Self::Holding(text) if !text.is_empty() => {
+                observe(TurnEvent::TextDelta(ModelText::from_model(text)))
+            }
+            Self::Holding(_) | Self::Verified => ControlFlow::Continue(()),
         }
-        observe(TurnEvent::TextDelta(crate::stream::ModelText::from_model(
-            std::mem::take(&mut self.held),
-        )))
     }
 }
 
@@ -320,7 +378,7 @@ pub(crate) trait ReplayModel {
     fn exchange<'a>(
         &'a self,
         request: GenerateRequest<'a>,
-        observe: &'a mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &'a mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
         progress: &'a mut crate::http::Progress,
         identity: &'a crate::model::ModelKey,
@@ -339,21 +397,21 @@ pub(crate) async fn retry_opaque(
         .messages
         .iter()
         .any(|message| message.admits_opaque(&identity));
-    let mut stream = ReplayStream {
-        verified: !admitted,
-        held: String::new(),
+    let mut stream = if admitted {
+        ReplayStream::Holding(String::new())
+    } else {
+        ReplayStream::Verified
     };
     let result = model
         .exchange(
             GenerateRequest { ..request },
-            &mut |event| stream.observe(event, observe),
+            &mut |event| stream.observe(event, control, observe),
             control,
             progress,
             &identity,
         )
         .await;
-    if admitted
-        && !stream.verified
+    if let ReplayStream::Holding(_) = stream
         && matches!(
             result,
             Err(InferenceError::Protocol(
@@ -376,16 +434,14 @@ pub(crate) async fn retry_opaque(
                 | ModelMessage::ToolResults { .. } => message.clone(),
             })
             .collect();
+        let mut portable_stream = ReplayStream::Verified;
         model
             .exchange(
                 GenerateRequest {
                     messages: &portable,
                     ..request
                 },
-                &mut |event| match event {
-                    ReplayEvent::ModelVerified => ControlFlow::Continue(()),
-                    ReplayEvent::Text(event) => observe(event),
-                },
+                &mut |event| portable_stream.observe(event, control, observe),
                 control,
                 progress,
                 &identity,

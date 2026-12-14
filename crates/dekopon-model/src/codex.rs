@@ -7,7 +7,7 @@ use crate::{
         TransportFailure,
     },
     http::{InferenceHttp, Progress, record_phase},
-    inference::{Attempt, GenerateRequest, Provider, ReplayEvent},
+    inference::{Attempt, GenerateRequest, Provider, StreamEvent},
     model::{
         AssistantTurn, CompletionOptions, ContentPart, DataUrl, JSON_CONTENT_TYPE,
         ModelFunctionCall, ModelKey, ModelMessage, ModelTool, ModelToolCall, sanitize_diagnostic,
@@ -184,7 +184,7 @@ impl CodexClient {
     async fn exchange(
         &self,
         request: GenerateRequest<'_>,
-        observe: &mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         control: &TurnControl,
         progress: &mut Progress,
         identity: &ModelKey,
@@ -263,12 +263,7 @@ impl CodexClient {
                 let SseEvent::Data(data) = event else {
                     return Ok(ControlFlow::Break(()));
                 };
-                reducer.apply_replay(data, &mut |event| match event {
-                    ReplayEvent::ModelVerified => observe(ReplayEvent::ModelVerified),
-                    ReplayEvent::Text(event) => {
-                        progress.observe(event, &mut |event| observe(ReplayEvent::Text(event)))
-                    }
-                })
+                reducer.apply_replay(data, &mut |event| progress.observe(event, observe))
             })
             .await;
         progress.usage = reducer.usage;
@@ -297,7 +292,7 @@ impl crate::inference::ReplayModel for CodexClient {
     async fn exchange<'a>(
         &'a self,
         request: GenerateRequest<'a>,
-        observe: &'a mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &'a mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
         progress: &'a mut Progress,
         identity: &'a ModelKey,
@@ -504,10 +499,7 @@ impl CodexReducer<'_> {
         data: &str,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<ControlFlow<()>, InferenceError> {
-        self.apply_replay(data, &mut |event| match event {
-            ReplayEvent::ModelVerified => ControlFlow::Continue(()),
-            ReplayEvent::Text(event) => observe(event),
-        })
+        self.apply_replay(data, &mut |event| event.deliver(observe))
     }
 
     #[expect(
@@ -517,7 +509,7 @@ impl CodexReducer<'_> {
     fn apply_replay(
         &mut self,
         data: &str,
-        observe: &mut (dyn FnMut(ReplayEvent) -> ControlFlow<()> + Send),
+        observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
     ) -> Result<ControlFlow<()>, InferenceError> {
         let event: Value =
             serde_json::from_str(data).map_err(|error| self.secrets.decode_failure(error))?;
@@ -582,7 +574,7 @@ impl CodexReducer<'_> {
             if self.reported_model.is_none() {
                 tracing::Span::current().record("model.returned", model.as_str());
                 self.reported_model = Some(model);
-                if observe(ReplayEvent::ModelVerified).is_break() {
+                if observe(StreamEvent::ModelVerified).is_break() {
                     return Err(InferenceError::Cancelled);
                 }
             }
@@ -612,10 +604,9 @@ impl CodexReducer<'_> {
                 let item = event
                     .item
                     .ok_or_else(|| invalid_event("output item missing"))?;
-                let Some(item) = self.parse_item(&item)? else {
-                    return Ok(ControlFlow::Continue(()));
-                };
-                self.remember(&item)?;
+                if let Some(item) = self.parse_item(&item)? {
+                    self.remember(&item)?;
+                }
             }
             EventKind::ItemDone => self.finish_item(
                 event
@@ -633,14 +624,11 @@ impl CodexReducer<'_> {
                         self.unattributed_deltas = true;
                     }
                     self.text.push_str(&delta);
-                    if observe(ReplayEvent::Text(TurnEvent::TextDelta(
-                        ModelText::from_model(delta),
-                    )))
-                    .is_break()
-                    {
+                    if observe(StreamEvent::Text(ModelText::from_model(delta))).is_break() {
                         return Err(InferenceError::Cancelled);
                     }
                 }
+                return Ok(ControlFlow::Continue(()));
             }
             EventKind::ArgumentsDelta => {
                 let call = self.argument_call(event.item_id.as_deref())?;
@@ -688,10 +676,10 @@ impl CodexReducer<'_> {
                 tracing::Span::current().record("finish.reason", "completed");
                 return Ok(ControlFlow::Break(()));
             }
-            EventKind::Created
-            | EventKind::InProgress
-            | EventKind::Queued
-            | EventKind::ContentAdded
+            EventKind::Created | EventKind::InProgress | EventKind::Queued => {
+                return Ok(ControlFlow::Continue(()));
+            }
+            EventKind::ContentAdded
             | EventKind::ContentDone
             | EventKind::TextDone
             | EventKind::ReasoningPartAdded
@@ -703,6 +691,9 @@ impl CodexReducer<'_> {
             EventKind::Failed | EventKind::Incomplete | EventKind::Error => {
                 return Err(invalid_event("failed terminal response"));
             }
+        }
+        if observe(StreamEvent::NonText).is_break() {
+            return Err(InferenceError::Cancelled);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1263,6 +1254,24 @@ mod tests {
         )
         .unwrap();
         (directory, server, client)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_lifts_the_retry_limit_before_text() {
+        let prefix =
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking\"}\n\n";
+        let body = format!("{prefix}{}", include_str!("fixtures/codex-answer.sse"));
+        let (answer, _ready, release) = MockResponse::sse(&body).stalled_after(prefix.len());
+        let (_directory, _server, client) = fixture(vec![
+            MockResponse::failure(503, serde_json::json!({})),
+            answer,
+        ]);
+        let mut call = crate::mock::ModelCall::default();
+        let turn = call
+            .finish_slow_retry(&ModelClient::Codex(client), release)
+            .await;
+        assert_eq!(turn.content.as_deref(), Some("Echoed hello."));
+        assert_eq!(call.text, ["Echoed hello."]);
     }
 
     #[tokio::test]
@@ -2315,7 +2324,10 @@ mod tests {
         let answer = task.await.unwrap().unwrap();
         let TurnEvent::TextDelta(text) = event
             .expect("delta before releasing terminal event")
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("unexpected retry")
+        };
         assert_eq!(text.as_str(), "live canary");
         assert_eq!(answer.content.as_deref(), Some("live canary"));
         let requests = server.requests();
@@ -2361,7 +2373,9 @@ mod tests {
                     options: &CompletionOptions::default(),
                 },
                 &mut |event| {
-                    let TurnEvent::TextDelta(text) = event;
+                    let TurnEvent::TextDelta(text) = event else {
+                        panic!("unexpected retry")
+                    };
                     seen.push_str(text.as_str());
                     ControlFlow::Continue(())
                 },
@@ -2460,6 +2474,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 TurnEvent::TextDelta(text) => text.as_str(),
+                TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => panic!("unexpected retry"),
             })
             .collect();
         assert_eq!(text, answer.content.as_deref().unwrap());

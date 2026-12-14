@@ -1378,6 +1378,97 @@ fn finished() -> ProgressEvent {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retry_progress_ignores_stale_text_and_clears_on_first_output() {
+    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
+    harness.sink.emit(started());
+    harness.sink.emit(answered_with_tool(1));
+    settle().await;
+    harness
+        .sink
+        .emit(ProgressEvent::ModelTurn { turn: 2, of: 8 });
+    harness.sink.emit(ProgressEvent::Retrying {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(80),
+    });
+    settle().await;
+    assert_eq!(
+        harness.recorder.writes(),
+        [Call::Post("Working on it…".into())]
+    );
+    advance(Duration::from_secs(3)).await;
+    harness.sink.emit(ProgressEvent::TextDelta {
+        turn: 1,
+        text: recorded_delta(),
+        cumulative_chars: 1,
+    });
+    settle().await;
+    advance(Duration::from_secs(15)).await;
+    harness.sink.emit(ProgressEvent::RetryAnswered);
+    settle().await;
+    advance(Duration::from_secs(3)).await;
+    advance(Duration::from_secs(15)).await;
+    assert_eq!(harness.recorder.writes(), [
+        Call::Post("Working on it…".into()),
+        Call::Edit("The model provider is having trouble. Retrying, hang tight. Giving up in 77 seconds.".into()),
+        Call::Edit("The model provider is having trouble. Retrying, hang tight. Giving up in 62 seconds.".into()),
+        Call::Edit("Working on it…".into()),
+    ]);
+    harness.policy.terminal(Terminal::Silent).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_progress_uses_the_configured_surface_and_shorter_turn_deadline() {
+    for status_text in [false, true] {
+        let mut config = liveness(false);
+        let settings = &mut Arc::get_mut(&mut config).unwrap().settings;
+        settings.progress = ProgressSurface::Auto;
+        settings.status_text = status_text;
+        let mut harness = start_with(
+            Offers {
+                status_text: true,
+                ..Offers::default()
+            },
+            ProgressDetail::Plain,
+            config,
+            Duration::from_secs(3),
+            Some(Duration::from_secs(30)),
+        );
+        harness.sink.emit(started());
+        harness.sink.emit(ProgressEvent::Retrying {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(80),
+        });
+        settle().await;
+        let notice =
+            "The model provider is having trouble. Retrying, hang tight. Giving up in 30 seconds."
+                .to_owned();
+        assert_eq!(
+            harness.recorder.writes(),
+            [if status_text {
+                Call::StatusText(notice)
+            } else {
+                Call::Post(notice)
+            }]
+        );
+        harness.policy.terminal(Terminal::Silent).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_leave_disabled_progress_silent() {
+    let mut harness = start(Offers::default(), ProgressDetail::Off, liveness(false));
+    harness.sink.emit(started());
+    harness.sink.emit(ProgressEvent::Retrying {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(80),
+    });
+    settle().await;
+    advance(Duration::from_secs(20)).await;
+    harness
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text("done")))
+        .await;
+    assert_eq!(harness.recorder.writes(), [Call::Reply("done".into())]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_one_turn_answer_posts_no_progress_message() {
     let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
     harness.sink.emit(started());
@@ -1595,6 +1686,41 @@ async fn the_edit_budget_stops_at_sixty_edits() {
         60,
         "sixty renders, including the post that opened the surface"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_edit_can_clear_a_retry_notice() {
+    let harness = start_with(
+        Offers::default(),
+        ProgressDetail::Plain,
+        liveness(false),
+        Duration::ZERO,
+        None,
+    );
+    harness.sink.emit(started());
+    harness.sink.emit(answered_with_tool(1));
+    settle().await;
+    for turn in 2..=58 {
+        harness.sink.emit(ProgressEvent::ModelTurn { turn, of: 60 });
+        settle().await;
+    }
+    harness.sink.emit(ProgressEvent::Retrying {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(80),
+    });
+    settle().await;
+    advance(Duration::from_secs(15)).await;
+    harness.sink.emit(ProgressEvent::RetryAnswered);
+    settle().await;
+    let writes = harness.recorder.writes();
+    assert_eq!(writes.len(), 60);
+    assert_eq!(
+        writes[58],
+        Call::Edit(
+            "The model provider is having trouble. Retrying, hang tight. Giving up in 80 seconds."
+                .into()
+        )
+    );
+    assert_eq!(writes[59], Call::Edit("Working on it…".into()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2312,6 +2438,34 @@ async fn the_wall_clock_budget_cancels_the_session_from_the_first_started() {
             "restarted: {restarted}: the original deadline has fired by 31 seconds"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_retry_refresh_cannot_delay_the_turn_deadline() {
+    let mut harness = start_with(
+        Offers::default(),
+        ProgressDetail::Plain,
+        liveness(false),
+        Duration::from_secs(3),
+        Some(Duration::from_secs(16)),
+    );
+    harness.sink.emit(started());
+    harness.sink.emit(ProgressEvent::Retrying {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(80),
+    });
+    settle().await;
+    harness.recorder.stall_progress.store(1, Ordering::Relaxed);
+    advance(Duration::from_secs(15)).await;
+    assert_eq!(harness.recorder.stall_progress.load(Ordering::Relaxed), 0);
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        harness.cancellation.source(),
+        Some(CancelSource::Budget {
+            limit: BudgetLimit::WallClock
+        })
+    );
+    advance(Duration::from_secs(1)).await;
+    harness.policy.terminal(Terminal::Silent).await;
 }
 
 #[tokio::test(start_paused = true)]

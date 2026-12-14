@@ -166,6 +166,11 @@ pub(crate) fn record(event: &ProgressEvent) {
             { audit.event = "gateway.progress", kind = "model_turn", turn = *turn, of = *of },
             "gateway.progress"
         ),
+        ProgressEvent::Retrying { deadline } => tracing::info!(
+            target: "dekopon_gatewayd::audit",
+            { audit.event = "gateway.progress", kind = "retrying", remaining_ms = deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64 },
+            "gateway.progress"
+        ),
         ProgressEvent::Steered { turn } => tracing::info!(
             target: "dekopon_gatewayd::audit",
             { audit.event = "gateway.progress", kind = "steered", turn = *turn },
@@ -176,7 +181,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             { audit.event = "gateway.progress", kind = "note", note = text.as_str(), note.eta_s = eta.map(|eta| eta.as_secs()) },
             "gateway.progress"
         ),
-        ProgressEvent::TextDelta { .. } => {}
+        ProgressEvent::RetryAnswered | ProgressEvent::TextDelta { .. } => {}
         ProgressEvent::Answered {
             turn,
             tool_calls,

@@ -5,10 +5,9 @@ use crate::{
         AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
         RequestError, TransportFailure,
     },
-    inference::Attempt,
+    inference::{Attempt, StreamEvent},
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, SseFramer, read_async_stream},
-    stream::TurnEvent,
 };
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use std::{
@@ -535,10 +534,10 @@ impl Progress {
     }
     pub(crate) fn observe(
         &mut self,
-        event: TurnEvent,
-        observer: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        event: StreamEvent,
+        observer: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        if matches!(event, TurnEvent::TextDelta(_)) {
+        if let StreamEvent::Text(_) = &event {
             if self.deltas == 0 {
                 tracing::Span::current()
                     .record("stream.first_delta_ms", millis(self.started.elapsed()));

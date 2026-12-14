@@ -3,7 +3,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{InferenceError, ProtocolFailure, ProviderFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
-    inference::{Attempt, GenerateRequest, Provider},
+    inference::{Attempt, GenerateRequest, Provider, ReplayStream, StreamEvent},
     model::{
         AssistantTurn, ContentPart, DataUrl, JSON_CONTENT_TYPE, ModelFunctionCall, ModelMessage,
         ModelTool, ModelToolCall,
@@ -189,6 +189,7 @@ impl OpenAiClient {
         }
         response.require_sse(secrets)?;
         let mut state = ChatStream::default();
+        let mut stream = ReplayStream::Verified;
         let result = response
             .sse(control, progress, &mut |event, progress| match event {
                 SseEvent::Done => {
@@ -201,7 +202,11 @@ impl OpenAiClient {
                     if state
                         .apply(
                             chunk,
-                            &mut |event| progress.observe(event, observe),
+                            &mut |event| {
+                                progress.observe(event, &mut |event| {
+                                    stream.observe(event, control, observe)
+                                })
+                            },
                             secrets,
                         )?
                         .is_break()
@@ -734,7 +739,10 @@ pub(crate) fn replay_transcript(
         SseEvent::Data(data) => {
             let chunk =
                 serde_json::from_str(data).map_err(|error| secrets.decode_failure(error))?;
-            if state.apply(chunk, on_event, secrets)?.is_break() {
+            if state
+                .apply(chunk, &mut |event| event.deliver(on_event), secrets)?
+                .is_break()
+            {
                 return Err(InferenceError::Cancelled);
             }
             Ok(ControlFlow::Continue(()))
@@ -778,6 +786,10 @@ struct ChunkChoice {
 
 #[derive(Debug, Default, Deserialize)]
 struct ChunkDelta {
+    reasoning: Option<Value>,
+    reasoning_content: Option<Value>,
+    reasoning_details: Option<Value>,
+    refusal: Option<Value>,
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
@@ -825,11 +837,20 @@ struct ChatStream {
     model: Option<String>,
 }
 
+pub(crate) fn has_output(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 impl ChatStream {
     fn apply(
         &mut self,
         chunk: ChatChunk,
-        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        on_event: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         secrets: crate::diagnostic::DiagnosticSecrets<'_>,
     ) -> Result<ControlFlow<()>, InferenceError> {
         for (field, slot, value) in [
@@ -861,11 +882,26 @@ impl ChatStream {
             let delta = choice.delta.unwrap_or_default();
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 self.content.push_str(&text);
-                if on_event(TurnEvent::TextDelta(ModelText::from_model(text))).is_break() {
+                if on_event(StreamEvent::Text(ModelText::from_model(text))).is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             }
-            for fragment in delta.tool_calls.unwrap_or_default() {
+            let calls = delta.tool_calls.unwrap_or_default();
+            if (!calls.is_empty()
+                || [
+                    delta.reasoning,
+                    delta.reasoning_content,
+                    delta.reasoning_details,
+                    delta.refusal,
+                ]
+                .iter()
+                .flatten()
+                .any(has_output))
+                && on_event(StreamEvent::NonText).is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            for fragment in calls {
                 self.merge_call(fragment, secrets)?;
             }
         }
@@ -2050,6 +2086,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 TurnEvent::TextDelta(text) => format!("text:{}", text.as_str()),
+                TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => panic!("unexpected retry"),
             })
             .collect()
     }
