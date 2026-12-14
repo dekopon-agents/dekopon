@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-CATEGORIES = (
+TIP_CATEGORIES = (
     "run_rust",
     "run_otel",
     "run_package",
@@ -22,17 +22,21 @@ CATEGORIES = (
     "run_chart",
     "run_docs",
 )
+CATEGORIES = (*TIP_CATEGORIES, "run_macos_descriptors")
 
-FULL_CI_INPUTS = {
-    ".github/dependabot.yml",
+CI_CONTROL_INPUTS = {
     ".github/workflows/ci.yml",
+    ".github/scripts/classify_ci_changes.py",
+}
+
+BROAD_CI_INPUTS = CI_CONTROL_INPUTS | {
+    ".github/dependabot.yml",
     ".github/workflows/cache-warm.yml",
     ".github/workflows/container-image.yml",
     ".github/workflows/release.yml",
     ".github/workflows/wasmtime-optimization.yml",
     ".github/scripts/test_stage_image_context.py",
     "ci/stage-image-context.sh",
-    ".github/scripts/classify_ci_changes.py",
     ".github/scripts/test_classify_ci_changes.py",
     ".github/scripts/test_daemon_dependency_gates.py",
     ".github/scripts/render-homebrew-formula.py",
@@ -88,15 +92,8 @@ PROVIDER_INPUT = re.compile(
 PACKAGE_INPUT = re.compile(r"^crates/[^/]+/(Cargo\.toml|build\.rs|README\.md|wit/.+)$")
 
 
-def _empty() -> dict[str, bool]:
-    return {category: False for category in CATEGORIES}
-
-
-def classify_path(path: str) -> dict[str, bool]:
-    flags = _empty()
-
-    if path in FULL_CI_INPUTS:
-        return {category: True for category in CATEGORIES}
+def _classify_tip_path(path: str) -> dict[str, bool]:
+    flags = dict.fromkeys(TIP_CATEGORIES, path in BROAD_CI_INPUTS)
 
     if path.startswith(".cargo/"):
         flags.update(
@@ -169,12 +166,27 @@ def classify_path(path: str) -> dict[str, bool]:
     return flags
 
 
-def classify(paths: list[str]) -> dict[str, bool]:
-    result = _empty()
-    for path in paths:
-        flags = classify_path(path)
-        for category, selected in flags.items():
-            result[category] = result[category] or selected
+def classify(
+    paths: list[str], *, macos_paths: list[str] | None = None, verbose: bool = False
+) -> dict[str, bool]:
+    inputs = {path: _classify_tip_path(path) for path in paths}
+    if macos_paths is None:
+        macos_paths = paths
+    for path in macos_paths:
+        if (
+            path.startswith("crates/dekopon-broker-protocol/")
+            or path == "rust-toolchain.toml"
+            or path in CI_CONTROL_INPUTS
+        ):
+            inputs.setdefault(path, {})["run_macos_descriptors"] = True
+
+    result = dict.fromkeys(CATEGORIES, False)
+    for path, flags in inputs.items():
+        selected = [name for name, enabled in flags.items() if enabled]
+        for category in selected:
+            result[category] = True
+        if verbose and selected:
+            print(f"CI input: {path} -> {', '.join(selected)}")
     return result
 
 
@@ -185,33 +197,33 @@ def _write_outputs(destination: Path, result: dict[str, bool]) -> None:
         output.write(f"run_expensive={str(any(result.values())).lower()}\n")
 
 
-def _write_summary(destination: Path, paths: list[str], result: dict[str, bool]) -> None:
+def _write_summary(destination: Path, path_count: int, result: dict[str, bool]) -> None:
     with destination.open("a", encoding="utf-8") as summary:
         summary.write("### CI path classification\n\n")
         summary.write("| Lane | Selected |\n|---|---:|\n")
         for category in CATEGORIES:
             summary.write(f"| `{category}` | `{str(result[category]).lower()}` |\n")
-        summary.write("\nChanged paths considered: " + str(len(paths)) + ".\n")
+        summary.write(f"\nChanged paths considered: {path_count}.\n")
+
+
+def _paths(raw_paths: bytes) -> list[str]:
+    return [raw.decode("utf-8") for raw in raw_paths.split(b"\0") if raw]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--github-output", type=Path, required=True)
     parser.add_argument("--summary", type=Path)
+    parser.add_argument("--macos-paths", type=Path)
     args = parser.parse_args()
 
-    raw_paths = sys.stdin.buffer.read().split(b"\0")
-    paths = [raw.decode("utf-8") for raw in raw_paths if raw]
-    result = classify(paths)
-
-    for path in paths:
-        selected = [name for name, enabled in classify_path(path).items() if enabled]
-        if selected:
-            print(f"CI input: {path} -> {', '.join(selected)}")
+    paths = _paths(sys.stdin.buffer.read())
+    macos_paths = _paths(args.macos_paths.read_bytes()) if args.macos_paths else None
+    result = classify(paths, macos_paths=macos_paths, verbose=True)
 
     _write_outputs(args.github_output, result)
     if args.summary:
-        _write_summary(args.summary, paths, result)
+        _write_summary(args.summary, len(set(paths).union(macos_paths or [])), result)
     return 0
 
 

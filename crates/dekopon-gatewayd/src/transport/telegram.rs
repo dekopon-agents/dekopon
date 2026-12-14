@@ -254,6 +254,7 @@ impl TelegramTransport {
                 .map(str::to_owned),
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking: Default::default(),
             asset_overflow: false,
             input_refusal: None,
         }))

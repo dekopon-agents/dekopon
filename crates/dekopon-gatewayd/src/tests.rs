@@ -4990,6 +4990,7 @@ fn message(text: &str) -> InboundMessage {
         native_group: None,
         constituents: Vec::new(),
         folded: Vec::new(),
+        tracking: Default::default(),
         asset_overflow: false,
         input_refusal: None,
     }
@@ -5088,6 +5089,7 @@ fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
         native_group: None,
         constituents: Vec::new(),
         folded: Vec::new(),
+        tracking: Default::default(),
         asset_overflow: false,
         input_refusal: None,
     }
@@ -11236,7 +11238,9 @@ fn slack_with(
 fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + Sync + 'static {
     let sockets = Mutex::new(VecDeque::from(sockets));
     move |path, body| match path {
-        "/api/auth.test" => json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}),
+        "/api/auth.test" => {
+            json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM, "url": "https://example.slack.com/"})
+        }
         "/api/apps.connections.open" => {
             let url = sockets.lock().pop_front().unwrap_or_default();
             json!({"ok": true, "url": url})
@@ -13217,6 +13221,7 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
             LivenessConfig::default(),
         );
         let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
+            tracking: Default::default(),
             driver: transport.driver(),
             target: Some(LivenessTarget::Slack {
                 channel_id: "C1".into(),
@@ -13327,6 +13332,7 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             ..ResolvedLiveness::default()
         });
         let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
+            tracking: Default::default(),
             driver: transport.driver(),
             target: message.liveness,
             reply: message.reply,
@@ -19971,6 +19977,7 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
     }
 }
 
+mod agent_spawn;
 mod anthropic;
 #[path = "tests/attribution.rs"]
 mod attribution;
@@ -19993,6 +20000,7 @@ pub(crate) mod memory;
 mod memory_continuity;
 #[path = "tests/memory_notice.rs"]
 mod memory_notice;
+mod message_status;
 mod participants;
 mod pull_request_links;
 #[path = "tests/reload_evidence.rs"]

@@ -66,6 +66,7 @@ pub(crate) struct InboundMessage {
     pub native_group: Option<String>,
     pub constituents: Vec<tracing::Span>,
     pub folded: Vec<String>,
+    pub tracking: crate::message_status::Tracking,
 }
 
 #[derive(Clone, Debug)]

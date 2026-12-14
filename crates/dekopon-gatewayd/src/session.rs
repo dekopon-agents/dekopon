@@ -63,6 +63,7 @@ use crate::{
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
         record::{GrantDigest, RoomMessage},
     },
+    message_status::{Stage, Tracking},
     metering::ChatProviderGovernor,
     progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
     routes::BoundRoute,
@@ -1233,6 +1234,10 @@ impl Mailbox {
                 || followup.message.subject.name().canonical() != request.subject
                 || followup.message.conversation.key() != request.conversation_id;
             if !keep {
+                followup
+                    .message
+                    .tracking
+                    .set(Stage::Finished(MessageOutcome::Cancelled));
                 for receipt in followup.receipts.spans.drain(..) {
                     crate::collection::disposition(&receipt, "stopped");
                 }
@@ -1249,6 +1254,9 @@ impl Mailbox {
                 if !keep {
                     match queued {
                         Queued::Request(message, _) => {
+                            message
+                                .tracking
+                                .set(Stage::Finished(MessageOutcome::Cancelled));
                             for receipt in &message.constituents {
                                 crate::collection::disposition(receipt, "stopped");
                             }
@@ -1421,6 +1429,9 @@ impl SessionAdmission {
                 });
             let Some((route, evidence)) = resolved else {
                 if let Some(lost) = mailbox.follow_ups.remove(index) {
+                    lost.message
+                        .tracking
+                        .set(Stage::Finished(MessageOutcome::RouteLost));
                     lost.receipts.finish(MessageOutcome::RouteLost);
                 }
                 continue;
@@ -1564,6 +1575,7 @@ fn fold(lead: &mut InboundMessage, grouped: Vec<InboundMessage>) {
         if let MessageId::Native(id) = next.message_id {
             lead.folded.push(id);
         }
+        lead.tracking.absorb(next.tracking);
         lead.folded.extend(next.folded);
         lead.assets.extend(next.assets);
         lead.constituents.extend(next.constituents);
@@ -2234,6 +2246,7 @@ async fn execute(
                 answer(driver, &message, BUSY_REPLY).await;
             }
             tracing::Span::current().record("outcome", MessageOutcome::Busy.label());
+            message.tracking.set(Stage::Finished(MessageOutcome::Busy));
             receipts.finish(MessageOutcome::Busy);
             None
         }
@@ -2274,6 +2287,7 @@ async fn run_admitted(
         record_admission(&message, "started", 0, None);
     }
     let cancellation = admission.cancellation();
+    message.tracking.set(Stage::Processing);
     let Ended { outcome, deferred } = session(
         runner,
         route,
@@ -2304,6 +2318,7 @@ async fn run_admitted(
     ))
     .await;
     let span = tracing::Span::current();
+    message.tracking.set(Stage::Finished(outcome));
     span.record("outcome", outcome.label());
     if outcome.is_error() {
         span.record("otel.status_code", "error");
@@ -2370,6 +2385,7 @@ struct TakenSteer {
 }
 
 struct SessionSteers {
+    tracking: Tracking,
     opening: Option<String>,
     gate: SessionGate,
     key: AdmissionKey,
@@ -2513,6 +2529,7 @@ impl SessionSteers {
                 String::new()
             }
         };
+        self.tracking.absorb(steer.tracking);
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -3339,6 +3356,7 @@ async fn session_turn(
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
+        tracking: message.tracking.clone(),
         inventory,
         gate: runner.gate.clone(),
         key: admission_key(message),
@@ -3436,6 +3454,7 @@ async fn session_turn(
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
     let (mut progress, sink) = ProgressPolicy::start(ProgressInputs {
+        tracking: message.tracking.clone(),
         driver: Arc::clone(driver),
         target: message.liveness.clone(),
         reply: message.reply.clone(),
@@ -3762,6 +3781,7 @@ async fn session_turn(
             };
             let model_key = model.model_key();
             let runtime = participants::Runtime {
+                tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
                     limits: shell,
@@ -5442,11 +5462,21 @@ fn memory_record_category(error: &MemoryRecordFailure) -> &'static str {
     }
 }
 
-pub(crate) async fn answer(
+pub(crate) async fn answer_outside_session(
     driver: &Arc<dyn ChatDriver>,
     message: &InboundMessage,
     text: &str,
-) -> bool {
+) {
+    let outcome = if answer(driver, message, text).await {
+        MessageOutcome::Answered
+    } else {
+        MessageOutcome::ReplyFailed
+    };
+    message.tracking.set(Stage::Finished(outcome));
+}
+
+async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {
+    message.tracking.set(Stage::Answering);
     match driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
         .await
