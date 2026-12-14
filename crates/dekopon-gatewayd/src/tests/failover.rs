@@ -267,12 +267,30 @@ async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_r
 }
 
 #[tokio::test(start_paused = true)]
+async fn failover_retries_only_unframed_truncation_before_output() {
+    for partial in [
+        b"data: {\"choices\":[".as_slice(),
+        b"data: {\"id\":\"\xf0\x9f",
+    ] {
+        assert_stream_failover(partial.to_vec(), 3, 1, "done").await;
+        assert_stream_failover([partial, b"\n\n"].concat(), 1, 0, FAILURE_REPLY).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn failover_never_replays_a_partial_answer() {
-    let response = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
-    let http =
-        spawn_raw_http_mock(move |_| (200, "text/event-stream", response.as_bytes().to_vec()));
+    let response = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+    assert_stream_failover(response.to_vec(), 1, 0, FAILURE_REPLY).await;
+}
+
+async fn assert_stream_failover(response: Vec<u8>, attempts: usize, switches: usize, reply: &str) {
+    let http = spawn_raw_http_mock(move |_| (200, "text/event-stream", response.clone()));
+    let fallback = spawn_http_mock(
+        |_, _| json!({"choices":[{"message":answer("done"),"finish_reason":"stop"}]}),
+    );
     let mut config = settings(&http.base);
     config["models"][0]["stream"] = json!(true);
+    config["models"][1]["endpoint"] = json!(format!("{}/v1", fallback.base));
     let route = chain(config);
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -285,8 +303,9 @@ async fn failover_never_replays_a_partial_answer() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    assert_eq!(http.calls().len(), 1);
-    assert_eq!(driver.replies(), [FAILURE_REPLY]);
+    assert_eq!(http.calls().len(), attempts);
+    assert_eq!(fallback.calls().len(), switches);
+    assert_eq!(driver.replies(), [reply]);
 }
 
 #[tokio::test(start_paused = true)]

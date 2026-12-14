@@ -285,7 +285,7 @@ impl ModelClient {
             if let Some(admission) = admission {
                 settle(admission, &attempt.result, attempt.usage);
             }
-            let error = match attempt.result {
+            let mut error = match attempt.result {
                 Ok(turn) => return Ok(turn),
                 Err(InferenceError::DeadlineExceeded) => {
                     control.check()?;
@@ -297,14 +297,15 @@ impl ModelClient {
             let Some(delay) = retry_delay(&error, attempt.stream) else {
                 return Err(error);
             };
-            if delay > MAX_RETRY_WAIT {
-                if let InferenceError::Protocol(source) = error {
-                    return Err(ProtocolFailure::RetryAfter {
-                        delay,
-                        source: Box::new(source),
-                    }
-                    .into());
+            // Failover sees only the saved cause, so a zero delay must still distinguish EOF from a malformed frame.
+            if let InferenceError::Protocol(source) = error {
+                error = ProtocolFailure::RetryAfter {
+                    delay,
+                    source: Box::new(source),
                 }
+                .into();
+            }
+            if delay > MAX_RETRY_WAIT {
                 return Err(error);
             }
             let Some(backoff) = backoffs.next() else {
