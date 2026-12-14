@@ -5216,6 +5216,11 @@ fn emit_audit_event(event: &AuditEvent) {
     }
 }
 
+fn usage_count(mut values: impl Iterator<Item = u64>) -> Option<u64> {
+    let first = values.next()?;
+    values.try_fold(first, u64::checked_add)
+}
+
 fn emit_audit_event_record(event: &AuditEvent) {
     match event {
         AuditEvent::Decision {
@@ -5313,45 +5318,57 @@ fn emit_audit_event_record(event: &AuditEvent) {
             http_calls,
             storage_scope_commitment,
             storage,
-        } => tracing::info!(
-            target: "dekopon_broker::audit",
-            {
-                audit.event = "broker.execution",
-                invocation.id = %invocation,
-                capability.id = %capability,
-                decision.id = decision_id.as_str(),
-                principal = principal.as_ref().map(ToString::to_string),
-                actor.kind = actor.as_ref().map(actor_kind),
-                actor.id = actor.as_ref().map(actor_id),
-                via = via.as_ref().map(ToString::to_string),
-                subject = attested_subject.as_ref().map(ToString::to_string),
-                provider = provider.as_ref().map(ToString::to_string),
-                authorized.by = authorized_by.as_ref().map(ToString::to_string),
-                policy.ids = joined(policy_ids),
-                policy.digest = policy_digest.as_deref(),
-                provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
-                secret = secret.as_ref().map(ToString::to_string),
-                secret.sink = secret_sink.as_ref().map(ToString::to_string),
-                effect = ?effect,
-                risk = ?risk,
-                outcome = ?outcome,
-                process.exit.code = exit_status.map(std::num::NonZeroU8::get),
-                duration_ms = duration_ms,
-                error = error.as_deref(),
-                error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
-                error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
-                http.calls = rendered(http_calls),
-                vm.session = http_calls
-                    .iter()
-                    .find_map(|call| call.vm_session.as_ref())
-                    .map(dekopon_core::VmSession::as_str),
-                storage.scope_commitment = storage_scope_commitment
-                    .as_ref()
-                    .map(StorageScopeCommitment::as_str),
-                storage.evidence = storage.as_ref().and_then(rendered),
-            },
-            "broker.execution"
-        ),
+        } => {
+            let receipts = || http_calls.iter().filter_map(|call| call.usage.as_ref());
+            let estimated_cost = receipts()
+                .filter_map(|usage| usage.estimated_cost_usd.as_ref()?.as_f64())
+                .reduce(|a, b| a + b)
+                .filter(|sum| sum.is_finite());
+            tracing::info!(
+                target: "dekopon_broker::audit",
+                {
+                    audit.event = "broker.execution",
+                    invocation.id = %invocation,
+                    capability.id = %capability,
+                    decision.id = decision_id.as_str(),
+                    principal = principal.as_ref().map(ToString::to_string),
+                    actor.kind = actor.as_ref().map(actor_kind),
+                    actor.id = actor.as_ref().map(actor_id),
+                    via = via.as_ref().map(ToString::to_string),
+                    subject = attested_subject.as_ref().map(ToString::to_string),
+                    provider = provider.as_ref().map(ToString::to_string),
+                    authorized.by = authorized_by.as_ref().map(ToString::to_string),
+                    policy.ids = joined(policy_ids),
+                    policy.digest = policy_digest.as_deref(),
+                    provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
+                    secret = secret.as_ref().map(ToString::to_string),
+                    secret.sink = secret_sink.as_ref().map(ToString::to_string),
+                    effect = ?effect,
+                    risk = ?risk,
+                    outcome = ?outcome,
+                    process.exit.code = exit_status.map(std::num::NonZeroU8::get),
+                    duration_ms = duration_ms,
+                    error = error.as_deref(),
+                    error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
+                    error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
+                    http.calls = rendered(http_calls),
+                    usage.result_count = usage_count(receipts().filter_map(|usage| usage.result_count)),
+                    usage.estimated_cost_usd = estimated_cost,
+                    usage.input_tokens = usage_count(receipts().filter_map(|usage| usage.input_tokens)),
+                    usage.output_tokens = usage_count(receipts().filter_map(|usage| usage.output_tokens)),
+                    usage.total_tokens = usage_count(receipts().filter_map(|usage| usage.total_tokens)),
+                    vm.session = http_calls
+                        .iter()
+                        .find_map(|call| call.vm_session.as_ref())
+                        .map(dekopon_core::VmSession::as_str),
+                    storage.scope_commitment = storage_scope_commitment
+                        .as_ref()
+                        .map(StorageScopeCommitment::as_str),
+                    storage.evidence = storage.as_ref().and_then(rendered),
+                },
+                "broker.execution"
+            );
+        }
     }
 }
 

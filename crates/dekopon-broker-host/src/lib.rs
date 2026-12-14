@@ -247,6 +247,7 @@ pub struct BrokerHostOptions {
     pub plaintext_hosts: PlaintextHosts,
     pub extra_ca_bundles: Arc<Vec<Vec<u8>>>,
     pub non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
+    pub usage_receipts: Arc<BTreeMap<ProviderId, dekopon_http_host::UsageFormat>>,
     pub provider_settings: Arc<BTreeMap<ProviderId, String>>,
     pub test_clock: Option<std::time::SystemTime>,
     pub loopback_https_pin: Option<dekopon_http_host::LoopbackHttpsPin>,
@@ -261,6 +262,7 @@ impl Default for BrokerHostOptions {
             plaintext_hosts: PlaintextHosts::default(),
             extra_ca_bundles: Arc::new(Vec::new()),
             non_public_https: Arc::new(Vec::new()),
+            usage_receipts: Arc::default(),
             provider_settings: Arc::new(BTreeMap::new()),
             test_clock: None,
             loopback_https_pin: None,
@@ -450,6 +452,7 @@ struct Runtime {
     plaintext_hosts: PlaintextHosts,
     extra_ca_bundles: Arc<Vec<Vec<u8>>>,
     non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
+    usage_receipts: Arc<BTreeMap<ProviderId, dekopon_http_host::UsageFormat>>,
     provider_settings: Arc<BTreeMap<ProviderId, String>>,
     test_clock: Option<std::time::SystemTime>,
     loopback_https_pin: Option<dekopon_http_host::LoopbackHttpsPin>,
@@ -497,6 +500,7 @@ impl Runtime {
             plaintext_hosts: options.plaintext_hosts.clone(),
             extra_ca_bundles: Arc::clone(&options.extra_ca_bundles),
             non_public_https: Arc::clone(&options.non_public_https),
+            usage_receipts: Arc::clone(&options.usage_receipts),
             provider_settings: Arc::clone(&options.provider_settings),
             test_clock: options.test_clock,
             loopback_https_pin: options.loopback_https_pin.clone(),
@@ -1314,7 +1318,7 @@ impl BrokerWasmProvider {
         if let Some(pin) = test_imports.and_then(|imports| imports.loopback_https_pin.as_ref()) {
             ceilings.loopback_https_pin = Some(pin.clone());
         }
-        let http = match HttpState::invoke(
+        let mut http = match HttpState::invoke(
             constraints.http.clone(),
             constraints.secret_use.clone(),
             credential,
@@ -1328,6 +1332,9 @@ impl BrokerWasmProvider {
             Ok(http) => http,
             Err(source) => return Err(BrokerHostError::HttpConfiguration { source }.into()),
         };
+        if let Some(&format) = self.runtime.usage_receipts.get(&self.manifest.id) {
+            http.client.set_usage_format(format);
+        }
         #[cfg(feature = "native-test")]
         let http = match test_imports.and_then(|imports| imports.http_transport.clone()) {
             Some(transport) => HttpState {
