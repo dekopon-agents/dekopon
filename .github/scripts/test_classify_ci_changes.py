@@ -1,8 +1,22 @@
 #!/usr/bin/env python3
 
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 from classify_ci_changes import CATEGORIES, classify
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def workflow_step(name: str) -> str:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    step = workflow.split(f"      - name: {name}\n", 1)[1]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
 
 
 class ClassifyCiChangesTests(unittest.TestCase):
@@ -54,6 +68,78 @@ class ClassifyCiChangesTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual(classify([path])["run_macos_descriptors"], expected)
+
+    def test_only_macos_ignores_changes_on_the_base_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org", *args],
+                    cwd=repo, text=True,
+                ).strip()
+
+            git("init", "-q")
+            root = git("commit-tree", git("write-tree"), "-m", "common ancestor")
+            source = repo / "crates/dekopon-broker-protocol/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            git("add", "crates")
+            descriptors = git("commit-tree", git("write-tree"), "-p", root, "-m", "descriptor change")
+            git("read-tree", root)
+            (repo / "README.md").touch()
+            git("add", "README.md")
+            docs = git("commit-tree", git("write-tree"), "-p", root, "-m", "docs change")
+
+            (repo / ".github").symlink_to(ROOT / ".github")
+            for base, head, expected in ((descriptors, docs, "false"), (docs, descriptors, "true")):
+                with self.subTest(expected=expected):
+                    output = repo / f"output-{expected}"
+                    subprocess.run(
+                        ["bash", "-c", workflow_step("Classify changed paths")],
+                        cwd=repo, check=True,
+                        env=dict(
+                            os.environ,
+                            BASE_SHA=base,
+                            HEAD_SHA=head,
+                            GITHUB_EVENT_NAME="pull_request",
+                            GITHUB_OUTPUT=str(output),
+                            GITHUB_STEP_SUMMARY=str(repo / "summary"),
+                            RUNNER_TEMP=directory,
+                        ),
+                    )
+                    flags = dict(line.split("=") for line in output.read_text().splitlines())
+                    self.assertEqual(flags["run_macos_descriptors"], expected)
+                    self.assertEqual(flags["run_rust"], "true")
+                    self.assertEqual(flags["run_docs"], "true")
+
+    def test_quality_requires_selected_macos_descriptors_to_succeed(self) -> None:
+        step = workflow_step("Require stable quality lanes")
+        for event, selected, result, accepted in (
+            ("pull_request", "false", "skipped", True),
+            ("merge_group", "true", "skipped", True),
+            ("pull_request", "true", "success", True),
+            ("pull_request", "true", "failure", False),
+            ("pull_request", "true", "cancelled", False),
+            ("pull_request", "true", "skipped", False),
+            ("pull_request", "", "skipped", False),
+        ):
+            with self.subTest(event=event, selected=selected, result=result):
+                gate = subprocess.run(
+                    ["bash", "-c", step],
+                    env=dict(
+                        os.environ,
+                        EVENT_NAME=event,
+                        RUN_MACOS_DESCRIPTORS=selected,
+                        MACOS_RESULT=result,
+                        RUN_RUST="true",
+                        RUN_DOCS="false",
+                        CHECKS_RESULT="success",
+                        TESTS_RESULT="success",
+                        ARM64_RESULT="success",
+                    ),
+                )
+                self.assertEqual(gate.returncode, 0 if accepted else 1)
 
     def test_lockfile_change_runs_every_rust_metadata_lane(self) -> None:
         self.assert_selected(

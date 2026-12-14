@@ -44,8 +44,14 @@ jobs:
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          macos_paths=/dev/null
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            macos_paths="$RUNNER_TEMP/macos-paths"
+            git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$macos_paths"
+          fi
           git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" \
             | python3 .github/scripts/classify_ci_changes.py \
+                --macos-paths "$macos_paths" \
                 --github-output "$GITHUB_OUTPUT" \
                 --summary "$GITHUB_STEP_SUMMARY"
 
