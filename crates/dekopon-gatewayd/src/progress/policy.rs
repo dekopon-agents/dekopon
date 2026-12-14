@@ -28,7 +28,7 @@ use crate::{
     session::SessionCancellation,
     transport::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, ReplyTarget, Status,
-        StreamedText, TransportError, slack::plan::Plan,
+        StreamedText, TextStream, TransportError, slack::plan::Plan,
     },
 };
 
@@ -179,6 +179,18 @@ pub(crate) struct ProgressInputs {
     pub visibility: Visibility,
 }
 
+fn active_stream<'a>(
+    driver: &'a dyn ChatDriver,
+    settings: LivenessSettings,
+    target: Option<&LivenessTarget>,
+) -> Option<&'a dyn TextStream> {
+    if settings.mode == LivenessMode::Native && settings.stream && target.is_some() {
+        driver.stream()
+    } else {
+        None
+    }
+}
+
 pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
     terminal: Option<oneshot::Sender<TerminalRequest>>,
@@ -193,7 +205,16 @@ impl ProgressPolicy {
             ..ProgressCounters::default()
         });
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
-        let (text_tx, text_rx) = watch::channel(StreamedText::default());
+        let card = active_stream(
+            inputs.driver.as_ref(),
+            inputs.settings,
+            inputs.target.as_ref(),
+        )
+        .and_then(|stream| stream.live_card(inputs.detail));
+        let (text_tx, text_rx) = watch::channel(StreamedText {
+            card,
+            ..StreamedText::default()
+        });
         let (terminal_tx, terminal_rx) = oneshot::channel();
         let cancellation = inputs.cancellation.clone();
         let adapter = Arc::new(ProgressAdapter::new(
@@ -636,7 +657,7 @@ impl Live {
     }
 
     fn streams(&self) -> bool {
-        self.native() && self.settings.stream && self.driver.stream().is_some()
+        active_stream(self.driver.as_ref(), self.settings, self.target.as_ref()).is_some()
     }
 
     fn writes_progress(&self) -> bool {
@@ -847,7 +868,7 @@ impl Live {
         if self.visibility.defers_activity() {
             return;
         }
-        if self.text.borrow().text.is_empty() {
+        if self.text.borrow().is_empty() {
             self.stream.clear();
             return;
         }
@@ -880,7 +901,11 @@ impl Live {
         }) {
             self.state.note = None;
         }
-        self.render(Line::KeepAlive, true).await;
+        if self.text.borrow().card.is_some() && !self.visibility.defers_activity() {
+            self.flush_stream().await;
+        } else {
+            self.render(Line::KeepAlive, true).await;
+        }
     }
 
     async fn renew_typing(&mut self) {
@@ -1143,7 +1168,11 @@ impl Live {
             return;
         };
         let limits = stream.limits();
-        let Some(text) = streamed_render(&self.text.borrow(), limits.max_chars) else {
+        let Some(text) = streamed_render(
+            &self.text.borrow(),
+            limits.max_chars,
+            self.started.elapsed(),
+        ) else {
             self.stream.clear();
             return;
         };
@@ -1244,6 +1273,11 @@ impl Live {
 
     async fn deliver_terminal(&mut self, mut terminal: Terminal) -> Delivery {
         self.state.note = None;
+        if let Terminal::Answered(reply) = &mut terminal
+            && let Some(card) = &self.text.borrow().card
+        {
+            reply.steps = card.final_summary();
+        }
         let generation = self.text.borrow().generation;
         let streamed = self.streamed_text();
         self.stream.clear();
@@ -1712,12 +1746,18 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
     );
 }
 
-fn streamed_render(latest: &StreamedText, max_chars: usize) -> Option<StreamedText> {
-    if latest.text.is_empty() {
+fn streamed_render(
+    latest: &StreamedText,
+    max_chars: usize,
+    elapsed: Duration,
+) -> Option<StreamedText> {
+    if latest.is_empty() {
         return None;
     }
     Some(StreamedText {
         generation: latest.generation,
+        elapsed,
+        card: latest.card.clone(),
         text: copy_cumulative(&latest.text, max_chars),
         truncated: latest.text.as_str().chars().count() > max_chars,
     })

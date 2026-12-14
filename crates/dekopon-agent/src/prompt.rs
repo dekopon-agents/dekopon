@@ -1624,7 +1624,6 @@ struct TurnStream<'a> {
     chars: usize,
     deltas: u64,
     first_delta: Option<Duration>,
-    bound_passed: bool,
 }
 
 impl<'a> TurnStream<'a> {
@@ -1643,7 +1642,6 @@ impl<'a> TurnStream<'a> {
             chars: 0,
             deltas: 0,
             first_delta: None,
-            bound_passed: false,
         }
     }
 
@@ -1672,11 +1670,10 @@ impl<'a> TurnStream<'a> {
         }
         self.chars = self.chars.saturating_add(delta.as_str().chars().count());
         self.text.push(&delta);
-        if self.bound_passed {
-            return;
-        }
         if self.text.len() > STREAMED_TEXT_BOUND_BYTES {
-            self.bound_passed = true;
+            if let Some(progress) = self.progress {
+                progress.text_overflow(self.turn, &self.text);
+            }
             return;
         }
         emit(
@@ -2772,9 +2769,14 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         events: Mutex<Vec<ProgressEvent>>,
+        overflow: Mutex<Vec<(u32, usize)>>,
     }
 
     impl ProgressSink for RecordingSink {
+        fn text_overflow(&self, turn: u32, cumulative: &dekopon_model::ModelText) {
+            self.overflow.lock().push((turn, cumulative.len()));
+        }
+
         fn emit(&self, event: ProgressEvent) {
             self.events.lock().push(event);
         }
@@ -3511,11 +3513,11 @@ mod tests {
     }
 
     #[test]
-    fn fragments_stop_at_the_outbound_bound_and_the_turn_still_answers() {
+    fn fragments_stop_at_the_bound_but_the_live_tail_can_follow_the_turn() {
         let half = STREAMED_TEXT_BOUND_BYTES / 2;
         let fragment = "x".repeat(half);
         let model = TranscriptModel::new(
-            &text_transcript(&[&fragment, &fragment, &fragment]),
+            &text_transcript(&[&fragment, &fragment, &fragment, "end"]),
             answer("delivered whole"),
         );
         let runtime = RecordingRuntime::new(0);
@@ -3535,6 +3537,7 @@ mod tests {
             vec![half, half * 2],
             "the fragment that would carry the text past the bound is not forwarded"
         );
+        assert_eq!(*sink.overflow.lock(), [(1, half * 3), (1, half * 3 + 3)]);
         assert_eq!(
             outcome.answer, "delivered whole",
             "the answer is the turn's, not what the surface was shown"

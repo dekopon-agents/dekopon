@@ -14980,7 +14980,7 @@ async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message()
                 reply_to: Some(DISCORD_MESSAGE.to_owned()),
             },
             OutboundReply::with_images(
-                "x".repeat(3_000),
+                "x".repeat(5_000),
                 vec![generated_image(), generated_video()],
             ),
         )
