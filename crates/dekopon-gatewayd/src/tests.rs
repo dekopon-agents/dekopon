@@ -8475,18 +8475,20 @@ fn listings(count: usize, capabilities: &[&str]) -> Vec<ResponseEnvelope> {
         .collect()
 }
 
+fn principal_listing(principal: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        Vec::new(),
+        BTreeMap::new(),
+        None,
+        Some(principal.parse().expect("valid principal fixture")),
+    )
+}
+
 fn principal_listings(principals: &[&str]) -> Vec<ResponseEnvelope> {
     principals
         .iter()
-        .map(|principal| {
-            ResponseEnvelope::chat_capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-                None,
-                Some(principal.parse().expect("valid principal fixture")),
-            )
-        })
+        .map(|principal| principal_listing(principal))
         .collect()
 }
 
@@ -8868,16 +8870,24 @@ async fn two_senders_in_one_conversation_never_see_each_others_history() {
 async fn a_channel_replays_attributed_turns_across_authenticated_participants() {
     const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
-    let (broker, mut observed) =
-        stub_broker(directory.path(), principal_listings(&["xavier", "simon"])).await;
-    let models = ModelScript::new([answer("The deploy failed."), answer("It was the database.")]);
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            principal_listing("alice").with_github_login(Some(
+                dekopon_core::github::GithubLogin::new("alice-dev").unwrap(),
+            )),
+            principal_listing("bob"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("One open PR."), answer("What is your GitHub login?")]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
     let route = persistent_route(model_config(), window());
 
     for inbound in [
-        in_channel(message_from(SUBJECT, "what broke?")),
-        in_channel(message_from(OTHER_SUBJECT, "and which part?")),
+        in_channel(message_from(SUBJECT, "show my PRs")),
+        in_channel(message_from(OTHER_SUBJECT, "and my issues?")),
     ] {
         run_session(
             Arc::clone(&runner),
@@ -8888,8 +8898,8 @@ async fn a_channel_replays_attributed_turns_across_authenticated_participants() 
         .await;
     }
 
-    let first = "[gateway: authenticated participant: xavier]\nwhat broke?";
-    let second = "[gateway: authenticated participant: simon]\nand which part?";
+    let first = "[gateway: authenticated participant: alice, GitHub login: alice-dev]\nshow my PRs";
+    let second = "[gateway: authenticated participant: bob]\nand my issues?";
     assert_eq!(
         models.prompt(0),
         transcript(&[("system", &expected_instructions()), ("user", first)]),
@@ -8901,7 +8911,7 @@ async fn a_channel_replays_attributed_turns_across_authenticated_participants() 
             ("system", &expected_instructions()),
             ("system", FIDELITY_NOTICE),
             ("user", first),
-            ("assistant", "The deploy failed."),
+            ("assistant", "One open PR."),
             ("user", second),
         ]),
         "the next participant receives the attributed replay and is attributed independently"
@@ -21170,6 +21180,45 @@ async fn a_message_steered_into_a_turn_is_not_replayed_by_the_next_mention() {
             ("user", "[gateway: chat history, from U2]\nunaddressed"),
             ("user", "[gateway: authenticated participant: xavier]\nnext"),
         ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_messages_and_platform_history_keep_each_authors_github_login() {
+    use dekopon_core::github::GithubLogin;
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            principal_listing("alice")
+                .with_github_login(Some(GithubLogin::new("alice-dev").unwrap())),
+            principal_listing("bob").with_github_login(Some(GithubLogin::new("bob-dev").unwrap())),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("ok")]);
+    let driver = HistoryDriver::new(Ok(vec![
+        past("t1", "U7", "drn:tel:number::16035550100", "hi"),
+        past("t2", "U1", SUBJECT, "mine"),
+    ]));
+    let mut asking = mention("t3", "my PRs?");
+    asking.conversation.kind = ConversationKind::DirectMessage;
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        persistent_route(model_config(), recall_window(RecallSource::Platform)),
+        asking,
+        driver,
+    )
+    .await;
+    let prompt = models.prompt(0);
+    assert_eq!(
+        prompt[2].1,
+        "[gateway: chat history, from bob, GitHub login: bob-dev]\nhi\n\
+        [gateway: chat history, from alice, GitHub login: alice-dev]\nmine"
+    );
+    assert_eq!(
+        prompt.last().unwrap().1,
+        "[gateway: authenticated participant: alice, GitHub login: alice-dev]\nmy PRs?"
     );
 }
 

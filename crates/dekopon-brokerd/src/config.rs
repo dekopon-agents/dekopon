@@ -185,6 +185,7 @@ pub struct AgentBindingConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct PrincipalConfig {
+    pub github_login: Option<dekopon_core::github::GithubLogin>,
     pub subjects: Vec<Subject>,
     pub groups: BTreeSet<GroupId>,
 }

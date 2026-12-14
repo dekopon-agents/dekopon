@@ -1666,17 +1666,19 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         .space_grants(&gateway, Some(&attestor), Some(&claim))
         .expect("mapped channel grants");
     assert_eq!(actual_space, ids);
+    let login = dekopon_core::github::GithubLogin::new("alice-dev").unwrap();
+    let principal = broker.display_principal(&claim.subjects).unwrap();
+    let logins = BTreeMap::from([(principal.clone(), login.clone())]);
     let actual_response = ResponseEnvelope::chat_capabilities(
         actual,
         actual_words,
         actual_help,
         memory,
-        broker.display_principal(&claim.subjects),
+        Some(principal),
     )
+    .with_github_login(Some(login.clone()))
     .with_space(Some(actual_space));
-    let actual_bytes = serde_json::to_vec(&actual_response)
-        .expect("mapped response")
-        .len();
+    let actual_bytes = super::encoded_capability_response(&actual_response).unwrap();
 
     let ceiling_bytes = serde_json::to_vec(
         &ResponseEnvelope::chat_capabilities(
@@ -1686,6 +1688,7 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             broker.chat_memory_ceiling(),
             broker.principal_ceiling(),
         )
+        .with_github_login(Some(login))
         .with_space(Some(ids)),
     )
     .expect("ceiling response encodes")
@@ -1693,18 +1696,18 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     assert!(ceiling_bytes > peer_bytes);
     assert!(ceiling_bytes >= actual_bytes);
     assert!(matches!(
-        validate_capability_responses(&broker, &identities, actual_bytes - 1),
+        validate_capability_responses(&broker, &identities, &logins, actual_bytes - 1),
         Err(BrokerdError::CapabilityCeilingTooLarge { .. })
     ));
 
-    let error = validate_capability_responses(&broker, &identities, peer_bytes)
+    let error = validate_capability_responses(&broker, &identities, &logins, peer_bytes)
         .expect_err("a frame that cannot carry a session's answer must refuse to start");
     assert!(
         matches!(error, BrokerdError::CapabilityCeilingTooLarge { length, maximum }
             if length == ceiling_bytes && maximum == peer_bytes),
         "{error}"
     );
-    validate_capability_responses(&broker, &identities, ceiling_bytes)
+    validate_capability_responses(&broker, &identities, &logins, ceiling_bytes)
         .expect("a frame that carries the widest answer starts");
 }
 
@@ -3508,6 +3511,95 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
     let mut output = Vec::new();
     std::io::Read::read_to_end(&mut receiver, &mut output).unwrap();
     assert_eq!(output, b"{\"text\":\"HELLOHELLO\"}\n");
+    stop.send(()).unwrap();
+    stopped_within(task).await.unwrap();
+}
+
+#[tokio::test]
+async fn github_login_edits_leave_tools_and_broker_decisions_unchanged() {
+    use dekopon_broker_protocol::{
+        Attestation, BrokerClient, ClientError, FrameLimits, GenerationOutcome, InvocationOutcome,
+        InvokeAssets, SessionRefusal, Streams,
+    };
+    let fixture = ManagedBroker::gateway();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config()).unwrap()).unwrap();
+    document["principals"]["bob"] = json!({
+        "subjects": ["drn:slack:user:t0123abc:ubob"], "githubLogin": "bob-dev"
+    });
+    write_config(&fixture.config(), &document);
+    fixture.publish_lock('1');
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = fixture.serve(async { stopped.await.unwrap() });
+    fixture.ready(&task).await;
+    let client =
+        BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
+    let baseline = client.session_surface(Some(claim.clone())).await.unwrap();
+    let speaker = baseline.participant.as_ref().unwrap();
+    assert_eq!(speaker.github_login, None);
+    assert_eq!(baseline.capabilities.len(), 1);
+    assert_eq!(
+        baseline.capabilities[0].capability.id.as_str(),
+        "cli-probe.upper"
+    );
+    for (index, login) in [None, Some("alice-dev"), Some("Alice-New"), None]
+        .into_iter()
+        .enumerate()
+    {
+        if index != 0 {
+            let entry = &mut document["principals"][speaker.principal.as_str()];
+            if let Some(login) = login {
+                entry["githubLogin"] = json!(login);
+            } else {
+                entry.as_object_mut().unwrap().remove("githubLogin");
+            }
+            write_config(&fixture.config(), &document);
+            let (old, _) = client.observe_generation().await.unwrap();
+            let (next, prepared) = client.prepare_generation(old).await.unwrap();
+            assert_eq!(prepared, GenerationOutcome::Prepared);
+            assert_eq!(
+                client.commit_generation(next).await.unwrap(),
+                GenerationOutcome::Applied
+            );
+        }
+        let mut surface = client.session_surface(Some(claim.clone())).await.unwrap();
+        let actual = surface.participant.as_mut().unwrap().github_login.take();
+        assert_eq!(actual.as_ref().map(|name| name.as_str()), login);
+        assert_eq!(surface, baseline);
+        let github = dekopon_core::AttestedSubject::github_user("alice-dev", 42).unwrap();
+        assert!(matches!(
+            client
+                .session_surface(Some(Attestation::for_subject(github, claim.agent.clone())))
+                .await,
+            Err(ClientError::SessionRefused(SessionRefusal::UnmappedSubject))
+        ));
+        for (agent, outcome) in [
+            ("chat-agent", InvocationOutcome::Succeeded),
+            ("other-agent", InvocationOutcome::Denied),
+        ] {
+            let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let result = client
+                .invoke(
+                    Some(Attestation::for_subject(
+                        slack_subjects(),
+                        agent.parse().unwrap(),
+                    )),
+                    generation_invocation(&format!("login-{agent}-{index}"), false),
+                    InvokeAssets {
+                        streams: Some(Streams {
+                            stdin: None,
+                            stdout: stdout.into(),
+                        }),
+                        ..Default::default()
+                    },
+                    async |_upcall| unreachable!(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.result.outcome, outcome);
+        }
+    }
     stop.send(()).unwrap();
     stopped_within(task).await.unwrap();
 }

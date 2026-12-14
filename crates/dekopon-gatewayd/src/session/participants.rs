@@ -210,7 +210,7 @@ impl SessionGate {
 pub(super) enum Authorized {
     Request {
         message: InboundMessage,
-        principal: Option<PrincipalId>,
+        participant: Option<SessionParticipant>,
         join: Option<String>,
         handle: Option<Handle>,
     },
@@ -457,7 +457,7 @@ async fn authorize(
             Some(existing) => existing,
             None => {
                 let leg = match open(inputs, &message).await {
-                    Ok(leg) if !leg.granted().is_empty() && leg.principal().is_some() => leg,
+                    Ok(leg) if !leg.granted().is_empty() && leg.participant().is_some() => leg,
                     Ok(_) => {
                         participant_admission(&message, "unauthorized", Some("empty-grant"));
                         continue;
@@ -489,7 +489,7 @@ async fn authorize(
         if inputs.cancellation.is_cancelled() {
             return Batch::Sealed(Seal::Stopped);
         }
-        let principal = leg.principal().cloned();
+        let participant = leg.participant().cloned();
         let join = if joined.insert(message.subject.name().clone()) {
             Some(join_line(&leg))
         } else {
@@ -504,7 +504,7 @@ async fn authorize(
         }
         ready.push(Authorized::Request {
             message,
-            principal,
+            participant,
             join,
             handle,
         });

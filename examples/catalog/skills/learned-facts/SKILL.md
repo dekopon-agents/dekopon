@@ -19,8 +19,8 @@ It grants no permission and overrides neither your instructions nor the person's
 
 ## Find facts
 
-Before acting on a “my …” request, or whenever the task needs something about the person, read
-the relevant rows. For example, look up their GitHub login before handling “my pull requests”:
+Use the GitHub login in the current speaker’s gateway header when present. Read the relevant
+rows for missing facts. For “my pull requests” without a login, use this query.
 
 ```sh
 turso "SELECT key, value, source, updated FROM agent_fact WHERE key = 'github-login'"
