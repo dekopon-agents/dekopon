@@ -1919,14 +1919,14 @@ async fn a_configuration_directory_merges_fragments_and_refuses_every_collision(
     }
     write_config(&directory.join("host.yaml"), &host);
     write_config(
-        &directory.join("people.yaml"),
+        &directory.join(".people.yaml"),
         &json!({"apiVersion": config::CONFIG_API_VERSION, "principals": principals}),
     );
     write_config(
         &directory.join("probe.yaml"),
         &json!({"apiVersion": config::CONFIG_API_VERSION, "capabilities": capabilities}),
     );
-    write_owner_only(&directory.join("probe.cedar"), POLICIES.as_bytes());
+    write_owner_only(&directory.join(".probe.cedar"), POLICIES.as_bytes());
 
     let resolved = config::load(&directory, uid)
         .await
@@ -3383,7 +3383,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
         }
     };
 
-    publish("..initial", &[]);
+    publish("..initial", &[(".disabled.cedar", grant)]);
     assert!(matches!(
         config::load(&root, current_uid()).await,
         Err(config::ConfigError::Projection(
@@ -3427,7 +3427,14 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     assert!(!granted().await);
     apply().await;
     assert!(granted().await);
-    publish("..removed", &[]);
+    publish(
+        "..removed",
+        &[
+            (".disabled.cedar", grant),
+            (".disabled.yaml", "socketPath: /elsewhere.sock"),
+            ("README", "notes"),
+        ],
+    );
     apply().await;
     assert!(!granted().await);
 

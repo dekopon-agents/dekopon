@@ -75,30 +75,23 @@ pub fn scan_directory(
     expected_uid: u32,
     extension: &str,
 ) -> Result<Vec<PathBuf>, FragmentError> {
-    scan_entries(directory, expected_uid, &[extension], Unmatched::Skip)
-        .map(|mut groups| groups.swap_remove(0))
-}
-
-pub fn scan_recognised(
-    directory: &Path,
-    expected_uid: u32,
-    extensions: &[&str],
-) -> Result<Vec<Vec<PathBuf>>, FragmentError> {
-    scan_entries(directory, expected_uid, extensions, Unmatched::Refuse)
+    let [paths] = scan_entries(directory, expected_uid, [extension], Selection::Matching)?;
+    Ok(paths)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Unmatched {
-    Skip,
-    Refuse,
+pub enum Selection {
+    Strict,
+    Matching,
+    VisibleMatching,
 }
 
-fn scan_entries(
+pub fn scan_entries<const N: usize>(
     directory: &Path,
     expected_uid: u32,
-    extensions: &[&str],
-    unmatched: Unmatched,
-) -> Result<Vec<Vec<PathBuf>>, FragmentError> {
+    extensions: [&str; N],
+    selection: Selection,
+) -> Result<[Vec<PathBuf>; N], FragmentError> {
     let read = |source| FragmentError::Read {
         path: directory.to_path_buf(),
         source,
@@ -109,10 +102,16 @@ fn scan_entries(
             path: directory.to_path_buf(),
         });
     }
-    let mut groups = vec![Vec::new(); extensions.len()];
+    let mut groups = extensions.map(|_| Vec::new());
     let mut unrecognised = Vec::new();
     for entry in std::fs::read_dir(directory).map_err(read)? {
-        let path = entry.map_err(read)?.path();
+        let entry = entry.map_err(read)?;
+        if selection == Selection::VisibleMatching
+            && entry.file_name().as_encoded_bytes().starts_with(b".")
+        {
+            continue;
+        }
+        let path = entry.path();
         let slot = path.extension().and_then(|candidate| {
             extensions
                 .iter()
@@ -120,10 +119,13 @@ fn scan_entries(
         });
         match slot {
             Some(slot) => groups[slot].push(path),
-            None => unrecognised.push(path),
+            None => match selection {
+                Selection::Strict => unrecognised.push(path),
+                Selection::Matching | Selection::VisibleMatching => {}
+            },
         }
     }
-    if unmatched == Unmatched::Refuse && !unrecognised.is_empty() {
+    if !unrecognised.is_empty() {
         unrecognised.sort();
         return Err(FragmentError::Unrecognised {
             directory: directory.to_path_buf(),

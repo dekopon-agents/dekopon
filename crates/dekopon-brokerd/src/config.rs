@@ -20,7 +20,7 @@ use dekopon_broker_protocol::{
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
     PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, SecretDrn, Subject,
-    fragments::{self, FragmentError, MergeRules},
+    fragments::{self, FragmentError, MergeRules, Selection},
     offload,
     projection::{Projection, ProjectionError},
     read_trusted_file,
@@ -776,14 +776,16 @@ async fn load_directory(
     expected_uid: u32,
     mode: LoadMode<'_>,
 ) -> Result<(ResolvedConfig, Option<ConfigError>), ConfigError> {
-    let (source, owner) = match &projection {
-        Some(mount) => (mount.target(), mount.owner()),
-        None => (directory.as_path(), expected_uid),
+    let (source, owner, selection) = match &projection {
+        Some(mount) => (mount.target(), mount.owner(), Selection::VisibleMatching),
+        None => (directory.as_path(), expected_uid, Selection::Strict),
     };
-    let [fragments, policy_files]: [Vec<PathBuf>; 2] =
-        fragments::scan_recognised(source, owner, &[FRAGMENT_EXTENSION, POLICY_EXTENSION])?
-            .try_into()
-            .expect("one group per requested extension");
+    let [fragments, policy_files] = fragments::scan_entries(
+        source,
+        owner,
+        [FRAGMENT_EXTENSION, POLICY_EXTENSION],
+        selection,
+    )?;
     if projection.is_some()
         && fragments.contains(&source.join("peers@chart.yaml"))
         && fragments.contains(&source.join("peers.yaml"))
