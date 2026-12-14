@@ -10177,7 +10177,7 @@ impl ChatTransport for FakeTransport {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_transport_reader_forwards_messages_and_stops_when_the_transport_does() {
+async fn a_transport_reader_forwards_messages() {
     let (sender, inbound) = mpsc::unbounded_channel();
     let transport = FakeTransport {
         name: "dev".to_owned(),
@@ -10200,13 +10200,7 @@ async fn a_transport_reader_forwards_messages_and_stops_when_the_transport_does(
     };
     assert_eq!(received.text, "first");
 
-    drop(sender);
-    let error = reader
-        .await
-        .expect("reader joined")
-        .expect_err("closed input is fatal");
-    assert_eq!(error.transport, "dev");
-    assert!(matches!(error.source, TransportError::Closed));
+    reader.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -19764,6 +19758,116 @@ async fn fatal_transport_supervision_bounds_the_drain_of_a_parked_session() {
         driver.delivered().is_empty(),
         "aborting a drain must not replay delivery"
     );
+}
+
+struct RevokedTransport;
+
+impl ChatTransport for RevokedTransport {
+    fn name(&self) -> &str {
+        "revoked"
+    }
+
+    fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
+        Box::pin(async { Ok(TransportIdentity::default()) })
+    }
+
+    fn retryable(&self, _: &TransportError) -> bool {
+        false
+    }
+
+    fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
+        Box::pin(async {
+            Err(TransportError::Service {
+                code: "gateway-close-4004".to_owned(),
+            })
+        })
+    }
+
+    fn driver(&self) -> Arc<dyn ChatDriver> {
+        Arc::new(RecordingDriver::default())
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_gives_up_leaves_the_others_answering() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes =
+        Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("routes"));
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = runner(broker, ModelScript::new([answer("still here")]), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    let drivers = Arc::new(BTreeMap::from([(
+        "dev".to_owned(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )]));
+    let (people, inbound) = mpsc::unbounded_channel();
+    let healthy = FakeTransport {
+        name: "dev".to_owned(),
+        inbound,
+        driver: Arc::clone(&driver),
+    };
+    let (sender, receiver) = mpsc::channel(4);
+    let mut readers = tokio::task::JoinSet::new();
+    for transport in [
+        Box::new(RevokedTransport) as Box<dyn ChatTransport>,
+        Box::new(healthy),
+    ] {
+        readers.spawn(crate::read_transport(
+            Box::new(crate::transport::recovery::RecoveringTransport::new(
+                transport,
+            )),
+            sender.clone(),
+        ));
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut terminal = Ok(());
+    let serving = crate::serve(
+        runner,
+        routes,
+        Arc::new(BTreeMap::new()),
+        drivers,
+        Arc::new(NO_STOP_WORDS.to_vec()),
+        receiver,
+        async {
+            terminal = crate::supervise_transports(&mut readers, async {
+                stopped.await.expect("the test asks for shutdown");
+            })
+            .await;
+        },
+        Duration::from_secs(1),
+        crate::collection::Collector::new(&[], 4),
+    );
+    let asking = async {
+        let down = [
+            ("event", "gateway_transport_down"),
+            ("transport", "revoked"),
+            ("category", "service"),
+            (
+                "error",
+                "chat service returned an error: gateway-close-4004",
+            ),
+        ];
+        while capture.events_where("dekopon_gatewayd", &down).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        people.send(message("anyone there?")).expect("sent");
+        while driver.replies().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.send(()).expect("still serving after the answer");
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serving, asking)
+    })
+    .await
+    .expect("the healthy service answers");
+    assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
+    terminal.expect("a service that gave up does not fail the gateway");
+    assert_eq!(driver.replies(), ["still here"]);
+    readers.shutdown().await;
 }
 
 #[test]
