@@ -2481,6 +2481,107 @@ fn exchange(
     })
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_follow_up_keeps_the_whole_review_as_the_window_grows() {
+    use dekopon_agent::memory::Tool;
+
+    let directory = temporary();
+    let grants = &["cli-probe.upper"];
+    let (broker, _) = stub_broker(directory.path(), listings(2, grants)).await;
+    let diff = "@@ -1 +1 @@\n-old\n+new é\n".repeat(800);
+    let exchanges = [
+        ("diff", r#"{"command":"git diff"}"#, diff.as_str()),
+        ("check", r#"{ "command": "git status" }"#, "clean"),
+    ];
+    let mut review = captured("Review this change", Some("Reviewed"));
+    review.original.splice(
+        1..1,
+        exchanges.map(|(id, args, result)| exchange(id, Tool::Bash, args, result)),
+    );
+    for max_turns in [2, 10] {
+        let journal_dir = temporary();
+        let vendor = vendor(vec![router_answer("explained")]).await;
+        let runner = journaled_runner(
+            broker.clone(),
+            Arc::new(Router::new(&vendor)),
+            journal_dir.path(),
+        );
+        let journal = runner.journal.as_ref().unwrap();
+        append_captured(journal, &dev_stem(), grants, &captured("Hello", Some("Hi")));
+        append_captured(journal, &dev_stem(), grants, &review);
+        let mut window = recall_window(RecallSource::Journal);
+        window.limits.max_turns = max_turns;
+        run_session(
+            runner,
+            router_route(window),
+            message("Explain the last hunk"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+
+        let bodies = vendor.bodies.lock();
+        let [request] = bodies.as_slice() else {
+            panic!("expected one follow-up request");
+        };
+        let messages = request["messages"].as_array().unwrap();
+        let calls = messages
+            .iter()
+            .find_map(|m| m["tool_calls"].as_array())
+            .unwrap();
+        let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(calls.len(), exchanges.len());
+        assert_eq!(results.len(), exchanges.len());
+        for (index, (id, args, result)) in exchanges.into_iter().enumerate() {
+            assert_eq!(calls[index]["id"], id);
+            assert_eq!(calls[index]["function"]["arguments"], args);
+            assert_eq!(results[index]["tool_call_id"], id);
+            assert_eq!(
+                results[index]["content"].as_str().unwrap().len(),
+                result.len()
+            );
+            assert_eq!(results[index]["content"], result);
+        }
+    }
+}
+
+#[test]
+fn combined_tool_results_over_budget_repack_the_oldest_turn() {
+    use crate::memory::project::{ProjectionInput, file_slices, project};
+
+    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+    let diff = "x".repeat(2048);
+    let [first, _] = ["first", "second"].map(|id| {
+        let mut review = captured("Review", Some("Done"));
+        review.original.insert(
+            1,
+            exchange(id, dekopon_agent::memory::Tool::Bash, "{}", &diff),
+        );
+        append_captured(&journal, &dev_stem(), &[], &review)
+    });
+    let snapshot = journal
+        .record_snapshot(&dev_stem(), false)
+        .unwrap()
+        .unwrap();
+    let budget = 3072;
+    let projected = project(&ProjectionInput {
+        projection: crate::config::memory::JournalProjection::NativeOnly,
+        file: &snapshot.file,
+        records: &snapshot.records,
+        prior: &[],
+        hot_turns: 8,
+        max_turns: 8,
+        max_bytes: budget,
+        model: &snapshot.records.last().unwrap().header.model,
+        assets: None,
+    })
+    .unwrap();
+    assert!(projected.repacked);
+    assert!(projected.bytes <= budget as u64);
+    assert_eq!(projected.bytes, file_slices(&projected.messages).bytes);
+    assert_eq!(projected.omitted, [first]);
+    assert_eq!(message_text(&projected.messages[2]), ("tool".into(), diff));
+}
+
 fn call_pairs(body: &Value) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
     let mut calls = BTreeMap::new();
     let mut results = BTreeMap::new();
@@ -2602,6 +2703,7 @@ async fn a_degrade_never_orphans_a_call() {
             assets: None,
         })
         .unwrap();
+        assert!(projected.bytes <= budget as u64);
         let mut messages = vec![ModelMessage::system("Answer briefly.")];
         messages.extend(projected.messages);
         messages.push(ModelMessage::user("next question"));
