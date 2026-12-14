@@ -132,7 +132,13 @@ impl Snapshot {
     pub(super) fn expire(&mut self, now_ms: u64, retention_ms: u64) -> bool {
         let kept = |at_ms: u64| at_ms.saturating_add(retention_ms) > now_ms;
         let before = (self.wakes.len(), self.jobs.len(), self.follows.len());
-        self.wakes.retain(|wake| kept(wake.next_at_ms));
+        self.wakes.retain(|wake| match wake.kind {
+            WakeRowKind::Repeat(_) => true,
+            WakeRowKind::Once
+            | WakeRowKind::Watch(_)
+            | WakeRowKind::Digest(_)
+            | WakeRowKind::Subscription { .. } => kept(wake.next_at_ms),
+        });
         self.jobs.retain(|job| kept(job.deadline_ms));
         self.follows
             .retain(|follow| follow.marker.until_ms > now_ms);
@@ -175,8 +181,32 @@ pub(crate) struct WakeRow {
 pub(crate) enum WakeRowKind {
     Once,
     Watch(WatchRow),
+    Repeat(RepeatRow),
     Digest(WatchRow),
     Subscription { target: PullRequestLinkTarget },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RepeatRow {
+    pub(crate) every_seconds: NonZeroU32,
+    pub(crate) check: Option<RepeatCheck>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RepeatCheck {
+    pub(crate) script: String,
+    pub(crate) prev: String,
+    pub(crate) last_finding: String,
+    pub(crate) state: CheckState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CheckState {
+    Ready,
+    Failed,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

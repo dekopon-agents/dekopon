@@ -12,6 +12,7 @@ capabilities:
       gateway-actions.start-read-only-probe-job: {} # start an inherited read-only child
       gateway-actions.schedule-wake: {} # one-time wake
       gateway-actions.watch: {} # recheck a read-only script
+      gateway-actions.repeat: {}
       gateway-actions.schedule-digest: {} # recurring mapped-space digest
       gateway-actions.check-watch: {} # authorize a saved probe as its owner
       gateway-actions.deliver-wake: {} # read a saved wake into its original conversation

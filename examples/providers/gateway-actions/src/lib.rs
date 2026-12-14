@@ -130,6 +130,12 @@ host_action!(
     LocalWrite
 );
 host_action!(
+    Repeat,
+    "repeat",
+    "Schedule a repeating watch or reminder in this conversation",
+    LocalWrite
+);
+host_action!(
     ScheduleDigest,
     "schedule-digest",
     "Schedule a recurring space digest",
@@ -188,6 +194,7 @@ impl Provider for GatewayActions {
         CancelJob,
         ScheduleWake,
         Watch,
+        Repeat,
         ScheduleDigest,
         ListWakes,
         CancelWake,

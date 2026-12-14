@@ -54,6 +54,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
+    Repeat,
     Subscription(crate::pr_subscription::PullRequestLinkTarget),
     Digest,
 }
@@ -62,13 +63,14 @@ impl WakeOrigin {
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
             Self::Digest => true,
-            Self::Scheduled | Self::Subscription(_) => false,
+            Self::Scheduled | Self::Repeat | Self::Subscription(_) => false,
         }
     }
 
     pub(crate) const fn admission_trigger(&self) -> Option<&'static str> {
         match self {
             Self::Scheduled => None,
+            Self::Repeat => Some("repeat"),
             Self::Subscription(_) => Some("pr-subscription"),
             Self::Digest => Some("digest"),
         }
@@ -522,6 +524,32 @@ impl SessionWakes {
             .ok_or(WakeRefusal::MappedChannelRequired)
     }
 
+    fn baseline(&self, anchor: &Anchor, script: String) -> Result<Probe, WakeRefusal> {
+        let mut leg = anchor
+            .probe_leg(&self.broker, &self.runtime)
+            .ok_or(WakeRefusal::Unavailable)?;
+        if let Some(invitation) = &self.invitation {
+            leg = leg
+                .with_cancel_signal(invitation.signal.clone())
+                .with_send_gate(invitation.gate.clone());
+        }
+        if let Some((jobs, limits)) = self.job_control.as_ref() {
+            leg = leg.with_job_control(Arc::new(
+                crate::jobs::JobContext::from_probe(
+                    Arc::clone(jobs),
+                    anchor.clone(),
+                    self.broker.clone(),
+                    self.runtime.clone(),
+                    *limits,
+                    self.turn_received_at,
+                )
+                .with_invitation(self.invitation.clone())
+                .with_calls(self.calls.clone()),
+            ));
+        }
+        Probe::baseline(script, &leg, &self.shell)
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
@@ -569,9 +597,31 @@ impl WakeRegistrar for SessionWakes {
         };
         let digest = match &request {
             WakeRequest::Digest { .. } => true,
-            WakeRequest::Once { .. } | WakeRequest::Watch { .. } => false,
+            WakeRequest::Once { .. } | WakeRequest::Watch { .. } | WakeRequest::Repeat { .. } => {
+                false
+            }
         };
         let summary = match request {
+            WakeRequest::Repeat {
+                note,
+                script,
+                every_seconds,
+            } => {
+                self.store.check_repeat(&anchor, every_seconds)?;
+                self.check(&note, Duration::ZERO)?;
+                let probe = script
+                    .map(|script| self.baseline(&anchor, script))
+                    .transpose()?;
+                self.store.register(
+                    anchor,
+                    note,
+                    now,
+                    store::Schedule::Repeat {
+                        probe,
+                        every_seconds,
+                    },
+                )?
+            }
             WakeRequest::Once { note, after } => {
                 self.check(&note, after)?;
                 self.store
@@ -601,30 +651,7 @@ impl WakeRegistrar for SessionWakes {
                 if every < minimum || every > until {
                     return Err(WakeRefusal::Interval { minimum });
                 }
-                let mut leg = self
-                    .anchor
-                    .probe_leg(&self.broker, &self.runtime)
-                    .ok_or(WakeRefusal::Unavailable)?;
-                if let Some(invitation) = &self.invitation {
-                    leg = leg
-                        .with_cancel_signal(invitation.signal.clone())
-                        .with_send_gate(invitation.gate.clone());
-                }
-                if let Some((jobs, limits)) = self.job_control.as_ref() {
-                    leg = leg.with_job_control(Arc::new(
-                        crate::jobs::JobContext::from_probe(
-                            Arc::clone(jobs),
-                            self.anchor.clone(),
-                            self.broker.clone(),
-                            self.runtime.clone(),
-                            *limits,
-                            self.turn_received_at,
-                        )
-                        .with_invitation(self.invitation.clone())
-                        .with_calls(self.calls.clone()),
-                    ));
-                }
-                let probe = Probe::baseline(script, &leg, &self.shell)?;
+                let probe = self.baseline(&self.anchor, script)?;
                 let probe = if digest { probe.into_digest() } else { probe };
                 self.store.register(
                     anchor,

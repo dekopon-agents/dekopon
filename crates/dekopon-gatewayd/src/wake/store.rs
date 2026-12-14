@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
+    num::NonZeroU32,
     sync::{Arc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,8 +21,9 @@ use crate::{
     config::WakeBounds,
     pr_subscription::PullRequestLinkTarget,
     store::{
-        AnchorRow, Change, ConversationKey, Durability, DurableStore, JobRow, PendingDelivery,
-        StoreFailed, WakeRow, WakeRowKind, WatchRow, millis,
+        AnchorRow, Change, CheckState, ConversationKey, Durability, DurableStore, JobRow,
+        PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind, WatchRow,
+        millis,
     },
     transport::{InboundMessage, ReplyTarget},
 };
@@ -34,7 +36,17 @@ impl From<StoreFailed> for WakeRefusal {
     }
 }
 
+impl RepeatRow {
+    fn every(&self) -> Duration {
+        Duration::from_secs(self.every_seconds.get().into())
+    }
+}
+
 pub(crate) enum Schedule {
+    Repeat {
+        probe: Option<Probe>,
+        every_seconds: NonZeroU32,
+    },
     Once {
         after: Duration,
     },
@@ -91,6 +103,7 @@ enum RunAs {
 
 #[derive(Clone, Debug)]
 enum WakeKind {
+    Repeat(RepeatRow),
     Once,
     Subscription {
         target: PullRequestLinkTarget,
@@ -103,6 +116,13 @@ enum WakeKind {
 }
 
 impl Wake {
+    fn is_subscription(&self) -> bool {
+        match self.kind {
+            WakeKind::Subscription { .. } => true,
+            WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Watch { .. } => false,
+        }
+    }
+
     fn is_digest(&self) -> bool {
         self.run_as.is_some()
             && match &self.kind {
@@ -110,7 +130,7 @@ impl Wake {
                     WatchPurpose::Digest => true,
                     WatchPurpose::Ordinary => false,
                 },
-                WakeKind::Once | WakeKind::Subscription { .. } => false,
+                WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Subscription { .. } => false,
             }
     }
 
@@ -119,7 +139,7 @@ impl Wake {
             && self.is_digest()
             && match &self.kind {
                 WakeKind::Watch { until, .. } => *until <= now,
-                WakeKind::Once | WakeKind::Subscription { .. } => false,
+                WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Subscription { .. } => false,
             }
     }
 
@@ -133,6 +153,7 @@ impl Wake {
     fn removed_once_delivered(&self) -> bool {
         match &self.kind {
             WakeKind::Once => true,
+            WakeKind::Repeat(_) => false,
             WakeKind::Watch { .. } => !self.is_digest(),
             WakeKind::Subscription { .. } => false,
         }
@@ -146,11 +167,15 @@ impl Wake {
             due_in: until(self.next_at),
             watch: match &self.kind {
                 WakeKind::Once | WakeKind::Subscription { .. } => None,
+                WakeKind::Repeat(repeat) => Some(WatchSummary::Repeat {
+                    every: repeat.every(),
+                    last_output: repeat.check.as_ref().map(|check| check.prev.clone()),
+                }),
                 WakeKind::Watch {
                     probe,
                     every,
                     until: end,
-                } => Some(WatchSummary {
+                } => Some(WatchSummary::Bounded {
                     every: *every,
                     ends_in: until(*end),
                     last_output: probe.prev.clone(),
@@ -162,6 +187,10 @@ impl Wake {
     fn origin(&self) -> WakeOrigin {
         match &self.kind {
             WakeKind::Subscription { target } => WakeOrigin::Subscription(target.clone()),
+            WakeKind::Repeat(repeat) => match repeat.check.as_ref().map(|check| check.state) {
+                Some(CheckState::Ready) => WakeOrigin::Repeat,
+                Some(CheckState::Failed) | None => WakeOrigin::Scheduled,
+            },
             WakeKind::Watch { .. } if self.is_digest() => WakeOrigin::Digest,
             WakeKind::Once | WakeKind::Watch { .. } => WakeOrigin::Scheduled,
         }
@@ -219,6 +248,7 @@ impl Wake {
             next_at_ms: millis(self.next_at),
             kind: match &self.kind {
                 WakeKind::Once => WakeRowKind::Once,
+                WakeKind::Repeat(repeat) => WakeRowKind::Repeat(repeat.clone()),
                 WakeKind::Subscription { target } => WakeRowKind::Subscription {
                     target: target.clone(),
                 },
@@ -261,6 +291,7 @@ impl Wake {
         };
         let kind = match row.kind {
             WakeRowKind::Once => WakeKind::Once,
+            WakeRowKind::Repeat(repeat) => WakeKind::Repeat(repeat),
             WakeRowKind::Watch(row) => watch(row, WatchPurpose::Ordinary),
             WakeRowKind::Digest(row) if space => watch(row, WatchPurpose::Digest),
             WakeRowKind::Digest(_) => return None,
@@ -373,7 +404,7 @@ impl Fired {
                 "[gateway: daily space digest] Verify the waiting items through granted reads. Post one concise threaded digest of stale PRs, unanswered review requests and unassigned issues only if nonempty and changed. Write GitHub logins as plain text so nobody gets pinged. Otherwise call decline_chat_reply, including after read work. This turn runs as the space alone.\n{}",
                 self.text
             ),
-            WakeOrigin::Scheduled => self.text,
+            WakeOrigin::Scheduled | WakeOrigin::Repeat => self.text,
         };
         self.anchor.inbound(self.id, text, self.notice, self.origin)
     }
@@ -432,6 +463,41 @@ impl Tick {
                 if wakes[index].pending.is_some() {
                     return None;
                 }
+                let wake = &mut wakes[index];
+                if let WakeKind::Repeat(repeat) = &mut wake.kind {
+                    let check = repeat.check.as_mut()?;
+                    return Some(match verdict {
+                        Verdict::Failed { exit, output } => {
+                            if check.state == CheckState::Failed {
+                                return Some(None);
+                            }
+                            check.state = CheckState::Failed;
+                            Some(wake.fire(
+                                &format!(
+                                    "probe failed (exit {}). Report this failure to the chat",
+                                    exit.get()
+                                ),
+                                Some(&output),
+                            ))
+                        }
+                        Verdict::Wait { output } => {
+                            check.state = CheckState::Ready;
+                            check.prev = output;
+                            None
+                        }
+                        Verdict::Fire { output } => {
+                            check.state = CheckState::Ready;
+                            let changed = !output.trim().is_empty() && output != check.last_finding;
+                            if !changed {
+                                check.prev = output;
+                                return Some(None);
+                            }
+                            check.prev.clone_from(&output);
+                            check.last_finding.clone_from(&output);
+                            Some(wake.fire("fired", Some(&output)))
+                        }
+                    });
+                }
                 if wakes[index].is_digest() {
                     if wakes[index].expired_digest(now) {
                         wakes.remove(index);
@@ -449,7 +515,9 @@ impl Tick {
                         WakeKind::Watch { probe, .. } => {
                             !output.trim().is_empty() && output != probe.prev
                         }
-                        WakeKind::Once | WakeKind::Subscription { .. } => false,
+                        WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Subscription { .. } => {
+                            false
+                        }
                     };
                     let fired =
                         (fire && changed).then(|| wakes[index].fire("fired", Some(&output)));
@@ -652,20 +720,14 @@ impl WakeStore {
                     wake.anchor.same_thread(&anchor)
                         && match &wake.kind {
                             WakeKind::Subscription { target: existing } => existing == &target,
-                            WakeKind::Once | WakeKind::Watch { .. } => false,
+                            WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Watch { .. } => false,
                         }
                 }) {
                     return Ok((wake.summary(now), false));
                 }
                 let pending = wakes
                     .iter()
-                    .filter(|wake| {
-                        wake.anchor.agent() == anchor.agent()
-                            && match wake.kind {
-                                WakeKind::Subscription { .. } => true,
-                                WakeKind::Once | WakeKind::Watch { .. } => false,
-                            }
-                    })
+                    .filter(|wake| wake.anchor.agent() == anchor.agent() && wake.is_subscription())
                     .count();
                 if pending >= maximum {
                     return Err(WakeRefusal::SubscriptionsFull { maximum });
@@ -708,13 +770,7 @@ impl WakeStore {
                 expire_subscriptions(wakes, now);
                 wakes
                     .iter()
-                    .filter(|wake| {
-                        wake.anchor.same_channel(anchor)
-                            && match wake.kind {
-                                WakeKind::Subscription { .. } => true,
-                                WakeKind::Once | WakeKind::Watch { .. } => false,
-                            }
-                    })
+                    .filter(|wake| wake.anchor.same_channel(anchor) && wake.is_subscription())
                     .map(|wake| wake.summary(now))
                     .collect()
             },
@@ -731,12 +787,8 @@ impl WakeStore {
             |wakes| {
                 let before = wakes.len();
                 wakes.retain(|wake| {
-                    let remove = wake.id == id
-                        && wake.anchor.same_channel(anchor)
-                        && match wake.kind {
-                            WakeKind::Subscription { .. } => true,
-                            WakeKind::Once | WakeKind::Watch { .. } => false,
-                        };
+                    let remove =
+                        wake.id == id && wake.anchor.same_channel(anchor) && wake.is_subscription();
                     !remove
                 });
                 before != wakes.len()
@@ -828,6 +880,24 @@ impl WakeStore {
         self.bounds
     }
 
+    pub(super) fn check_repeat(
+        &self,
+        anchor: &Anchor,
+        every_seconds: NonZeroU32,
+    ) -> Result<(), WakeRefusal> {
+        if anchor.kind == dekopon_broker_protocol::ChatTransportKind::Whatsapp {
+            return Err(WakeRefusal::WhatsAppWindow);
+        }
+        if anchor.durability == Durability::Memory || self.durable.is_none() {
+            return Err(WakeRefusal::JournalRequired);
+        }
+        let minimum = self.bounds.min_interval;
+        if Duration::from_secs(every_seconds.get().into()) < minimum {
+            return Err(WakeRefusal::Interval { minimum });
+        }
+        Ok(())
+    }
+
     pub(crate) fn register(
         &self,
         anchor: Anchor,
@@ -869,6 +939,22 @@ impl WakeStore {
             }
         }
         let (next_at, kind) = match schedule {
+            Schedule::Repeat {
+                probe,
+                every_seconds,
+            } => {
+                self.check_repeat(&anchor, every_seconds)?;
+                let repeat = RepeatRow {
+                    every_seconds,
+                    check: probe.map(|probe| RepeatCheck {
+                        script: probe.script,
+                        state: CheckState::Ready,
+                        last_finding: probe.prev.clone(),
+                        prev: probe.prev,
+                    }),
+                };
+                (now + repeat.every(), WakeKind::Repeat(repeat))
+            }
             Schedule::Once { after } => (now + after, WakeKind::Once),
             Schedule::Watch {
                 probe,
@@ -890,7 +976,7 @@ impl WakeStore {
                 wakes.retain(|wake| !wake.expired_digest(now));
                 let digest = match &kind {
                     WakeKind::Watch { probe, .. } => probe.purpose == WatchPurpose::Digest,
-                    WakeKind::Once | WakeKind::Subscription { .. } => false,
+                    WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Subscription { .. } => false,
                 };
                 if digest
                     && wakes
@@ -902,11 +988,7 @@ impl WakeStore {
                 let pending = wakes
                     .iter()
                     .filter(|wake| {
-                        wake.anchor.subject() == anchor.subject()
-                            && match wake.kind {
-                                WakeKind::Subscription { .. } => false,
-                                WakeKind::Once | WakeKind::Watch { .. } => true,
-                            }
+                        wake.anchor.subject() == anchor.subject() && !wake.is_subscription()
                     })
                     .count();
                 if pending >= maximum {
@@ -939,10 +1021,7 @@ impl WakeStore {
                     wake.id != id
                         || wake.anchor.subject() != subject
                         || wake.run_as.is_some()
-                        || match wake.kind {
-                            WakeKind::Subscription { .. } => true,
-                            WakeKind::Once | WakeKind::Watch { .. } => false,
-                        }
+                        || wake.is_subscription()
                 });
                 wakes.len() != before
             },
@@ -963,10 +1042,7 @@ impl WakeStore {
                 wake.anchor.subject() == subject
                     && (wake.pending.is_none() || !wake.removed_once_delivered())
                     && wake.run_as.is_none()
-                    && match wake.kind {
-                        WakeKind::Subscription { .. } => false,
-                        WakeKind::Once | WakeKind::Watch { .. } => true,
-                    }
+                    && !wake.is_subscription()
             })
             .map(|wake| wake.summary(now))
             .collect()
@@ -990,10 +1066,7 @@ impl WakeStore {
                             && wake.anchor.same_channel(space)
                             && !wake.expired_digest(now)
                             && (wake.pending.is_none() || !wake.removed_once_delivered())
-                            && match wake.kind {
-                                WakeKind::Once | WakeKind::Watch { .. } => true,
-                                WakeKind::Subscription { .. } => false,
-                            }
+                            && !wake.is_subscription()
                     })
                     .map(|wake| wake.summary(now)),
             );
@@ -1019,10 +1092,7 @@ impl WakeStore {
                         None => wake.anchor.subject() == person.subject(),
                         Some(RunAs::Space) => wake.anchor.same_channel(space),
                     };
-                    let scheduled = match wake.kind {
-                        WakeKind::Once | WakeKind::Watch { .. } => true,
-                        WakeKind::Subscription { .. } => false,
-                    };
+                    let scheduled = !wake.is_subscription();
                     !(wake.id == id && owned && scheduled)
                 });
                 before != wakes.len()
@@ -1067,6 +1137,23 @@ impl WakeStore {
                     }
                     match &wake.kind {
                         WakeKind::Subscription { .. } => false,
+                        WakeKind::Repeat(repeat) => {
+                            wake.next_at = now + repeat.every();
+                            if let Some(check) = &repeat.check {
+                                ticks.push(Tick {
+                                    id: wake.id,
+                                    anchor: wake.anchor.clone(),
+                                    probe: Probe {
+                                        script: check.script.clone(),
+                                        prev: check.prev.clone(),
+                                        purpose: WatchPurpose::Ordinary,
+                                    },
+                                });
+                            } else {
+                                fired.push(wake.fire("fired", None));
+                            }
+                            true
+                        }
                         WakeKind::Once => {
                             fired.push(wake.fire("fired", None));
                             true
@@ -1279,7 +1366,10 @@ fn record_subscription(
 fn expire_subscriptions(wakes: &mut Vec<Wake>, now: SystemTime) {
     wakes.retain(|wake| match wake.kind {
         WakeKind::Subscription { .. } if wake.next_at <= now && wake.pending.is_none() => false,
-        WakeKind::Subscription { .. } | WakeKind::Once | WakeKind::Watch { .. } => true,
+        WakeKind::Subscription { .. }
+        | WakeKind::Once
+        | WakeKind::Repeat(_)
+        | WakeKind::Watch { .. } => true,
     });
 }
 
@@ -1292,6 +1382,6 @@ fn subscription_matches(wake: &Wake, agent: &AgentId, event: &GithubEvent) -> bo
             target.repository == event.repository.full_name && target.number == number
         }
         (WakeKind::Subscription { .. }, GithubThread::Repository)
-        | (WakeKind::Once | WakeKind::Watch { .. }, _) => false,
+        | (WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Watch { .. }, _) => false,
     }
 }

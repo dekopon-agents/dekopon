@@ -2706,6 +2706,10 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let is_space_wake = crate::wake::space_wake(message);
+    let repeating_check = matches!(
+        message.message_id.wake_origin(),
+        Some(crate::wake::WakeOrigin::Repeat)
+    );
     let is_digest = message
         .message_id
         .wake_origin()
@@ -3461,7 +3465,7 @@ async fn session_turn(
         // Optional ambient replies must never expose speculative model deltas.
         settings.stream = false;
         Visibility::FollowActivity
-    } else if is_follow || is_space_wake {
+    } else if is_follow || is_space_wake || repeating_check {
         settings.mode = crate::config::LivenessMode::Off;
         Visibility::Quiet
     } else {
@@ -3547,7 +3551,9 @@ async fn session_turn(
         .wake_origin()
         .is_some_and(|origin| match origin {
             crate::wake::WakeOrigin::Subscription(_) => true,
-            crate::wake::WakeOrigin::Scheduled | crate::wake::WakeOrigin::Digest => false,
+            crate::wake::WakeOrigin::Scheduled
+            | crate::wake::WakeOrigin::Repeat
+            | crate::wake::WakeOrigin::Digest => false,
         })
         .then(|| Arc::new(ReviewProgress::default()));
     let subscriptions = if let (
@@ -3984,6 +3990,8 @@ async fn session_turn(
                 inputs = inputs.with_quiet_review(progress);
             } else if is_digest {
                 inputs = inputs.with_quiet_digest();
+            } else if repeating_check {
+                inputs = inputs.with_quiet_repeat();
             } else if reply_optional {
                 inputs = inputs.with_optional_reply();
             }
