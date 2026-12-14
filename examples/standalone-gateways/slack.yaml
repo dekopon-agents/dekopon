@@ -21,6 +21,7 @@ models:
 routes:
   - transport: slack
     conversation: {kind: [directMessage]}
+    wakeOnThumbsUp: false
     agent: starter
     memory: {mode: persistent, recall: journal}
 sessions:

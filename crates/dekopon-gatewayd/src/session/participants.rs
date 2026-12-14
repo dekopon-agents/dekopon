@@ -152,6 +152,9 @@ fn chat_transport(message: &InboundMessage) -> bool {
 }
 
 pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
+    if message.reaction_agent().is_some() {
+        return false;
+    }
     chat_transport(message)
         && !message.is_slack_group_dm()
         && match message.message_id {

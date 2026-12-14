@@ -3339,11 +3339,7 @@ async fn telegram_call_failures_never_render_bot_tokens() {
                 driver
                     .reply(
                         &answering,
-                        OutboundReply {
-                            footer: None,
-                            text: "a caption".to_owned(),
-                            images: generated_images(1),
-                        },
+                        OutboundReply::with_images("a caption", generated_images(1)),
                     )
                     .await
                     .expect_err("broken peer"),
@@ -4780,6 +4776,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         indicators: fixture_liveness(),
         follow: false,
         trigger: None,
+        wake_on_thumbs_up: false,
     }
 }
 
@@ -19643,6 +19640,7 @@ mod reload_watch;
 mod reply_attachments;
 #[path = "tests/sealed_handoff.rs"]
 mod sealed_handoff;
+mod slack_reactions;
 #[path = "tests/slack_room_journal.rs"]
 mod slack_room_journal;
 mod slack_room_stop;

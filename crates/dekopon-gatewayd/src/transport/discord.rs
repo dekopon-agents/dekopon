@@ -1109,6 +1109,7 @@ impl ChatDriver for DiscordDriver {
             text,
             images,
             footer,
+            ..
         } = reply;
         let suffix = footer
             .as_ref()
