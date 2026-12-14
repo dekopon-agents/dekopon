@@ -216,6 +216,11 @@ pub struct ProviderManager {
     registry: RegistryClient,
 }
 
+enum SyncTarget<'a> {
+    Check,
+    Installation { accepted: Option<&'a str> },
+}
+
 impl ProviderManager {
     pub async fn new(options: ProviderManagerOptions) -> Result<Self, ProviderManagerError> {
         let registry =
@@ -227,15 +232,26 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_for_check(NonZeroUsize::MIN, None).await
+        self.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation { accepted: None },
+        )
+        .await
     }
 
     pub async fn sync_accepting(
         &self,
         approval: &str,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_inner(NonZeroUsize::MIN, None, Some(approval))
-            .await
+        self.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation {
+                accepted: Some(approval),
+            },
+        )
+        .await
     }
 
     pub(crate) async fn sync_for_check(
@@ -243,14 +259,15 @@ impl ProviderManager {
         concurrency: NonZeroUsize,
         timings: Option<&mut CheckTimings>,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_inner(concurrency, timings, None).await
+        self.sync_inner(concurrency, timings, SyncTarget::Check)
+            .await
     }
 
     async fn sync_inner(
         &self,
         concurrency: NonZeroUsize,
         mut timings: Option<&mut CheckTimings>,
-        accepted: Option<&str>,
+        target: SyncTarget<'_>,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
         let uid = socket::current_uid();
         let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
@@ -339,17 +356,20 @@ impl ProviderManager {
         let lock_changed = old_lock.as_ref() != Some(&lock);
         if lock_changed {
             let encoded = encode_lock(&lock)?;
-            if let Some(previous) = old_lock {
-                let before = encode_lock(&previous)?;
-                let changes = access_changes(previous, &lock, &store).await?;
-                if !changes.is_empty() {
-                    let digest = Sha256::new()
-                        .chain_update(Sha256::digest(before))
-                        .chain_update(&encoded)
-                        .finalize();
-                    let approval = format!("sha256:{}", hex_digest(&digest));
-                    if accepted != Some(&approval) {
-                        return Err(ProviderManagerError::AccessChanged { changes, approval });
+            match (target, old_lock) {
+                (SyncTarget::Check, _) | (SyncTarget::Installation { .. }, None) => {}
+                (SyncTarget::Installation { accepted }, Some(previous)) => {
+                    let before = encode_lock(&previous)?;
+                    let changes = access_changes(previous, &lock, &store).await?;
+                    if !changes.is_empty() {
+                        let digest = Sha256::new()
+                            .chain_update(Sha256::digest(before))
+                            .chain_update(&encoded)
+                            .finalize();
+                        let approval = format!("sha256:{}", hex_digest(&digest));
+                        if accepted != Some(&approval) {
+                            return Err(ProviderManagerError::AccessChanged { changes, approval });
+                        }
                     }
                 }
             }
@@ -5080,6 +5100,44 @@ providers:
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_check_store_can_validate_new_imports_before_installation_approval() {
+        let check = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let original = TestRegistry::start(cli_probe_component()).await;
+        update_manager(check.path(), &original, 1)
+            .await
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap();
+        update_manager(installed.path(), &original, 1)
+            .await
+            .sync()
+            .await
+            .unwrap();
+        original.stop().await;
+
+        let spawn = TestRegistry::start(fs::read(spawn_component::component()).unwrap()).await;
+        let candidate = update_manager(check.path(), &spawn, 2).await;
+        let update = update_manager(installed.path(), &spawn, 2).await;
+        let checked = candidate
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap();
+        assert!(checked.lock_changed);
+        candidate.precompile().await.unwrap();
+        let refusal = update.sync().await.unwrap_err();
+        let ProviderManagerError::AccessChanged { approval, .. } = refusal else {
+            panic!("{refusal:?}");
+        };
+        update.sync_accepting(&approval).await.unwrap();
+        assert_eq!(
+            fs::read(&candidate.paths.lock_file).unwrap(),
+            fs::read(&update.paths.lock_file).unwrap()
+        );
+        spawn.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn refusing_spawn_preserves_the_installed_command_and_approval_is_specific() {
         let directory = tempfile::tempdir().unwrap();
         let original = TestRegistry::start(cli_probe_component()).await;
@@ -5199,10 +5257,7 @@ providers:
         );
         let registry = TestRegistry::start(fs::read(reads).unwrap()).await;
         let update = update_manager(directory.path(), &registry, 2).await;
-        let refusal = update
-            .sync_for_check(NonZeroUsize::MIN, None)
-            .await
-            .unwrap_err();
+        let refusal = update.sync().await.unwrap_err();
         let ProviderManagerError::AccessChanged { changes, .. } = refusal else {
             panic!("{refusal:?}");
         };
