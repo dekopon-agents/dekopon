@@ -40,6 +40,21 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_otel",
         )
 
+    def test_macos_descriptors_only_run_for_the_crate_toolchain_or_ci_controls(self) -> None:
+        for path, expected in (
+            ("crates/dekopon-broker-protocol/src/descriptor.rs", True),
+            ("crates/dekopon-broker-protocol/Cargo.toml", True),
+            ("rust-toolchain.toml", True),
+            (".github/workflows/ci.yml", True),
+            (".github/scripts/classify_ci_changes.py", True),
+            ("crates/dekopon-broker/src/lib.rs", False),
+            ("Cargo.lock", False),
+            (".github/workflows/release.yml", False),
+            (".github/scripts/test_classify_ci_changes.py", False),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(classify([path])["run_macos_descriptors"], expected)
+
     def test_lockfile_change_runs_every_rust_metadata_lane(self) -> None:
         self.assert_selected(
             ["Cargo.lock"],
@@ -144,15 +159,15 @@ class ClassifyCiChangesTests(unittest.TestCase):
     def test_ci_control_changes_fail_open_to_every_lane(self) -> None:
         self.assert_selected([".github/workflows/ci.yml"], *CATEGORIES)
 
-    def test_gate_scripts_fail_open_to_every_lane(self) -> None:
-        # Gate scripts have no lane of their own; edits must not run nothing at all.
+    def test_gate_scripts_select_every_lane_except_macos_descriptors(self) -> None:
+        expected = [category for category in CATEGORIES if category != "run_macos_descriptors"]
         for path in (
             ".github/scripts/test_daemon_dependency_gates.py",
             ".github/scripts/render-homebrew-formula.py",
             ".github/scripts/test_render_homebrew_formula.py",
         ):
             with self.subTest(path=path):
-                self.assert_selected([path], *CATEGORIES)
+                self.assert_selected([path], *expected)
 
     def test_categories_union_across_paths(self) -> None:
         self.assert_selected(

@@ -15,6 +15,7 @@ from pathlib import Path
 
 CATEGORIES = (
     "run_rust",
+    "run_macos_descriptors",
     "run_otel",
     "run_package",
     "run_dependencies",
@@ -23,16 +24,19 @@ CATEGORIES = (
     "run_docs",
 )
 
-FULL_CI_INPUTS = {
-    ".github/dependabot.yml",
+CI_CONTROL_INPUTS = {
     ".github/workflows/ci.yml",
+    ".github/scripts/classify_ci_changes.py",
+}
+
+BROAD_CI_INPUTS = CI_CONTROL_INPUTS | {
+    ".github/dependabot.yml",
     ".github/workflows/cache-warm.yml",
     ".github/workflows/container-image.yml",
     ".github/workflows/release.yml",
     ".github/workflows/wasmtime-optimization.yml",
     ".github/scripts/test_stage_image_context.py",
     "ci/stage-image-context.sh",
-    ".github/scripts/classify_ci_changes.py",
     ".github/scripts/test_classify_ci_changes.py",
     ".github/scripts/test_daemon_dependency_gates.py",
     ".github/scripts/render-homebrew-formula.py",
@@ -88,15 +92,13 @@ PROVIDER_INPUT = re.compile(
 PACKAGE_INPUT = re.compile(r"^crates/[^/]+/(Cargo\.toml|build\.rs|README\.md|wit/.+)$")
 
 
-def _empty() -> dict[str, bool]:
-    return {category: False for category in CATEGORIES}
-
-
 def classify_path(path: str) -> dict[str, bool]:
-    flags = _empty()
-
-    if path in FULL_CI_INPUTS:
-        return {category: True for category in CATEGORIES}
+    flags = dict.fromkeys(CATEGORIES, path in BROAD_CI_INPUTS)
+    flags["run_macos_descriptors"] = (
+        path.startswith("crates/dekopon-broker-protocol/")
+        or path == "rust-toolchain.toml"
+        or path in CI_CONTROL_INPUTS
+    )
 
     if path.startswith(".cargo/"):
         flags.update(
@@ -170,7 +172,7 @@ def classify_path(path: str) -> dict[str, bool]:
 
 
 def classify(paths: list[str]) -> dict[str, bool]:
-    result = _empty()
+    result = dict.fromkeys(CATEGORIES, False)
     for path in paths:
         flags = classify_path(path)
         for category, selected in flags.items():

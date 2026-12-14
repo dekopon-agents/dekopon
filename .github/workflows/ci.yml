@@ -24,6 +24,7 @@ jobs:
     outputs:
       run_expensive: ${{ steps.classify.outputs.run_expensive }}
       run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_macos_descriptors: ${{ steps.classify.outcome != 'success' || steps.classify.outputs.run_macos_descriptors != 'false' }}
       run_otel: ${{ steps.classify.outputs.run_otel }}
       run_package: ${{ steps.classify.outputs.run_package }}
       run_dependencies: ${{ steps.classify.outputs.run_dependencies }}
@@ -247,11 +248,12 @@ jobs:
 
   # Release archives ship aarch64-apple-darwin, whose kernel passes SCM_RIGHTS differently from Linux:
   # run the one crate that owns recvmsg natively there.
-  # Run on PRs only because macOS runner starvation ejects merge-queue runs.
+  # Scarce macOS runners can stall unrelated PRs and eject merge groups, so reserve them for
+  # PRs touching this crate, its toolchain or CI controls.
   macos_descriptors:
     name: broker-protocol descriptors (macOS)
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.run_macos_descriptors != 'false' }}
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -311,7 +313,9 @@ jobs:
   quality:
     name: quality (stable)
     needs: [changes, quality_checks, test, arm64_components, macos_descriptors, docs]
-    if: ${{ always() && !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_docs != 'false') }}
+    if: >-
+      ${{ always() && !cancelled() && (needs.changes.outputs.run_rust != 'false' ||
+          needs.changes.outputs.run_macos_descriptors != 'false' || needs.changes.outputs.run_docs != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require stable quality lanes
@@ -319,6 +323,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
+          RUN_MACOS_DESCRIPTORS: ${{ needs.changes.outputs.run_macos_descriptors }}
           RUN_DOCS: ${{ needs.changes.outputs.run_docs }}
           CHECKS_RESULT: ${{ needs.quality_checks.result }}
           TESTS_RESULT: ${{ needs.test.result }}
@@ -331,11 +336,11 @@ jobs:
             test "$CHECKS_RESULT" = success
             test "$TESTS_RESULT" = success
             test "$ARM64_RESULT" = success
-            if [ "$EVENT_NAME" = merge_group ]; then
-              test "$MACOS_RESULT" = success || test "$MACOS_RESULT" = skipped
-            else
-              test "$MACOS_RESULT" = success
-            fi
+          fi
+          if [ "$EVENT_NAME" = merge_group ] || [ "$RUN_MACOS_DESCRIPTORS" = false ]; then
+            test "$MACOS_RESULT" = success || test "$MACOS_RESULT" = skipped
+          else
+            test "$MACOS_RESULT" = success
           fi
           if [ "$RUN_DOCS" != false ]; then
             test "$DOCS_RESULT" = success
