@@ -58,6 +58,7 @@ use crate::{
     },
     jobs::JobContext,
     journal::{self, Journal},
+    left_work::{TurnWork, WorkScope},
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
@@ -1157,27 +1158,29 @@ impl SessionGate {
         self.cancel_owner_work(request, crate::transport::OwnerStop::All)
     }
 
-    pub(crate) fn cancel_invitation(
-        &self,
-        key: &str,
-        invitation: u64,
-        stopper: &dekopon_core::Subject,
-    ) {
+    pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
         let mut entries = self.in_flight.lock();
         for holder in entries.values_mut() {
             let Holder::Session(mailbox) = holder else {
                 continue;
             };
             for running in &mailbox.active {
-                if running
+                if !running
                     .follow_invitation
                     .as_ref()
                     .is_some_and(|(current, id)| current == key && *id == invitation)
-                    && running.cancellation.cancel(CancelSource::User {
-                        via: dekopon_agent::CancelVia::StopReply,
-                    })
                 {
-                    tracing::info!(audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stopper, turn.owner = %running.subject, invitation, "gateway.follow");
+                    continue;
+                }
+                let stopped = if stop.is_from(&running.subject, &running.native_conversation) {
+                    running.cancellation.cancel_for_owner(stop.via)
+                } else {
+                    running
+                        .cancellation
+                        .cancel(CancelSource::User { via: stop.via })
+                };
+                if stopped {
+                    tracing::info!(audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stop.subject, turn.owner = %running.subject, invitation, "gateway.follow");
                 }
             }
         }
@@ -1192,6 +1195,7 @@ impl SessionGate {
             running: CancelOutcome::NoSession,
             dropped: false,
         };
+        let key = request.place.key();
         let group = request
             .subject
             .parse::<dekopon_core::Subject>()
@@ -1199,11 +1203,11 @@ impl SessionGate {
             .filter(|subject| subject.namespace() == dekopon_core::Namespace::Slack)
             .and_then(|subject| {
                 let team = subject.tenant()?;
-                let (room, _) = request.conversation_id.split_once(':')?;
+                let (room, _) = key.split_once(':')?;
                 Some(crate::transport::slack::group_scope(team, room))
             });
         let mut entries = self.in_flight.lock();
-        for conversation_id in std::iter::once(request.conversation_id.clone()).chain(group) {
+        for conversation_id in std::iter::once(key).chain(group) {
             let Some(Holder::Session(mailbox)) =
                 entries.get_mut(&(request.transport.clone(), conversation_id))
             else {
@@ -1231,8 +1235,10 @@ impl Mailbox {
         let before = self.follow_ups.len();
         self.follow_ups.retain_mut(|followup| {
             let keep = !accepts(&followup.message)
-                || followup.message.subject.name().canonical() != request.subject
-                || followup.message.conversation.key() != request.conversation_id;
+                || !request.is_from(
+                    followup.message.subject.name(),
+                    &followup.message.conversation,
+                );
             if !keep {
                 followup
                     .message
@@ -1249,8 +1255,10 @@ impl Mailbox {
             let before = running.steers.len();
             running.steers.retain(|(_, queued)| {
                 let keep = !accepts(queued.message())
-                    || queued.message().subject.name().canonical() != request.subject
-                    || queued.message().conversation.key() != request.conversation_id;
+                    || !request.is_from(
+                        queued.message().subject.name(),
+                        &queued.message().conversation,
+                    );
                 if !keep {
                     match queued {
                         Queued::Request(message, _) => {
@@ -1272,7 +1280,7 @@ impl Mailbox {
             let own_root = scope.includes(
                 running.received_at.into_std(),
                 running.follow_invitation.is_some(),
-            ) && running.native_conversation.key() == request.conversation_id;
+            ) && request.place.is(&running.native_conversation);
             if own_root {
                 running
                     .turn
@@ -1282,10 +1290,7 @@ impl Mailbox {
                 CancelOutcome::NoSession
             } else if running.subject.canonical() != request.subject {
                 CancelOutcome::OtherSubject
-            } else if running
-                .cancellation
-                .cancel(CancelSource::User { via: request.via })
-            {
+            } else if running.cancellation.cancel_for_owner(request.via) {
                 CancelOutcome::Cancelled
             } else if running.cancellation.is_cancelled() {
                 CancelOutcome::AlreadyCancelled
@@ -1612,7 +1617,10 @@ enum SessionState {
     Running,
     Completing,
     Delivering,
-    Cancelled(CancelSource),
+    Cancelled {
+        source: CancelSource,
+        by_owner: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -1646,7 +1654,7 @@ impl SessionCancellation {
         // Serialize with session cancellation so draining can never clear a stop.
         let state = self.state.lock();
         match *state {
-            SessionState::Cancelled(_) => {}
+            SessionState::Cancelled { .. } => {}
             SessionState::Running | SessionState::Completing | SessionState::Delivering => {
                 self.model.send_replace(false);
             }
@@ -1661,7 +1669,7 @@ impl SessionCancellation {
     fn complete(&self) -> bool {
         let mut state = self.state.lock();
         match *state {
-            SessionState::Cancelled(_) => false,
+            SessionState::Cancelled { .. } => false,
             SessionState::Running | SessionState::Completing | SessionState::Delivering => {
                 *state = SessionState::Completing;
                 true
@@ -1684,12 +1692,28 @@ impl SessionCancellation {
     }
 
     pub(crate) fn cancel(&self, source: CancelSource) -> bool {
+        self.cancel_as(source, false)
+    }
+
+    // Only the person whose turn it is ends what it left running, even if it was already stopping.
+    pub(crate) fn cancel_for_owner(&self, via: dekopon_agent::CancelVia) -> bool {
+        self.cancel_as(CancelSource::User { via }, true)
+    }
+
+    fn cancel_as(&self, source: CancelSource, owner: bool) -> bool {
         {
             let mut state = self.state.lock();
-            match *state {
-                SessionState::Completing | SessionState::Cancelled(_) => return false,
+            match &mut *state {
+                SessionState::Completing => return false,
+                SessionState::Cancelled { by_owner, .. } => {
+                    *by_owner |= owner;
+                    return false;
+                }
                 SessionState::Running | SessionState::Delivering => {
-                    *state = SessionState::Cancelled(source);
+                    *state = SessionState::Cancelled {
+                        source,
+                        by_owner: owner,
+                    };
                     self.handle.cancel();
                 }
             }
@@ -1698,9 +1722,16 @@ impl SessionCancellation {
         true
     }
 
+    pub(crate) fn cancelled_by_owner(&self) -> bool {
+        match *self.state.lock() {
+            SessionState::Cancelled { by_owner, .. } => by_owner,
+            SessionState::Running | SessionState::Completing | SessionState::Delivering => false,
+        }
+    }
+
     pub(crate) fn source(&self) -> Option<CancelSource> {
         match *self.state.lock() {
-            SessionState::Cancelled(source) => Some(source),
+            SessionState::Cancelled { source, .. } => Some(source),
             SessionState::Running | SessionState::Completing | SessionState::Delivering => None,
         }
     }
@@ -2900,7 +2931,19 @@ async fn session_turn(
         }
     };
     let identifiers = IdSequence::for_session();
-    let leg = leg.with_identifiers(identifiers.clone());
+    let left_work = TurnWork::new(
+        WorkScope::new(
+            Arc::clone(&runner.jobs.left_work),
+            leg.attestation(),
+            runner.broker.clone(),
+            identifiers.clone(),
+            tokio::runtime::Handle::current(),
+        ),
+        cancellation.clone(),
+    );
+    let leg = leg
+        .with_identifiers(identifiers.clone())
+        .with_work_sink(left_work.sink());
     let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
         let threads = runner.shell_threads.clone();
         let leg = leg.with_cancel_signal(cancellation.signal());
@@ -3713,6 +3756,7 @@ async fn session_turn(
             calls: calls.clone(),
             progress: Arc::clone(&progress_sink),
             turn_calls,
+            work: left_work.sink(),
         },
     );
     let invoker = crate::follow::FollowInvoker::new(
@@ -4140,6 +4184,7 @@ async fn session_turn(
 
     participant_worker.finish().await;
     grants.release_all();
+    left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     if message.slack_private_follow && !deferred.follows.is_empty() {
         // A private thread's invitation takes over from sender-owned continuation.
@@ -4665,13 +4710,13 @@ async fn session_turn(
             let index = route.route_index;
             let (transitioned, expected) = if let Some(stop) = &stop {
                 if let Some(_exclusive) = stop.suspend(&table, &key).await {
-                    let stopper = message.subject.name();
+                    let request = CancelRequest::of(message);
                     runner
                         .gate
-                        .cancel_invitation(&key, stop.invitation, stopper);
+                        .cancel_invitation(&key, stop.invitation, &request);
                     runner
                         .jobs
-                        .cancel_invitation(&key, stop.invitation, stopper);
+                        .cancel_invitation(&key, stop.invitation, &request);
                     (true, Some(stop.invitation))
                 } else {
                     (false, Some(stop.invitation))

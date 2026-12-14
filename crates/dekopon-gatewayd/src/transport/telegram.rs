@@ -16,9 +16,9 @@ use crate::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
         MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
-        SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
-        floor_boundary, receive_span, record_conversation, reserve_for_chunk,
+        SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
+        credential_client, floor_boundary, receive_span, record_conversation, reserve_for_chunk,
         retry_after_from_body, split_message,
     },
 };
@@ -328,7 +328,7 @@ impl TelegramTransport {
             },
             request: CancelRequest {
                 transport: self.name.clone(),
-                conversation_id,
+                place: StopPlace::Key(conversation_id),
                 subject: subject.canonical(),
                 via: CancelVia::Button,
             },
@@ -2058,7 +2058,7 @@ mod tests {
             panic!("a callback query is a cancel request, not a message");
         };
         assert_eq!(request.transport, "family");
-        assert_eq!(request.conversation_id, "42");
+        assert_eq!(request.place, StopPlace::Key("42".to_owned()));
         assert_eq!(
             request.subject, "drn:telegram:user::16034700182",
             "the presser comes from the authenticated envelope, never from the payload"

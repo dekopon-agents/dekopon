@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
 
-use super::{ImportSet, Needs, SdkFailure, sealed};
+use super::{Capability, ImportSet, Needs, Provider, SdkFailure, WorkPhase, sealed};
 
 pub struct Http(PhantomData<()>);
 
@@ -150,6 +150,33 @@ impl sealed::Needs for Spawn {
 }
 impl Needs for Spawn {
     const IMPORTS: ImportSet = ImportSet::SPAWN;
+}
+
+pub struct Stop(PhantomData<()>);
+
+impl Stop {
+    pub fn declare<C: Capability>(
+        &self,
+        phase: WorkPhase,
+        cancel: &C::Input,
+    ) -> Result<(), SdkFailure> {
+        let capability = format!("{}.{}", <C::Provider as Provider>::ID, C::NAME);
+        let input =
+            serde_json::to_string(cancel).map_err(|_invalid| SdkFailure::SerializationFailed)?;
+        #[cfg(target_arch = "wasm32")]
+        crate::stop::declare(phase, &capability, &input);
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::declare_work(phase, &capability, &input);
+        Ok(())
+    }
+}
+impl sealed::Needs for Stop {
+    fn grant() -> Result<Self, SdkFailure> {
+        Ok(Self(PhantomData))
+    }
+}
+impl Needs for Stop {
+    const IMPORTS: ImportSet = ImportSet::STOP;
 }
 
 pub struct Settings<T> {

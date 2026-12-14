@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
-use dekopon_broker_protocol::{Attestation, SendGate, gateway_control::Scope};
+use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
 use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::TreeContext;
 use parking_lot::Mutex;
@@ -38,6 +38,7 @@ pub(crate) struct ParentCall {
     pub(crate) claim: Option<Attestation>,
     pub(crate) principal: Option<PrincipalId>,
     pub(crate) gate: Option<SendGate>,
+    pub(crate) work: Option<WorkSink>,
     pub(crate) tree: TreeContext,
     pub(crate) origin: Arc<Origin>,
 }
@@ -82,6 +83,7 @@ impl CallWatch for Watch {
             claim: call.claim.cloned(),
             principal: call.principal.cloned(),
             gate: call.gate.cloned(),
+            work: call.work.cloned(),
             tree: call.tree.clone(),
             origin: Arc::clone(&self.origin),
         });
@@ -375,6 +377,7 @@ mod tests {
                 claim: Some(&claim),
                 principal: Some(&"alice".parse().unwrap()),
                 gate: None,
+                work: None,
             });
             (scope_of(&claim, "alice", &invocation), registered)
         };

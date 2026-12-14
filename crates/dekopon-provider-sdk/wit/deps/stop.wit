@@ -1,0 +1,30 @@
+package dekopon:stop@0.1.0;
+
+/// Work an invocation leaves running outside Dekopon, and the call that ends it when a person
+/// presses Stop. Only available during invoke.
+interface work {
+    /// What this invocation knows about the work.
+    enum phase {
+        /// This invocation starts it.
+        started,
+        /// This invocation waits on work an earlier one started. Stop ends it only when that
+        /// earlier one ran for the same person, agent and conversation.
+        waiting,
+        /// It is over, so Stop has nothing to end.
+        ended,
+    }
+
+    /// `capability` is one this provider implements and `input-json` is its input, an object of at
+    /// most 4096 bytes. Together they end the work and name it: a later declaration with the same
+    /// pair is about the same work. Stop makes that call as the same person and agent, so it needs
+    /// the grant it always needs, and it may arrive after the work has ended by itself.
+    ///
+    /// Work belongs to whoever started it first until they declare it ended, and only their Stop
+    /// ends it. Give each piece of work a name of its own and never use one again: the gateway
+    /// cannot tell a second use from the first.
+    ///
+    /// Returns once the declaration is on its way to the gateway. Stop can end an invocation at any
+    /// point, so declare work before starting it when its name is known by then. While a child
+    /// script of this invocation runs, this waits for it to exit.
+    declare: func(phase: phase, capability: string, input-json: string);
+}

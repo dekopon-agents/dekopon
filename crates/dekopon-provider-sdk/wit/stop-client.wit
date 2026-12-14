@@ -1,0 +1,5 @@
+package dekopon:provider@0.4.0;
+
+world stop-client {
+    import dekopon:stop/work@0.1.0;
+}

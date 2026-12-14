@@ -62,10 +62,11 @@ mod settings;
 pub mod skills;
 mod spawn;
 mod stdio;
+mod stop;
 mod storage;
 mod test_component_memo;
 use clock::ClockState;
-pub use dekopon_broker_protocol::{Streams, UpcallStdin, UpcallStreams};
+pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
     HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
     reachable_destination_settings,
@@ -80,7 +81,7 @@ use metadata::identify_bytes;
 #[cfg(feature = "native-test")]
 pub use native_workspace::{TestWorkspace, TestWorkspaceSession};
 use settings::SettingsState;
-pub use spawn::{UpcallExit, UpcallRequest};
+pub use spawn::{ScriptRequest, UpcallExit, UpcallRequest};
 pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
@@ -551,6 +552,7 @@ impl Runtime {
                 assets: asset::AssetState::disabled(),
                 stdio: stdio::StdioState::none(),
                 spawn: spawn::SpawnState::default(),
+                stop: stop::StopState::default(),
                 table: storage::new_table(),
                 instantiations: 0,
             },
@@ -590,6 +592,7 @@ struct StoreState {
     settings: SettingsState,
     stdio: stdio::StdioState,
     spawn: spawn::SpawnState,
+    stop: stop::StopState,
     table: wasmtime::component::ResourceTable,
     instantiations: u64,
 }
@@ -1366,6 +1369,7 @@ impl BrokerWasmProvider {
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
             spawn::SpawnState::invoke(assets.upcalls.take(), self.runtime.limits.max_input_bytes);
+        store.data_mut().stop = stop::StopState::invoke(&self.manifest.capabilities);
         store.data_mut().assets = asset::AssetState::invoke(
             assets,
             constraints.asset.clone().unwrap_or_default(),

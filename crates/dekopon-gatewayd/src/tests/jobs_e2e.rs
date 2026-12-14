@@ -1463,7 +1463,7 @@ async fn stopping_a_persons_jobs_does_not_stop_someone_elses() {
     .await;
     let request = crate::transport::CancelRequest {
         transport: message("start").transport,
-        conversation_id: message("start").conversation.key(),
+        place: crate::transport::StopPlace::Conversation(message("start").conversation.clone()),
         subject: message("start").subject.name().canonical(),
         via: dekopon_agent::CancelVia::NativeStop,
     };

@@ -1,5 +1,6 @@
 use super::*;
 use dekopon_agent::prompt::ScriptRuntime;
+use dekopon_broker_protocol::WorkSink;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber as _;
@@ -333,6 +334,7 @@ pub(super) struct Inputs {
     pub calls: CallBudget,
     pub progress: Arc<dyn ProgressSink>,
     pub turn_calls: Option<TurnCalls>,
+    pub work: WorkSink,
 }
 
 pub(super) struct Worker {
@@ -562,7 +564,8 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
-        .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
+        .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone())
+        .with_work_sink(inputs.work.clone());
     let leg = match &inputs.turn_calls {
         Some(calls) => leg.with_call_watch(calls.bound(
             &inputs.identifiers,
@@ -727,6 +730,7 @@ mod tests {
             calls: CallBudget::new(4),
             progress: Arc::new(Quiet),
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
+            work: WorkSink::new(|_, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
         let threads = ShellThreads::new(2, tokio::runtime::Handle::current());

@@ -22,6 +22,7 @@ pub mod fauxlack;
 mod follow;
 mod gateway;
 mod jobs;
+mod left_work;
 mod memory;
 use memory::journal;
 mod message_status;

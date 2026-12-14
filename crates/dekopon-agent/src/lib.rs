@@ -331,6 +331,7 @@ pub struct CallStart<'a> {
     pub claim: Option<&'a Attestation>,
     pub principal: Option<&'a PrincipalId>,
     pub gate: Option<&'a dekopon_broker_protocol::SendGate>,
+    pub work: Option<&'a dekopon_broker_protocol::WorkSink>,
 }
 
 #[cfg(unix)]
@@ -467,6 +468,12 @@ impl BrokerLeg {
     }
 
     #[must_use]
+    pub fn with_work_sink(mut self, sink: dekopon_broker_protocol::WorkSink) -> Self {
+        self.client.set_work_sink(sink);
+        self
+    }
+
+    #[must_use]
     pub fn with_call_watch(mut self, watch: Arc<dyn CallWatch>) -> Self {
         self.watch = Some(watch);
         self
@@ -550,6 +557,11 @@ impl BrokerLeg {
     #[must_use]
     pub fn space_grants(&self) -> Option<&[dekopon_core::CapabilityId]> {
         self.space.as_deref()
+    }
+
+    #[must_use]
+    pub const fn attestation(&self) -> Option<&Attestation> {
+        self.attestation.as_ref()
     }
 
     #[must_use]
@@ -983,6 +995,7 @@ impl BrokerLeg {
                 claim: self.attestation.as_ref(),
                 principal: self.participant().map(|speaker| &speaker.principal),
                 gate: self.client.send_gate(),
+                work: self.client.work_sink(),
             })
         })
     }

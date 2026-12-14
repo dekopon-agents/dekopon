@@ -160,7 +160,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
             .gate
             .cancel(&CancelRequest {
                 transport: first.transport.clone(),
-                conversation_id: first.conversation.key(),
+                place: crate::transport::StopPlace::Conversation(first.conversation.clone()),
                 subject: speaker(8, "").subject.name().canonical().to_owned(),
                 via: CancelVia::StopReply,
             })
@@ -1194,7 +1194,7 @@ async fn a_stopped_participants_late_forward_never_enters_another_senders_turn()
     .await;
     runner.gate.cancel(&CancelRequest {
         transport: first.transport.clone(),
-        conversation_id: first.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(first.conversation.clone()),
         subject: ana.subject.name().canonical().to_owned(),
         via: CancelVia::StopReply,
     });

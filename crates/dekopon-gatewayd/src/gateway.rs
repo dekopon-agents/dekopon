@@ -31,7 +31,7 @@ use crate::{
     session::{self, CancelOutcome, SessionRunner},
     spawn_tick,
     transport::{
-        self, CancelRequest, ChatDriver, InboundMessage, MessageId, TransportEvent,
+        self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
         TransportIdentity,
     },
     via_label, wake,
@@ -832,6 +832,15 @@ impl Gateway {
             summaries.stop();
         }
         self.runner.thread_owner.shutdown().await;
+        if timeout(grace, self.runner.jobs.left_work.drain())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                event = "gateway_left_work_cancel_abandoned",
+                "gateway.left_work.cancel.abandoned"
+            );
+        }
         outcome
     }
 
@@ -893,12 +902,7 @@ impl Gateway {
                 banished = table.ticket(&key, SystemTime::now()) != follow::FollowTicket::Absent;
                 self.leave_follow(sessions, follow_pending, key, route.route_index, cause);
             }
-            let request = CancelRequest {
-                transport: message.transport.clone(),
-                conversation_id: message.conversation.key(),
-                subject: message.subject.name().canonical(),
-                via: dekopon_agent::CancelVia::StopReply,
-            };
+            let request = CancelRequest::of(&message);
             let scope = if room_stop {
                 transport::OwnerStop::ExplicitThrough(message.received_at.into_std())
             } else {
@@ -1213,22 +1217,16 @@ impl Gateway {
         let transport = route.transport.clone();
         let conversation = conversation.clone();
         let subject = subject.clone();
-        let stopper = subject.name().clone();
+        let request = CancelRequest {
+            transport: transport.clone(),
+            place: StopPlace::Conversation(conversation.clone()),
+            subject: subject.name().canonical(),
+            via: dekopon_agent::CancelVia::StopReply,
+        };
         let level = route.claim_level();
         let route = route.route_index;
         stops.spawn(
             async move {
-                let owner_stop = cutoff.map(|cutoff| {
-                    (
-                        CancelRequest {
-                            transport: transport.clone(),
-                            conversation_id: conversation.key(),
-                            subject: stopper.canonical(),
-                            via: dekopon_agent::CancelVia::StopReply,
-                        },
-                        transport::OwnerStop::ExplicitThrough(cutoff),
-                    )
-                });
                 let invoke = async {
                     let claim = Attestation::for_chat(
                         subject,
@@ -1271,16 +1269,18 @@ impl Gateway {
                     Ok::<_, session::SessionError>(result.result.outcome)
                 };
                 let decision = timeout(runner.broker.frame.io_timeout, invoke).await;
-                if let Some((request, scope)) = owner_stop {
+                if let Some(cutoff) = cutoff {
                     // An explicit parent may already have been admitting a child when stop arrived.
-                    runner.jobs.cancel_owner_work(&request, scope);
+                    runner
+                        .jobs
+                        .cancel_owner_work(&request, transport::OwnerStop::ExplicitThrough(cutoff));
                 }
                 let (reason, error) = match decision {
                     Ok(Ok(InvocationOutcome::Succeeded)) => {
                         let invitation = stop.invitation;
                         if let Some(exclusive) = stop.suspend(&table, &key).await {
-                            runner.gate.cancel_invitation(&key, invitation, &stopper);
-                            runner.jobs.cancel_invitation(&key, invitation, &stopper);
+                            runner.gate.cancel_invitation(&key, invitation, &request);
+                            runner.jobs.cancel_invitation(&key, invitation, &request);
                             drop(exclusive);
                             persist_follow_leave(table, key, route, cause, Some(invitation)).await;
                         }

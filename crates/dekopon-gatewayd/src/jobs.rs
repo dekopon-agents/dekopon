@@ -6,7 +6,7 @@ use std::{
 
 use dekopon_agent::attachment::{ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
-use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
+use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
 use dekopon_core::AgentId;
 use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
@@ -20,6 +20,7 @@ use crate::{
     asset::{AssetAccess, SessionAssets},
     calls::TurnCalls,
     config::ResolvedBroker,
+    left_work::{LeftWork, WorkScope},
     routes::BoundRoute,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, bound_inbound,
@@ -66,22 +67,32 @@ enum RowState {
 struct Row {
     id: JobId,
     owner: JobOwner,
+    conversation: Conversation,
     text: Arc<str>,
     state: RowState,
     started: Instant,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
     ended_by_invitation: bool,
+    unstopped_work: Option<Arc<WorkScope>>,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
+    stopped_by_owner: bool,
     waiters: usize,
     waited: bool,
 }
 
 impl Row {
-    fn stop_running(&mut self, stop: Stop) -> bool {
+    fn is_stopped_by(&self, request: &CancelRequest) -> bool {
+        self.owner.transport == request.transport
+            && self.owner.subject == request.subject
+            && request.place.is(&self.conversation)
+    }
+
+    fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
         match self.state {
             RowState::Running => {
+                self.stopped_by_owner |= by_owner;
                 self.stop.get_or_insert(stop);
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
@@ -138,6 +149,7 @@ pub(crate) struct Jobs {
     notices: mpsc::Sender<InboundMessage>,
     notice_receiver: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
+    pub(crate) left_work: Arc<LeftWork>,
 }
 
 impl Jobs {
@@ -160,6 +172,7 @@ impl Jobs {
             notices,
             notice_receiver: Mutex::new(Some(receiver)),
             durable: None,
+            left_work: Arc::default(),
         }
     }
 
@@ -270,14 +283,17 @@ impl Jobs {
         table.rows.push_back(Row {
             id,
             owner,
+            conversation: anchor.conversation().clone(),
             text,
             state: RowState::Running,
             started: Instant::now(),
             turn_received_at,
             invitation: invitation.cloned(),
             ended_by_invitation: false,
+            unstopped_work: None,
             cancel: Some(handle),
             stop: None,
+            stopped_by_owner: false,
             waiters: 0,
             waited: false,
         });
@@ -291,6 +307,7 @@ impl Jobs {
                 permit: Some(permit),
                 completed_trace: None,
                 completed_span: None,
+                left_work: None,
             },
             signal,
             thread,
@@ -309,6 +326,8 @@ impl Jobs {
             {
                 row.stop = Some(Stop::Cancelled);
                 row.ended_by_invitation = true;
+                // Who ended the invitation, and where, arrives with `cancel_invitation`.
+                row.unstopped_work.clone_from(&run.left_work);
             }
             let outcome = match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
@@ -340,7 +359,7 @@ impl Jobs {
             row.cancel = None;
             row.waited |= row.waiters > 0;
             (
-                row.stop == Some(Stop::Shutdown),
+                (row.stop == Some(Stop::Shutdown), row.stopped_by_owner),
                 result,
                 row.waited,
                 Arc::clone(&row.text),
@@ -349,7 +368,11 @@ impl Jobs {
         });
         drop(permit);
         drop(table);
-        if !finished.as_ref().is_some_and(|(shutdown, ..)| *shutdown) {
+        let (shutdown, by_owner) = finished.as_ref().map_or((false, false), |(stop, ..)| *stop);
+        if by_owner && let Some(scope) = &run.left_work {
+            scope.stop();
+        }
+        if !shutdown {
             self.record(&run.anchor, || crate::store::Change::JobEnded(id));
         }
         self.ended.notify_all();
@@ -517,22 +540,26 @@ impl Jobs {
         self.cancel_owner_work(request, OwnerStop::All)
     }
 
-    pub(crate) fn cancel_invitation(
-        &self,
-        key: &str,
-        invitation: u64,
-        stopper: &dekopon_core::Subject,
-    ) {
+    pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
         let mut table = self.table.lock();
         for row in &mut table.rows {
-            if row
+            if !row
                 .invitation
                 .as_ref()
                 .is_some_and(|current| current.key == key && current.id == invitation)
-                && (row.stop_running(Stop::Cancelled)
-                    || std::mem::take(&mut row.ended_by_invitation))
             {
-                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stopper, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                continue;
+            }
+            let by_owner = row.is_stopped_by(stop);
+            if let Some(scope) = row.unstopped_work.take()
+                && by_owner
+            {
+                scope.stop();
+            }
+            if row.stop_running(Stop::Cancelled, by_owner)
+                || std::mem::take(&mut row.ended_by_invitation)
+            {
+                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
             }
         }
     }
@@ -542,11 +569,9 @@ impl Jobs {
         let mut stopped = false;
         for row in &mut table.rows {
             if scope.includes(row.turn_received_at, row.invitation.is_some())
-                && row.owner.transport == request.transport
-                && row.owner.conversation == request.conversation_id
-                && row.owner.subject == request.subject
+                && row.is_stopped_by(request)
             {
-                stopped |= row.stop_running(Stop::Cancelled);
+                stopped |= row.stop_running(Stop::Cancelled, true);
             }
         }
         stopped
@@ -556,7 +581,7 @@ impl Jobs {
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running(Stop::Shutdown);
+            row.stop_running(Stop::Shutdown, false);
         }
     }
 
@@ -666,6 +691,7 @@ pub(crate) struct JobRun {
     permit: Option<OwnedSemaphorePermit>,
     completed_trace: Option<TraceParent>,
     completed_span: Option<tracing::Span>,
+    left_work: Option<Arc<WorkScope>>,
 }
 
 impl JobRun {
@@ -820,7 +846,22 @@ impl JobContext {
         }
     }
 
-    fn connect(&self, signal: CancelSignal) -> Option<BrokerLeg> {
+    fn left_work(&self, identifiers: &IdSequence) -> Arc<WorkScope> {
+        WorkScope::new(
+            Arc::clone(&self.jobs.left_work),
+            Some(&self.anchor.claim(self.trigger())),
+            self.broker.clone(),
+            identifiers.clone(),
+            self.runtime.clone(),
+        )
+    }
+
+    fn connect(
+        &self,
+        signal: CancelSignal,
+        identifiers: IdSequence,
+        work: &Arc<WorkScope>,
+    ) -> Option<BrokerLeg> {
         let client = self
             .broker
             .leg_client()
@@ -855,11 +896,7 @@ impl JobContext {
             None => leg,
         };
         let leg = match &self.calls {
-            Some((calls, route)) => {
-                let identifiers = IdSequence::for_session();
-                leg.with_identifiers(identifiers.clone())
-                    .with_call_watch(calls.bound(&identifiers, route, None))
-            }
+            Some((calls, route)) => leg.with_call_watch(calls.bound(&identifiers, route, None)),
             None => leg,
         };
         let nested = Self {
@@ -867,7 +904,9 @@ impl JobContext {
             ..self.clone()
         };
         Some(
-            leg.with_cancel_signal(signal)
+            leg.with_identifiers(identifiers)
+                .with_work_sink(work.sink())
+                .with_cancel_signal(signal)
                 .with_thread_asset_import(self.thread_asset_import.clone())
                 .with_job_control(Arc::new(nested)),
         )
@@ -884,7 +923,14 @@ impl JobContext {
         }
     }
 
-    fn run(&self, seed: JobSeed, tree: &TreeContext, signal: CancelSignal) -> Ended {
+    fn run(
+        &self,
+        seed: JobSeed,
+        tree: &TreeContext,
+        signal: CancelSignal,
+        identifiers: IdSequence,
+        work: &Arc<WorkScope>,
+    ) -> Ended {
         let mut signals = vec![signal.clone()];
         signals.extend(
             self.invitation
@@ -895,7 +941,7 @@ impl JobContext {
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
         }
-        let Some(mut leg) = self.connect(signal) else {
+        let Some(mut leg) = self.connect(signal, identifiers, work) else {
             return Ended::abandoned("[gateway: the broker could not be reached to run the job]");
         };
         let attachments = if let Some(assets) = &self.assets {
@@ -939,7 +985,7 @@ impl Started {
     fn run(self) {
         let Self {
             context,
-            run,
+            mut run,
             seed,
             tree,
             signal,
@@ -961,8 +1007,11 @@ impl Started {
             );
         }
         let parent = span.in_scope(current_trace_parent);
+        let identifiers = span.in_scope(IdSequence::for_session);
+        let work = span.in_scope(|| context.left_work(&identifiers));
+        run.left_work = Some(Arc::clone(&work));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            span.in_scope(|| context.run(seed, &tree, signal))
+            span.in_scope(|| context.run(seed, &tree, signal, identifiers, &work))
         }));
         match result {
             Ok(ended) => run.finish_with_trace(ended, parent, span),

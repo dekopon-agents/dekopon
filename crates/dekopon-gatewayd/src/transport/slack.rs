@@ -39,7 +39,7 @@ use crate::{
         ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
         MessageId, MessageRef, MoveHistory, MoveLookup, MoveMarker, MoveScan, MovedFrom,
         NativeStatus, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, SeenIds,
-        SlackRoomText, Status, StatusText, SteerAck, ThreadClaim, ThreadContinuation,
+        SlackRoomText, Status, StatusText, SteerAck, StopPlace, ThreadClaim, ThreadContinuation,
         ThreadOwnership, TransportError, TransportEvent, TransportIdentity, asset_buffer,
         bound_inbound, credential_client, floor_boundary, receive_span, record_conversation,
         reserve_for_chunk,
@@ -408,7 +408,7 @@ impl SlackTransport {
             },
             CancelRequest {
                 transport: self.name.clone(),
-                conversation_id: conversation_id.to_owned(),
+                place: StopPlace::Key(conversation_id.to_owned()),
                 subject,
                 via: CancelVia::Button,
             },
@@ -1173,7 +1173,7 @@ impl SlackTransport {
         };
         Ok(Some(CancelRequest {
             transport: self.name.clone(),
-            conversation_id: conversation.key(),
+            place: StopPlace::Key(conversation.key()),
             subject: Subject::slack_user(team, user)
                 .map_err(TransportError::Subject)?
                 .to_string(),
@@ -4798,7 +4798,7 @@ mod driver_tests {
                 replier.cancel_questions(
                     &super::CancelRequest {
                         transport: replier.name.clone(),
-                        conversation_id: CONVERSATION.to_owned(),
+                        place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
                         subject: SUBJECT.to_owned(),
                         via: CancelVia::Button,
                     },
@@ -4870,7 +4870,7 @@ mod driver_tests {
             panic!("a press on the Stop button is routed as a cancel request");
         };
         assert_eq!(request.transport, "scientist-slack");
-        assert_eq!(request.conversation_id, CONVERSATION);
+        assert_eq!(request.place.key(), CONVERSATION);
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(request.via, CancelVia::Button);
         assert!(
@@ -4967,11 +4967,11 @@ mod driver_tests {
             panic!("a press on the Stop button is routed as a cancel request");
         };
         assert_eq!(
-            request.conversation_id,
+            request.place.key(),
             message.conversation.key(),
             "the value on the button and the key the session is registered under are one value"
         );
-        assert_eq!(request.conversation_id, CONVERSATION);
+        assert_eq!(request.place.key(), CONVERSATION);
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(request.via, CancelVia::Button);
     }
@@ -5006,7 +5006,7 @@ mod driver_tests {
             .expect("the envelope is readable")
             .expect("a native stop is a cancel request");
 
-        assert_eq!(stopped.conversation_id, message.conversation.key());
+        assert_eq!(stopped.place.key(), message.conversation.key());
         assert_eq!(stopped.via, CancelVia::NativeStop);
         assert_eq!(stopped.subject, SUBJECT);
     }

@@ -225,8 +225,7 @@ impl Collector {
                 lead.received_at.into_std(),
                 matches!(lead.message_id, crate::transport::MessageId::Follow(..)),
             ) && lead.transport == request.transport
-                && lead.conversation.key() == request.conversation_id
-                && lead.subject.name().canonical() == request.subject;
+                && request.is_from(lead.subject.name(), &lead.conversation);
             if owned {
                 cancelled = true;
                 for member in &batch.members {
@@ -861,7 +860,7 @@ pub(crate) mod tests {
         ));
         let mut request = CancelRequest {
             transport: first.transport.clone(),
-            conversation_id: first.conversation.key(),
+            place: crate::transport::StopPlace::Conversation(first.conversation.clone()),
             subject: "drn:whatsapp:number::15557654321".into(),
             via: dekopon_agent::CancelVia::StopReply,
         };

@@ -1,0 +1,911 @@
+use super::{
+    jobs_e2e::{from, job_route, job_routes, runner_with_jobs, subject_named, until},
+    *,
+};
+use axum::{
+    Router,
+    extract::{Path as Segment, State},
+    http::StatusCode,
+    routing::post,
+};
+use dekopon_broker::{
+    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld,
+};
+use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
+use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits};
+use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints};
+use dekopon_core::{Actor, CapabilityId, PrincipalId, ProviderId, RiskLevel};
+use dekopon_test_support::{CaptureLayer, Record, shutdown_on};
+use opentelemetry::trace::TracerProvider as _;
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::prelude::*;
+
+const LONG: Duration = Duration::from_secs(3600);
+const SOON: Duration = Duration::from_secs(20);
+
+// Where the test plugin's jobs run: outside Dekopon, so only a request of the plugin's ends one.
+#[derive(Default)]
+struct Farm {
+    running: Mutex<BTreeSet<String>>,
+    starts: AtomicUsize,
+    waits: Mutex<Vec<String>>,
+    cancels: Mutex<Vec<String>>,
+    broken: AtomicBool,
+    hung: AtomicBool,
+}
+
+impl Farm {
+    fn runs(&self, job: &str) -> bool {
+        self.running.lock().contains(job)
+    }
+
+    fn cancels(&self) -> Vec<String> {
+        self.cancels.lock().clone()
+    }
+
+    async fn start(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) {
+        farm.running.lock().insert(job);
+        farm.starts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn wait(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) {
+        farm.waits.lock().push(job);
+        std::future::pending().await
+    }
+
+    async fn cancel(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) -> StatusCode {
+        farm.cancels.lock().push(job.clone());
+        if farm.hung.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if farm.broken.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        farm.running.lock().remove(&job);
+        StatusCode::NO_CONTENT
+    }
+}
+
+// `farm start|wait|cancel <two-letter job>`; each is one request, declared before it is sent.
+fn farm_component(authority: &str) -> Vec<u8> {
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("\\{byte:02x}")).collect() };
+    let capability = |verb: &str, effect: EffectKind| {
+        json!({
+            "id": format!("farm.{verb}"),
+            "description": "One request about one job",
+            "effect": effect,
+            "risk": "Low",
+            "inputSchema": {"type": "object"}
+        })
+    };
+    let manifest = json!({
+        "apiVersion": "dekopon.dev/provider/v1alpha1",
+        "id": "farm",
+        "description": "Runs jobs somewhere else",
+        "commandWords": ["farm"],
+        "capabilities": [
+            capability("start", EffectKind::ExternalWrite),
+            capability("wait", EffectKind::ReadOnly),
+            capability("cancel", EffectKind::ExternalWrite),
+        ]
+    })
+    .to_string();
+    let proposal = |verb: &str| {
+        format!(r#"{{"input":{{"job":"??"}},"outcome":"proposed","capability":"farm.{verb}"}}"#)
+    };
+    let uri = format!("http://{authority}/jobs/??");
+    wat::parse_str(format!(
+        r#"(component
+    (import "dekopon:http/client@1.1.0" (instance $http
+        (type $header-record (record (field "name" string) (field "value" (list u8))))
+        (export "header" (type $header (eq $header-record)))
+        (type $request-record (record (field "method" string) (field "uri" string) (field "headers" (list $header)) (field "body" (list u8))))
+        (export "request" (type $request (eq $request-record)))
+        (type $response-record (record (field "status" u16) (field "headers" (list $header)) (field "body" (list u8))))
+        (export "response" (type $response (eq $response-record)))
+        (type $code-enum (enum "invalid-method" "invalid-uri" "invalid-header" "request-too-large" "denied" "host-call-limit" "dns" "connect" "tls" "timeout" "protocol" "response-too-large" "internal"))
+        (export "error-code" (type $code (eq $code-enum)))
+        (type $error-record (record (field "code" $code) (field "message" string)))
+        (export "http-error" (type $error (eq $error-record)))
+        (export "send" (func (param "request" $request) (result (result $response (error $error)))))
+    ))
+    (import "dekopon:stop/work@0.1.0" (instance $stop
+        (type $phase-enum (enum "started" "waiting" "ended"))
+        (export "phase" (type $phase (eq $phase-enum)))
+        (export "declare" (func (param "phase" $phase) (param "capability" string) (param "input-json" string)))
+    ))
+    (core module $mem (memory (export "memory") 4)
+        (global $next (mut i32) (i32.const 65536))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (local i32)
+            global.get $next local.tee 4
+            local.get 3 i32.add i32.const 7 i32.add i32.const -8 i32.and global.set $next
+            local.get 4))
+    (core instance $mem (instantiate $mem))
+    (alias core export $mem "memory" (core memory $memory))
+    (alias core export $mem "realloc" (core func $realloc))
+    (core func $send (canon lower (func $http "send") (memory $memory) (realloc $realloc)))
+    (core func $declare (canon lower (func $stop "declare") (memory $memory)))
+    (core module $guest
+        (import "mem" "memory" (memory 4))
+        (import "host" "send" (func $send (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "host" "declare" (func $declare (param i32 i32 i32 i32 i32)))
+        (data (i32.const 256) "{manifest}")
+        (data (i32.const 4096) "{start}")
+        (data (i32.const 4352) "{wait}")
+        (data (i32.const 4608) "{cancel}")
+        (data (i32.const 5120) "{uri}")
+        (data (i32.const 5376) "POST")
+        (data (i32.const 5384) "GET")
+        (data (i32.const 5392) "DELETE")
+        (data (i32.const 5408) "farm.cancel")
+        (func $answer (param i32 i32) (result i32)
+            i32.const 0 local.get 0 i32.store
+            i32.const 4 local.get 1 i32.store
+            i32.const 0)
+        (func $propose (param $argv i32) (param $at i32) (param $len i32) (result i32)
+            local.get $at i32.const 17 i32.add
+            local.get $argv i32.load offset=8 i32.load16_u
+            i32.store16
+            local.get $at local.get $len call $answer)
+        (func $request (param $method i32) (param $len i32) (result i32)
+            local.get $method local.get $len i32.const 5120 i32.const {uri_len}
+            i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 5504 call $send
+            i32.const 5504 i32.load8_u
+            if (result i32) i32.const 1
+            else i32.const 5508 i32.load16_u i32.const 300 i32.ge_u end)
+        (func (export "describe") (result i32) i32.const 256 i32.const {manifest_len} call $answer)
+        (func (export "run-command") (param i32 i32 i32) (result i32) (local $verb i32)
+            local.get 0 i32.load i32.load8_u local.set $verb
+            local.get $verb i32.const 115 i32.eq
+            if local.get 0 i32.const 4096 i32.const {start_len} call $propose return end
+            local.get $verb i32.const 119 i32.eq
+            if local.get 0 i32.const 4352 i32.const {wait_len} call $propose return end
+            local.get 0 i32.const 4608 i32.const {cancel_len} call $propose)
+        (func (export "invoke") (param i32 i32 i32 i32) (result i32) (local $verb i32) (local $failed i32)
+            i32.const {uri_job} local.get 2 i32.load16_u offset=8 i32.store16
+            local.get 0 i32.load8_u offset=5 local.set $verb
+            local.get $verb i32.const 115 i32.eq
+            if
+                i32.const 0 i32.const 5408 i32.const 11 local.get 2 local.get 3 call $declare
+                i32.const 5376 i32.const 4 call $request local.set $failed
+            else
+                local.get $verb i32.const 119 i32.eq
+                if
+                    i32.const 1 i32.const 5408 i32.const 11 local.get 2 local.get 3 call $declare
+                    i32.const 5384 i32.const 3 call $request local.set $failed
+                else
+                    i32.const 5392 i32.const 6 call $request local.set $failed
+                    local.get $failed i32.eqz
+                    if i32.const 2 i32.const 5408 i32.const 11 local.get 2 local.get 3 call $declare end
+                end
+            end
+            i32.const 16 local.get $failed i32.store8
+            i32.const 17 i32.const 1 i32.store8
+            i32.const 16))
+    (core instance $guest (instantiate $guest (with "mem" (instance $mem))
+        (with "host" (instance (export "send" (func $send)) (export "declare" (func $declare))))))
+    (func (export "describe") (result string) (canon lift (core func $guest "describe") (memory $memory)))
+    (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+        (canon lift (core func $guest "run-command") (memory $memory) (realloc $realloc)))
+    (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+        (canon lift (core func $guest "invoke") (memory $memory) (realloc $realloc)))
+)"#,
+        manifest = hex(&manifest),
+        manifest_len = manifest.len(),
+        start = hex(&proposal("start")),
+        start_len = proposal("start").len(),
+        wait = hex(&proposal("wait")),
+        wait_len = proposal("wait").len(),
+        cancel = hex(&proposal("cancel")),
+        cancel_len = proposal("cancel").len(),
+        uri = hex(&uri),
+        uri_len = uri.len(),
+        uri_job = 5120 + uri.len() - 2,
+    ))
+    .expect("valid inline component")
+}
+
+fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) -> ConstraintSet {
+    ConstraintSet {
+        egress_profile: None,
+        default_secret_use: None,
+        route: CapabilityRoute::Generic,
+        provider: provider.clone(),
+        effect,
+        risk: RiskLevel::Low,
+        constraints: ExecutionConstraints {
+            timeout_ms: 30_000,
+            http: http.map(|authority| HttpConstraints {
+                allowed_hosts: vec![authority.to_owned()],
+                allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
+                max_requests: 1,
+                max_request_bytes: 1024,
+                max_response_bytes: 1024,
+                allow_plaintext_loopback: true,
+                propagate_trace: false,
+                request_templates: Vec::new(),
+                signed_download: None,
+            }),
+            ..ExecutionConstraints::default()
+        },
+    }
+}
+
+struct Room {
+    directory: tempfile::TempDir,
+    farm: Arc<Farm>,
+    broker: ResolvedBroker,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<Result<(), dekopon_brokerd::ServerError>>,
+    capture: CaptureLayer,
+    spans: SpanSink,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl Room {
+    // Only Ann may cancel, and only through this agent, so a cancel that lands ran as both.
+    async fn open(granted: &[&str]) -> Self {
+        Self::open_for(granted, &["ann"]).await
+    }
+
+    async fn open_for(granted: &[&str], cancellers: &[&str]) -> Self {
+        dekopon_broker_host::enable_test_component_memoization();
+        let capture = CaptureLayer::workspace();
+        let (provider, spans) = exporting_provider();
+        let guard = tracing_subscriber::registry()
+            .with(capture.clone())
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("left-work")))
+            .set_default();
+        let directory = temporary();
+        let farm = Arc::new(Farm::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let app = Router::new()
+            .route(
+                "/jobs/{job}",
+                post(Farm::start).get(Farm::wait).delete(Farm::cancel),
+            )
+            .with_state(Arc::clone(&farm));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let component = directory.path().join("farm.wasm");
+        fs::write(&component, farm_component(&authority)).unwrap();
+        let actions = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/providers/gateway-actions-provider.wasm");
+        let registry =
+            BrokerProviderRegistry::load([component, actions], BrokerHostLimits::default())
+                .await
+                .expect("providers load");
+        let (farm_id, actions_id): (ProviderId, ProviderId) =
+            ("farm".parse().unwrap(), "gateway-actions".parse().unwrap());
+        let capabilities: Vec<(CapabilityId, ConstraintSet)> = [
+            ("farm.start", &farm_id, EffectKind::ExternalWrite),
+            ("farm.wait", &farm_id, EffectKind::ReadOnly),
+            ("farm.cancel", &farm_id, EffectKind::ExternalWrite),
+            (
+                "gateway-actions.start-job",
+                &actions_id,
+                EffectKind::LocalWrite,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, provider, effect)| {
+            let http = (provider == &farm_id).then_some(authority.as_str());
+            (id.parse().unwrap(), constraints(provider, effect, http))
+        })
+        .collect();
+        let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
+        let world = PolicyWorld::new(
+            people.clone(),
+            capabilities
+                .iter()
+                .map(|(id, set)| (id.clone(), set.provider.clone())),
+        )
+        .unwrap();
+        let policy: String = ["agent.prompt", "gateway-actions.start-job"]
+            .iter()
+            .chain(granted)
+            .flat_map(|action| {
+                let who = match *action {
+                    "farm.cancel" => cancellers
+                        .iter()
+                        .map(|person| {
+                            (
+                                format!("principal == Dekopon::Principal::\"{person}\""),
+                                "when { context.agent == \"reviewer\" }",
+                            )
+                        })
+                        .collect(),
+                    _ => vec![("principal".to_owned(), "")],
+                };
+                who.into_iter().enumerate().map(move |(index, (who, when))| {
+                    format!(
+                        "@id(\"{action}-{index}\") permit({who}, action == Dekopon::Action::\"{action}\", resource) {when};\n"
+                    )
+                })
+            })
+            .collect();
+        let broker = Broker::new(
+            registry,
+            "broker".parse().unwrap(),
+            PolicyEngine::new(&policy, &world).expect("policy"),
+            ConstraintCatalog::new(capabilities).unwrap(),
+            IdentityDirectory::new(["a", "b"].into_iter().map(subject_named).zip(people)).unwrap(),
+            BrokerLimits::default(),
+        )
+        .expect("broker starts");
+        let gateway: PrincipalId = "gateway".parse().unwrap();
+        let peers = BTreeMap::from([(
+            crate::current_uid(),
+            MappedPeer {
+                context: AuthenticatedContext::new(
+                    gateway.clone(),
+                    Actor::Service { principal: gateway },
+                )
+                .unwrap(),
+                attestor: Some(AttestorGrant { namespaces: None }),
+            },
+        )]);
+        let frame = FrameLimits {
+            io_timeout: Duration::from_secs(60),
+            ..FrameLimits::default()
+        };
+        let socket = directory.path().join("broker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let limits = ServerLimits {
+            frame,
+            max_connections: 16,
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(
+            BrokerServer::new(Arc::new(broker), peers, limits)
+                .unwrap()
+                .serve(listener, shutdown_on(stopped))
+                .with_current_subscriber(),
+        );
+        Self {
+            broker: ResolvedBroker {
+                socket_path: socket,
+                server_uid: crate::current_uid(),
+                frame,
+            },
+            directory,
+            farm,
+            stop,
+            server,
+            capture,
+            spans,
+            _guard: guard,
+        }
+    }
+
+    fn runner(&self, turns: impl IntoIterator<Item = AssistantTurn>) -> Arc<SessionRunner> {
+        runner_with_jobs(self.broker.clone(), ModelScript::new(turns), 4, 4)
+    }
+
+    async fn finish_turn(runner: &Arc<SessionRunner>, message: InboundMessage) {
+        run_session(
+            Arc::clone(runner),
+            job_route(LONG, LONG),
+            message,
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    // Runs `message` until `busy`, then has the same person say stop in the same conversation.
+    async fn stop_turn(
+        &self,
+        runner: &Arc<SessionRunner>,
+        message: InboundMessage,
+        busy: impl Fn(&Farm) -> bool,
+    ) -> Arc<RecordingDriver> {
+        let driver = Arc::new(RecordingDriver::default());
+        let mut word = message.clone();
+        word.text = "stop".to_owned();
+        let turn = tokio::spawn(
+            run_session(
+                Arc::clone(runner),
+                job_route(LONG, LONG),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .with_current_subscriber(),
+        );
+        until(SOON, || busy(&self.farm)).await;
+        self.say_stop(runner, &driver, word).await;
+        tokio::time::timeout(SOON, turn)
+            .await
+            .expect("the turn ends")
+            .expect("the turn joins");
+        driver
+    }
+
+    async fn say_stop(
+        &self,
+        runner: &Arc<SessionRunner>,
+        driver: &Arc<RecordingDriver>,
+        word: InboundMessage,
+    ) {
+        let routes = job_routes(self.directory.path(), None).await;
+        let drivers =
+            BTreeMap::from([("dev".to_owned(), Arc::clone(driver) as Arc<dyn ChatDriver>)]);
+        let mut dispatcher = Dispatcher::new(runner, &routes).with_drivers(drivers);
+        dispatcher.dispatch(&["stop".to_owned()], word);
+        while dispatcher.sessions.join_next().await.is_some() {}
+    }
+
+    // The trace of the one finished span of this name.
+    fn trace(&self, span: &str) -> Option<opentelemetry::trace::TraceId> {
+        let spans = self.spans.0.lock();
+        let mut traces = spans
+            .iter()
+            .filter(|finished| finished.name == span)
+            .map(|finished| finished.span_context.trace_id());
+        let trace = traces.next();
+        assert!(traces.next().is_none(), "one {span}");
+        trace
+    }
+
+    fn events(&self, event: &str) -> Vec<Record> {
+        self.capture
+            .records()
+            .into_iter()
+            .filter(|record| record.field("event") == Some(event))
+            .collect()
+    }
+
+    // Every cancel a Stop started has answered once this returns.
+    async fn settle(&self, runner: &SessionRunner) {
+        tokio::time::timeout(SOON, runner.jobs.left_work.drain())
+            .await
+            .expect("the cancels answer");
+    }
+
+    fn assert_no_cancel_sent(&self) {
+        assert_eq!(self.farm.cancels(), [""; 0]);
+        let refused = self.events("gateway_left_work_cancel_failed");
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    async fn close(self) {
+        self.stop.send(()).expect("the broker runs");
+        self.server
+            .await
+            .expect("the broker joins")
+            .expect("the broker stops cleanly");
+    }
+}
+
+const ALL: &[&str] = &["farm.start", "farm.wait", "farm.cancel"];
+
+fn stopped(driver: &RecordingDriver) -> bool {
+    driver.replies() == [crate::session::STOPPED_REPLY]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_the_job_a_plugin_left_running_but_not_another_persons() {
+    let room = Room::open(ALL).await;
+    let runner = room.runner([
+        script_call("farm start b1"),
+        answer("b1 runs"),
+        script_call("farm start a1; sleep 3600"),
+    ]);
+    Room::finish_turn(&runner, from("b", "start")).await;
+    let driver = room
+        .stop_turn(&runner, from("a", "start"), |farm| farm.runs("a1"))
+        .await;
+    room.settle(&runner).await;
+
+    assert!(stopped(&driver), "{:?}", driver.rendered());
+    assert!(
+        !room.farm.runs("a1"),
+        "Stop ends what the stopped turn left running"
+    );
+    assert!(room.farm.runs("b1"), "the other person's job keeps running");
+    assert_eq!(room.farm.cancels(), ["a1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_a_job_the_turn_waited_on_only_when_the_same_conversation_started_it() {
+    let room = Room::open_for(ALL, &["ann", "ben"]).await;
+    let runner = room.runner([
+        script_call("farm start a1"),
+        answer("a1 runs"),
+        script_call("farm wait a1"),
+        script_call("farm wait a1"),
+        script_call("farm wait a1"),
+        script_call("farm wait a1"),
+        script_call("farm wait a1"),
+        script_call("farm wait zz"),
+        script_call("farm wait a1"),
+    ]);
+    let there = |container: &str| {
+        let mut message = from("a", "wait");
+        message.conversation.container = Some(container.to_owned());
+        message
+    };
+    Room::finish_turn(&runner, there("east")).await;
+    let waits = |count: usize| move |farm: &Farm| farm.waits.lock().len() == count;
+
+    let mut person = there("east");
+    person.subject = from("b", "wait").subject;
+    let mut id = there("east");
+    id.conversation.id = "elsewhere".to_owned();
+    let mut kind = there("east");
+    kind.conversation.kind = ConversationKind::Channel;
+    let others = [person, id, kind, there("west"), from("a", "wait")];
+    for (index, other) in others.into_iter().enumerate() {
+        let driver = room.stop_turn(&runner, other, waits(index + 1)).await;
+        assert!(stopped(&driver), "{index}");
+    }
+    // The starter's own conversation, waiting on a job nobody started.
+    let driver = room.stop_turn(&runner, there("east"), waits(6)).await;
+    assert!(stopped(&driver));
+    room.settle(&runner).await;
+    assert!(room.farm.runs("a1"));
+    room.assert_no_cancel_sent();
+
+    let driver = room.stop_turn(&runner, there("east"), waits(7)).await;
+    assert!(stopped(&driver));
+    room.settle(&runner).await;
+    assert!(!room.farm.runs("a1"));
+    assert_eq!(room.farm.cancels(), ["a1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_list_of_jobs_never_gives_one_persons_job_to_another() {
+    let room = Room::open_for(ALL, &["ann", "ben"]).await;
+    let letters = || (b'a'..=b'z').chain(b'0'..=b'9').map(char::from);
+    let others: Vec<String> = letters()
+        .flat_map(|first| letters().map(move |second| format!("{first}{second}")))
+        .filter(|job| job != "a1")
+        .take(1024)
+        .collect();
+    let fill = format!("for job in {}; do farm start $job; done", others.join(" "));
+    let runner = room.runner([
+        script_call("farm start a1"),
+        answer("a1 runs"),
+        script_call(&fill),
+        answer("they run"),
+        script_call("farm start a1; sleep 3600"),
+        script_call("farm wait a1"),
+    ]);
+    Room::finish_turn(&runner, from("a", "start")).await;
+    let mut roomy = job_route(LONG, LONG);
+    roomy.limits.max_capability_calls = 1024;
+    run_session(
+        Arc::clone(&runner),
+        roomy,
+        from("a", "fill"),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let starts = |farm: &Farm| farm.starts.load(Ordering::SeqCst);
+    assert_eq!(starts(&room.farm), 1 + others.len());
+
+    let driver = room
+        .stop_turn(&runner, from("b", "start"), |farm| {
+            starts(farm) == 2 + others.len()
+        })
+        .await;
+    room.settle(&runner).await;
+    assert!(stopped(&driver), "{:?}", driver.rendered());
+    assert!(room.farm.runs("a1"), "another person's Stop ended the job");
+    room.assert_no_cancel_sent();
+    let refused = room.events("gateway_left_work_not_remembered");
+    let [refused] = refused.as_slice() else {
+        panic!("one job too many: {refused:?}");
+    };
+    assert_eq!(refused.field("capability"), Some("farm.cancel"));
+
+    room.stop_turn(&runner, from("a", "wait"), |farm| {
+        !farm.waits.lock().is_empty()
+    })
+    .await;
+    room.settle(&runner).await;
+    assert_eq!(
+        room.farm.cancels(),
+        ["a1"],
+        "its owner's Stop still ends it"
+    );
+    assert!(!room.farm.runs("a1"));
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ungranted_cancel_still_stops_the_turn_and_traces_the_refusal() {
+    let room = Room::open(&["farm.start", "farm.wait"]).await;
+    let runner = room.runner([script_call("farm start a1; sleep 3600")]);
+    let driver = room
+        .stop_turn(&runner, from("a", "start"), |farm| farm.runs("a1"))
+        .await;
+    room.settle(&runner).await;
+
+    assert!(stopped(&driver), "{:?}", driver.rendered());
+    assert!(room.farm.runs("a1"));
+    assert_eq!(room.farm.cancels(), [""; 0]);
+    let refusals = room.events("gateway_left_work_cancel_failed");
+    let [refusal] = refusals.as_slice() else {
+        panic!("one refusal: {refusals:?}");
+    };
+    assert_eq!(refusal.field("outcome"), Some("denied"));
+    assert_eq!(refusal.parent(), Some("gateway.left_work.cancel"));
+    assert!(refusal.field("reason").is_some(), "{refusal:?}");
+    assert!(room.trace("gateway.session").is_some());
+    assert_eq!(
+        room.trace("gateway.left_work.cancel"),
+        room.trace("gateway.session")
+    );
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_cancel_is_traced_and_the_next_stop_tries_again() {
+    let room = Room::open(ALL).await;
+    let runner = room.runner([
+        script_call("farm start a1; sleep 3600"),
+        script_call("farm wait a1"),
+    ]);
+    room.farm.broken.store(true, Ordering::SeqCst);
+    room.stop_turn(&runner, from("a", "start"), |farm| farm.runs("a1"))
+        .await;
+    room.settle(&runner).await;
+    assert!(room.farm.runs("a1"));
+    let failures = room.events("gateway_left_work_cancel_failed");
+    let [failure] = failures.as_slice() else {
+        panic!("one failure: {failures:?}");
+    };
+    assert_eq!(failure.field("outcome"), Some("failed"));
+
+    room.farm.broken.store(false, Ordering::SeqCst);
+    room.stop_turn(&runner, from("a", "wait"), |farm| {
+        !farm.waits.lock().is_empty()
+    })
+    .await;
+    room.settle(&runner).await;
+    assert!(!room.farm.runs("a1"));
+    assert_eq!(room.farm.cancels(), ["a1", "a1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stopped_reply_does_not_wait_for_the_cancel() {
+    let room = Room::open(ALL).await;
+    room.farm.hung.store(true, Ordering::SeqCst);
+    let runner = room.runner([script_call("farm start a1; sleep 3600")]);
+    let driver = room
+        .stop_turn(&runner, from("a", "start"), |farm| farm.runs("a1"))
+        .await;
+    assert!(stopped(&driver), "{:?}", driver.rendered());
+    until(SOON, || room.farm.cancels() == ["a1"]).await;
+    assert!(room.farm.runs("a1"), "the cancel has not answered");
+    until(SOON, || room.trace("gateway.session").is_some()).await;
+    for event in [
+        "gateway_left_work_cancelled",
+        "gateway_left_work_cancel_failed",
+    ] {
+        assert!(room.events(event).is_empty(), "{event}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_asks_nothing_about_a_job_the_turn_already_ended() {
+    let room = Room::open(ALL).await;
+    let runner = room.runner([script_call("farm start a1; farm cancel a1; sleep 3600")]);
+    room.stop_turn(&runner, from("a", "start"), |farm| {
+        farm.cancels() == ["a1"] && !farm.runs("a1")
+    })
+    .await;
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["a1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_what_a_background_job_left_running() {
+    let room = Room::open(ALL).await;
+    let runner = room.runner([
+        script_call("{ farm start a1; sleep 3600; } &"),
+        answer("started"),
+        script_call("{ farm start b1; sleep 3600; } &"),
+        answer("started"),
+    ]);
+    Room::finish_turn(&runner, from("a", "start")).await;
+    Room::finish_turn(&runner, from("b", "start")).await;
+    until(SOON, || room.farm.runs("a1") && room.farm.runs("b1")).await;
+    let driver = Arc::new(RecordingDriver::default());
+    room.say_stop(&runner, &driver, from("a", "stop")).await;
+    until(SOON, || !room.farm.runs("a1")).await;
+    room.settle(&runner).await;
+    assert!(room.farm.runs("b1"));
+    assert_eq!(room.farm.cancels(), ["a1"]);
+    runner.jobs.seal();
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_reaches_only_the_turns_of_its_own_conversation() {
+    let room = Room::open(ALL).await;
+    let runner = room.runner([script_call("farm start a1; sleep 3600")]);
+    let place = |container: Option<&str>, kind: ConversationKind| {
+        let mut message = from("a", "stop");
+        message.conversation.container = container.map(str::to_owned);
+        message.conversation.kind = kind;
+        message
+    };
+    let here = place(Some("east"), ConversationKind::DirectMessage);
+    let driver = Arc::new(RecordingDriver::default());
+    let turn = tokio::spawn(
+        run_session(
+            Arc::clone(&runner),
+            job_route(LONG, LONG),
+            here.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .with_current_subscriber(),
+    );
+    until(SOON, || room.farm.runs("a1")).await;
+    for other in [
+        place(Some("west"), ConversationKind::DirectMessage),
+        place(None, ConversationKind::DirectMessage),
+        place(Some("east"), ConversationKind::Channel),
+    ] {
+        let stop = crate::transport::CancelRequest::of(&other);
+        assert_eq!(
+            runner.gate.cancel(&stop).running,
+            crate::session::CancelOutcome::NoSession
+        );
+    }
+    let stop = crate::transport::CancelRequest::of(&here);
+    assert_eq!(
+        runner.gate.cancel(&stop).running,
+        crate::session::CancelOutcome::Cancelled
+    );
+    tokio::time::timeout(SOON, turn).await.unwrap().unwrap();
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["a1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_started_again_by_someone_else_still_belongs_to_who_started_it() {
+    let room = Room::open_for(ALL, &["ann", "ben"]).await;
+    let runner = room.runner([
+        script_call("farm start b1"),
+        answer("b1 runs"),
+        script_call("farm start b1; sleep 3600"),
+        script_call("farm wait b1"),
+        script_call("farm wait b1"),
+        script_call("farm start b1; sleep 3600"),
+        script_call("farm wait b1"),
+    ]);
+    let starts = |count: usize| move |farm: &Farm| farm.starts.load(Ordering::SeqCst) == count;
+    let waits = |count: usize| move |farm: &Farm| farm.waits.lock().len() == count;
+    Room::finish_turn(&runner, from("b", "start")).await;
+
+    room.stop_turn(&runner, from("a", "start"), starts(2)).await;
+    room.stop_turn(&runner, from("a", "wait"), waits(1)).await;
+    room.settle(&runner).await;
+    assert!(room.farm.runs("b1"));
+    room.assert_no_cancel_sent();
+
+    room.farm.broken.store(true, Ordering::SeqCst);
+    room.stop_turn(&runner, from("b", "wait"), waits(2)).await;
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["b1"]);
+    room.farm.broken.store(false, Ordering::SeqCst);
+    room.stop_turn(&runner, from("a", "start"), starts(3)).await;
+    room.settle(&runner).await;
+    assert!(
+        room.farm.runs("b1"),
+        "a failed cancel does not free the job"
+    );
+    assert_eq!(room.farm.cancels(), ["b1"]);
+
+    room.stop_turn(&runner, from("b", "wait"), waits(3)).await;
+    room.settle(&runner).await;
+    assert!(!room.farm.runs("b1"));
+    assert_eq!(room.farm.cancels(), ["b1", "b1"]);
+    room.close().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Followed {
+    Turn,
+    Job,
+    JobAlreadyEndedByTheSignal,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_an_invitation_ends_left_work_only_for_the_person_and_conversation_that_ended_it() {
+    for followed in [
+        Followed::Turn,
+        Followed::Job,
+        Followed::JobAlreadyEndedByTheSignal,
+    ] {
+        let mut elsewhere = from("a", "stop");
+        elsewhere.conversation.id = "elsewhere".to_owned();
+        for (stop, ends) in [
+            (from("b", "stop"), false),
+            (elsewhere, false),
+            (from("a", "stop"), true),
+        ] {
+            let room = Room::open(ALL).await;
+            let script = match followed {
+                Followed::Turn => "farm start a1; sleep 3600",
+                Followed::Job | Followed::JobAlreadyEndedByTheSignal => {
+                    "{ farm start a1; sleep 3600; } &"
+                }
+            };
+            let mut runner =
+                Arc::into_inner(room.runner([script_call(script), answer("started")])).unwrap();
+            let table = Arc::new(crate::follow::FollowTable::restored(
+                None,
+                Vec::new(),
+                std::time::SystemTime::now(),
+            ));
+            runner.follow = Some(Arc::clone(&table));
+            let runner = Arc::new(runner);
+            let mut route = job_route(LONG, LONG);
+            route.follow = true;
+            let mut message = from("a", "start");
+            let key = route.follow_key(&message.conversation);
+            let now = std::time::SystemTime::now();
+            table
+                .stay_and_write(&key, crate::follow::FollowHome::Memory, now)
+                .unwrap();
+            let invitation = table.ticket(&key, now).invitation().unwrap();
+            message.message_id = MessageId::Follow("1".to_owned(), invitation);
+            let owner = crate::jobs::JobOwner::of(&message);
+            let turn = tokio::spawn(
+                run_session(
+                    Arc::clone(&runner),
+                    route,
+                    message,
+                    Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+                )
+                .with_current_subscriber(),
+            );
+            until(SOON, || room.farm.runs("a1")).await;
+            let over = || {
+                runner
+                    .jobs
+                    .list(&owner)
+                    .iter()
+                    .all(|job| matches!(job.state, dekopon_process::JobState::Finished { .. }))
+            };
+            match followed {
+                Followed::Turn => {}
+                Followed::Job => assert!(!over()),
+                Followed::JobAlreadyEndedByTheSignal => {
+                    assert!(table.suspend_invitation(&key, invitation));
+                    until(SOON, over).await;
+                    room.settle(&runner).await;
+                    room.assert_no_cancel_sent();
+                }
+            }
+            let stop = crate::transport::CancelRequest::of(&stop);
+            runner.gate.cancel_invitation(&key, invitation, &stop);
+            runner.jobs.cancel_invitation(&key, invitation, &stop);
+            tokio::time::timeout(SOON, turn).await.unwrap().unwrap();
+            until(SOON, over).await;
+            if ends {
+                until(SOON, || !room.farm.runs("a1")).await;
+            }
+            room.settle(&runner).await;
+            if ends {
+                assert_eq!(room.farm.cancels(), ["a1"], "{followed:?}");
+            } else {
+                assert!(room.farm.runs("a1"), "{followed:?}");
+                room.assert_no_cancel_sent();
+            }
+            room.close().await;
+        }
+    }
+}

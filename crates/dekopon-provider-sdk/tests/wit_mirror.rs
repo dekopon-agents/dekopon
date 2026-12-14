@@ -55,6 +55,10 @@ fn sdk_import_packages_match_broker_host_byte_for_byte() {
             include_str!("../wit/deps/storage.wit"),
             include_str!("../../dekopon-broker-host/wit/deps/storage.wit"),
         ),
+        (
+            include_str!("../wit/deps/stop.wit"),
+            include_str!("../../dekopon-broker-host/wit/deps/stop.wit"),
+        ),
     ] {
         assert_eq!(sdk, broker);
     }
