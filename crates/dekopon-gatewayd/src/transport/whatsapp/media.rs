@@ -543,6 +543,7 @@ impl WhatsappDriver {
             category = error.category(), delivered = accepted, "gateway.whatsapp.reply.partial");
         TransportError::PartialDelivery {
             failed_attachments: unsent.collect(),
+            source: Box::new(error),
         }
     }
 

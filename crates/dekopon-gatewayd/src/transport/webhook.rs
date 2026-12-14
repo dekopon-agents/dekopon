@@ -24,6 +24,29 @@ pub(super) const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 pub(super) struct RequestDeadline(pub(super) tokio::time::Instant);
 
+#[derive(Default)]
+pub(super) struct RefusalWindow {
+    last: Option<tokio::time::Instant>,
+    suppressed: u64,
+}
+
+impl RefusalWindow {
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    pub(super) fn admit(&mut self) -> Option<u64> {
+        let now = tokio::time::Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Self::WINDOW)
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
 pub(super) async fn listen(
     bind: std::net::SocketAddr,
     router: Router,
@@ -38,6 +61,7 @@ pub(super) async fn listen(
         .map_err(TransportError::Io)?;
     server.spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
+        let mut refusals = RefusalWindow::default();
         let connection_limit = Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENCY));
         loop {
             tokio::select! {
@@ -78,8 +102,22 @@ pub(super) async fn listen(
                     };
                     let request_deadline = RequestDeadline(tokio::time::Instant::now() + WEBHOOK_REQUEST_TIMEOUT);
                     let connection_deadline = request_deadline.0 + Duration::from_secs(1);
-                    let Ok(connection_permit) = Arc::clone(&connection_limit).try_acquire_owned() else {
-                        continue;
+                    let connection_permit = match Arc::clone(&connection_limit).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            if let Some(suppressed) = refusals.admit() {
+                                tracing::warn!(
+                                    event = "gateway_webhook_connection_refused",
+                                    transport = %name,
+                                    reason = "saturated",
+                                    error = %error,
+                                    limit = MAX_WEBHOOK_CONCURRENCY,
+                                    suppressed,
+                                    "gateway.webhook.connection.refused"
+                                );
+                            }
+                            continue;
+                        }
                     };
                     let service = TowerToHyperService::new(router.clone().layer(Extension(request_deadline)));
                     connections.spawn(async move {
@@ -246,6 +284,54 @@ mod github_event_family;
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_webhook_refusal_reports_and_resets_the_suppressed_count() {
+        let mut window = RefusalWindow::default();
+        assert_eq!(window.admit(), Some(0));
+        assert_eq!(window.admit(), None);
+        assert_eq!(window.admit(), None);
+        tokio::time::advance(RefusalWindow::WINDOW).await;
+        assert_eq!(window.admit(), Some(2));
+        tokio::time::advance(RefusalWindow::WINDOW).await;
+        assert_eq!(window.admit(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn the_seventeenth_webhook_connection_is_logged_once_per_burst() {
+        use tokio::{io::AsyncReadExt as _, net::TcpStream};
+
+        let (capture, _guard) = crate::tests::capture_spans();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        let mut server = tokio::task::JoinSet::new();
+        listen(address, Router::new(), "github".into(), &mut server)
+            .await
+            .unwrap();
+        let mut open = Vec::new();
+        for _ in 0..16 {
+            open.push(TcpStream::connect(address).await.unwrap());
+        }
+        for _ in 0..3 {
+            let mut extra = TcpStream::connect(address).await.unwrap();
+            let mut byte = [0];
+            let read = tokio::time::timeout(WEBHOOK_REQUEST_TIMEOUT, extra.read(&mut byte))
+                .await
+                .expect("excess connection closed");
+            assert_eq!(read.unwrap(), 0);
+            let events = capture.events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_webhook_connection_refused")],
+            );
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].field("transport"), Some("github"));
+            assert_eq!(events[0].field("reason"), Some("saturated"));
+            assert_eq!(events[0].field("limit"), Some("16"));
+            assert_eq!(events[0].field("suppressed"), Some("0"));
+        }
+        server.shutdown().await;
+    }
 
     #[test]
     fn hmac_matches_a_known_vector_and_uses_exact_raw_bytes() {

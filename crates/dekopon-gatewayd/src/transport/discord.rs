@@ -21,8 +21,8 @@ use crate::{
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, SteerAck,
-        StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
+        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
+        SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
         TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
         floor_boundary, jitter_below, receive_span, record_conversation, reserve_for_chunk,
         retry_after_from_body, split_message,
@@ -1160,8 +1160,9 @@ impl ChatDriver for DiscordDriver {
             };
             match result {
                 Ok(()) => accepted = true,
-                Err(_) if accepted => {
+                Err(error) if accepted => {
                     return Err(TransportError::PartialDelivery {
+                        source: Box::new(error),
                         failed_attachments: Vec::new(),
                     });
                 }
@@ -1629,20 +1630,12 @@ impl DiscordDriver {
             self.endpoint
         );
         let encoded = encode(body)?;
-        let mut retried = false;
+        let mut retry = RateLimitRetry::Once;
         loop {
             let response = self.post_message(&url, &encoded).await?;
-            if response.status().as_u16() == 429 {
-                let wait = self.rate_limit(response).await?;
-                if retried || wait > MAX_RATE_LIMIT_WAIT {
-                    return Err(TransportError::Service {
-                        code: "http-429".to_owned(),
-                    });
-                }
-                retried = true;
+            let Some(response) = self.post_result(response, &mut retry).await? else {
                 continue;
-            }
-            let response = decode(response).await?;
+            };
             let response_id = response["id"].as_str().ok_or(TransportError::Response)?;
             let response_channel = response["channel_id"]
                 .as_str()
@@ -1685,7 +1678,7 @@ impl DiscordDriver {
                       and serde_json::Number rejects non-finite floats"
         )]
         let payload = serde_json::to_string(&payload).map_err(|_| TransportError::Response)?;
-        let mut retried = false;
+        let mut retry = RateLimitRetry::Once;
         loop {
             let read = images.read_all().await?;
             let mut form = reqwest::multipart::Form::new().text("payload_json", payload.clone());
@@ -1709,17 +1702,9 @@ impl DiscordDriver {
                         .multipart(form),
                 )
                 .await?;
-            if response.status().as_u16() == 429 {
-                let wait = self.rate_limit(response).await?;
-                if retried || wait > MAX_RATE_LIMIT_WAIT {
-                    return Err(TransportError::Service {
-                        code: "http-429".to_owned(),
-                    });
-                }
-                retried = true;
+            let Some(response) = self.post_result(response, &mut retry).await? else {
                 continue;
-            }
-            let response = decode(response).await?;
+            };
             let response_id = response["id"].as_str().ok_or(TransportError::Response)?;
             let response_channel = response["channel_id"]
                 .as_str()
@@ -1736,6 +1721,34 @@ impl DiscordDriver {
             }
             return Ok(());
         }
+    }
+
+    async fn post_result(
+        &self,
+        response: reqwest::Response,
+        retry: &mut RateLimitRetry,
+    ) -> Result<Option<Value>, TransportError> {
+        let status = response.status();
+        if status.is_success() {
+            return decode(response).await.map(Some);
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let body = super::reply_body(status, &bytes)?;
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && let Some(wait) = self.record_rate_limit(&body)
+            && wait <= MAX_RATE_LIMIT_WAIT
+            && retry.take()
+        {
+            return Ok(None);
+        }
+        Err(TransportError::ReplyRefused {
+            status: status.as_u16(),
+            service_code: body["code"].as_i64(),
+            reason: None,
+        })
     }
 
     async fn post_message(
@@ -1767,9 +1780,7 @@ impl DiscordDriver {
             tokio::time::sleep(wait).await;
         }
         if self.rest_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "rest-cooldown".to_owned(),
-            });
+            return Err(TransportError::RestCooldown);
         }
         request
             .send()
@@ -1784,11 +1795,15 @@ impl DiscordDriver {
             .map_err(|source| TransportError::Request(Box::new(source)))?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
-        let retry =
-            retry_after_from_body(&body, MAX_REST_COOLDOWN).ok_or(TransportError::Response)?;
+        self.record_rate_limit(&body)
+            .ok_or(TransportError::Response)
+    }
+
+    fn record_rate_limit(&self, body: &Value) -> Option<Duration> {
+        let retry = retry_after_from_body(body, MAX_REST_COOLDOWN)?;
         let mut until = self.rest_cooldown_until.lock();
         *until = (*until).max(Some(Instant::now() + retry.wait));
-        Ok(retry.wait)
+        Some(retry.wait)
     }
 
     fn rest_cooldown(&self) -> Option<Duration> {
@@ -3021,7 +3036,14 @@ mod unit_tests {
         ]);
         let driver = driver(&endpoint);
         let post = driver.create_message("100", &json!({})).await;
-        assert!(matches!(post, Err(TransportError::Service { code }) if code == "http-429"));
+        assert!(matches!(
+            post,
+            Err(TransportError::ReplyRefused {
+                status: 429,
+                service_code: None,
+                reason: None,
+            })
+        ));
         let until = driver
             .rest_cooldown_until
             .lock()
@@ -3029,8 +3051,9 @@ mod unit_tests {
         let refresh = driver.refresh_asset_url("300", "200", "400").await;
         assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
         assert_eq!(*driver.rest_cooldown_until.lock(), Some(until));
-        let other = driver.create_message("300", &json!({})).await;
-        assert!(matches!(other, Err(TransportError::Service { code }) if code == "rest-cooldown"));
+        let other = driver.create_message("300", &json!({})).await.unwrap_err();
+        assert!(matches!(other, TransportError::RestCooldown));
+        assert_eq!(other.category(), "rest-cooldown");
         let edit = driver
             .progress()
             .unwrap()

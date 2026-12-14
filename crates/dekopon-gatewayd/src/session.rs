@@ -5506,20 +5506,10 @@ pub(crate) async fn answer_outside_session(
 
 async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {
     message.tracking.set(Stage::Answering);
-    match driver
+    let result = driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
-        .await
-    {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::error!(
-                event = "gateway_reply_failed",
-                category = error.category(),
-                "gateway.reply.failed"
-            );
-            false
-        }
-    }
+        .await;
+    Delivery::of(result) == Delivery::Delivered
 }
 
 #[derive(Debug, Error)]

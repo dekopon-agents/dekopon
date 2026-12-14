@@ -83,9 +83,11 @@ impl TelegramTransport {
     pub(crate) fn new(
         name: String,
         endpoint: String,
-        token: String,
+        mut token: String,
         liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
+        // The URL parser drops line breaks and tabs; redaction must look for the token as sent.
+        token.retain(|c| !c.is_whitespace());
         let http = credential_client(POLL_TIMEOUT)
             .build()
             .map_err(|source| TransportError::Request(Box::new(source)))?;
@@ -974,7 +976,8 @@ impl ChatDriver for TelegramDriver {
         let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
         if !images.is_empty() {
             let total = images.len();
-            let unsent = |sent: usize| TransportError::PartialDelivery {
+            let unsent = |sent: usize, error| TransportError::PartialDelivery {
+                source: Box::new(error),
                 failed_attachments: (sent..total).collect(),
             };
             let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
@@ -991,7 +994,7 @@ impl ChatDriver for TelegramDriver {
             for kind in media {
                 let (index, image) = match images.next().await.ok_or(TransportError::Response)? {
                     Ok(read) => read,
-                    Err(_) if sent > 0 => return Err(unsent(sent)),
+                    Err(error) if sent > 0 => return Err(unsent(sent, error)),
                     Err(error) => return Err(error),
                 };
                 let caption = (index == 0 && caption_fits)
@@ -1001,8 +1004,8 @@ impl ChatDriver for TelegramDriver {
                     .await
                 {
                     Ok(()) => sent += 1,
-                    Err(_) if sent > 0 => return Err(unsent(sent)),
-                    Err(error) => return Err(error),
+                    Err(error) if sent > 0 => return Err(unsent(sent, error)),
+                    Err(error) => return Err(first_part_failure(error)),
                 }
             }
             if caption_fits && (footer.is_none() || caption.is_some()) {
@@ -1081,12 +1084,13 @@ impl TelegramDriver {
                     accepted = true;
                     delivered = true;
                 }
-                Err(_) if accepted => {
+                Err(error) if accepted => {
                     return Err(TransportError::PartialDelivery {
+                        source: Box::new(error),
                         failed_attachments: Vec::new(),
                     });
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(first_part_failure(error)),
             }
         }
         delivered.then_some(()).ok_or(TransportError::Response)
@@ -1109,7 +1113,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, || {
+        self.send_part(chat_id, message_thread_id, Some((&text, footer)), || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1130,7 +1134,7 @@ impl TelegramDriver {
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
         let result = self
-            .send_part(chat_id, message_thread_id, || {
+            .send_part(chat_id, message_thread_id, caption, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1165,6 +1169,7 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
+        text: Option<(&str, Option<&crate::progress::Footer>)>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
         let mut retry = RateLimitRetry::Once;
@@ -1201,14 +1206,81 @@ impl TelegramDriver {
             if flooded && retry.wait(delay.or(header)).await {
                 continue;
             }
-            return Err(super::reply_refused(
-                status,
-                code,
-                body["description"].as_str(),
-                &self.token,
-            ));
+            return Err(TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: code,
+                reason: body["description"]
+                    .as_str()
+                    .map(|description| refusal_reason(description, &self.token, text)),
+            });
         }
     }
+}
+
+fn refusal_reason(
+    description: &str,
+    token: &Redacted<String>,
+    text: Option<(&str, Option<&crate::progress::Footer>)>,
+) -> super::ReplyReason {
+    let before_payload = |value: &str| {
+        let mut value = super::redact_description(value, token);
+        for boundary in ["{", "--"] {
+            if let Some(start) = value.find(boundary) {
+                value.truncate(start);
+            }
+        }
+        value
+    };
+    let mut reason = before_payload(description);
+    if let Some((text, footer)) = text {
+        let mut echoes = match footer {
+            Some(footer) => {
+                let line = footer.line();
+                [text, text.strip_suffix(line).unwrap_or_default(), line]
+            }
+            None => [text, "", ""],
+        }
+        .map(before_payload);
+        echoes.sort_unstable_by_key(|echo| std::cmp::Reverse(echo.len()));
+        for echo in echoes {
+            let echo = echo.trim();
+            if !echo.is_empty() {
+                reason = reason.replace(echo, "[REDACTED]");
+            }
+        }
+    }
+    let safe = reason
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let bare = word.trim_end().trim_end_matches('.');
+            if bare.contains(['/', '.', '@']) {
+                "[REDACTED] "
+            } else {
+                word
+            }
+        })
+        .flat_map(str::chars)
+        .take(super::ReplyReason::MAX_CHARS)
+        .collect();
+    super::ReplyReason(safe)
+}
+
+fn first_part_failure(error: TransportError) -> TransportError {
+    if let TransportError::ReplyRefused {
+        status,
+        service_code,
+        reason,
+    } = &error
+    {
+        tracing::warn!(
+            event = "gateway_reply_refused",
+            http.response.status_code = status,
+            service_code,
+            reason = reason.as_ref().map(tracing::field::display),
+            "gateway.reply.refused"
+        );
+    }
+    error
 }
 
 fn request_failed(source: reqwest::Error) -> TransportError {

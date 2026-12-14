@@ -951,6 +951,14 @@ pub enum TransportError {
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
     Service { code: String },
+    #[error("Discord REST rate limit is still active")]
+    RestCooldown,
+    #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
+    ReplyRefused {
+        status: u16,
+        service_code: Option<i64>,
+        reason: Option<ReplyReason>,
+    },
     #[error("chat service media is at least {size} bytes, over the {limit} byte download limit")]
     AssetTooLarge { size: u64, limit: u64 },
     #[error("chat service media was refused: {cause:?}")]
@@ -973,7 +981,11 @@ pub enum TransportError {
         source: Box<TransportError>,
     },
     #[error("chat service accepted only part of the reply")]
-    PartialDelivery { failed_attachments: Vec<usize> },
+    PartialDelivery {
+        failed_attachments: Vec<usize>,
+        #[source]
+        source: Box<TransportError>,
+    },
     #[error("chat service posted the reply without {} of its attachments", failed.len())]
     AttachmentsMissing { failed: Vec<usize> },
     #[error("chat transport connection attempt exceeded its deadline")]
@@ -1009,7 +1021,8 @@ impl TransportError {
             Self::EmptyCredential { .. } => "empty-credential",
             Self::NonUtf8Credential { .. } => "non-utf8-credential",
             Self::Request(_) => "request",
-            Self::Service { .. } => "service",
+            Self::Service { .. } | Self::ReplyRefused { .. } => "service",
+            Self::RestCooldown => "rest-cooldown",
             Self::AssetTooLarge { .. } => "asset-too-large",
             Self::AssetRefused { .. } => "asset-refused",
             Self::DisallowedIntents => "disallowed-intents",
@@ -1372,10 +1385,16 @@ enum RateLimitRetry {
 impl RateLimitRetry {
     const LIMIT: Duration = Duration::from_secs(30);
 
+    fn take(&mut self) -> bool {
+        match std::mem::replace(self, Self::Never) {
+            Self::Once => true,
+            Self::Never => false,
+        }
+    }
+
     async fn wait(&mut self, delay: Option<Duration>) -> bool {
-        match self {
-            Self::Never => return false,
-            Self::Once => *self = Self::Never,
+        if !self.take() {
+            return false;
         }
         let delay = delay.unwrap_or(Duration::from_secs(1));
         tokio::time::sleep(delay.min(Self::LIMIT)).await;
@@ -1411,6 +1430,24 @@ fn reply_body(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, Transp
     }
 }
 
+#[derive(Debug)]
+pub struct ReplyReason(String);
+
+impl ReplyReason {
+    const MAX_CHARS: usize = 256;
+}
+
+impl fmt::Display for ReplyReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn redact_description(description: &str, credential: &dekopon_core::Redacted<String>) -> String {
+    let text: String = description.chars().filter(|c| !c.is_control()).collect();
+    text.replace(credential.expose(), "[REDACTED]")
+}
+
 fn reply_refused(
     status: reqwest::StatusCode,
     service_code: Option<i64>,
@@ -1418,10 +1455,9 @@ fn reply_refused(
     credential: &dekopon_core::Redacted<String>,
 ) -> TransportError {
     let reason = description.map(|description| {
-        let text: String = description.chars().filter(|c| !c.is_control()).collect();
-        text.replace(credential.expose(), "[REDACTED]")
+        redact_description(description, credential)
             .chars()
-            .take(256)
+            .take(ReplyReason::MAX_CHARS)
             .collect::<String>()
     });
     tracing::warn!(
