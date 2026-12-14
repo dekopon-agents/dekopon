@@ -708,7 +708,7 @@ fn order_room_rows(rows: &mut [(&Arc<File>, &Head)]) -> Result<u64, JournalError
     }
     let next_asset_id = rows
         .iter()
-        .map(|(_, head)| head.header.next_asset_id)
+        .map(|(_, head)| head.header.next_asset_id())
         .max()
         .unwrap_or(1);
     rows.sort_by_cached_key(|(_, head)| {

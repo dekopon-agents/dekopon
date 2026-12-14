@@ -233,7 +233,7 @@ async fn record_message(
                     attachments: Default::default(),
                     arrivals: &[],
                     inventory: &prior.assets,
-                    next_asset_id: prior.next_asset_id,
+                    next_asset_id: prior.next_asset_id.max(asset::FIRST_ROOM_ASSET_ID),
                 },
             )
             .map_err(|err| err.label())?

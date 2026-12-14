@@ -1052,8 +1052,6 @@ fn generated(id: u64) -> AssetRow {
         id,
         at_ms: 1,
         name: "fixture".to_owned(),
-        encoding: dekopon_broker_protocol::AssetEncoding::Identity,
-        sent: false,
         mime: "text/plain".to_owned(),
         size: Some(1),
         source: Some(crate::asset::AssetSourceRef::Generated {

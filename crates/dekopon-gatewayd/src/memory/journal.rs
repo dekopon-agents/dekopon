@@ -27,7 +27,7 @@ use super::record::{
     TurnRecord,
 };
 use crate::{
-    asset::{AssetRef, AssetSourceRef, StoredKey},
+    asset::{AssetRef, AssetSourceRef, PendingAsset, StoredKey},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
     memory::engine::Replacement,
@@ -211,8 +211,6 @@ impl Entry<'_> {
                 mime: asset.mime.clone(),
                 size: asset.size,
                 source: asset.source.clone(),
-                encoding: asset.encoding,
-                sent: asset.sent,
             })
             .collect();
         record.next_asset_id = self.next_asset_id;
@@ -249,6 +247,15 @@ impl Entry<'_> {
 }
 
 impl records::Header {
+    fn next_asset_id(&self) -> u64 {
+        // Older rooms always wrote 1, even when their turns named files starting at 1001.
+        if self.room_message.is_some() && self.next_asset_id == 1 {
+            1 << 32
+        } else {
+            self.next_asset_id
+        }
+    }
+
     fn stored_keys<'a>(&'a self, stem: &'a str) -> impl Iterator<Item = StoredKey> + 'a {
         let grant = match self.room_message {
             Some(_) => String::new(),
@@ -593,23 +600,24 @@ impl Journal {
                 .assets
                 .iter()
                 .filter(|asset| asset.at_ms >= horizon_ms)
-                .map(|asset| AssetRef {
-                    id: asset.id,
-                    arrived: UNIX_EPOCH + Duration::from_millis(asset.at_ms),
-                    name: asset.name.clone(),
-                    mime: asset.mime.clone(),
-                    size: asset.size,
-                    encoding: asset.encoding,
-                    sent: asset.sent,
-                    source: match &asset.source {
-                        Some(AssetSourceRef::WhatsApp { .. }) if asset.at_ms < media_horizon_ms => {
-                            None
-                        }
-                        source => source.clone(),
-                    },
+                .map(|asset| {
+                    PendingAsset {
+                        name: asset.name.clone(),
+                        mime: asset.mime.clone(),
+                        size: asset.size,
+                        source: match &asset.source {
+                            Some(AssetSourceRef::WhatsApp { .. })
+                                if asset.at_ms < media_horizon_ms =>
+                            {
+                                None
+                            }
+                            source => source.clone(),
+                        },
+                    }
+                    .registered(asset.id, UNIX_EPOCH + Duration::from_millis(asset.at_ms))
                 })
                 .collect();
-            (assets, newest.header.next_asset_id)
+            (assets, newest.header.next_asset_id())
         });
         snapshot.records.retain(|head| current(&head.header));
         Ok(Recalled {

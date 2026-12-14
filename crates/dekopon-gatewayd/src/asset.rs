@@ -57,8 +57,8 @@ pub(crate) struct AssetRef {
     pub size: Option<u64>,
     pub source: Option<AssetSourceRef>,
     pub arrived: SystemTime,
-    pub encoding: AssetEncoding,
-    pub sent: bool,
+    encoding: AssetEncoding,
+    sent: bool,
 }
 
 impl fmt::Debug for AssetRef {
@@ -158,7 +158,7 @@ pub(crate) struct AssetFence {
     grant: Arc<String>,
 }
 
-const FIRST_ROOM_ASSET_ID: u64 = 1001;
+pub(crate) const FIRST_ROOM_ASSET_ID: u64 = 1001;
 
 impl AssetFence {
     pub fn new() -> Self {
@@ -251,6 +251,12 @@ impl AssetAccess {
         self.fence
             .as_ref()
             .map_or(1, |fence| fence.next_asset_id.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn advance_asset_id(&self, next_id: u64) {
+        if let Some(fence) = &self.fence {
+            fence.next_asset_id.fetch_max(next_id, Ordering::AcqRel);
+        }
     }
 
     fn with_active<T>(&self, operation: impl FnOnce(&AssetStateKey) -> T) -> Option<T> {
@@ -485,7 +491,7 @@ impl AssetStore {
                             retention.tombstone((key.clone(), row.asset.id));
                         }
                     }
-                    Attachment::Evicted => match retention.lookup(key, &row.asset) {
+                    Attachment::Evicted => match retention.lookup(key, &mut row.asset) {
                         state @ Attachment::Resident(_) => row.state = state,
                         Attachment::Registered
                         | Attachment::Downloading(_)
@@ -550,9 +556,7 @@ impl AssetStore {
         next_id: u64,
         now: Instant,
     ) {
-        if let Some(fence) = access.fence.as_ref() {
-            fence.next_asset_id.fetch_max(next_id, Ordering::AcqRel);
-        }
+        access.advance_asset_id(next_id);
         if recalled.is_empty() {
             return;
         }
@@ -567,8 +571,8 @@ impl AssetStore {
                 return;
             };
             let entry = slot.insert(ConversationAssets::new(access.weak_fence(), now));
-            entry.assets.extend(recalled.into_iter().map(|asset| {
-                let state = retention.lookup(state_key, &asset);
+            entry.assets.extend(recalled.into_iter().map(|mut asset| {
+                let state = retention.lookup(state_key, &mut asset);
                 Row { asset, state }
             }));
             entry.assets.sort_by_key(|row| row.asset.id);
@@ -2364,7 +2368,8 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                     return Err(BlobError::Unauthorized);
                 }
                 let mut retention = self.store.retention.lock();
-                retention.remove(key, entry.assets.remove(index));
+                retention.unbind(key, &entry.assets[index].asset)?;
+                retention.release_all(key, [entry.assets.remove(index)]);
                 Ok(())
             })
             .unwrap_or(Err(BlobError::Unauthorized))
@@ -2379,6 +2384,8 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                     return Ok(None);
                 }
                 row.asset.sent = true;
+                // The following pin persists send state and recency in one index write.
+                self.store.retention.lock().mark_sent(key, &row.asset);
                 Ok(Some((row.asset.mime.clone(), row.asset.encoding)))
             })
             .unwrap_or(Err(BlobError::Unauthorized))?;
@@ -4356,6 +4363,38 @@ pub(crate) mod retention_tests {
     }
 
     #[tokio::test]
+    async fn sent_base64_files_keep_the_previous_journal_row_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = crate::memory::journal::Journal::open(
+            directory.path(),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let turn = session(store(8), access("pictures"));
+        let (fd, metadata) = received(b"YWJj", "image/png", AssetEncoding::Base64);
+        let id = turn
+            .register(fd, &metadata, "image.edit", "invocation")
+            .unwrap();
+        assert!(turn.send(id).unwrap().is_some());
+        let inventory = turn.store.inventory(&turn.access);
+        journal_inventory(&journal, &turn.access, &inventory, SystemTime::now());
+        let snapshot = journal
+            .record_snapshot(&turn.access.key.conversation.journal_stem(), true)
+            .unwrap()
+            .unwrap();
+        let rows = &snapshot.records[0].header.assets;
+        assert_eq!(
+            serde_json::to_value(rows).unwrap(),
+            serde_json::json!([{
+                "id": id, "atMs": rows[0].at_ms, "name": "image.edit output",
+                "mime": "image/png", "size": 4,
+                "source": {"kind": "generated", "capability": "image.edit", "invocation": "invocation"}
+            }])
+        );
+    }
+
+    #[tokio::test]
     async fn generated_recall_preserves_encoding_and_send_state_and_never_reuses_removed_numbers() {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
@@ -4412,6 +4451,14 @@ pub(crate) mod retention_tests {
         let removed = generate(&turn, b"def");
         assert!(turn.send(sent).unwrap().is_some());
         save(&turn);
+        let pending = directory.path().join("assets/index.pending");
+        std::fs::create_dir(&pending).unwrap();
+        assert_eq!(
+            turn.remove(removed),
+            Err(BlobError::Io(std::io::ErrorKind::InvalidData))
+        );
+        std::fs::remove_dir(pending).unwrap();
+        assert!(turn.resolve_input(removed).await.is_ok());
         turn.remove(removed).unwrap();
         drop(turn);
 

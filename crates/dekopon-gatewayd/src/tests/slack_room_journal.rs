@@ -4090,8 +4090,8 @@ fn legacy_room(
 ) {
     use dekopon_agent::memory::{CapturedTurn, Kept};
     let stem = room_stem(route, inbound, None);
-    for number in 1..=9 {
-        let id = format!("1600000000.00000{number}");
+    for number in [3, 1001] {
+        let id = format!("1600000000.{number:06}");
         runner
             .journal
             .as_ref()
@@ -4134,13 +4134,18 @@ fn legacy_room(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_none() {
+async fn legacy_room_numbers_never_select_a_new_picture() {
     let mut room = SharedRoom::new(
         room_route(),
-        [alice()].into_iter().chain(edit(LATER)).collect(),
+        [alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain(edit(BOB_KEPT))
+            .collect(),
         vec![
             edit_call(None),
             edit_call(Some(3)),
+            edit_call(Some(1001)),
             answer("after the upgrade"),
         ],
     )
@@ -4149,11 +4154,50 @@ async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_no
     legacy_room(&room.runner, &room.route, &inbound);
     room.turn(inbound).await;
     let prompt = room.models.prompt(0);
-    assert!(joined(&prompt).contains("Edited chat-asset:9."));
+    assert!(joined(&prompt).contains("Edited chat-asset:1001."));
     assert!(listed(&prompt).is_empty());
-    assert!(minted(&room.models, 1, 1001));
     assert!(unknown_asset(&room.models, 2));
     assert!(room.inputs().is_empty());
+    assert!(unknown_asset(&room.models, 3));
+    assert!(minted(&room.models, 1, 1 << 32));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_legacy_turns_raise_the_next_number_in_a_live_room() {
+    let mut room = SharedRoom::new(
+        room_route(),
+        [alice(), alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain(edit(BOB_KEPT))
+            .collect(),
+        vec![
+            answer("ready"),
+            edit_call(None),
+            edit_call(Some(1001)),
+            answer("after the move"),
+        ],
+    )
+    .await;
+    room.turn(said("u1", ROOT, ROOT, "hello")).await;
+    let inbound = said("u1", "1700000000.000002", ROOT, "edit the original");
+    let source = in_group(inbound.clone(), SOURCE);
+    legacy_room(&room.runner, &room.route, &source);
+    let journal = room.runner.journal.as_ref().unwrap();
+    journal
+        .adopt(
+            &room_stem(&room.route, &source, None),
+            &room_stem(&room.route, &inbound, None),
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |_| {},
+        )
+        .unwrap();
+    room.turn(inbound).await;
+    assert!(joined(&room.models.prompt(1)).contains("Edited chat-asset:1001."));
+    assert!(room.inputs().is_empty());
+    assert!(unknown_asset(&room.models, 3));
+    assert!(minted(&room.models, 2, 1 << 32));
 }
 
 #[tokio::test(flavor = "multi_thread")]

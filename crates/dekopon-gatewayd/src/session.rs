@@ -3168,6 +3168,8 @@ async fn session_turn(
                     );
                     return MessageOutcome::Failed.into();
                 }
+            } else if room.is_some() {
+                assets.advance_asset_id(next_asset_id);
             }
             (history, cache_key, Some(lease), assets, delta)
         }

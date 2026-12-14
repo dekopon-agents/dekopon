@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    asset::{AssetAccess, AssetFence, AssetStore, PendingAsset},
+    asset::{AssetAccess, AssetFence, AssetStore},
     config::{MemoryLevel, RecallSource},
     conversation::ConversationKey,
     memory::{
