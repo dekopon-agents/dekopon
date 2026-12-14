@@ -219,6 +219,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         .unwrap();
     let model = ModelKey::new(Backend::OpenAiCompatible, "model");
     let projected = project(&ProjectionInput {
+        thread_reader: None,
         projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
@@ -1125,6 +1126,7 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
             .snapshot
             .unwrap();
         let projected = project(&ProjectionInput {
+            thread_reader: None,
             projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
@@ -1151,6 +1153,40 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
     assert!(shown_after_repack.iter().all(|shown| *shown == 4));
 }
 
+#[test]
+fn a_metadata_pin_hides_the_thread_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let root = append_user(&journal, STEM, now, "root");
+    append_user(&journal, STEM, now, "reply");
+    assert!(
+        journal
+            .write_pin(STEM, pin(root, Some(Rung::Metadata)))
+            .unwrap()
+    );
+    let snapshot = journal
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let projected = project(&ProjectionInput {
+        thread_reader: None,
+        projection: crate::config::memory::JournalProjection::Ladder,
+        file: &snapshot.file,
+        records: &snapshot.records,
+        prior: &[],
+        hot_turns: 1,
+        max_turns: 8,
+        max_bytes: 64 * 1024,
+        model: &ModelKey::new(Backend::OpenRouter, "model"),
+        assets: None,
+    })
+    .unwrap();
+    assert_eq!(projected.rungs.metadata, 1);
+    assert!(!projected.remembers_root(&snapshot, "100"));
+}
+
 fn project_native(journal: &Journal) -> Vec<ModelMessage> {
     let snapshot = journal
         .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
@@ -1158,6 +1194,7 @@ fn project_native(journal: &Journal) -> Vec<ModelMessage> {
         .snapshot
         .unwrap();
     project(&ProjectionInput {
+        thread_reader: None,
         projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,

@@ -16,7 +16,7 @@ use dekopon_agent::{
     prompt::{
         CancellationProbe, ConversationTurn, Handoff, History, MemoryFact, MemoryNotice,
         OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress, Seal,
-        SessionInputs, Steer, SteerSource, run_prompt_session,
+        SessionInputs, Steer, SteerSource, ThreadReader, ThreadRoot, run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -1701,6 +1701,7 @@ impl Recall<'_> {
                     &names,
                     window,
                     self.message.transport_kind,
+                    self.message.conversation.thread.as_deref(),
                 ))
             }
         }
@@ -1846,11 +1847,13 @@ fn platform_window(
     names: &Names,
     window: MemoryWindow,
     transport_kind: ChatTransportKind,
+    thread: Option<&str>,
 ) -> RecalledWindow {
     let newest = messages.last().map(|message| message.id.clone());
     let mut turns = Vec::new();
     let mut assets = Vec::new();
     let mut pending_user = String::new();
+    let mut root_turn = None;
     let mut next_asset_id = 1;
     for message in messages {
         let label = names.label(&message);
@@ -1874,10 +1877,13 @@ fn platform_window(
             assets.push(asset.registered(next_asset_id, message.at));
             next_asset_id += 1;
         }
+        if message.from_bot && text.is_empty() {
+            continue;
+        }
+        if thread == Some(&message.id) {
+            root_turn = Some(turns.len());
+        }
         if message.from_bot {
-            if text.is_empty() {
-                continue;
-            }
             let user = if pending_user.is_empty() {
                 "[gateway: earlier in this conversation]".to_owned()
             } else {
@@ -1894,6 +1900,13 @@ fn platform_window(
     if !pending_user.is_empty() {
         turns.push(ConversationTurn::unanswered(pending_user));
     }
+    let turns = turns.into_iter().enumerate().map(|(index, turn)| {
+        if Some(index) == root_turn {
+            turn.with_thread_root(ThreadRoot::Included)
+        } else {
+            turn
+        }
+    });
     RecalledWindow {
         seed: RecallSeed::Platform(History::from_turns(window.limits, turns)),
         assets,
@@ -2714,7 +2727,8 @@ fn leads_history(fact: &MemoryFact) -> bool {
         | MemoryFact::Replaced { .. }
         | MemoryFact::GrantBoundary
         | MemoryFact::SlackGroupDm
-        | MemoryFact::ThreadWithoutMemory
+        | MemoryFact::ThreadWithoutMemory(_)
+        | MemoryFact::ThreadWithPartialMemory(_)
         | MemoryFact::RecallFailed { .. } => false,
     }
 }
@@ -3360,6 +3374,18 @@ async fn session_turn(
     if let (Some(delta), Window::Owned(history)) = (&delta, &mut seeded) {
         history.record(delta.clone());
     }
+    let thread_reader = match message.transport_kind {
+        ChatTransportKind::Slack => Some((ThreadReader::Slack, "chat.slack.history.read")),
+        ChatTransportKind::Discord => Some((ThreadReader::Discord, "chat.discord.history.read")),
+        ChatTransportKind::Fauxlack
+        | ChatTransportKind::Telegram
+        | ChatTransportKind::Whatsapp
+        | ChatTransportKind::Github
+        | ChatTransportKind::Local => None,
+    }
+    .and_then(|(reader, grant)| {
+        (leg.is_granted(grant) && leg.has_command_word("chat")).then_some(reader)
+    });
     let text_reader = if leg.is_granted("asset.cat") {
         asset::TextReader::AssetCat
     } else {
@@ -3806,18 +3832,16 @@ async fn session_turn(
         .journal
         .as_ref()
         .map(|journal| journal.age_horizon_ms(&memory_stem, SystemTime::now()));
-    let recalled_empty = seeded.turns() == 0 && recalled_journal.is_none();
-    let thread_reply =
-        message
-            .conversation
-            .thread
-            .as_ref()
-            .is_some_and(|thread| match &message.message_id {
-                MessageId::Native(id)
-                | MessageId::QuestionAnswer(id)
-                | MessageId::Follow(id, _) => thread != id,
-                MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => false,
-            });
+    let thread = message
+        .conversation
+        .thread
+        .as_deref()
+        .zip(message.message_id.native_id());
+    let (thread_root, reply_to) = match thread {
+        Some((root, id)) if root == id => (ThreadRoot::Included, None),
+        Some((root, _)) => (ThreadRoot::Absent, Some(root.to_owned())),
+        None => (ThreadRoot::Absent, None),
+    };
     let model_runtime = tokio::runtime::Handle::current();
     let threads = runner.shell_threads.clone();
     let model_cancel = cancellation.model_watch();
@@ -3867,6 +3891,7 @@ async fn session_turn(
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;
+            let mut remembers_root = false;
             let (prior, commit, replay_source) = match (&seeded, &recalled_journal) {
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), window) =>
@@ -3890,6 +3915,7 @@ async fn session_turn(
                     }
                     match crate::memory::project::project(
                         &crate::memory::project::ProjectionInput {
+                            thread_reader: reply_to.as_deref().zip(thread_reader),
                             projection: knobs.journal_projection,
                             file: &snapshot.file,
                             records: &snapshot.records,
@@ -3914,6 +3940,9 @@ async fn session_turn(
                         }
                     }) {
                         Ok(projected) => {
+                            if let Some(root) = &reply_to {
+                                remembers_root = projected.remembers_root(snapshot, root);
+                            }
                             native_asset_bytes = projected.assets.native_bytes as usize;
                             let ids: Vec<String> = projected
                                 .prior
@@ -4003,10 +4032,20 @@ async fn session_turn(
                     }
                 }
                 (Window::Journal { .. }, _) => (Vec::new(), None, ReplaySource::Journal),
-                (Window::Owned(history), _) => (history.replay(), None, ReplaySource::Conversation),
+                (Window::Owned(history), _) => {
+                    remembers_root = history
+                        .turns()
+                        .iter()
+                        .any(ConversationTurn::includes_thread_root);
+                    (history.replay(), None, ReplaySource::Conversation)
+                }
             };
-            if prior.is_empty() && thread_reply && recalled_empty {
-                memory_facts.push(MemoryFact::ThreadWithoutMemory);
+            if reply_to.is_some() && !remembers_root {
+                memory_facts.push(if prior.is_empty() {
+                    MemoryFact::ThreadWithoutMemory(thread_reader)
+                } else {
+                    MemoryFact::ThreadWithPartialMemory(thread_reader)
+                });
             }
             let journal_memory = knobs.is_some()
                 && window.is_some_and(|window| match window.recall {
@@ -4113,7 +4152,10 @@ async fn session_turn(
                 inputs = inputs.with_capture_cap(cap);
             }
             if let Some(recorded) = recorded.as_deref() {
-                inputs = inputs.with_recorded_prompt(recorded);
+                let gap = turn_notice.as_ref().filter(|_| {
+                    journal_memory && !shared_room && reply_to.is_some() && prior.is_empty()
+                });
+                inputs = inputs.with_recorded_prompt(recorded, gap);
             }
             // Withholding the view hides the dump, not the system prompt it shows.
             if inspect_agent_config {
@@ -4322,7 +4364,8 @@ async fn session_turn(
                 RecallSource::Journal => Commit::Journal { prior: Vec::new() },
                 RecallSource::None | RecallSource::Platform => Commit::Owned {
                     recalled: delta,
-                    turn: ConversationTurn::from_captured(&captured, answer),
+                    turn: ConversationTurn::from_captured(&captured, answer)
+                        .with_thread_root(thread_root),
                 },
             });
             if lease.commit(window, commit, taken, &cache_key, Instant::now())

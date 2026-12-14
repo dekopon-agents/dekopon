@@ -2010,6 +2010,168 @@ fn before_the_message(request: &WireRequest) -> (usize, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
+    use dekopon_broker_protocol::ChatTransportKind;
+
+    for (kind, grant, command) in [
+        (
+            ChatTransportKind::Slack,
+            "chat.slack.history.read",
+            "chat slack get last 20",
+        ),
+        (
+            ChatTransportKind::Discord,
+            "chat.discord.history.read",
+            "chat discord get last 20",
+        ),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![super::memory_notice::chat_listing(grant, "alice"); 3],
+        )
+        .await;
+        let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+        let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+        let driver = Arc::new(RecordingDriver::default());
+        for id in ["101", "102", "103"] {
+            let mut inbound = message(id);
+            inbound.transport_kind = kind;
+            inbound.conversation.thread = Some("100".into());
+            inbound.message_id = MessageId::Native(id.into());
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let requests = wire_requests(server);
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert!(
+                before_the_message(request).1["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(command)
+            );
+        }
+        assert_each_turn_starts_with_the_last(&requests);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_room_replays_the_reader_only_for_the_current_thread() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![super::memory_notice::chat_listing("chat.slack.history.read", "alice"); 3],
+    )
+    .await;
+    let first = "1700000000.000001";
+    let other = "1700000000.000002";
+    for inbound in [
+        said("u1", "1700000000.000003", first, "first question"),
+        said("u1", "1700000000.000004", other, "other question"),
+        said("u1", "1700000000.000005", first, "follow up"),
+    ] {
+        run_settled(
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
+            level_route(MemoryLevel::Channel),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 3);
+    let hints = |request: &WireRequest| {
+        request
+            .messages
+            .iter()
+            .filter(|item| item.get().contains("chat slack get last 20"))
+            .count()
+    };
+    assert_eq!(hints(&requests[1]), 1);
+    assert_eq!(hints(&requests[2]), 2);
+    let (at, _) = before_the_message(&requests[0]);
+    assert_eq!(
+        requests[2].messages[at].get(),
+        requests[0].messages[at].get()
+    );
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .any(|item| item.get().contains("other question"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_replays_the_room_gap_without_the_previous_speakers_reader() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            super::memory_notice::chat_listing("chat.slack.history.read", "alice"),
+            super::memory_notice::chat_listing("chat.slack.asset.import", "bob"),
+        ],
+    )
+    .await;
+    let root = "1700000000.000001";
+    for inbound in [
+        said("u1", "1700000000.000002", root, "first question"),
+        said("u2", "1700000000.000003", root, "second question"),
+    ] {
+        run_settled(
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
+            level_route(MemoryLevel::Thread),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+        .await;
+    }
+    assert_eq!(capability_listings(&mut observed), 2);
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        before_the_message(&requests[0]).1["content"]
+            .as_str()
+            .unwrap()
+            .contains("chat slack get last 20")
+    );
+    assert!(
+        before_the_message(&requests[1]).1["content"]
+            .as_str()
+            .unwrap()
+            .contains("Some earlier messages")
+    );
+    let replay = &requests[1].messages;
+    assert!(
+        replay
+            .iter()
+            .any(|item| item.get().contains("first question"))
+    );
+    assert!(
+        replay
+            .iter()
+            .any(|item| item.get().contains("none are in your memory"))
+    );
+    assert!(
+        !replay
+            .iter()
+            .any(|item| item.get().contains("chat slack get"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_first_turn() {
     let directory = temporary();
     let journal = temporary();
