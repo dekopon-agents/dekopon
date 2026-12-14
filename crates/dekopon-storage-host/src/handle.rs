@@ -466,6 +466,56 @@ impl StorageHandle {
         self.after_mutation(result, planned)
     }
 
+    pub(crate) fn append_direct(
+        &mut self,
+        token: &str,
+        before: Option<u64>,
+        bytes: &[u8],
+        planned: PlannedMutation,
+    ) -> Result<(), StorageHostError> {
+        use std::os::unix::fs::FileExt as _;
+        let directory = &self.namespace.data_directory;
+        let result = (|| {
+            let file = directory.open_private(token, before.is_none())?;
+            file.write_all_at(bytes, before.unwrap_or(0))
+                .map_err(|source| directory.io_error(source))
+                .inspect_err(|_| {
+                    let rollback = match before {
+                        Some(length) => file
+                            .set_len(length)
+                            .map_err(|source| directory.io_error(source)),
+                        None => directory.remove_file(token),
+                    };
+                    if let Err(error) = rollback {
+                        tracing::warn!(
+                            error = %dekopon_core::error_chain(&error),
+                            "storage.append.rollback"
+                        );
+                    }
+                })
+        })();
+        self.after_mutation(result, planned)
+    }
+
+    pub(crate) fn replace_direct(
+        &mut self,
+        token: &str,
+        bytes: &[u8],
+        mut planned: PlannedMutation,
+    ) -> Result<(), StorageHostError> {
+        let directory = &self.namespace.data_directory;
+        let temporary = directory.unique_temporary_name()?;
+        let result = directory.replace_unsynced(&temporary, token, bytes);
+        // A temporary that could not be removed still occupies the namespace, so it is observed
+        // with the target.
+        planned.changes.push(PlannedChange {
+            token: temporary,
+            before: None,
+            after: None,
+        });
+        self.after_mutation(result, planned)
+    }
+
     pub(crate) fn write_range(
         &mut self,
         token: &str,

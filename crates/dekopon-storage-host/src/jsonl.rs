@@ -103,7 +103,12 @@ impl StorageHandle {
                 return Err(error);
             }
         };
-        self.write_direct(&token, Some(&replacement), planned)?;
+        self.append_direct(
+            &token,
+            was_present.then_some(current_size as u64),
+            &replacement[current_size..],
+            planned,
+        )?;
         let size = replacement.len() as u64;
         self.entries
             .get_mut(&token)
@@ -133,7 +138,7 @@ impl StorageHandle {
             return Err(StorageHostError::Busy);
         }
         let planned = self.reserve_candidate(&[(&token, Some(contents.len() as u64))])?;
-        self.write_direct(&token, Some(contents), planned)?;
+        self.replace_direct(&token, contents, planned)?;
         self.entries
             .get_mut(&token)
             .expect("loaded entry")

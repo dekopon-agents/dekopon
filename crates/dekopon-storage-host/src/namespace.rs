@@ -18,8 +18,8 @@ use crate::{
         random_bytes, token,
     },
     layout::{
-        Directory, ENTRY_CHARGE, EntryKind, EntryMetadata, Layout, Usage, scan_root_usage,
-        scan_usage, usage_with_directory_entry,
+        Directory, ENTRY_CHARGE, EntryKind, EntryMetadata, Layout, Usage, is_temporary_name,
+        scan_root_usage, scan_usage, usage_with_directory_entry,
     },
     namespace_token, resolve_storage_root_path,
 };
@@ -787,7 +787,12 @@ fn retained_generation(
         }
         let _ = generation.open_private("lease.lock", false)?;
         for token in data.entries_bounded(maximum_entries)? {
-            logical_file(&data, &token)?;
+            // The base lease is held, so no live replace can still own this temporary.
+            if is_temporary_name(&token) {
+                data.remove_file(&token)?;
+            } else {
+                logical_file(&data, &token)?;
+            }
         }
         Ok(Some(
             usage_with_directory_entry(scan_usage(&generation, maximum_entries)?)?.bytes,
