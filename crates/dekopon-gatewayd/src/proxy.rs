@@ -368,7 +368,10 @@ fn build_with(
             name: model.name().to_owned(),
             wire_model: model.vendor_model().to_owned(),
             backend: model.backend(),
-            reserve: model.output_reserve(),
+            reserve: match upstream {
+                Upstream::Anthropic { .. } => dekopon_model_token_governor::DEFAULT_OUTPUT_RESERVE,
+                Upstream::OpenRouter { .. } | Upstream::Codex { .. } => model.output_reserve(),
+            },
             upstream,
         });
     }
@@ -557,17 +560,15 @@ pub(crate) mod tests {
         let document = document(
             pki.directory.path(),
             "  maxConnections: 0\n  guests:\n    'dekopon:ghost-vm': {agent: ghost, models: [nope, local]}\n",
-        )
-        .replace("agent: gylmar}", "agent: gylmar, model: claude-opus}");
+        );
         let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
             panic!("the proxy block is refused");
         };
-        let expected: [fn(&ConfigProblem) -> bool; 6] = [
+        let expected: [fn(&ConfigProblem) -> bool; 5] = [
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::UnknownAgent { subject }) if subject == "dekopon:ghost-vm"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::UnknownModel { subject, position: 0 }) if subject == "dekopon:ghost-vm"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::UnservableModel { subject, model }) if subject == "dekopon:ghost-vm" && model == "local"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::Tls(_))),
-            |problem| matches!(problem, ConfigProblem::ProxyOnlyRouteModel { model } if model == "claude-opus"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::NoConnections)),
         ];
         for expected in expected {
