@@ -654,7 +654,7 @@ pub(crate) async fn note_event(text: &str, eta: Option<Duration>) -> ProgressEve
     producer_events(text, eta, None).await.pop().unwrap()
 }
 
-async fn producer_events(
+pub(crate) async fn producer_events(
     text: &str,
     eta: Option<Duration>,
     command: Option<&str>,
