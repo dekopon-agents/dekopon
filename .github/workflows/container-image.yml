@@ -8,16 +8,6 @@
 # cost a native build matrix to arrive somewhere less trustworthy than the artifacts users already
 # download.
 #
-# `release.yml` calls this workflow with `needs: github-release` rather than this workflow
-# triggering on `release: published`. That event cannot fire in this repository: the release is
-# created by `softprops/action-gh-release` authenticated with `GITHUB_TOKEN`, and GitHub does not
-# start workflow runs from events raised by its own token. At v0.4.0 the release was published,
-# `release.yml` went green, and this workflow produced no run at all — not skipped, never created.
-# A `needs` edge states the ordering instead of inferring it from event plumbing, and it gives the
-# same guarantee the release event was meant to: the release exists with every archive and its
-# `.sha256` sidecar attached before this starts. Triggering on the `v*.*.*` tag push would instead
-# race the archives this workflow is made of. `workflow_dispatch` re-runs an existing release.
-#
 # Consequences of having nothing to compile, each one deliberate:
 #   * Every Dockerfile instruction is a COPY, so one runner assembles both platforms in a single
 #     build. No per-architecture matrix, no push-by-digest, no digest hand-off between jobs, no
