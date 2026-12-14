@@ -4163,3 +4163,325 @@ async fn a_room_upload_used_in_its_own_turn_stays_on_disk_for_the_next_participa
     );
     assert_eq!(uploads.fetches.load(Ordering::SeqCst), 1);
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Interruption {
+    Stop,
+    RateLimit,
+    SingleRateLimit,
+    Reject,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Notice {
+    Agent,
+    Classic,
+    RejectedUpdate,
+}
+
+#[tokio::test]
+async fn slack_agent_posts_an_interruption_notice_in_the_original_thread() {
+    for interruption in [
+        Interruption::Reject,
+        Interruption::Stop,
+        Interruption::RateLimit,
+        Interruption::SingleRateLimit,
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_interrupted_answer(room_route(), interruption, Notice::Agent),
+        )
+        .await
+        .expect("native Stop interrupts the retry wait");
+    }
+}
+
+#[tokio::test]
+async fn slack_posts_an_interruption_notice_when_the_progress_edit_is_rejected() {
+    check_interrupted_answer(
+        persistent_route(model_config(), window()),
+        Interruption::Reject,
+        Notice::RejectedUpdate,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn slack_remembers_only_confirmed_text_after_stop_or_rejection() {
+    for interruption in [
+        Interruption::Stop,
+        Interruption::Reject,
+        Interruption::RateLimit,
+    ] {
+        for route in [
+            persistent_route(model_config(), window()),
+            persistent_route(model_config(), recall_window(RecallSource::Journal)),
+            room_route(),
+        ] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                check_interrupted_answer(route, interruption, Notice::Classic),
+            )
+            .await
+            .expect("Stop interrupts the retry wait");
+        }
+    }
+}
+
+async fn check_interrupted_answer(
+    route: crate::routes::BoundRoute,
+    interruption: Interruption,
+    notice: Notice,
+) {
+    let (experience, via) = match notice {
+        Notice::Agent => (SlackExperience::Agent, CancelVia::NativeStop),
+        Notice::Classic | Notice::RejectedUpdate => (SlackExperience::Classic, CancelVia::Button),
+    };
+    let shared = route.memory.window().unwrap().level == MemoryLevel::Channel;
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            if shared {
+                mapped("bob", "cli-probe.reverse")
+            } else {
+                mapped("alice", "cli-probe.upper")
+            },
+        ],
+    )
+    .await;
+    let first = format!("{}FIRST-END\n", "a".repeat(11_980));
+    let full = if interruption == Interruption::SingleRateLimit {
+        "NEVER-SENT".to_owned()
+    } else {
+        format!("{first}NEVER-SENT{}", "b".repeat(14_000))
+    };
+    let models = ModelScript::new([answer(&full), answer("continued")]);
+    let runner = journaled_runner(
+        broker.clone(),
+        Arc::new(Arc::clone(&models)),
+        journal.path(),
+    );
+    let root = "1700000000.000001";
+    let inbound = |user, id, text| {
+        let mut msg = room_message(user, id, root, text);
+        msg.assets.clear();
+        if !shared {
+            msg.conversation.kind = ConversationKind::DirectMessage;
+            msg.slack_room_text = None;
+        }
+        msg
+    };
+    let mut msg = inbound("u1", root, "write a lot");
+    let stop = crate::transport::CancelRequest {
+        transport: msg.transport.clone(),
+        conversation_id: msg.conversation.key(),
+        subject: msg.subject.name().canonical(),
+        via,
+    };
+    msg.liveness = Some(LivenessTarget::Slack {
+        channel_id: "GROOM".into(),
+        thread_ts: root.into(),
+        message_ts: root.into(),
+        initiator_user_id: "U1".into(),
+        conversation_id: stop.conversation_id.clone(),
+    });
+    let (capture, _subscriber) = capture_spans();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = interrupted_slack(
+        Arc::clone(&calls),
+        runner.gate.clone(),
+        stop.clone(),
+        interruption,
+        notice,
+    );
+    let turn = run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        msg,
+        slack_with(&endpoint, experience, LivenessConfig::default()).driver(),
+    );
+    let during_backoff = async {
+        if interruption == Interruption::RateLimit || interruption == Interruption::SingleRateLimit
+        {
+            while !capture.text().contains("gateway_reply_rate_limited") {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+        }
+    };
+    tokio::join!(turn, during_backoff);
+    check_interruption_trace(&capture.text(), interruption);
+    assert_eq!(models.requests(), 1);
+    check_interrupted_posts(&calls.lock(), &first, &stop, interruption, notice);
+    let next = if route.memory.window().unwrap().recall == RecallSource::Journal {
+        journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path())
+    } else {
+        runner
+    };
+    run_session(
+        next,
+        route,
+        inbound(
+            if shared { "u2" } else { "u1" },
+            "1700000000.000005",
+            "continue",
+        ),
+        Arc::new(RoomDriver::default()),
+    )
+    .await;
+    let prompt = models.prompt(1);
+    assert!(prompt.iter().all(|(_, text)| !text.contains("NEVER-SENT")));
+    let answers: Vec<_> = prompt
+        .iter()
+        .filter(|(role, _)| role == "assistant")
+        .map(|(_, text)| text.as_str())
+        .collect();
+    if interruption == Interruption::SingleRateLimit {
+        assert!(answers.is_empty());
+    } else {
+        assert_eq!(answers, [first.as_str()]);
+    }
+}
+
+fn check_interruption_trace(trace: &str, interruption: Interruption) {
+    let expected = if interruption == Interruption::Reject {
+        "reply-failed"
+    } else {
+        "cancelled"
+    };
+    assert!(
+        trace.contains(&format!("outcome=\"{expected}\"")),
+        "{trace}"
+    );
+    assert!(!trace.contains("terminal_answered"));
+    if interruption == Interruption::Reject {
+        assert!(trace.contains("category=\"partial-text\""));
+        assert!(trace.contains("cause=\"service\""));
+    }
+}
+
+fn interrupted_slack(
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    gate: SessionGate,
+    stop: crate::transport::CancelRequest,
+    interruption: Interruption,
+    notice: Notice,
+) -> String {
+    let parts = AtomicUsize::new(0);
+    serve_http(move |path, _, body| {
+        let post: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(body).unwrap()
+        };
+        let answer = path == "/api/chat.postMessage" && post["blocks"][1]["type"] != "actions";
+        calls.lock().push((path.to_owned(), post));
+        let mut response = json!({"ok":true, "channel":"GROOM", "ts":"1700000000.000002"});
+        if path.starts_with("/api/conversations.") {
+            response = json!({"ok":true, "messages":[]});
+        }
+        if path == "/api/chat.update" && notice == Notice::RejectedUpdate {
+            response = json!({"ok":false, "error":"cant_update_message"});
+        }
+        if answer {
+            let part = parts.fetch_add(1, Ordering::SeqCst);
+            response["ts"] = json!(format!("1700000000.{:06}", part + 3));
+            if part == 0 && interruption == Interruption::Stop {
+                assert_eq!(gate.cancel(&stop).running, CancelOutcome::Cancelled);
+            } else if (part == 1 && interruption == Interruption::RateLimit)
+                || (part == 0 && interruption == Interruption::SingleRateLimit)
+            {
+                return b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            } else if part == 1 && interruption == Interruption::Reject {
+                response = json!({"ok":false, "error":"msg_too_long"});
+            }
+        }
+        let body = response.to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    })
+}
+
+fn check_interrupted_posts(
+    calls: &[(String, Value)],
+    first: &str,
+    stop: &crate::transport::CancelRequest,
+    interruption: Interruption,
+    notice: Notice,
+) {
+    let mut chat = calls
+        .iter()
+        .filter(|(path, _)| path.starts_with("/api/chat."));
+    if notice != Notice::Agent {
+        let (path, control) = chat.next().unwrap();
+        assert_eq!(path, "/api/chat.postMessage");
+        let button = &control["blocks"][1]["elements"][0];
+        assert_eq!(button["text"]["text"], "Stop");
+        assert_eq!(button["value"], stop.conversation_id);
+    }
+    let parts = match interruption {
+        Interruption::Stop | Interruption::SingleRateLimit => 1,
+        Interruption::RateLimit | Interruption::Reject => 2,
+    };
+    for index in 0..parts {
+        let (path, post) = chat.next().unwrap();
+        assert_eq!(path, "/api/chat.postMessage");
+        if interruption == Interruption::SingleRateLimit {
+            assert_eq!(post["text"], "NEVER-SENT");
+            continue;
+        }
+        assert_eq!(post["blocks"].as_array().unwrap().len(), 1);
+        if index == 0 {
+            assert_eq!(post["text"], first);
+        }
+    }
+    let line = if interruption == Interruption::Reject {
+        "I couldn't deliver the rest of my answer."
+    } else {
+        crate::session::STOPPED_REPLY
+    };
+    if notice != Notice::Agent {
+        let (path, update) = chat.next().unwrap();
+        assert_eq!(path, "/api/chat.update");
+        assert_eq!(update["ts"], "1700000000.000002");
+        assert_eq!(update["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(update["text"], line);
+    }
+    if notice == Notice::RejectedUpdate {
+        let (path, deleted) = chat.next().unwrap();
+        assert_eq!(path, "/api/chat.delete");
+        assert_eq!(deleted["ts"], "1700000000.000002");
+    }
+    if notice != Notice::Classic {
+        let (path, post) = chat.next().expect("separate interruption notice");
+        assert_eq!(path, "/api/chat.postMessage");
+        assert_eq!(post["channel"], "GROOM");
+        assert_eq!(post["thread_ts"], "1700000000.000001");
+        assert_eq!(post["text"], line);
+        assert_eq!(post["blocks"].as_array().unwrap().len(), 1);
+    }
+    assert!(chat.next().is_none());
+    if notice == Notice::Agent {
+        let events: Vec<_> = calls
+            .iter()
+            .filter_map(|(path, body)| match path.as_str() {
+                "/api/agents.sessions.setStatus" => Some(body["status"].as_str().unwrap()),
+                "/api/chat.postMessage" => Some("post"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.first(), Some(&"processing"));
+        assert_eq!(events.last(), Some(&"active"));
+        assert!(
+            events[1..events.len() - 1]
+                .iter()
+                .all(|&event| event == "post")
+        );
+    }
+}

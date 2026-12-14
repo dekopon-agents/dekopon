@@ -111,11 +111,11 @@ pub(super) async fn keep_reply(
     route: &BoundRoute,
     room: Room<'_>,
     deferred: &mut Deferred,
-    reply: Option<String>,
+    reply: Option<&str>,
 ) {
     if opens_private_room(route, room.message, deferred) && room.principal.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        record_message(runner, route, room, "", reply.as_deref()).await;
+        record_message(runner, route, room, "", reply).await;
         return;
     }
     let Some(reply) = reply else {
@@ -129,7 +129,7 @@ pub(super) async fn keep_reply(
         }) => {
             captured
                 .original
-                .push(Item::Assistant(Kept::new(&reply, capture_cap(route))));
+                .push(Item::Assistant(Kept::new(reply, capture_cap(route))));
         }
         Some(_) => {}
         None if enabled(route, room.message) && room.principal.is_some() => {
@@ -143,7 +143,7 @@ pub(super) async fn keep_reply(
                     "gateway.journal.reset.failed"
                 );
             }
-            record_message(runner, route, room, "", Some(&reply)).await;
+            record_message(runner, route, room, "", Some(reply)).await;
         }
         None => {}
     }
