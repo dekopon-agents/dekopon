@@ -999,6 +999,8 @@ pub(crate) struct MessageTrigger {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
     #[serde(default)]
+    pub(crate) wake_on_thumbs_up: bool,
+    #[serde(default)]
     pub(crate) trigger: Option<MessageTriggerConfig>,
     #[serde(default, rename = "ambient", deserialize_with = "refuse_ambient")]
     _retired_ambient: (),
@@ -1187,6 +1189,7 @@ impl MemoryPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
+    pub(crate) wake_on_thumbs_up: bool,
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
@@ -2956,26 +2959,39 @@ fn resolve_with_service(
                 indicators.insert(kind, Arc::new(resolved));
             }
         }
+        let slack = transport_kinds.get(&route.transport) == Some(&ChatTransportKind::Slack);
+        if route.wake_on_thumbs_up && !slack {
+            problems.push(ConfigProblem::UnsupportedReactionWake { route: index });
+        }
         let trigger = route.trigger.take().and_then(|trigger| {
-            let slack = transports.iter().any(|transport| {
-                matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
-            });
             if !slack
                 || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
                     if kinds.as_slice() == [RouteKind::Channel])
             {
                 problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
-            match regex::RegexBuilder::new(&trigger.pattern).size_limit(256 * 1024).build() {
+            match regex::RegexBuilder::new(&trigger.pattern)
+                .size_limit(256 * 1024)
+                .build()
+            {
                 Ok(pattern) if !trigger.pattern.trim().is_empty() && !pattern.is_match("") => {
-                    Some(MessageTrigger { pattern, instructions: trigger.instructions })
+                    Some(MessageTrigger {
+                        pattern,
+                        instructions: trigger.instructions,
+                    })
                 }
                 Ok(_) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: "pattern must not match empty text".to_owned() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: "pattern must not match empty text".to_owned(),
+                    });
                     None
                 }
                 Err(error) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: error.to_string() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: error.to_string(),
+                    });
                     None
                 }
             }
@@ -3197,6 +3213,7 @@ fn resolve_with_service(
             }
         };
         routes.push(ResolvedRoute {
+            wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
             conversation,
@@ -3874,6 +3891,8 @@ pub enum ConfigProblem {
         "routes[{route}]: trigger requires a Slack route with `kind: [channel]`, whose top-level posts it fires on"
     )]
     UnsupportedMessageTriggerRoute { route: usize },
+    #[error("routes[{route}]: wakeOnThumbsUp requires a Slack route")]
+    UnsupportedReactionWake { route: usize },
     #[error("routes[{route}]: invalid trigger.match: {reason}")]
     InvalidMessageTrigger { route: usize, reason: String },
     #[error(

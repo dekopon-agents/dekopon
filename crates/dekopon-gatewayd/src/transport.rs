@@ -53,7 +53,7 @@ pub(crate) struct InboundMessage {
     pub control_text: Option<String>,
     pub slack_private_follow: bool,
     pub slack_room_text: Option<SlackRoomText>,
-    pub trigger_instructions: Option<String>,
+    pub trigger_instructions: Option<slack::SlackTrigger>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
     pub input_refusal: Option<InputRefusal>,
@@ -83,6 +83,13 @@ impl SlackRoomText {
 }
 
 impl InboundMessage {
+    pub(crate) fn reaction_agent(&self) -> Option<&dekopon_core::AgentId> {
+        match &self.trigger_instructions {
+            Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
+            Some(slack::SlackTrigger::Message(_)) | None => None,
+        }
+    }
+
     pub(crate) fn slack_authored(&self) -> Option<&str> {
         self.slack_room_text.as_ref().map(SlackRoomText::authored)
     }
@@ -591,6 +598,7 @@ pub(crate) trait ThreadOwnership: Send + Sync {
 
 #[derive(Debug)]
 pub(crate) struct OutboundReply {
+    pub slack_turn: Option<Arc<slack::AnswerTurn>>,
     pub footer: Option<crate::progress::Footer>,
     pub text: String,
     pub images: Vec<GeneratedImage>,
@@ -603,15 +611,12 @@ impl OutboundReply {
     }
 
     pub(crate) fn text(text: impl Into<String>) -> Self {
-        Self {
-            footer: None,
-            text: text.into(),
-            images: Vec::new(),
-        }
+        Self::with_images(text, Vec::new())
     }
 
     pub(crate) fn with_images(text: impl Into<String>, images: Vec<GeneratedImage>) -> Self {
         Self {
+            slack_turn: None,
             footer: None,
             text: text.into(),
             images,

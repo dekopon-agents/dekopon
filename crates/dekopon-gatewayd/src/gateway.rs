@@ -919,7 +919,10 @@ impl Gateway {
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
-        if addressed && route.supports_follow(&message.conversation) && !message.is_slack_group_dm()
+        if addressed
+            && message.reaction_agent().is_none()
+            && route.supports_follow(&message.conversation)
+            && !message.is_slack_group_dm()
         {
             let key = route.follow_key(&message.conversation);
             follow_pending.cancel(&key, message.subject.name());

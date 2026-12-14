@@ -713,7 +713,7 @@ pub(crate) fn record_admission(
             { audit.event = "gateway.admission", outcome, busy.cause = cause,
               transport = %message.transport, conversation.id = %message.conversation.key(),
               queue.depth = depth,
-              admission.trigger = message.message_id.wake_origin().and_then(crate::wake::WakeOrigin::admission_trigger).or_else(|| if crate::wake::space_wake(message) { Some("space-wake") } else { message.trigger_instructions.as_ref().map(|_| "message-trigger") }) },
+              admission.trigger = message.message_id.wake_origin().and_then(crate::wake::WakeOrigin::admission_trigger).or_else(|| if crate::wake::space_wake(message) { Some("space-wake") } else { message.trigger_instructions.as_ref().map(crate::transport::slack::SlackTrigger::label) }) },
             "gateway.admission"
         )
     };
@@ -1303,6 +1303,9 @@ impl SessionAdmission {
 }
 
 fn folds_in(message: &InboundMessage) -> bool {
+    if message.reaction_agent().is_some() {
+        return false;
+    }
     match message.message_id {
         MessageId::Native(_) => !message.is_slack_room(),
         MessageId::Wake { .. }
@@ -2778,7 +2781,10 @@ async fn session_turn(
                             message.conversation.thread.as_deref().unwrap_or_default(),
                         subject = message.subject.name().canonical(),
                         reason = "unmapped-subject",
-                        admission.trigger = quiet.then_some("message-trigger"),
+                        admission.trigger = message
+                            .trigger_instructions
+                            .as_ref()
+                            .map(crate::transport::slack::SlackTrigger::label),
                         "gateway.session.rejected"
                     );
                     if shared_room {
@@ -2822,7 +2828,10 @@ async fn session_turn(
                             message.conversation.thread.as_deref().unwrap_or_default(),
                         subject = message.subject.name().canonical(),
                         reason = "agent-denied",
-                        admission.trigger = quiet.then_some("message-trigger"),
+                        admission.trigger = message
+                            .trigger_instructions
+                            .as_ref()
+                            .map(crate::transport::slack::SlackTrigger::label),
                         "gateway.session.rejected"
                     );
                     UNAUTHORIZED_REPLY.to_owned()
@@ -3223,7 +3232,10 @@ async fn session_turn(
         assets_note,
         (mapped_participants && message.trigger_instructions.is_none())
             .then_some(participants::FRAME),
-        message.trigger_instructions.as_deref(),
+        message
+            .trigger_instructions
+            .as_ref()
+            .map(crate::transport::slack::SlackTrigger::instructions),
         Some(limits_line(limits, route.max_duration).as_str()),
     ]
     .into_iter()
@@ -4270,14 +4282,21 @@ async fn session_turn(
             } else {
                 text
             };
-            let reply = if is_digest || images.is_empty() {
+            let mut reply = if is_digest || images.is_empty() {
                 OutboundReply::text(text)
             } else {
                 OutboundReply::with_images(text, images)
             };
             let footer = match message.reply {
-                ReplyTarget::Slack { .. }
-                | ReplyTarget::Fauxlack { .. }
+                ReplyTarget::Slack { .. } => {
+                    reply.slack_turn = Some(Arc::new(crate::transport::slack::AnswerTurn::new(
+                        message,
+                        &route.agent,
+                        identifiers.trace(),
+                    )));
+                    sink.take_footer()
+                }
+                ReplyTarget::Fauxlack { .. }
                 | ReplyTarget::Discord { .. }
                 | ReplyTarget::Telegram { .. }
                 | ReplyTarget::WhatsApp { .. } => sink.take_footer(),

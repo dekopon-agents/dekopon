@@ -835,6 +835,7 @@ impl ChatDriver for WhatsappDriver {
             text,
             images,
             footer,
+            ..
         } = reply;
         let suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
         let media = super::hydration::classify_media(&images, media::Upload::classify)?;
