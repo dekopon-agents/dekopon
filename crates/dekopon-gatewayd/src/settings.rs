@@ -15,8 +15,14 @@ use crate::{
 
 pub(crate) struct PrivateThread {
     pub(crate) stem: String,
-    pub(crate) opening_default: Option<Arc<ModelConfig>>,
+    pub(crate) turn: ThreadTurn,
     pub(crate) choices: Arc<BTreeMap<String, Arc<ModelConfig>>>,
+}
+
+pub(crate) enum ThreadTurn {
+    Opening(Arc<ModelConfig>),
+    Reply,
+    Background,
 }
 
 const THREAD_MODEL: &str = "threadModel";

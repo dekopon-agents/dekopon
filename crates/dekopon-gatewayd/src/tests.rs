@@ -11807,6 +11807,10 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
     let mut route = route(model_config());
     route.instructions = Some(AUTHORED.to_owned());
     route.private_prompt_overrides = true;
+    route.thread_models = Arc::new(BTreeMap::from([(
+        route.model.name().to_owned(),
+        Arc::clone(&route.model),
+    )]));
     let [native, wake, job, local]: [fn(&mut InboundMessage); 4] =
         [|_| {}, as_wake, as_job, as_local];
 
@@ -11903,6 +11907,13 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
             "runtime guidance missing from {content}"
         );
     }
+    let pins: i64 = store
+        .hold_for_test()
+        .query_row("SELECT count(*) FROM private_thread_models", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pins, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

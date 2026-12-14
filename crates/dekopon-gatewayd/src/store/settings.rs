@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
-    settings::{Overrides, Patch, PatchError, PrivateThread, ValidatedPatch},
+    settings::{Overrides, Patch, PatchError, PrivateThread, ThreadTurn, ValidatedPatch},
 };
 
 use super::{DurableStore, StoreError, StoreFailed};
@@ -41,7 +41,11 @@ impl DurableStore {
             return Err(StoreFailed);
         }
         let connection = self.connection.lock();
-        let result = load(&connection, principal, agent).and_then(|overrides| {
+        let settings = match thread.turn {
+            ThreadTurn::Opening(_) | ThreadTurn::Reply => load(&connection, principal, agent),
+            ThreadTurn::Background => Ok(Overrides::default()),
+        };
+        let result = settings.and_then(|overrides| {
             let pinned: Option<String> = connection
                 .query_row(
                     "SELECT model FROM private_thread_models WHERE principal = ?1 AND conversation = ?2",
@@ -49,10 +53,10 @@ impl DurableStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let model = match (pinned, &thread.opening_default) {
+            let model = match (pinned, &thread.turn) {
                 (Some(name), _) => thread.choices.get(&name),
-                (None, None) => None,
-                (None, Some(default)) => {
+                (None, ThreadTurn::Reply | ThreadTurn::Background) => None,
+                (None, ThreadTurn::Opening(default)) => {
                     let model = overrides.thread_model().and_then(|name| thread.choices.get(name));
                     connection.execute(
                         "INSERT INTO private_thread_models (principal, conversation, model) VALUES (?1, ?2, ?3)",
@@ -183,7 +187,7 @@ mod tests {
         .unwrap();
         let thread = PrivateThread {
             stem: "reviewer/thread".to_owned(),
-            opening_default: Some(crate::tests::journal_route().model),
+            turn: ThreadTurn::Opening(crate::tests::journal_route().model),
             choices: Arc::default(),
         };
         acquired

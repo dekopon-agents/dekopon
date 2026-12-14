@@ -476,10 +476,16 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
         LivenessConfig::default(),
     );
     slack.connect().await.unwrap();
-    let mut principals = ["alice"; 13];
-    principals[5] = "bob";
-    let (broker, _) = stub_broker(directory.path(), principal_listings(&principals)).await;
+    let mut principals = ["alice"; 16];
+    principals[6] = "bob";
+    let (broker, _) = host_action_responses(
+        directory.path(),
+        principal_listings(&principals),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
+    )
+    .await;
     let driver = Arc::new(RecordingDriver::default());
+    let mut background = Vec::new();
     for (start, expected) in [
         (
             0,
@@ -511,6 +517,24 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
             if index == 12 {
                 route = private_route(&base, slack.name(), &["first"]);
             }
+            let notice = match index {
+                1 => Some(
+                    crate::wake::Anchor::for_job(&message, &route)
+                        .unwrap()
+                        .job_inbound(dekopon_process::JobId::new(1), "finished".into(), None),
+                ),
+                11 | 12 => Some(
+                    crate::wake::Anchor::from_inbound(&message, &route)
+                        .unwrap()
+                        .inbound(
+                            dekopon_agent::wake::WakeId(1),
+                            "reminder".into(),
+                            "scheduled".into(),
+                            crate::wake::WakeOrigin::Scheduled,
+                        ),
+                ),
+                _ => None,
+            };
             run_session(
                 Arc::clone(&runner),
                 route.clone(),
@@ -520,6 +544,16 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
             .await;
             assert_eq!(*requests.lock(), [model], "turn {index}");
             requests.lock().clear();
+            if let Some(notice) = notice {
+                run_session(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    notice,
+                    Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                )
+                .await;
+                background.push(std::mem::take(&mut *requests.lock()));
+            }
             let patch = match index {
                 0 => json!({"set":{"threadModel":"alternate"}}),
                 9 => json!({"reset":["threadModel"]}),
@@ -534,5 +568,6 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                 .unwrap();
         }
     }
-    assert_eq!(driver.replies(), ["done"; 13]);
+    assert_eq!(background, [["second"], ["second"], ["first"]]);
+    assert_eq!(driver.replies(), ["done"; 16]);
 }

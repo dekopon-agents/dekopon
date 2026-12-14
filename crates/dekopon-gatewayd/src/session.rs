@@ -66,7 +66,7 @@ use crate::{
     metering::ChatProviderGovernor,
     progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
     routes::BoundRoute,
-    settings::{Overrides, PrivateThread},
+    settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         PastMessage, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
@@ -5086,22 +5086,22 @@ async fn personal_settings(
     if !matches!(
         message.transport_kind,
         ChatTransportKind::Slack | ChatTransportKind::Discord
-    ) || message.message_id.native_id().is_none()
-    {
+    ) {
         return Ok(Default::default());
     }
     let (Some(store), Some(principal)) = (&runner.durable, principal) else {
         return Ok(Default::default());
     };
-    let store = Arc::clone(store);
-    let principal = principal.clone();
-    let agent = route.agent.clone();
     let private = message.transport_kind == ChatTransportKind::Slack
         && message.conversation.kind == ConversationKind::DirectMessage
-        && matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        );
+        && match message.message_id {
+            MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Job { .. }
+            | MessageId::Wake { .. } => true,
+            MessageId::Follow(..) | MessageId::Github(_) => false,
+        };
+    let native = message.message_id.native_id();
     let thread = message
         .conversation
         .thread
@@ -5109,11 +5109,20 @@ async fn personal_settings(
         .filter(|_| private && !route.thread_models.is_empty())
         .map(|root| PrivateThread {
             stem: key.journal_stem(),
-            opening_default: (message.message_id.native_id() == Some(root))
-                .then(|| Arc::clone(&route.model)),
+            turn: match native {
+                Some(id) if id == root => ThreadTurn::Opening(Arc::clone(&route.model)),
+                Some(_) => ThreadTurn::Reply,
+                None => ThreadTurn::Background,
+            },
             choices: Arc::clone(&route.thread_models),
         });
     let threaded = thread.is_some();
+    if !threaded && native.is_none() {
+        return Ok(Default::default());
+    }
+    let store = Arc::clone(store);
+    let principal = principal.clone();
+    let agent = route.agent.clone();
     let result = offload(move || {
         if let Some(thread) = thread {
             return store.thread_settings(&principal, &agent, &thread);
