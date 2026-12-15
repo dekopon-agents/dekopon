@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import json
 import os
 import re
 import shutil
@@ -354,7 +355,7 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
         raise
 
 
-def release_from_main(version, chart_version, sha, *, correction=None, expect_commit="", fetch=False):
+def release_from_main(version, chart_version, sha, *, correction=None, expect_commit="", fetch=False, record=None):
     if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
         raise ValueError("supply a commit SHA on main")
     source = git("rev-parse", "--verify", f"{sha}^{{commit}}").strip()
@@ -387,6 +388,9 @@ def release_from_main(version, chart_version, sha, *, correction=None, expect_co
     print(f"Release commit for {tag} and {chart_tag}: {commit}")
     if expect_commit and expect_commit != commit:
         raise ValueError(f"release differs from preview {expect_commit}")
+    if record is not None:
+        values = {"version": version, "chart_version": chart_version, "source": source, "commit": commit}
+        Path(record).write_text(json.dumps(values, indent=2) + "\n", encoding="utf-8")
     return commit
 
 
@@ -401,15 +405,16 @@ def main():
     parser.add_argument("--replacement", default="", help="corrected bullet text")
     parser.add_argument("--expect-commit", default="", help="check the preview commit and refuse existing tags")
     parser.add_argument("--fetch", action="store_true", help="install Rust and fetch locked dependencies before prep")
+    parser.add_argument("--record", metavar="PATH", help="write the release values as JSON once the preview succeeds")
     args = parser.parse_args()
     try:
         correction = (args.original, args.replacement) if args.original or args.replacement else None
         if args.from_main is not None:
             release_from_main(
                 args.version, args.chart_version, args.from_main, correction=correction,
-                expect_commit=args.expect_commit, fetch=args.fetch,
+                expect_commit=args.expect_commit, fetch=args.fetch, record=args.record,
             )
-        elif correction or args.expect_commit or args.fetch:
+        elif correction or args.expect_commit or args.fetch or args.record:
             parser.error("release preview options require --from-main")
         else:
             prepare(args.version, args.chart_version)

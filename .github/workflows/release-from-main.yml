@@ -1,4 +1,7 @@
 name: Release from main
+run-name: >-
+  Release v${{ inputs.version }} and chart ${{ inputs.chart_version }} from ${{ inputs.sha }}
+  (${{ inputs.publish_commit == '' && 'preview' || 'publish' }})
 
 on:
   workflow_dispatch:
@@ -68,7 +71,13 @@ jobs:
         run: |
           scripts/release-prep.sh --fetch --from-main="$SOURCE_SHA" \
             --original="$ORIGINAL" --replacement="$REPLACEMENT" --expect-commit="$PUBLISH_COMMIT" \
-            -- "$VERSION" "$CHART_VERSION"
+            --record="$RUNNER_TEMP/release-preview.json" -- "$VERSION" "$CHART_VERSION"
+      - name: Upload the release values
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-preview
+          path: ${{ runner.temp }}/release-preview.json
+          if-no-files-found: error
       - name: Mint the release App token
         if: inputs.publish_commit != ''
         id: app
