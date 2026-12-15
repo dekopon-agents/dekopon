@@ -471,7 +471,8 @@ impl BufferedHttpClient {
             "error.message" = tracing::field::Empty,
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            outcome = tracing::field::Empty
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty
         );
         let index = self.evidence.len();
         let result = self

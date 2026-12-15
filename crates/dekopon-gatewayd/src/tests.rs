@@ -15907,11 +15907,10 @@ async fn partial_reply_event(
         visibility: Visibility::Normal,
     });
     let answer = OutboundReply::text("private-answer".repeat(300));
-    assert_eq!(
-        policy.terminal(Terminal::Answered(answer)).await,
-        Delivery::Partial {
-            failed_attachments: vec![]
-        }
+    let delivery = policy.terminal(Terminal::Answered(answer)).await;
+    assert!(
+        matches!(&delivery, Delivery::Partial { failed_attachments, .. } if failed_attachments.is_empty()),
+        "{delivery:?}"
     );
     let mut failures = capture.events_where(
         "dekopon_gatewayd",
@@ -16618,7 +16617,8 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
     assert_eq!(
         Delivery::of(result),
         Delivery::Partial {
-            failed_attachments: vec![1, 2]
+            failed_attachments: vec![1, 2],
+            cause: "service"
         }
     );
     let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);
@@ -24082,6 +24082,60 @@ async fn a_model_deadline_failure_reports_deadline_exceeded() {
         "{}",
         capture.text()
     );
+}
+
+#[tokio::test]
+async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
+    for (turn, driver, outcome, class) in [
+        (
+            Err(InferenceError::DeadlineExceeded),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            "failed",
+            "deadline-exceeded",
+        ),
+        (
+            Ok(answer("done")),
+            Arc::new(PartialDeliveryDriver) as Arc<dyn ChatDriver>,
+            "reply-failed",
+            "response",
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        run_session(
+            runner(broker, ModelScript::results([turn]), 4),
+            route(model_config()),
+            message("answer the question"),
+            driver,
+        )
+        .await;
+        let message = capture
+            .records()
+            .into_iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    dekopon_test_support::Record::Span {
+                        name: "gateway.message",
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        for (field, value) in [
+            ("outcome", outcome),
+            ("otel.status_code", "error"),
+            ("error.type", class),
+        ] {
+            assert!(
+                message
+                    .iter()
+                    .any(|record| record.field(field) == Some(value)),
+                "{field}={value}: {message:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -4523,6 +4523,9 @@ impl Broker {
                     source.trace_io_failure();
                 }
                 let error = public_host_error(&failure.error).to_owned();
+                if host_error_is_fault(&failure.error) {
+                    tracing::Span::current().record("otel.status_code", "error");
+                }
                 let detail = provider_failure_detail(&failure.error);
                 let mut evidence = vec![policy_evidence];
                 if let Some(storage) = &failure.storage {
@@ -4582,7 +4585,6 @@ impl Broker {
             }
             InvocationOutcome::Denied | InvocationOutcome::Failed => {
                 execution.record("outcome", "failed");
-                execution.record("otel.status_code", "error");
             }
         }
         if let Some(error) = result.error.as_deref() {
@@ -5727,6 +5729,87 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
         | BrokerHostError::StorageCallRejected { .. }
         | BrokerHostError::Invoke { .. }
         | BrokerHostError::StdioAdmission { .. } => None,
+    }
+}
+
+fn host_error_is_fault(error: &BrokerHostError) -> bool {
+    use dekopon_storage_host::StorageHostError;
+    match error {
+        BrokerHostError::ProviderFailure { .. }
+        | BrokerHostError::AuthorizationExceedsHostLimit { .. }
+        | BrokerHostError::InvalidHttpAuthorization
+        | BrokerHostError::InvalidSecretAuthorization { .. }
+        | BrokerHostError::SecretAuthorizationExceedsHttp
+        | BrokerHostError::SecretCredentialMismatch
+        | BrokerHostError::StorageDisabled
+        | BrokerHostError::MissingStorageGrant
+        | BrokerHostError::UnexpectedStorageGrant
+        | BrokerHostError::StorageGrantMismatch
+        | BrokerHostError::HttpConfiguration { .. }
+        | BrokerHostError::AssetOverBudget
+        | BrokerHostError::MemoryBudgetExhausted { .. }
+        | BrokerHostError::CommandInputTooLarge { .. }
+        | BrokerHostError::InputTooLarge { .. }
+        | BrokerHostError::OutputTooLarge { .. }
+        | BrokerHostError::Storage {
+            source: StorageHostError::QuotaExceeded,
+        }
+        | BrokerHostError::StorageCallRejected {
+            reason: StorageRejection::Class(StorageFailureClass::Quota) | StorageRejection::Disabled,
+            ..
+        } => false,
+        BrokerHostError::HostCallRejected { reason, .. } => reason.is_fault(),
+        BrokerHostError::StorageCallRejected {
+            reason:
+                StorageRejection::Class(
+                    StorageFailureClass::Timeout
+                    | StorageFailureClass::Corrupt
+                    | StorageFailureClass::Denied
+                    | StorageFailureClass::Io,
+                )
+                | StorageRejection::Interface,
+            ..
+        }
+        | BrokerHostError::Storage { .. }
+        | BrokerHostError::PeerDisconnected
+        | BrokerHostError::AssetInput { .. }
+        | BrokerHostError::NoProviders
+        | BrokerHostError::InvalidLimit { .. }
+        | BrokerHostError::Engine { .. }
+        | BrokerHostError::Store { .. }
+        | BrokerHostError::Linker { .. }
+        | BrokerHostError::InvalidArtifactSize { .. }
+        | BrokerHostError::InvalidArtifactDigest
+        | BrokerHostError::ArtifactTooLarge { .. }
+        | BrokerHostError::ArtifactSizeMismatch { .. }
+        | BrokerHostError::ArtifactDigestMismatch { .. }
+        | BrokerHostError::ProviderIdentityMismatch { .. }
+        | BrokerHostError::ArtifactMetadata { .. }
+        | BrokerHostError::CompiledArtifactMissing { .. }
+        | BrokerHostError::CompiledArtifact { .. }
+        | BrokerHostError::CacheMaintenance { .. }
+        | BrokerHostError::PrecompileWorker { .. }
+        | BrokerHostError::Compile { .. }
+        | BrokerHostError::Instantiate { .. }
+        | BrokerHostError::DescribeUsedHostImport { .. }
+        | BrokerHostError::ConflictingProviders { .. }
+        | BrokerHostError::InvalidCommandRun { .. }
+        | BrokerHostError::UnknownCommandWord { .. }
+        | BrokerHostError::MissingCommandExport { .. }
+        | BrokerHostError::CommandExportSignature { .. }
+        | BrokerHostError::RunCommand { .. }
+        | BrokerHostError::RunCommandUsedHostImport { .. }
+        | BrokerHostError::Describe { .. }
+        | BrokerHostError::InvalidManifest { .. }
+        | BrokerHostError::Manifest { .. }
+        | BrokerHostError::UnknownCapability { .. }
+        | BrokerHostError::AuthorizedProviderMismatch { .. }
+        | BrokerHostError::ProviderDoesNotImplement { .. }
+        | BrokerHostError::InputNotObject { .. }
+        | BrokerHostError::SerializeInput { .. }
+        | BrokerHostError::Timeout { .. }
+        | BrokerHostError::Invoke { .. }
+        | BrokerHostError::StdioAdmission { .. } => true,
     }
 }
 

@@ -1234,6 +1234,7 @@ impl BufferedHttpClient {
             "url.full" = tracing::field::Empty,
             "secret.jti" = tracing::field::Empty,
             outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
 
         let evidence_index = self.evidence.len();
@@ -1284,6 +1285,12 @@ impl BufferedHttpClient {
                 span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
             }
             span.record("outcome", outcome);
+            let status = evidence.and_then(|call| call.status);
+            if failure.is_some_and(|error| PolicyViolation::from_error(error).is_none())
+                || server_failed(status)
+            {
+                span.record("otel.status_code", "error");
+            }
 
             tracing::info!(
                 target: "dekopon_http_host::audit",
@@ -2530,6 +2537,10 @@ fn head_within(bytes: u64, ceilings: &HttpHostCeilings, maximum: u64) -> Result<
         return Err(http_error(ErrorCode::ResponseTooLarge, MESSAGE));
     }
     Ok(())
+}
+
+fn server_failed(status: Option<u16>) -> bool {
+    status.is_some_and(|status| status >= 500)
 }
 
 fn outcome_label<T>(result: &Result<T, HttpError>) -> &'static str {

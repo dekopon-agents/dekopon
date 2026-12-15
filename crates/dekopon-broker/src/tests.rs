@@ -4138,6 +4138,52 @@ async fn a_trap_logs_its_cause_only_on_the_execution_record() {
 }
 
 #[tokio::test]
+async fn an_exit_code_leaves_the_execution_span_unmarked_and_a_crash_marks_it() {
+    use tracing_subscriber::prelude::*;
+
+    for (invoke, error, marked) in [
+        (
+            "i32.const 16 i32.const 257 i32.store16 i32.const 16",
+            "provider-failure",
+            false,
+        ),
+        ("unreachable", "provider-trap", true),
+    ] {
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let result = invoke_stdio_probe(invoke, BrokerHostLimits::default()).await;
+        assert_eq!(result.error.as_deref(), Some(error), "{result:?}");
+        let execute = capture
+            .records()
+            .into_iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    dekopon_test_support::Record::Span {
+                        name: "broker.execute",
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            execute
+                .iter()
+                .any(|record| record.field("error") == Some(error)),
+            "{execute:?}"
+        );
+        assert_eq!(
+            execute
+                .iter()
+                .any(|record| record.field("otel.status_code") == Some("error")),
+            marked,
+            "{execute:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
     use dekopon_capability::InvocationOutcome;
 
