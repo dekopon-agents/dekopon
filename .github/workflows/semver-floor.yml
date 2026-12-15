@@ -1,0 +1,89 @@
+name: Semver floor
+
+# Reports the smallest version bump since the newest v* tag; never a required check.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semver-floor-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  SEMVER_CHECKS_VERSION: 0.52.0
+  SEMVER_CHECKS_SHA256: 3240d156a489369b42e17dddced9cb4bb3e976dc4a84ab1d93e46e47115e0e4b
+
+jobs:
+  floor:
+    name: semver floor
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test the report
+        run: python3 -B .github/scripts/test_semver_floor.py
+      - name: Find the newest release tag
+        id: base
+        run: |
+          set -euo pipefail
+          tag=$(python3 -B .github/scripts/semver_floor.py newest-tag)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Restore Cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-${{ runner.os }}-
+      - name: Install cargo-semver-checks
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-semver-checks.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v${SEMVER_CHECKS_VERSION}/cargo-semver-checks-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$SEMVER_CHECKS_SHA256  $archive" | sha256sum --check --strict -
+          tar -xzf "$archive" -C "$HOME/.cargo/bin" cargo-semver-checks
+          cargo semver-checks --version
+      - name: Check the Rust API
+        env:
+          BASE: ${{ steps.base.outputs.tag }}
+        run: |
+          set -uo pipefail
+          cargo semver-checks --list > "$RUNNER_TEMP/semver-lints.txt"
+          status=0
+          cargo semver-checks --workspace --baseline-rev "$BASE" --release-type patch --color never \
+            > "$RUNNER_TEMP/semver-checks.txt" 2>&1 || status=$?
+          echo "$status" > "$RUNNER_TEMP/semver-checks.status"
+          cat "$RUNNER_TEMP/semver-checks.txt"
+      - name: Report the floor
+        env:
+          BASE: ${{ steps.base.outputs.tag }}
+        run: |
+          python3 -B .github/scripts/semver_floor.py report \
+            --base "$BASE" \
+            --rust-log "$RUNNER_TEMP/semver-checks.txt" \
+            --rust-status "$(cat "$RUNNER_TEMP/semver-checks.status")" \
+            --rust-lints "$RUNNER_TEMP/semver-lints.txt" \
+            --json semver-floor.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the floor
+        if: ${{ !cancelled() && hashFiles('semver-floor.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semver-floor
+          path: semver-floor.json
+          if-no-files-found: error
