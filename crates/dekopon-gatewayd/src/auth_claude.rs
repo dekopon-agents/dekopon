@@ -6,7 +6,10 @@ use std::{
     process::{Child, Command, ExitStatus},
 };
 
-use dekopon_core::{OffloadError, Redacted, offload};
+use dekopon_core::{
+    OffloadError, Redacted, offload,
+    private_file::{PrivateFileError, replace_private_file},
+};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{Mode, OFlags},
@@ -14,12 +17,19 @@ use rustix::{
     pty::OpenptFlags,
     termios::Winsize,
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::auth_result::ModelAuthStatus;
 
 const TOKEN_PREFIX: &str = "sk-ant-oat01-";
+// Nothing holding this is ever shown: an address, a file name.
+const SECRET_MARK: &str = "sk-ant-";
+// Where Claude Code 2.1.347 sends the browser; any other `https://` word stays hidden.
+const ADDRESSES: [&str; 2] = [
+    "https://claude.ai/oauth/authorize?",
+    "https://claude.com/cai/oauth/authorize?",
+];
 // The broker refuses a secureFile token over 16 KiB (MAX_BOOTSTRAP_TOKEN_BYTES in dekopon-brokerd).
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_ADDRESSES: usize = 8;
@@ -40,8 +50,8 @@ const CODE_PROMPT: &str = "If the browser shows a code, paste it here and press 
 pub enum ClaudeLoginError {
     #[error("the token file's directory {} does not exist", .path.display())]
     MissingDirectory { path: PathBuf },
-    #[error("could not prepare a private file in {}", .path.display())]
-    Stage {
+    #[error("could not use {} for the token file", .path.display())]
+    Directory {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -62,25 +72,29 @@ pub enum ClaudeLoginError {
     Exited { status: ExitStatus },
     #[error("no token found in what `claude setup-token` printed; nothing was written")]
     NoToken,
+    #[error(
+        "a token-like word in what `claude setup-token` printed is not one printable ASCII word; nothing was written"
+    )]
+    MalformedToken,
     #[error("more than one token found in what `claude setup-token` printed; nothing was written")]
     SeveralTokens,
     #[error(
         "the token `claude setup-token` printed is over {MAX_TOKEN_BYTES} bytes, which the broker refuses; nothing was written"
     )]
     TokenTooLarge,
-    #[error("could not write the token to {}", .path.display())]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error("could not write the token file")]
+    Write(#[source] PrivateFileError),
 }
 
 pub(crate) async fn login(token_file: &Path) -> Result<ModelAuthStatus, ClaudeLoginError> {
-    let staged = stage(token_file)?;
+    check_directory(token_file)?;
     let config = tempfile::Builder::new()
         .prefix("dekopon-claude-")
+        .permissions(Permissions::from_mode(0o700))
         .tempdir()
+        .map_err(ClaudeLoginError::ConfigDirectory)?;
+    // The umask trims the mode given at creation; this sets it whatever the umask.
+    fs::set_permissions(config.path(), Permissions::from_mode(0o700))
         .map_err(ClaudeLoginError::ConfigDirectory)?;
     let (cancel, mut interrupt) = io::pipe().map_err(ClaudeLoginError::Terminal)?;
     let config_path = config.path().to_path_buf();
@@ -91,85 +105,107 @@ pub(crate) async fn login(token_file: &Path) -> Result<ModelAuthStatus, ClaudeLo
             match signal {
                 Ok(()) => {
                     if let Err(error) = interrupt.write_all(b"\0") {
-                        tracing::warn!(error = %error, "could not stop `claude setup-token`");
+                        dekopon_core::warn_event!(
+                            event: "claude_login_stop_failed",
+                            class: "io",
+                            error: &error
+                        );
                     }
                 }
-                Err(error) => tracing::warn!(error = %error, "could not listen for Ctrl-C"),
+                Err(error) => dekopon_core::warn_event!(
+                    event: "claude_login_interrupt_unavailable",
+                    class: "io",
+                    error: &error
+                ),
             }
             session.await
         }
     };
     remove_config(config);
     let token = joined.map_err(ClaudeLoginError::Session)??.token()?;
-    commit(staged, &token, token_file)?;
+    replace_private_file(token_file, token.expose().as_bytes()).map_err(ClaudeLoginError::Write)?;
     Ok(ModelAuthStatus::claude(token_file))
 }
 
-fn stage(token_file: &Path) -> Result<NamedTempFile, ClaudeLoginError> {
+// Checked before `claude` starts so the operator does not sign in for nothing.
+fn check_directory(token_file: &Path) -> Result<(), ClaudeLoginError> {
     let directory = match token_file.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         Some(_) | None => Path::new("."),
     };
-    tempfile::Builder::new()
-        .prefix(".dekopon-claude-token-")
-        .permissions(Permissions::from_mode(0o600))
-        .tempfile_in(directory)
-        .map_err(|source| {
-            let path = directory.to_path_buf();
-            if source.kind() == io::ErrorKind::NotFound {
-                ClaudeLoginError::MissingDirectory { path }
-            } else {
-                ClaudeLoginError::Stage { path, source }
-            }
-        })
-}
-
-fn commit(
-    mut staged: NamedTempFile,
-    token: &Redacted<String>,
-    token_file: &Path,
-) -> Result<(), ClaudeLoginError> {
-    let failed = |source| ClaudeLoginError::Write {
-        path: token_file.to_path_buf(),
-        source,
-    };
-    staged
-        .write_all(token.expose().as_bytes())
-        .and_then(|()| staged.as_file().sync_all())
-        .map_err(failed)?;
-    staged
-        .persist(token_file)
-        .map(drop)
-        .map_err(|error| failed(error.error))
+    let path = directory.to_path_buf();
+    match fs::metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(ClaudeLoginError::Directory {
+            path,
+            source: io::ErrorKind::NotADirectory.into(),
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            Err(ClaudeLoginError::MissingDirectory { path })
+        }
+        Err(source) => Err(ClaudeLoginError::Directory { path, source }),
+    }
 }
 
 fn remove_config(config: TempDir) {
     let mut left = Vec::new();
     if let Err(error) = list_files(config.path(), Path::new(""), &mut left) {
-        tracing::warn!(error = %error, "could not list what `claude` left in its CLAUDE_CONFIG_DIR");
-    }
-    if !left.is_empty() {
-        left.sort();
-        let names = left
-            .iter()
-            .map(|name| format!("{:?}", name.display().to_string()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if let Err(error) = writeln!(
-            io::stderr(),
-            "`claude` left files in its private CLAUDE_CONFIG_DIR, now removed: {names}"
-        ) {
-            tracing::warn!(error = %error, "could not name the files `claude` left");
-        }
-    }
-    let path = config.path().to_path_buf();
-    if let Err(error) = config.close() {
-        tracing::warn!(
-            directory = %path.display(),
-            error = %error,
-            "could not remove the private CLAUDE_CONFIG_DIR"
+        dekopon_core::warn_event!(
+            event: "claude_login_config_unlisted",
+            class: "io",
+            error: &error
         );
     }
+    let path = config.path().to_path_buf();
+    let removed = config.close();
+    if let Err(error) = &removed {
+        dekopon_core::warn_event!(
+            event: "claude_login_config_kept",
+            class: "io",
+            error: error,
+            directory = %path.display()
+        );
+    }
+    if left.is_empty() {
+        return;
+    }
+    left.sort();
+    let names = left
+        .iter()
+        .map(|name| format!("{:?}", shown_name(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let line = match removed {
+        Ok(()) => {
+            format!("`claude` left files in its private CLAUDE_CONFIG_DIR, now removed: {names}")
+        }
+        Err(_) => format!(
+            "`claude` left files in its private CLAUDE_CONFIG_DIR {}, which could not be removed: {names}",
+            path.display()
+        ),
+    };
+    if let Err(error) = writeln!(io::stderr(), "{line}") {
+        dekopon_core::warn_event!(
+            event: "claude_login_leftovers_unreported",
+            class: "io",
+            error: &error
+        );
+    }
+}
+
+// A file name can carry a secret as well as its contents can.
+fn shown_name(name: &Path) -> String {
+    name.components()
+        .map(|component| {
+            let component = component.as_os_str().to_string_lossy();
+            if component.contains(SECRET_MARK) {
+                "[name holding a key, hidden]".into()
+            } else {
+                component
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn list_files(root: &Path, relative: &Path, left: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -201,6 +237,7 @@ impl Transcript {
             Tokens::None => Err(ClaudeLoginError::NoToken),
             Tokens::One(token) => Ok(token),
             Tokens::Oversized => Err(ClaudeLoginError::TokenTooLarge),
+            Tokens::Malformed => Err(ClaudeLoginError::MalformedToken),
             Tokens::Several => Err(ClaudeLoginError::SeveralTokens),
         }
     }
@@ -211,10 +248,13 @@ fn converse(config: &Path, cancel: &PipeReader) -> Result<Transcript, ClaudeLogi
     let mut child = start(config, terminal)?;
     let mut scanner = Scanner::default();
     match relay(&mut child, &controller, cancel, &mut scanner) {
-        Ok(Ending::Exited(status)) => Ok(Transcript {
-            status,
-            tokens: scanner.tokens,
-        }),
+        Ok(Ending::Exited(status)) => {
+            show(scanner.finish())?;
+            Ok(Transcript {
+                status,
+                tokens: scanner.tokens,
+            })
+        }
         Ok(Ending::Cancelled) => {
             stop(&mut child);
             Err(ClaudeLoginError::Interrupted)
@@ -259,7 +299,11 @@ fn stop(child: &mut Child) {
         tracing::debug!(error = %error, "`claude setup-token` had already ended");
     }
     if let Err(error) = child.wait() {
-        tracing::warn!(error = %error, "could not reap `claude setup-token`");
+        dekopon_core::warn_event!(
+            event: "claude_login_reap_failed",
+            class: "io",
+            error: &error
+        );
     }
 }
 
@@ -361,14 +405,39 @@ enum Tokens {
     None,
     One(Redacted<String>),
     Oversized,
+    Malformed,
     Several,
 }
 
+enum Candidate {
+    Token(Redacted<String>),
+    Oversized,
+    Malformed,
+}
+
+impl Tokens {
+    fn add(self, candidate: Candidate) -> Self {
+        match (self, candidate) {
+            (Self::None, Candidate::Token(token)) => Self::One(token),
+            (Self::None, Candidate::Oversized) => Self::Oversized,
+            (Self::One(seen), Candidate::Token(token)) if seen.expose() == token.expose() => {
+                Self::One(seen)
+            }
+            (Self::Malformed, _) | (_, Candidate::Malformed) => Self::Malformed,
+            (Self::Oversized, Candidate::Oversized) => Self::Oversized,
+            (Self::One(_) | Self::Oversized | Self::Several, _) => Self::Several,
+        }
+    }
+}
+
+// Words are what a reader sees: whitespace and anything that moves the cursor end one; styling
+// (SGR) and invisible strings (OSC hyperlinks) do not, so a recoloured token stays whole.
 #[derive(Debug, Default)]
 enum Escape {
     #[default]
     Text,
     Started,
+    Intermediate,
     Control,
     String,
     StringEnding,
@@ -377,7 +446,7 @@ enum Escape {
 #[derive(Debug, Default)]
 struct Scanner {
     escape: Escape,
-    word: String,
+    word: Vec<u8>,
     overlong: bool,
     addresses: Vec<String>,
     tokens: Tokens,
@@ -388,30 +457,40 @@ impl Scanner {
         let mut fresh = Vec::new();
         for &byte in bytes {
             self.escape = match self.escape {
-                Escape::Text if byte == 0x1b => {
-                    self.end_word(&mut fresh);
-                    Escape::Started
-                }
-                Escape::Text if byte.is_ascii_graphic() => {
-                    if self.word.len() < MAX_TOKEN_BYTES {
-                        self.word.push(char::from(byte));
-                    } else {
-                        self.overlong = true;
+                Escape::Text => match byte {
+                    0x1b => Escape::Started,
+                    b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
+                        self.end_word(&mut fresh);
+                        Escape::Text
                     }
-                    Escape::Text
-                }
-                Escape::Text => {
-                    self.end_word(&mut fresh);
-                    Escape::Text
-                }
+                    _ => {
+                        self.push(byte);
+                        Escape::Text
+                    }
+                },
                 Escape::Started => match byte {
                     b'[' => Escape::Control,
                     b']' | b'P' | b'X' | b'^' | b'_' => Escape::String,
-                    _ => Escape::Text,
+                    0x20..=0x2f => Escape::Intermediate,
+                    _ => {
+                        self.end_word(&mut fresh);
+                        Escape::Text
+                    }
+                },
+                Escape::Intermediate => match byte {
+                    0x20..=0x2f => Escape::Intermediate,
+                    _ => {
+                        self.end_word(&mut fresh);
+                        Escape::Text
+                    }
                 },
                 Escape::Control => match byte {
                     0x20..=0x3f => Escape::Control,
-                    _ => Escape::Text,
+                    b'm' => Escape::Text,
+                    _ => {
+                        self.end_word(&mut fresh);
+                        Escape::Text
+                    }
                 },
                 Escape::String => match byte {
                     0x07 => Escape::Text,
@@ -427,34 +506,72 @@ impl Scanner {
         fresh
     }
 
+    // The child's output can end mid-word, without a newline.
+    fn finish(&mut self) -> Vec<String> {
+        let mut fresh = Vec::new();
+        self.end_word(&mut fresh);
+        self.escape = Escape::Text;
+        fresh
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.word.len() < MAX_TOKEN_BYTES {
+            self.word.push(byte);
+        } else {
+            self.overlong = true;
+        }
+    }
+
     fn end_word(&mut self, fresh: &mut Vec<String>) {
         let word = std::mem::take(&mut self.word);
         let overlong = std::mem::replace(&mut self.overlong, false);
-        if word.starts_with(TOKEN_PREFIX) {
-            self.tokens = match (std::mem::take(&mut self.tokens), overlong) {
-                (Tokens::None, false) => Tokens::One(Redacted::new(word)),
-                (Tokens::None, true) => Tokens::Oversized,
-                (Tokens::One(seen), false) if *seen.expose() == word => Tokens::One(seen),
-                (Tokens::Oversized, true) => Tokens::Oversized,
-                (Tokens::One(_) | Tokens::Oversized | Tokens::Several, _) => Tokens::Several,
-            };
-        } else if word.starts_with("https://")
-            && !overlong
-            && self.addresses.len() < MAX_ADDRESSES
-            && !self.addresses.contains(&word)
+        let holds = |needle: &str| {
+            word.windows(needle.len())
+                .any(|part| part == needle.as_bytes())
+        };
+        if holds(TOKEN_PREFIX) {
+            let tokens = std::mem::take(&mut self.tokens);
+            self.tokens = tokens.add(candidate(word, overlong));
+            return;
+        }
+        if overlong || holds(SECRET_MARK) || !word.iter().all(u8::is_ascii_graphic) {
+            return;
+        }
+        if !ADDRESSES
+            .iter()
+            .any(|address| word.starts_with(address.as_bytes()))
         {
+            return;
+        }
+        let Ok(word) = String::from_utf8(word) else {
+            return;
+        };
+        if self.addresses.len() < MAX_ADDRESSES && !self.addresses.contains(&word) {
             self.addresses.push(word.clone());
             fresh.push(word);
         }
     }
 }
 
+fn candidate(word: Vec<u8>, overlong: bool) -> Candidate {
+    if overlong {
+        return Candidate::Oversized;
+    }
+    if !word.starts_with(TOKEN_PREFIX.as_bytes()) || !word.iter().all(u8::is_ascii_graphic) {
+        return Candidate::Malformed;
+    }
+    String::from_utf8(word).map_or(Candidate::Malformed, |token| {
+        Candidate::Token(Redacted::new(token))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ClaudeLoginError, MAX_TOKEN_BYTES, Scanner, Tokens, Transcript};
-    use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+    use super::{ClaudeLoginError, MAX_TOKEN_BYTES, Scanner, Tokens, Transcript, shown_name};
+    use std::{os::unix::process::ExitStatusExt as _, path::Path, process::ExitStatus};
 
     const TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
+    const ADDRESS: &str = "https://claude.ai/oauth/authorize?code=true&state=made-up";
 
     fn scan(chunks: &[&[u8]]) -> (Scanner, Vec<String>) {
         let mut scanner = Scanner::default();
@@ -462,7 +579,7 @@ mod tests {
         for chunk in chunks {
             shown.extend(scanner.feed(chunk));
         }
-        shown.extend(scanner.feed(b"\n"));
+        shown.extend(scanner.finish());
         (scanner, shown)
     }
 
@@ -478,9 +595,28 @@ mod tests {
 
     #[test]
     fn a_hyperlinked_address_is_shown_once_without_its_escapes() {
-        let frame: &[u8] = b"Use the URL\x1b[35Gbelow\r\r\n\x1b]8;id=1;https://sign-in.example.test/target?state=x\x07\x1b[38;5;246mhttps://sign-in.example.test/a?b=c\x1b[39m\x1b]8;;\x07\r\n";
-        let (_, shown) = scan(&[frame, frame]);
-        assert_eq!(shown, ["https://sign-in.example.test/a?b=c"]);
+        let frame = format!(
+            "Use the URL\x1b[35Gbelow\r\r\n\x1b]8;id=1;{ADDRESS}&x=y\x07\x1b[38;5;246m{ADDRESS}\x1b[39m\x1b]8;;\x07\r\n"
+        );
+        let (_, shown) = scan(&[frame.as_bytes(), frame.as_bytes()]);
+        assert_eq!(shown, [ADDRESS]);
+    }
+
+    #[test]
+    fn only_the_claude_sign_in_address_is_shown() {
+        let output = format!(
+            "https://docs.example.test/help\nhttps://claude.ai/settings\n{ADDRESS}&k=sk-ant-api03-x\n{ADDRESS}\n"
+        );
+        let (_, shown) = scan(&[output.as_bytes()]);
+        assert_eq!(shown, [ADDRESS]);
+    }
+
+    #[test]
+    fn a_token_inside_an_address_hides_the_address_and_writes_nothing() {
+        let output = format!("https://docs.example.test/help?t={TOKEN}\n{TOKEN}\n");
+        let (scanner, shown) = scan(&[output.as_bytes()]);
+        assert!(shown.is_empty(), "{shown:?}");
+        assert!(matches!(scanner.tokens, Tokens::Malformed));
     }
 
     #[test]
@@ -500,6 +636,49 @@ mod tests {
     }
 
     #[test]
+    fn styling_inside_a_token_keeps_it_whole() {
+        let (first, second) = TOKEN.split_at(18);
+        let output = format!("\x1b[1m{first}\x1b[38;5;246m{second}\x1b[0m\r\n");
+        assert_eq!(outcome(&[output.as_bytes()]).unwrap(), TOKEN);
+    }
+
+    #[test]
+    fn a_token_at_the_end_of_the_output_is_found() {
+        assert_eq!(outcome(&[TOKEN.as_bytes()]).unwrap(), TOKEN);
+        let two = format!("{TOKEN}\n{TOKEN}2");
+        assert!(matches!(
+            outcome(&[two.as_bytes()]),
+            Err(ClaudeLoginError::SeveralTokens)
+        ));
+    }
+
+    #[test]
+    fn a_token_glued_to_other_characters_is_refused_whole() {
+        for output in [
+            format!("{TOKEN}\u{2026}\n"),
+            format!("{}\u{2026}{}\n", &TOKEN[..18], &TOKEN[18..]),
+            format!("token:{TOKEN}\n"),
+            format!("{TOKEN}\x07\n"),
+        ] {
+            assert!(
+                matches!(
+                    outcome(&[output.as_bytes()]),
+                    Err(ClaudeLoginError::MalformedToken)
+                ),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cursor_move_ends_a_word() {
+        let output = format!("{TOKEN}\x1b[1C{ADDRESS}\x1b[2;1H");
+        let (scanner, shown) = scan(&[output.as_bytes()]);
+        assert_eq!(shown, [ADDRESS]);
+        assert!(matches!(scanner.tokens, Tokens::One(_)));
+    }
+
+    #[test]
     fn two_different_tokens_are_refused() {
         let output = format!("{TOKEN}\n{TOKEN}2\n");
         assert!(matches!(
@@ -511,7 +690,7 @@ mod tests {
     #[test]
     fn output_without_a_token_is_refused() {
         assert!(matches!(
-            outcome(&[b"sk-ant-api03-other-form\n token: \x1b[1msk-ant-oat01\x1b[0m"]),
+            outcome(&[b"sk-ant-api03-other-form\n token: \x1b[1msk-ant-oat01"]),
             Err(ClaudeLoginError::NoToken)
         ));
     }
@@ -533,5 +712,19 @@ mod tests {
         }
         .token();
         assert!(matches!(result, Err(ClaudeLoginError::Exited { .. })));
+    }
+
+    #[test]
+    fn a_leftover_file_name_holding_a_key_is_hidden() {
+        let name = format!("backups/{TOKEN}/token-{TOKEN}.json");
+        let shown = shown_name(Path::new(&name));
+        assert_eq!(
+            shown,
+            "backups/[name holding a key, hidden]/[name holding a key, hidden]"
+        );
+        assert_eq!(
+            shown_name(Path::new("backups/.claude.json")),
+            "backups/.claude.json"
+        );
     }
 }

@@ -379,12 +379,15 @@ fn non_parse_credential_io_failure_keeps_cause_and_debug_context() {
 }
 
 const STAND_IN_ADDRESS: &str =
-    "https://sign-in.example.test/oauth/authorize?code=true&state=made-up";
+    "https://claude.ai/oauth/authorize?code=true&client_id=made-up&state=made-up";
 const STAND_IN_TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
+const CODE_PROMPT: &str = "If the browser shows a code, paste it here and press Enter.";
 
 const STAND_IN_CLAUDE: &str = r#"#!/bin/sh
+umask 077
 [ "$1" = setup-token ] || exit 64
 printf '%s' "$CLAUDE_CONFIG_DIR" > "$RECORD/config-dir"
+ls -ld "$CLAUDE_CONFIG_DIR" | cut -c1-10 > "$RECORD/config-mode"
 printf '%s' "$$" > "$RECORD/pid"
 if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then echo yes > "$RECORD/terminal"; fi
 echo "Welcome to the stand-in"
@@ -395,12 +398,16 @@ printf '%s' "$code" > "$RECORD/code"
 echo "Your OAuth token (valid for 1 year):"
 case "$MODE" in
   none) echo "sk-ant-api03-some-other-form" ;;
-  two) echo "$TOKEN"; echo "${TOKEN}2" ;;
+  two) echo "$TOKEN"; printf '%s' "${TOKEN}2"; exit 0 ;;
+  last) printf '%s' "$TOKEN"; exit 0 ;;
+  styled) printf '%.18s\033[1m%s\033[0m\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
+  glued) printf '%.18s\342\200\246%s\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
+  help) echo "Help: https://docs.example.test/help?t=$TOKEN"; echo "$TOKEN" ;;
   *) printf '\033[1m%s\033[0m\n' "$TOKEN" ;;
 esac
 echo "Store this token securely."
 case "$MODE" in
-  leftover) echo '{}' > "$CLAUDE_CONFIG_DIR/settings.json" ;;
+  leftover) echo '{}' > "$CLAUDE_CONFIG_DIR/settings.json"; echo '{}' > "$CLAUDE_CONFIG_DIR/$TOKEN" ;;
   fail) exit 3 ;;
 esac
 exit 0
@@ -433,8 +440,12 @@ impl StandIn {
     }
 
     fn login(&self, mode: &str) -> Output {
+        self.login_with(self.command(mode, &self.token_file()))
+    }
+
+    fn login_with(&self, mut command: Command) -> Output {
         use std::io::Write as _;
-        let mut child = self.start(mode);
+        let mut child = command.spawn().expect("CLI process starts");
         child
             .stdin
             .take()
@@ -444,13 +455,19 @@ impl StandIn {
         child.wait_with_output().expect("CLI process finishes")
     }
 
-    fn start(&self, mode: &str) -> std::process::Child {
+    fn command(&self, mode: &str, token_file: &std::path::Path) -> Command {
+        let mut command = binary();
+        command.args(["auth", "claude", "login", "--no-color", "--token-file"]);
+        command.arg(token_file);
+        self.surround(&mut command, mode);
+        command
+    }
+
+    fn surround(&self, command: &mut Command, mode: &str) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![self.directory.path().join("bin")];
         paths.extend(std::env::split_paths(&path));
-        binary()
-            .args(["auth", "claude", "login", "--no-color", "--token-file"])
-            .arg(self.token_file())
+        command
             .env("PATH", std::env::join_paths(paths).expect("PATH joins"))
             .env("RECORD", self.directory.path().join("record"))
             .env("MODE", mode)
@@ -458,9 +475,24 @@ impl StandIn {
             .env("TOKEN", STAND_IN_TOKEN)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+    }
+
+    fn start(&self, mode: &str) -> std::process::Child {
+        self.command(mode, &self.token_file())
             .spawn()
             .expect("CLI process starts")
+    }
+
+    fn assert_config_removed(&self, context: &str) {
+        let config = self
+            .recorded("config-dir")
+            .expect("stand-in saw CLAUDE_CONFIG_DIR");
+        assert!(!config.is_empty(), "{context}");
+        assert!(
+            !std::path::Path::new(&config).exists(),
+            "{context}: {config} remains"
+        );
     }
 }
 
@@ -468,41 +500,79 @@ fn shown(output: &Output) -> String {
     format!("{}{}", stdout(output), stderr(output))
 }
 
-#[test]
-fn claude_login_writes_the_token_privately_and_shows_only_the_address() {
+fn assert_written(stand_in: &StandIn, output: &Output, context: &str) {
     use std::os::unix::fs::PermissionsExt as _;
-    let stand_in = StandIn::new();
-
-    let output = stand_in.login("ok");
-
-    assert_eq!(output.status.code(), Some(0), "{}", shown(&output));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{context}: {}",
+        shown(output)
+    );
     let token_file = stand_in.token_file();
     assert_eq!(
         std::fs::read_to_string(&token_file).expect("token file"),
-        STAND_IN_TOKEN
+        STAND_IN_TOKEN,
+        "{context}"
     );
     let mode = std::fs::metadata(&token_file)
         .expect("token file")
         .permissions()
         .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let shown = shown(&output);
-    assert!(shown.contains(STAND_IN_ADDRESS), "{shown}");
-    assert!(shown.contains(&token_file.display().to_string()), "{shown}");
-    assert!(!shown.contains("sk-ant-oat01-"), "{shown}");
-    assert!(!shown.contains("Welcome to the stand-in"), "{shown}");
-    assert!(!shown.contains("left files"), "{shown}");
+    assert_eq!(mode & 0o777, 0o600, "{context}");
+    let shown = shown(output);
+    assert!(shown.contains(STAND_IN_ADDRESS), "{context}: {shown}");
+    assert!(shown.contains(CODE_PROMPT), "{context}: {shown}");
+    assert!(
+        shown.contains(&token_file.display().to_string()),
+        "{context}: {shown}"
+    );
+    for hidden in ["sk-ant-", "Welcome to the stand-in", "Store this token"] {
+        assert!(!shown.contains(hidden), "{context}: {shown}");
+    }
     assert_eq!(stand_in.recorded("code").as_deref(), Some("made-up-code"));
     assert_eq!(stand_in.recorded("terminal").as_deref(), Some("yes\n"));
-    let config = stand_in
-        .recorded("config-dir")
-        .expect("stand-in saw CLAUDE_CONFIG_DIR");
-    assert!(!config.is_empty());
-    assert!(!std::path::Path::new(&config).exists(), "{config} remains");
-    let staged = std::fs::read_dir(token_file.parent().expect("parent"))
+    assert_eq!(
+        stand_in.recorded("config-mode").as_deref(),
+        Some("drwx------\n"),
+        "{context}"
+    );
+    stand_in.assert_config_removed(context);
+    let beside = std::fs::read_dir(token_file.parent().expect("parent"))
         .expect("token directory")
         .count();
-    assert_eq!(staged, 1, "only the token file remains beside it");
+    assert_eq!(
+        beside, 1,
+        "{context}: only the token file remains beside it"
+    );
+}
+
+#[test]
+fn claude_login_writes_the_token_privately_and_shows_only_the_address() {
+    // `last` ends the output on the token with no newline; `styled` recolours it mid-word.
+    for mode in ["ok", "last", "styled"] {
+        let stand_in = StandIn::new();
+
+        let output = stand_in.login(mode);
+
+        assert_written(&stand_in, &output, mode);
+        assert!(!shown(&output).contains("left files"), "{}", shown(&output));
+    }
+}
+
+#[test]
+fn claude_login_writes_a_readable_private_file_under_any_umask() {
+    let stand_in = StandIn::new();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "umask 0422 && exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+        .args(["auth", "claude", "login", "--no-color", "--token-file"])
+        .arg(stand_in.token_file());
+    stand_in.surround(&mut command, "ok");
+
+    let output = stand_in.login_with(command);
+
+    assert_written(&stand_in, &output, "umask 0422");
 }
 
 #[test]
@@ -511,6 +581,8 @@ fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
         ("fail", "exit status: 3"),
         ("none", "no token found"),
         ("two", "more than one token"),
+        ("glued", "not one printable ASCII word"),
+        ("help", "not one printable ASCII word"),
     ] {
         let stand_in = StandIn::new();
         let token_file = stand_in.token_file();
@@ -527,14 +599,15 @@ fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
         let shown = shown(&output);
         assert!(shown.contains(diagnostic), "{mode}: {shown}");
         assert!(shown.contains(STAND_IN_ADDRESS), "{mode}: {shown}");
-        for hidden in ["sk-ant-", "Welcome to the stand-in", "Store this token"] {
+        for hidden in [
+            "sk-ant-",
+            "Welcome to the stand-in",
+            "Store this token",
+            "docs.example.test",
+        ] {
             assert!(!shown.contains(hidden), "{mode}: {shown}");
         }
-        let config = stand_in.recorded("config-dir").expect("stand-in ran");
-        assert!(
-            !std::path::Path::new(&config).exists(),
-            "{mode}: {config} remains"
-        );
+        stand_in.assert_config_removed(mode);
     }
 }
 
@@ -545,14 +618,17 @@ fn claude_login_names_the_files_claude_left_in_its_config_directory() {
     let output = stand_in.login("leftover");
 
     assert_eq!(output.status.code(), Some(0), "{}", shown(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains("now removed"), "{}", shown(&output));
+    assert!(stderr.contains("\"settings.json\""), "{}", shown(&output));
     assert!(
-        stderr(&output).contains("\"settings.json\""),
+        stderr.contains("\"[name holding a key, hidden]\""),
         "{}",
         shown(&output)
     );
-    assert!(!stderr(&output).contains("{}"), "{}", shown(&output));
-    let config = stand_in.recorded("config-dir").expect("stand-in ran");
-    assert!(!std::path::Path::new(&config).exists(), "{config} remains");
+    assert!(!stderr.contains("{}"), "{}", shown(&output));
+    assert!(!shown(&output).contains("sk-ant-"), "{}", shown(&output));
+    stand_in.assert_config_removed("leftover");
 }
 
 #[test]
@@ -560,11 +636,7 @@ fn claude_login_refuses_a_missing_directory_before_starting_claude() {
     let stand_in = StandIn::new();
     let missing = stand_in.directory.path().join("absent/claude");
 
-    let output = binary()
-        .args(["auth", "claude", "login", "--no-color", "--token-file"])
-        .arg(&missing)
-        .output()
-        .expect("CLI process starts");
+    let output = stand_in.login_with(stand_in.command("ok", &missing));
 
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -573,6 +645,7 @@ fn claude_login_refuses_a_missing_directory_before_starting_claude() {
         shown(&output)
     );
     assert!(!missing.parent().expect("parent").exists());
+    assert_eq!(stand_in.recorded("pid"), None, "claude was started");
 }
 
 #[test]
@@ -612,8 +685,7 @@ fn claude_login_interrupted_stops_claude_and_writes_nothing() {
         std::fs::read(&token_file).expect("token file"),
         b"previous token\n"
     );
-    let config = stand_in.recorded("config-dir").expect("stand-in ran");
-    assert!(!std::path::Path::new(&config).exists(), "{config} remains");
+    stand_in.assert_config_removed("interrupted");
     let stand_in_pid = rustix::process::Pid::from_raw(stand_in_pid).expect("nonzero pid");
     assert!(
         rustix::process::test_kill_process(stand_in_pid).is_err(),
