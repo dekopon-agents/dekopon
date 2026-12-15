@@ -1,21 +1,21 @@
 use std::{
     fs::{self, Permissions},
     io::{self, PipeReader, Write as _},
-    os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
+    num::NonZeroU16,
+    ops::Range,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
+    process::{Child, ExitStatus},
 };
 
 use dekopon_core::{
     OffloadError, Redacted, offload,
     private_file::{PrivateFileError, replace_private_file},
 };
+use pty_process::blocking::Pty;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{Mode, OFlags},
-    io::{Errno, FdFlags},
-    pty::OpenptFlags,
-    termios::Winsize,
+    io::Errno,
 };
 use tempfile::TempDir;
 use thiserror::Error;
@@ -34,11 +34,13 @@ const ADDRESSES: [&str; 2] = [
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_ADDRESSES: usize = 8;
 // Wide enough that the CLI's renderer never wraps the address or the token across lines.
-const TERMINAL: Winsize = Winsize {
-    ws_row: 48,
-    ws_col: 1024,
-    ws_xpixel: 0,
-    ws_ypixel: 0,
+const ROWS: NonZeroU16 = match NonZeroU16::new(48) {
+    Some(rows) => rows,
+    None => NonZeroU16::MIN,
+};
+const COLUMNS: NonZeroU16 = match NonZeroU16::new(1024) {
+    Some(columns) => columns,
+    None => NonZeroU16::MIN,
 };
 const TICK: Timespec = Timespec {
     tv_sec: 0,
@@ -76,6 +78,10 @@ pub enum ClaudeLoginError {
         "a token-like word in what `claude setup-token` printed is not one printable ASCII word; nothing was written"
     )]
     MalformedToken,
+    #[error(
+        "the token `claude setup-token` printed runs into the end of its output, so it may be cut short; nothing was written"
+    )]
+    UnfinishedToken,
     #[error("more than one token found in what `claude setup-token` printed; nothing was written")]
     SeveralTokens,
     #[error(
@@ -238,21 +244,21 @@ impl Transcript {
             Tokens::One(token) => Ok(token),
             Tokens::Oversized => Err(ClaudeLoginError::TokenTooLarge),
             Tokens::Malformed => Err(ClaudeLoginError::MalformedToken),
+            Tokens::Unfinished => Err(ClaudeLoginError::UnfinishedToken),
             Tokens::Several => Err(ClaudeLoginError::SeveralTokens),
         }
     }
 }
 
 fn converse(config: &Path, cancel: &PipeReader) -> Result<Transcript, ClaudeLoginError> {
-    let (controller, terminal) = open_terminal().map_err(ClaudeLoginError::Terminal)?;
-    let mut child = start(config, terminal)?;
-    let mut scanner = Scanner::default();
-    match relay(&mut child, &controller, cancel, &mut scanner) {
+    let (controller, mut child) = start(config)?;
+    let mut screen = Screen::new();
+    match relay(&mut child, &controller, cancel, &mut screen) {
         Ok(Ending::Exited(status)) => {
-            show(scanner.finish())?;
+            show(screen.finish())?;
             Ok(Transcript {
                 status,
-                tokens: scanner.tokens,
+                tokens: screen.tokens,
             })
         }
         Ok(Ending::Cancelled) => {
@@ -266,32 +272,27 @@ fn converse(config: &Path, cancel: &PipeReader) -> Result<Transcript, ClaudeLogi
     }
 }
 
-fn open_terminal() -> io::Result<(OwnedFd, OwnedFd)> {
-    let controller = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
-    rustix::io::fcntl_setfd(&controller, FdFlags::CLOEXEC)?;
-    rustix::pty::grantpt(&controller)?;
-    rustix::pty::unlockpt(&controller)?;
-    let name = rustix::pty::ptsname(&controller, Vec::new())?;
-    let terminal = rustix::fs::open(
-        name.as_c_str(),
-        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    rustix::termios::tcsetwinsize(&terminal, TERMINAL)?;
-    Ok((controller, terminal))
-}
-
-fn start(config: &Path, terminal: OwnedFd) -> Result<Child, ClaudeLoginError> {
-    let input = terminal.try_clone().map_err(ClaudeLoginError::Terminal)?;
-    let output = terminal.try_clone().map_err(ClaudeLoginError::Terminal)?;
-    Command::new("claude")
+// The child leads its own session with this pseudo-terminal as its controlling terminal, so even
+// what it writes to /dev/tty comes to the relay and never reaches the operator unread.
+fn start(config: &Path) -> Result<(Pty, Child), ClaudeLoginError> {
+    let (controller, terminal) = pty_process::blocking::open()
+        .map_err(|error| ClaudeLoginError::Terminal(io_error(error)))?;
+    controller
+        .resize(pty_process::Size::new(ROWS.get(), COLUMNS.get()))
+        .map_err(|error| ClaudeLoginError::Terminal(io_error(error)))?;
+    let child = pty_process::blocking::Command::new("claude")
         .arg("setup-token")
         .env("CLAUDE_CONFIG_DIR", config)
-        .stdin(input)
-        .stdout(output)
-        .stderr(terminal)
-        .spawn()
-        .map_err(ClaudeLoginError::Start)
+        .spawn(terminal)
+        .map_err(|error| ClaudeLoginError::Start(io_error(error)))?;
+    Ok((controller, child))
+}
+
+fn io_error(error: pty_process::Error) -> io::Error {
+    match error {
+        pty_process::Error::Io(error) => error,
+        pty_process::Error::Rustix(errno) => errno.into(),
+    }
 }
 
 fn stop(child: &mut Child) {
@@ -314,9 +315,9 @@ enum Ending {
 
 fn relay(
     child: &mut Child,
-    controller: &OwnedFd,
+    controller: &Pty,
     cancel: &PipeReader,
-    scanner: &mut Scanner,
+    screen: &mut Screen,
 ) -> Result<Ending, ClaudeLoginError> {
     let stdin = io::stdin();
     let mut reading_child = true;
@@ -351,7 +352,7 @@ fn relay(
         if child_ready {
             match rustix::io::read(controller, &mut buffer) {
                 Ok(0) | Err(Errno::IO) => reading_child = false,
-                Ok(read) => show(scanner.feed(buffer.get(..read).unwrap_or_default()))?,
+                Ok(read) => show(screen.feed(buffer.get(..read).unwrap_or_default()))?,
                 Err(Errno::INTR | Errno::AGAIN) => {}
                 Err(error) => return Err(ClaudeLoginError::Relay(error.into())),
             }
@@ -382,7 +383,7 @@ fn show(addresses: Vec<String>) -> Result<(), ClaudeLoginError> {
 }
 
 // The child's terminal may be in raw mode, where Enter arrives as a carriage return.
-fn forward(controller: &OwnedFd, typed: &mut [u8]) -> Result<(), ClaudeLoginError> {
+fn forward(controller: &Pty, typed: &mut [u8]) -> Result<(), ClaudeLoginError> {
     for byte in typed.iter_mut() {
         if *byte == b'\n' {
             *byte = b'\r';
@@ -406,6 +407,7 @@ enum Tokens {
     One(Redacted<String>),
     Oversized,
     Malformed,
+    Unfinished,
     Several,
 }
 
@@ -413,181 +415,227 @@ enum Candidate {
     Token(Redacted<String>),
     Oversized,
     Malformed,
+    Unfinished,
 }
 
 impl Tokens {
     fn add(self, candidate: Candidate) -> Self {
         match (self, candidate) {
+            (Self::Malformed, _) | (_, Candidate::Malformed) => Self::Malformed,
+            (Self::Unfinished, _) | (_, Candidate::Unfinished) => Self::Unfinished,
             (Self::None, Candidate::Token(token)) => Self::One(token),
-            (Self::None, Candidate::Oversized) => Self::Oversized,
+            (Self::None | Self::Oversized, Candidate::Oversized) => Self::Oversized,
             (Self::One(seen), Candidate::Token(token)) if seen.expose() == token.expose() => {
                 Self::One(seen)
             }
-            (Self::Malformed, _) | (_, Candidate::Malformed) => Self::Malformed,
-            (Self::Oversized, Candidate::Oversized) => Self::Oversized,
             (Self::One(_) | Self::Oversized | Self::Several, _) => Self::Several,
         }
     }
 }
 
-// Words are what a reader sees: whitespace and anything that moves the cursor end one; styling
-// (SGR) and invisible strings (OSC hyperlinks) do not, so a recoloured token stays whole.
-#[derive(Debug, Default)]
-enum Escape {
-    #[default]
-    Text,
-    Started,
-    Intermediate,
-    Control,
-    String,
-    StringEnding,
+#[derive(Clone, Copy)]
+enum Reading {
+    Drawing,
+    Ended,
 }
 
-#[derive(Debug, Default)]
-struct Scanner {
-    escape: Escape,
-    word: Vec<u8>,
-    overlong: bool,
+// A word ends at a drawn blank, or at an undrawn cell where the next character may still land.
+#[derive(Clone, Copy)]
+enum WordEnd {
+    Drawn,
+    Open { row: u16, col: u16 },
+}
+
+struct Word {
+    text: String,
+    end: WordEnd,
+}
+
+impl Word {
+    fn complete(&self, cursor: (u16, u16)) -> bool {
+        match self.end {
+            WordEnd::Drawn => true,
+            WordEnd::Open { row, col } => (row, col) != cursor,
+        }
+    }
+}
+
+// Words are read off the rendered screen, so escapes, styling and cursor moves count only for
+// what they draw; a word is complete once the screen shows it ended.
+struct Screen {
+    parser: vt100::Parser,
     addresses: Vec<String>,
     tokens: Tokens,
 }
 
-impl Scanner {
+impl Screen {
+    fn new() -> Self {
+        Self {
+            parser: vt100::Parser::new(ROWS, COLUMNS, 0),
+            addresses: Vec::new(),
+            tokens: Tokens::None,
+        }
+    }
+
+    // An escape can erase a line, clear the screen or leave the alternate one, and a line feed on
+    // the bottom row scrolls the top row away, so before each the lines the cursor left and is on
+    // are read.
     fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
         let mut fresh = Vec::new();
-        for &byte in bytes {
-            self.escape = match self.escape {
-                Escape::Text => match byte {
-                    0x1b => Escape::Started,
-                    b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
-                        self.end_word(&mut fresh);
-                        Escape::Text
-                    }
-                    _ => {
-                        self.push(byte);
-                        Escape::Text
-                    }
-                },
-                Escape::Started => match byte {
-                    b'[' => Escape::Control,
-                    b']' | b'P' | b'X' | b'^' | b'_' => Escape::String,
-                    0x20..=0x2f => Escape::Intermediate,
-                    _ => {
-                        self.end_word(&mut fresh);
-                        Escape::Text
-                    }
-                },
-                Escape::Intermediate => match byte {
-                    0x20..=0x2f => Escape::Intermediate,
-                    _ => {
-                        self.end_word(&mut fresh);
-                        Escape::Text
-                    }
-                },
-                Escape::Control => match byte {
-                    0x20..=0x3f => Escape::Control,
-                    b'm' => Escape::Text,
-                    _ => {
-                        self.end_word(&mut fresh);
-                        Escape::Text
-                    }
-                },
-                Escape::String => match byte {
-                    0x07 => Escape::Text,
-                    0x1b => Escape::StringEnding,
-                    _ => Escape::String,
-                },
-                Escape::StringEnding => match byte {
-                    b'\\' => Escape::Text,
-                    _ => Escape::String,
-                },
-            };
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let at = rest
+                .iter()
+                .skip(1)
+                .position(|byte| matches!(byte, 0x1b | b'\n' | 0x0b | 0x0c))
+                .map_or(rest.len(), |at| at + 1);
+            let (drawn, next) = rest.split_at(at);
+            let left = self.cursor_row();
+            self.parser.process(drawn);
+            let on = self.cursor_row();
+            self.read_line(left, &mut fresh);
+            if on != left {
+                self.read_line(on, &mut fresh);
+            }
+            if next.first().is_some_and(|byte| *byte != 0x1b) && on + 1 >= ROWS.get() {
+                self.read_line(0, &mut fresh);
+            }
+            rest = next;
         }
         fresh
     }
 
-    // The child's output can end mid-word, without a newline.
     fn finish(&mut self) -> Vec<String> {
         let mut fresh = Vec::new();
-        self.end_word(&mut fresh);
-        self.escape = Escape::Text;
+        self.read(Reading::Ended, 0..ROWS.get(), &mut fresh);
         fresh
     }
 
-    fn push(&mut self, byte: u8) {
-        if self.word.len() < MAX_TOKEN_BYTES {
-            self.word.push(byte);
-        } else {
-            self.overlong = true;
-        }
+    fn cursor_row(&self) -> u16 {
+        self.parser.screen().cursor_position().0
     }
 
-    fn end_word(&mut self, fresh: &mut Vec<String>) {
-        let word = std::mem::take(&mut self.word);
-        let overlong = std::mem::replace(&mut self.overlong, false);
-        let holds = |needle: &str| {
-            word.windows(needle.len())
-                .any(|part| part == needle.as_bytes())
-        };
-        if holds(TOKEN_PREFIX) {
-            let tokens = std::mem::take(&mut self.tokens);
-            self.tokens = tokens.add(candidate(word, overlong));
-            return;
+    fn read_line(&mut self, row: u16, fresh: &mut Vec<String>) {
+        let screen = self.parser.screen();
+        let mut first = row;
+        while first > 0 && screen.row_wrapped(first - 1) {
+            first -= 1;
         }
-        if overlong || holds(SECRET_MARK) || !word.iter().all(u8::is_ascii_graphic) {
-            return;
+        let mut last = row;
+        while last + 1 < ROWS.get() && screen.row_wrapped(last) {
+            last += 1;
         }
-        if !ADDRESSES
-            .iter()
-            .any(|address| word.starts_with(address.as_bytes()))
-        {
-            return;
-        }
-        let Ok(word) = String::from_utf8(word) else {
-            return;
-        };
-        if self.addresses.len() < MAX_ADDRESSES && !self.addresses.contains(&word) {
-            self.addresses.push(word.clone());
-            fresh.push(word);
+        self.read(Reading::Drawing, first..last + 1, fresh);
+    }
+
+    fn read(&mut self, reading: Reading, rows: Range<u16>, fresh: &mut Vec<String>) {
+        let screen = self.parser.screen();
+        let cursor = screen.cursor_position();
+        for word in words(screen, rows) {
+            let complete = word.complete(cursor);
+            if word.text.contains(TOKEN_PREFIX) {
+                let candidate = match (complete, reading) {
+                    (true, Reading::Drawing | Reading::Ended) => candidate(word.text),
+                    (false, Reading::Ended) => Candidate::Unfinished,
+                    (false, Reading::Drawing) => continue,
+                };
+                let tokens = std::mem::take(&mut self.tokens);
+                self.tokens = tokens.add(candidate);
+                continue;
+            }
+            if !complete
+                || word.text.contains(SECRET_MARK)
+                || !word.text.bytes().all(|byte| byte.is_ascii_graphic())
+                || !ADDRESSES
+                    .iter()
+                    .any(|address| word.text.starts_with(address))
+            {
+                continue;
+            }
+            if self.addresses.len() < MAX_ADDRESSES && !self.addresses.contains(&word.text) {
+                self.addresses.push(word.text.clone());
+                fresh.push(word.text);
+            }
         }
     }
 }
 
-fn candidate(word: Vec<u8>, overlong: bool) -> Candidate {
-    if overlong {
+fn words(screen: &vt100::Screen, rows: Range<u16>) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut text = String::new();
+    let mut end = |text: &mut String, end: WordEnd| {
+        if !text.is_empty() {
+            words.push(Word {
+                text: std::mem::take(text),
+                end,
+            });
+        }
+    };
+    let last = rows.end;
+    for row in rows {
+        for col in 0..COLUMNS.get() {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let contents = cell.contents();
+            if !contents.chars().all(char::is_whitespace) {
+                text.push_str(contents);
+            } else if cell.has_contents() {
+                end(&mut text, WordEnd::Drawn);
+            } else {
+                end(&mut text, WordEnd::Open { row, col });
+            }
+        }
+        if !screen.row_wrapped(row) {
+            end(
+                &mut text,
+                WordEnd::Open {
+                    row,
+                    col: COLUMNS.get(),
+                },
+            );
+        }
+    }
+    end(&mut text, WordEnd::Open { row: last, col: 0 });
+    words
+}
+
+fn candidate(word: String) -> Candidate {
+    if word.len() > MAX_TOKEN_BYTES {
         return Candidate::Oversized;
     }
-    if !word.starts_with(TOKEN_PREFIX.as_bytes()) || !word.iter().all(u8::is_ascii_graphic) {
+    if !word.starts_with(TOKEN_PREFIX) || !word.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Candidate::Malformed;
     }
-    String::from_utf8(word).map_or(Candidate::Malformed, |token| {
-        Candidate::Token(Redacted::new(token))
-    })
+    Candidate::Token(Redacted::new(word))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClaudeLoginError, MAX_TOKEN_BYTES, Scanner, Tokens, Transcript, shown_name};
+    use super::{ClaudeLoginError, MAX_TOKEN_BYTES, Screen, Tokens, Transcript, shown_name};
     use std::{os::unix::process::ExitStatusExt as _, path::Path, process::ExitStatus};
 
     const TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
     const ADDRESS: &str = "https://claude.ai/oauth/authorize?code=true&state=made-up";
 
-    fn scan(chunks: &[&[u8]]) -> (Scanner, Vec<String>) {
-        let mut scanner = Scanner::default();
+    fn read(chunks: &[&[u8]]) -> (Screen, Vec<String>) {
+        let mut screen = Screen::new();
         let mut shown = Vec::new();
         for chunk in chunks {
-            shown.extend(scanner.feed(chunk));
+            shown.extend(screen.feed(chunk));
         }
-        shown.extend(scanner.finish());
-        (scanner, shown)
+        shown.extend(screen.finish());
+        (screen, shown)
     }
 
     fn outcome(chunks: &[&[u8]]) -> Result<String, ClaudeLoginError> {
-        let (scanner, _) = scan(chunks);
+        let (screen, _) = read(chunks);
         Transcript {
             status: ExitStatus::from_raw(0),
-            tokens: scanner.tokens,
+            tokens: screen.tokens,
         }
         .token()
         .map(dekopon_core::Redacted::into_inner)
@@ -598,31 +646,38 @@ mod tests {
         let frame = format!(
             "Use the URL\x1b[35Gbelow\r\r\n\x1b]8;id=1;{ADDRESS}&x=y\x07\x1b[38;5;246m{ADDRESS}\x1b[39m\x1b]8;;\x07\r\n"
         );
-        let (_, shown) = scan(&[frame.as_bytes(), frame.as_bytes()]);
+        let (_, shown) = read(&[frame.as_bytes(), frame.as_bytes()]);
         assert_eq!(shown, [ADDRESS]);
     }
 
     #[test]
     fn only_the_claude_sign_in_address_is_shown() {
         let output = format!(
-            "https://docs.example.test/help\nhttps://claude.ai/settings\n{ADDRESS}&k=sk-ant-api03-x\n{ADDRESS}\n"
+            "https://docs.example.test/help\r\nhttps://claude.ai/settings\r\n{ADDRESS}&k=sk-ant-api03-x\r\n{ADDRESS}\r\n"
         );
-        let (_, shown) = scan(&[output.as_bytes()]);
+        let (_, shown) = read(&[output.as_bytes()]);
         assert_eq!(shown, [ADDRESS]);
     }
 
     #[test]
+    fn an_address_is_shown_only_once_the_screen_ends_it() {
+        let mut screen = Screen::new();
+        assert!(screen.feed(ADDRESS.as_bytes()).is_empty());
+        assert_eq!(screen.feed(b"\r\n"), [ADDRESS]);
+    }
+
+    #[test]
     fn a_token_inside_an_address_hides_the_address_and_writes_nothing() {
-        let output = format!("https://docs.example.test/help?t={TOKEN}\n{TOKEN}\n");
-        let (scanner, shown) = scan(&[output.as_bytes()]);
+        let output = format!("https://docs.example.test/help?t={TOKEN}\r\n{TOKEN}\r\n");
+        let (screen, shown) = read(&[output.as_bytes()]);
         assert!(shown.is_empty(), "{shown:?}");
-        assert!(matches!(scanner.tokens, Tokens::Malformed));
+        assert!(matches!(screen.tokens, Tokens::Malformed));
     }
 
     #[test]
     fn a_token_split_across_reads_and_redrawn_is_one_token() {
         let (first, second) = TOKEN.split_at(20);
-        let redraw = format!("\x1b[2G{TOKEN}\x1b[39m\r\n");
+        let redraw = format!("\r\x1b[2K{TOKEN}\x1b[39m\r\n");
         assert_eq!(
             outcome(&[
                 b"token:\r\n",
@@ -636,29 +691,45 @@ mod tests {
     }
 
     #[test]
-    fn styling_inside_a_token_keeps_it_whole() {
+    fn a_token_split_by_escapes_and_spaced_by_cursor_moves_is_whole() {
         let (first, second) = TOKEN.split_at(18);
-        let output = format!("\x1b[1m{first}\x1b[38;5;246m{second}\x1b[0m\r\n");
+        let output = format!(
+            "Your\x1b[1COAuth\x1b[1Ctoken:\x1b[2C\x1b[1m{first}\x1b[?25l\x1b(B\x1b[38;5;246m{second}\x1b[0m\x1b[?25h\x1b[1CStore\x1b[1Cit.\r\n"
+        );
         assert_eq!(outcome(&[output.as_bytes()]).unwrap(), TOKEN);
     }
 
     #[test]
-    fn a_token_at_the_end_of_the_output_is_found() {
-        assert_eq!(outcome(&[TOKEN.as_bytes()]).unwrap(), TOKEN);
-        let two = format!("{TOKEN}\n{TOKEN}2");
+    fn a_token_drawn_on_the_alternate_screen_is_found_after_it_closes() {
+        let output = format!("\x1b[?1049h\x1b[H\x1b[2J{TOKEN}\r\n\x1b[?1049l");
+        assert_eq!(outcome(&[output.as_bytes()]).unwrap(), TOKEN);
+    }
+
+    #[test]
+    fn a_token_that_runs_into_the_end_of_the_output_is_refused() {
+        let styled = format!("token:\r\n\x1b[1m{TOKEN}\x1b[0m\x1b[?25h");
+        for output in [&TOKEN[..18], TOKEN, styled.as_str()] {
+            assert!(
+                matches!(
+                    outcome(&[output.as_bytes()]),
+                    Err(ClaudeLoginError::UnfinishedToken)
+                ),
+                "{output:?}"
+            );
+        }
+        let redrawn = format!("{TOKEN}\r\n{TOKEN}");
         assert!(matches!(
-            outcome(&[two.as_bytes()]),
-            Err(ClaudeLoginError::SeveralTokens)
+            outcome(&[redrawn.as_bytes()]),
+            Err(ClaudeLoginError::UnfinishedToken)
         ));
     }
 
     #[test]
     fn a_token_glued_to_other_characters_is_refused_whole() {
         for output in [
-            format!("{TOKEN}\u{2026}\n"),
-            format!("{}\u{2026}{}\n", &TOKEN[..18], &TOKEN[18..]),
-            format!("token:{TOKEN}\n"),
-            format!("{TOKEN}\x07\n"),
+            format!("{TOKEN}\u{2026}\r\n"),
+            format!("{}\u{2026}{}\r\n", &TOKEN[..18], &TOKEN[18..]),
+            format!("token:{TOKEN}\r\n"),
         ] {
             assert!(
                 matches!(
@@ -673,14 +744,14 @@ mod tests {
     #[test]
     fn a_cursor_move_ends_a_word() {
         let output = format!("{TOKEN}\x1b[1C{ADDRESS}\x1b[2;1H");
-        let (scanner, shown) = scan(&[output.as_bytes()]);
+        let (screen, shown) = read(&[output.as_bytes()]);
         assert_eq!(shown, [ADDRESS]);
-        assert!(matches!(scanner.tokens, Tokens::One(_)));
+        assert!(matches!(screen.tokens, Tokens::One(_)));
     }
 
     #[test]
     fn two_different_tokens_are_refused() {
-        let output = format!("{TOKEN}\n{TOKEN}2\n");
+        let output = format!("{TOKEN}\r\n{TOKEN}2\r\n");
         assert!(matches!(
             outcome(&[output.as_bytes()]),
             Err(ClaudeLoginError::SeveralTokens)
@@ -690,18 +761,24 @@ mod tests {
     #[test]
     fn output_without_a_token_is_refused() {
         assert!(matches!(
-            outcome(&[b"sk-ant-api03-other-form\n token: \x1b[1msk-ant-oat01"]),
+            outcome(&[b"sk-ant-api03-other-form\r\n token: \x1b[1msk-ant-oat01"]),
             Err(ClaudeLoginError::NoToken)
         ));
     }
 
     #[test]
     fn a_token_the_broker_would_refuse_as_too_large_is_refused() {
-        let token = format!("{TOKEN}{}", "a".repeat(MAX_TOKEN_BYTES));
+        let token = format!("{TOKEN}{}\r\n", "a".repeat(MAX_TOKEN_BYTES));
         assert!(matches!(
             outcome(&[token.as_bytes()]),
             Err(ClaudeLoginError::TokenTooLarge)
         ));
+    }
+
+    #[test]
+    fn a_token_scrolled_off_the_screen_in_one_read_is_still_found() {
+        let output = format!("{TOKEN}\r\n{}", "line\r\n".repeat(200));
+        assert_eq!(outcome(&[output.as_bytes()]).unwrap(), TOKEN);
     }
 
     #[test]

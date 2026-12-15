@@ -382,6 +382,7 @@ const STAND_IN_ADDRESS: &str =
     "https://claude.ai/oauth/authorize?code=true&client_id=made-up&state=made-up";
 const STAND_IN_TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
 const CODE_PROMPT: &str = "If the browser shows a code, paste it here and press Enter.";
+const TTY_MARKER: &str = "made-up-marker-written-to-dev-tty";
 
 const STAND_IN_CLAUDE: &str = r#"#!/bin/sh
 umask 077
@@ -398,9 +399,12 @@ printf '%s' "$code" > "$RECORD/code"
 echo "Your OAuth token (valid for 1 year):"
 case "$MODE" in
   none) echo "sk-ant-api03-some-other-form" ;;
-  two) echo "$TOKEN"; printf '%s' "${TOKEN}2"; exit 0 ;;
+  two) echo "$TOKEN"; echo "${TOKEN}2" ;;
   last) printf '%s' "$TOKEN"; exit 0 ;;
+  partial) printf '%.18s' "$TOKEN"; exit 0 ;;
   styled) printf '%.18s\033[1m%s\033[0m\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
+  drawn) printf '\033[2CYour\033[1COAuth\033[1Ctoken:\033[1C\033[1m%.18s\033[?25l\033(B\033[38;5;246m%s\033[0m\033[?25h\033[1C(valid\033[1Cfor\033[1Ca\033[1Cyear)\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
+  tty) printf '%s\n' "$MARKER" > /dev/tty && echo yes > "$RECORD/tty"; echo "$TOKEN" ;;
   glued) printf '%.18s\342\200\246%s\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
   help) echo "Help: https://docs.example.test/help?t=$TOKEN"; echo "$TOKEN" ;;
   *) printf '\033[1m%s\033[0m\n' "$TOKEN" ;;
@@ -473,6 +477,7 @@ impl StandIn {
             .env("MODE", mode)
             .env("ADDRESS", STAND_IN_ADDRESS)
             .env("TOKEN", STAND_IN_TOKEN)
+            .env("MARKER", TTY_MARKER)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -548,8 +553,9 @@ fn assert_written(stand_in: &StandIn, output: &Output, context: &str) {
 
 #[test]
 fn claude_login_writes_the_token_privately_and_shows_only_the_address() {
-    // `last` ends the output on the token with no newline; `styled` recolours it mid-word.
-    for mode in ["ok", "last", "styled"] {
+    // `styled` recolours the token mid-word; `drawn` also splits it with a cursor-hide and a
+    // charset switch and draws the spaces around it as cursor moves.
+    for mode in ["ok", "styled", "drawn"] {
         let stand_in = StandIn::new();
 
         let output = stand_in.login(mode);
@@ -581,6 +587,8 @@ fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
         ("fail", "exit status: 3"),
         ("none", "no token found"),
         ("two", "more than one token"),
+        ("last", "runs into the end of its output"),
+        ("partial", "runs into the end of its output"),
         ("glued", "not one printable ASCII word"),
         ("help", "not one printable ASCII word"),
     ] {
@@ -711,4 +719,60 @@ fn claude_login_without_claude_on_path_writes_nothing() {
     let left = |path: &std::path::Path| std::fs::read_dir(path).expect("directory").count();
     assert_eq!(left(&stand_in.token_file().with_file_name("")), 0);
     assert_eq!(left(&empty), 0, "the private CLAUDE_CONFIG_DIR is removed");
+}
+
+#[test]
+fn claude_login_keeps_what_claude_writes_to_dev_tty_off_the_operators_terminal() {
+    use std::io::{Read as _, Write as _};
+    let stand_in = StandIn::new();
+    let (mut operator, terminal) = pty_process::blocking::open().expect("operator terminal");
+    operator
+        .resize(pty_process::Size::new(24, 200))
+        .expect("operator terminal size");
+    let command = stand_in.command("tty", &stand_in.token_file());
+    let mut child = pty_process::blocking::Command::from(command)
+        .spawn(terminal)
+        .expect("CLI process starts on the operator terminal");
+    operator
+        .write_all(b"made-up-code\r")
+        .expect("type the code");
+
+    let mut seen = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let mut fds = [rustix::event::PollFd::new(
+            &operator,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = rustix::event::Timespec {
+            tv_sec: 30,
+            tv_nsec: 0,
+        };
+        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll operator terminal");
+        assert!(
+            ready > 0,
+            "no output for 30s: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        match operator.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => seen.extend_from_slice(&buffer[..read]),
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {
+                break;
+            }
+            Err(error) => panic!("read operator terminal: {error}"),
+        }
+    }
+    let status = child.wait().expect("CLI process finishes");
+
+    let seen = String::from_utf8_lossy(&seen);
+    assert!(status.success(), "{seen}");
+    assert_eq!(stand_in.recorded("tty").as_deref(), Some("yes\n"), "{seen}");
+    assert!(seen.contains(STAND_IN_ADDRESS), "{seen}");
+    assert!(!seen.contains(TTY_MARKER), "{seen}");
+    assert!(!seen.contains("sk-ant-"), "{seen}");
+    assert_eq!(
+        std::fs::read_to_string(stand_in.token_file()).expect("token file"),
+        STAND_IN_TOKEN
+    );
 }
