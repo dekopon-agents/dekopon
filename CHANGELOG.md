@@ -7,6 +7,28 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.124.0] - 2026-12-15
+
+### Added
+
+- A failed message's `gateway.message` span carries `error.type`, the failure class or the reason the reply could not be delivered.
+- A `checkWebhook` transport runs one ordinary turn per HMAC-signed `POST /webhooks/check` under a configured subject and answers in the same response whether it finished (`answered`) or why not (`failed` with its `error.type`, `timeout` after `limitMs`, or `busy`), without returning the reply text.
+
+### Changed
+
+- Trace spans are marked as errors only when something broke: policy refusals, configured limits and a tool's own exit code no longer mark `broker.execute`, while unanswered, abandoned and 5xx web requests now mark `http.request`.
+- `model.complete` spans carry `conversation.container` and `conversation.thread`, including for children started with `dekopon agent spawn`, so one filter selects one chat thread's model calls; `prompt.model_turn` no longer repeats the `usage.*` token counts, which stay on `model.complete`.
+
+### Fixed
+
+- A provider whose stdin, or a child script's output, fails mid-read now has its call stopped with an error naming that stream, instead of reading the failure as end of input and acting on a truncated stream.
+
+## [dekopon-chart-0.99.13] - 2026-12-15
+
+### Changed
+
+- Chart 0.99.13 targets core v0.124.0 and renders the `v0.124.0` image tag.
+
 ## [0.123.0] - 2026-12-15
 
 ### Added
