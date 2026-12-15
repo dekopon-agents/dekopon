@@ -349,6 +349,13 @@ fn a_local_chat_cannot_anchor_a_wake() {
     assert!(Anchor::from_inbound(&message("later"), &journal_route()).is_none());
 }
 
+#[test]
+fn a_check_turn_cannot_anchor_a_wake() {
+    let mut check = message("later");
+    check.reply = ReplyTarget::Check;
+    assert!(Anchor::from_inbound(&check, &journal_route()).is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
     use dekopon_agent::wake::{WakeRegistrar, WakeRequest};

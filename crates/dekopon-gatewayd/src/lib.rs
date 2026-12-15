@@ -1618,7 +1618,7 @@ fn build_transport(
             transport::read_credential(secret_env)?,
             subject.clone(),
             Duration::from_millis(u64::from(*limit_ms)),
-        )),
+        )?),
         TransportConfig::SlackSocketMode {
             name,
             app_token_env,

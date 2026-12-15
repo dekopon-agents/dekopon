@@ -146,6 +146,7 @@ struct StateData {
     secret: Arc<Redacted<Vec<u8>>>,
     subject: AttestedSubject,
     limit: Duration,
+    boot_nonce: Arc<str>,
     sender: mpsc::Sender<TransportEvent>,
     running: Arc<Semaphore>,
     sequence: Arc<AtomicU64>,
@@ -210,7 +211,9 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     };
     let (answer, ended) = oneshot::channel();
     let sequence = state.sequence.fetch_add(1, Ordering::Relaxed);
-    let message_id = format!("check-{}-{sequence}", check.timestamp);
+    // The broker accepts a `Local` delivery as `<32 hex nonce>-<connection>-<sequence>`, both
+    // numbers positive. Each check is its own exchange, so it is one connection's first message.
+    let message_id = format!("{}-{sequence}-1", state.boot_nonce);
     received.record("message.id", message_id.as_str());
     let conversation = conversation();
     record_conversation(received, &conversation);
@@ -239,15 +242,30 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         folded: Vec::new(),
         tracking: crate::message_status::Tracking::watched(TurnWatch { answer, held }),
     })));
-    let answer = match tokio::time::timeout(state.limit, ended).await {
-        Ok(Ok(end)) => Answer::Ended(end),
-        Ok(Err(_dropped)) => Answer::Dropped,
-        Err(_elapsed) => {
-            stop(state);
-            Answer::Limit
+    // The turn is stopped if this request is answered at the limit, and also if its connection
+    // goes away first (the client left, or the listener's deadline cut it).
+    let mut unanswered = StopUnanswered(Some(state));
+    match tokio::time::timeout(state.limit, ended).await {
+        Ok(Ok(end)) => {
+            unanswered.0 = None;
+            Answer::Ended(end).response()
         }
-    };
-    answer.response()
+        Ok(Err(_dropped)) => {
+            unanswered.0 = None;
+            Answer::Dropped.response()
+        }
+        Err(_elapsed) => Answer::Limit.response(),
+    }
+}
+
+struct StopUnanswered<'a>(Option<&'a StateData>);
+
+impl Drop for StopUnanswered<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            stop(state);
+        }
+    }
 }
 
 fn busy(state: &StateData, reason: &'static str) -> Response {
@@ -309,9 +327,12 @@ impl CheckTransport {
         secret: String,
         subject: AttestedSubject,
         limit: Duration,
-    ) -> Self {
+    ) -> Result<Self, TransportError> {
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|source| TransportError::Io(std::io::Error::other(source)))?;
         let (sender, receiver) = mpsc::channel(QUEUE);
-        Self {
+        Ok(Self {
             name: name.clone(),
             bind,
             state: StateData {
@@ -319,6 +340,11 @@ impl CheckTransport {
                 secret: Arc::new(Redacted::new(secret.into_bytes())),
                 subject,
                 limit,
+                boot_nonce: nonce
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+                    .into(),
                 sender,
                 running: Arc::new(Semaphore::new(1)),
                 sequence: Arc::new(AtomicU64::new(1)),
@@ -326,7 +352,7 @@ impl CheckTransport {
             },
             receiver,
             server: tokio::task::JoinSet::new(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -424,7 +450,8 @@ mod tests {
             "secret".into(),
             AttestedSubject::one(subject).unwrap(),
             Duration::from_secs(300),
-        );
+        )
+        .unwrap();
         transport.connect().await.unwrap();
         let timestamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)

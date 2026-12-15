@@ -76,7 +76,8 @@ impl Check {
             String::from_utf8(SECRET.to_vec()).unwrap(),
             dekopon_core::AttestedSubject::one(subject()).unwrap(),
             limit,
-        );
+        )
+        .unwrap();
         let events = transport.events_for_test();
         let drivers = BTreeMap::from([("check".to_owned(), transport.driver())]);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -117,7 +118,7 @@ impl Check {
 #[tokio::test]
 async fn a_signed_check_answers_finished_once_the_model_replies() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
     let models = ModelScript::new([answer("Here.")]);
     let check = Check::start(
         directory,
@@ -143,6 +144,21 @@ async fn a_signed_check_answers_finished_once_the_model_replies() {
     assert!(capture.records().iter().any(|record| matches!(record,
         dekopon_test_support::Record::Span { name: "gateway.message", .. }
         if record.field("outcome") == Some("answered"))));
+    let request = observed.recv().await.expect("the turn opened a broker leg");
+    let BrokerRequest::Capabilities {
+        attestation: Some(claim),
+        ..
+    } = request.request
+    else {
+        panic!("a check turn opens a chat-scoped attested leg: {request:?}");
+    };
+    assert_eq!(claim.subjects.name().canonical(), SUBJECT);
+    let scope = claim.scope.expect("chat scope");
+    let delivery = scope.delivery.as_ref().expect("a delivery identity");
+    assert!(
+        delivery.is_canonical_for(&scope),
+        "the real broker accepts the check's delivery: {delivery:?}"
+    );
     check.shutdown().await;
 }
 
@@ -176,7 +192,11 @@ async fn a_check_turn_that_calls_a_tool_finishes_after_the_tool_ran() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![probe_listing(), upper_proposal("hi")],
+        vec![
+            probe_listing(),
+            upper_proposal("hi"),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
     )
     .await;
     let models = ModelScript::new([script_call("probe upper --text hi"), answer("HI")]);
@@ -200,6 +220,14 @@ async fn a_check_turn_that_calls_a_tool_finishes_after_the_tool_ran() {
     }
     assert_eq!(ran, ["probe"], "the stand-in tool ran once");
     assert_eq!(models.requests(), 2);
+    assert!(
+        models
+            .prompt(1)
+            .iter()
+            .any(|(role, text)| *role == "tool" && text == "[exit code: 0]"),
+        "the invocation's result reached the model: {:?}",
+        models.prompt(1)
+    );
     check.shutdown().await;
 }
 
@@ -286,6 +314,33 @@ async fn a_check_past_its_limit_answers_timeout_and_stops_the_turn() {
     })
     .await
     .expect("the limit stops the running turn");
+    check.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_whose_caller_leaves_stops_the_turn() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let models = InterruptibleModel::new([]);
+    let check = Check::start(
+        directory,
+        broker,
+        Arc::new(Arc::clone(&models)),
+        Duration::from_secs(300),
+    )
+    .await;
+
+    let waiting = tokio::spawn(check.transport.request_for_test(signed(&body(now()))));
+    models.wait_until_entered().await;
+    waiting.abort();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while models.interrupted.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a caller that leaves stops the running turn");
     check.shutdown().await;
 }
 
