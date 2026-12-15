@@ -661,3 +661,60 @@ async fn a_zero_byte_read_traps_rather_than_reading_as_end_of_input() {
         "{source:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_stdin_fails_the_call_before_a_read_to_end_writer_writes() {
+    // A Unix socket peer that closes reads as end of input on macOS; a TCP reset is a stream
+    // socket too, and breaks the connection on every platform.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stdin_host = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stdin_peer, _) = listener.accept().unwrap();
+    rustix::net::sockopt::set_socket_linger(&stdin_peer, Some(Duration::ZERO)).unwrap();
+    stdin_peer.write_all(b"partial upload").unwrap();
+    let breaker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(stdin_peer);
+    });
+    let (stdout_host, stdout_peer) = UnixStream::pair().unwrap();
+    let capture = drain(stdout_peer);
+    let body = r"
+        i32.const 32 call $stdin
+        i32.const 36 i32.load local.set $h
+        block $done
+            loop $more
+                local.get $h i32.const 4096 i32.const 48 call $read
+                i32.const 52 i32.load i32.eqz br_if $done
+                br $more
+            end
+        end
+        call $stdout i32.const 3072 i32.const 5 i32.const 56 call $write
+        call $ok";
+    let assets = AssetInputs {
+        streams: Some(Streams {
+            stdin: Some(std::os::fd::OwnedFd::from(stdin_host)),
+            stdout: stdout_host.into(),
+        }),
+        ..AssetInputs::default()
+    };
+    let failure = run(body, 5_000, assets)
+        .await
+        .expect_err("a broken stdin is not end of input");
+    breaker.join().unwrap();
+    let BrokerHostError::Invoke { source, .. } = &*failure.error else {
+        panic!("expected a trap, got {:?}", failure.error);
+    };
+    assert!(
+        matches!(
+            source.downcast_ref::<StdioTrap>(),
+            Some(StdioTrap::StdinReadFailed { .. })
+        ),
+        "{source:?}"
+    );
+    let cause = source.root_cause().to_string();
+    assert!(
+        cause.starts_with("reading the provider's stdin failed"),
+        "{cause}"
+    );
+    assert!(!cause.contains("partial"), "{cause}");
+    assert!(capture.join().unwrap().is_empty(), "the writer never wrote");
+}

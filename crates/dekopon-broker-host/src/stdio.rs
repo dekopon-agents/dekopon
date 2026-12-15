@@ -59,6 +59,11 @@ pub enum StdioTrap {
     TooManyHandles,
     #[error("the provider asked to read zero bytes, which would read as end of input")]
     ZeroRead,
+    // A failed read is not end of input: a provider that saw one would act on a truncated stream.
+    #[error("reading the provider's stdin failed: {kind}")]
+    StdinReadFailed { kind: std::io::ErrorKind },
+    #[error("reading the child script's output failed: {kind}")]
+    ChildOutputReadFailed { kind: std::io::ErrorKind },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -277,9 +282,9 @@ impl WorkClock {
 }
 
 impl StoreState {
-    async fn read_stdin(&mut self, length: usize) -> Vec<u8> {
+    async fn read_stdin(&mut self, length: usize) -> wasmtime::Result<Vec<u8>> {
         let Some(stream) = self.stdio.stdin.as_mut() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut buffer = vec![0; length];
         let parked = self.stdio.clock.park();
@@ -292,11 +297,11 @@ impl StoreState {
                 if count == 0 {
                     self.stdio.stdin = None;
                 }
-                buffer
+                Ok(buffer)
             }
-            Err(_) => {
+            Err(error) => {
                 self.stdio.stdin = None;
-                Vec::new()
+                Err(StdioTrap::StdinReadFailed { kind: error.kind() }.into())
             }
         }
     }
@@ -314,8 +319,8 @@ impl wit::HostReader for StoreState {
         }
         let length = usize::try_from(max.min(MAX_READ_BYTES))?;
         match self.table.get(&resource)? {
-            ReaderResource::Stdin => Ok(self.read_stdin(length).await),
-            &ReaderResource::Child(generation) => Ok(self.read_child(generation, length).await),
+            ReaderResource::Stdin => self.read_stdin(length).await,
+            &ReaderResource::Child(generation) => self.read_child(generation, length).await,
         }
     }
 
@@ -364,13 +369,95 @@ impl wit::Host for StoreState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
+    use wasmtime::component::Resource;
+
     use super::{
-        MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioState, StreamTrace, WorkClock,
-        ZERO_FAILURE_STATUS_NOTE,
+        MAX_STDERR_BYTES, ReaderResource, STDERR_TRUNCATION_MARKER, StdioState, StdioTrap,
+        StreamTrace, WorkClock, ZERO_FAILURE_STATUS_NOTE, wit,
     };
+    use crate::{
+        BrokerHostLimits, BrokerHostOptions, Runtime, StoreState, clock::ClockState,
+        http::HttpState, settings::SettingsState, storage::StorageState,
+    };
+
+    pub(crate) fn store() -> wasmtime::Store<StoreState> {
+        let runtime =
+            Runtime::new(BrokerHostLimits::default(), &BrokerHostOptions::default()).unwrap();
+        let http = HttpState::describe(runtime.http_ceilings(), Duration::from_secs(5)).unwrap();
+        runtime
+            .store_for_provider(
+                "test-provider",
+                http,
+                StorageState::disabled(),
+                ClockState::invoke(None),
+                SettingsState::describe(),
+            )
+            .unwrap()
+    }
+
+    /// A host end whose peer has delivered `sent` and will reset the connection when dropped.
+    /// A Unix socket peer that closes reads as end of input on macOS, so a TCP reset stands in for
+    /// the broken connection; the readers only call `read` on it.
+    pub(crate) fn breaking_stream(sent: &[u8]) -> (tokio::net::UnixStream, std::net::TcpStream) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        rustix::net::sockopt::set_socket_linger(&peer, Some(Duration::ZERO)).unwrap();
+        peer.write_all(sent).unwrap();
+        host.set_nonblocking(true).unwrap();
+        let host = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(host));
+        (tokio::net::UnixStream::from_std(host).unwrap(), peer)
+    }
+
+    pub(crate) async fn read(
+        store: &mut wasmtime::Store<StoreState>,
+        reader: &Resource<ReaderResource>,
+    ) -> wasmtime::Result<Vec<u8>> {
+        use wit::HostReader as _;
+        let borrowed = Resource::new_borrow(reader.rep());
+        store.data_mut().read(borrowed, 4096).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_stdin_read_traps_naming_stdin_and_a_clean_close_still_ends_input() {
+        let mut store = store();
+        let (stdin, peer) = breaking_stream(b"partial upload");
+        store.data_mut().stdio.stdin = Some(stdin);
+        let reader = store.data_mut().table.push(ReaderResource::Stdin).unwrap();
+        assert_eq!(read(&mut store, &reader).await.unwrap(), b"partial upload");
+        drop(peer);
+        let error = read(&mut store, &reader)
+            .await
+            .expect_err("a broken stdin is not end of input");
+        assert!(
+            matches!(
+                error.downcast_ref::<StdioTrap>(),
+                Some(StdioTrap::StdinReadFailed {
+                    kind: std::io::ErrorKind::ConnectionReset
+                })
+            ),
+            "{error:?}"
+        );
+        // The audit record's error cause is this root cause.
+        let cause = error.root_cause().to_string();
+        assert_eq!(
+            cause,
+            "reading the provider's stdin failed: connection reset"
+        );
+
+        let (stdin, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stdin.set_nonblocking(true).unwrap();
+        std::io::Write::write_all(&mut peer, b"whole upload").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        store.data_mut().stdio.stdin = Some(tokio::net::UnixStream::from_std(stdin).unwrap());
+        assert_eq!(read(&mut store, &reader).await.unwrap(), b"whole upload");
+        assert!(read(&mut store, &reader).await.unwrap().is_empty());
+        assert!(store.data().stdio.stdin.is_none());
+    }
 
     #[test]
     fn stream_telemetry_counts_all_bytes_and_keeps_only_the_first_four_kib() {
