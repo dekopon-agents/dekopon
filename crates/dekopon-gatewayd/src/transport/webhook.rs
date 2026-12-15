@@ -51,6 +51,7 @@ pub(super) async fn listen(
     bind: std::net::SocketAddr,
     router: Router,
     name: String,
+    request_timeout: Duration,
     server: &mut tokio::task::JoinSet<()>,
 ) -> Result<(), TransportError> {
     if !server.is_empty() {
@@ -99,7 +100,7 @@ pub(super) async fn listen(
                             }
                         },
                     };
-                    let request_deadline = RequestDeadline(tokio::time::Instant::now() + WEBHOOK_REQUEST_TIMEOUT);
+                    let request_deadline = RequestDeadline(tokio::time::Instant::now() + request_timeout);
                     let connection_deadline = request_deadline.0 + Duration::from_secs(1);
                     let connection_permit = match Arc::clone(&connection_limit).try_acquire_owned() {
                         Ok(permit) => permit,
@@ -304,9 +305,15 @@ mod tests {
         let address = probe.local_addr().unwrap();
         drop(probe);
         let mut server = tokio::task::JoinSet::new();
-        listen(address, Router::new(), "github".into(), &mut server)
-            .await
-            .unwrap();
+        listen(
+            address,
+            Router::new(),
+            "github".into(),
+            WEBHOOK_REQUEST_TIMEOUT,
+            &mut server,
+        )
+        .await
+        .unwrap();
         let mut open = Vec::new();
         for _ in 0..16 {
             open.push(TcpStream::connect(address).await.unwrap());

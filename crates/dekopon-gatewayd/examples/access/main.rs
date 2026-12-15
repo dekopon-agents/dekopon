@@ -429,6 +429,11 @@ impl Case {
                     unknown.extend([Unknown::Id, Unknown::Subject]);
                 }
             }
+            TransportConfig::CheckWebhook { .. } => {
+                conversation.container = None;
+                "check".clone_into(&mut conversation.id);
+                conversation.thread = None;
+            }
             TransportConfig::DiscordGateway { .. }
             | TransportConfig::TelegramLongPoll { .. }
             | TransportConfig::Local { .. } => {}

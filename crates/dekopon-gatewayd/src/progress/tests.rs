@@ -430,6 +430,7 @@ impl ChatDriver for TestDriver {
             | ReplyTarget::Telegram { .. }
             | ReplyTarget::WhatsApp { .. }
             | ReplyTarget::GithubTrace
+            | ReplyTarget::Check
             | ReplyTarget::Local { .. } => {
                 panic!("a Slack reply goes to a Slack target: {target:?}")
             }
