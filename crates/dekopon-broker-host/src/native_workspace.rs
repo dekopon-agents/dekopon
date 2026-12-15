@@ -5,7 +5,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{CapabilityId, ProviderId};
 use dekopon_provider_sdk::provider::{NativeWorkspace, workspace as sdk};
-use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageHost, StorageLimits};
 use tokio::runtime::Handle;
 use wasmtime::component::Resource;
 
@@ -56,8 +56,7 @@ impl TestWorkspace {
             "t0123abc",
             "c0123abc",
             "c0123abc:1700000000.000100",
-            ContinuityPolicy::Relaxed,
-            Vec::new(),
+            GrantContinuity::Relaxed,
         )
         .with_workspace(
             ConversationLevel::Thread,

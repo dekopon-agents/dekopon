@@ -123,7 +123,7 @@ mod tests {
     use std::fs;
 
     use dekopon_capability::{StorageAccess, StorageInterface, StorageRetention, StorageScope};
-    use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageLimits};
+    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageLimits};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -146,8 +146,7 @@ mod tests {
             "work",
             "c123",
             "c123:123.456",
-            ContinuityPolicy::Relaxed,
-            vec![],
+            GrantContinuity::Relaxed,
         );
         drop(host.grant(request).unwrap());
         let namespaces = root.join("namespaces");

@@ -1050,7 +1050,7 @@ mod tests {
 
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
     use dekopon_storage_host::{
-        ContinuityPolicy, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
+        GrantContinuity, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
     };
 
     use super::StorageState;
@@ -1069,8 +1069,7 @@ mod tests {
             "probe-transport",
             "c0123abc",
             "c0123abc:1712345678.000100",
-            ContinuityPolicy::Relaxed,
-            b"probe-authority".to_vec(),
+            GrantContinuity::Relaxed,
         )
     }
 
@@ -1088,8 +1087,7 @@ mod tests {
             "probe-transport",
             "c0123abc",
             "c0123abc:1712345678.000100",
-            ContinuityPolicy::Relaxed,
-            b"probe-authority".to_vec(),
+            GrantContinuity::Relaxed,
         )
     }
 
@@ -1266,7 +1264,7 @@ mod workspace_tests {
     use dekopon_capability::{
         ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
     };
-    use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
+    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageHost, StorageLimits};
     use wasmtime::component::Resource;
 
     use super::{CommitHold, Settled, StorageState, Transaction, jsonl, ws};
@@ -1330,8 +1328,7 @@ mod workspace_tests {
                 "scientist-slack",
                 "c0cdh8pfhkk",
                 "unused",
-                ContinuityPolicy::Relaxed,
-                Vec::new(),
+                GrantContinuity::Relaxed,
             )
             .with_workspace(
                 ConversationLevel::Thread,

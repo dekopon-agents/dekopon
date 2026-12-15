@@ -74,8 +74,8 @@ use dekopon_policy::{
 };
 pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
-    ContinuityPolicy, Failure, MemoryContinuity, PoolCarry, PoolIsolation, QuotaRefusal,
-    RetentionPolicies, StorageEvidence, StorageFailureClass, StorageGrantPreparation,
+    ContinuityPolicy, Failure, GrantContinuity, MemoryContinuity, PoolCarry, PoolIsolation,
+    QuotaRefusal, RetentionPolicies, StorageEvidence, StorageFailureClass, StorageGrantPreparation,
     StorageGrantRequest, StorageScopeCommitment,
 };
 use serde::{Deserialize, Serialize};
@@ -2827,6 +2827,47 @@ impl Broker {
         Ok((capabilities, words, help, memory))
     }
 
+    #[must_use]
+    pub fn proposal_granted(
+        &self,
+        peer: &AuthenticatedContext,
+        grant: Option<&AttestorGrant>,
+        attestation: Option<&Attestation>,
+        capability: &CapabilityId,
+    ) -> bool {
+        let Some(claim) = attestation else {
+            return self.capability_granted(peer, capability);
+        };
+        let (context, refusal) = self.resolve_context(peer, grant, claim);
+        if let Some(refusal) = refusal {
+            report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
+            return false;
+        }
+        if self.capability_granted(&context, capability) {
+            return true;
+        }
+        [
+            CapabilityRoute::ChatMemoryRecent,
+            CapabilityRoute::ChatMemorySearch,
+        ]
+        .into_iter()
+        .any(|route| {
+            self.constraints
+                .routed(route)
+                .is_some_and(|(routed, _)| routed == capability)
+        }) && self.memory_surface(&context, &claim.agent).is_some()
+    }
+
+    fn capability_granted(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+    ) -> bool {
+        self.constraints
+            .get(capability)
+            .is_some_and(|set| self.set_authorized(context, capability, set))
+    }
+
     pub fn space_grants(
         &self,
         peer: &AuthenticatedContext,
@@ -2866,60 +2907,67 @@ impl Broker {
         mut request: InvocationRequest,
         assets: dekopon_broker_host::asset::AssetInputs,
     ) -> Result<AssetInvocationResult, BrokerError> {
-        let (context, mut refusal) = match attestation {
-            Some(claim) => self.resolve_context(peer, grant, claim),
-            None => (peer.clone(), None),
-        };
-        let chat = attestation.filter(|claim| claim.scope.is_some());
-        if chat.is_some() {
-            refusal = refusal.map(|refusal| {
-                if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
-                    refusal
-                } else {
-                    refusal.opaque()
-                }
-            });
-        }
-        if let Some(claim) = chat
-            && refusal.is_none()
-            && !claim.binds(&request.id)
-        {
-            refusal = Some(unevaluated_refusal(CHAT_REFUSAL));
-        }
-        let route = self.route(&request.capability);
-        if refusal.is_none() {
-            if let Some(claim) = chat {
-                match route {
-                    CapabilityRoute::Generic => {}
-                    // Recording is reachable only through `record_delivered_turn`, whatever a
-                    // proposal names and whatever attestation carries it.
-                    CapabilityRoute::ChatMemoryRecord => {
-                        refusal = Some(unevaluated_refusal("record-operation-required"));
-                    }
-                    CapabilityRoute::ChatMemoryRecent | CapabilityRoute::ChatMemorySearch => {
-                        if self.memory_surface(&context, &claim.agent).is_none() {
-                            refusal = Some(unevaluated_refusal("memory-unavailable"));
-                        } else if let Err(reason) = self.curate_memory_input(route, &mut request) {
-                            refusal = Some(unevaluated_refusal(reason));
+        let (context, refusal) = tracing::info_span!("broker.admit", invocation = %request.id)
+            .in_scope(|| {
+                let (context, mut refusal) = match attestation {
+                    Some(claim) => self.resolve_context(peer, grant, claim),
+                    None => (peer.clone(), None),
+                };
+                let chat = attestation.filter(|claim| claim.scope.is_some());
+                if chat.is_some() {
+                    refusal = refusal.map(|refusal| {
+                        if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
+                            refusal
+                        } else {
+                            refusal.opaque()
                         }
+                    });
+                }
+                if let Some(claim) = chat
+                    && refusal.is_none()
+                    && !claim.binds(&request.id)
+                {
+                    refusal = Some(unevaluated_refusal(CHAT_REFUSAL));
+                }
+                let route = self.route(&request.capability);
+                if refusal.is_none() {
+                    if let Some(claim) = chat {
+                        match route {
+                            CapabilityRoute::Generic => {}
+                            // Recording is reachable only through `record_delivered_turn`,
+                            // whatever a proposal names and whatever attestation carries it.
+                            CapabilityRoute::ChatMemoryRecord => {
+                                refusal = Some(unevaluated_refusal("record-operation-required"));
+                            }
+                            CapabilityRoute::ChatMemoryRecent
+                            | CapabilityRoute::ChatMemorySearch => {
+                                if self.memory_surface(&context, &claim.agent).is_none() {
+                                    refusal = Some(unevaluated_refusal("memory-unavailable"));
+                                } else if let Err(reason) =
+                                    self.curate_memory_input(route, &mut request)
+                                {
+                                    refusal = Some(unevaluated_refusal(reason));
+                                }
+                            }
+                        }
+                    } else if route.is_chat_memory() {
+                        refusal = Some(unevaluated_refusal("chat-scope-required"));
                     }
                 }
-            } else if route.is_chat_memory() {
-                refusal = Some(unevaluated_refusal("chat-scope-required"));
-            }
-        }
-        if refusal.is_none()
-            && matches!(
-                request.secret_use,
-                Some(SecretUseProposal::VmExecStdin { .. })
-            )
-            && assets
-                .streams
-                .as_ref()
-                .is_some_and(|streams| streams.stdin.is_some())
-        {
-            refusal = Some(unevaluated_refusal("secret-denied"));
-        }
+                if refusal.is_none()
+                    && matches!(
+                        request.secret_use,
+                        Some(SecretUseProposal::VmExecStdin { .. })
+                    )
+                    && assets
+                        .streams
+                        .as_ref()
+                        .is_some_and(|streams| streams.stdin.is_some())
+                {
+                    refusal = Some(unevaluated_refusal("secret-denied"));
+                }
+                (context, refusal)
+            });
         let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
         let result = self
             .invoke_inner(&context, request, refusal, assets, &mut outputs)
@@ -3535,9 +3583,8 @@ impl Broker {
                 return Err(BrokerError::MemoryUnavailable);
             }
         };
-        let memory_route = set.route.is_chat_memory();
-        let (policy, authority, memory) = if memory_route {
-            let memory = match self.chat_memory.continuity_policy() {
+        let continuity = if set.route.is_chat_memory() {
+            GrantContinuity::Memory(match self.chat_memory.continuity_policy() {
                 ContinuityPolicy::Relaxed => MemoryContinuity::Relaxed,
                 ContinuityPolicy::Paranoid => MemoryContinuity::Paranoid {
                     surface: self.memory_surface_v2(context)?,
@@ -3549,23 +3596,22 @@ impl Broker {
                         .map(|migration| migration.on_unproven)
                         .unwrap_or_default(),
                 },
-            };
-            (ContinuityPolicy::Paranoid, Vec::new(), Some(memory))
+            })
         } else {
-            let policy = match storage.scope {
-                StorageScope::PrivateConversation => ContinuityPolicy::Paranoid,
+            match storage.scope {
+                StorageScope::PrivateConversation => GrantContinuity::Paranoid {
+                    surface: self.authority_surface_v1(
+                        context,
+                        storage.interface,
+                        false,
+                        &self.current_operational()?,
+                    )?,
+                },
                 StorageScope::SharedConversation
                 | StorageScope::Agent
                 | StorageScope::Space
-                | StorageScope::Instance => ContinuityPolicy::Relaxed,
-            };
-            let authority = self.authority_surface_v1(
-                context,
-                storage.interface,
-                false,
-                &self.current_operational()?,
-            )?;
-            (policy, authority, None)
+                | StorageScope::Instance => GrantContinuity::Relaxed,
+            }
         };
         let host = self
             .registry
@@ -3584,8 +3630,7 @@ impl Broker {
             scope.transport.to_string(),
             scope.conversation.id.clone(),
             scope.conversation.key(),
-            policy,
-            authority,
+            continuity,
         )
         .with_shared_namespace(storage.namespace.clone())
         .with_workspace(
@@ -3595,10 +3640,6 @@ impl Broker {
         )
         .with_principal(context.principal().clone())
         .with_space_key(context.space_binding().map(|binding| binding.key));
-        let grant_request = match memory {
-            Some(memory) => grant_request.with_memory_continuity(memory),
-            None => grant_request,
-        };
         host.prepare_grant(grant_request)
             .map(Some)
             .map_err(|source| BrokerError::Storage { source })
@@ -4065,7 +4106,8 @@ impl Broker {
             self.identities.principal_kind(context.principal()),
             space,
         );
-        let mut storage_preparation = self.prepare_storage_grant(context, &request, &set)?;
+        let mut storage_preparation = tracing::info_span!("broker.storage_grant")
+            .in_scope(|| self.prepare_storage_grant(context, &request, &set))?;
         if let Some(preparation) = &storage_preparation {
             tracing::Span::current().record("storage.namespace", preparation.namespace());
         }
@@ -4242,51 +4284,55 @@ impl Broker {
                     as std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
             }) as dekopon_broker_host::RequestAuthorizer
         });
-        let authorized = self
-            .gate
-            .authorize(
-                proposal,
-                set.provider.clone(),
-                decision_id.clone(),
-                self.broker_principal.clone(),
-                self.policy_hex_digest().to_owned(),
-                set.constraints.clone(),
-            )
-            .map_err(|source| BrokerError::Authorization { source })?;
-        let digest = if authority.space.is_some() {
-            let material = DecisionMaterial {
-                invocation: &invocation_id,
-                trace,
-                principal: context.principal(),
-                actor: context.actor(),
-                via: context.via(),
-                attested_subject: context.attested_subject(),
-                capability: &capability,
-                secret_use: authorized.proposal().secret_use.as_ref(),
-                provider: Some(&set.provider),
-                authorized_by: &self.broker_principal,
-                policy_ids: &policy_ids,
-                policy_digest: &self.policy_digest,
-                constraints: Some(&set.constraints),
-                allowed: true,
-                reason: None,
-                space: authority.space.as_ref(),
-            };
-            let material = (&authorized, material);
-            if let Some(preparation) = storage_preparation.as_ref() {
-                let bytes = serde_json::to_vec(&material)
-                    .map_err(|source| BrokerError::DecisionEvidence { source })?;
-                preparation.evidence_commitment("policy-decision", &bytes)
-            } else {
-                decision_evidence_digest("policy-decision", &material)?
-            }
-        } else if let Some(preparation) = storage_preparation.as_ref() {
-            let bytes = serde_json::to_vec(&authorized)
-                .map_err(|source| BrokerError::DecisionEvidence { source })?;
-            preparation.evidence_commitment("authorized-invocation", &bytes)
-        } else {
-            decision_evidence_digest("authorized-invocation", &authorized)?
-        };
+        let (authorized, digest) =
+            tracing::info_span!("broker.decision_evidence").in_scope(|| {
+                let authorized = self
+                    .gate
+                    .authorize(
+                        proposal,
+                        set.provider.clone(),
+                        decision_id.clone(),
+                        self.broker_principal.clone(),
+                        self.policy_hex_digest().to_owned(),
+                        set.constraints.clone(),
+                    )
+                    .map_err(|source| BrokerError::Authorization { source })?;
+                let digest = if authority.space.is_some() {
+                    let material = DecisionMaterial {
+                        invocation: &invocation_id,
+                        trace,
+                        principal: context.principal(),
+                        actor: context.actor(),
+                        via: context.via(),
+                        attested_subject: context.attested_subject(),
+                        capability: &capability,
+                        secret_use: authorized.proposal().secret_use.as_ref(),
+                        provider: Some(&set.provider),
+                        authorized_by: &self.broker_principal,
+                        policy_ids: &policy_ids,
+                        policy_digest: &self.policy_digest,
+                        constraints: Some(&set.constraints),
+                        allowed: true,
+                        reason: None,
+                        space: authority.space.as_ref(),
+                    };
+                    let material = (&authorized, material);
+                    if let Some(preparation) = storage_preparation.as_ref() {
+                        let bytes = serde_json::to_vec(&material)
+                            .map_err(|source| BrokerError::DecisionEvidence { source })?;
+                        preparation.evidence_commitment("policy-decision", &bytes)
+                    } else {
+                        decision_evidence_digest("policy-decision", &material)?
+                    }
+                } else if let Some(preparation) = storage_preparation.as_ref() {
+                    let bytes = serde_json::to_vec(&authorized)
+                        .map_err(|source| BrokerError::DecisionEvidence { source })?;
+                    preparation.evidence_commitment("authorized-invocation", &bytes)
+                } else {
+                    decision_evidence_digest("authorized-invocation", &authorized)?
+                };
+                Ok::<_, BrokerError>((authorized, digest))
+            })?;
         let policy_evidence = Evidence {
             kind: "policy-decision".to_owned(),
             digest,
@@ -4354,7 +4400,7 @@ impl Broker {
         let storage_grant = match storage_preparation.take() {
             None => None,
             Some(preparation) => {
-                let span = tracing::Span::current();
+                let span = tracing::info_span!("broker.storage_materialize");
                 let materialized = offload(move || span.in_scope(|| preparation.materialize()))
                     .await
                     .map_err(|source| BrokerError::StorageTask {
@@ -4369,27 +4415,31 @@ impl Broker {
             }
         };
 
-        let credential = match self
-            .resolve_credential(
-                context,
-                &invocation_id,
-                &capability,
-                authorized.proposal().secret_use.as_ref(),
-                authorized.constraints().secret_use.as_ref(),
-            )
-            .await
-        {
-            Ok(credential) => {
-                self.attach_egress_push(
+        let credential = async {
+            match self
+                .resolve_credential(
+                    context,
+                    &invocation_id,
                     &capability,
-                    egress.as_ref().map(|egress| egress.profile),
-                    None,
-                    credential,
+                    authorized.proposal().secret_use.as_ref(),
+                    authorized.constraints().secret_use.as_ref(),
                 )
                 .await
+            {
+                Ok(credential) => {
+                    self.attach_egress_push(
+                        &capability,
+                        egress.as_ref().map(|egress| egress.profile),
+                        None,
+                        credential,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        };
+        }
+        .instrument(tracing::info_span!("broker.credential"))
+        .await;
         let credential = match credential {
             Ok(credential) => credential,
             Err(error) => {

@@ -12,7 +12,7 @@ use std::{
 
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_storage_host::{
-    ContinuityPolicy, StorageGrantRequest, StorageHandle, StorageHost, StorageHostError,
+    GrantContinuity, StorageGrantRequest, StorageHandle, StorageHost, StorageHostError,
     StorageLimits,
 };
 use dekopon_test_support::snapshot_tree;
@@ -71,8 +71,7 @@ fn history_writer(host: &StorageHost, invocation: &str) -> StorageHandle {
         "example-slack",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        ContinuityPolicy::Relaxed,
-        b"cut-write".to_vec(),
+        GrantContinuity::Relaxed,
     );
     host.begin(host.grant(request).expect("grant"))
         .expect("writer")
