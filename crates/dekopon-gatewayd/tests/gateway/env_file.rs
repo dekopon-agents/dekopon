@@ -201,8 +201,9 @@ fn a_refused_env_file_stops_before_serving() {
 fn helper_modes_refuse_the_env_file_before_opening_it() {
     let directory = temporary();
     let blocking = fifo(directory.path());
-    let helpers: [&[&str]; 6] = [
+    let helpers: [&[&str]; 7] = [
         &["auth", "chatgpt", "login"],
+        &["auth", "claude", "login", "--token-file", "claude"],
         &["auth", "chatgpt", "status"],
         &["auth", "chatgpt", "logout"],
         &["auth", "chatgpt", "export", "--expose-credential"],

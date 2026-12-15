@@ -13,6 +13,8 @@ use dekopon_gatewayd::cli;
 #[cfg(unix)]
 mod auth;
 #[cfg(unix)]
+mod auth_claude;
+#[cfg(unix)]
 mod auth_output;
 #[cfg(unix)]
 mod auth_render;

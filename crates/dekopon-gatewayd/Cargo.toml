@@ -46,7 +46,7 @@ libc.workspace = true
 mime = "0.3.17"
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event", "pty", "termios"] }
 rustls.workspace = true
 schemars.workspace = true
 serde.workspace = true

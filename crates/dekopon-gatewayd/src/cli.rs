@@ -146,6 +146,30 @@ pub enum AuthCommand {
         #[command(subcommand)]
         command: ChatGptAuthCommand,
     },
+    /// Store a long-lived Claude login for the broker without showing it.
+    #[command(name = "claude")]
+    Claude {
+        /// Authentication operation.
+        #[command(subcommand)]
+        command: ClaudeAuthCommand,
+    },
+}
+
+/// Claude subscription authentication operations.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ClaudeAuthCommand {
+    /// Run `claude setup-token` and write the token it prints to a private file.
+    ///
+    /// The `claude` on PATH runs in a pseudo-terminal with its own empty CLAUDE_CONFIG_DIR, which
+    /// is removed afterwards. Only the sign-in address is shown and what you type is passed on;
+    /// the token is never printed. The file is replaced only when `claude` exits cleanly having
+    /// printed exactly one `sk-ant-oat01-` token.
+    Login {
+        /// File to write the token to with mode 0600, such as a broker `secureFile` path. Its
+        /// directory must exist.
+        #[arg(long, value_name = "PATH")]
+        token_file: PathBuf,
+    },
 }
 
 /// ChatGPT/Codex subscription authentication operations.
