@@ -566,11 +566,12 @@ async fn execute_server(
     let shutdown = async move {
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
-                if result.is_err() {
-                    tracing::error!(
-                        event = "broker_signal_failed",
-                        signal = "interrupt",
-                        "broker.signal.failed"
+                if let Err(error) = result {
+                    dekopon_core::error_event!(
+                        event: "broker_signal_failed",
+                        class: "signal-handler",
+                        error: &error,
+                        signal = "interrupt"
                     );
                 }
             }

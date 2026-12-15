@@ -2148,7 +2148,7 @@ async fn a_summary_at_the_shell_thread_cap_is_refused_before_calling_the_model()
         .filter(|record| record.field("event") == Some("gateway_memory_summary_refused"))
         .collect::<Vec<_>>();
     assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].field("reason"), Some("shell-threads"));
+    assert_eq!(refused[0].field("error.type"), Some("shell-threads"));
     assert_eq!(refused[0].field("limit.maximum"), Some("1"));
     assert_eq!(refused[0].field("memory.summary.part"), Some("1"));
     drop(held);

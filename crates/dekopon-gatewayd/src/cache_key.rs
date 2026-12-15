@@ -69,11 +69,7 @@ impl CacheKeySecret {
             path,
             kind: error.kind(),
         })?;
-        tracing::warn!(
-            event = "gateway_cache_key_secret_reset",
-            reason = reset.as_str(),
-            "gateway.cache.key.secret.reset"
-        );
+        dekopon_core::warn_event!(event: "gateway_cache_key_secret_reset", class: reset.as_str());
         Ok(Self::from_bytes(bytes))
     }
 

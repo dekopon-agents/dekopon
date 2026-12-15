@@ -115,11 +115,11 @@ impl Streams {
     }
 
     fn open_failed(error: &std::io::Error) {
-        tracing::warn!(
-            event = "shell_stream_open_failed",
-            error.kind = ?error.kind(),
-            errno = error.raw_os_error(),
-            "shell.stream.open.failed"
+        dekopon_core::warn_event!(
+            event: "shell_stream_open_failed",
+            class: error.kind(),
+            error: error,
+            errno = error.raw_os_error()
         );
     }
 
@@ -271,11 +271,11 @@ pub fn render_command(streams: Streams, stdout: &str, stderr: String, status: u8
     use std::io::Write as _;
     let mut output = std::os::unix::net::UnixStream::from(streams.stdout);
     if let Err(error) = output.write_all(stdout.as_bytes()) {
-        tracing::warn!(
-            event = "shell_command_stdout_failed",
-            error.kind = ?error.kind(),
-            errno = error.raw_os_error(),
-            "shell.command_stdout.failed"
+        dekopon_core::warn_event!(
+            event: "shell_command_stdout_failed",
+            class: error.kind(),
+            error: &error,
+            errno = error.raw_os_error()
         );
         return RunResult::Returned(CapabilityCallResult::Failed {
             error: "command stdout could not be written".to_owned(),

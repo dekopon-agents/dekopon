@@ -390,7 +390,8 @@ impl InferenceResponse {
                     record_bytes(&bytes);
                     self.context.phase = FailurePhase::ReadingBody;
                     let source = source.without_url();
-                    self.context.diagnostic = secrets.sanitize(&dekopon_core::error_chain(&source));
+                    self.context.diagnostic =
+                        secrets.sanitize(&dekopon_core::error_chain(&source)).into();
                     return Err(TransportFailure::Http {
                         context: self.context,
                         source,
@@ -410,7 +411,8 @@ impl InferenceResponse {
             secrets.sanitize_truncated(&bytes)
         } else {
             secrets.sanitize(&String::from_utf8_lossy(&bytes))
-        };
+        }
+        .into();
         #[derive(serde::Deserialize)]
         struct Envelope {
             error: Detail,
@@ -427,7 +429,7 @@ impl InferenceResponse {
                 .as_ref()
                 .map(|value| value.sanitized(secrets));
             if let Some(message) = detail.error.message {
-                self.context.diagnostic = secrets.sanitize(&message);
+                self.context.diagnostic = secrets.sanitize(&message).into();
             }
         }
         Err(match self.status() {
@@ -596,6 +598,34 @@ mod tests {
     use crate::mock::{MockResponse, MockServer};
 
     #[tokio::test]
+    async fn a_logged_dropped_connection_names_each_cause_once_and_no_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let dropping = std::thread::spawn(move || drop(listener.accept()));
+        let source = reqwest::Client::new()
+            .post(format!("http://{address}/v1/responses?key=secret"))
+            .send()
+            .await
+            .unwrap_err();
+        dropping.join().unwrap();
+        let error = http_failure(FailurePhase::AwaitingHeaders, None, source);
+        let logged = dekopon_core::cause_chain(&error);
+        let InferenceError::Transport(TransportFailure::Http { source, .. }) = &error else {
+            panic!("{error:?}");
+        };
+        let mut link: Option<&(dyn std::error::Error + 'static)> = Some(source);
+        while let Some(cause) = link {
+            let text = cause.to_string();
+            assert_eq!(logged.matches(&text).count(), 1, "{text:?} in {logged:?}");
+            link = cause.source();
+        }
+        assert!(
+            !logged.contains("secret") && !logged.contains("127.0.0.1"),
+            "{logged}"
+        );
+    }
+
+    #[tokio::test]
     async fn the_shared_client_ignores_ambient_proxy_configuration() {
         let server = MockServer::start(vec![MockResponse::json(serde_json::json!({}))]);
         let http = InferenceHttp::from_builder(
@@ -740,7 +770,7 @@ mod tests {
         let opentelemetry::trace::Status::Error { description } = &span.status else {
             panic!("span status {:?}", span.status);
         };
-        assert_eq!(description.as_ref(), context.diagnostic);
+        assert_eq!(description.as_ref(), context.diagnostic.as_str());
         assert!(
             span.attributes
                 .iter()

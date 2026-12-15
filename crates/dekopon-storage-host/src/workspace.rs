@@ -42,6 +42,24 @@ pub enum Failure {
     Io,
 }
 
+impl Failure {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::NotFound => "not-found",
+            Self::AlreadyExists => "already-exists",
+            Self::InvalidPath => "invalid-path",
+            Self::NameTooLong => "name-too-long",
+            Self::NotADirectory => "not-a-directory",
+            Self::IsADirectory => "is-a-directory",
+            Self::NotEmpty => "not-empty",
+            Self::PermissionDenied => "permission-denied",
+            Self::QuotaExceeded(refusal) => refusal.limit.label(),
+            Self::Closed => "closed",
+            Self::Io => "io",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceError {
     pub path: String,
@@ -69,6 +87,8 @@ impl WorkspaceError {
         Self::new(path, failure)
     }
 }
+
+impl std::error::Error for WorkspaceError {}
 
 impl fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -307,10 +327,11 @@ impl Workspace {
                 } else {
                     None
                 };
-                tracing::warn!(
-                    event = "storage_fs_carry_pool_failed",
-                    error.kind = source.map(|source| tracing::field::debug(source.kind())),
-                    "{error}"
+                dekopon_core::warn_event!(
+                    event: "storage_fs_carry_pool_failed",
+                    class: error.class(),
+                    error: &error,
+                    error.kind = source.map(|source| tracing::field::debug(source.kind()))
                 );
                 WorkspaceError::at("/", source.map_or(Failure::Io, failure_of))
             })?;
@@ -327,13 +348,14 @@ impl Workspace {
                 storage.fs.files.skipped.present = carried.present,
                 "storage.fs.carried"
             ),
-            Err(error) => tracing::warn!(
-                event = "storage_fs_carry_stopped",
+            Err(error) => dekopon_core::warn_event!(
+                event: "storage_fs_carry_stopped",
+                class: error.failure.label(),
+                error: error,
                 storage.fs.pools = carried.pools,
                 storage.fs.files.copied = carried.files,
                 storage.fs.files.skipped.newer = carried.newer,
-                storage.fs.files.skipped.present = carried.present,
-                "{error}"
+                storage.fs.files.skipped.present = carried.present
             ),
         }
         result.map(|()| carried)
@@ -380,7 +402,12 @@ impl Workspace {
                         true
                     }
                     Err(error) => {
-                        tracing::warn!(storage.fs.check = "sweep-rename", error = %error, "storage.fs.sweep.failed");
+                        dekopon_core::warn_event!(
+                            event: "storage_fs_sweep_failed",
+                            class: error.kind(),
+                            error: &error,
+                            storage.fs.check = "sweep-rename"
+                        );
                         false
                     }
                 }
@@ -388,7 +415,12 @@ impl Workspace {
             if moved {
                 self.shared.ledger.forget_pool(&pool.ledger);
                 if let Err(error) = fs::remove_dir_all(&target) {
-                    tracing::warn!(storage.fs.check = "sweep-remove", error = %error, "storage.fs.sweep.failed");
+                    dekopon_core::warn_event!(
+                        event: "storage_fs_sweep_failed",
+                        class: error.kind(),
+                        error: &error,
+                        storage.fs.check = "sweep-remove"
+                    );
                 }
                 summary.deleted += 1;
                 tracing::info!(
@@ -422,11 +454,11 @@ impl Workspace {
                 storage.fs.max_total_bytes = self.config.max_total_bytes,
                 "storage.fs.flushed"
             ),
-            Err(error) => tracing::warn!(
-                event = "storage_fs_flush_failed",
-                storage.fs.used_bytes = used,
-                error = %error,
-                "storage.fs.flush.failed"
+            Err(error) => dekopon_core::warn_event!(
+                event: "storage_fs_flush_failed",
+                class: "flush",
+                error: &error,
+                storage.fs.used_bytes = used
             ),
         }
     }
@@ -608,7 +640,12 @@ impl Pool {
             .open(&marker)
             .and_then(|file| file.set_modified(SystemTime::now()));
         if let Err(error) = touched {
-            tracing::warn!(storage.fs.check = "last-used", error = %error, "storage.fs.touch.failed");
+            dekopon_core::warn_event!(
+                event: "storage_fs_touch_failed",
+                class: error.kind(),
+                error: &error,
+                storage.fs.check = "last-used"
+            );
         }
     }
 
@@ -621,14 +658,14 @@ impl Pool {
     fn refuse(&self, path: &WsPath, refusal: QuotaRefusal) -> WorkspaceError {
         let usage = self.usage();
         let error = WorkspaceError::new(path, Failure::QuotaExceeded(refusal));
-        tracing::warn!(
-            event = "storage_fs_refused",
-            storage.fs.limit = refusal.limit.label(),
+        dekopon_core::warn_event!(
+            event: "storage_fs_refused",
+            class: refusal.limit.label(),
+            error: &error,
             storage.fs.used_bytes = usage.used_bytes,
             storage.fs.max_bytes = usage.max_bytes,
             storage.fs.headroom_bytes = usage.headroom_bytes,
-            storage.fs.broker_headroom_bytes = usage.broker_headroom_bytes,
-            "{error}"
+            storage.fs.broker_headroom_bytes = usage.broker_headroom_bytes
         );
         error
     }
@@ -1032,7 +1069,12 @@ impl Swap {
             None => fs::remove_file(&self.dest),
         };
         if let Err(error) = undone {
-            tracing::error!(storage.fs.check = "publish-undo", error = %error, "storage.fs.publish.undo.failed");
+            dekopon_core::error_event!(
+                event: "storage_fs_publish_undo_failed",
+                class: error.kind(),
+                error: &error,
+                storage.fs.check = "publish-undo"
+            );
         }
     }
 }
@@ -1115,7 +1157,12 @@ fn remove_stage_file(path: &Path) {
     if let Err(error) = fs::remove_file(path)
         && error.kind() != io::ErrorKind::NotFound
     {
-        tracing::warn!(storage.fs.check = "stage-remove", error = %error, "storage.fs.stage.remove.failed");
+        dekopon_core::warn_event!(
+            event: "storage_fs_stage_remove_failed",
+            class: error.kind(),
+            error: &error,
+            storage.fs.check = "stage-remove"
+        );
     }
 }
 
@@ -1295,7 +1342,11 @@ impl WorkspaceSession {
         let committed = self.committed.len() as u64;
         let published = succeeded.then(|| publish_all(&self.pool, self.committed));
         if let Some(Err(error)) = &published {
-            tracing::warn!(event = "storage_fs_publish_failed", "{error}");
+            dekopon_core::warn_event!(
+                event: "storage_fs_publish_failed",
+                class: error.failure.label(),
+                error: error
+            );
         }
         let counters = [
             self.operations,

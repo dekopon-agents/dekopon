@@ -117,12 +117,12 @@ fn guard_destination(is_terminal: bool, allow_terminal: bool) -> Result<(), Auth
 }
 
 fn warn_about_the_exported_copy(path: &Path) {
-    tracing::warn!(
+    dekopon_core::warn_event!(
+        event: "chatgpt_credential_exported",
+        class: "cleartext-copy",
         credential_file = %path.display(),
-        "exported ChatGPT credential material in the clear: a live access token and a rotating refresh token"
-    );
-    tracing::warn!(
-        "the refresh token rotates, so this copy is stale the moment the live credential refreshes; seed it once into a writable directory, never overwrite a newer credential file with it, and re-export after a deliberate rotation"
+        contents = "a live access token and a rotating refresh token, in the clear",
+        remedy = "the refresh token rotates, so this copy is stale the moment the live credential refreshes; seed it once into a writable directory, never overwrite a newer credential file with it, and re-export after a deliberate rotation"
     );
 }
 

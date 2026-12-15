@@ -1125,3 +1125,72 @@ async fn a_refused_shell_command_is_written_in_full_into_the_transcript() {
         &["broker refusal code: unauthenticated", "[exit code: 1]"],
     );
 }
+
+#[tokio::test]
+async fn a_logged_console_error_carries_its_class_and_safe_cause_and_not_the_report() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let echoed = "Invalid 'input': meet me at noon";
+    let refused =
+        crate::session::SessionError::Model(dekopon_model::error::InferenceError::Provider(
+            dekopon_model::error::ProviderFailure::new(400, echoed),
+        ));
+    let died = tokio::spawn(async { std::panic::panic_any("the payload says noon".to_owned()) })
+        .await
+        .expect_err("the session task panicked");
+    let mut app = console();
+    let mut history = History::default();
+    let stop = StopFlag::default();
+    super::settle_turn(&mut app, false, Ok(Err(refused)), &mut history, &stop);
+    let screen = app
+        .last_error
+        .as_ref()
+        .expect("the report stays")
+        .to_string();
+    assert!(screen.contains("meet me at noon"), "{screen}");
+    // A one-word reply looks like a code and can still be the person's word echoed back.
+    let short =
+        crate::session::SessionError::Model(dekopon_model::error::InferenceError::Provider(
+            dekopon_model::error::ProviderFailure::new(400, "lunch"),
+        ));
+    super::settle_turn(&mut app, false, Ok(Err(short)), &mut history, &stop);
+    super::settle_turn(&mut app, false, Err(died), &mut history, &stop);
+    let screen = app
+        .last_error
+        .as_ref()
+        .expect("the report stays")
+        .to_string();
+    assert!(screen.contains("the payload says noon"), "{screen}");
+
+    let logged = capture.events_where("dekopon_tui::error", &[("event", "console_error")]);
+    let causes = logged
+        .iter()
+        .map(|record| (record.field("error.type"), record.field("error")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        causes,
+        [
+            (
+                Some("run model turn"),
+                Some("model request failed: HTTP 400: [32 bytes of remote text]")
+            ),
+            (
+                Some("run model turn"),
+                Some("model request failed: HTTP 400: [5 bytes of remote text]")
+            ),
+            (
+                Some("run model turn (the session task died)"),
+                Some("task panicked")
+            ),
+        ]
+    );
+    let text = capture.events_text();
+    for kept_off in ["noon", "lunch", "broker socket", "ville-github"] {
+        assert!(!text.contains(kept_off), "{kept_off} in {text}");
+    }
+}

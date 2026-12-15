@@ -180,15 +180,16 @@ impl ResourceLimiter for MemoryLimiter {
         if let Err(refusal) = self.charge.grow(desired) {
             if self.refusal.is_none() {
                 self.refusal = Some(refusal);
-                tracing::warn!(
-                    name: "memory.refused",
+                dekopon_core::warn_event!(
                     target: "memory",
-                    { telemetry.detail = detail(), provider = %self.report.provider,
-                      capability = self.report.capability.as_deref(),
-                      memory.request.bytes = recorded(refusal.requested),
-                      memory.budget.bytes = recorded(refusal.maximum),
-                      memory.budget.used.bytes = recorded(refusal.used) },
-                    "memory.refused"
+                    event: "memory_refused",
+                    class: "memory-budget",
+                    telemetry.detail = detail(),
+                    provider = %self.report.provider,
+                    capability = self.report.capability.as_deref(),
+                    memory.request.bytes = recorded(refusal.requested),
+                    memory.budget.bytes = recorded(refusal.maximum),
+                    memory.budget.used.bytes = recorded(refusal.used)
                 );
             }
             return Ok(false);

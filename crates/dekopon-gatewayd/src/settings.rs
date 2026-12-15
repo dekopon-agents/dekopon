@@ -287,7 +287,11 @@ impl Overrides {
         match FooterFields::deserialize(self.0.get(FOOTER)?) {
             Ok(fields) => Some(fields),
             Err(error) => {
-                tracing::warn!(event = "invalid_saved_footer", category = ?error.classify());
+                dekopon_core::warn_event!(
+                    event: "invalid_saved_footer",
+                    class: "invalid",
+                    error: &error
+                );
                 None
             }
         }

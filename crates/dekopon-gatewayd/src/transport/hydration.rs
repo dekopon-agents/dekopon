@@ -106,7 +106,11 @@ impl ImageQueue {
 fn join<T>(joined: Result<T, dekopon_core::OffloadError>) -> Result<T, TransportError> {
     joined.map_err(|error| {
         let outcome = dekopon_core::TaskOutcome::from(error);
-        tracing::error!(reason = outcome.category(), "gateway.hydration.failed");
+        dekopon_core::error_event!(
+            event: "gateway_hydration_failed",
+            class: outcome.category(),
+            error: &outcome
+        );
         TransportError::AttachmentTask { outcome }
     })
 }

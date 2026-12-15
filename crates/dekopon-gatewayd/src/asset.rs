@@ -371,10 +371,9 @@ impl Downloads {
             if let Err(error) = finished
                 && error.is_panic()
             {
-                tracing::error!(
-                    event = "gateway_asset_download_failed",
-                    failure = dekopon_core::TaskOutcome::from_join_error(error).category(),
-                    "gateway.asset.download.failed"
+                dekopon_core::error_event!(
+                    event: "gateway_asset_download_failed",
+                    class: dekopon_core::TaskOutcome::from_join_error(error).category()
                 );
             }
         }
@@ -446,10 +445,14 @@ impl AssetStore {
         let retention = Arc::clone(&self.retention);
         match offload(move || retention.lock().finish_publications()).await {
             Ok(Ok(())) => (),
-            Ok(Err(error)) => tracing::warn!(%error, "gateway.asset.reclaim.failed"),
-            Err(error) => tracing::warn!(
-                failure = dekopon_core::TaskOutcome::from(error).category(),
-                "gateway.asset.reclaim.failed"
+            Ok(Err(error)) => dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: error.category(),
+                error: &error
+            ),
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
             ),
         }
     }
@@ -2123,7 +2126,11 @@ fn summary_unreadable(error: BlobError) -> NotReadable {
         BlobError::Unauthorized => NotReadable::Revoked,
         BlobError::Unknown | BlobError::Reclaimed | BlobError::Disabled => NotReadable::NotResident,
         BlobError::TooLarge | BlobError::Capacity | BlobError::Io(_) | BlobError::LengthChanged => {
-            tracing::warn!(event = "gateway_memory_summary_refused", error = %error, "resident summary input unavailable");
+            dekopon_core::warn_event!(
+                event: "gateway_memory_summary_refused",
+                class: error.category(),
+                error: &error
+            );
             NotReadable::NotResident
         }
     }
@@ -3985,7 +3992,7 @@ pub(crate) mod retention_tests {
             !capture
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("message", "gateway.asset.reclaim.failed")]
+                    &[("event", "gateway_asset_reclaim_failed")]
                 )
                 .is_empty()
         );

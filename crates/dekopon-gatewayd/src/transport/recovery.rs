@@ -34,16 +34,17 @@ impl RecoveringTransport {
 
     async fn failed(&mut self, error: TransportError) -> Result<(), TransportError> {
         let category = error.category();
+        let cause = dekopon_core::cause_chain(&error);
         let delay = self.retry_delay(error, || {
             Duration::from_millis(jitter_below(RECONNECT_JITTER_MS))
         })?;
-        tracing::warn!(
-            event = "gateway_transport_recovering",
+        dekopon_core::warn_event!(
+            event: "gateway_transport_recovering",
+            class: category,
             transport = self.name(),
-            category,
             failure = self.failures,
             delay_ms = delay.as_millis() as u64,
-            "gateway.transport.recovering"
+            error = cause
         );
         sleep(delay).await;
         Ok(())
@@ -405,7 +406,7 @@ mod tests {
                     &[
                         ("event", "gateway_transport_down"),
                         ("transport", transport),
-                        ("category", "closed"),
+                        ("error.type", "closed"),
                         (
                             "error",
                             "chat transport recovery exhausted after 10 failures: chat socket closed",

@@ -1,3 +1,5 @@
+import json
+import re
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stdout
@@ -229,6 +231,31 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertNotIn("- Wrong.", text)
         self.assertEqual(text.count("- Next."), 1)
         self.assertTrue(text.endswith(git("show", f"{commit}:{CHANGELOG}").split("\n\n", 1)[1]))
+
+    def test_record_holds_the_commit_the_log_prints(self):
+        record = Path("record.json")
+        commit = self.preview(record=record)
+        printed = re.search(r"(?m)^Release commit for v0\.102\.0 and dekopon-chart-0\.89\.0: (\w+)$",
+                            self.output.getvalue())
+        self.assertEqual(printed[1], commit)
+        self.assertEqual(json.loads(record.read_text()), {
+            "version": "0.102.0", "chart_version": "0.89.0", "source": self.source, "commit": commit,
+        })
+        record.unlink()
+        self.assertEqual(self.preview(expect_commit=commit, record=record), commit)
+        self.assertEqual(json.loads(record.read_text())["commit"], commit)
+
+    def test_a_refusal_writes_no_record(self):
+        commit = self.preview()
+        record = Path("record.json")
+        with self.assertRaisesRegex(ValueError, "differs from preview"):
+            self.preview(expect_commit=commit[::-1], record=record)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.preview(correction=("Missing.", "Correct."), record=record)
+        git("tag", "--no-sign", "v0.102.0", commit)
+        with self.assertRaisesRegex(ValueError, "already tagged"):
+            self.preview(expect_commit=commit, record=record)
+        self.assertFalse(record.exists())
 
     def test_either_existing_tag_stops_publication_but_allows_replay(self):
         commit = self.preview()

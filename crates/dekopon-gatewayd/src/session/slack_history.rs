@@ -169,11 +169,11 @@ pub(super) async fn keep_reply(
             // The drain resets a corrupt journal; resetting it later would delete this record.
             if let (Some(corrupt), Some(journal)) =
                 (deferred.corrupt.take(), runner.journal.clone())
-                && offload(move || journal.reset(corrupt)).await.is_err()
+                && let Err(error) = offload(move || journal.reset(corrupt)).await
             {
-                tracing::warn!(
-                    event = "gateway_journal_reset_failed",
-                    "gateway.journal.reset.failed"
+                dekopon_core::warn_event!(
+                    event: "gateway_journal_reset_failed",
+                    class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
             record_message(runner, route, room, previews, Some(reply)).await;
@@ -258,25 +258,22 @@ async fn record_message(
         Ok(())
     })
     .await;
-    let reason = match result {
-        Ok(Ok(())) => return,
-        Ok(Err(Failure::Append(error))) => return error.report(),
-        Ok(Err(Failure::Recall(error))) => error.label(),
-        Ok(Err(Failure::Retention)) => "retention",
-        Err(error) => {
-            tracing::warn!(
-                event = "gateway_room_message_write_failed",
-                ?error,
-                "gateway.room.message.write.failed"
-            );
-            return;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(Failure::Append(error))) => error.report(),
+        Ok(Err(Failure::Recall(error))) => dekopon_core::warn_event!(
+            event: "gateway_room_message_write_failed",
+            class: error.label(),
+            error: &error
+        ),
+        Ok(Err(Failure::Retention)) => {
+            dekopon_core::warn_event!(event: "gateway_room_message_write_failed", class: "retention");
         }
-    };
-    tracing::warn!(
-        event = "gateway_room_message_write_failed",
-        reason,
-        "gateway.room.message.write.failed"
-    );
+        Err(error) => dekopon_core::warn_event!(
+            event: "gateway_room_message_write_failed",
+            class: dekopon_core::TaskOutcome::from(error).category()
+        ),
+    }
 }
 
 // Resolving a move's source reads Slack more than a recall does; it happens once per marker.
@@ -320,7 +317,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     .await
     {
         Ok(Ok(scan)) => scan,
-        Ok(Err(error)) => return lineage_failed(transport_reason(&error)),
+        Ok(Err(error)) => return history_failed(&error),
         Err(_elapsed) => return lineage_failed("timeout"),
     };
     if scan.capped {
@@ -362,10 +359,14 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
 }
 
 fn lineage_failed(reason: &str) {
-    tracing::warn!(
-        event = "gateway_room_lineage_failed",
-        reason,
-        "gateway.room.lineage.failed"
+    dekopon_core::warn_event!(event: "gateway_room_lineage_failed", class: reason);
+}
+
+fn history_failed(error: &TransportError) {
+    dekopon_core::warn_event!(
+        event: "gateway_room_lineage_failed",
+        class: &*transport_reason(error),
+        error: error
     );
 }
 
@@ -374,11 +375,11 @@ fn journal_failed(error: &journal::JournalError) {
         journal::JournalError::Io { kind } => Some(*kind),
         journal::JournalError::Corrupt => None,
     };
-    tracing::warn!(
-        event = "gateway_room_lineage_failed",
-        reason = error.label(),
-        error.kind = kind.map(tracing::field::debug),
-        "gateway.room.lineage.failed"
+    dekopon_core::warn_event!(
+        event: "gateway_room_lineage_failed",
+        class: error.label(),
+        error: error,
+        error.kind = kind.map(tracing::field::debug)
     );
 }
 
@@ -408,7 +409,7 @@ impl Lineage<'_> {
                 return unconfirmed(marker, &reason);
             }
             Err(error) => {
-                lineage_failed(transport_reason(&error));
+                history_failed(&error);
                 return false;
             }
         };
@@ -530,11 +531,10 @@ impl Lineage<'_> {
         match copied {
             Ok((adopted, corrupt)) => {
                 if corrupt > 0 {
-                    tracing::warn!(
-                        event = "gateway_room_lineage_records_dropped",
-                        reason = "corrupt",
-                        lineage.stems = corrupt,
-                        "gateway.room.lineage.records.dropped"
+                    dekopon_core::warn_event!(
+                        event: "gateway_room_lineage_records_dropped",
+                        class: "corrupt",
+                        lineage.stems = corrupt
                     );
                 }
                 Some(adopted)
@@ -572,7 +572,11 @@ impl Lineage<'_> {
             Err(ClientError::Remote { code, message })
                 if code == dekopon_broker_protocol::ERROR_STORAGE_QUOTA =>
             {
-                tracing::warn!(event = "gateway_room_lineage_pool_stopped", "{message}");
+                dekopon_core::warn_event!(
+                    event: "gateway_room_lineage_pool_stopped",
+                    class: "storage-quota",
+                    detail = %message
+                );
                 Some("quota")
             }
             Err(ClientError::Remote { code, message }) => {
@@ -600,20 +604,21 @@ fn unconfirmed(marker: &crate::transport::MoveMarker, reason: &str) -> bool {
 }
 
 fn pool_failed(reason: &str, detail: &str, retry: bool) -> Option<&'static str> {
-    tracing::warn!(
-        event = "gateway_room_lineage_pool_failed",
-        reason,
+    dekopon_core::warn_event!(
+        event: "gateway_room_lineage_pool_failed",
+        class: reason,
         lineage.retry = retry,
-        "{detail}"
+        detail
     );
     (!retry).then_some("failed")
 }
 
-fn transport_reason(error: &TransportError) -> &str {
+// A code Slack documents names the class; any other text Slack sent shows only its length.
+fn transport_reason(error: &TransportError) -> std::borrow::Cow<'_, str> {
     if let TransportError::Service { code } = error {
-        code
+        code.logged()
     } else {
-        error.category()
+        std::borrow::Cow::Borrowed(error.category())
     }
 }
 

@@ -210,7 +210,11 @@ fn capture(messages: &[ModelMessage], part: NonZeroU8) {
     match transcript {
         Ok(transcript) => {
             if let Err(error) = transcript.emit(&mut emit) {
-                tracing::warn!(io.kind = %error.kind(), "asset summary prompt capture incomplete");
+                dekopon_core::warn_event!(
+                    event: "gateway_asset_summary_prompt_incomplete",
+                    class: error.kind(),
+                    error: &error
+                );
             }
         }
         Err(_unserializable) => emit(1, "<unserializable>"),

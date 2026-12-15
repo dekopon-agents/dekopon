@@ -5,12 +5,19 @@ pub fn peak_rss_bytes() -> Option<u64> {
             Ok(status) => {
                 let bytes = parse_peak_rss_bytes(&status);
                 if bytes.is_none() {
-                    tracing::warn!("process peak RSS unavailable: missing or malformed VmHWM");
+                    dekopon_core::warn_event!(
+                        event: "process_peak_rss_unavailable",
+                        class: "no-vmhwm"
+                    );
                 }
                 bytes
             }
             Err(error) => {
-                tracing::warn!(%error, "process peak RSS unavailable");
+                dekopon_core::warn_event!(
+                    event: "process_peak_rss_unavailable",
+                    class: error.kind(),
+                    error: &error
+                );
                 None
             }
         }

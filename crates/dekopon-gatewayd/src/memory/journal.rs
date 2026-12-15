@@ -92,12 +92,12 @@ impl AppendError {
             JournalError::Io { kind } => Some(kind),
             JournalError::Corrupt => None,
         };
-        tracing::warn!(
-            event = "gateway_journal_append_failed",
-            reason = error.label(),
+        dekopon_core::warn_event!(
+            event: "gateway_journal_append_failed",
+            class: error.label(),
+            error: error,
             error.kind = kind.map(tracing::field::debug),
-            memory.turn.lost = lost,
-            "gateway.journal.append.failed"
+            memory.turn.lost = lost
         );
     }
 }
@@ -105,16 +105,18 @@ impl AppendError {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CorruptStem(String);
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub(crate) enum RecallFailure {
-    Io,
+    #[error("the conversation could not be recalled")]
+    Io(#[source] JournalError),
+    #[error("the conversation's journal did not parse")]
     Corrupt(CorruptStem),
 }
 
 impl RecallFailure {
     pub(crate) const fn label(&self) -> &'static str {
         match self {
-            Self::Io => "io",
+            Self::Io(_) => "io",
             Self::Corrupt(_) => "corrupt",
         }
     }
@@ -485,10 +487,10 @@ impl Journal {
             Ok(bytes) => match serde_json::from_slice::<MovedThrough>(&bytes) {
                 Ok(moved) => Ok(Some(moved.through)),
                 Err(error) => {
-                    tracing::warn!(
-                        event = "gateway_room_lineage_watermark_reset",
-                        reason = ?error.classify(),
-                        "gateway.room.lineage.watermark.reset"
+                    dekopon_core::warn_event!(
+                        event: "gateway_room_lineage_watermark_reset",
+                        class: "corrupt",
+                        error: &error
                     );
                     Ok(None)
                 }
@@ -565,7 +567,7 @@ impl Journal {
         now: SystemTime,
     ) -> Result<Recalled, RecallFailure> {
         let failed = |error: JournalError| match error {
-            JournalError::Io { .. } => RecallFailure::Io,
+            JournalError::Io { .. } => RecallFailure::Io(error),
             JournalError::Corrupt => RecallFailure::Corrupt(CorruptStem(stem.to_owned())),
         };
         let seal_ms = self
@@ -653,11 +655,7 @@ impl Journal {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         remove(&self.path(&corrupt.0));
-        tracing::warn!(
-            event = "gateway_journal_reset",
-            reason = "corrupt",
-            "gateway.journal.reset"
-        );
+        dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
     }
 
     pub fn append(
@@ -688,11 +686,10 @@ impl Journal {
         records::encode_record(&mut size, &record, arrived.clone())?;
         let agent = stem.split_once('/').map(|(agent, _)| agent);
         if agent.is_some_and(|agent| size.0 > self.agent_cap(agent)) {
-            tracing::warn!(
-                event = "gateway_memory_retention_failed",
-                reason = "agent-byte-cap",
-                encoded_bytes = size.0,
-                "gateway.memory.retention.failed"
+            dekopon_core::warn_event!(
+                event: "gateway_memory_retention_failed",
+                class: "agent-byte-cap",
+                encoded_bytes = size.0
             );
             return Ok(None);
         }
@@ -782,11 +779,7 @@ impl Journal {
                 }
                 Err(JournalError::Corrupt) => {
                     remove(&path);
-                    tracing::warn!(
-                        event = "gateway_journal_reset",
-                        reason = "corrupt",
-                        "gateway.journal.reset"
-                    );
+                    dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
                 }
                 Err(error) => return Err(error),
             }
@@ -796,7 +789,11 @@ impl Journal {
             self.finish_pending_assets(stem, next_asset_id)
         })();
         if let Err(error) = maintained {
-            tracing::warn!(reason = error.label(), %error, "gateway.journal.maintain.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_journal_maintain_failed",
+                class: error.label(),
+                error: &error
+            );
         }
     }
 
@@ -909,11 +906,7 @@ impl Journal {
             let path = entry?.path();
             if is_journal_file(&path) {
                 remove(&path);
-                tracing::warn!(
-                    event = "gateway_journal_reset",
-                    reason = "legacy",
-                    "gateway.journal.reset"
-                );
+                dekopon_core::warn_event!(event: "gateway_journal_reset", class: "legacy");
             }
         }
         Ok(())
@@ -974,10 +967,9 @@ impl Journal {
                                 if remove(&file_path) {
                                     reset = reset.saturating_add(1);
                                 }
-                                tracing::warn!(
-                                    event = "gateway_journal_reset",
-                                    reason = "corrupt",
-                                    "gateway.journal.reset"
+                                dekopon_core::warn_event!(
+                                    event: "gateway_journal_reset",
+                                    class: "corrupt"
                                 );
                             }
                             Err(error) => return Err(error),
@@ -998,10 +990,9 @@ impl Journal {
                         {
                             Err(JournalError::Corrupt) => {
                                 remove(&path);
-                                tracing::warn!(
-                                    event = "gateway_journal_reset",
-                                    reason = "corrupt",
-                                    "gateway.journal.reset"
+                                dekopon_core::warn_event!(
+                                    event: "gateway_journal_reset",
+                                    class: "corrupt"
                                 );
                                 None
                             }
@@ -1040,11 +1031,7 @@ fn blob_error(error: dekopon_model::asset::BlobError) -> JournalError {
 
 fn reset_file(path: &Path) -> NonZeroU64 {
     remove(path);
-    tracing::warn!(
-        event = "gateway_journal_reset",
-        reason = "corrupt",
-        "gateway.journal.reset"
-    );
+    dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
     NonZeroU64::MIN
 }
 
@@ -1052,7 +1039,11 @@ struct AssetSync<'a>(&'a Journal);
 impl Drop for AssetSync<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.0.sync_assets() {
-            tracing::warn!(reason = error.label(), %error, "gateway.asset.reclaim.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: error.label(),
+                error: &error
+            );
         }
     }
 }
@@ -1097,7 +1088,11 @@ fn remove(path: &Path) -> bool {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => {
-            tracing::warn!(event = "gateway_journal_remove_failed", kind = %error.kind(), "gateway.journal.remove.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_journal_remove_failed",
+                class: error.kind(),
+                error: &error
+            );
             false
         }
     }

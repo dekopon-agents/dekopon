@@ -487,9 +487,10 @@ impl StorageHandle {
                         None => directory.remove_file(token),
                     };
                     if let Err(error) = rollback {
-                        tracing::warn!(
-                            error = %dekopon_core::error_chain(&error),
-                            "storage.append.rollback"
+                        dekopon_core::warn_event!(
+                            event: "storage_append_rollback",
+                            class: error.class(),
+                            error: &error
                         );
                     }
                 })

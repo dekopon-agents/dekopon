@@ -2311,12 +2311,12 @@ impl ProviderStore {
     }
 }
 
-fn warn_blob_not_removed(path: &Path, error: &dyn std::error::Error) {
-    tracing::warn!(
-        event = "provider_blob_not_removed",
-        path = %path.display(),
-        error = %dekopon_core::error_chain(error),
-        "provider.blob.not_removed"
+fn warn_blob_not_removed(path: &Path, error: &(dyn std::error::Error + 'static)) {
+    dekopon_core::warn_event!(
+        event: "provider_blob_not_removed",
+        class: "remove",
+        error: error,
+        path = %path.display()
     );
 }
 

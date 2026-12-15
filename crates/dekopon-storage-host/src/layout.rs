@@ -472,10 +472,11 @@ impl Directory {
             rustix::process::geteuid().as_raw(),
             dekopon_core::FileTier::Private,
         ) {
-            tracing::warn!(
-                storage.file = %self.diagnostic_child(name).display(),
-                storage.check = error.category(),
-                "storage.file.refused"
+            dekopon_core::warn_event!(
+                event: "storage_file_refused",
+                class: error.category(),
+                error: &error,
+                storage.file = %self.diagnostic_child(name).display()
             );
             return Err(self.corrupt(name, "private-file"));
         }
@@ -580,9 +581,10 @@ impl Directory {
         if result.is_err()
             && let Err(error) = self.remove_file_if_exists(temporary)
         {
-            tracing::warn!(
-                error = %dekopon_core::error_chain(&error),
-                "storage.replace.cleanup"
+            dekopon_core::warn_event!(
+                event: "storage_replace_cleanup",
+                class: error.class(),
+                error: &error
             );
         }
         result
@@ -834,14 +836,13 @@ pub(crate) fn scan_root_usage(
                         StorageHostError::RootIo { .. } => "io",
                         _ => return Err(error),
                     };
-                    tracing::warn!(
-                        event = "storage_root_entry_ignored",
+                    dekopon_core::warn_event!(
+                        event: "storage_root_entry_ignored",
+                        class: check,
+                        error: &error,
                         category = "storage",
                         storage.namespace = %base,
-                        storage.path = %namespaces.diagnostic_child(&base).display(),
-                        storage.check = check,
-                        error = %dekopon_core::error_chain(&error),
-                        "storage.root.entry.ignored"
+                        storage.path = %namespaces.diagnostic_child(&base).display()
                     );
                 }
             }

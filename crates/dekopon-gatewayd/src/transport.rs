@@ -1002,14 +1002,16 @@ pub enum TransportError {
     #[error("chat service request failed")]
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
-    Service { code: String },
+    Service {
+        #[source]
+        code: dekopon_core::RemoteText,
+    },
     #[error("Discord REST rate limit is still active")]
     RestCooldown,
     #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
     ReplyRefused {
         status: u16,
         service_code: Option<i64>,
-        reason: Option<ReplyReason>,
     },
     #[error("chat service media is at least {size} bytes, over the {limit} byte download limit")]
     AssetTooLarge { size: u64, limit: u64 },
@@ -1060,6 +1062,10 @@ pub enum TransportError {
     Subject(#[source] dekopon_core::SubjectError),
     #[error("could not draw entropy for a message marker")]
     Entropy(#[source] getrandom::Error),
+}
+
+fn request_failed(source: reqwest::Error) -> TransportError {
+    TransportError::Request(Box::new(source.without_url()))
 }
 
 impl TransportError {
@@ -1402,10 +1408,10 @@ pub(crate) fn jitter_below(upper: u64) -> u64 {
     }
     let mut bytes = [0_u8; 8];
     if let Err(error) = getrandom::fill(&mut bytes) {
-        tracing::warn!(
-            event = "gateway_transport_jitter_unavailable",
-            error = %error,
-            "gateway.transport.jitter.unavailable"
+        dekopon_core::warn_event!(
+            event: "gateway_transport_jitter_unavailable",
+            class: "entropy",
+            error: &error
         );
         return 0;
     }
@@ -1482,50 +1488,18 @@ fn reply_body(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, Transp
     }
 }
 
-#[derive(Debug)]
-pub struct ReplyReason(String);
-
-impl ReplyReason {
-    const MAX_CHARS: usize = 256;
-}
-
-impl fmt::Display for ReplyReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-fn redact_description(description: &str, credential: &dekopon_core::Redacted<String>) -> String {
-    let text: String = description.chars().filter(|c| !c.is_control()).collect();
-    text.replace(credential.expose(), "[REDACTED]")
-}
-
-fn reply_refused(
-    status: reqwest::StatusCode,
-    service_code: Option<i64>,
-    description: Option<&str>,
-    credential: &dekopon_core::Redacted<String>,
-) -> TransportError {
-    let reason = description.map(|description| {
-        redact_description(description, credential)
-            .chars()
-            .take(ReplyReason::MAX_CHARS)
-            .collect::<String>()
-    });
-    tracing::warn!(
-        event = "gateway_reply_refused",
+fn reply_refused(status: reqwest::StatusCode, service_code: Option<i64>) -> TransportError {
+    dekopon_core::warn_event!(
+        event: "gateway_reply_refused",
+        class: "service",
         http.response.status_code = status.as_u16(),
-        service_code,
-        reason = reason.as_deref(),
-        "gateway.reply.refused"
+        service_code
     );
     TransportError::Service {
-        code: reason.filter(|text| !text.is_empty()).unwrap_or_else(|| {
-            service_code.map_or_else(
-                || format!("http-{}", status.as_u16()),
-                |code| code.to_string(),
-            )
-        }),
+        code: service_code.map_or_else(
+            || dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
+            |code| dekopon_core::RemoteText::numbered("", code),
+        ),
     }
 }
 

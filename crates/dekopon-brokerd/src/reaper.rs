@@ -95,11 +95,10 @@ impl SweepProgress {
             Ok(Err(error)) => self.record_failure(1, Some(&error)),
             Err(error) => {
                 let failure = dekopon_core::TaskOutcome::from(error);
-                tracing::error!(
-                    event = "storage_sweep_task_failed",
-                    failure = failure.category(),
-                    error = %failure,
-                    "storage.sweep.task.failed"
+                dekopon_core::error_event!(
+                    event: "storage_sweep_task_failed",
+                    class: failure.category(),
+                    error: &failure
                 );
                 return Err(BrokerdError::StorageReaper(failure));
             }
@@ -109,13 +108,12 @@ impl SweepProgress {
 
     fn record_failure(&mut self, errors: u64, error: Option<&StorageHostError>) {
         self.failures += 1;
-        let error = error.map(|error| dekopon_core::error_chain(error));
-        tracing::warn!(
-            event = "storage_sweep_failed",
+        dekopon_core::warn_event!(
+            event: "storage_sweep_failed",
+            class: error.map_or("entries", |error| error.class().label()),
             sweep.sequence = self.sequence,
             sweep.error_count = errors,
-            error = error.as_deref(),
-            "storage.sweep.failed"
+            error = error.map(|error| dekopon_core::cause_chain(error))
         );
     }
 }

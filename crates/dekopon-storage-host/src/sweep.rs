@@ -53,7 +53,12 @@ impl StorageHost {
                 Ok(false) => summary.skipped += 1,
                 Err(error) => {
                     summary.errors += 1;
-                    tracing::warn!(storage.namespace = %token, storage.check = %error.class(), error = %dekopon_core::error_chain(&error), "storage.sweep.failed");
+                    dekopon_core::warn_event!(
+                        event: "storage_sweep_failed",
+                        class: error.class(),
+                        error: &error,
+                        storage.namespace = %token
+                    );
                 }
             }
         }
@@ -158,7 +163,11 @@ fn eligible(
     now: SystemTime,
 ) -> Result<bool, StorageHostError> {
     let Some((scope, values)) = read_identity(base)? else {
-        tracing::warn!(storage.namespace = %token, reason = "no-identity", "storage.sweep.preserved");
+        dekopon_core::warn_event!(
+            event: "storage_sweep_preserved",
+            class: "no-identity",
+            storage.namespace = %token
+        );
         return Ok(false);
     };
     if crate::namespace_token(&values) != token {
@@ -183,15 +192,28 @@ fn eligible(
         _ => return Err(base.corrupt("identity", "storage-resource-identity")),
     };
     let provider = provider.parse::<ProviderId>().map_err(|error| {
-        tracing::warn!(storage.namespace = %token, error = %error, "storage.sweep.identity.invalid");
+        dekopon_core::warn_event!(
+            event: "storage_sweep_identity_invalid",
+            class: "provider-id",
+            error: &error,
+            storage.namespace = %token
+        );
         base.corrupt("identity", "storage-resource-identity")
     })?;
     let Some(policy) = policies.namespaces.get(&(provider, scope)) else {
-        tracing::warn!(storage.namespace = %token, reason = "no-policy", "storage.sweep.preserved");
+        dekopon_core::warn_event!(
+            event: "storage_sweep_preserved",
+            class: "no-policy",
+            storage.namespace = %token
+        );
         return Ok(false);
     };
     let Some(last_used) = marker_time(base)? else {
-        tracing::warn!(storage.namespace = %token, reason = "no-marker", "storage.sweep.preserved");
+        dekopon_core::warn_event!(
+            event: "storage_sweep_preserved",
+            class: "no-marker",
+            storage.namespace = %token
+        );
         return Ok(false);
     };
     let StorageRetention::IdleTtl(ttl) = policy else {

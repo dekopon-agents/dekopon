@@ -907,7 +907,7 @@ fn a_hard_linked_logical_file_fails_its_own_grant_and_not_the_broker() {
         &[("event", "storage_root_entry_ignored")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].field("storage.check"), Some("private-file"));
+    assert_eq!(events[0].field("error.type"), Some("private-file"));
     assert_eq!(
         events[0].field("storage.path"),
         Some(base.to_string_lossy().as_ref())
@@ -1645,7 +1645,7 @@ fn corrupt_namespaces_reset_once_without_losing_the_previous_generation_or_neigh
             ("storage.namespace", token.as_str()),
             ("storage.previous_generation", previous.as_str()),
             ("storage.generation", fresh.as_str()),
-            ("storage.check", expected_scope),
+            ("error.type", expected_scope),
         ] {
             assert_eq!(events[0].field(field), Some(value), "{field}: {events:?}");
         }

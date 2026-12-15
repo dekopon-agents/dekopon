@@ -92,10 +92,10 @@ impl ThreadAssetImport for ThreadAssets {
             Some(Ok(Ok(Some(asset)))) => asset,
             Some(Ok(Ok(None))) => return failure("the image is unavailable in this Slack thread"),
             Some(Ok(Err(error))) => {
-                tracing::warn!(
-                    event = "gateway_slack_attachment_lookup_failed",
-                    cause = error.category(),
-                    "gateway.slack.attachment.lookup.failed"
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_attachment_lookup_failed",
+                    class: error.category(),
+                    error: &error
                 );
                 return failure("Slack attachment lookup failed");
             }

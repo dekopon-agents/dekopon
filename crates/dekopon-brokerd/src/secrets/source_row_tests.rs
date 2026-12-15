@@ -729,7 +729,7 @@ async fn publication_must_still_be_fresh_at_signing_and_refusals_name_the_cause(
                     "dekopon_brokerd::secrets",
                     &[
                         ("event", "secret_source_resolution_failed"),
-                        ("category", category)
+                        ("error.type", category)
                     ]
                 )
                 .len(),

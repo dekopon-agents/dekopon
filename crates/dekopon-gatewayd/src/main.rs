@@ -546,17 +546,21 @@ async fn serve(
     let code = match execute(config, shell_threads).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(event = "gateway_exit", error = %error_chain(&error), "gateway.exit");
+            dekopon_core::error_event!(
+                event: "gateway_exit",
+                class: "startup-or-serve",
+                error: &error
+            );
             ExitCode::FAILURE
         }
     };
 
     match offload(move || telemetry.shutdown()).await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(
-            event = "gateway_telemetry_shutdown_failed",
-            error = %error,
-            "gateway.telemetry.shutdown.failed"
+        Ok(Err(error)) => dekopon_core::error_event!(
+            event: "gateway_telemetry_shutdown_failed",
+            class: "telemetry-shutdown",
+            error: &error
         ),
         Err(error) => eprintln!(
             "dekopon-gatewayd: telemetry flush failed: {}",
@@ -572,11 +576,12 @@ async fn execute(config: &std::path::Path, shell_threads: u32) -> Result<(), App
     let shutdown = async move {
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
-                if result.is_err() {
-                    tracing::error!(
-                        event = "gateway_signal_failed",
-                        signal = "interrupt",
-                        "gateway.signal.failed"
+                if let Err(error) = result {
+                    dekopon_core::error_event!(
+                        event: "gateway_signal_failed",
+                        class: "signal-handler",
+                        error: &error,
+                        signal = "interrupt"
                     );
                 }
             }

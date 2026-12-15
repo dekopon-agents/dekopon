@@ -307,9 +307,10 @@ pub(crate) async fn versions(lock: Option<&Path>, uid: u32) -> BTreeMap<Provider
             })
             .collect(),
         Err(error) => {
-            tracing::warn!(
-                error = %error_chain(&error),
-                "workflow refusals name every provider unversioned: the provider lock is unreadable"
+            dekopon_core::warn_event!(
+                event: "broker_workflow_provider_versions_unavailable",
+                class: "lock-unreadable",
+                error: &error
             );
             BTreeMap::new()
         }

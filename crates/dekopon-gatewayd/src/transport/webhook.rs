@@ -80,21 +80,20 @@ pub(super) async fn listen(
                                 continue;
                             }
                             AcceptFailure::Exhausted => {
-                                tracing::warn!(
-                                    event = "gateway_whatsapp_accept_failed",
-                                    transport = %name,
-                                    kind = "exhausted",
-                                    error = %error,
-                                    "gateway.whatsapp.accept.failed"
+                                dekopon_core::warn_event!(
+                                    event: "gateway_whatsapp_accept_failed",
+                                    class: "exhausted",
+                                    error: &error,
+                                    transport = %name
                                 );
                                 return;
                             }
                             AcceptFailure::Fatal => {
-                                tracing::error!(
-                                    event = "gateway_whatsapp_listener_stopped",
-                                    transport = %name,
-                                    error = %error,
-                                    "gateway.whatsapp.listener.stopped"
+                                dekopon_core::error_event!(
+                                    event: "gateway_whatsapp_listener_stopped",
+                                    class: "fatal",
+                                    error: &error,
+                                    transport = %name
                                 );
                                 return;
                             }
@@ -106,14 +105,13 @@ pub(super) async fn listen(
                         Ok(permit) => permit,
                         Err(error) => {
                             if let Some(suppressed) = refusals.admit() {
-                                tracing::warn!(
-                                    event = "gateway_webhook_connection_refused",
+                                dekopon_core::warn_event!(
+                                    event: "gateway_webhook_connection_refused",
+                                    class: "saturated",
+                                    error: &error,
                                     transport = %name,
-                                    reason = "saturated",
-                                    error = %error,
                                     limit = MAX_WEBHOOK_CONCURRENCY,
-                                    suppressed,
-                                    "gateway.webhook.connection.refused"
+                                    suppressed
                                 );
                             }
                             continue;
@@ -326,7 +324,7 @@ mod tests {
             );
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("transport"), Some("github"));
-            assert_eq!(events[0].field("reason"), Some("saturated"));
+            assert_eq!(events[0].field("error.type"), Some("saturated"));
             assert_eq!(events[0].field("limit"), Some("16"));
             assert_eq!(events[0].field("suppressed"), Some("0"));
         }

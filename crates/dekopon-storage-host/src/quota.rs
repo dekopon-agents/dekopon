@@ -103,11 +103,11 @@ impl QuotaLedger {
             .count() as u64;
         if count >= self.limits.max_namespaces {
             drop(state);
-            tracing::warn!(
-                event = "storage_namespace_slot_refused",
+            dekopon_core::warn_event!(
+                event: "storage_namespace_slot_refused",
+                class: "namespace-limit",
                 storage.namespace.count = count,
-                storage.namespace.limit = self.limits.max_namespaces,
-                "storage.namespace.slot.refused"
+                storage.namespace.limit = self.limits.max_namespaces
             );
             return Err(StorageHostError::QuotaExceeded);
         }

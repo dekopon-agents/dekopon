@@ -634,7 +634,7 @@ async fn an_ungranted_cancel_still_stops_the_turn_and_traces_the_refusal() {
     let [refusal] = refusals.as_slice() else {
         panic!("one refusal: {refusals:?}");
     };
-    assert_eq!(refusal.field("outcome"), Some("denied"));
+    assert_eq!(refusal.field("error.type"), Some("denied"));
     assert_eq!(refusal.parent(), Some("gateway.left_work.cancel"));
     assert!(refusal.field("reason").is_some(), "{refusal:?}");
     assert!(room.trace("gateway.session").is_some());
@@ -661,7 +661,7 @@ async fn a_failed_cancel_is_traced_and_the_next_stop_tries_again() {
     let [failure] = failures.as_slice() else {
         panic!("one failure: {failures:?}");
     };
-    assert_eq!(failure.field("outcome"), Some("failed"));
+    assert_eq!(failure.field("error.type"), Some("failed"));
 
     room.farm.broken.store(false, Ordering::SeqCst);
     room.stop_turn(&runner, from("a", "wait"), |farm| {

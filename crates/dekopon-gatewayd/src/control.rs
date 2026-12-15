@@ -286,11 +286,7 @@ impl Refused {
 }
 
 fn refuse(refused: Refused) -> StatusCode {
-    tracing::warn!(
-        event = "gateway_control_assertion_refused",
-        reason = refused.reason(),
-        "gateway.control.assertion.refused"
-    );
+    dekopon_core::warn_event!(event: "gateway_control_assertion_refused", class: refused.reason());
     StatusCode::UNAUTHORIZED
 }
 

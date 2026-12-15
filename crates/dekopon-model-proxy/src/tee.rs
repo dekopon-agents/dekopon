@@ -141,7 +141,12 @@ where
                         return Some(Ok(chunk));
                     }
                     Some(Err(error)) => {
-                        tracing::warn!(target: "model", event = "proxy.upstream_failed", error.kind = "stream", error = %error, "proxy.upstream_failed");
+                        dekopon_core::warn_event!(
+                            target: "model",
+                            event: "proxy_upstream_failed",
+                            class: "stream",
+                            error: &error
+                        );
                         self.settle(Outcome::Failed);
                         return Some(Err(std::io::Error::other("upstream stream failed")));
                     }
@@ -154,7 +159,11 @@ where
                 () = tokio::time::sleep_until(wake) => {
                     let now = Instant::now();
                     if now >= idle_at {
-                        tracing::warn!(target: "model", event = "proxy.upstream_failed", error.kind = "idle", "proxy.upstream_failed");
+                        dekopon_core::warn_event!(
+                            target: "model",
+                            event: "proxy_upstream_failed",
+                            class: "idle"
+                        );
                         self.settle(Outcome::Failed);
                         return Some(Err(std::io::Error::other("upstream went idle")));
                     }

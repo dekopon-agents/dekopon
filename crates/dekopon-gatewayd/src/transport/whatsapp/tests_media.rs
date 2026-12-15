@@ -633,9 +633,15 @@ async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
             .expect_err("refused");
         assert!(matches!(error, TransportError::Service { .. }));
         assert_eq!(peer.requests.lock().len(), attempts);
+        let refused =
+            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+        assert_eq!(refused.len(), 1);
+        let code = code.to_string();
+        assert_eq!(refused[0].field("service_code"), Some(code.as_str()));
         let log = capture.events_text();
-        assert!(log.contains("final refusal"), "{log}");
-        assert!(!log.contains("TOKEN_SENTINEL") && !log.contains("raw body"));
+        for withheld in ["refusal", "TOKEN_SENTINEL", "raw body"] {
+            assert!(!log.contains(withheld), "{withheld} in {log}");
+        }
         peer.finish().await;
     }
 }

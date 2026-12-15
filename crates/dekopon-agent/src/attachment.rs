@@ -473,7 +473,7 @@ impl ReplyAttachments {
                     "[gateway: chat-asset:{id} is already marked sent. It will not be attached to this reply. Do not assume earlier delivery.]\n"
                 )),
                 Err(refusal) => {
-                    tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
+                    dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
                     note.push_str(&format!(
                         "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
                     ));

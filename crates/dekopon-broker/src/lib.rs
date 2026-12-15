@@ -1491,7 +1491,11 @@ fn policy_contexts(
     let mut contexts = Vec::new();
     for event in batch.events() {
         let full = serde_json::to_value(event).map_err(|source| {
-            tracing::warn!(event="broker_policy_context_failed",error=%source,"broker.policy.context.failed");
+            dekopon_core::warn_event!(
+                event: "broker_policy_context_failed",
+                class: "encode",
+                error: &source
+            );
             GithubDenial {
                 phase: GithubDenier::Facts,
                 delivery: event.delivery.clone(),
@@ -3101,14 +3105,14 @@ impl Broker {
                 if !grant.permits(&claim.subjects) {
                     return (refused(), Some(unevaluated_refusal("attestation-denied")));
                 }
-                tracing::warn!(
-                    event = "broker_subject_split",
+                dekopon_core::warn_event!(
+                    event: "broker_subject_split",
+                    class: "split-identity",
                     subject = %claim.subjects.name(),
                     subject_id = claim.subjects.id_form().map(ToString::to_string),
                     principal = %split.name_principal,
                     id_principal = %split.id_principal,
-                    via = %peer.principal(),
-                    "broker.subject.split"
+                    via = %peer.principal()
                 );
                 return (refused(), Some(unevaluated_refusal("split-subject")));
             }
@@ -3712,15 +3716,15 @@ impl Broker {
                     if let Some(evaluation) = &refusal.evaluation {
                         authorize.record("policy.errors_present", evaluation.errors_present);
                         if evaluation.errors_present {
-                            tracing::warn!(
-                                event = "broker_policy_evaluation_error",
+                            dekopon_core::warn_event!(
+                                event: "broker_policy_evaluation_error",
+                                class: "policy-error",
                                 invocation = %request.id,
-                                policy.target = "capability",
-                                "broker.policy.evaluation.error"
+                                policy.target = "capability"
                             );
                         }
                         if let Some(cause) = &evaluation.cause {
-                            tracing::warn!(
+                            dekopon_core::warn_event!(
                                 target: "dekopon_broker::audit",
                                 {
                                     audit.event = "policy.request.refused",
@@ -3751,11 +3755,11 @@ impl Broker {
                     .as_ref()
                     .is_some_and(|evaluation| evaluation.errors_present)
                 {
-                    tracing::warn!(
-                        event = "broker_policy_evaluation_error",
+                    dekopon_core::warn_event!(
+                        event: "broker_policy_evaluation_error",
+                        class: "policy-error",
                         invocation = %request.id,
-                        policy.target = "secret",
-                        "broker.policy.evaluation.error"
+                        policy.target = "secret"
                     );
                 }
                 return self
@@ -3946,7 +3950,11 @@ impl Broker {
                 match key.sign_http(origin, &operation, &scope, window, body_sha256) {
                     Ok(token) => Some(token),
                     Err(error) => {
-                        tracing::warn!(event = "gateway_control_signing_failed", error = %error);
+                        dekopon_core::warn_event!(
+                            event: "gateway_control_signing_failed",
+                            class: "signing",
+                            error: &error
+                        );
                         None
                     }
                 }
@@ -4194,7 +4202,7 @@ impl Broker {
                 if result.errors_present
                     && let Some(opaque) = result.opaque_body
                 {
-                    tracing::warn!(
+                    dekopon_core::warn_event!(
                         target: "dekopon_broker::audit",
                         {
                             audit.event = "policy.request.body_opaque",
@@ -4388,32 +4396,31 @@ impl Broker {
             Err(error) => {
                 let (code, detail) = match error {
                     CredentialFailure::Resolution(source) => {
-                        tracing::warn!(
-                            event = "broker_secret_resolution_failed",
-                            invocation = %invocation_id,
-                            category = source.category,
-                            "broker.secret.resolution.failed"
+                        dekopon_core::warn_event!(
+                            event: "broker_secret_resolution_failed",
+                            class: source.category,
+                            error: &source,
+                            invocation = %invocation_id
                         );
                         ("secret-resolution", None)
                     }
                     CredentialFailure::Binding => ("secret-authorization", None),
                     CredentialFailure::Material(source) => {
-                        tracing::warn!(
-                            event = "broker_secret_credential_failed",
-                            invocation = %invocation_id,
-                            category = "invalid-material",
-                            cause_type = std::any::type_name_of_val(&source),
-                            "broker.secret.credential.failed"
+                        dekopon_core::warn_event!(
+                            event: "broker_secret_credential_failed",
+                            class: "invalid-material",
+                            error: &source,
+                            invocation = %invocation_id
                         );
                         ("secret-credential", None)
                     }
                     CredentialFailure::Egress(source) => {
-                        tracing::warn!(
-                            event = "broker_egress_push_failed",
+                        dekopon_core::warn_event!(
+                            event: "broker_egress_push_failed",
+                            class: source.category(),
+                            error: &source,
                             invocation = %invocation_id,
-                            category = source.category(),
-                            profile = source.profile().map(SecretDrn::as_str),
-                            "broker.egress.push.failed"
+                            profile = source.profile().map(SecretDrn::as_str)
                         );
                         (
                             source.category(),
@@ -5291,14 +5298,13 @@ fn report_inspection_refusal(
     subject: &Subject,
     agent: &AgentId,
 ) {
-    tracing::warn!(
-        event = "broker_capabilities_refused",
-        reason = refusal.reason,
+    dekopon_core::warn_event!(
+        event: "broker_capabilities_refused",
+        class: refusal.reason,
         policy_ids = ?refusal.policy_ids,
         subject = %subject,
         agent = %agent,
-        via = %peer.principal(),
-        "broker.capabilities.refused"
+        via = %peer.principal()
     );
 }
 

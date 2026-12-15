@@ -268,9 +268,9 @@ impl Body for StreamBody {
                     Ok(Ok(chunk)) => chunk,
                     Ok(Err(failure)) => return Poll::Ready(Some(Err(failure))),
                     Err(failure) => {
-                        tracing::error!(
-                            failure = dekopon_core::TaskOutcome::from(failure).category(),
-                            "http.asset.worker.failed"
+                        dekopon_core::error_event!(
+                            event: "http_asset_worker_failed",
+                            class: dekopon_core::TaskOutcome::from(failure).category()
                         );
                         return Poll::Ready(Some(Err(AssetIoError::Worker)));
                     }
@@ -887,7 +887,7 @@ impl BufferedHttpClient {
                 http_error(ErrorCode::Internal, failure.to_string())
             }
             AssetIoError::Io { kind } => {
-                tracing::error!(?kind, "http.spool.failed");
+                dekopon_core::error_event!(event: "http_spool_failed", class: kind);
                 http_error(ErrorCode::Internal, "broker asset spool I/O failed")
             }
             AssetIoError::Worker => {

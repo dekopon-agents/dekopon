@@ -558,8 +558,13 @@ async fn save_bytes(path: &Path, lock: PrivateFileLock, bytes: Vec<u8>) -> Resul
     })
     .await
     .map_err(|_source| SourceError::Internal)?;
-    saved.map_err(|_source| {
-        tracing::error!(name: "broker.credential.refresh_save_failed", target: "credential", event = "broker.credential.refresh_save_failed", "broker.credential.refresh_save_failed");
+    saved.map_err(|failure| {
+        dekopon_core::error_event!(
+            target: "credential",
+            event: "broker_credential_refresh_save_failed",
+            class: failure.source.kind(),
+            error: &failure.source
+        );
         SourceError::Io
     })
 }
@@ -667,7 +672,13 @@ pub(super) fn inspect_boot(path: &Path, uid: u32, credential: &SecretDrn) -> Rec
             RecordInspection::Missing
         }
         Err(error) => {
-            tracing::error!(event = "broker_credential_record_invalid", credential = %credential, category = error.category(), instruction = "delete the record and provide a new seed", "broker.credential.record.invalid");
+            dekopon_core::error_event!(
+                event: "broker_credential_record_invalid",
+                class: error.category(),
+                error: &error,
+                credential = %credential,
+                instruction = "delete the record and provide a new seed"
+            );
             RecordInspection::Invalid
         }
         Ok(OAuth2Record::Live { .. }) => RecordInspection::Valid,

@@ -103,9 +103,9 @@ impl AssetJobs {
         self.spawn(work)
             .await
             .map_err(|failure| {
-                tracing::error!(
-                    failure = dekopon_core::TaskOutcome::from(failure).category(),
-                    "http.asset.worker.failed"
+                dekopon_core::error_event!(
+                    event: "http_asset_worker_failed",
+                    class: dekopon_core::TaskOutcome::from(failure).category()
                 );
                 AssetIoError::Worker
             })?
