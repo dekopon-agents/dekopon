@@ -722,6 +722,17 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
     ids
 }
 
+/// The conversation a model call names on its `model.complete` span, the same parts
+/// `gateway.session` records, so one filter selects a thread's calls.
+pub(crate) fn session_conversation(conversation: &Conversation) -> SessionConversation {
+    SessionConversation {
+        kind: conversation.kind.as_str(),
+        container: conversation.container.clone(),
+        id: conversation.id.clone(),
+        thread: conversation.thread.clone(),
+    }
+}
+
 fn same_native_conversation(left: &Conversation, right: &Conversation) -> bool {
     left.container == right.container && left.id == right.id && left.thread == right.thread
 }
@@ -3449,12 +3460,7 @@ async fn session_turn(
         .with_prompt_cache_key(cache_key.clone())
         .with_session(
             route.agent.clone(),
-            SessionConversation {
-                kind: message.conversation.kind.as_str(),
-                container: message.conversation.container.clone(),
-                id: message.conversation.id.clone(),
-                thread: message.conversation.thread.clone(),
-            },
+            session_conversation(&message.conversation),
         );
 
     let liveness = route

@@ -2008,10 +2008,26 @@ fn assert_thread_counted_once(
         .iter()
         .filter(|span| span.span_context.trace_id() == call.span_context.trace_id())
         .collect::<Vec<_>>();
+    let wrappers = turn
+        .iter()
+        .filter(|span| span.name == "prompt.model_turn")
+        .collect::<Vec<_>>();
     assert!(
-        turn.iter().any(|span| span.name == "prompt.model_turn"),
+        !wrappers.is_empty(),
         "the turn's trace holds the agent's span around the call"
     );
+    for wrapper in wrappers {
+        let repeated = wrapper
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.key.as_str().starts_with("usage."))
+            .map(|attribute| attribute.key.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            repeated.is_empty(),
+            "prompt.model_turn repeats {repeated:?}"
+        );
+    }
     for (name, provider) in [
         ("usage.input_tokens", input),
         ("usage.output_tokens", output),
