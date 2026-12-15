@@ -4174,7 +4174,9 @@ impl ChatDriver for RecordingDriver {
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         match _target {
-            ReplyTarget::GithubTrace | ReplyTarget::Local { .. } => assert!(reply.footer.is_none()),
+            ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => {
+                assert!(reply.footer.is_none());
+            }
             ReplyTarget::Slack { .. }
             | ReplyTarget::Fauxlack { .. }
             | ReplyTarget::Discord { .. }
@@ -20600,6 +20602,8 @@ mod anthropic;
 #[path = "tests/attribution.rs"]
 mod attribution;
 mod bedrock;
+#[path = "tests/check_turn.rs"]
+mod check_turn;
 #[path = "tests/durable_store.rs"]
 mod durable_store;
 mod github_burst;

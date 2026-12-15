@@ -6,7 +6,10 @@ use std::{
 
 use dekopon_agent::ProgressEvent;
 use parking_lot::Mutex;
-use tokio::time::Instant;
+use tokio::{
+    sync::{OwnedSemaphorePermit, oneshot},
+    time::Instant,
+};
 
 use crate::session::MessageOutcome;
 
@@ -141,10 +144,13 @@ impl History {
         records
             .active
             .insert(key.clone(), Status::new(Stage::Waiting));
-        Tracking(Arc::new(Mutex::new(vec![Receipt {
-            history: Arc::clone(self),
-            key,
-        }])))
+        Tracking(Arc::new(Mutex::new(Watchers {
+            receipts: vec![Receipt {
+                history: Arc::clone(self),
+                key,
+            }],
+            turn: None,
+        })))
     }
 
     fn answer(&self, key: &Message) -> String {
@@ -194,29 +200,73 @@ impl Drop for Receipt {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TurnEnd {
+    pub(crate) outcome: MessageOutcome,
+    pub(crate) failure: Option<&'static str>,
+}
+
+pub(crate) struct TurnWatch {
+    pub(crate) answer: oneshot::Sender<TurnEnd>,
+    pub(crate) held: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct Watchers {
+    receipts: Vec<Receipt>,
+    turn: Option<TurnWatch>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Tracking(Arc<Mutex<Vec<Receipt>>>);
+pub(crate) struct Tracking(Arc<Mutex<Watchers>>);
 
 impl std::fmt::Debug for Tracking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Tracking")
-            .field(&self.0.lock().len())
+            .field(&self.0.lock().receipts.len())
             .finish()
     }
 }
 
 impl Tracking {
+    pub(crate) fn watched(turn: TurnWatch) -> Self {
+        Self(Arc::new(Mutex::new(Watchers {
+            receipts: Vec::new(),
+            turn: Some(turn),
+        })))
+    }
+
     pub(crate) fn absorb(&self, other: Self) {
         let incoming = std::mem::take(&mut *other.0.lock());
-        let mut receipts = self.0.lock();
-        let available = RECENT.saturating_sub(receipts.len());
-        receipts.extend(incoming.into_iter().take(available));
+        let mut watchers = self.0.lock();
+        let available = RECENT.saturating_sub(watchers.receipts.len());
+        watchers
+            .receipts
+            .extend(incoming.receipts.into_iter().take(available));
+        if watchers.turn.is_none() {
+            watchers.turn = incoming.turn;
+        }
+    }
+
+    pub(crate) fn finished(&self, end: TurnEnd) {
+        self.set(Stage::Finished(end.outcome));
+        let turn = self.0.lock().turn.take();
+        if let Some(TurnWatch { answer, held }) = turn {
+            if answer.send(end).is_err() {
+                tracing::debug!(
+                    event = "gateway_turn_watch_closed",
+                    outcome = end.outcome.label(),
+                    "gateway.turn_watch.closed"
+                );
+            }
+            drop(held);
+        }
     }
 
     pub(crate) fn set(&self, stage: Stage) {
-        let receipts = self.0.lock();
+        let watchers = self.0.lock();
         let next = Status::new(stage);
-        for receipt in receipts.iter() {
+        for receipt in watchers.receipts.iter() {
             if let Some(status) = receipt.history.records.lock().active.get_mut(&receipt.key)
                 && status.stage != stage
             {

@@ -351,7 +351,7 @@ impl Anchor {
         Some(Self {
             transport: row.transport,
             reply: match row.reply {
-                ReplyTarget::Local { .. } => return None,
+                ReplyTarget::Local { .. } | ReplyTarget::Check => return None,
                 reply @ (ReplyTarget::Slack { .. }
                 | ReplyTarget::Fauxlack { .. }
                 | ReplyTarget::Discord { .. }

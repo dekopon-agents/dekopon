@@ -17,7 +17,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_config::{Projection, ProjectionError};
 use dekopon_core::{
-    AgentId, FileHygieneError, FileTier, Subject,
+    AgentId, AttestedSubject, FileHygieneError, FileTier, Subject,
     fragments::{self, FragmentError, MergeRules},
     offload, read_trusted_file,
 };
@@ -473,12 +473,12 @@ pub enum TransportConfig {
         graph_api_version: String,
         #[serde(
             default = "default_whatsapp_debounce_ms",
-            deserialize_with = "deserialize_collection_millis"
+            deserialize_with = "deserialize_timer_millis"
         )]
         debounce_ms: u32,
         #[serde(
             default = "default_whatsapp_debounce_max_wait_ms",
-            deserialize_with = "deserialize_collection_millis"
+            deserialize_with = "deserialize_timer_millis"
         )]
         debounce_max_wait_ms: u32,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
@@ -490,6 +490,18 @@ pub enum TransportConfig {
         name: String,
         bind: SocketAddr,
         secret_env: String,
+    },
+    CheckWebhook {
+        name: String,
+        bind: SocketAddr,
+        secret_env: String,
+        #[serde(deserialize_with = "one_subject")]
+        subject: AttestedSubject,
+        #[serde(
+            default = "default_check_limit_ms",
+            deserialize_with = "deserialize_timer_millis"
+        )]
+        limit_ms: u32,
     },
     TelegramLongPoll {
         name: String,
@@ -517,7 +529,17 @@ const fn default_whatsapp_debounce_max_wait_ms() -> u32 {
     15000
 }
 
-fn deserialize_collection_millis<'de, D: serde::Deserializer<'de>>(
+const fn default_check_limit_ms() -> u32 {
+    5 * 60 * 1000
+}
+
+fn one_subject<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AttestedSubject, D::Error> {
+    AttestedSubject::one(Subject::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_timer_millis<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {
     let millis = u32::deserialize(deserializer)?;
@@ -526,7 +548,7 @@ fn deserialize_collection_millis<'de, D: serde::Deserializer<'de>>(
         .is_none()
     {
         return Err(serde::de::Error::custom(
-            "collection duration cannot be represented as a timer deadline",
+            "duration cannot be represented as a timer deadline",
         ));
     }
     Ok(millis)
@@ -541,6 +563,7 @@ impl TransportConfig {
             | Self::DiscordGateway { name, .. }
             | Self::WhatsappCloudApi { name, .. }
             | Self::GithubWebhook { name, .. }
+            | Self::CheckWebhook { name, .. }
             | Self::TelegramLongPoll { name, .. }
             | Self::Local { name, .. } => name,
         }
@@ -554,6 +577,7 @@ impl TransportConfig {
             Self::DiscordGateway { .. } => ChatTransportKind::Discord,
             Self::WhatsappCloudApi { .. } => ChatTransportKind::Whatsapp,
             Self::GithubWebhook { .. } => ChatTransportKind::Github,
+            Self::CheckWebhook { .. } => ChatTransportKind::Local,
             Self::TelegramLongPoll { .. } => ChatTransportKind::Telegram,
             Self::Local { .. } => ChatTransportKind::Local,
         }
@@ -567,6 +591,7 @@ impl TransportConfig {
             Self::DiscordGateway { .. } => "discordGateway",
             Self::WhatsappCloudApi { .. } => "whatsappCloudApi",
             Self::GithubWebhook { .. } => "githubWebhook",
+            Self::CheckWebhook { .. } => "checkWebhook",
             Self::TelegramLongPoll { .. } => "telegramLongPoll",
             Self::Local { .. } => "local",
         }
@@ -614,6 +639,13 @@ impl TransportConfig {
                 name: _,
                 bind: _,
                 secret_env,
+            }
+            | Self::CheckWebhook {
+                name: _,
+                bind: _,
+                secret_env,
+                subject: _,
+                limit_ms: _,
             } => vec![secret_env],
             Self::TelegramLongPoll {
                 name: _,
@@ -638,7 +670,7 @@ impl TransportConfig {
             | Self::TelegramLongPoll { liveness, .. }
             | Self::WhatsappCloudApi { liveness, .. }
             | Self::Local { liveness, .. } => Some(liveness),
-            Self::GithubWebhook { .. } => None,
+            Self::GithubWebhook { .. } | Self::CheckWebhook { .. } => None,
         }
     }
 
@@ -650,7 +682,10 @@ impl TransportConfig {
             Self::WhatsappCloudApi { graph_endpoint, .. } => {
                 Some((graph_endpoint, WHATSAPP_GRAPH_ENDPOINT))
             }
-            Self::Fauxlack { .. } | Self::GithubWebhook { .. } | Self::Local { .. } => None,
+            Self::Fauxlack { .. }
+            | Self::GithubWebhook { .. }
+            | Self::CheckWebhook { .. }
+            | Self::Local { .. } => None,
         }
     }
 }
@@ -2730,6 +2765,9 @@ fn resolve_with_service(
                 github_binds.push((name.clone(), *bind));
                 Some((*bind, "/webhooks/github"))
             }
+            TransportConfig::CheckWebhook { bind, .. } => {
+                Some((*bind, crate::transport::check::CALLBACK))
+            }
             TransportConfig::Fauxlack { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
@@ -2796,7 +2834,8 @@ fn resolve_with_service(
             TransportConfig::Fauxlack { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. } => {}
+            | TransportConfig::TelegramLongPoll { .. }
+            | TransportConfig::CheckWebhook { .. } => {}
         }
         if let Some((slot, production)) = transport.endpoint_mut() {
             *slot = Some(checked_endpoint(slot.take(), production, &mut problems));

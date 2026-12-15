@@ -1493,6 +1493,7 @@ fn prepare(config: &ResolvedConfig, routes: &RoutingTable) -> Result<Prepared, G
             TransportConfig::WhatsappCloudApi { bind, .. } => Some(*bind),
             TransportConfig::Fauxlack { .. }
             | TransportConfig::GithubWebhook { .. }
+            | TransportConfig::CheckWebhook { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
             | TransportConfig::TelegramLongPoll { .. }
@@ -1548,6 +1549,10 @@ pub(crate) struct Prepared {
     generation: gateway::CurrentGeneration,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one constructor arm per transport kind"
+)]
 fn build_transport(
     spec: &TransportConfig,
     config: &ResolvedConfig,
@@ -1601,6 +1606,19 @@ fn build_transport(
             generation.clone(),
             None,
         )),
+        TransportConfig::CheckWebhook {
+            name,
+            bind,
+            secret_env,
+            subject,
+            limit_ms,
+        } => Box::new(transport::check::CheckTransport::new(
+            name.clone(),
+            *bind,
+            transport::read_credential(secret_env)?,
+            subject.clone(),
+            Duration::from_millis(u64::from(*limit_ms)),
+        )?),
         TransportConfig::SlackSocketMode {
             name,
             app_token_env,

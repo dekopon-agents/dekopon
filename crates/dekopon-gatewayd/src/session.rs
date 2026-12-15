@@ -2287,7 +2287,10 @@ async fn execute(
                 answer(driver, &message, BUSY_REPLY).await;
             }
             tracing::Span::current().record("outcome", MessageOutcome::Busy.label());
-            message.tracking.set(Stage::Finished(MessageOutcome::Busy));
+            message.tracking.finished(crate::message_status::TurnEnd {
+                outcome: MessageOutcome::Busy,
+                failure: None,
+            });
             receipts.finish(MessageOutcome::Busy);
             None
         }
@@ -2331,6 +2334,7 @@ async fn run_admitted(
     message.tracking.set(Stage::Processing);
     let Ended {
         outcome,
+        failure,
         deferred,
         delivery,
     } = session(
@@ -2363,7 +2367,9 @@ async fn run_admitted(
     ))
     .await;
     let span = tracing::Span::current();
-    message.tracking.set(Stage::Finished(outcome));
+    message
+        .tracking
+        .finished(crate::message_status::TurnEnd { outcome, failure });
     span.record("outcome", outcome.label());
     if outcome.is_error() {
         span.record("otel.status_code", "error");
@@ -2376,14 +2382,25 @@ async fn run_admitted(
 
 struct Ended {
     outcome: MessageOutcome,
+    failure: Option<&'static str>,
     deferred: Deferred,
     delivery: crate::wake::DeliveryDisposition,
+}
+
+impl Ended {
+    fn failed(class: &'static str) -> Self {
+        Self {
+            failure: Some(class),
+            ..MessageOutcome::Failed.into()
+        }
+    }
 }
 
 impl From<MessageOutcome> for Ended {
     fn from(outcome: MessageOutcome) -> Self {
         Self {
             outcome,
+            failure: None,
             deferred: Deferred::default(),
             delivery: crate::wake::DeliveryDisposition::Handled,
         }
@@ -2718,7 +2735,7 @@ async fn session_turn(
                 class: "time-reference",
                 error: &error
             );
-            return MessageOutcome::Failed.into();
+            return Ended::failed("time-reference");
         }
     };
     let shared_room = slack_history::enabled(route, message);
@@ -2939,7 +2956,7 @@ async fn session_turn(
                 } else {
                     crate::wake::DeliveryDisposition::Handled
                 },
-                ..MessageOutcome::Failed.into()
+                ..Ended::failed(error.category())
             };
         }
     };
@@ -2995,7 +3012,7 @@ async fn session_turn(
                     class: "wake-delivery-authorization-task",
                     error: &error
                 );
-                return MessageOutcome::Failed.into();
+                return Ended::failed("wake-delivery-authorization-task");
             }
         }
     } else {
@@ -3236,7 +3253,7 @@ async fn session_turn(
                         class: "asset-task",
                         failure = dekopon_core::TaskOutcome::from(error).category()
                     );
-                    return MessageOutcome::Failed.into();
+                    return Ended::failed("asset-task");
                 }
             } else if room.is_some() {
                 assets.advance_asset_id(next_asset_id);
@@ -3332,7 +3349,7 @@ async fn session_turn(
                 class: "asset-task",
                 failure = dekopon_core::TaskOutcome::from(error).category()
             );
-            return MessageOutcome::Failed.into();
+            return Ended::failed("asset-task");
         }
     };
     let thread_reader = match message.transport_kind {
@@ -4272,6 +4289,7 @@ async fn session_turn(
                 } else {
                     MessageOutcome::ReplyFailed
                 },
+                failure: Some("session-task"),
                 deferred,
                 delivery: crate::wake::DeliveryDisposition::Handled,
             };
@@ -4434,13 +4452,14 @@ async fn session_turn(
         commit_turn(&mut deferred, captured, None);
         return Ended {
             outcome: MessageOutcome::Declined,
+            failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
         };
     }
 
     let text_answer = images.is_empty() && outcome.is_ok();
-    let (terminal, completed_outcome) = match &outcome {
+    let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
             let text = if !images.is_empty() {
                 bound_outbound(&outcome.answer)
@@ -4472,7 +4491,7 @@ async fn session_turn(
                 | ReplyTarget::Discord { .. }
                 | ReplyTarget::Telegram { .. }
                 | ReplyTarget::WhatsApp { .. } => sink.take_footer(),
-                ReplyTarget::GithubTrace | ReplyTarget::Local { .. } => None,
+                ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => None,
             };
             let terminal = match question {
                 Some(question) => {
@@ -4489,7 +4508,7 @@ async fn session_turn(
                 }
                 None => Terminal::Answered(reply.with_footer(footer)),
             };
-            (terminal, MessageOutcome::Answered)
+            (terminal, MessageOutcome::Answered, None)
         }
         Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal)))) => {
             tracing::info!(
@@ -4500,6 +4519,7 @@ async fn session_turn(
             (
                 Terminal::Failed(bound_outbound(&refusal.to_string())),
                 MessageOutcome::Refused,
+                None,
             )
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
@@ -4514,6 +4534,7 @@ async fn session_turn(
                     Terminal::Failed(UNREPORTED_WORK_REPLY.to_owned())
                 },
                 MessageOutcome::Failed,
+                Some("unreported-capability-work"),
             )
         }
         Err(error) => {
@@ -4585,7 +4606,7 @@ async fn session_turn(
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
-            (terminal, MessageOutcome::Failed)
+            (terminal, MessageOutcome::Failed, Some(error.category()))
         }
     };
     let leave_request = *leave_request.lock();
@@ -4786,6 +4807,7 @@ async fn session_turn(
         }
         Ended {
             outcome: completed_outcome,
+            failure,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
         }
@@ -4796,6 +4818,7 @@ async fn session_turn(
             } else {
                 MessageOutcome::ReplyFailed
             },
+            failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
         }

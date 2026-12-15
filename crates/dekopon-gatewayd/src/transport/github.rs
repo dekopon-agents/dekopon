@@ -589,7 +589,14 @@ impl ChatTransport for GithubTransport {
                 .method_not_allowed_fallback(|| async {
                     webhook::content_free(StatusCode::METHOD_NOT_ALLOWED)
                 });
-            webhook::listen(self.bind, router, self.name.clone(), &mut self.server).await?;
+            webhook::listen(
+                self.bind,
+                router,
+                self.name.clone(),
+                webhook::WEBHOOK_REQUEST_TIMEOUT,
+                &mut self.server,
+            )
+            .await?;
             self.pending_sibling_connect = self.whatsapp.is_some();
             Ok(TransportIdentity::default())
         })
@@ -983,9 +990,15 @@ pub(crate) mod tests {
             .route(CALLBACK, post(receive))
             .with_state(state);
         let mut server = tokio::task::JoinSet::new();
-        webhook::listen(address, router, "github".into(), &mut server)
-            .await
-            .expect("listen");
+        webhook::listen(
+            address,
+            router,
+            "github".into(),
+            webhook::WEBHOOK_REQUEST_TIMEOUT,
+            &mut server,
+        )
+        .await
+        .expect("listen");
         let mut socket = tokio::net::TcpStream::connect(address)
             .await
             .expect("connect");
@@ -1044,9 +1057,15 @@ pub(crate) mod tests {
             .route(CALLBACK, post(receive))
             .with_state(state);
         let mut server = tokio::task::JoinSet::new();
-        webhook::listen(address, router, "github".into(), &mut server)
-            .await
-            .expect("listen");
+        webhook::listen(
+            address,
+            router,
+            "github".into(),
+            webhook::WEBHOOK_REQUEST_TIMEOUT,
+            &mut server,
+        )
+        .await
+        .expect("listen");
         let client = reqwest::Client::builder()
             .http1_only()
             .pool_max_idle_per_host(1)
