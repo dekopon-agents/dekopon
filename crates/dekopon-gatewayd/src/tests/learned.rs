@@ -152,7 +152,7 @@ async fn a_new_dm_gets_only_its_senders_facts_and_procedure_index() {
         )
         .await;
         let requests = broker.recorded();
-        assert_eq!(requests.len(), 1 + [4, 3, 2, 0][index]);
+        assert_eq!(requests.len(), 1 + [5, 4, 3, 0][index]);
         for request in &requests[1..] {
             let BrokerRequest::Run {
                 attestation: Some(claim),
@@ -204,7 +204,8 @@ async fn a_failed_fact_lookup_still_answers_with_available_procedures() {
     let dir = temporary();
     let broker = databases(
         dir.path(),
-        "CREATE TABLE agent_skill(name TEXT, description TEXT, body TEXT);
+        "CREATE TABLE agent_fact(key TEXT);
+         CREATE TABLE agent_skill(name TEXT, description TEXT, body TEXT);
          INSERT INTO agent_skill VALUES ('weekly-release','Draft the notes','Sort fixes first');",
     );
     let models = ModelScript::new([answer("ready")]);
@@ -222,7 +223,7 @@ async fn a_failed_fact_lookup_still_answers_with_available_procedures() {
     let prompt = models.prompt(0);
     let current = &prompt.last().unwrap().1;
     assert!(current.contains("Draft the notes"));
-    assert!(!current.contains("no such table"));
+    assert!(!current.contains("no such column"));
     let records = capture.records();
     let failure = records
         .iter()
@@ -230,6 +231,57 @@ async fn a_failed_fact_lookup_still_answers_with_available_procedures() {
         .unwrap();
     assert_eq!(failure.field("skill"), Some("learned-facts"));
     assert_eq!(failure.field("exit_code"), Some("1"));
+}
+
+#[tokio::test]
+async fn a_dm_from_someone_who_taught_nothing_reads_no_notes_and_fails_no_call() {
+    let (capture, _guard) = capture_spans();
+    let dir = temporary();
+    let mut broker = databases(dir.path(), "");
+    let models = ModelScript::new([answer("ready")]);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner(endpoint(&broker), Arc::clone(&models), 4),
+        route,
+        message("hello"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["ready"]);
+    assert!(
+        models
+            .prompt(0)
+            .iter()
+            .all(|(_, text)| !text.contains("grant no authority"))
+    );
+    let sql = broker
+        .recorded()
+        .into_iter()
+        .filter_map(|request| {
+            let BrokerRequest::Run { argv, .. } = request.request else {
+                return None;
+            };
+            let [Arg::Text(sql)] = argv.as_slice() else {
+                panic!("one SQL argument")
+            };
+            Some(sql.clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sql,
+        [
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('agent_fact', 'agent_skill')"
+        ],
+        "only the table list runs, and it creates nothing"
+    );
+    assert!(
+        capture
+            .records()
+            .iter()
+            .all(|record| record.field("event") != Some("gateway_learned_lookup_failed"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,8 +337,8 @@ async fn whatsapp_refreshes_old_facts_without_changing_the_previous_request() {
     assert_eq!(driver.replies(), ["saved", "second", "third"]);
     assert_eq!(
         broker.recorded().len(),
-        7,
-        "three listings, three fact reads and one update"
+        10,
+        "three listings, three table lists, three fact reads and one update"
     );
     let bodies = vendor.bodies.lock();
     let before = bodies[1]["messages"].as_array().unwrap();
