@@ -62,8 +62,6 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vt100 = "0.18.1"
-# The version vt100 parses with, so both read every byte alike.
-vte = { version = "0.15.0", default-features = false }
 
 [dev-dependencies]
 wat = "=1.262.0"

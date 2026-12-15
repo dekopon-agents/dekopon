@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     fs::{self, Permissions},
     io::{self, PipeReader, Write as _},
     num::NonZeroU16,
@@ -79,10 +78,6 @@ pub enum ClaudeLoginError {
         "a token-like word in what `claude setup-token` printed is not one printable ASCII word; nothing was written"
     )]
     MalformedToken,
-    #[error(
-        "the token `claude setup-token` printed runs into the end of its output, so it may be cut short; nothing was written"
-    )]
-    UnfinishedToken,
     #[error("more than one token found in what `claude setup-token` printed; nothing was written")]
     SeveralTokens,
     #[error(
@@ -387,7 +382,6 @@ enum Tokens {
     One(Redacted<String>),
     Oversized,
     Malformed,
-    Unfinished,
     Several,
 }
 
@@ -395,14 +389,12 @@ enum Candidate {
     Token(Redacted<String>),
     Oversized,
     Malformed,
-    Unfinished,
 }
 
 impl Tokens {
     fn add(self, candidate: Candidate) -> Self {
         match (self, candidate) {
             (Self::Malformed, _) | (_, Candidate::Malformed) => Self::Malformed,
-            (Self::Unfinished, _) | (_, Candidate::Unfinished) => Self::Unfinished,
             (Self::None, Candidate::Token(token)) => Self::One(token),
             (Self::None | Self::Oversized, Candidate::Oversized) => Self::Oversized,
             (Self::One(seen), Candidate::Token(token)) if seen.expose() == token.expose() => {
@@ -418,69 +410,29 @@ impl Tokens {
             Self::One(token) => Ok(token),
             Self::Oversized => Err(ClaudeLoginError::TokenTooLarge),
             Self::Malformed => Err(ClaudeLoginError::MalformedToken),
-            Self::Unfinished => Err(ClaudeLoginError::UnfinishedToken),
             Self::Several => Err(ClaudeLoginError::SeveralTokens),
         }
     }
 }
 
 // The token is read once, from the screen and scrollback the child leaves when it exits 0:
-// mid-draw a word can be a provisional reading that a later frame finishes or erases.
+// mid-draw a word can be a provisional reading that a later frame finishes or erases. A child
+// that exits 0 with a cut token on its final screen has it saved; the next sign-in fails.
 struct Screen {
     parser: vt100::Parser,
-    // Reads each byte as `parser` will, just before it does.
-    lexer: vte::Parser,
     shown: Option<String>,
-    // The stamps of each token-like word the child followed with a printed space or a line break.
-    ended: HashSet<Vec<u64>>,
-    // The last stamp given.
-    stamped: u64,
-}
-
-// Every printable ASCII character the child draws gets a stamp of its own, set as the cell's
-// colours just before it is drawn; the child's own colours never reach a drawn character. The
-// emulator then moves a stamp with its cell through scrolls, insertions and deletions, and loses
-// it when the cell is erased or drawn over with something else. A character drawn over the same
-// character keeps its stamp, so a word redrawn unchanged is the same drawing, while a word erased
-// and drawn again, even with the same text, is a new one. 48 bits of stamps outlast any session.
-const LAST_STAMP: u64 = (1 << 48) - 1;
-
-#[derive(Default)]
-struct Lexed {
-    printed: Option<char>,
-    line_feed: bool,
-}
-
-impl vte::Perform for Lexed {
-    fn print(&mut self, c: char) {
-        self.printed = Some(c);
-    }
-
-    fn execute(&mut self, byte: u8) {
-        self.line_feed |= byte == b'\n';
-    }
-}
-
-enum Break {
-    Space,
-    Line,
 }
 
 impl Screen {
     fn new() -> Self {
         Self {
             parser: vt100::Parser::new(ROWS, COLUMNS, SCROLLBACK),
-            lexer: vte::Parser::new(),
             shown: None,
-            ended: HashSet::new(),
-            stamped: 0,
         }
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Option<String> {
-        for &byte in bytes {
-            self.draw(byte);
-        }
+        self.parser.process(bytes);
         let screen = self.parser.screen();
         let rows = (0..ROWS.get()).map(|row| read_row(screen, row)).collect();
         let page = Page::new(rows, 0, screen.cursor_position());
@@ -501,88 +453,13 @@ impl Screen {
         }
     }
 
-    // A byte at a time, so each character is stamped as it is drawn. The lexer has read every
-    // earlier byte, so a byte it prints from is one the emulator will print from too, with no
-    // sequence open to cut by the stamp sent first.
-    fn draw(&mut self, byte: u8) {
-        let mut lexed = Lexed::default();
-        self.lexer.advance(&mut lexed, &[byte]);
-        let (row, col) = self.parser.screen().cursor_position();
-        match lexed.printed {
-            Some(' ') if self.follows_text(row, col) => self.note(row, col, &Break::Space),
-            Some(c) if c.is_ascii_graphic() => {
-                let stamp = self.stamp(row, col, c);
-                let [_, _, red, green, blue, back_red, back_green, back_blue] = stamp.to_be_bytes();
-                self.parser.process(
-                    format!(
-                        "\x1b[38;2;{red};{green};{blue};48;2;{back_red};{back_green};{back_blue}m"
-                    )
-                    .as_bytes(),
-                );
-            }
-            Some(_) | None => {}
-        }
-        if lexed.line_feed {
-            self.note(row, col, &Break::Line);
-        }
-        self.parser.process(&[byte]);
-    }
-
-    fn follows_text(&self, row: u16, col: u16) -> bool {
-        col.checked_sub(1)
-            .and_then(|left| self.parser.screen().cell(row, left))
-            .is_none_or(|cell| !cell.contents().trim().is_empty())
-    }
-
-    // The stamp for `c` drawn at (`row`, `col`); a cursor past the last column wraps first and
-    // draws on a new cell.
-    fn stamp(&mut self, row: u16, col: u16, c: char) -> u64 {
-        let kept = self
-            .parser
-            .screen()
-            .cell(row, col)
-            .filter(|cell| cell.contents().chars().eq([c]))
-            .and_then(stamp_of);
-        kept.unwrap_or_else(|| {
-            self.stamped = self.stamped % LAST_STAMP + 1;
-            self.stamped
-        })
-    }
-
-    // A line break ends every word on the cursor's line; a space ends the word right before it.
-    fn note(&mut self, row: u16, col: u16, end: &Break) {
-        let line = line_at(self.parser.screen(), row, col);
-        for word in line.words() {
-            let ends = match end {
-                Break::Line => true,
-                Break::Space => (word.line, word.end) == line.cursor,
-            };
-            if ends
-                && word.text.contains(TOKEN_PREFIX)
-                && let Some(stamps) = word.stamps()
-            {
-                self.ended.insert(stamps);
-            }
-        }
-    }
-
     fn tokens(mut self) -> Tokens {
-        let page = self.history();
-        page.words()
+        self.history()
+            .words()
             .into_iter()
             .filter(|word| word.text.contains(TOKEN_PREFIX))
             .fold(Tokens::None, |tokens, word| {
-                let ended = word
-                    .stamps()
-                    .is_some_and(|stamps| self.ended.contains(&stamps));
-                let candidate = match candidate(word.text) {
-                    Candidate::Token(_) if !ended => Candidate::Unfinished,
-                    Candidate::Token(token) => Candidate::Token(token),
-                    Candidate::Oversized => Candidate::Oversized,
-                    Candidate::Malformed => Candidate::Malformed,
-                    Candidate::Unfinished => Candidate::Unfinished,
-                };
-                tokens.add(candidate)
+                tokens.add(candidate(word.text))
             })
     }
 
@@ -603,22 +480,10 @@ impl Screen {
     }
 }
 
-fn stamp_of(cell: &vt100::Cell) -> Option<u64> {
-    match (cell.fgcolor(), cell.bgcolor()) {
-        (
-            vt100::Color::Rgb(red, green, blue),
-            vt100::Color::Rgb(back_red, back_green, back_blue),
-        ) => Some(u64::from_be_bytes([
-            0, 0, red, green, blue, back_red, back_green, back_blue,
-        ])),
-        _ => None,
-    }
-}
-
 enum Slot {
     // Never drawn, erased, or a drawn space.
     Blank,
-    Text { text: String, stamp: Option<u64> },
+    Text(String),
     // The second half of a wide character.
     Tail,
 }
@@ -626,25 +491,6 @@ enum Slot {
 struct Row {
     slots: Vec<Slot>,
     wrapped: bool,
-}
-
-// The line holding the screen's `row`, joined across soft wraps, with (`row`, `col`) its cursor.
-fn line_at(screen: &vt100::Screen, row: u16, col: u16) -> Page {
-    let mut first = row;
-    while let Some(above) = first.checked_sub(1)
-        && screen.row_wrapped(above)
-    {
-        first = above;
-    }
-    let mut last = row;
-    while screen.row_wrapped(last)
-        && let Some(below) = last.checked_add(1)
-        && below < ROWS.get()
-    {
-        last = below;
-    }
-    let rows = (first..=last).map(|at| read_row(screen, at)).collect();
-    Page::new(rows, 0, (row.saturating_sub(first), col))
 }
 
 fn read_row(screen: &vt100::Screen, row: u16) -> Row {
@@ -661,10 +507,7 @@ fn slot(cell: Option<&vt100::Cell>) -> Slot {
     match cell {
         Some(cell) if cell.is_wide_continuation() => Slot::Tail,
         Some(cell) if cell.contents().chars().all(char::is_whitespace) => Slot::Blank,
-        Some(cell) => Slot::Text {
-            text: cell.contents().to_owned(),
-            stamp: stamp_of(cell),
-        },
+        Some(cell) => Slot::Text(cell.contents().to_owned()),
         None => Slot::Blank,
     }
 }
@@ -681,14 +524,6 @@ struct Word {
     // The slot after its last.
     end: usize,
     text: String,
-    stamps: Vec<Option<u64>>,
-}
-
-impl Word {
-    // None when a character in it was never stamped, so it matches no ending.
-    fn stamps(&self) -> Option<Vec<u64>> {
-        self.stamps.iter().copied().collect()
-    }
 }
 
 impl Page {
@@ -724,19 +559,17 @@ impl Page {
             let mut open: Option<Word> = None;
             for (at, slot) in line.iter().enumerate() {
                 match (slot, &mut open) {
-                    (Slot::Text { text, stamp }, Some(word)) => {
+                    (Slot::Text(text), Some(word)) => {
                         word.text.push_str(text);
-                        word.stamps.push(*stamp);
                         word.end = at + 1;
                     }
                     (Slot::Tail, Some(word)) => word.end = at + 1,
-                    (Slot::Text { text, stamp }, None) => {
+                    (Slot::Text(text), None) => {
                         open = Some(Word {
                             line: index,
                             start: at,
                             end: at + 1,
                             text: text.clone(),
-                            stamps: vec![*stamp],
                         });
                     }
                     (Slot::Blank | Slot::Tail, _) => words.extend(open.take()),
@@ -762,7 +595,7 @@ impl Page {
                 !line
                     .iter()
                     .skip(word.end)
-                    .any(|slot| matches!(slot, Slot::Text { .. } | Slot::Tail))
+                    .any(|slot| matches!(slot, Slot::Text(_) | Slot::Tail))
             })
     }
 }
@@ -863,8 +696,10 @@ mod tests {
         let blanks = format!("{}\r", " ".repeat(80));
         let homed = format!("{TOKEN}\r\n\x1b[H");
         let spaced = format!("token:\x1b[1C{TOKEN}\x1b[1C(valid\r\n");
-        // The final frame redraws a word an earlier one ended, unchanged.
+        // The final frame redraws the token unchanged.
         let again = format!("{TOKEN}\r\n\x1b[H{TOKEN}");
+        // Nothing follows the token before the child exits 0.
+        let unterminated = format!("token:\r\n\x1b[1m{TOKEN}\x1b[0m\x1b[?25h");
         for chunks in [
             &[styled.as_bytes()][..],
             &[
@@ -891,113 +726,15 @@ mod tests {
             &[homed.as_bytes()],
             &[spaced.as_bytes()],
             &[again.as_bytes()],
+            &[TOKEN.as_bytes()],
+            &[unterminated.as_bytes()],
         ] {
             assert_eq!(outcome(chunks).unwrap(), TOKEN, "{chunks:?}");
         }
     }
 
     #[test]
-    fn a_token_that_runs_into_the_end_of_the_output_is_refused() {
-        let styled = format!("token:\r\n\x1b[1m{TOKEN}\x1b[0m\x1b[?25h");
-        let cut = &TOKEN[..18];
-        let homed = format!("token:\r\n{cut}\x1b[H");
-        let backed = format!("token:\r\n{cut}\x1b[1D");
-        let returned = format!("token:\r\n{cut}\r");
-        // An earlier frame's blanks and footer are still on the screen.
-        let over_blanks = format!("{}\r{cut}", " ".repeat(80));
-        let over_loading = format!("Loading...{}\r{cut}\r", " ".repeat(70));
-        let over_footer = format!("Loading...\r\nfooter\r\n\x1b[2A\r\x1b[2K{cut}\r");
-        let erased = format!("{TOKEN}\r\n\x1b[H\x1b[2J{cut}\r");
-        let titled = format!("{}\r{cut}\x1b]0;a title\x07\r", " ".repeat(80));
-        for output in [
-            cut,
-            TOKEN,
-            styled.as_str(),
-            homed.as_str(),
-            backed.as_str(),
-            returned.as_str(),
-            over_blanks.as_str(),
-            over_loading.as_str(),
-            over_footer.as_str(),
-            erased.as_str(),
-            titled.as_str(),
-        ] {
-            assert!(
-                matches!(
-                    outcome(&[output.as_bytes()]),
-                    Err(ClaudeLoginError::UnfinishedToken)
-                ),
-                "{output:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_ending_noted_for_an_erased_draw_does_not_finish_a_cut_redraw() {
-        let cut = &TOKEN[..18];
-        let blanked = format!("{cut} (preview)\r{}\r{cut}", " ".repeat(80));
-        let erased = format!("{cut} (preview)\r\x1b[2K{cut}");
-        let cleared = format!("{cut}\r\n\x1b[H\x1b[2J{cut}");
-        for chunks in [
-            &[blanked.as_bytes()][..],
-            &[
-                cut.as_bytes(),
-                b" (preview)\r",
-                " ".repeat(80).as_bytes(),
-                b"\r",
-                cut.as_bytes(),
-            ],
-            &[erased.as_bytes()],
-            &[cleared.as_bytes()],
-        ] {
-            assert!(
-                matches!(outcome(chunks), Err(ClaudeLoginError::UnfinishedToken)),
-                "{chunks:?}"
-            );
-        }
-    }
-
-    // An ended draw leaves the screen while an unended draw of the same text moves into its cells.
-    #[test]
-    fn an_ending_does_not_pass_to_a_draw_moved_into_its_cells() {
-        let cut = &TOKEN[..18];
-        let deleted_line = format!("{cut} (preview)\r\n{cut}\x1b[H\x1b[M");
-        let region = format!("\r\n{cut} (preview)\r\n{cut}\x1b[2;3r\x1b[S\x1b[r");
-        let inserted_line = format!("\x1b[47H{cut}\x1b[48H{cut} (preview)\x1b[47H\x1b[L");
-        let scrolled_down = format!("\x1b[47H{cut}\x1b[48H{cut} (preview)\x1b[T");
-        let deleted_chars = format!("{cut} {cut}\r\x1b[19P");
-        let inserted_chars = format!("\x1b[987G{cut}\x1b[1006G{cut} \x1b[987G\x1b[19@");
-        for output in [
-            deleted_line,
-            region,
-            inserted_line,
-            scrolled_down,
-            deleted_chars,
-            inserted_chars,
-        ] {
-            assert!(
-                matches!(
-                    outcome(&[output.as_bytes()]),
-                    Err(ClaudeLoginError::UnfinishedToken)
-                ),
-                "{output:?}"
-            );
-        }
-    }
-
-    // The word starts on a row now in the scrollback; the part still on the screen is redrawn.
-    #[test]
-    fn a_wrapped_word_redrawn_below_the_scrollback_is_unfinished() {
-        let cut = &TOKEN[..18];
-        let output = format!("\x1b[1010G{cut} (preview)\x1b[S\x1b[H\x1b[2K{}", &cut[15..]);
-        assert!(matches!(
-            outcome(&[output.as_bytes()]),
-            Err(ClaudeLoginError::UnfinishedToken)
-        ));
-    }
-
-    #[test]
-    fn an_ended_token_the_child_moves_keeps_its_ending() {
+    fn a_token_the_child_moves_is_read() {
         for output in [
             format!("header\r\n{TOKEN}\r\n\x1b[H\x1b[M"),
             format!("{TOKEN}\r\n\x1b[H\x1b[L"),
@@ -1010,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_scrolled_while_the_scrollback_is_full_keeps_its_ending() {
+    fn a_token_scrolled_while_the_scrollback_is_full_is_found() {
         let output = format!(
             "{}{TOKEN}\r\n{}",
             "line\r\n".repeat(400),

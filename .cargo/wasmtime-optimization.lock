@@ -1562,7 +1562,6 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "vt100",
- "vte",
  "wat",
 ]
 

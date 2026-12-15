@@ -163,8 +163,7 @@ pub enum ClaudeAuthCommand {
     /// The `claude` on PATH runs in its own session on a private pseudo-terminal, with its own empty
     /// CLAUDE_CONFIG_DIR, which is removed afterwards. Only the sign-in address is shown and what
     /// you type is passed on; the token is never printed. The file is replaced only when `claude`
-    /// exits cleanly having drawn exactly one `sk-ant-oat01-` token followed by a space or a line
-    /// end.
+    /// exits cleanly leaving exactly one `sk-ant-oat01-` token on its final screen and scrollback.
     Login {
         /// File to write the token to with mode 0600, such as a broker `secureFile` path. Its
         /// directory must exist.
