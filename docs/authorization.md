@@ -106,16 +106,12 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 |---|---|
 | `action in Dekopon::Action::"http-probe:read-only"` | `action in Dekopon::Action::"http-probe:*"` |
 
-Replace broader permits with `:read-only`. Only `fetch` has constraints here. In the
-[conditional writer](../examples/conditional-write/broker.yaml), `:*` also allows `http-probe.conditional-write`.
+Replace broader permits with `:read-only`.
 
 ## `secret.use` and public DRNs
 
 The provider's `defaultSecretUse` selects `drn:secret:slack/team` for `reader`.
 `agents.archivist.secrets` swaps it for `drn:secret:slack/archive` on `archivist` alone.
-Both defaults need exactly one binding per capability and sink or startup fails.
-The private map limits hosts, methods, paths, queries and injection count within the capability's
-authority. Both bindings allow the query the broker adds.
 
 The broker's own `secret.use` permit applies when the command names no secret or names the
 effective default (same DRN, sink and Basic username). An owner `forbid` still wins.
@@ -131,6 +127,13 @@ distinct installation IDs and DRNs. Bind both to the required GitHub capabilitie
 one and grant `secret.use` for the other. Select the second DRN with `--secret` when targeting
 its repositories. The [GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
 covers `githubApp` and `--secret`.
+
+## Give one agent's VMs a login
+
+[`examples/vm-login`](../examples/vm-login/) is the whole configuration, with a made-up token: only
+`builder`'s VMs use the Claude login. The broker sends it to vm-runner in `x-dekopon-egress-push`,
+so the runner must be a version that reads that header. The agent and the VM never see the token,
+but anyone allowed to run `builder`'s VM commands can spend it.
 
 ## Each outbound request is checked again
 

@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 
 use dekopon_broker_host::{BoundCredential, EgressPushHeaders};
 use dekopon_broker_protocol::{Grant, Tally};
+use dekopon_capability::HttpPathRule;
 use dekopon_core::{
-    CapabilityId, InvocationId, ProviderId, Redacted, SecretBytes, SecretDrn, SecretSinkKind,
+    Actor, AgentId, CapabilityId, InvocationId, ProviderId, Redacted, SecretBytes, SecretDrn,
+    SecretSinkKind,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
 use dekopon_policy::SecretSelection;
@@ -17,6 +19,30 @@ const MAX_EGRESS_HEADER_BYTES: usize = 16_384;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EgressProfile {
     pub drn: SecretDrn,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_agents"
+    )]
+    pub agents: Option<BTreeSet<AgentId>>,
+}
+
+// An explicit null must not read as an absent key, which pushes the login to every agent.
+fn deserialize_agents<'de, D>(deserializer: D) -> Result<Option<BTreeSet<AgentId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BTreeSet::deserialize(deserializer).map(Some)
+}
+
+impl EgressProfile {
+    pub(crate) fn covers(&self, actor: &Actor) -> bool {
+        match (&self.agents, actor) {
+            (None, _) => true,
+            (Some(agents), Actor::Agent { agent }) => agents.contains(agent),
+            (Some(_), Actor::Human { .. } | Actor::Service { .. }) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -200,13 +226,15 @@ pub enum EgressError {
     DuplicateCookie,
     #[error("the egress push could not be encoded")]
     Encode,
+    #[error("the secret for egress profile {profile} is not one printable ASCII token")]
+    InvalidToken { profile: SecretDrn },
 }
 
 impl EgressError {
     #[must_use]
     pub const fn profile(&self) -> Option<&SecretDrn> {
         match self {
-            Self::PushTooLarge { profile } => Some(profile),
+            Self::PushTooLarge { profile } | Self::InvalidToken { profile } => Some(profile),
             Self::Unbound | Self::DuplicateCookie | Self::Encode => None,
         }
     }
@@ -218,6 +246,7 @@ impl EgressError {
             Self::Unbound => "egress-unbound",
             Self::DuplicateCookie => "egress-duplicate-cookie",
             Self::Encode => "egress-encode",
+            Self::InvalidToken { .. } => "egress-invalid-token",
         }
     }
 }
@@ -297,15 +326,59 @@ impl crate::Broker {
         });
     }
 
+    async fn egress_material(
+        &self,
+        capability: &CapabilityId,
+        profile: &SecretDrn,
+    ) -> Result<EgressProfileMaterial, crate::CredentialFailure> {
+        let Some(binding) =
+            self.secrets
+                .binding_for_sink(capability, profile, SecretSinkKind::VmEgressProfile)
+        else {
+            return Ok(self.secrets.resolver.egress_profile(profile).await?);
+        };
+        let paths = binding
+            .allowed_paths
+            .iter()
+            .map(|rule| match rule {
+                HttpPathRule::Exact { path } => Ok(path.clone()),
+                HttpPathRule::SegmentPrefix { .. } => Err(crate::CredentialFailure::Binding),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let material = self.secrets.resolver.resolve(profile).await?;
+        let token = std::str::from_utf8(material.bytes.expose())
+            .ok()
+            .map(|text| text.trim_end_matches(['\r', '\n']))
+            .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
+            .ok_or_else(|| EgressError::InvalidToken {
+                profile: profile.clone(),
+            })?;
+        Ok(EgressProfileMaterial {
+            cookies: CookieSet::default(),
+            tokens: vec![PushedToken {
+                token: Redacted::new(token.to_owned()),
+                on: binding
+                    .allowed_hosts
+                    .iter()
+                    .map(|host| TokenTarget::Bearer {
+                        host: host.clone(),
+                        paths: Some(paths.clone()),
+                    })
+                    .collect(),
+            }],
+        })
+    }
+
     pub(crate) async fn egress_push(
         &self,
+        capability: &CapabilityId,
         profile: &SecretDrn,
         grant: Option<Grant>,
     ) -> Result<(EgressPushHeaders, Vec<SecretBytes>), crate::CredentialFailure> {
         let mut push = EgressPush {
             profile: profile.clone(),
             grant: None,
-            material: self.secrets.resolver.egress_profile(profile).await?,
+            material: self.egress_material(capability, profile).await?,
         };
         let every = push.encode()?;
         let exec = match grant {
@@ -326,6 +399,7 @@ impl crate::Broker {
 
     pub(crate) async fn attach_egress_push(
         &self,
+        capability: &CapabilityId,
         profile: Option<&SecretDrn>,
         grant: Option<Grant>,
         credential: Option<BoundCredential>,
@@ -333,7 +407,7 @@ impl crate::Broker {
         let Some(profile) = profile else {
             return Ok(credential);
         };
-        let (headers, pushed) = self.egress_push(profile, grant).await?;
+        let (headers, pushed) = self.egress_push(capability, profile, grant).await?;
         let credential = credential.ok_or(EgressError::Unbound)?;
         Ok(Some(credential.with_egress_push(headers, pushed)?))
     }

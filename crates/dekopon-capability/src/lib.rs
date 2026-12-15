@@ -439,6 +439,19 @@ impl SecretUseGrant {
         }
         for path in &self.allowed_paths {
             path.validate()?;
+            match (self.sink, path) {
+                (SecretSinkKind::VmEgressProfile, HttpPathRule::SegmentPrefix { .. }) => {
+                    return Err(SecretUseGrantError::InexactEgressPath);
+                }
+                (SecretSinkKind::VmEgressProfile, HttpPathRule::Exact { .. })
+                | (
+                    SecretSinkKind::HttpBearer
+                    | SecretSinkKind::HttpBasic
+                    | SecretSinkKind::HttpBot
+                    | SecretSinkKind::VmExecStdin,
+                    HttpPathRule::Exact { .. } | HttpPathRule::SegmentPrefix { .. },
+                ) => {}
+            }
         }
         match (self.sink, self.basic_username.as_deref()) {
             (SecretSinkKind::HttpBasic, Some(username))
@@ -447,7 +460,10 @@ impl SecretUseGrant {
                     && !username.contains(':')
                     && !username.bytes().any(|byte| byte.is_ascii_control()) => {}
             (
-                SecretSinkKind::HttpBearer | SecretSinkKind::HttpBot | SecretSinkKind::VmExecStdin,
+                SecretSinkKind::HttpBearer
+                | SecretSinkKind::HttpBot
+                | SecretSinkKind::VmExecStdin
+                | SecretSinkKind::VmEgressProfile,
                 None,
             ) => {}
             _ => return Err(SecretUseGrantError::InvalidUsername),
@@ -464,6 +480,8 @@ pub enum SecretUseGrantError {
     InvalidScope,
     #[error("secret path {path:?} is not canonical")]
     InvalidPath { path: String },
+    #[error("a vmEgressProfile binding takes only exact paths")]
+    InexactEgressPath,
     #[error("secret use maximum injections must be greater than zero")]
     ZeroInjections,
     #[error("secret use binding identifier is invalid")]

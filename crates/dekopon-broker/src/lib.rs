@@ -644,7 +644,10 @@ impl ConstraintCatalog {
         set: &'a ConstraintSet,
         actor: &Actor,
     ) -> Option<&'a SecretDrn> {
-        let profile = set.egress_profile.as_ref()?;
+        let profile = set
+            .egress_profile
+            .as_ref()
+            .filter(|profile| profile.covers(actor))?;
         Some(self.swapped(&profile.drn, actor))
     }
 
@@ -1212,15 +1215,24 @@ impl SecretCatalog {
                         binding: binding.binding_id.clone(),
                     }
                 })?;
-                if binding.max_injections > http.max_requests
-                    || binding
-                        .allowed_hosts
-                        .iter()
-                        .any(|host| !http.allowed_hosts.contains(host))
-                    || binding
-                        .allowed_methods
-                        .iter()
-                        .any(|method| !http.allowed_methods.contains(method))
+                let reaches_hosts = match binding.sink {
+                    SecretSinkKind::HttpBearer
+                    | SecretSinkKind::HttpBasic
+                    | SecretSinkKind::HttpBot
+                    | SecretSinkKind::VmExecStdin => true,
+                    // The runner sends these requests; the capability itself never reaches the host.
+                    SecretSinkKind::VmEgressProfile => false,
+                };
+                if reaches_hosts
+                    && (binding.max_injections > http.max_requests
+                        || binding
+                            .allowed_hosts
+                            .iter()
+                            .any(|host| !http.allowed_hosts.contains(host))
+                        || binding
+                            .allowed_methods
+                            .iter()
+                            .any(|method| !http.allowed_methods.contains(method)))
                 {
                     return Err(BrokerBuildError::SecretBindingExceedsCapability {
                         binding: binding.binding_id.clone(),
@@ -3429,6 +3441,7 @@ impl Broker {
                 .ok_or(BrokerError::MemoryUnavailable)?;
             encode_capability_authority(
                 &mut encoded,
+                context.actor(),
                 capability,
                 set,
                 self.effective_default_proposal(context.actor(), capability)
@@ -4361,6 +4374,7 @@ impl Broker {
         {
             Ok(credential) => {
                 self.attach_egress_push(
+                    &capability,
                     egress.as_ref().map(|egress| egress.profile),
                     None,
                     credential,
@@ -4660,6 +4674,7 @@ fn risk_tag(value: RiskLevel) -> u8 {
 
 fn encode_capability_authority(
     encoded: &mut AuthorityEncoder,
+    actor: &Actor,
     capability: &CapabilityId,
     set: &ConstraintSet,
     default_secret: Option<&SecretUseProposal>,
@@ -4674,7 +4689,11 @@ fn encode_capability_authority(
         encoded.text("defaultSecretSink", &default.sink().to_string());
         encoded.optional_text("defaultSecretBasicUsername", default.username());
     }
-    if let Some(profile) = &set.egress_profile {
+    if let Some(profile) = set
+        .egress_profile
+        .as_ref()
+        .filter(|profile| profile.covers(actor))
+    {
         encoded.text("egressProfileDrn", profile.drn.as_str());
     }
     encode_execution_constraints(encoded, &set.constraints);

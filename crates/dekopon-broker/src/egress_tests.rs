@@ -153,6 +153,7 @@ fn vm_set(authority: &str) -> ConstraintSet {
         }),
         egress_profile: Some(EgressProfile {
             drn: PROFILE.parse().expect("profile DRN"),
+            agents: None,
         }),
         route: CapabilityRoute::Generic,
         provider: "http-probe".parse().expect("provider"),
@@ -629,7 +630,11 @@ async fn only_the_exec_push_carries_the_grant() {
         weights: UsageClasses::default(),
     };
     let (headers, _) = broker
-        .egress_push(&PROFILE.parse().expect("profile DRN"), Some(grant))
+        .egress_push(
+            &capability(),
+            &PROFILE.parse().expect("profile DRN"),
+            Some(grant),
+        )
         .await
         .expect("the push encodes");
     let decode = |value: &Redacted<String>| -> Value {

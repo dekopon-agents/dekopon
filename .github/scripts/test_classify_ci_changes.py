@@ -210,6 +210,7 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "examples/conditional-write/broker.yaml",
             "examples/slack/manifest.yaml",
             "examples/standalone-gateways/telegram.yaml",
+            "examples/vm-login/broker.yaml",
             "examples/native-readonly/catalog.yaml",
             "examples/providers/build-component.sh",
             "examples/whatsapp/gatewayd.yaml",

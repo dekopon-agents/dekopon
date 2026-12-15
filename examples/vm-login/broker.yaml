@@ -1,0 +1,35 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: /home/you/.local/run/dekopon/broker.sock
+secretMapPath: secret-map.yaml
+policiesPath: policies.cedar
+strict: true
+providers:
+  - /home/you/.config/dekopon/providers/vm-provider.wasm
+
+identities:
+  - uid: 501
+    principal: dekopon-gatewayd
+    actor: { type: service, principal: dekopon-gatewayd }
+    attestor:
+      namespaces: ["drn:slack:user:t0123abc:*"]
+principals:
+  alice:
+    subjects: [drn:slack:user:t0123abc:u0123abc]
+
+capabilities:
+  vm:
+    # The broker's own login to vm-runner. The egress push rides on it.
+    defaultSecretUse: { drn: "drn:secret:vm/runner", sink: httpBearer }
+    capabilities:
+      vm.exec:
+        # Without `agents`, every agent's VMs get the login.
+        egressProfile: { drn: "drn:secret:anthropic/claude", agents: [builder] }
+        constraints:
+          timeoutMs: 30000
+          http:
+            # The runner only. api.anthropic.com stays out, so the provider can't call it.
+            allowedHosts: [runner.example.internal]
+            allowedMethods: [GET, POST]
+            maxRequests: 8
+            maxRequestBytes: 1048576
+            maxResponseBytes: 4194304

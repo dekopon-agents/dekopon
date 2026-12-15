@@ -350,6 +350,7 @@ struct Binding {
     basic_username: Option<String>,
     allowed_hosts: Vec<String>,
     allowed_methods: Vec<String>,
+    #[serde(default)]
     allowed_paths: Vec<HttpPathRule>,
     #[serde(default)]
     allow_query: bool,
@@ -2041,6 +2042,17 @@ fn entry_bindings(
         | SecretSource::GithubApp { .. }
         | SecretSource::OAuth2Refresh { .. } => None,
     };
+    let egress = entry
+        .bindings
+        .iter()
+        .filter(|binding| binding.sink == SecretSinkKind::VmEgressProfile)
+        .count();
+    if egress > 0 && egress < entry.bindings.len() {
+        problems.push(format!(
+            "{} has a vmEgressProfile binding, so it takes no other sink",
+            entry.drn
+        ));
+    }
     let mut bindings = Vec::with_capacity(entry.bindings.len());
     for (position, binding) in entry.bindings.into_iter().enumerate() {
         if let Some(config) = &mut control {
@@ -2087,7 +2099,7 @@ fn entry_bindings(
                 position + 1
             ));
         }
-        bindings.push(SecretUseBinding {
+        let resolved = SecretUseBinding {
             binding_id: binding.id,
             secret: entry.drn.clone(),
             capabilities: binding.capabilities,
@@ -2098,7 +2110,20 @@ fn entry_bindings(
             allowed_paths: binding.allowed_paths,
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
-        });
+        };
+        if let Err(error) = resolved.validate() {
+            let reason = if let SecretUseGrantError::InvalidPath { .. } = error {
+                "secret path is not canonical".to_owned()
+            } else {
+                error.to_string()
+            };
+            problems.push(format!(
+                "{} binding #{} is invalid: {reason}",
+                entry.drn,
+                position + 1
+            ));
+        }
+        bindings.push(resolved);
     }
     ((entry.drn, entry.source, entry.projection), bindings)
 }
@@ -2307,19 +2332,6 @@ async fn validate_map(
                         resolved.secret
                     ));
                 }
-            }
-            if let Err(error) = resolved.validate() {
-                let reason = match error {
-                    SecretUseGrantError::InvalidPath { .. } => {
-                        "secret path is not canonical".to_owned()
-                    }
-                    other => other.to_string(),
-                };
-                problems.push(format!(
-                    "{} binding #{} is invalid: {reason}",
-                    resolved.secret,
-                    position + 1
-                ));
             }
             bindings.push(resolved);
         }
