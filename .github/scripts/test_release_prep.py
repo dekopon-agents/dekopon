@@ -1,3 +1,4 @@
+import datetime
 import json
 import re
 import tempfile
@@ -26,29 +27,58 @@ from release_prep import (
 
 class ReleasePrepTests(unittest.TestCase):
     def test_repeated_trailers_land_once_in_first_seen_order(self):
-        messages = (
-            "a\n\nChangelog: Fixed: X\nChangelog: Fixed: X\n\nb\n\n"
-            "Changelog: Added: X\nChangelog: Fixed: X\n"
+        entries = parse_trailers(
+            "a\n\nChangelog: Fixed: X\nChangelog: Fixed: X\n",
+            "b\n\nChangelog: Added: X\nChangelog: Fixed: X\n",
         )
-        entries = parse_trailers(messages)
         self.assertEqual(entries["Fixed"], ["X"])
         self.assertEqual(entries["Added"], ["X"])
 
-    def test_squashed_commit_bodies_keep_all_changelog_entries_in_order(self):
-        messages = (
-            "A squashed change\n\n"
-            "* First change\n\n"
-            "Changelog: Fixed: Handle IPv6: keep the address.\n"
-            "Co-authored-by: Another contributor\n\n"
-            "* Second change\n\n"
-            "Changelog: Added: Compare two configurations.\n"
-            "Changelog: Fixed: Keep retries bounded.\n"
-            "    Changelog: Changed: Quoted text is not a trailer.\n"
+    def test_a_squash_of_three_revisions_keeps_only_its_last_block(self):
+        message = (
+            "feat: compare configurations (#3)\n\n"
+            "* feat: compare configurations\n\n"
+            "Changelog: Added: Compare two configs.\n\n"
+            "* feat: compare configurations\n\n"
+            "Changelog: Added: Compare two configurations side by side.\n"
+            "Co-authored-by: Another contributor <another@example.invalid>\n\n"
+            "* feat: compare configurations\n\n"
+            "Body text quoting an old trailer:\n"
+            "    Changelog: Added: Quoted text is not a trailer.\n\n"
+            "Changelog: Added: Compare two configurations, field by field.\n"
+            "Co-authored-by: Another contributor <another@example.invalid>\n"
         )
-        entries = parse_trailers(messages)
+        entries = parse_trailers(message)
+        self.assertEqual(entries, {**entries, "Added": ["Compare two configurations, field by field."]})
+        self.assertFalse(any(entries[category] for category in entries if category != "Added"))
+
+    def test_a_last_block_with_three_distinct_changes_keeps_all_three_in_order(self):
+        message = (
+            "fix: three changes (#4)\n\n"
+            "* fix: first wording\n\n"
+            "Changelog: Fixed: Handle IPv6: keep the address.\n\n"
+            "* fix: final wording\n\n"
+            "Changelog: Fixed: Keep IPv6 addresses intact.\n"
+            "Co-authored-by: Another contributor <another@example.invalid>\n"
+            "Changelog: Added: Compare two configurations.\n\n"
+            "Changelog: Fixed: Keep retries bounded.\n"
+        )
+        entries = parse_trailers(message)
         self.assertEqual(entries["Added"], ["Compare two configurations."])
-        self.assertEqual(entries["Changed"], [])
-        self.assertEqual(entries["Fixed"], ["Handle IPv6: keep the address.", "Keep retries bounded."])
+        self.assertEqual(entries["Fixed"], ["Keep IPv6 addresses intact.", "Keep retries bounded."])
+
+    def test_a_squash_without_a_block_adds_nothing(self):
+        for message in ("", "chore: tidy (#5)\n\n* chore: tidy\n\nNo user-visible change.\n"):
+            with self.subTest(message=message):
+                entries = parse_trailers(message)
+                self.assertFalse(any(entries.values()))
+        self.assertEqual(
+            parse_trailers("feat: x\n\nChangelog: Added: X.\n", "chore: tidy\n")["Added"], ["X."],
+        )
+
+    def test_a_malformed_line_in_a_dropped_block_does_not_stop_the_release(self):
+        message = "* a\n\nChangelog: Improve: Old.\n\n* b\n\nChangelog: Fixed: New.\n"
+        self.assertEqual(parse_trailers(message)["Fixed"], ["New."])
 
     def test_malformed_changelog_trailer_is_reported(self):
         for line in ("Changelog: Improve: Detail.", "Changelog: Fixed: ", "Changelog: Added"):
@@ -238,12 +268,44 @@ class ReleaseFromMainTests(unittest.TestCase):
         printed = re.search(r"(?m)^Release commit for v0\.102\.0 and dekopon-chart-0\.89\.0: (\w+)$",
                             self.output.getvalue())
         self.assertEqual(printed[1], commit)
-        self.assertEqual(json.loads(record.read_text()), {
+        preview = json.loads(record.read_text())
+        self.assertEqual(preview, {
             "version": "0.102.0", "chart_version": "0.89.0", "source": self.source, "commit": commit,
+            "changelog": preview["changelog"],
         })
         record.unlink()
         self.assertEqual(self.preview(expect_commit=commit, record=record), commit)
-        self.assertEqual(json.loads(record.read_text())["commit"], commit)
+        self.assertEqual(json.loads(record.read_text()), preview)
+
+    def test_two_squashes_keep_log_order_and_the_record_holds_the_written_changelog(self):
+        git("commit", "--quiet", "--allow-empty", "-m", "feat: first (#1)", "-m",
+            "* feat: first\n\nChangelog: Added: First, early wording.\n\n"
+            "* feat: first\n\nChangelog: Added: First.\nChangelog: Fixed: First fix.")
+        git("commit", "--quiet", "--allow-empty", "-m", "chore: no change (#2)")
+        git("commit", "--quiet", "--allow-empty", "-m", "feat: second (#3)", "-m",
+            "* feat: second\n\nChangelog: Added: Second, early wording.\n\n"
+            "* feat: second\n\nChangelog: Added: Second.")
+        self.source = git("rev-parse", "HEAD").strip()
+        git("update-ref", "refs/remotes/origin/main", self.source)
+        record = Path("record.json")
+        commit = self.preview(record=record)
+        timestamp = int(git("show", "-s", "--format=%ct", self.source))
+        date = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).date().isoformat()
+        expected = (
+            f"## [0.102.0] - {date}\n\n### Added\n\n- Second.\n- First.\n\n"
+            "### Fixed\n\n- First fix.\n- Wrong.\n\n"
+            f"## [dekopon-chart-0.89.0] - {date}\n\n### Changed\n\n"
+            "- Chart 0.89.0 targets core v0.102.0 and renders the `v0.102.0` image tag.\n\n"
+            "### Fixed\n\n- Wrong.\n\n"
+        )
+        self.assertEqual(json.loads(record.read_text())["changelog"], expected)
+        self.assertEqual(
+            git("show", f"{commit}:{CHANGELOG}"),
+            CHANGELOG.read_text().replace("## [0.101.0]", expected + "## [0.101.0]"),
+        )
+        published = Path("published.json")
+        self.assertEqual(self.preview(expect_commit=commit, record=published), commit)
+        self.assertEqual(published.read_text(), record.read_text())
 
     def test_a_refusal_writes_no_record(self):
         commit = self.preview()

@@ -83,25 +83,56 @@ def edit_chart(text, version, chart_version):
     return replace_value(text, rf'(?m)^(appVersion:[ \t]*"){VERSION}"', version + '"')
 
 
-def parse_trailers(messages):
-    entries = {category: [] for category in CATEGORIES}
-    lines = messages.splitlines()
+TRAILER = re.compile(r"[A-Za-z0-9-]+(?:[ \t]+:|:(?!//))")
+
+
+def last_changelog_block(message):
+    """Return the lines of a message and the indexes of its last block of Changelog lines.
+
+    A squash keeps each commit's message, so a revised branch repeats its Changelog lines,
+    once per wording. Blank lines and other trailers stay inside a block; any other line
+    ends it, so only the final wording survives.
+    """
+    lines = message.splitlines()
+    blocks, current = [], None
     for index, line in enumerate(lines):
-        if not line.startswith("Changelog: "):
-            continue
-        category, separator, entry = line.removeprefix("Changelog: ").partition(": ")
-        if not separator or category not in entries or not entry.strip():
-            raise ValueError(f"expected Changelog: <category>: <text>, got {line!r}")
-        following = lines[index + 1] if index + 1 < len(lines) else ""
-        if following.strip() and not (
-            re.match(r"[A-Za-z0-9-]+(?:[ \t]+:|:(?!//))", following)
-            or following.startswith("* ")
-            or following.lstrip().startswith("Changelog: ")
-        ):
-            raise ValueError(f"expected Changelog: <category>: <text> on one line, got {line!r} then {following!r}")
-        if entry.strip() not in entries[category]:
-            entries[category].append(entry.strip())
+        if line.startswith("Changelog: "):
+            if current is None:
+                current = []
+                blocks.append(current)
+            current.append(index)
+        elif line.strip() and not TRAILER.match(line):
+            current = None
+    return lines, blocks[-1] if blocks else []
+
+
+def parse_trailers(*messages):
+    """Collect the last Changelog block of each commit message, in the order given."""
+    entries = {category: [] for category in CATEGORIES}
+    for message in messages:
+        lines, block = last_changelog_block(message)
+        for index in block:
+            line = lines[index]
+            category, separator, entry = line.removeprefix("Changelog: ").partition(": ")
+            if not separator or category not in entries or not entry.strip():
+                raise ValueError(f"expected Changelog: <category>: <text>, got {line!r}")
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            if following.strip() and not (
+                TRAILER.match(following)
+                or following.startswith("* ")
+                or following.lstrip().startswith("Changelog: ")
+            ):
+                raise ValueError(
+                    f"expected Changelog: <category>: <text> on one line, got {line!r} then {following!r}"
+                )
+            if entry.strip() not in entries[category]:
+                entries[category].append(entry.strip())
     return entries
+
+
+def commit_messages(commit_range, *paths):
+    log = git("log", "-z", "--format=%B", commit_range, "--", *paths)
+    return [message for message in log.split("\0") if message.strip()]
 
 
 def release_section(changelog, anchor, name, release_date, entries):
@@ -130,7 +161,7 @@ def release_section(changelog, anchor, name, release_date, entries):
 
 
 def chart_entries(commit_range, version, chart_version):
-    entries = parse_trailers(git("log", "--format=%B%n", commit_range, "--", str(CHART.parent)))
+    entries = parse_trailers(*commit_messages(commit_range, str(CHART.parent)))
     entries["Changed"].insert(
         0, f"Chart {chart_version} targets core v{version} and renders the `v{version}` image tag.",
     )
@@ -177,7 +208,7 @@ def prepare_changelog(version, chart_version, head, *, release_date=None, correc
     if re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
         raise ValueError(f"chart version {chart_version} matches the chart at {previous}. Supply a new chart version.")
     commit_range = f"{base}..{head}"
-    entries = parse_trailers(git("log", "--format=%B%n", commit_range))
+    entries = parse_trailers(*commit_messages(commit_range))
     changelog = CHANGELOG.read_text(encoding="utf-8")
     if tagged != base and f"## [{previous[1:]}] - " not in changelog:
         if changelog != git("show", f"{base}:{CHANGELOG}"):
@@ -218,7 +249,7 @@ def prepare_changelog(version, chart_version, head, *, release_date=None, correc
 
     print(f"Expected changelog for {head} since {previous} ({base})", flush=True)
     print(expected, end="", flush=True)
-    return changelog
+    return changelog, expected
 
 
 def fixture_builds(workspace_manifest):
@@ -327,10 +358,10 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
     versions = {
         MANIFEST: edit_workspace(manifest, version),
         CHART: edit_chart(CHART.read_text(encoding="utf-8"), version, chart_version),
-        CHANGELOG: prepare_changelog(
-            version, chart_version, head, release_date=release_date, correction=correction,
-        ),
     }
+    versions[CHANGELOG], expected = prepare_changelog(
+        version, chart_version, head, release_date=release_date, correction=correction,
+    )
     cargo = prepare_cargo(fixtures, fetch)
     env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
     # The pinned build scripts read their outputs from each fixture's own target directory.
@@ -353,6 +384,7 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
             if not path.exists() or path.read_bytes() != content:
                 path.write_bytes(content)
         raise
+    return expected
 
 
 def release_from_main(version, chart_version, sha, *, correction=None, expect_commit="", fetch=False, record=None):
@@ -370,7 +402,11 @@ def release_from_main(version, chart_version, sha, *, correction=None, expect_co
     timestamp = git("show", "-s", "--format=%ct", source).strip()
     date = datetime.datetime.fromtimestamp(int(timestamp), datetime.timezone.utc).date()
     with detached_checkout(source) as checkout, chdir(checkout):
-        prepare(version, chart_version, release_date=date.isoformat(), correction=correction, fetch=fetch)
+        changelog = prepare(
+            version, chart_version, release_date=date.isoformat(), correction=correction, fetch=fetch,
+        )
+        if changelog not in CHANGELOG.read_text(encoding="utf-8"):
+            raise ValueError(f"{CHANGELOG} does not hold the expected release sections")
         verify_changelog(CHANGELOG, version)
         verify_changelog(CHANGELOG, chart_tag)
         git("add", "--update")
@@ -389,7 +425,10 @@ def release_from_main(version, chart_version, sha, *, correction=None, expect_co
     if expect_commit and expect_commit != commit:
         raise ValueError(f"release differs from preview {expect_commit}")
     if record is not None:
-        values = {"version": version, "chart_version": chart_version, "source": source, "commit": commit}
+        values = {
+            "version": version, "chart_version": chart_version, "source": source, "commit": commit,
+            "changelog": changelog,
+        }
         Path(record).write_text(json.dumps(values, indent=2) + "\n", encoding="utf-8")
     return commit
 
@@ -405,7 +444,10 @@ def main():
     parser.add_argument("--replacement", default="", help="corrected bullet text")
     parser.add_argument("--expect-commit", default="", help="check the preview commit and refuse existing tags")
     parser.add_argument("--fetch", action="store_true", help="install Rust and fetch locked dependencies before prep")
-    parser.add_argument("--record", metavar="PATH", help="write the release values as JSON once the preview succeeds")
+    parser.add_argument(
+        "--record", metavar="PATH",
+        help="write the release values and changelog sections as JSON once the preview succeeds",
+    )
     args = parser.parse_args()
     try:
         correction = (args.original, args.replacement) if args.original or args.replacement else None
