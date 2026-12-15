@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, Permissions},
     io::{self, PipeReader, Write as _},
     num::NonZeroU16,
@@ -426,33 +427,37 @@ impl Tokens {
 // The token is read once, from the screen and scrollback the child leaves when it exits 0:
 // mid-draw a word can be a provisional reading that a later frame finishes or erases.
 struct Screen {
-    parser: vt100::Parser<Discarded>,
+    parser: vt100::Parser,
+    // Reads each byte as `parser` will, just before it does.
+    lexer: vte::Parser,
     shown: Option<String>,
-    // Token-like words the child followed with a printed space or a line break, by where they
-    // start. A note lasts only while those cells hold its word: a frame that erases, cuts or
-    // rewrites the word drops it, even if the same text is drawn there again.
-    ended: Vec<Note>,
-    // Rows that have left the top of the screen, so a row keeps its number as the screen scrolls.
-    scrolled: usize,
-    // The scrollback's length and which screen was shown, as of the last byte.
-    held: usize,
-    alternate: bool,
+    // The stamps of each token-like word the child followed with a printed space or a line break.
+    ended: HashSet<Vec<u64>>,
+    // The last stamp given.
+    stamped: u64,
 }
 
-struct Note {
-    // Counted from the first row the screen ever showed.
-    row: usize,
-    col: usize,
-    text: String,
-}
+// Every printable ASCII character the child draws gets a stamp of its own, set as the cell's
+// colours just before it is drawn; the child's own colours never reach a drawn character. The
+// emulator then moves a stamp with its cell through scrolls, insertions and deletions, and loses
+// it when the cell is erased or drawn over with something else. A character drawn over the same
+// character keeps its stamp, so a word redrawn unchanged is the same drawing, while a word erased
+// and drawn again, even with the same text, is a new one. 48 bits of stamps outlast any session.
+const LAST_STAMP: u64 = (1 << 48) - 1;
 
-// Counts scrollback rows dropped for lack of room, which leave `scrollback_len` unchanged.
 #[derive(Default)]
-struct Discarded(usize);
+struct Lexed {
+    printed: Option<char>,
+    line_feed: bool,
+}
 
-impl vt100::Callbacks for Discarded {
-    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, _: bool) {
-        self.0 = self.0.saturating_add(1);
+impl vte::Perform for Lexed {
+    fn print(&mut self, c: char) {
+        self.printed = Some(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        self.line_feed |= byte == b'\n';
     }
 }
 
@@ -464,17 +469,11 @@ enum Break {
 impl Screen {
     fn new() -> Self {
         Self {
-            parser: vt100::Parser::new_with_callbacks(
-                ROWS,
-                COLUMNS,
-                SCROLLBACK,
-                Discarded::default(),
-            ),
+            parser: vt100::Parser::new(ROWS, COLUMNS, SCROLLBACK),
+            lexer: vte::Parser::new(),
             shown: None,
-            ended: Vec::new(),
-            scrolled: 0,
-            held: 0,
-            alternate: false,
+            ended: HashSet::new(),
+            stamped: 0,
         }
     }
 
@@ -484,7 +483,7 @@ impl Screen {
         }
         let screen = self.parser.screen();
         let rows = (0..ROWS.get()).map(|row| read_row(screen, row)).collect();
-        let page = Page::new(rows, 0, 0, screen.cursor_position());
+        let page = Page::new(rows, 0, screen.cursor_position());
         let mut found = page
             .words()
             .into_iter()
@@ -502,85 +501,69 @@ impl Screen {
         }
     }
 
-    // Draws one byte at a time, so no erase and redraw between two checks goes unseen.
+    // A byte at a time, so each character is stamped as it is drawn. The lexer has read every
+    // earlier byte, so a byte it prints from is one the emulator will print from too, with no
+    // sequence open to cut by the stamp sent first.
     fn draw(&mut self, byte: u8) {
+        let mut lexed = Lexed::default();
+        self.lexer.advance(&mut lexed, &[byte]);
         let (row, col) = self.parser.screen().cursor_position();
-        if byte == b'\n' {
+        match lexed.printed {
+            Some(' ') if self.follows_text(row, col) => self.note(row, col, &Break::Space),
+            Some(c) if c.is_ascii_graphic() => {
+                let stamp = self.stamp(row, col, c);
+                let [_, _, red, green, blue, back_red, back_green, back_blue] = stamp.to_be_bytes();
+                self.parser.process(
+                    format!(
+                        "\x1b[38;2;{red};{green};{blue};48;2;{back_red};{back_green};{back_blue}m"
+                    )
+                    .as_bytes(),
+                );
+            }
+            Some(_) | None => {}
+        }
+        if lexed.line_feed {
             self.note(row, col, &Break::Line);
         }
         self.parser.process(&[byte]);
-        self.track_scroll();
-        let screen = self.parser.screen();
-        // A space inside an escape sequence draws nothing and leaves the cursor where it was.
-        let printed = byte == b' ' && screen.cursor_position() == (row, col.saturating_add(1));
-        let after_text = col
-            .checked_sub(1)
-            .and_then(|left| screen.cell(row, left))
-            .is_none_or(|cell| !cell.contents().trim().is_empty());
-        if printed && after_text {
-            self.note(row, col, &Break::Space);
-        }
-        self.drop_redrawn();
     }
 
-    fn track_scroll(&mut self) {
-        let discarded = std::mem::take(&mut self.parser.callbacks_mut().0);
-        let screen = self.parser.screen();
-        let held = screen.scrollback_len();
-        if screen.alternate_screen() == self.alternate {
-            // A row leaving the top joins the scrollback or pushes its oldest row out.
-            self.scrolled = self
-                .scrolled
-                .saturating_add(held.saturating_add(discarded).saturating_sub(self.held));
-        } else {
-            // The other screen's rows are not the ones noted.
-            self.alternate = screen.alternate_screen();
-            self.ended.clear();
-            self.scrolled = self.scrolled.max(held);
-        }
-        self.held = held;
+    fn follows_text(&self, row: u16, col: u16) -> bool {
+        col.checked_sub(1)
+            .and_then(|left| self.parser.screen().cell(row, left))
+            .is_none_or(|cell| !cell.contents().trim().is_empty())
     }
 
-    // The scrollback never changes a row it holds, so only notes still on the screen are checked.
-    fn drop_redrawn(&mut self) {
-        let screen = self.parser.screen();
-        let scrolled = self.scrolled;
-        self.ended.retain(|note| {
-            note.row.checked_sub(scrolled).is_none_or(|row| {
-                u16::try_from(row)
-                    .ok()
-                    .and_then(|row| word_at(screen, row, note.col))
-                    .is_some_and(|text| text == note.text)
-            })
-        });
+    // The stamp for `c` drawn at (`row`, `col`); a cursor past the last column wraps first and
+    // draws on a new cell.
+    fn stamp(&mut self, row: u16, col: u16, c: char) -> u64 {
+        let kept = self
+            .parser
+            .screen()
+            .cell(row, col)
+            .filter(|cell| cell.contents().chars().eq([c]))
+            .and_then(stamp_of);
+        kept.unwrap_or_else(|| {
+            self.stamped = self.stamped % LAST_STAMP + 1;
+            self.stamped
+        })
     }
 
     // A line break ends every word on the cursor's line; a space ends the word right before it.
     fn note(&mut self, row: u16, col: u16, end: &Break) {
-        let line = line_at(self.parser.screen(), row, col, self.scrolled);
+        let line = line_at(self.parser.screen(), row, col);
         for word in line.words() {
             let ends = match end {
                 Break::Line => true,
                 Break::Space => (word.line, word.end) == line.cursor,
             };
-            if !ends || !word.text.contains(TOKEN_PREFIX) {
-                continue;
-            }
-            let (row, col) = line.place(&word);
-            if !self.is_ended(row, col, &word.text) {
-                self.ended.push(Note {
-                    row,
-                    col,
-                    text: word.text,
-                });
+            if ends
+                && word.text.contains(TOKEN_PREFIX)
+                && let Some(stamps) = word.stamps()
+            {
+                self.ended.insert(stamps);
             }
         }
-    }
-
-    fn is_ended(&self, row: usize, col: usize, text: &str) -> bool {
-        self.ended
-            .iter()
-            .any(|note| note.row == row && note.col == col && note.text == text)
     }
 
     fn tokens(mut self) -> Tokens {
@@ -589,11 +572,11 @@ impl Screen {
             .into_iter()
             .filter(|word| word.text.contains(TOKEN_PREFIX))
             .fold(Tokens::None, |tokens, word| {
-                let (row, col) = page.place(&word);
+                let ended = word
+                    .stamps()
+                    .is_some_and(|stamps| self.ended.contains(&stamps));
                 let candidate = match candidate(word.text) {
-                    Candidate::Token(token) if !self.is_ended(row, col, token.expose()) => {
-                        Candidate::Unfinished
-                    }
+                    Candidate::Token(_) if !ended => Candidate::Unfinished,
                     Candidate::Token(token) => Candidate::Token(token),
                     Candidate::Oversized => Candidate::Oversized,
                     Candidate::Malformed => Candidate::Malformed,
@@ -606,7 +589,6 @@ impl Screen {
     // The scrollback, oldest row first, then the screen.
     fn history(&mut self) -> Page {
         let cursor = self.parser.screen().cursor_position();
-        let top = self.scrolled.saturating_sub(self.held);
         let screen = self.parser.screen_mut();
         screen.set_scrollback(usize::MAX);
         let held = screen.scrollback();
@@ -617,14 +599,26 @@ impl Screen {
         }
         screen.set_scrollback(0);
         rows.extend((0..ROWS.get()).map(|row| read_row(screen, row)));
-        Page::new(rows, top, held, cursor)
+        Page::new(rows, held, cursor)
+    }
+}
+
+fn stamp_of(cell: &vt100::Cell) -> Option<u64> {
+    match (cell.fgcolor(), cell.bgcolor()) {
+        (
+            vt100::Color::Rgb(red, green, blue),
+            vt100::Color::Rgb(back_red, back_green, back_blue),
+        ) => Some(u64::from_be_bytes([
+            0, 0, red, green, blue, back_red, back_green, back_blue,
+        ])),
+        _ => None,
     }
 }
 
 enum Slot {
     // Never drawn, erased, or a drawn space.
     Blank,
-    Text(String),
+    Text { text: String, stamp: Option<u64> },
     // The second half of a wide character.
     Tail,
 }
@@ -635,7 +629,7 @@ struct Row {
 }
 
 // The line holding the screen's `row`, joined across soft wraps, with (`row`, `col`) its cursor.
-fn line_at(screen: &vt100::Screen, row: u16, col: u16, scrolled: usize) -> Page {
+fn line_at(screen: &vt100::Screen, row: u16, col: u16) -> Page {
     let mut first = row;
     while let Some(above) = first.checked_sub(1)
         && screen.row_wrapped(above)
@@ -650,33 +644,7 @@ fn line_at(screen: &vt100::Screen, row: u16, col: u16, scrolled: usize) -> Page 
         last = below;
     }
     let rows = (first..=last).map(|at| read_row(screen, at)).collect();
-    let top = scrolled.saturating_add(usize::from(first));
-    Page::new(rows, top, 0, (row.saturating_sub(first), col))
-}
-
-// The word drawn from (`row`, `col`) on, across soft wraps; none if that cell holds no text.
-fn word_at(screen: &vt100::Screen, mut row: u16, col: usize) -> Option<String> {
-    let mut col = u16::try_from(col).ok()?;
-    let mut text = String::new();
-    loop {
-        match slot(screen.cell(row, col)) {
-            Slot::Text(part) => text.push_str(&part),
-            Slot::Tail if !text.is_empty() => {}
-            Slot::Blank | Slot::Tail => break,
-        }
-        col = col.saturating_add(1);
-        if col >= COLUMNS.get() {
-            if !screen.row_wrapped(row) {
-                break;
-            }
-            row = row.saturating_add(1);
-            col = 0;
-            if row >= ROWS.get() {
-                break;
-            }
-        }
-    }
-    (!text.is_empty()).then_some(text)
+    Page::new(rows, 0, (row.saturating_sub(first), col))
 }
 
 fn read_row(screen: &vt100::Screen, row: u16) -> Row {
@@ -693,7 +661,10 @@ fn slot(cell: Option<&vt100::Cell>) -> Slot {
     match cell {
         Some(cell) if cell.is_wide_continuation() => Slot::Tail,
         Some(cell) if cell.contents().chars().all(char::is_whitespace) => Slot::Blank,
-        Some(cell) => Slot::Text(cell.contents().to_owned()),
+        Some(cell) => Slot::Text {
+            text: cell.contents().to_owned(),
+            stamp: stamp_of(cell),
+        },
         None => Slot::Blank,
     }
 }
@@ -701,8 +672,6 @@ fn slot(cell: Option<&vt100::Cell>) -> Slot {
 // Rows joined into lines across soft wraps; a place is (line, slot).
 struct Page {
     lines: Vec<Vec<Slot>>,
-    // Each line's first row, counted as `Note::row` is.
-    heads: Vec<usize>,
     cursor: (usize, usize),
 }
 
@@ -712,15 +681,21 @@ struct Word {
     // The slot after its last.
     end: usize,
     text: String,
+    stamps: Vec<Option<u64>>,
+}
+
+impl Word {
+    // None when a character in it was never stamped, so it matches no ending.
+    fn stamps(&self) -> Option<Vec<u64>> {
+        self.stamps.iter().copied().collect()
+    }
 }
 
 impl Page {
-    // `rows` start at row `top`; `cursor` is the screen's, below `above` rows read from the
-    // scrollback.
-    fn new(rows: Vec<Row>, top: usize, above: usize, (row, col): (u16, u16)) -> Self {
+    // `cursor` is the screen's, below `above` rows read from the scrollback.
+    fn new(rows: Vec<Row>, above: usize, (row, col): (u16, u16)) -> Self {
         let cursor_row = above + usize::from(row);
         let mut lines: Vec<Vec<Slot>> = Vec::new();
-        let mut heads = Vec::new();
         let mut cursor = (0, 0);
         let mut open = false;
         for (index, row) in rows.into_iter().enumerate() {
@@ -732,7 +707,6 @@ impl Page {
                 }
                 Some(_) | None => {
                     lines.push(row.slots);
-                    heads.push(top.saturating_add(index));
                     0
                 }
             };
@@ -741,18 +715,7 @@ impl Page {
             }
             open = row.wrapped;
         }
-        Self {
-            lines,
-            heads,
-            cursor,
-        }
-    }
-
-    // The row and column where `word` starts.
-    fn place(&self, word: &Word) -> (usize, usize) {
-        let columns = usize::from(COLUMNS.get());
-        let head = self.heads.get(word.line).copied().unwrap_or_default();
-        (head + word.start / columns, word.start % columns)
+        Self { lines, cursor }
     }
 
     fn words(&self) -> Vec<Word> {
@@ -761,17 +724,19 @@ impl Page {
             let mut open: Option<Word> = None;
             for (at, slot) in line.iter().enumerate() {
                 match (slot, &mut open) {
-                    (Slot::Text(text), Some(word)) => {
+                    (Slot::Text { text, stamp }, Some(word)) => {
                         word.text.push_str(text);
+                        word.stamps.push(*stamp);
                         word.end = at + 1;
                     }
                     (Slot::Tail, Some(word)) => word.end = at + 1,
-                    (Slot::Text(text), None) => {
+                    (Slot::Text { text, stamp }, None) => {
                         open = Some(Word {
                             line: index,
                             start: at,
                             end: at + 1,
                             text: text.clone(),
+                            stamps: vec![*stamp],
                         });
                     }
                     (Slot::Blank | Slot::Tail, _) => words.extend(open.take()),
@@ -797,7 +762,7 @@ impl Page {
                 !line
                     .iter()
                     .skip(word.end)
-                    .any(|slot| matches!(slot, Slot::Text(_) | Slot::Tail))
+                    .any(|slot| matches!(slot, Slot::Text { .. } | Slot::Tail))
             })
     }
 }
@@ -989,6 +954,58 @@ mod tests {
                 matches!(outcome(chunks), Err(ClaudeLoginError::UnfinishedToken)),
                 "{chunks:?}"
             );
+        }
+    }
+
+    // An ended draw leaves the screen while an unended draw of the same text moves into its cells.
+    #[test]
+    fn an_ending_does_not_pass_to_a_draw_moved_into_its_cells() {
+        let cut = &TOKEN[..18];
+        let deleted_line = format!("{cut} (preview)\r\n{cut}\x1b[H\x1b[M");
+        let region = format!("\r\n{cut} (preview)\r\n{cut}\x1b[2;3r\x1b[S\x1b[r");
+        let inserted_line = format!("\x1b[47H{cut}\x1b[48H{cut} (preview)\x1b[47H\x1b[L");
+        let scrolled_down = format!("\x1b[47H{cut}\x1b[48H{cut} (preview)\x1b[T");
+        let deleted_chars = format!("{cut} {cut}\r\x1b[19P");
+        let inserted_chars = format!("\x1b[987G{cut}\x1b[1006G{cut} \x1b[987G\x1b[19@");
+        for output in [
+            deleted_line,
+            region,
+            inserted_line,
+            scrolled_down,
+            deleted_chars,
+            inserted_chars,
+        ] {
+            assert!(
+                matches!(
+                    outcome(&[output.as_bytes()]),
+                    Err(ClaudeLoginError::UnfinishedToken)
+                ),
+                "{output:?}"
+            );
+        }
+    }
+
+    // The word starts on a row now in the scrollback; the part still on the screen is redrawn.
+    #[test]
+    fn a_wrapped_word_redrawn_below_the_scrollback_is_unfinished() {
+        let cut = &TOKEN[..18];
+        let output = format!("\x1b[1010G{cut} (preview)\x1b[S\x1b[H\x1b[2K{}", &cut[15..]);
+        assert!(matches!(
+            outcome(&[output.as_bytes()]),
+            Err(ClaudeLoginError::UnfinishedToken)
+        ));
+    }
+
+    #[test]
+    fn an_ended_token_the_child_moves_keeps_its_ending() {
+        for output in [
+            format!("header\r\n{TOKEN}\r\n\x1b[H\x1b[M"),
+            format!("{TOKEN}\r\n\x1b[H\x1b[L"),
+            format!("  {TOKEN}\r\n\x1b[A\r\x1b[2P"),
+            format!("\r\n\r\n{TOKEN}\r\n\x1b[2;10r\x1b[S\x1b[r"),
+            format!("{TOKEN}\r\n\x1b[?1049h\x1b[2Jother\r\n\x1b[?1049l"),
+        ] {
+            assert_eq!(outcome(&[output.as_bytes()]).unwrap(), TOKEN, "{output:?}");
         }
     }
 
