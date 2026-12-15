@@ -24,6 +24,26 @@ def summary(passed=0, failed=0, ignored=0, filtered=0):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_parent_child_write_interleavings(self):
+        from itertools import combinations
+
+        parent = ["test other ... ", "ok", "\n"]
+        child = ["\nrunning 1 test\n", "test child ... ", "ok", "\n",
+                 "\n" + summary(passed=1, filtered=1)]
+        count = len(parent) + len(child)
+        cases = [case("child"), case("other")]
+        for positions in combinations(range(count), len(parent)):
+            a, b = iter(parent), iter(child)
+            writes = "".join(next(a if i in positions else b) for i in range(count))
+            output = "running 2 tests\n" + writes + "test child ... ok\n" + summary(passed=2)
+            with self.subTest(positions=positions, writes=writes):
+                outer, children = profile.parse_harness(output.encode(), cases)
+                self.assertEqual(outer["passed"], 2)
+                self.assertEqual(children[0]["cases"], [{"name": "child", "status": "passed"}])
+                for damaged in ["FAILED", ""]:
+                    with self.assertRaises(profile.ProfileError):
+                        profile.parse_harness(output.replace("ok", damaged, 1).encode(), cases)
+
     def test_ci_1216_keeps_86_top_level_results_separate_from_eight_children(self):
         passed = [
             217, 3, 4, 20, 89, 1, 1, 59, 3, 5, 1, 1, 1, 1, 98, 1, 1, 1, 3, 5, 49, 10,
@@ -61,10 +81,35 @@ class HarnessTests(unittest.TestCase):
                          [121, 121, 121, 70, 70, 70, 26, 48])
         self.assertEqual(observations[75][1][0]["cases"], [{"name": "case_0", "status": "passed"}])
 
+    def test_parent_finishes_after_a_child_header_before_the_child_case(self):
+        output = ("running 3 tests\ntest first ... \nrunning 1 test\nok\n"
+                  "test child ... test other ... ok\nok\n"
+                  + summary(passed=1, filtered=2)
+                  + "test child ... ok\n" + summary(passed=3))
+        cases = [case(name) for name in ("first", "child", "other")]
+        outer, children = profile.parse_harness(output.encode(), cases)
+        self.assertEqual(outer["passed"], 3)
+        self.assertEqual(children[0]["cases"], [{"name": "child", "status": "passed"}])
+        for damaged in (output.replace("test\nok\n", "test\n", 1),
+                        output.replace("test\nok\n", "test\nFAILED\n", 1)):
+            with self.subTest(damaged=damaged), self.assertRaises(profile.ProfileError):
+                profile.parse_harness(damaged.encode(), cases)
+
     def test_rejects_overlapping_child_summaries_without_independent_scope(self):
         output = b"running 1 test\nrunning 1 test\nrunning 1 test\n"
         with self.assertRaisesRegex(profile.ProfileError, "ambiguous"):
             profile.parse_harness(output, [case("one")])
+
+    def test_broker_log_can_follow_a_complete_case_before_its_newline(self):
+        log = '{"timestamp":"2026-12-12T10:20:22Z","level":"INFO","message":"loaded","target":"broker"}'
+        output = "running 1 test\ntest one ... ok" + log + "\n\n" + summary(passed=1)
+        outer, children = profile.parse_harness(output.encode(), [case("one")])
+        self.assertEqual(outer["cases"], [{"name": "one", "status": "passed"}])
+        self.assertEqual(children, [])
+        for damaged in [output.replace("ok{", "{"), output.replace("ok{", "FAILED{"),
+                        output.replace(log, log[:-1]), output.replace(log, log + "test one ... ok")]:
+            with self.subTest(damaged=damaged), self.assertRaises(profile.ProfileError):
+                profile.parse_harness(damaged.encode(), [case("one")])
 
     def test_rejects_duplicate_unrelated_names_even_with_matching_summary(self):
         output = "running 2 tests\ntest one ... ok\ntest one ... ok\n" + summary(passed=2)

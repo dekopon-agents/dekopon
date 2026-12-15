@@ -243,6 +243,17 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_otel",
         )
 
+    def test_workspace_test_runner_selects_the_rust_lane(self) -> None:
+        for path in (
+            "scripts/profile-tests.py",
+            "scripts/shard-tests.py",
+            "scripts/shard-weights.json",
+            "scripts/test_profile_tests.py",
+            "scripts/test_shard_tests.py",
+        ):
+            with self.subTest(path=path):
+                self.assert_selected([path], "run_rust", "run_otel")
+
     def test_ci_control_changes_fail_open_to_every_lane(self) -> None:
         self.assert_selected([".github/workflows/ci.yml"], *CATEGORIES)
 
