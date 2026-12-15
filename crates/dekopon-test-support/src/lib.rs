@@ -16,6 +16,7 @@ use std::{
 mod broker;
 mod capture;
 mod driver;
+mod exported;
 mod model;
 #[cfg(feature = "agent-runtime")]
 mod runtime;
@@ -28,6 +29,7 @@ pub use driver::{
     RecordingProgress, RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream,
     RecordingTyping, StreamCall,
 };
+pub use exported::ExportedSpans;
 pub use model::{ScriptedStreamModel, scripted_text};
 #[cfg(feature = "agent-runtime")]
 pub use runtime::BlockedRuntime;

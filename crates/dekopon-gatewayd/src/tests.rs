@@ -4499,6 +4499,27 @@ impl ChatDriver for PartialDeliveryDriver {
     }
 }
 
+/// A chat transport whose reply panics, so the progress worker dies before it answers.
+struct PanickingDriver;
+
+#[async_trait]
+impl ChatDriver for PanickingDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
+    async fn reply(
+        &self,
+        _target: &ReplyTarget,
+        _reply: OutboundReply,
+    ) -> Result<(), TransportError> {
+        panic!("the transport task died");
+    }
+}
+
 fn capability(id: &str) -> AvailableCapability {
     serde_json::from_value(json!({
         "provider": "cli-probe",
@@ -24098,6 +24119,12 @@ async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
             Arc::new(PartialDeliveryDriver) as Arc<dyn ChatDriver>,
             "reply-failed",
             "response",
+        ),
+        (
+            Ok(answer("done")),
+            Arc::new(PanickingDriver) as Arc<dyn ChatDriver>,
+            "reply-failed",
+            "progress-worker",
         ),
     ] {
         let (capture, _guard) = capture_spans();

@@ -4141,17 +4141,25 @@ async fn a_trap_logs_its_cause_only_on_the_execution_record() {
 async fn an_exit_code_leaves_the_execution_span_unmarked_and_a_crash_marks_it() {
     use tracing_subscriber::prelude::*;
 
-    for (invoke, error, marked) in [
+    for (invoke, error, status) in [
         (
             "i32.const 16 i32.const 257 i32.store16 i32.const 16",
             "provider-failure",
-            false,
+            opentelemetry::trace::Status::Unset,
         ),
-        ("unreachable", "provider-trap", true),
+        (
+            "unreachable",
+            "provider-trap",
+            opentelemetry::trace::Status::error("provider-trap"),
+        ),
     ] {
         let capture = dekopon_test_support::CaptureLayer::workspace();
-        let _subscriber =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let exported = dekopon_test_support::ExportedSpans::default();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(capture.clone())
+                .with(exported.layer()),
+        );
         let result = invoke_stdio_probe(invoke, BrokerHostLimits::default()).await;
         assert_eq!(result.error.as_deref(), Some(error), "{result:?}");
         let execute = capture
@@ -4173,13 +4181,7 @@ async fn an_exit_code_leaves_the_execution_span_unmarked_and_a_crash_marks_it() 
                 .any(|record| record.field("error") == Some(error)),
             "{execute:?}"
         );
-        assert_eq!(
-            execute
-                .iter()
-                .any(|record| record.field("otel.status_code") == Some("error")),
-            marked,
-            "{execute:?}"
-        );
+        assert_eq!(exported.statuses("broker.execute"), [status], "{execute:?}");
     }
 }
 

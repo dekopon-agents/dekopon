@@ -1839,10 +1839,13 @@ dependencies = [
  "dekopon-model",
  "dekopon-process",
  "dekopon-shell",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "parking_lot 0.13.0",
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
 ]
 

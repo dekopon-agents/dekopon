@@ -117,6 +117,8 @@ pub(super) struct Destination {
     authority: String,
     request_bytes: u64,
     span: tracing::Span,
+    /// Armed while a storage request is out, so an abandoned one is marked red.
+    in_flight: super::InFlight,
 }
 
 #[derive(Default)]
@@ -196,6 +198,7 @@ impl Destination {
             authority: prepared.authority,
             request_bytes: prepared.request_bytes,
             span: tracing::Span::none(),
+            in_flight: super::InFlight::default(),
         })
     }
 }
@@ -398,6 +401,7 @@ impl BufferedHttpClient {
             otel.status_code = tracing::field::Empty
         );
         let index = self.evidence.len();
+        let mut in_flight = super::InFlight::armed(&span);
         let api = self
             .send_with_metadata(
                 Request {
@@ -411,6 +415,7 @@ impl BufferedHttpClient {
             .instrument(span.clone())
             .await;
         self.record_request(&span, index, &api);
+        in_flight.settle();
         api.map_err(DownloadError::from)
     }
 
@@ -450,6 +455,7 @@ impl BufferedHttpClient {
             .fetch_storage_checked(destination, expected, scan, directory)
             .await;
         self.record_storage_request(&destination.span, index, &result);
+        destination.in_flight.settle();
         result
     }
 
@@ -549,6 +555,7 @@ impl BufferedHttpClient {
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );
+        destination.in_flight = super::InFlight::armed(&span);
         destination.span = span.clone();
         async {
             let grant = self.grant.as_ref().ok_or(DownloadError::Denied)?;
@@ -1920,6 +1927,7 @@ mod tests {
                 authority: hostname.to_owned(),
                 request_bytes: 256,
                 span: tracing::Span::none(),
+                in_flight: crate::InFlight::default(),
             },
             server,
         )

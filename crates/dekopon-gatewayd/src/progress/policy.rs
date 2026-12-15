@@ -304,7 +304,7 @@ impl ProgressPolicy {
         };
         self.seal();
         let (done, wait) = oneshot::channel();
-        let delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
+        let mut delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
             wait.await.unwrap_or(Delivery::NotDelivered)
         } else {
             Delivery::NotDelivered
@@ -317,6 +317,12 @@ impl ProgressPolicy {
                 event = "gateway_progress_worker_failed",
                 "gateway.progress.worker.failed"
             );
+            // A worker that died without sending is why nothing was delivered.
+            if delivered == Delivery::NotDelivered {
+                delivered = Delivery::Failed {
+                    cause: "progress-worker",
+                };
+            }
         }
         delivered
     }

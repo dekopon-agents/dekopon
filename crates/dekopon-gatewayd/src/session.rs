@@ -4810,7 +4810,9 @@ async fn session_turn(
             },
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
-            failure: reply_failure.or(turn_failure),
+            // A reply with no transport error behind it, such as a question with no thread to
+            // ask in, still names why the span is red.
+            failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
         }
     }
 }

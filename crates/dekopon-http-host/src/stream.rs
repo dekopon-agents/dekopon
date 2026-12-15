@@ -475,11 +475,13 @@ impl BufferedHttpClient {
             otel.status_code = tracing::field::Empty
         );
         let index = self.evidence.len();
+        let mut in_flight = super::InFlight::armed(&span);
         let result = self
             .stream_checked(request, directory)
             .instrument(span.clone())
             .await;
         self.record_request(&span, index, &result);
+        in_flight.settle();
         result
     }
 

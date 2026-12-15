@@ -4028,7 +4028,6 @@ impl Broker {
         );
         let execution = tracing::Span::current();
         execution.record("outcome", "failed");
-        execution.record("otel.status_description", reason);
         execution.record("error", reason);
         emit_audit_event(&event);
         InvocationResult {
@@ -4394,6 +4393,7 @@ impl Broker {
         let credential = match credential {
             Ok(credential) => credential,
             Err(error) => {
+                let refused = matches!(error, CredentialFailure::Binding);
                 let (code, detail) = match error {
                     CredentialFailure::Resolution(source) => {
                         dekopon_core::warn_event!(
@@ -4431,6 +4431,9 @@ impl Broker {
                         )
                     }
                 };
+                if !refused {
+                    mark_fault(&tracing::Span::current(), code);
+                }
                 return Ok(self.fail_authorized_before_provider(
                     context,
                     &invocation_id,
@@ -4524,7 +4527,7 @@ impl Broker {
                 }
                 let error = public_host_error(&failure.error).to_owned();
                 if host_error_is_fault(&failure.error) {
-                    tracing::Span::current().record("otel.status_code", "error");
+                    mark_fault(&tracing::Span::current(), &error);
                 }
                 let detail = provider_failure_detail(&failure.error);
                 let mut evidence = vec![policy_evidence];
@@ -4588,7 +4591,6 @@ impl Broker {
             }
         }
         if let Some(error) = result.error.as_deref() {
-            execution.record("otel.status_description", error);
             execution.record("error", error);
         }
         if let Some(detail) = result.detail.as_ref() {
@@ -5730,6 +5732,13 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
         | BrokerHostError::Invoke { .. }
         | BrokerHostError::StdioAdmission { .. } => None,
     }
+}
+
+/// Marks a span red with its reason. `otel.status_description` alone turns an exported span
+/// red, so it is written only here, for a fault, never for a refusal, a limit or an exit code.
+fn mark_fault(span: &tracing::Span, reason: &str) {
+    span.record("otel.status_code", "error");
+    span.record("otel.status_description", reason);
 }
 
 fn host_error_is_fault(error: &BrokerHostError) -> bool {
