@@ -62,7 +62,6 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vt100 = "0.18.1"
-vte = "0.15.0"
 
 [dev-dependencies]
 wat = "=1.262.0"

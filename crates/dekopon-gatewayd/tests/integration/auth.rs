@@ -395,7 +395,6 @@ echo "Welcome to the stand-in"
 start=$(printf '%.40s' "$ADDRESS")
 case "$MODE" in
   prepainted) printf '%100s\rSign in: %s' '' "$start"; sleep 0.2; printf '\033[2m%s\033[0m\n' "${ADDRESS#"$start"}" ;;
-  saved) printf 'Sign in: %s\0337\033[H*\0338' "$start"; sleep 0.2; printf '%s\n' "${ADDRESS#"$start"}" ;;
   *) printf 'Sign in: \033]8;;%s\007\033[2m%s\033[0m\n' "$ADDRESS" "$ADDRESS" ;;
 esac
 printf 'Paste code here if prompted > '
@@ -410,9 +409,10 @@ case "$MODE" in
   homed) printf '%.18s\033[H' "$TOKEN"; exit 0 ;;
   backed) printf '%.18s\033[1D' "$TOKEN"; exit 0 ;;
   prepainted) printf '%100s\r\033[1m%.18s' '' "$TOKEN"; sleep 0.2; printf '\033[31m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
-  saved) printf '%.18s\0337\033[H*\0338' "$TOKEN"; sleep 0.2; printf '%s\n' "${TOKEN#??????????????????}" ;;
-  styled) printf '%.18s\033[1m%s\033[0m\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
-  drawn) printf '\033[2CYour\033[1COAuth\033[1Ctoken:\033[1C\033[1m%.18s\033[?25l\033(B\033[38;5;246m%s\033[0m\033[?25h\033[1C(valid\033[1Cfor\033[1Ca\033[1Cyear)\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
+  split) printf '%.18s' "$TOKEN"; sleep 0.2; printf '\033[1m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
+  loading) for i in 1 2 3; do printf 'Loading...'; sleep 0.1; printf '\r\033[2K'; done; printf '%s\n' "$TOKEN" ;;
+  repaint) sleep 0.5; printf '\033[H\033[2JYour OAuth token (valid for 1 year):\n\n%s\n' "$TOKEN" ;;
+  fail) echo "$TOKEN"; exit 1 ;;
   tty) printf '%s\n' "$MARKER" > /dev/tty && echo yes > "$RECORD/tty"; echo "$TOKEN" ;;
   glued) printf '%.18s\342\200\246%s\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
   help) echo "Help: https://docs.example.test/help?t=$TOKEN"; echo "$TOKEN" ;;
@@ -421,7 +421,6 @@ esac
 echo "Store this token securely."
 case "$MODE" in
   leftover) echo '{}' > "$CLAUDE_CONFIG_DIR/settings.json"; echo '{}' > "$CLAUDE_CONFIG_DIR/$TOKEN" ;;
-  fail) exit 3 ;;
 esac
 exit 0
 "#;
@@ -567,7 +566,7 @@ fn assert_written(stand_in: &StandIn, output: &Output, context: &str) {
 
 #[test]
 fn claude_login_writes_the_token_privately_and_shows_only_the_address() {
-    for mode in ["ok", "styled", "drawn", "prepainted", "saved"] {
+    for mode in ["ok", "split", "loading", "repaint", "prepainted"] {
         let stand_in = StandIn::new();
 
         let output = stand_in.login(mode);
@@ -596,7 +595,7 @@ fn claude_login_writes_a_readable_private_file_under_any_umask() {
 #[test]
 fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
     for (mode, diagnostic) in [
-        ("fail", "exit status: 3"),
+        ("fail", "exit status: 1"),
         ("none", "no token found"),
         ("two", "more than one token"),
         ("last", "runs into the end of its output"),
