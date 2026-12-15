@@ -178,7 +178,7 @@ impl DiscordTransport {
             .header("authorization", format!("Bot {}", self.token.expose()))
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         let body = decode(response).await?;
         let gateway = body["url"].as_str().ok_or(TransportError::Response)?;
         // Validate the gateway URL before retaining it, since the bot token is sent to it on
@@ -291,7 +291,7 @@ impl DiscordTransport {
         }
         if self.session_starts.is_none_or(|limit| limit.remaining == 0) {
             return Err(TransportError::Service {
-                code: "session-start-limit-exhausted".to_owned(),
+                code: "session-start-limit-exhausted".into(),
             });
         }
         if let Some(previous) = self.last_identify {
@@ -309,7 +309,7 @@ impl DiscordTransport {
         };
         if limit.remaining == 0 {
             return Err(TransportError::Service {
-                code: "session-start-limit-exhausted".to_owned(),
+                code: "session-start-limit-exhausted".into(),
             });
         }
         limit.remaining -= 1;
@@ -393,7 +393,10 @@ impl DiscordTransport {
                         }
                         if FATAL_GATEWAY_CLOSE_CODES.contains(&code) {
                             return Err(TransportError::Service {
-                                code: format!("gateway-close-{code}"),
+                                code: dekopon_core::RemoteText::numbered(
+                                    "gateway-close-",
+                                    i64::from(code),
+                                ),
                             });
                         }
                     }
@@ -1380,12 +1383,15 @@ impl CancelButton for DiscordDriver {
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status().is_success() {
             return Ok(());
         }
         Err(TransportError::Service {
-            code: format!("http-{}", response.status().as_u16()),
+            code: dekopon_core::RemoteText::numbered(
+                "http-",
+                i64::from(response.status().as_u16()),
+            ),
         })
     }
 }
@@ -1500,7 +1506,7 @@ impl DiscordDriver {
     ) -> Result<reqwest::Response, TransportError> {
         if self.rest_cooldown().is_some() {
             return Err(TransportError::Service {
-                code: "liveness-cooldown".to_owned(),
+                code: "liveness-cooldown".into(),
             });
         }
         let response = request
@@ -1508,11 +1514,11 @@ impl DiscordDriver {
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
             self.rate_limit(response).await?;
             return Err(TransportError::Service {
-                code: "http-429".to_owned(),
+                code: "http-429".into(),
             });
         }
         Ok(response)
@@ -1524,7 +1530,10 @@ impl DiscordDriver {
             return Ok(());
         }
         Err(TransportError::Service {
-            code: format!("http-{}", response.status().as_u16()),
+            code: dekopon_core::RemoteText::numbered(
+                "http-",
+                i64::from(response.status().as_u16()),
+            ),
         })
     }
 
@@ -1607,14 +1616,14 @@ impl DiscordDriver {
     ) -> Result<(), TransportError> {
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
-                code: "answer-has-attachments".to_owned(),
+                code: "answer-has-attachments".into(),
             });
         }
         let mut bodies = answer_bodies(reply).into_iter();
         let mut body = bodies.next().ok_or(TransportError::Response)?;
         if bodies.next().is_some() {
             return Err(TransportError::Service {
-                code: "answer-too-long".to_owned(),
+                code: "answer-too-long".into(),
             });
         }
         if body.get("embeds").is_none() {
@@ -1732,10 +1741,7 @@ impl DiscordDriver {
         if status.is_success() {
             return decode(response).await.map(Some);
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body = super::reply_body(status, &bytes)?;
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             && let Some(wait) = self.record_rate_limit(&body)
@@ -1747,7 +1753,6 @@ impl DiscordDriver {
         Err(TransportError::ReplyRefused {
             status: status.as_u16(),
             service_code: body["code"].as_i64(),
-            reason: None,
         })
     }
 
@@ -1782,17 +1787,11 @@ impl DiscordDriver {
         if self.rest_cooldown().is_some() {
             return Err(TransportError::RestCooldown);
         }
-        request
-            .send()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))
+        request.send().await.map_err(super::request_failed)
     }
 
     async fn rate_limit(&self, response: reqwest::Response) -> Result<Duration, TransportError> {
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
         self.record_rate_limit(&body)
@@ -1867,19 +1866,18 @@ impl DiscordDriver {
             .get(url)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if !response.status().is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", response.status().as_u16()),
+                code: dekopon_core::RemoteText::numbered(
+                    "http-",
+                    i64::from(response.status().as_u16()),
+                ),
             });
         }
         let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let mut body = asset_buffer(response.content_length(), limit);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
             let size = body.len().saturating_add(chunk.len()) as u64;
             if size > max_bytes {
                 return Err(TransportError::AssetTooLarge {
@@ -1911,11 +1909,11 @@ impl DiscordDriver {
             .header("authorization", format!("Bot {}", self.token.expose()))
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
             self.rate_limit(response).await?;
             return Err(TransportError::Service {
-                code: "http-429".to_owned(),
+                code: "http-429".into(),
             });
         }
         let body = decode(response).await?;
@@ -2300,23 +2298,20 @@ fn client() -> Result<reqwest::Client, TransportError> {
             " (+https://github.com/dekopon-agents/dekopon)"
         ))
         .build()
-        .map_err(|source| TransportError::Request(Box::new(source)))
+        .map_err(super::request_failed)
 }
 
 async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|source| TransportError::Request(Box::new(source)))?;
+    let bytes = response.bytes().await.map_err(super::request_failed)?;
     let body =
         serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
     if status.is_success() {
         return Ok(body);
     }
     let code = body["code"].as_i64().filter(|code| *code != 0).map_or_else(
-        || format!("http-{}", status.as_u16()),
-        |code| code.to_string(),
+        || dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
+        |code| dekopon_core::RemoteText::numbered("", code),
     );
     Err(TransportError::Service { code })
 }
@@ -2508,12 +2503,12 @@ mod unit_tests {
     fn fatal_gateway_close_codes_stop_instead_of_reconnecting_forever() {
         for code in [4004, 4010, 4011, 4012, 4013] {
             assert!(is_fatal(&TransportError::Service {
-                code: format!("gateway-close-{code}"),
+                code: dekopon_core::RemoteText::numbered("gateway-close-", i64::from(code)),
             }));
         }
         assert!(is_fatal(&TransportError::DisallowedIntents));
         assert!(!is_fatal(&TransportError::Service {
-            code: "gateway-close-4009".to_owned(),
+            code: "gateway-close-4009".into(),
         }));
     }
 
@@ -3041,7 +3036,6 @@ mod unit_tests {
             Err(TransportError::ReplyRefused {
                 status: 429,
                 service_code: None,
-                reason: None,
             })
         ));
         let until = driver

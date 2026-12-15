@@ -4,7 +4,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use dekopon_core::{Redacted, error_chain};
+use dekopon_core::Redacted;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::{
     StatusCode,
@@ -256,12 +256,12 @@ impl GithubAppCredential {
         let status = response.status();
         tracing::Span::current().record("http.response.status_code", status.as_u16());
         if status == StatusCode::UNAUTHORIZED {
-            tracing::error!(
-                event = "broker_github_app_credential_reauth_required",
+            dekopon_core::error_event!(
+                event: "broker_github_app_credential_reauth_required",
+                class: "reauthorization-required",
                 credential = %self.name,
                 http.response.status_code = status.as_u16(),
-                causes = "a revoked or wrong key, a deleted App, or a clock more than a minute ahead",
-                "broker.github.app.credential.reauth.required"
+                causes = "a revoked or wrong key, a deleted App, or a clock more than a minute ahead"
             );
             return Err(RefreshError::ReauthorizationRequired);
         }
@@ -304,13 +304,12 @@ impl GithubAppCredential {
         }
     }
 
-    fn failed(&self, category: &'static str, error: Option<&dyn std::error::Error>) {
-        tracing::warn!(
-            event = "broker_github_app_credential_refresh_failed",
+    fn failed(&self, category: &'static str, error: Option<&reqwest::Error>) {
+        dekopon_core::warn_event!(
+            event: "broker_github_app_credential_refresh_failed",
+            class: category,
             credential = %self.name,
-            category = category,
-            error = error.map(|error| tracing::field::display(error_chain(error))),
-            "broker.github.app.credential.refresh.failed"
+            error = error.map(|error| dekopon_core::cause_chain(error))
         );
     }
 }
@@ -718,7 +717,10 @@ mod tests {
                 events[0].field("event"),
                 Some("broker_github_app_credential_refresh_failed")
             );
-            assert_eq!(events[0].field("category"), Some("token-endpoint-rejected"));
+            assert_eq!(
+                events[0].field("error.type"),
+                Some("token-endpoint-rejected")
+            );
             assert_eq!(events[0].field("error"), None);
             assert_eq!(
                 events[0].field("message"),

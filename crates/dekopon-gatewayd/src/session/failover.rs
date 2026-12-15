@@ -134,12 +134,12 @@ impl ChatModel for Model<'_> {
                 return Err(error);
             };
             let from = active.client.model_key();
-            tracing::warn!(
+            dekopon_core::warn_event!(
+                event: "gateway_model_failover",
+                class: error.kind().as_str(),
+                error: &error,
                 model.from = from.upstream(),
-                model.to = next.vendor_model(),
-                error.type = error.kind().as_str(),
-                %error,
-                "gateway.model.failover"
+                model.to = next.vendor_model()
             );
             if *self.cancel.borrow() || on_event(TurnEvent::RetryAnswered).is_break() {
                 return Err(InferenceError::Cancelled);
@@ -151,10 +151,10 @@ impl ChatModel for Model<'_> {
                 | SessionError::TransportId(_)
                 | SessionError::ModelCredential(_)
                 | SessionError::Prompt(_) => {
-                    tracing::error!(
-                        error = %dekopon_core::error_chain(&error),
-                        category = error.category(),
-                        "gateway.model.bind.failed"
+                    dekopon_core::error_event!(
+                        event: "gateway_model_bind_failed",
+                        class: error.category(),
+                        error: &error
                     );
                     RequestError::Unavailable {
                         model: next.name().to_owned(),

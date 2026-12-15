@@ -85,11 +85,11 @@ impl LeftWork {
         }
         // Outside work has no deadline, so however old an entry is, its job may still be running.
         if held.len() >= MAX_HELD {
-            tracing::warn!(
-                event = "gateway_left_work_not_remembered",
+            dekopon_core::warn_event!(
+                event: "gateway_left_work_not_remembered",
+                class: "full",
                 capability = %work.capability,
-                held = held.len(),
-                "gateway.left_work.not_remembered"
+                held = held.len()
             );
             return false;
         }
@@ -171,12 +171,9 @@ impl LeftWork {
 
 fn observe(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result {
-        let failure = dekopon_core::TaskOutcome::from_join_error(error);
-        tracing::error!(
-            event = "gateway_left_work_task_failed",
-            failure = failure.category(),
-            error = %failure,
-            "gateway.left_work.task.failed"
+        dekopon_core::error_event!(
+            event: "gateway_left_work_task_failed",
+            class: dekopon_core::TaskOutcome::from_join_error(error).category()
         );
     }
 }
@@ -389,7 +386,7 @@ async fn cancel(
     let result = timeout(broker.frame.io_timeout, invoke)
         .instrument(span.clone())
         .await;
-    let (outcome, reason) = match result {
+    let (outcome, reason, error) = match result {
         Ok(Ok(result)) => match result.outcome {
             InvocationOutcome::Succeeded => {
                 span.record("outcome", "succeeded");
@@ -402,29 +399,27 @@ async fn cancel(
                 left.cancelled(&id);
                 return;
             }
-            InvocationOutcome::Denied => ("denied", result.error),
+            InvocationOutcome::Denied => ("denied", result.error, None),
             InvocationOutcome::Failed => (
                 "failed",
                 match result.exit_status {
                     Some(status) => Some(format!("exit status {status}")),
                     None => result.error,
                 },
+                None,
             ),
         },
-        Ok(Err(error)) => (
-            "broker",
-            Some(dekopon_core::error_chain(&error).to_string()),
-        ),
-        Err(_elapsed) => ("timeout", None),
+        Ok(Err(error)) => ("broker", None, Some(dekopon_core::cause_chain(&error))),
+        Err(_elapsed) => ("timeout", None, None),
     };
     span.record("outcome", outcome);
     span.record("otel.status_code", "error");
     span.in_scope(|| {
-        tracing::warn!(
-            event = "gateway_left_work_cancel_failed",
-            outcome,
+        dekopon_core::warn_event!(
+            event: "gateway_left_work_cancel_failed",
+            class: outcome,
             reason,
-            "gateway.left_work.cancel.failed"
+            error
         );
     });
     // It may still run, so a later turn that waits on it can still end it.

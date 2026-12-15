@@ -156,11 +156,10 @@ impl Tail {
             Self::Clean => Ok(0),
             Self::Torn { at, bytes } => {
                 OpenOptions::new().write(true).open(path)?.set_len(at)?;
-                tracing::warn!(
-                    event = "gateway_journal_tail_truncated",
-                    reason = "incomplete-record",
-                    memory.discarded_bytes = bytes,
-                    "gateway.journal.tail.truncated"
+                dekopon_core::warn_event!(
+                    event: "gateway_journal_tail_truncated",
+                    class: "incomplete-record",
+                    memory.discarded_bytes = bytes
                 );
                 Ok(bytes)
             }
@@ -1840,10 +1839,10 @@ pub(super) fn append_to<T>(
     if result.is_err()
         && let Err(error) = file.set_len(length)
     {
-        tracing::warn!(
-            event = "gateway_journal_truncate_failed",
-            error.kind = ?error.kind(),
-            "gateway.journal.truncate.failed"
+        dekopon_core::warn_event!(
+            event: "gateway_journal_truncate_failed",
+            class: error.kind(),
+            error: &error
         );
     }
     result

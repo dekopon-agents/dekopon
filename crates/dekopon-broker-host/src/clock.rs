@@ -73,11 +73,10 @@ impl monotonic::Host for StoreState {
             Ok(nanos) => nanos,
             Err(source) => {
                 failure.get_or_insert(HostCallRejection::MonotonicOverflow);
-                tracing::error!(
-                    event = "provider_monotonic_read",
-                    status = "overflow",
-                    ?source,
-                    "provider.monotonic.read"
+                dekopon_core::error_event!(
+                    event: "provider_monotonic_read",
+                    class: "overflow",
+                    error: &source
                 );
                 return Err(
                     wasmtime::Error::new(source).context("monotonic invocation duration overflow")

@@ -319,7 +319,7 @@ impl PendingFollow {
                 {
                     resident.remove(&self.key);
                 }
-                tracing::warn!(
+                dekopon_core::warn_event!(
                     audit.event = "gateway.follow",
                     operation = "refused",
                     route = self.route,
@@ -1002,7 +1002,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                     )
                 }
                 Err(error) => {
-                    tracing::warn!(
+                    dekopon_core::warn_event!(
                         audit.event = "gateway.follow",
                         operation = "refused",
                         route,

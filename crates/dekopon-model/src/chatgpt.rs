@@ -321,28 +321,47 @@ impl CredentialFile {
         let result = async {
             let _lock = lock;
             let owner = Arc::clone(self);
-            let (mut credentials, adopted) = offload(move || {
-                owner.adopt(rejected.as_ref())
-            }).await.map_err(|source| ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source))))??;
+            let (mut credentials, adopted) = offload(move || owner.adopt(rejected.as_ref()))
+                .await
+                .map_err(|source| {
+                    ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(
+                        source,
+                    )))
+                })??;
             if adopted {
                 return Ok(resolved(credentials, Some(RefreshOutcome::Adopted)));
             }
-            credentials = refresh_credentials(&client.http, client.timeout, &self.endpoints, &credentials).await?;
+            credentials =
+                refresh_credentials(&client.http, client.timeout, &self.endpoints, &credentials)
+                    .await?;
             let owner = Arc::clone(self);
             let trace = OffloadTrace::capture(Some(tracing::Span::current()));
-            let (credentials, outcome) = offload(move || trace.in_scope(|| {
-                let outcome = match save_credentials(&owner.path, &credentials) {
-                    Ok(()) => RefreshOutcome::Rotated,
-                    Err(error) => {
-                        tracing::error!(event = "chatgpt_credential_save_failed", path = %owner.path.display(), error = %error, "chatgpt.credential.save.failed");
-                        RefreshOutcome::RotatedUnsaved
-                    }
-                };
-                owner.install(&credentials);
-                (credentials, outcome)
-            })).await.map_err(|source| ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source))))?;
+            let (credentials, outcome) = offload(move || {
+                trace.in_scope(|| {
+                    let outcome = match save_credentials(&owner.path, &credentials) {
+                        Ok(()) => RefreshOutcome::Rotated,
+                        Err(error) => {
+                            dekopon_core::error_event!(
+                                event: "chatgpt_credential_save_failed",
+                                class: "save",
+                                error: &error,
+                                path = %owner.path.display()
+                            );
+                            RefreshOutcome::RotatedUnsaved
+                        }
+                    };
+                    owner.install(&credentials);
+                    (credentials, outcome)
+                })
+            })
+            .await
+            .map_err(|source| {
+                ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source)))
+            })?;
             Ok(resolved(credentials, Some(outcome)))
-        }.instrument(span.clone()).await;
+        }
+        .instrument(span.clone())
+        .await;
         match &result {
             Ok(resolved) => record_refresh(
                 &span,
@@ -400,7 +419,11 @@ fn resolved(
 fn observe_refresh_task(result: Result<(), tokio::task::JoinError>) {
     if let Err(source) = result {
         let failure = dekopon_core::TaskOutcome::from_join_error(source);
-        tracing::error!(failure = failure.category(), error = %failure, "ChatGPT refresh task failed");
+        dekopon_core::error_event!(
+            event: "chatgpt_refresh_task_failed",
+            class: failure.category(),
+            error: &failure
+        );
     }
 }
 
@@ -668,10 +691,10 @@ async fn poll_device_login(
         {
             Ok(response) => response,
             Err(error) => {
-                tracing::warn!(
-                    event = "chatgpt_device_login_poll_failed",
-                    error = %error,
-                    "chatgpt.device.login.poll.failed"
+                dekopon_core::warn_event!(
+                    event: "chatgpt_device_login_poll_failed",
+                    class: "request",
+                    error: &error
                 );
                 transport_failure = Some(error.to_string());
                 interval = backed_off(interval);
@@ -782,7 +805,9 @@ async fn request_token<'a, const N: usize>(
         return Err(ChatGptError::TokenRefused {
             status,
             retry_after,
-            detail: secrets.sanitize(&oauth_detail(&body, code.as_deref())),
+            detail: secrets
+                .sanitize(&oauth_detail(&body, code.as_deref()))
+                .into(),
             code,
         });
     }
@@ -839,8 +864,19 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|source| ChatGptError::Protocol(secrets.sanitize(&source.to_string())))
+    // Serde quotes the value it refused, which can be a token or text the service echoed.
+    serde_json::from_slice(&bytes).map_err(|source| {
+        let problem = if source.is_data() {
+            "has a value of the wrong type or shape"
+        } else {
+            "is not valid JSON"
+        };
+        ChatGptError::Protocol(format!(
+            "authentication response {problem} at line {}, column {}",
+            source.line(),
+            source.column()
+        ))
+    })
 }
 
 async fn read_error_body(
@@ -1077,18 +1113,18 @@ fn sweep_stale_temporaries(path: &Path, keep: Option<&Path>) {
     for outcome in private_file::sweep_stale_temporaries(path, keep) {
         match outcome {
             TemporarySweep::Failed { path, source } => {
-                tracing::warn!(
-                    event = "chatgpt_credential_temporary_orphaned",
-                    path = %path.display(),
-                    error = %source,
-                    "chatgpt.credential.temporary.orphaned"
+                dekopon_core::warn_event!(
+                    event: "chatgpt_credential_temporary_orphaned",
+                    class: source.kind(),
+                    error: &source,
+                    path = %path.display()
                 );
             }
             TemporarySweep::Removed { path } => {
-                tracing::warn!(
-                    event = "chatgpt_credential_temporary_swept",
-                    path = %path.display(),
-                    "chatgpt.credential.temporary.swept"
+                dekopon_core::warn_event!(
+                    event: "chatgpt_credential_temporary_swept",
+                    class: "abandoned-write",
+                    path = %path.display()
                 );
             }
         }
@@ -1182,7 +1218,8 @@ pub enum ChatGptError {
         status: u16,
         retry_after: Option<Duration>,
         code: Option<String>,
-        detail: String,
+        #[source]
+        detail: dekopon_core::RemoteText,
     },
     #[error("ChatGPT device login timed out after 15 minutes")]
     LoginTimeout,
@@ -2984,6 +3021,12 @@ mod tests {
             "the refusal must carry the OAuth code a caller classifies on, as a field"
         );
         assert!(detail.contains("token expired or revoked"), "{detail}");
+        let logged = dekopon_core::cause_chain(&refused);
+        assert!(!logged.contains("token expired or revoked"), "{logged}");
+        assert!(
+            logged.starts_with("ChatGPT token endpoint returned HTTP 400: ["),
+            "{logged}"
+        );
         assert!(!detail.contains(refresh), "{detail}");
         assert!(!detail.contains(&access), "{detail}");
         assert!(!refused.to_string().contains(refresh), "{refused}");
@@ -3026,6 +3069,33 @@ mod tests {
             server.request_uris(),
             [format!("{}/prefix/token", server.base_url())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_token_response_keeps_the_refused_value_out_of_the_error() {
+        let server = MockServer::start(vec![MockResponse::json(json!({
+            "access_token": fake_access("acct-new"),
+            "refresh_token": "refresh-new",
+            "expires_in": "lunch",
+        }))]);
+        let temp = TempDir::new().expect("temporary directory");
+        let path = temp.path().join("auth.json");
+        save_credentials(&path, &credential_fixture("acct-old", "refresh-old", 0))
+            .expect("save credentials");
+        let credential = Arc::new(
+            CredentialFile::with_endpoints(&path, ChatGptEndpoints::local(&server.base_url()))
+                .expect("the credential opens"),
+        );
+
+        let refused = credential
+            .current(&refresh_client())
+            .await
+            .expect_err("a malformed token response is refused");
+
+        assert!(matches!(refused, ChatGptError::Protocol(_)), "{refused:?}");
+        let logged = dekopon_core::cause_chain(&refused);
+        assert!(!logged.contains("lunch"), "{logged}");
+        assert!(logged.contains("wrong type or shape at line"), "{logged}");
     }
 
     fn refresh_client() -> RefreshClient {

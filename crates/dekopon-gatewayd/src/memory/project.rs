@@ -126,11 +126,11 @@ impl Projected {
                 text.len() as u64 == original_bytes && !MemoryNotice::records_missing_thread(&text)
             }
             Err(error) => {
-                tracing::warn!(
-                    event = "gateway_recall_failed",
-                    source = "thread-root",
-                    reason = error.label(),
-                    "gateway.recall.failed"
+                dekopon_core::warn_event!(
+                    event: "gateway_recall_failed",
+                    class: error.label(),
+                    error: &error,
+                    source = "thread-root"
                 );
                 false
             }

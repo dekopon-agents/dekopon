@@ -415,7 +415,11 @@ impl Retention {
             class: asset.source.as_ref().map_or(Refill::Platform, Refill::of),
         });
         if let Err(error) = self.persist() {
-            tracing::warn!(%error, "gateway.asset.reclaim.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: error.category(),
+                error: &error
+            );
         }
         Attachment::NotStored(reason)
     }
@@ -753,7 +757,11 @@ impl Retention {
             }
         }
         if let Err(error) = self.collect() {
-            tracing::warn!(%error, "gateway.asset.reclaim.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: error.category(),
+                error: &error
+            );
         }
     }
 
@@ -805,13 +813,21 @@ impl Retention {
                 Ok(()) => self.bytes -= data.len().max(1),
                 Err(BlobError::Capacity) => self.orphans.push(data),
                 Err(error) => {
-                    tracing::warn!(%error, "gateway.asset.reclaim.failed");
+                    dekopon_core::warn_event!(
+                        event: "gateway_asset_reclaim_failed",
+                        class: error.category(),
+                        error: &error
+                    );
                     self.orphans.push(data);
                 }
             }
         }
         if let Err(error) = self.collect() {
-            tracing::warn!(%error, "gateway.asset.reclaim.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: error.category(),
+                error: &error
+            );
         }
     }
 
@@ -937,7 +953,11 @@ impl Publication {
         let retention = Arc::clone(&self.retention);
         drop(self);
         if let Err(error) = retention.lock().finish_publications() {
-            tracing::warn!(%error, "gateway.asset.reclaim.failed");
+            dekopon_core::warn_event!(
+                event: "gateway_asset_reclaim_failed",
+                class: error.category(),
+                error: &error
+            );
         }
     }
 

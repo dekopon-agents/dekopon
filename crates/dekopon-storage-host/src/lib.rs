@@ -770,13 +770,12 @@ impl StorageHost {
                 storage.generation = %namespace.generation_token,
                 "storage.continuity.migrated"
             ),
-            Some(ContinuityOutcome::FreshEpoch { check }) => tracing::warn!(
-                event = "storage_continuity_fresh_epoch",
+            Some(ContinuityOutcome::FreshEpoch { check }) => dekopon_core::warn_event!(
+                event: "storage_continuity_fresh_epoch",
+                class: check.label(),
                 category = "storage",
                 storage.namespace = %namespace.base_token,
-                storage.generation = %namespace.generation_token,
-                storage.continuity.check = check.label(),
-                "storage.continuity.fresh_epoch"
+                storage.generation = %namespace.generation_token
             ),
             None => {}
         }
@@ -968,18 +967,14 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
 }
 
 fn report_namespace_reset(reset: Reset, fresh: &Namespace) -> StorageHostError {
-    tracing::error!(
-        event = "storage_namespace_reset",
+    dekopon_core::error_event!(
+        event: "storage_namespace_reset",
+        class: reset.check,
         category = "storage",
         storage.namespace = %fresh.base_token,
         storage.generation = %fresh.generation_token,
         storage.previous_generation = reset.previous_generation.as_deref(),
-        storage.check = reset.check,
-        storage.path = reset
-            .path
-            .as_deref()
-            .map(|path| tracing::field::display(path.display())),
-        "storage.namespace.reset"
+        storage.path = reset.path.as_deref().map(|path| tracing::field::display(path.display()))
     );
     StorageHostError::Corrupt {
         scope: reset.check,
@@ -993,14 +988,13 @@ fn report_namespace_reset(reset: Reset, fresh: &Namespace) -> StorageHostError {
 }
 
 pub(crate) fn report_decode_failure(document: &'static str, error: &serde_json::Error) {
-    tracing::warn!(
-        event = "storage_document_decode_failed",
+    dekopon_core::warn_event!(
+        event: "storage_document_decode_failed",
+        class: "decode",
+        error: error,
         category = "storage",
         storage.document = document,
-        decode.class = ?error.classify(),
-        decode.line = error.line(),
-        decode.column = error.column(),
-        "storage.document.decode.failed"
+        decode.class = ?error.classify()
     );
 }
 

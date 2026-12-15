@@ -66,12 +66,20 @@ pub(crate) fn listen(history: Arc<History>, tasks: &mut JoinSet<()>) -> io::Resu
             let (stream, _) = match listener.accept().await {
                 Ok(peer) => peer,
                 Err(error) => {
-                    tracing::error!(%error, "gateway.message_status.listener_failed");
+                    dekopon_core::error_event!(
+                        event: "gateway_message_status_listener_failed",
+                        class: error.kind(),
+                        error: &error
+                    );
                     return;
                 }
             };
             if let Err(error) = respond(stream, &history).await {
-                tracing::warn!(error = %dekopon_core::error_chain(&error), "gateway.message_status.request_failed");
+                dekopon_core::warn_event!(
+                    event: "gateway_message_status_request_failed",
+                    class: "lookup",
+                    error: &error
+                );
             }
         }
     });

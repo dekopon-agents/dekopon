@@ -3545,6 +3545,7 @@ struct LineageDriver {
     scans: Mutex<Vec<Option<String>>>,
     resolved: Mutex<Vec<String>>,
     unanswered: std::sync::atomic::AtomicUsize,
+    refusal: Mutex<dekopon_core::RemoteText>,
 }
 
 impl LineageDriver {
@@ -3555,6 +3556,7 @@ impl LineageDriver {
             scans: Mutex::new(Vec::new()),
             resolved: Mutex::new(Vec::new()),
             unanswered: std::sync::atomic::AtomicUsize::new(0),
+            refusal: Mutex::new("internal_error".into()),
         })
     }
 }
@@ -3619,7 +3621,7 @@ impl crate::transport::ChatHistory for LineageDriver {
             .is_ok()
         {
             return Err(TransportError::Service {
-                code: "internal_error".to_owned(),
+                code: self.refusal.lock().clone(),
             });
         }
         let found = self
@@ -4188,7 +4190,7 @@ async fn a_pool_carry_answer_that_cannot_pass_is_final_and_names_its_cause() {
             &[("event", "gateway_room_lineage_pool_failed")],
         );
         assert_eq!(failed.len(), index + 1, "{code}");
-        assert_eq!(failed[index].field("reason"), Some(code));
+        assert_eq!(failed[index].field("error.type"), Some(code));
         assert_eq!(
             failed[index].field("lineage.retry"),
             Some("false"),
@@ -4241,7 +4243,7 @@ async fn a_corrupt_source_journal_settles_and_the_workspace_still_moves() {
         &[("event", "gateway_room_lineage_records_dropped")],
     );
     assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].field("reason"), Some("corrupt"));
+    assert_eq!(dropped[0].field("error.type"), Some("corrupt"));
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("lineage.outcome"), Some("carried"));
@@ -4309,7 +4311,7 @@ async fn a_thread_copied_before_a_later_one_fails_still_queues_its_summaries() {
         &[("event", "gateway_room_lineage_failed")],
     );
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("reason"), Some("io"));
+    assert_eq!(failed[0].field("error.type"), Some("io"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4404,7 +4406,45 @@ async fn a_slack_answer_that_may_pass_leaves_the_move_for_the_next_turn() {
         &[("event", "gateway_room_lineage_failed")],
     );
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("reason"), Some("internal_error"));
+    assert_eq!(failed[0].field("error.type"), Some("internal_error"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_error_slack_does_not_document_stays_out_of_the_lineage_warning() {
+    // A one-word error looks like a code and can still be text Slack echoed back.
+    let (capture, _guard) = crate::tests::capture_spans();
+    let mut room = Lineage::new(
+        MemoryLevel::Channel,
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    let (at, _) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1], vec![S1])),
+    )]);
+    *driver.refusal.lock() = dekopon_core::RemoteText::from("lunch".to_owned());
+    driver.unanswered.store(1, Ordering::SeqCst);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        failed[0].field("error.type"),
+        Some("[5 bytes of remote text]")
+    );
+    let log = capture.text();
+    assert!(!log.contains("lunch"), "{log}");
 }
 
 const ALICE_SENT: &[u8] = b"\x89PNG\r\n\x1a\nalice-sent";
@@ -5401,7 +5441,7 @@ fn check_interruption_trace(trace: &str, interruption: Interruption) {
     );
     assert!(!trace.contains("terminal_answered"));
     if interruption == Interruption::Reject {
-        assert!(trace.contains("category=\"partial-text\""));
+        assert!(trace.contains("error.type=partial-text"));
         assert!(trace.contains("cause=\"service\""));
     }
 }

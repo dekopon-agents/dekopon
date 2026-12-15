@@ -169,12 +169,11 @@ impl BrokerServer {
                                 return Err(ServerError::Accept { source });
                             };
                             let delay = backoff.next_delay(Duration::ZERO);
-                            tracing::warn!(
-                                event = "broker_accept_retried",
-                                error.kind = kind,
-                                backoff_ms = delay.as_millis() as u64,
-                                error = %dekopon_core::error_chain(&source),
-                                "broker.accept.retried"
+                            dekopon_core::warn_event!(
+                                event: "broker_accept_retried",
+                                class: kind,
+                                error: &source,
+                                backoff_ms = delay.as_millis() as u64
                             );
                             tokio::time::sleep(delay).await;
                             continue;
@@ -214,11 +213,10 @@ impl BrokerServer {
     ) {
         let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() else {
             let refused = refuse_over_capacity(stream, refusal);
-            tracing::warn!(
-                event = "broker_connection_rejected",
-                reason = "connection_limit",
-                refusal.written = refused,
-                "broker.connection.rejected"
+            dekopon_core::warn_event!(
+                event: "broker_connection_rejected",
+                class: "connection_limit",
+                refusal.written = refused
             );
             return;
         };
@@ -310,19 +308,16 @@ fn observe_task(result: Result<Result<(), ConnectionError>, tokio::task::JoinErr
     match outcome {
         dekopon_core::TaskOutcome::Completed => {}
         dekopon_core::TaskOutcome::Failed(error) => {
-            let cause = dekopon_core::error_chain(&error);
-            tracing::warn!(
-                event = "broker_connection_failed",
-                category = error.category(),
-                error = %cause,
-                "broker.connection.failed"
+            dekopon_core::warn_event!(
+                event: "broker_connection_failed",
+                class: error.category(),
+                error: &error
             );
         }
         failure @ (dekopon_core::TaskOutcome::Panicked | dekopon_core::TaskOutcome::Cancelled) => {
-            tracing::error!(
-                event = "broker_connection_failed",
-                category = failure.category(),
-                "broker.connection.failed"
+            dekopon_core::error_event!(
+                event: "broker_connection_failed",
+                class: failure.category()
             )
         }
     }
@@ -353,7 +348,7 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
 }
 
 fn report_command_run_failure(word: &str, error: &dekopon_broker_host::BrokerHostError) {
-    tracing::warn!(
+    dekopon_core::warn_event!(
         target: "dekopon_brokerd::audit",
         {
             audit.event = "command.resolve.failed",
@@ -451,10 +446,10 @@ async fn handle(
     let Some(peer) = identities.get(&uid) else {
         // The wire refusal is deliberately opaque; an unmapped UID is also the usual reason a
         // broker's readiness probe fails, since it connects as the broker's own UID.
-        tracing::warn!(
-            event = "broker_peer_unmapped",
-            peer.uid = uid,
-            "broker.peer.unmapped"
+        dekopon_core::warn_event!(
+            event: "broker_peer_unmapped",
+            class: "unmapped-uid",
+            peer.uid = uid
         );
         stream
             .write_frame(
@@ -482,11 +477,10 @@ async fn handle(
         Err(error) => {
             // Timeout, oversized frame, and bad JSON share one wire code; only the bounded message
             // is logged, never the frame's bytes, so decoding can't leak data.
-            tracing::warn!(
-                event = "broker_request_frame_invalid",
-                error.kind = protocol_error_kind(&error),
-                error = %error,
-                "broker.request.frame.invalid"
+            dekopon_core::warn_event!(
+                event: "broker_request_frame_invalid",
+                class: protocol_error_kind(&error),
+                error: &error
             );
             stream
                 .write_frame(
@@ -513,11 +507,10 @@ async fn handle(
         && !(peer.is_reconciliation_owner()
             && coordination.is_none_or(|coordination| coordination.owns(uid)))
     {
-        tracing::warn!(
-            event = "broker_generation_refused",
-            peer.uid = uid,
-            reason = "not-reconciliation-owner",
-            "broker.generation.refused"
+        dekopon_core::warn_event!(
+            event: "broker_generation_refused",
+            class: "not-reconciliation-owner",
+            peer.uid = uid
         );
         return stream
             .write_frame(
@@ -898,10 +891,9 @@ async fn handle(
             }
         }
         BrokerRequest::UpcallResult { .. } | BrokerRequest::Settle { .. } => {
-            tracing::warn!(
-                event = "broker_request_frame_invalid",
-                error.kind = "unexpected-upcall-result",
-                "broker.request.frame.invalid"
+            dekopon_core::warn_event!(
+                event: "broker_request_frame_invalid",
+                class: "unexpected-upcall-result"
             );
             stream
                 .write_frame(
@@ -1039,11 +1031,10 @@ impl Upcaller<'_> {
                 if outcome.is_none() {
                     cancel.send_replace(true);
                 }
-                tracing::warn!(
-                    event = "broker_upcall_failed",
-                    error.kind = error.kind(),
-                    error = %dekopon_core::error_chain(error),
-                    "broker.upcall.failed"
+                dekopon_core::warn_event!(
+                    event: "broker_upcall_failed",
+                    class: error.kind(),
+                    error: error
                 );
             }
             if let Some(outcome) = outcome {
@@ -1070,10 +1061,10 @@ impl Upcaller<'_> {
             response: dekopon_broker_protocol::BrokerResponse::Ran { outcome },
         };
         if let Err(error) = stream.write_frame(&frame, &[], self.limits).await {
-            tracing::warn!(
-                event = "broker_held_write_failed",
-                error.kind = protocol_error_kind(&error),
-                "broker.held.write.failed"
+            dekopon_core::warn_event!(
+                event: "broker_held_write_failed",
+                class: protocol_error_kind(&error),
+                error: &error
             );
             drop(write);
             return operation.await;
@@ -1093,10 +1084,9 @@ impl Upcaller<'_> {
                 descriptors,
             )) if descriptors.is_empty() => drop(write.send(decision)),
             Ok(_) => {
-                tracing::warn!(
-                    event = "broker_request_frame_invalid",
-                    error.kind = "unexpected-settle",
-                    "broker.request.frame.invalid"
+                dekopon_core::warn_event!(
+                    event: "broker_request_frame_invalid",
+                    class: "unexpected-settle"
                 );
                 drop(write);
             }
@@ -1672,7 +1662,7 @@ mod generation_tests {
         );
         assert_eq!(refused.len(), 12);
         for record in refused {
-            assert_eq!(record.field("reason"), Some("not-reconciliation-owner"));
+            assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(
                 record.field("peer.uid"),
                 Some(crate::current_uid().to_string().as_str())
@@ -1776,7 +1766,7 @@ mod generation_tests {
         );
         assert_eq!(refused.len(), 4);
         for record in refused {
-            assert_eq!(record.field("reason"), Some("not-reconciliation-owner"));
+            assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(record.field("peer.uid"), Some(uid.to_string().as_str()));
         }
         assert_eq!(

@@ -348,20 +348,20 @@ impl Anchor {
         let client = broker
             .leg_client()
             .inspect_err(|error| {
-                tracing::warn!(
-                    event = "gateway_wake_probe_unavailable",
-                    error = %error,
-                    "gateway.wake.probe.unavailable"
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_probe_unavailable",
+                    class: "broker-client",
+                    error: error
                 );
             })
             .ok()?;
         runtime
             .block_on(BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))))
             .inspect_err(|error| {
-                tracing::warn!(
-                    event = "gateway_wake_probe_unavailable",
-                    error = %error,
-                    "gateway.wake.probe.unavailable"
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_probe_unavailable",
+                    class: "broker-leg",
+                    error: error
                 );
             })
             .ok()
@@ -773,10 +773,10 @@ pub(crate) fn run_tick(
         Ok(Resolved::Gone) | Err(crate::store::StoreFailed) => TickResult::Gone,
         Ok(Resolved::Fired(delivery)) => {
             if failed {
-                tracing::warn!(
-                    event = "gateway_wake_tick_failed",
-                    wake.id = %wake,
-                    "gateway.wake.tick.failed"
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_tick_failed",
+                    class: "check-failed",
+                    wake.id = %wake
                 );
             }
             TickResult::Fired(delivery)

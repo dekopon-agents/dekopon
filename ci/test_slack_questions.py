@@ -126,7 +126,7 @@ class Questions(unittest.TestCase):
             log = start_broker("revoked")
             slack.press(fixture.USER, revoked, 1)
             fixture.wait_for(lambda: any(event.get("event") == "broker_capabilities_refused"
-                                         and event.get("reason") == "agent-denied"
+                                         and event.get("error.type") == "agent-denied"
                                          and event.get("subject") == fixture.SUBJECT
                                          for event in fixture.events(log)), "revoked prompt refusal", 15)
         slack.wait_disconnected()

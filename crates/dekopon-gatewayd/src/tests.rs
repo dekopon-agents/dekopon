@@ -4153,7 +4153,7 @@ fn injected(kind: FailureKind) -> TransportError {
     match kind {
         FailureKind::Response => TransportError::Response,
         FailureKind::RateLimited => TransportError::Service {
-            code: "ratelimited".to_owned(),
+            code: "ratelimited".into(),
         },
         FailureKind::Closed => TransportError::Closed,
     }
@@ -8388,7 +8388,7 @@ async fn slack_delivers_even_an_answer_too_large_for_a_broker_memory_record() {
     assert_eq!(capability_listings(&mut observed), 1);
     let trace = capture.text();
     assert!(trace.contains("gateway_memory_record_skipped"));
-    assert!(trace.contains("reason=\"turn-too-large\""));
+    assert!(trace.contains("error.type=turn-too-large"));
     assert!(trace.contains("outcome=\"answered\""));
 }
 
@@ -11502,7 +11502,7 @@ fn assert_slack_lookup_drops(
         assert_eq!(record.field("conversation.container"), Some(TEAM));
         assert_eq!(record.field("conversation.id"), Some(channel));
         assert_eq!(record.field("message.id"), Some(ts));
-        assert_eq!(record.field("cause"), Some("response"));
+        assert_eq!(record.field("error.type"), Some("response"));
         assert_eq!(record.field("slack.error"), Some("missing_scope"));
     }
     assert_eq!(first.field("slack.needed"), Some("channels:read"));
@@ -13850,6 +13850,107 @@ async fn a_slack_reply_whose_every_upload_fails_is_not_delivered_and_shares_noth
     assert_eq!(api.calls().len(), 2, "each upload was attempted once");
 }
 
+#[tokio::test]
+async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
+    let (capture, _guard) = capture_spans();
+    let echoed = "invalid_arguments: 'meet me at noon' for xoxb-test-token";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let api = spawn_http_mock(move |path, _body| match path {
+        "/api/files.getUploadURLExternal" => {
+            let error = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                echoed
+            } else {
+                "internal_error"
+            };
+            json!({"ok": false, "error": error})
+        }
+        other => panic!("nothing is shared or posted after every upload failed: {other}"),
+    });
+    slack(&api.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Slack {
+                channel: "d0123abc".to_owned(),
+                thread_ts: None,
+            },
+            OutboundReply::with_images("two kittens", generated_images(2)),
+        )
+        .await
+        .expect_err("no upload succeeded");
+    let logged = |index: &str| {
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_reply_attachment_failed"),
+                ("error.type", "service"),
+                ("attachment.index", index),
+            ],
+        );
+        assert_eq!(failed.len(), 1, "{}", capture.events_text());
+        failed[0].field("error").map(str::to_owned)
+    };
+    assert_eq!(
+        logged("0"),
+        Some(format!(
+            "chat service returned an error: [{} bytes of remote text]",
+            echoed.len()
+        ))
+    );
+    assert_eq!(
+        logged("1").as_deref(),
+        Some("chat service returned an error: internal_error")
+    );
+    let log = capture.text();
+    for echo in ["meet me at noon", "xoxb-test-token", "invalid_arguments"] {
+        assert!(!log.contains(echo), "{echo} in {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_slack_upload_logs_its_cause_and_not_the_signed_address() {
+    let (capture, _guard) = capture_spans();
+    let base = Arc::new(std::sync::OnceLock::new());
+    let upload_base = Arc::clone(&base);
+    let endpoint = serve_http(move |path, _, _| {
+        if path != "/api/files.getUploadURLExternal" {
+            return Vec::new();
+        }
+        let upload_url = format!(
+            "{}/upload/v1/signed-secret",
+            upload_base.get().expect("the endpoint is bound")
+        );
+        let body = json!({"ok": true, "upload_url": upload_url, "file_id": "F0123"});
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes()
+    });
+    base.set(endpoint.clone()).expect("bound once");
+    slack(&endpoint)
+        .driver()
+        .reply(
+            &ReplyTarget::Slack {
+                channel: "d0123abc".to_owned(),
+                thread_ts: None,
+            },
+            OutboundReply::with_images("a kitten", generated_images(1)),
+        )
+        .await
+        .expect_err("the upload connection was dropped");
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_reply_attachment_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("error.type"), Some("request"));
+    assert_eq!(
+        failed[0].field("error"),
+        Some(
+            "chat service request failed: error sending request: client error (SendRequest): connection closed before message completed"
+        )
+    );
+    let log = capture.events_text();
+    assert!(!log.contains("signed-secret"), "{log}");
+    assert!(!log.contains(&endpoint), "{log}");
+}
+
 #[test]
 fn slack_generated_upload_urls_are_origin_bounded() {
     use crate::transport::slack::is_slack_upload_url;
@@ -15816,7 +15917,7 @@ async fn partial_reply_event(
         "dekopon_gatewayd",
         &[
             ("event", "gateway_reply_failed"),
-            ("category", "partial-delivery"),
+            ("error.type", "partial-delivery"),
         ],
     );
     assert_eq!(failures.len(), 1);
@@ -15897,6 +15998,12 @@ async fn discord_partial_delivery_logs_a_dropped_request_without_its_url() {
     .await;
     assert_eq!(event.field("cause"), Some("request"));
     assert_eq!(event.field("service_code"), None);
+    assert_eq!(
+        event.field("error"),
+        Some(
+            "chat service accepted only part of the reply: chat service request failed: error sending request: client error (SendRequest): connection closed before message completed"
+        )
+    );
 }
 
 #[tokio::test]
@@ -15922,16 +16029,11 @@ async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
     assert_eq!(http.calls().len(), 3);
     assert_eq!(event.field("cause"), Some("service"));
     assert_eq!(event.field("service_code"), Some("429"));
-    assert!(
-        event
-            .field("reason")
-            .unwrap()
-            .starts_with("chat flooded [REDACTED]")
-    );
+    assert_eq!(event.field("reason"), None);
 }
 
 #[tokio::test]
-async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media() {
+async fn telegram_first_part_refusals_log_the_code_and_not_the_description() {
     let http = spawn_http_mock(|path, _| {
         let echo = if path.contains("sendPhoto") {
             "private-answer"
@@ -15957,12 +16059,11 @@ async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media()
             capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].field("service_code"), Some("400"));
-        let reason = events[0].field("reason").unwrap();
-        assert!(reason.starts_with("Bad Request: message thread not found"));
-        assert!(reason.chars().count() <= 256);
+        assert_eq!(events[0].field("reason"), None);
         let log = capture.events_text();
         assert!(!log.contains("test-token"));
         assert!(!log.contains("private-answer"));
+        assert!(!log.contains("message thread not found"));
     }
     assert_eq!(http.calls().len(), 2);
 }
@@ -16008,20 +16109,16 @@ async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
             message_thread_id: None,
         };
         for (length, event, category) in [
-            (10, "gateway_reply_refused", None),
-            (4100, "gateway_reply_failed", Some("partial-delivery")),
+            (10, "gateway_reply_refused", "service"),
+            (4100, "gateway_reply_failed", "partial-delivery"),
         ] {
             let (capture, _guard) = capture_spans();
             crate::session::answer_outside_session(&driver, &notice, &"x".repeat(length)).await;
             let events = capture.events_where("dekopon_gatewayd", &[("event", event)]);
             assert_eq!(events.len(), 1);
-            assert_eq!(events[0].field("category"), category);
-            assert!(
-                events[0]
-                    .field("reason")
-                    .unwrap()
-                    .contains("message thread not found")
-            );
+            assert_eq!(events[0].field("error.type"), Some(category));
+            assert_eq!(events[0].field("service_code"), Some("400"));
+            assert_eq!(events[0].field("reason"), None);
             if capture.events_text().contains("test-token") {
                 leaks.push((loaded, event));
             }
@@ -16066,9 +16163,11 @@ async fn telegram_refusal_logs_omit_an_answer_quoted_without_its_footer() {
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
     assert_eq!(events.len(), 2);
     for event in events {
-        assert!(event.field("reason").unwrap().contains(cause));
+        assert_eq!(event.field("service_code"), Some("400"));
+        assert_eq!(event.field("reason"), None);
     }
     let log = capture.events_text();
+    assert!(!log.contains(cause));
     assert!(!log.contains("private answer"));
     assert!(!log.contains("private footer"));
 }
@@ -16097,13 +16196,10 @@ async fn telegram_logs_the_refusal_of_a_partial_notice_outside_a_session() {
     )
     .await;
     assert_eq!(http.calls().len(), 2);
-    let events = capture.events_where("dekopon_gatewayd", &[("category", "partial-delivery")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("service_code"), Some("400"));
-    assert_eq!(
-        events[0].field("reason"),
-        Some("Bad Request: message thread not found")
-    );
+    assert_eq!(events[0].field("reason"), None);
 }
 
 #[test]
@@ -16525,10 +16621,11 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
             failed_attachments: vec![1, 2]
         }
     );
-    let events = capture.events_where("dekopon_gatewayd", &[("category", "partial-delivery")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("service_code"), Some("400"));
-    assert_eq!(events[0].field("reason"), Some("photo rejected"));
+    assert_eq!(events[0].field("reason"), None);
+    assert!(!capture.events_text().contains("photo rejected"));
     assert_eq!(
         http.calls().len(),
         2,
@@ -20159,7 +20256,7 @@ impl ChatTransport for RevokedTransport {
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async {
             Err(TransportError::Service {
-                code: "gateway-close-4004".to_owned(),
+                code: "gateway-close-4004".into(),
             })
         })
     }
@@ -20225,7 +20322,7 @@ async fn a_service_that_gives_up_leaves_the_others_answering() {
         let down = [
             ("event", "gateway_transport_down"),
             ("transport", "revoked"),
-            ("category", "service"),
+            ("error.type", "service"),
             (
                 "error",
                 "chat service returned an error: gateway-close-4004",
@@ -21197,7 +21294,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
         "dekopon_gatewayd",
         &[
             ("event", "gateway_session_failed"),
-            ("category", "unreported-capability-work"),
+            ("error.type", "unreported-capability-work"),
         ],
     );
     assert_eq!(failed.len(), 1, "the worked turn remains failed");
@@ -23887,7 +23984,7 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
     for (status, body, expected) in [
         (
             400,
-            json!({"error":{"code":"content_filter","message":"blocked"}}),
+            json!({"error":{"code":"content_filter","message":"blocked by policy"}}),
             DECLINED,
         ),
         (400, json!({"error":{"message":FLAGGED}}), DECLINED),
@@ -23934,13 +24031,27 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/chat/completions");
         if let Some(diagnostic) = body["error"]["message"].as_str() {
+            // The provider's words can echo the prompt, so the log names their length and status.
+            let logged = format!("HTTP {status}: [{} bytes of remote text]", diagnostic.len());
             assert!(
                 capture.records().iter().any(|record| {
                     record.field("event") == Some("gateway_session_failed")
                         && record
                             .field("error")
-                            .is_some_and(|error| error.ends_with(diagnostic))
+                            .is_some_and(|error| error.ends_with(&logged))
                 }),
+                "{}",
+                capture.text()
+            );
+            assert!(
+                capture
+                    .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")])
+                    .iter()
+                    .all(|record| match record {
+                        dekopon_test_support::Record::Event { fields, .. } =>
+                            fields.values().all(|value| !value.contains(diagnostic)),
+                        dekopon_test_support::Record::Span { .. } => false,
+                    }),
                 "{}",
                 capture.text()
             );
@@ -23966,7 +24077,7 @@ async fn a_model_deadline_failure_reports_deadline_exceeded() {
     assert!(
         capture.events().iter().any(|(fields, _)| {
             fields.contains("event=\"gateway_session_failed\"")
-                && fields.contains("category=\"deadline-exceeded\"")
+                && fields.contains("error.type=deadline-exceeded")
         }),
         "{}",
         capture.text()
@@ -24723,7 +24834,7 @@ async fn append_failure_preserves_the_delivered_reply_without_a_journal_record()
         &[("event", "gateway_journal_append_failed")],
     );
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("reason"), Some("io"));
+    assert_eq!(failed[0].field("error.type"), Some("io"));
 }
 
 #[tokio::test]
@@ -24765,13 +24876,15 @@ async fn post_commit_maintenance_failure_does_not_report_an_append_failure() {
             )
             .is_empty()
     );
-    assert!(
-        !capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("message", "gateway.asset.reclaim.failed")]
-            )
-            .is_empty()
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_asset_reclaim_failed")],
+    );
+    assert!(!failed.is_empty());
+    assert_eq!(failed[0].field("error.type"), Some("corrupt"));
+    assert_eq!(
+        failed[0].field("error"),
+        Some("a conversation journal file did not parse and was discarded")
     );
 }
 

@@ -95,7 +95,10 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
         Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
         Ok(Err(StoreFailed)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(error) => {
-            tracing::warn!(event = "control_settings_read_task_failed", error = %error);
+            dekopon_core::warn_event!(
+                event: "control_settings_read_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
@@ -180,7 +183,10 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         Err(error) => {
-            tracing::warn!(event = "control_settings_patch_task_failed", error = %error);
+            dekopon_core::warn_event!(
+                event: "control_settings_patch_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }

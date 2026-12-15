@@ -808,7 +808,7 @@ async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
                     "dekopon_broker",
                     &[
                         ("event", "broker_secret_resolution_failed"),
-                        ("category", "runner-helper-unattested"),
+                        ("error.type", "runner-helper-unattested"),
                     ],
                 )
                 .len(),

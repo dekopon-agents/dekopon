@@ -130,12 +130,11 @@ pub(crate) async fn restore_once(
         }
         Err(error) => {
             metering.abandon_restore();
-            tracing::warn!(
+            dekopon_core::warn_event!(
                 target: "meter",
-                event = "meter.restore",
-                error.kind = error.kind(),
-                error = %error,
-                "meter.restore"
+                event: "meter_restore_failed",
+                class: error.kind(),
+                error: &error
             );
         }
     }

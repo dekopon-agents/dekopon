@@ -4247,6 +4247,22 @@ mod tests {
     }
 
     #[test]
+    fn a_logged_decode_refusal_keeps_its_position_and_not_the_refused_value() {
+        let document = PREAMBLE.replace("timeoutMs: 1000", "timeoutMs: \"sk-live-sentinel\"");
+        let refused = super::decode(format!("{document}{TAIL}").as_bytes()).unwrap_err();
+        assert!(dekopon_core::error_chain(&refused).contains("sk-live-sentinel"));
+        let logged = dekopon_core::cause_chain(&refused);
+        assert!(!logged.contains("sk-live-sentinel"), "{logged}");
+        assert!(
+            logged.starts_with(
+                "gateway configuration document is not strict valid YAML/JSON: models: invalid type: \
+                 string [value], expected u64 at line 5 column 3"
+            ),
+            "{logged}"
+        );
+    }
+
+    #[test]
     fn model_ca_bundles_refuse_invalid_files_with_typed_problems() {
         use super::ConfigProblem;
         let root = tempfile::tempdir().unwrap();

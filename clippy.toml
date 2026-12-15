@@ -37,6 +37,11 @@ disallowed-methods = [
 ]
 allow-expect-in-tests = true
 
+disallowed-macros = [
+    { path = "tracing::warn", reason = "name the event, its class and its cause with dekopon_core::warn_event!", allow-invalid = true },
+    { path = "tracing::error", reason = "name the event, its class and its cause with dekopon_core::error_event!", allow-invalid = true },
+]
+
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "parking_lot is the workspace mutex: no poisoning (owner, 2026-09-30)" },
     { path = "std::sync::RwLock", reason = "parking_lot is the workspace mutex: no poisoning (owner, 2026-09-30)" },

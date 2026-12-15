@@ -394,7 +394,7 @@ fn too_large(operation: &str, size: u64, limit: u64) -> wit::Error {
 fn io_error(error_value: AssetIoError) -> wit::Error {
     let (failure, kind) = classify_io(error_value);
     if let Some(kind) = kind {
-        tracing::warn!(?kind, "asset.io.failed");
+        dekopon_core::warn_event!(event: "asset_io_failed", class: kind);
     }
     failure
 }

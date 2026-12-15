@@ -36,12 +36,11 @@ fn read(
     }
     if let Err(source) = fill(&mut bytes) {
         failure.get_or_insert(HostCallRejection::RandomEntropy);
-        tracing::error!(
-            event = "provider_random_read",
-            length,
-            status = "entropy-failed",
-            ?source,
-            "provider.random.read"
+        dekopon_core::error_event!(
+            event: "provider_random_read",
+            class: "entropy-failed",
+            error: &source,
+            length
         );
         return Err(wasmtime::Error::msg("OS entropy unavailable"));
     }
@@ -153,7 +152,7 @@ mod tests {
         let fields = &recorded[0].0;
         assert!(fields.contains("provider_random_read"));
         assert!(fields.contains("length=4"));
-        assert!(fields.contains("status=\"entropy-failed\""));
+        assert!(fields.contains("error.type=entropy-failed"));
         assert!(!fields.contains("111"));
         assert!(!fields.contains("222"));
     }

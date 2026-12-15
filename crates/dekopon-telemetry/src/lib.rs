@@ -2,9 +2,10 @@
 #![cfg_attr(
     test,
     allow(
+        clippy::disallowed_macros,
         clippy::disallowed_methods,
         clippy::disallowed_types,
-        reason = "tests spawn, join and drain freely; production sites carry their own expectation"
+        reason = "tests log, spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
 #[cfg(feature = "egress")]

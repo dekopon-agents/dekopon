@@ -28,22 +28,21 @@ pub(crate) async fn watch(lock: &LoadedLock, uid: u32, period: Duration) -> Lock
         match observer.observe(provider_manager::lock_digest(&lock.path, uid).await) {
             Verdict::Watching => {}
             Verdict::Changed(current) => {
-                tracing::warn!(
-                    event = "broker_provider_lock_changed",
+                dekopon_core::warn_event!(
+                    event: "broker_provider_lock_changed",
+                    class: "lock-changed",
                     lock.loaded = %lock.digest,
-                    lock.current = %current,
-                    "broker.provider.lock.changed"
+                    lock.current = %current
                 );
                 return LockStop::Changed;
             }
             Verdict::Unsettled(error) => {
-                tracing::error!(
-                    event = "broker_provider_lock_unsettled",
+                dekopon_core::error_event!(
+                    event: "broker_provider_lock_unsettled",
+                    class: if error.is_some() { "unreadable" } else { "unstable" },
                     lock.loaded = %lock.digest,
                     polls = WINDOW,
-                    cause = if error.is_some() { "unreadable" } else { "unstable" },
-                    error = error.as_ref().map(|error| dekopon_core::error_chain(error)),
-                    "broker.provider.lock.unsettled"
+                    error = error.as_ref().map(|error| dekopon_core::cause_chain(error))
                 );
                 return LockStop::Unsettled;
             }

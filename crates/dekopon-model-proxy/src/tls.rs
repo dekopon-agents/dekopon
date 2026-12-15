@@ -78,11 +78,10 @@ impl ClientCertVerifier for JailVerifier {
         if uri_names(end_entity).contains(&self.identity) {
             Ok(verified)
         } else {
-            tracing::warn!(
+            dekopon_core::warn_event!(
                 target: "model",
-                event = "proxy.client_refused",
-                reason = "identity",
-                "proxy.client_refused"
+                event: "proxy_client_refused",
+                class: "identity"
             );
             Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
@@ -243,7 +242,12 @@ impl Reloading {
             match self.source.config() {
                 Ok(config) => *current = (now, TlsAcceptor::from(config)),
                 Err(error) => {
-                    tracing::warn!(target: "model", event = "proxy.tls_reload_failed", error = %error, "proxy.tls_reload_failed");
+                    dekopon_core::warn_event!(
+                        target: "model",
+                        event: "proxy_tls_reload_failed",
+                        class: "tls-config",
+                        error: &error
+                    );
                 }
             }
         }
@@ -335,11 +339,11 @@ impl Listener {
             let (stream, _) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    tracing::warn!(
+                    dekopon_core::warn_event!(
                         target: "model",
-                        event = "proxy.accept_failed",
-                        error = %error,
-                        "proxy.accept_failed"
+                        event: "proxy_accept_failed",
+                        class: error.kind(),
+                        error: &error
                     );
                     continue;
                 }

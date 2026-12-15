@@ -196,7 +196,7 @@ async fn framing_and_unmapped_peer_failures_name_their_cause() {
     assert_eq!(code, ERROR_INVALID_REQUEST);
     let unreadable = events_after(&captured, "broker_request_frame_invalid").await;
     assert_eq!(unreadable.len(), 1, "{unreadable:?}");
-    assert_eq!(unreadable[0].field("error.kind"), Some("deserialize"));
+    assert_eq!(unreadable[0].field("error.type"), Some("deserialize"));
     let logged = captured.events_text();
     assert!(!logged.contains("this is not protocol json"), "{logged}");
     captured.clear();
@@ -205,7 +205,7 @@ async fn framing_and_unmapped_peer_failures_name_their_cause() {
     assert_eq!(oversized_code, ERROR_INVALID_REQUEST);
     let oversized = events_after(&captured, "broker_request_frame_invalid").await;
     assert_eq!(oversized.len(), 1, "{oversized:?}");
-    assert_eq!(oversized[0].field("error.kind"), Some("frame-too-large"));
+    assert_eq!(oversized[0].field("error.type"), Some("frame-too-large"));
     assert_eq!(
         oversized[0].field("error"),
         Some("broker frame is 131072 bytes; maximum is 65536")

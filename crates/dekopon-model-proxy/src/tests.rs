@@ -572,6 +572,33 @@ async fn a_refused_call_records_its_outcome_on_the_span() {
 }
 
 #[tokio::test]
+async fn a_failed_upstream_request_is_found_by_its_event_with_its_cause() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let upstream = FakeUpstream::start(Vec::new()).await;
+    let running = proxy(&upstream.url, 100).await;
+    let response = running
+        .post("/v1/messages", r#"{"model":"claude-opus","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_server_error());
+    let failed = capture.events_where("model", &[("event", "proxy_upstream_failed")]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("message"), Some("proxy.upstream.failed"));
+    assert_eq!(failed[0].field("error.type"), Some("request"));
+    assert_eq!(
+        failed[0].field("error"),
+        Some(
+            "upstream request failed: error sending request: client error (SendRequest): connection closed before message completed"
+        )
+    );
+    assert!(!capture.events_text().contains(&upstream.url));
+}
+
+#[tokio::test]
 async fn a_client_that_disconnects_before_the_upstream_answers_records_cancelled() {
     let (_, spans, _guard) = capture();
     let upstream = FakeUpstream::start(vec![Step::Wait(Duration::from_secs(10))]).await;

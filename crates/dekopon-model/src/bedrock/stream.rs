@@ -135,7 +135,7 @@ impl Answer {
                     _ => 400,
                 };
                 let mut failure = ProviderFailure::new(status, &secrets.sanitize(code));
-                failure.code = Some(failure.diagnostic.clone());
+                failure.code = Some(failure.diagnostic.to_string());
                 return Err(if status == 429 {
                     RateLimitError(failure).into()
                 } else {

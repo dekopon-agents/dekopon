@@ -194,7 +194,10 @@ async fn stop_running(running: &mut Option<RunningTurn>, stop: &StopFlag) {
     if let Some(turn) = running.take() {
         stop.request();
         if let Err(error) = turn.handle.await {
-            tracing::warn!(%error, "stopped console task did not join cleanly");
+            dekopon_core::warn_event!(
+                event: "console_task_join_failed",
+                class: dekopon_core::TaskOutcome::from_join_error(error).category()
+            );
         }
     }
 }

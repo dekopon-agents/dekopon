@@ -1,6 +1,5 @@
 use std::process::ExitCode;
 
-use dekopon_core::error_chain;
 use dekopon_core::offload;
 use dekopon_telemetry::Install;
 
@@ -14,7 +13,7 @@ pub(crate) fn finish(
     code
 }
 
-pub(crate) async fn observed<E: std::error::Error>(
+pub(crate) async fn observed<E: std::error::Error + 'static>(
     install: Install,
     work: impl Future<Output = Result<(), E>>,
     deadline: Option<dekopon_brokerd::ShutdownDeadline>,
@@ -29,8 +28,13 @@ pub(crate) async fn observed<E: std::error::Error>(
     let code = match work.await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            const CLASS: &str = "startup-or-serve";
             if deadline.is_none() {
-                tracing::error!(event = "broker_exit", error = %error_chain(&error), "broker.exit");
+                dekopon_core::error_event!(
+                    event: "broker_exit",
+                    class: CLASS,
+                    error: &error
+                );
                 ExitCode::FAILURE
             } else {
                 diagnostic(
@@ -39,8 +43,9 @@ pub(crate) async fn observed<E: std::error::Error>(
                         serde_json::json!({
                             "level": "ERROR",
                             "event": "broker_exit",
-                            "error": error_chain(&error),
-                            "message": "broker.exit",
+                            "error.type": CLASS,
+                            "error": dekopon_core::cause_chain(&error),
+                            "message": dekopon_core::EventMessage("broker_exit").to_string(),
                             "target": "dekopon_brokerd",
                         })
                     ),
@@ -94,10 +99,10 @@ pub(crate) async fn observed<E: std::error::Error>(
         }
     };
     if let Err(error) = flushed {
-        tracing::error!(
-            event = "broker_telemetry_shutdown_failed",
-            error = %error,
-            "broker.telemetry.shutdown.failed"
+        dekopon_core::error_event!(
+            event: "broker_telemetry_shutdown_failed",
+            class: "telemetry-shutdown",
+            error: &error
         );
     }
     code

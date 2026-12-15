@@ -35,6 +35,22 @@ pub enum BlobError {
     LengthChanged,
 }
 
+impl BlobError {
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too-large",
+            Self::Disabled => "disabled",
+            Self::Capacity => "capacity",
+            Self::Unknown => "unknown-asset",
+            Self::Reclaimed => "reclaimed",
+            Self::Unauthorized => "unauthorized",
+            Self::Io(_) => "io",
+            Self::LengthChanged => "length-changed",
+        }
+    }
+}
+
 impl From<io::Error> for BlobError {
     fn from(error: io::Error) -> Self {
         Self::Io(error.kind())
@@ -400,7 +416,11 @@ fn operation<T>(
         );
         if let Err(error) = &result {
             span.record("reason", tracing::field::display(error));
-            tracing::warn!(error = %error, "model.attachment.refused");
+            dekopon_core::warn_event!(
+                event: "model_attachment_refused",
+                class: error.category(),
+                error: error
+            );
         }
         result
     })

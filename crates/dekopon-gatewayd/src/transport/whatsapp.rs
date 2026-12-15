@@ -151,13 +151,12 @@ impl RefusalLog {
 fn refuse(state: &WebhookState, refusal: Refusal, status: StatusCode) -> Response {
     let admitted = state.refusals.lock().admit(refusal, Instant::now());
     if let Some(suppressed) = admitted {
-        tracing::warn!(
-            event = "gateway_whatsapp_webhook_refused",
+        dekopon_core::warn_event!(
+            event: "gateway_whatsapp_webhook_refused",
+            class: refusal.reason(),
             transport = %state.name,
-            reason = refusal.reason(),
             status = status.as_u16(),
-            suppressed,
-            "gateway.whatsapp.webhook.refused"
+            suppressed
         );
     }
     content_free(status)
@@ -762,15 +761,7 @@ impl WhatsappDriver {
             if throttled && retry.wait(delay.or(header)).await {
                 continue;
             }
-            let reason = error["error_data"]["details"]
-                .as_str()
-                .or_else(|| error["message"].as_str());
-            return Err(super::reply_refused(
-                status,
-                code,
-                reason,
-                &self.access_token,
-            ));
+            return Err(super::reply_refused(status, code));
         }
     }
 }
@@ -814,7 +805,7 @@ impl TypingLease for WhatsappDriver {
         let bytes = bounded_response(response).await?;
         if !status.is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", status.as_u16()),
+                code: dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
             });
         }
         let value: Value =

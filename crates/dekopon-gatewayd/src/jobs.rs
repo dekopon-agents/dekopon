@@ -196,10 +196,7 @@ impl Jobs {
         if let Some(store) = durable
             && let Err(crate::store::StoreFailed) = store.commit(vec![(anchor.key(), change())])
         {
-            tracing::warn!(
-                event = "gateway_job_record_failed",
-                "gateway.job.record.failed"
-            );
+            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
         }
     }
 
@@ -866,10 +863,10 @@ impl JobContext {
             .broker
             .leg_client()
             .inspect_err(|error| {
-                tracing::warn!(
-                    event = "gateway_job_leg_unavailable",
-                    error = %error,
-                    "gateway.job.leg.unavailable"
+                dekopon_core::warn_event!(
+                    event: "gateway_job_leg_unavailable",
+                    class: "broker-client",
+                    error: error
                 );
             })
             .ok()?;
@@ -884,10 +881,10 @@ impl JobContext {
             .runtime
             .block_on(BrokerLeg::connect(client, Some(claim)))
             .inspect_err(|error| {
-                tracing::warn!(
-                    event = "gateway_job_leg_unavailable",
-                    error = %error,
-                    "gateway.job.leg.unavailable"
+                dekopon_core::warn_event!(
+                    event: "gateway_job_leg_unavailable",
+                    class: "broker-leg",
+                    error: error
                 );
             })
             .ok()?;
@@ -1086,11 +1083,11 @@ impl JobControl for JobContext {
             tracing::dispatcher::with_default(&subscriber, || started.run());
         }) {
             Ok(result) => drop(result),
-            Err(error) => tracing::error!(
-                event = "gateway_job_thread_failed",
-                job.id = %id,
-                error.kind = ?error.kind(),
-                "gateway.job.thread.failed"
+            Err(error) => dekopon_core::error_event!(
+                event: "gateway_job_thread_failed",
+                class: error.kind(),
+                error: &error,
+                job.id = %id
             ),
         }
         Ok(id)

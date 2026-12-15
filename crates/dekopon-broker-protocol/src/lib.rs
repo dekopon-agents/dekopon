@@ -1998,10 +1998,10 @@ fn connect_jitter_with(draw: impl FnOnce(&mut [u8; 8]) -> io::Result<usize>) -> 
         }
     });
     if let Err(error) = result {
-        tracing::warn!(
-            event = "broker_connect_jitter_unavailable",
-            error = %error,
-            "broker.connect.jitter.unavailable"
+        dekopon_core::warn_event!(
+            event: "broker_connect_jitter_unavailable",
+            class: error.kind(),
+            error: &error
         );
         return Duration::ZERO;
     }

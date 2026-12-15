@@ -506,7 +506,7 @@ impl ScheduledCatalog {
                 let uid = resolver.expected_uid;
                 let generation = generation.map(str::to_owned);
                 let trace = OffloadTrace::capture(None);
-                if offload(move || {
+                if let Err(error) = offload(move || {
                     trace.in_scope(|| match oauth2::inspect_boot(&path, uid, &credential) {
                         oauth2::RecordInspection::Valid => {
                             if let Some(generation) = generation
@@ -531,11 +531,10 @@ impl ScheduledCatalog {
                     });
                 })
                 .await
-                .is_err()
                 {
-                    tracing::error!(
-                        event = "broker_credential_record_inspection_failed",
-                        "broker.credential.record.inspection.failed"
+                    dekopon_core::error_event!(
+                        event: "broker_credential_record_inspection_failed",
+                        class: dekopon_core::TaskOutcome::from(error).category()
                     );
                 }
             }
@@ -684,11 +683,11 @@ impl SecretResolver for MapResolver {
             }
         };
         let token = source.pushed_token().await.map_err(|error| {
-            tracing::warn!(
-                event = "secret_source_resolution_failed",
-                source_kind = "chatgpt-subscription",
-                category = error.category(),
-                "secret.source.resolution.failed"
+            dekopon_core::warn_event!(
+                event: "secret_source_resolution_failed",
+                class: error.category(),
+                error: &error,
+                source_kind = "chatgpt-subscription"
             );
             SecretResolutionError {
                 category: error.category(),
@@ -735,11 +734,11 @@ impl SecretResolver for MapResolver {
         };
         if let Some(minted) = &entry.minted {
             return minted.resolve().await.map_err(|error| {
-                tracing::warn!(
-                    event = "secret_source_resolution_failed",
-                    source_kind = entry.source.kind(),
-                    category = error.category(),
-                    "secret.source.resolution.failed"
+                dekopon_core::warn_event!(
+                    event: "secret_source_resolution_failed",
+                    class: error.category(),
+                    error: &error,
+                    source_kind = entry.source.kind()
                 );
                 SecretResolutionError {
                     category: error.category(),
@@ -751,11 +750,11 @@ impl SecretResolver for MapResolver {
             .instrument(span)
             .await
             .map_err(|error| {
-                tracing::warn!(
-                    event = "secret_source_resolution_failed",
-                    source_kind = entry.source.kind(),
-                    category = error.category(),
-                    "secret.source.resolution.failed"
+                dekopon_core::warn_event!(
+                    event: "secret_source_resolution_failed",
+                    class: error.category(),
+                    error: &error,
+                    source_kind = entry.source.kind()
                 );
                 SecretResolutionError {
                     category: error.category(),
@@ -764,11 +763,11 @@ impl SecretResolver for MapResolver {
         project(bytes, &entry.projection)
             .map(SecretMaterial::new)
             .map_err(|error| {
-                tracing::warn!(
-                    event = "secret_projection_failed",
-                    source_kind = entry.source.kind(),
-                    category = error.category(),
-                    "secret.projection.failed"
+                dekopon_core::warn_event!(
+                    event: "secret_projection_failed",
+                    class: error.category(),
+                    error: &error,
+                    source_kind = entry.source.kind()
                 );
                 SecretResolutionError {
                     category: error.category(),

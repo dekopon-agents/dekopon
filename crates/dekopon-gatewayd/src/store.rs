@@ -471,11 +471,10 @@ impl DurableStore {
     }
 
     fn failed(&self, error: StoreError) {
-        tracing::error!(
-            event = "gateway_store_failed",
-            error = %error,
-            error.category = error.category(),
-            "gateway.store.failed"
+        dekopon_core::error_event!(
+            event: "gateway_store_failed",
+            class: error.category(),
+            error: &error
         );
         match self.raise(error) {
             Raised::First | Raised::Already => {}

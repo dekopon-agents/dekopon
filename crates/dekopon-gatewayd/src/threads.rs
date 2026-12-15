@@ -115,11 +115,10 @@ impl Owner {
 fn observe(result: Result<OwnedSemaphorePermit, tokio::task::JoinError>) {
     let result = result.map_err(TaskOutcome::from_join_error);
     if let Err(failure) = result {
-        tracing::error!(
-            event = "gateway_thread_failed",
-            failure = failure.category(),
-            error = %failure,
-            "gateway.thread.failed"
+        dekopon_core::error_event!(
+            event: "gateway_thread_failed",
+            class: failure.category(),
+            error: &failure
         );
     }
 }
@@ -156,12 +155,11 @@ impl Ticket {
                     .and_then(|result| result.map_err(TaskOutcome::from));
                 match reply.send(result) {
                     Ok(()) | Err(Ok(_)) => {}
-                    Err(Err(failure)) => tracing::error!(
-                        event = "gateway_thread_failed",
-                        thread.name = work.name(),
-                        failure = failure.category(),
-                        error = %failure,
-                        "gateway.thread.failed"
+                    Err(Err(failure)) => dekopon_core::error_event!(
+                        event: "gateway_thread_failed",
+                        class: failure.category(),
+                        error: &failure,
+                        thread.name = work.name()
                     ),
                 }
                 slot
