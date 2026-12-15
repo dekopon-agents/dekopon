@@ -10,9 +10,14 @@ from pathlib import Path
 import semver_floor as floor
 
 CONFIG = "crates/dekopon-gatewayd/src/config.rs"
+CONTROL = "crates/dekopon-gatewayd/src/control.rs"
+OTHER_CONFIG = "crates/dekopon-brokerd/src/config.rs"
+WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "semver-floor.yml"
 
 BASE_CONFIG = """
 use serde::Deserialize;
+
+use crate::control::{self, ControlConfig as Control};
 
 // A comment with a brace { and "quote".
 #[derive(Clone, Debug, Deserialize)]
@@ -27,6 +32,10 @@ pub struct GatewaydConfig {
     #[serde(skip)]
     pub cache: Cache,
     pub note: Cow<'static, str>,
+    pub control_api: Option<Control>,
+    #[serde(default, rename = "oldKey", deserialize_with = "refuse_old_key")]
+    _retired_old_key: (),
+    pub verifier_key: Option<serde::de::IgnoredAny>,
 }
 
 /* block comment } */
@@ -48,6 +57,31 @@ pub enum TransportConfig {
 #[derive(Deserialize)]
 pub struct Unreachable {
     pub dropped_later: bool,
+}
+"""
+
+BASE_CONTROL = """
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlConfig {
+    pub jwks_uri: String,
+}
+"""
+
+# Another crate's types with the same names, unreachable from the gateway's root.
+BASE_OTHER_CONFIG = """
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlConfig {
+    pub jwks_uri: String,
+    pub private_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerConfig {
+    pub socket_path: Option<PathBuf>,
+    pub max_live_spools: u32,
 }
 """
 
@@ -95,6 +129,8 @@ class SemverFloorTests(unittest.TestCase):
         self.repo.write("wit/signed/signed.wit", "package dekopon:http@0.1.0;\n")
         self.repo.write("wit/signed/deps/asset.wit", "package dekopon:asset@0.1.0;\n")
         self.repo.write(CONFIG, BASE_CONFIG)
+        self.repo.write(CONTROL, BASE_CONTROL)
+        self.repo.write(OTHER_CONFIG, BASE_OTHER_CONFIG)
         self.repo.write(
             floor.CHART_VALUES,
             """\
@@ -109,6 +145,7 @@ class SemverFloorTests(unittest.TestCase):
               notAKey: 1
             gateway:
               resources: {}
+            probe: {path: /healthz, port: 8080}
             """,
         )
         self.repo.commit("v0.9.0")
@@ -125,6 +162,7 @@ class SemverFloorTests(unittest.TestCase):
         self.assertEqual(floor.newest_tag(self.repo.root), "v0.10.0")
 
     def test_unchanged_tree_is_patch(self) -> None:
+        self.repo.write(floor.STORE_SCHEMA, "4\n")
         self.repo.commit()
         report = floor.build_report(
             self.repo.root, "v0.9.0", "HEAD", lambda *_: ([], None)
@@ -146,10 +184,17 @@ class SemverFloorTests(unittest.TestCase):
         )
 
     def test_missing_store_schema_at_head_is_an_error(self) -> None:
-        self.repo.remove(floor.STORE_SCHEMA_SOURCE)
+        # The migration source is the baseline's fallback only: the head must record the file.
         self.repo.commit()
         _, error = floor.store_reasons(self.repo.root, "v0.9.0", "HEAD")
-        self.assertIn(floor.STORE_SCHEMA, error)
+        self.assertEqual(error, f"HEAD has no {floor.STORE_SCHEMA}")
+
+    def test_invalid_store_schema_at_head_is_an_error(self) -> None:
+        self.repo.write(floor.STORE_SCHEMA, "four\n")
+        self.repo.commit()
+        found, error = floor.store_reasons(self.repo.root, "v0.9.0", "HEAD")
+        self.assertEqual(found, [])
+        self.assertEqual(error, f"{floor.STORE_SCHEMA} at HEAD is not a number: 'four'")
 
     def test_wit_version_replaced_is_minor(self) -> None:
         self.repo.write("wit/http/http.wit", "package dekopon:http@1.2.0;\n")
@@ -167,16 +212,24 @@ class SemverFloorTests(unittest.TestCase):
             self.reasons(floor.wit_reasons), [("patch", "dekopon:http@1.2.0 added")]
         )
 
-    def test_config_keys_follow_serde_names(self) -> None:
+    def config_keys(self) -> dict[str, set[str]]:
         keys = floor.config_keys(self.repo.root, "HEAD")
+        names = [ident[2] for ident in keys]
+        self.assertEqual(len(names), len(set(names)), keys)
+        return {ident[2]: found for ident, found in keys.items()}
+
+    def test_config_keys_follow_serde_names(self) -> None:
+        keys = self.config_keys()
         self.assertEqual(
             keys["GatewaydConfig"],
-            {"catalogPath", "extraCABundles", "transports", "broker", "note"},
+            {"catalogPath", "extraCABundles", "transports", "broker", "note", "controlApi"},
         )
         self.assertEqual(keys["BrokerConfig"], {"socketPath", "serverUid", "uid"})
+        self.assertEqual(keys["ControlConfig"], {"jwksUri"})
         self.assertEqual(
             keys["TransportConfig"],
             {
+                "kind",
                 "::slackSocketMode",
                 "::slackSocketMode.name",
                 "::slackSocketMode.botTokenEnv",
@@ -215,6 +268,59 @@ class SemverFloorTests(unittest.TestCase):
         self.repo.commit()
         self.assertEqual(self.reasons(floor.config_reasons), [])
 
+    def test_config_key_turned_into_a_refusal_is_minor(self) -> None:
+        text = BASE_CONFIG.replace(
+            "    pub socket_path: Option<PathBuf>,\n",
+            '    #[serde(default, rename = "socketPath", deserialize_with = "refuse_socket_path")]\n'
+            "    _retired_socket_path: (),\n",
+        ).replace("pub server_uid: Option<u32>", "pub server_uid: Option<IgnoredAny>")
+        self.repo.write(CONFIG, text)
+        self.repo.commit()
+        self.assertEqual(
+            self.reasons(floor.config_reasons),
+            [
+                ("minor", "gateway config key BrokerConfig.serverUid is refused now"),
+                ("minor", "gateway config key BrokerConfig.socketPath is refused now"),
+                ("minor", "gateway config key BrokerConfig.uid is refused now"),
+            ],
+        )
+
+    def test_config_types_resolve_to_their_own_crate_and_module(self) -> None:
+        self.repo.write(CONTROL, BASE_CONTROL.replace("jwks_uri", "jwks_url"))
+        self.repo.commit()
+        self.assertEqual(
+            self.reasons(floor.config_reasons),
+            [("minor", "gateway config key ControlConfig.jwksUri is refused now")],
+        )
+
+    def test_another_crates_same_named_type_is_not_the_gateways(self) -> None:
+        self.repo.write(
+            OTHER_CONFIG,
+            BASE_OTHER_CONFIG.replace("max_live_spools", "max_spools")
+            .replace("pub socket_path", "pub socket")
+            .replace("jwks_uri", "jwks_url"),
+        )
+        self.repo.commit()
+        self.assertEqual(self.reasons(floor.config_reasons), [])
+
+    def test_config_tag_key_renamed_is_minor(self) -> None:
+        self.repo.write(CONFIG, BASE_CONFIG.replace('tag = "kind"', 'tag = "type"'))
+        self.repo.commit()
+        self.assertEqual(
+            self.reasons(floor.config_reasons),
+            [("minor", "gateway config key TransportConfig.kind is refused now")],
+        )
+
+    def test_use_paths_resolve(self) -> None:
+        self.assertEqual(
+            floor.expand_use("crate::{control::{self, ControlConfig as Control}, x::*}"),
+            [("control", ("crate", "control")), ("Control", ("crate", "control", "ControlConfig"))],
+        )
+        self.assertEqual(
+            floor.module_of("crates/dekopon-gatewayd/src/config/mod.rs"),
+            ("dekopon-gatewayd", ("config",)),
+        )
+
     def test_config_without_root_type_is_an_error(self) -> None:
         self.repo.write(CONFIG, BASE_CONFIG.replace("GatewaydConfig", "Other"))
         self.repo.commit()
@@ -234,6 +340,9 @@ class SemverFloorTests(unittest.TestCase):
                 "script",
                 "gateway",
                 "gateway.resources",
+                "probe",
+                "probe.path",
+                "probe.port",
             },
         )
 
@@ -250,12 +359,16 @@ class SemverFloorTests(unittest.TestCase):
             gateway:
               resources: {}
               added: true
+            probe: {path: /healthz}
             """,
         )
         self.repo.commit()
         self.assertEqual(
             self.reasons(floor.chart_reasons),
-            [("minor", "values.yaml key image.tag is gone")],
+            [
+                ("minor", "values.yaml key image.tag is gone"),
+                ("minor", "values.yaml key probe.port is gone"),
+            ],
         )
 
     LOG = textwrap.dedent(
@@ -326,6 +439,26 @@ class SemverFloorTests(unittest.TestCase):
         _, error = floor.rust_reasons("", 0, {}, True)
         self.assertEqual(error, "cargo-semver-checks checked no crate")
 
+    def test_rust_check_stopped_partway_is_an_error(self) -> None:
+        levels = {"function_missing": "major", "auto_trait_impl_added": "minor"}
+        crates = (
+            "    Building dekopon-core v0.9.0 (current)\n"
+            "    Building dekopon-core v0.9.0 (baseline)\n"
+            "    Finished [   1.000s] dekopon-core\n"
+        )
+        reasons, error = floor.rust_reasons(crates + self.LOG, 1, levels, True)
+        self.assertEqual(len(reasons), 3)
+        self.assertIsNone(error)
+        stopped = crates + self.LOG + (
+            "    Building dekopon-model v0.9.0 (current)\n"
+            "error: could not compile `dekopon-model`\n"
+        )
+        reasons, error = floor.rust_reasons(stopped, 101, levels, True)
+        self.assertEqual(len(reasons), 3)
+        self.assertEqual(
+            error, "cargo-semver-checks exited 101 before finishing dekopon-model"
+        )
+
     def test_lint_levels_from_the_listing(self) -> None:
         listing = (
             "id    type  description\n==    ====  ===========\n"
@@ -354,7 +487,25 @@ class SemverFloorTests(unittest.TestCase):
             "(rust: dekopon-core: x; store-schema: store schema 4 -> 5)",
         )
 
+    def test_summary_shows_every_forcing_surface(self) -> None:
+        reasons = [floor.reason("rust", "minor", f"r{i}") for i in range(9)]
+        reasons.append(floor.reason("config", "minor", "c"))
+        report = {"base": "v0.9.0", "floor": "minor", "reasons": reasons, "errors": []}
+        self.assertEqual(
+            floor.summary_line(report),
+            "Semver floor since v0.9.0: **minor** (rust: r0; rust: r1; rust: r2; rust: r3; "
+            "rust: r4; rust: r5; rust: r6; config: c; and 2 more in semver-floor.json)",
+        )
+
+    def test_main_pushes_do_not_cancel_each_other(self) -> None:
+        text = WORKFLOW.read_text()
+        concurrency = text[text.index("concurrency:") :].split("\n\n")[0]
+        self.assertIn("github.event_name == 'pull_request' && github.ref || github.sha", concurrency)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", concurrency)
+
     def test_summary_names_what_could_not_be_checked(self) -> None:
+        self.repo.write(floor.STORE_SCHEMA, "4\n")
+        self.repo.commit()
         report = floor.build_report(
             self.repo.root, "v0.9.0", "HEAD", lambda *_: ([], "cargo-semver-checks failed")
         )

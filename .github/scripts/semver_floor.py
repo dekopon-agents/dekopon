@@ -89,8 +89,13 @@ def rust_reasons(log: str, status: int, levels: dict[str, str], pre_1_0: bool):
     lint = None
     failed_in = False
     summaries = 0
+    started, finished = set(), set()
     for line in log.splitlines():
         stripped = line.strip()
+        if match := re.fullmatch(r"Building (\S+) v\S+ \((?:current|baseline)\)", stripped):
+            started.add(match.group(1))
+        elif match := re.fullmatch(r"Finished \[[^\]]*\] (\S+)", stripped):
+            finished.add(match.group(1))
         if match := re.fullmatch(r"--- failure ([\w-]+): (.*) ---", stripped):
             lint = (match.group(1), match.group(2))
             failed_in = False
@@ -114,6 +119,8 @@ def rust_reasons(log: str, status: int, levels: dict[str, str], pre_1_0: bool):
     error = None
     if unknown:
         error = "no level listed for lint " + ", ".join(sorted(unknown))
+    elif started - finished:
+        error = f"cargo-semver-checks exited {status} before finishing " + ", ".join(sorted(started - finished))
     elif status != 0 and not reasons:
         error = f"cargo-semver-checks exited {status} without reporting a failed lint"
     elif summaries == 0 and not reasons:
@@ -124,22 +131,25 @@ def rust_reasons(log: str, status: int, levels: dict[str, str], pre_1_0: bool):
 # Store schema.
 
 
-def store_schema(repo: Path, rev: str) -> int | None:
+def store_schema(repo: Path, rev: str, fallback: bool) -> int | str:
+    """The schema a revision records, or why it has none."""
     recorded = show(repo, rev, STORE_SCHEMA)
     if recorded is not None:
-        return int(recorded.strip())
-    source = show(repo, rev, STORE_SCHEMA_SOURCE)
-    if source is None:
-        return None
-    steps = [int(n) for n in re.findall(r"to:\s*SchemaVersion\((\d+)\)", source)]
-    return max(steps, default=None)
+        if re.fullmatch(r"\d+", recorded.strip()):
+            return int(recorded.strip())
+        return f"{STORE_SCHEMA} at {rev} is not a number: {recorded.strip()[:40]!r}"
+    # Releases before the file existed: the last migration step's target.
+    source = show(repo, rev, STORE_SCHEMA_SOURCE) if fallback else None
+    steps = [int(n) for n in re.findall(r"to:\s*SchemaVersion\((\d+)\)", source or "")]
+    return max(steps) if steps else f"{rev} has no {STORE_SCHEMA}"
 
 
 def store_reasons(repo: Path, base: str, head: str):
-    old = store_schema(repo, base)
-    new = store_schema(repo, head)
-    if new is None:
-        return [], f"{head} has no {STORE_SCHEMA}"
+    old = store_schema(repo, base, fallback=True)
+    new = store_schema(repo, head, fallback=False)
+    for found in (old, new):
+        if isinstance(found, str):
+            return [], found
     if old != new:
         return [reason("store-schema", "minor", f"store schema {old} -> {new}")], None
     return [], None
@@ -330,12 +340,32 @@ def rename(ident: str, rule: str | None) -> str:
     return ident
 
 
-def type_names(type_text: str) -> set[str]:
-    return set(re.findall(r"\b([A-Z]\w*)\b", type_text))
+TYPE_PATH = re.compile(r"\b((?:[A-Za-z_]\w*\s*::\s*)*)([A-Z]\w*)\b")
+
+
+def type_refs(type_text: str) -> set[tuple[tuple[str, ...], str]]:
+    """Each type a type expression names, as (path prefix, name)."""
+    return {
+        (tuple(re.split(r"\s*::\s*", prefix.strip())[:-1]) if prefix else (), name)
+        for prefix, name in TYPE_PATH.findall(type_text)
+    }
+
+
+RETIRED_FIELD = re.compile(r"_?retired_\w*")
+REFUSING_DESERIALIZER = re.compile(r"(?:\w+::)*(?:refuse|retired|reject)_\w*")
+
+
+def rejection_only(ident: str, type_text: str, options: list[str]) -> bool:
+    """A field kept only so its old key is refused rather than accepted."""
+    return (
+        RETIRED_FIELD.fullmatch(ident.removeprefix("r#")) is not None
+        or re.search(r"\bIgnoredAny\b", type_text) is not None
+        or any(REFUSING_DESERIALIZER.fullmatch(v) for v in option(options, "deserialize_with"))
+    )
 
 
 def parse_fields(body: str, rule: str | None):
-    """Keys and referenced type names of a braced field list."""
+    """Accepted keys and referenced types of a braced field list."""
     keys, refs = set(), set()
     for field in split_top(body):
         attrs = ATTRS.match(field)
@@ -344,7 +374,9 @@ def parse_fields(body: str, rule: str | None):
         match = re.match(r"(?:pub(?:\s*\([^)]*\))?\s+)?(r#\w+|\w+)\s*:(.*)", rest, re.DOTALL)
         if not match or flag(options, "skip") or flag(options, "skip_deserializing"):
             continue
-        refs |= type_names(match.group(2))
+        if rejection_only(match.group(1), match.group(2), options):
+            continue
+        refs |= type_refs(match.group(2))
         if flag(options, "flatten"):
             continue
         names = option(options, "rename") or [rename(match.group(1), rule)]
@@ -352,20 +384,29 @@ def parse_fields(body: str, rule: str | None):
     return keys, refs
 
 
+def without_test_modules(source: str) -> str:
+    for match in reversed(list(re.finditer(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", source))):
+        end = balanced(source, match.end() - 1)
+        source = source[: match.start()] + source[end:]
+    return source
+
+
 def parse_items(source: str):
     """Yield (name, keys, refs) for each type deriving Deserialize."""
-    source = strip_comments(source)
+    source = without_test_modules(strip_comments(source))
     for match in ITEM.finditer(source):
         attrs, kind, name = match.groups()
         derives = " ".join(re.findall(r"derive\s*\(([^)]*)\)", attrs))
         if not re.search(r"\bDeserialize\b", derives):
             continue
         options = serde_options(attrs)
-        refs: set[str] = set()
+        refs: set[tuple[tuple[str, ...], str]] = set()
         for key in ("from", "try_from"):
             for value in option(options, key):
-                refs |= type_names(value)
+                refs |= type_refs(value)
         rule = (option(options, "rename_all") or [None])[0]
+        # An internally or adjacently tagged type reads its tag (and content) key too.
+        tag_keys = set(option(options, "tag") + option(options, "content"))
         i = match.end()
         while i < len(source) and source[i] not in "{(;":
             i += 1
@@ -375,13 +416,13 @@ def parse_items(source: str):
         end = balanced(source, i)
         body = source[i + 1 : end - 1]
         if source[i] == "(":
-            yield name, set(), refs | type_names(body)
+            yield name, set(), refs | type_refs(body)
             continue
         if kind == "struct":
             keys, field_refs = parse_fields(body, rule)
-            yield name, keys, refs | field_refs
+            yield name, keys | tag_keys, refs | field_refs
             continue
-        keys = set()
+        keys = set(tag_keys)
         fields_rule = (option(options, "rename_all_fields") or [None])[0]
         untagged = flag(options, "untagged")
         for variant in split_top(body):
@@ -402,11 +443,116 @@ def parse_items(source: str):
                 keys.update(f"::{vname}.{k}" for k in vkeys)
                 refs |= vrefs
             elif payload.startswith("("):
-                refs |= type_names(payload)
+                refs |= type_refs(payload)
         yield name, keys, refs
 
 
-def config_keys(repo: Path, rev: str) -> dict[str, set[str]] | None:
+# Rust paths, resolved far enough to tell same-named types in different crates
+# and modules apart: `use` declarations, `crate::`, `self::`, `super::` and
+# workspace crate names. Globs and inline modules are not followed.
+
+TypeId = tuple[str, tuple[str, ...], str]
+
+
+def module_of(path: str) -> tuple[str, tuple[str, ...]]:
+    parts = path.split("/")
+    crate = parts[1]
+    module = parts[parts.index("src") + 1 :]
+    module[-1] = module[-1].removesuffix(".rs")
+    if module[-1] in ("lib", "main", "mod"):
+        module.pop()
+    return crate, tuple(module)
+
+
+def expand_use(tree: str, prefix: tuple[str, ...] = ()) -> list[tuple[str, tuple[str, ...]]]:
+    """(local name, full path) for each name a `use` tree brings in."""
+    tree = re.sub(r"\s+", " ", tree).strip().removeprefix("::").strip()
+    if not tree:
+        return []
+    if tree.endswith("}") and "{" in tree:
+        open_at = tree.index("{")
+        head = [s.strip() for s in tree[:open_at].split("::") if s.strip()]
+        out = []
+        for part in split_top(tree[open_at + 1 : -1]):
+            out += expand_use(part, prefix + tuple(head))
+        return out
+    alias = None
+    if match := re.fullmatch(r"(.*?)\s+as\s+(\w+)", tree):
+        tree, alias = match.group(1), match.group(2)
+    segments = prefix + tuple(s.strip() for s in tree.split("::"))
+    if segments[-1] == "*":
+        return []
+    if segments[-1] == "self":
+        segments = segments[:-1]
+    if not segments or alias == "_":
+        return []
+    return [(alias or segments[-1], segments)]
+
+
+def file_uses(source: str) -> dict[str, tuple[str, ...]]:
+    uses = {}
+    for match in re.finditer(r"\buse\s+([^;]+);", source):
+        for local, path in expand_use(match.group(1)):
+            uses[local] = path
+    return uses
+
+
+class Types:
+    def __init__(self) -> None:
+        self.items: dict[TypeId, tuple[set[str], set]] = {}
+        self.by_name: dict[str, set[TypeId]] = {}
+        self.uses: list[dict[str, tuple[str, ...]]] = []
+
+    def add(self, ident: TypeId, keys: set[str], refs: set) -> None:
+        old_keys, old_refs = self.items.get(ident, (set(), set()))
+        self.items[ident] = (old_keys | keys, old_refs | refs)
+        self.by_name.setdefault(ident[2], set()).add(ident)
+
+    def in_crate(self, crate: str, module: tuple[str, ...], name: str) -> set[TypeId]:
+        if (crate, module, name) in self.items:
+            return {(crate, module, name)}
+        # Re-exported, or defined in a module this resolver does not model.
+        return {i for i in self.by_name.get(name, ()) if i[0] == crate}
+
+    def resolve_path(self, path: tuple[str, ...], crate: str, module: tuple[str, ...]):
+        *prefix, name = path
+        crates = {c.replace("-", "_"): c for c, _, _ in self.items}
+        if not prefix:
+            return self.in_crate(crate, module, name)
+        first = prefix[0]
+        if first == "crate":
+            return self.in_crate(crate, tuple(prefix[1:]), name)
+        if first in ("self", "super"):
+            base = list(module)
+            for segment in prefix:
+                if segment == "super":
+                    base = base[:-1]
+                elif segment != "self":
+                    base.append(segment)
+            return self.in_crate(crate, tuple(base), name)
+        if first in crates:
+            return self.in_crate(crates[first], tuple(prefix[1:]), name)
+        if first in ("std", "core", "alloc"):
+            return set()
+        return self.in_crate(crate, module + tuple(prefix), name)
+
+    def resolve(self, ref, crate: str, module: tuple[str, ...], uses) -> set[TypeId]:
+        prefix, name = ref
+        if prefix:
+            if prefix[0] in uses:
+                prefix = uses[prefix[0]] + tuple(prefix[1:])
+            return self.resolve_path(tuple(prefix) + (name,), crate, module)
+        if name in uses:
+            return self.resolve_path(uses[name], crate, module)
+        found = self.in_crate(crate, module, name)
+        if found:
+            return found
+        # A glob import: follow it only when one crate defines the name.
+        others = self.by_name.get(name, set())
+        return others if len({i[0] for i in others}) == 1 else set()
+
+
+def config_keys(repo: Path, rev: str) -> dict[TypeId, set[str]] | None:
     paths = [
         path
         for path in tree_files(repo, rev, "crates")
@@ -415,23 +561,33 @@ def config_keys(repo: Path, rev: str) -> dict[str, set[str]] | None:
         and "/tests/" not in path
         and not path.endswith("/tests.rs")
     ]
-    items: dict[str, tuple[set[str], set[str]]] = {}
-    for source in read_blobs(repo, rev, paths).values():
+    types = Types()
+    for path, source in read_blobs(repo, rev, paths).items():
+        crate, module = module_of(path)
+        context = len(types.uses)
+        types.uses.append(file_uses(strip_comments(source)))
         for name, keys, refs in parse_items(source):
-            old_keys, old_refs = items.get(name, (set(), set()))
-            items[name] = (old_keys | keys, old_refs | refs)
-    if CONFIG_ROOT not in items:
+            types.add((crate, module, name), keys, {(r, crate, module, context) for r in refs})
+    roots = types.by_name.get(CONFIG_ROOT, set())
+    if not roots:
         return None
-    reachable: dict[str, set[str]] = {}
-    pending = [CONFIG_ROOT]
+    reachable: dict[TypeId, set[str]] = {}
+    pending = list(roots)
     while pending:
-        name = pending.pop()
-        if name in reachable or name not in items:
+        ident = pending.pop()
+        if ident in reachable:
             continue
-        keys, refs = items[name]
-        reachable[name] = keys
-        pending.extend(refs)
+        keys, refs = types.items[ident]
+        reachable[ident] = keys
+        for ref, crate, module, uses in refs:
+            pending.extend(types.resolve(ref, crate, module, types.uses[uses]))
     return reachable
+
+
+def type_label(ident: TypeId, idents) -> str:
+    if sum(1 for other in idents if other[2] == ident[2]) == 1:
+        return ident[2]
+    return "::".join((ident[0].replace("-", "_"),) + ident[1] + (ident[2],))
 
 
 def config_reasons(repo: Path, base: str, head: str):
@@ -439,13 +595,16 @@ def config_reasons(repo: Path, base: str, head: str):
     new = config_keys(repo, head)
     if old is None or new is None:
         return [], f"no {CONFIG_ROOT} at {base if old is None else head}"
-    renamed_types = set().union(*(keys for name, keys in new.items() if name not in old))
+    added = set().union(*(keys for ident, keys in new.items() if ident not in old))
     reasons = []
-    for name in sorted(old):
-        if name in new:
-            gone = old[name] - new[name]
+    for ident in sorted(old):
+        if ident in new:
+            gone = old[ident] - new[ident]
+        elif moved := [keys for other, keys in new.items() if other[2] == ident[2]]:
+            gone = old[ident] - set().union(*moved)
         else:
-            gone = old[name] - renamed_types
+            gone = old[ident] - added
+        name = type_label(ident, old)
         reasons += [
             reason("config", "minor", f"gateway config key {name}{'' if k.startswith('::') else '.'}{k} is refused now")
             for k in sorted(gone)
@@ -488,6 +647,21 @@ def values_keys(text: str) -> set[str]:
         value = (match.group(2) or "").split(" #")[0].strip()
         if value[:1] in ("|", ">"):
             skip_deeper_than = indent
+        elif value.startswith("{") and value.endswith("}"):
+            keys |= flow_keys(path, value)
+    return keys
+
+
+def flow_keys(prefix: str, mapping: str) -> set[str]:
+    """Key paths in a one-line YAML flow mapping such as {repository: x, tag: y}."""
+    keys = set()
+    for entry in split_top(mapping[1:-1]):
+        if match := YAML_KEY.match(entry):
+            path = f"{prefix}.{match.group(1).strip().strip(chr(34) + chr(39))}"
+            keys.add(path)
+            value = (match.group(2) or "").strip()
+            if value.startswith("{") and value.endswith("}"):
+                keys |= flow_keys(path, value)
     return keys
 
 
@@ -511,7 +685,18 @@ def summary_line(report: dict) -> str:
     line = f"Semver floor since {report['base']}: **{report['floor']}**"
     forcing = [r for r in report["reasons"] if r["level"] != "patch"]
     if forcing:
-        shown = "; ".join(f"{r['surface']}: {r['text']}" for r in forcing[:SUMMARY_REASONS])
+        # One slot per forcing surface first, then the rest in order.
+        firsts = {}
+        for index, r in enumerate(forcing):
+            firsts.setdefault(r["surface"], index)
+        chosen = set(list(firsts.values())[:SUMMARY_REASONS])
+        for index in range(len(forcing)):
+            if len(chosen) >= SUMMARY_REASONS:
+                break
+            chosen.add(index)
+        shown = "; ".join(
+            f"{r['surface']}: {r['text']}" for i, r in enumerate(forcing) if i in chosen
+        )
         more = len(forcing) - SUMMARY_REASONS
         line += f" ({shown}{f'; and {more} more in semver-floor.json' if more > 0 else ''})"
     if report["errors"]:
