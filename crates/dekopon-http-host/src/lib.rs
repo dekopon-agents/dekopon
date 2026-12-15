@@ -1234,15 +1234,18 @@ impl BufferedHttpClient {
             "url.full" = tracing::field::Empty,
             "secret.jti" = tracing::field::Empty,
             outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
 
         let evidence_index = self.evidence.len();
         self.attempted = true;
         // This must use instrument, not enter: holding an entered guard across these awaits would
         // leave the span current on whatever thread happens to poll unrelated tasks.
+        let mut in_flight = InFlight::armed(&span);
         let result = self.send_checked(request).instrument(span.clone()).await;
 
         self.record_request(&span, evidence_index, &result);
+        in_flight.settle();
         result
     }
 
@@ -1284,6 +1287,12 @@ impl BufferedHttpClient {
                 span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
             }
             span.record("outcome", outcome);
+            let status = evidence.and_then(|call| call.status);
+            if failure.is_some_and(|error| PolicyViolation::from_error(error).is_none())
+                || server_failed(status)
+            {
+                span.record("otel.status_code", "error");
+            }
 
             tracing::info!(
                 target: "dekopon_http_host::audit",
@@ -2530,6 +2539,34 @@ fn head_within(bytes: u64, ceilings: &HttpHostCeilings, maximum: u64) -> Result<
         return Err(http_error(ErrorCode::ResponseTooLarge, MESSAGE));
     }
     Ok(())
+}
+
+fn server_failed(status: Option<u16>) -> bool {
+    status.is_some_and(|status| (500..600).contains(&status))
+}
+
+/// Marks an `http.request` span red if the request's future is dropped before it records an
+/// outcome: the invocation ran out of time, or its caller went away, while the server had not
+/// answered. A request that recorded its outcome settles this first.
+#[derive(Debug, Default)]
+pub(crate) struct InFlight(Option<tracing::Span>);
+
+impl InFlight {
+    pub(crate) fn armed(span: &tracing::Span) -> Self {
+        Self(Some(span.clone()))
+    }
+
+    pub(crate) fn settle(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(span) = self.0.take() {
+            span.record("otel.status_code", "error");
+        }
+    }
 }
 
 fn outcome_label<T>(result: &Result<T, HttpError>) -> &'static str {

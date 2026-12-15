@@ -66,6 +66,17 @@ impl DownloadError {
         }
     }
 
+    const fn unanswered(self) -> bool {
+        match self {
+            Self::Timeout | Self::Storage | Self::Internal => true,
+            Self::Denied
+            | Self::RedirectRefused
+            | Self::RequestLimit
+            | Self::ResponseTooLarge(_)
+            | Self::Incomplete => false,
+        }
+    }
+
     const fn byte_limit(self) -> Option<super::ByteLimitExceeded> {
         match self {
             Self::ResponseTooLarge(exceeded) => exceeded,
@@ -106,6 +117,8 @@ pub(super) struct Destination {
     authority: String,
     request_bytes: u64,
     span: tracing::Span,
+    /// Armed while a storage request is out, so an abandoned one is marked red.
+    in_flight: super::InFlight,
 }
 
 #[derive(Default)]
@@ -185,6 +198,7 @@ impl Destination {
             authority: prepared.authority,
             request_bytes: prepared.request_bytes,
             span: tracing::Span::none(),
+            in_flight: super::InFlight::default(),
         })
     }
 }
@@ -383,9 +397,11 @@ impl BufferedHttpClient {
             "error.message" = tracing::field::Empty,
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            outcome = tracing::field::Empty
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty
         );
         let index = self.evidence.len();
+        let mut in_flight = super::InFlight::armed(&span);
         let api = self
             .send_with_metadata(
                 Request {
@@ -399,6 +415,7 @@ impl BufferedHttpClient {
             .instrument(span.clone())
             .await;
         self.record_request(&span, index, &api);
+        in_flight.settle();
         api.map_err(DownloadError::from)
     }
 
@@ -438,6 +455,7 @@ impl BufferedHttpClient {
             .fetch_storage_checked(destination, expected, scan, directory)
             .await;
         self.record_storage_request(&destination.span, index, &result);
+        destination.in_flight.settle();
         result
     }
 
@@ -492,6 +510,11 @@ impl BufferedHttpClient {
         if let Some(error) = failure {
             span.record("error.code", error.label());
         }
+        if failure.is_some_and(DownloadError::unanswered)
+            || super::server_failed(evidence.and_then(|call| call.status))
+        {
+            span.record("otel.status_code", "error");
+        }
         let byte_limit = failure.and_then(DownloadError::byte_limit);
         if let Some(exceeded) = byte_limit {
             span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
@@ -529,8 +552,10 @@ impl BufferedHttpClient {
             "error.code" = tracing::field::Empty,
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            outcome = tracing::field::Empty
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty
         );
+        destination.in_flight = super::InFlight::armed(&span);
         destination.span = span.clone();
         async {
             let grant = self.grant.as_ref().ok_or(DownloadError::Denied)?;
@@ -1275,6 +1300,62 @@ mod tests {
         server.join();
     }
 
+    #[tokio::test]
+    async fn a_storage_5xx_marks_its_request_and_a_404_does_not() {
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        for (status, marked) in [(503, true), (404, false)] {
+            let captured = dekopon_test_support::CaptureLayer::workspace();
+            let subscriber = tracing_subscriber::registry().with(captured.clone());
+            async {
+                let server = LoopbackServer::once(
+                    format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                let mut parent = BufferedHttpClient::authorized(
+                    grant(server.authority()),
+                    HttpHostCeilings::default(),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                let mut target = destination(&server, &parent).await;
+                let root = tempfile::tempdir().unwrap();
+                let fetched = parent
+                    .fetch_storage(
+                        &mut target,
+                        Coverage {
+                            start: 0,
+                            end_exclusive: 4,
+                            total: 4,
+                        },
+                        &mut DownloadScan::default(),
+                        &AssetDirectory::new(root.path().to_owned(), 65536),
+                    )
+                    .await;
+                assert!(matches!(fetched, Ok(FetchedRange::Status(actual)) if actual == status));
+                server.join();
+            }
+            .with_subscriber(subscriber)
+            .await;
+            let marked_spans = captured
+                .records()
+                .into_iter()
+                .filter(|record| {
+                    matches!(
+                        record,
+                        dekopon_test_support::Record::Span {
+                            name: "http.request",
+                            ..
+                        }
+                    ) && record.field("otel.status_code") == Some("error")
+                })
+                .count();
+            assert_eq!(marked_spans > 0, marked, "{}", captured.spans_text());
+        }
+    }
+
     #[test]
     fn native_api_outcomes_and_storage_failures_remain_distinct() {
         for status in [403, 404, 410, 500] {
@@ -1846,6 +1927,7 @@ mod tests {
                 authority: hostname.to_owned(),
                 request_bytes: 256,
                 span: tracing::Span::none(),
+                in_flight: crate::InFlight::default(),
             },
             server,
         )

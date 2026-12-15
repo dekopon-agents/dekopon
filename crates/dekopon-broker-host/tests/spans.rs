@@ -84,6 +84,26 @@ fn assert_one_store_each(capture: &CaptureLayer, name: &str, count: usize) {
 }
 
 fn authorized(provider: &str, capability: CapabilityId, input: Value) -> AuthorizedInvocation {
+    authorized_with(
+        provider,
+        capability,
+        input,
+        ExecutionConstraints {
+            asset: None,
+            timeout_ms: 5_000,
+            http: None,
+            storage: None,
+            secret_use: None,
+        },
+    )
+}
+
+fn authorized_with(
+    provider: &str,
+    capability: CapabilityId,
+    input: Value,
+    constraints: ExecutionConstraints,
+) -> AuthorizedInvocation {
     let proposal = ProposedInvocation::new(
         "invoke-test"
             .parse::<InvocationId>()
@@ -108,13 +128,7 @@ fn authorized(provider: &str, capability: CapabilityId, input: Value) -> Authori
                 .parse::<PrincipalId>()
                 .expect("valid principal fixture"),
             "a".repeat(64),
-            ExecutionConstraints {
-                asset: None,
-                timeout_ms: 5_000,
-                http: None,
-                storage: None,
-                secret_use: None,
-            },
+            constraints,
         )
         .expect("test broker authorizes bounded fixture")
 }
@@ -1060,4 +1074,108 @@ async fn memory_and_fuel_summary_survives_timeout_and_caller_cancellation() {
             );
         }
     }
+}
+
+/// Answers the first request after `delay`, then holds the second open without a word until the
+/// client goes away.
+fn answer_then_stall(delay: std::time::Duration) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let (mut read, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && read.read(&mut byte).unwrap() == 1 {
+            head.push(byte[0]);
+        }
+        std::thread::sleep(delay);
+        read.write_all(
+            b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        drop(read);
+        let (mut write, _) = listener.accept().unwrap();
+        let mut sink = [0_u8; 1024];
+        while matches!(write.read(&mut sink), Ok(read) if read > 0) {}
+    });
+    (authority, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_the_deadline_abandons_is_marked_and_the_answered_one_is_not() {
+    let _sequential = SEQUENTIAL.lock().await;
+    let capture = capture();
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .unwrap();
+    let (authority, server) = answer_then_stall(std::time::Duration::from_millis(250));
+    capture.clear();
+    let failure = registry
+        .invoke(
+            authorized_with(
+                "http-probe",
+                "http-probe.conditional-write".parse().unwrap(),
+                json!({"uri": format!("http://{authority}/resource")}),
+                ExecutionConstraints {
+                    asset: None,
+                    timeout_ms: 1_000,
+                    http: Some(dekopon_capability::HttpConstraints {
+                        allowed_hosts: vec![authority.clone()],
+                        allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
+                        max_requests: 2,
+                        max_request_bytes: 64 * 1024,
+                        max_response_bytes: 64 * 1024,
+                        allow_plaintext_loopback: true,
+                        propagate_trace: false,
+                        request_templates: Vec::new(),
+                        signed_download: None,
+                    }),
+                    storage: None,
+                    secret_use: None,
+                },
+            ),
+            None,
+            Default::default(),
+        )
+        .await
+        .expect_err("the write is never answered");
+    assert!(
+        matches!(*failure.error, BrokerHostError::Timeout { .. }),
+        "{:?}",
+        failure.error
+    );
+    server.join().unwrap();
+    let requests = capture
+        .records()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record,
+                dekopon_test_support::Record::Span {
+                    name: "http.request",
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        requests
+            .iter()
+            .any(|record| record.field("outcome") == Some("succeeded")),
+        "the read was answered: {requests:?}"
+    );
+    // The answered read records an outcome and no status; only the abandoned write is red.
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|record| record.field("otel.status_code") == Some("error"))
+            .count(),
+        1,
+        "{requests:?}"
+    );
 }

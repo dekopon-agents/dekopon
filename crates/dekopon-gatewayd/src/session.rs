@@ -2034,6 +2034,7 @@ fn message_span(
         agent = %route.agent,
         outcome = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
         busy.cause = tracing::field::Empty,
         batch.members = receipts.spans.len(),
     );
@@ -2335,6 +2336,7 @@ async fn run_admitted(
     let Ended {
         outcome,
         failure,
+        span_failure,
         deferred,
         delivery,
     } = session(
@@ -2373,6 +2375,7 @@ async fn run_admitted(
     span.record("outcome", outcome.label());
     if outcome.is_error() {
         span.record("otel.status_code", "error");
+        span.record("error.type", span_failure.or(failure));
     }
     receipts.settle(delivery).await;
     receipts.finish(outcome);
@@ -2383,6 +2386,7 @@ async fn run_admitted(
 struct Ended {
     outcome: MessageOutcome,
     failure: Option<&'static str>,
+    span_failure: Option<&'static str>,
     deferred: Deferred,
     delivery: crate::wake::DeliveryDisposition,
 }
@@ -2401,6 +2405,7 @@ impl From<MessageOutcome> for Ended {
         Self {
             outcome,
             failure: None,
+            span_failure: None,
             deferred: Deferred::default(),
             delivery: crate::wake::DeliveryDisposition::Handled,
         }
@@ -3111,7 +3116,12 @@ async fn session_turn(
     let (personalization, thread_model) =
         match personal_settings(runner, route, message, principal, &key).await {
             Ok(settings) => settings,
-            Err(crate::store::StoreFailed) => return MessageOutcome::Failed.into(),
+            Err(crate::store::StoreFailed) => {
+                return Ended {
+                    span_failure: Some("store"),
+                    ..MessageOutcome::Failed.into()
+                };
+            }
         };
     let authored_instructions = match personalization.applied_prompt(route.private_prompt_overrides)
     {
@@ -4266,7 +4276,8 @@ async fn session_turn(
             } else {
                 remember_stop(runner, &key, StopCause::SessionTask)
             };
-            let replied = progress.terminal(terminal).await.accepted();
+            let delivery = progress.terminal(terminal).await;
+            let replied = delivery.accepted();
             if replied {
                 reply_delivered(MessageOutcome::Failed);
             }
@@ -4290,6 +4301,7 @@ async fn session_turn(
                     MessageOutcome::ReplyFailed
                 },
                 failure: Some("session-task"),
+                span_failure: delivery.failure(),
                 deferred,
                 delivery: crate::wake::DeliveryDisposition::Handled,
             };
@@ -4451,10 +4463,8 @@ async fn session_turn(
         progress.terminal(Terminal::Silent).await;
         commit_turn(&mut deferred, captured, None);
         return Ended {
-            outcome: MessageOutcome::Declined,
-            failure: None,
             deferred,
-            delivery: crate::wake::DeliveryDisposition::Handled,
+            ..MessageOutcome::Declined.into()
         };
     }
 
@@ -4702,6 +4712,8 @@ async fn session_turn(
         .await;
     }
     let stopped = matches!(delivery, Delivery::Stopped { .. });
+    let turn_failure = outcome.as_ref().err().map(SessionError::category);
+    let reply_failure = delivery.failure();
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
         (Ok(_), Delivery::MissingAttachments(failed))
@@ -4709,11 +4721,15 @@ async fn session_turn(
             Ok(_),
             Delivery::Partial {
                 failed_attachments: failed,
+                ..
             },
         ) => AssetDeliveryDisposition::Partial { failed },
         (
             Ok(_),
-            Delivery::Stopped { .. } | Delivery::PartialText { .. } | Delivery::NotDelivered,
+            Delivery::Stopped { .. }
+            | Delivery::PartialText { .. }
+            | Delivery::Failed { .. }
+            | Delivery::NotDelivered,
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
@@ -4808,6 +4824,7 @@ async fn session_turn(
         Ended {
             outcome: completed_outcome,
             failure,
+            span_failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
         }
@@ -4819,6 +4836,9 @@ async fn session_turn(
                 MessageOutcome::ReplyFailed
             },
             failure: None,
+            // A reply with no transport error behind it, such as a question with no thread to
+            // ask in, still names why the span is red.
+            span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
         }

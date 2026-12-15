@@ -2262,7 +2262,15 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
         )
         .await
         .expect("HTTP provider fixture loads");
-        let (audit, _guard) = audit_capture();
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let audit = CaptureLayer::new();
+        let exported = dekopon_test_support::ExportedSpans::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(audit.clone())
+                .with(exported.layer()),
+        );
         let broker = TestBroker::new(
             "broker-secret-outcomes",
             registry,
@@ -2328,6 +2336,11 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
             assert_eq!(records[1].field("error"), Some("secret-resolution"));
             assert_eq!(records[1].field("http.calls"), None);
+            // A secret store that can't answer is a fault.
+            assert_eq!(
+                exported.statuses("broker.execute"),
+                [opentelemetry::trace::Status::error("secret-resolution")]
+            );
         }
     }
 }

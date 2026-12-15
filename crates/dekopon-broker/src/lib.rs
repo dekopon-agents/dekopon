@@ -4028,7 +4028,6 @@ impl Broker {
         );
         let execution = tracing::Span::current();
         execution.record("outcome", "failed");
-        execution.record("otel.status_description", reason);
         execution.record("error", reason);
         emit_audit_event(&event);
         InvocationResult {
@@ -4394,6 +4393,7 @@ impl Broker {
         let credential = match credential {
             Ok(credential) => credential,
             Err(error) => {
+                let refused = matches!(error, CredentialFailure::Binding);
                 let (code, detail) = match error {
                     CredentialFailure::Resolution(source) => {
                         dekopon_core::warn_event!(
@@ -4431,6 +4431,9 @@ impl Broker {
                         )
                     }
                 };
+                if !refused {
+                    mark_fault(&tracing::Span::current(), code);
+                }
                 return Ok(self.fail_authorized_before_provider(
                     context,
                     &invocation_id,
@@ -4523,6 +4526,9 @@ impl Broker {
                     source.trace_io_failure();
                 }
                 let error = public_host_error(&failure.error).to_owned();
+                if host_error_is_fault(&failure.error) {
+                    mark_fault(&tracing::Span::current(), &error);
+                }
                 let detail = provider_failure_detail(&failure.error);
                 let mut evidence = vec![policy_evidence];
                 if let Some(storage) = &failure.storage {
@@ -4582,11 +4588,9 @@ impl Broker {
             }
             InvocationOutcome::Denied | InvocationOutcome::Failed => {
                 execution.record("outcome", "failed");
-                execution.record("otel.status_code", "error");
             }
         }
         if let Some(error) = result.error.as_deref() {
-            execution.record("otel.status_description", error);
             execution.record("error", error);
         }
         if let Some(detail) = result.detail.as_ref() {
@@ -5727,6 +5731,94 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
         | BrokerHostError::StorageCallRejected { .. }
         | BrokerHostError::Invoke { .. }
         | BrokerHostError::StdioAdmission { .. } => None,
+    }
+}
+
+/// Marks a span red with its reason. `otel.status_description` alone turns an exported span
+/// red, so it is written only here, for a fault, never for a refusal, a limit or an exit code.
+fn mark_fault(span: &tracing::Span, reason: &str) {
+    span.record("otel.status_code", "error");
+    span.record("otel.status_description", reason);
+}
+
+fn host_error_is_fault(error: &BrokerHostError) -> bool {
+    use dekopon_storage_host::StorageHostError;
+    match error {
+        BrokerHostError::ProviderFailure { .. }
+        | BrokerHostError::AuthorizationExceedsHostLimit { .. }
+        | BrokerHostError::InvalidHttpAuthorization
+        | BrokerHostError::InvalidSecretAuthorization { .. }
+        | BrokerHostError::SecretAuthorizationExceedsHttp
+        | BrokerHostError::SecretCredentialMismatch
+        | BrokerHostError::StorageDisabled
+        | BrokerHostError::MissingStorageGrant
+        | BrokerHostError::UnexpectedStorageGrant
+        | BrokerHostError::StorageGrantMismatch
+        | BrokerHostError::HttpConfiguration { .. }
+        | BrokerHostError::AssetOverBudget
+        | BrokerHostError::MemoryBudgetExhausted { .. }
+        | BrokerHostError::CommandInputTooLarge { .. }
+        | BrokerHostError::InputTooLarge { .. }
+        | BrokerHostError::OutputTooLarge { .. }
+        | BrokerHostError::Storage {
+            source: StorageHostError::QuotaExceeded,
+        }
+        | BrokerHostError::StorageCallRejected {
+            reason: StorageRejection::Class(StorageFailureClass::Quota) | StorageRejection::Disabled,
+            ..
+        } => false,
+        BrokerHostError::HostCallRejected { reason, .. } => reason.is_fault(),
+        BrokerHostError::StorageCallRejected {
+            reason:
+                StorageRejection::Class(
+                    StorageFailureClass::Timeout
+                    | StorageFailureClass::Corrupt
+                    | StorageFailureClass::Denied
+                    | StorageFailureClass::Io,
+                )
+                | StorageRejection::Interface,
+            ..
+        }
+        | BrokerHostError::Storage { .. }
+        | BrokerHostError::PeerDisconnected
+        | BrokerHostError::AssetInput { .. }
+        | BrokerHostError::NoProviders
+        | BrokerHostError::InvalidLimit { .. }
+        | BrokerHostError::Engine { .. }
+        | BrokerHostError::Store { .. }
+        | BrokerHostError::Linker { .. }
+        | BrokerHostError::InvalidArtifactSize { .. }
+        | BrokerHostError::InvalidArtifactDigest
+        | BrokerHostError::ArtifactTooLarge { .. }
+        | BrokerHostError::ArtifactSizeMismatch { .. }
+        | BrokerHostError::ArtifactDigestMismatch { .. }
+        | BrokerHostError::ProviderIdentityMismatch { .. }
+        | BrokerHostError::ArtifactMetadata { .. }
+        | BrokerHostError::CompiledArtifactMissing { .. }
+        | BrokerHostError::CompiledArtifact { .. }
+        | BrokerHostError::CacheMaintenance { .. }
+        | BrokerHostError::PrecompileWorker { .. }
+        | BrokerHostError::Compile { .. }
+        | BrokerHostError::Instantiate { .. }
+        | BrokerHostError::DescribeUsedHostImport { .. }
+        | BrokerHostError::ConflictingProviders { .. }
+        | BrokerHostError::InvalidCommandRun { .. }
+        | BrokerHostError::UnknownCommandWord { .. }
+        | BrokerHostError::MissingCommandExport { .. }
+        | BrokerHostError::CommandExportSignature { .. }
+        | BrokerHostError::RunCommand { .. }
+        | BrokerHostError::RunCommandUsedHostImport { .. }
+        | BrokerHostError::Describe { .. }
+        | BrokerHostError::InvalidManifest { .. }
+        | BrokerHostError::Manifest { .. }
+        | BrokerHostError::UnknownCapability { .. }
+        | BrokerHostError::AuthorizedProviderMismatch { .. }
+        | BrokerHostError::ProviderDoesNotImplement { .. }
+        | BrokerHostError::InputNotObject { .. }
+        | BrokerHostError::SerializeInput { .. }
+        | BrokerHostError::Timeout { .. }
+        | BrokerHostError::Invoke { .. }
+        | BrokerHostError::StdioAdmission { .. } => true,
     }
 }
 

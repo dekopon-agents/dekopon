@@ -184,13 +184,13 @@ impl Coordination {
     fn accept(&self, delivery: &Delivery, text: Option<String>) {
         *self.accepted.lock() = match delivery {
             Delivery::Delivered | Delivery::MissingAttachments(_) => text,
-            Delivery::Stopped { confirmed } | Delivery::PartialText { confirmed } => {
+            Delivery::Stopped { confirmed } | Delivery::PartialText { confirmed, .. } => {
                 text.filter(|_| *confirmed > 0).map(|mut text| {
                     text.truncate(*confirmed);
                     text
                 })
             }
-            Delivery::Partial { .. } | Delivery::NotDelivered => None,
+            Delivery::Partial { .. } | Delivery::Failed { .. } | Delivery::NotDelivered => None,
         };
     }
 
@@ -304,7 +304,7 @@ impl ProgressPolicy {
         };
         self.seal();
         let (done, wait) = oneshot::channel();
-        let delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
+        let mut delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
             wait.await.unwrap_or(Delivery::NotDelivered)
         } else {
             Delivery::NotDelivered
@@ -317,6 +317,12 @@ impl ProgressPolicy {
                 event = "gateway_progress_worker_failed",
                 "gateway.progress.worker.failed"
             );
+            // A worker that died without sending is why nothing was delivered.
+            if delivered == Delivery::NotDelivered {
+                delivered = Delivery::Failed {
+                    cause: "progress-worker",
+                };
+            }
         }
         delivered
     }
@@ -537,11 +543,22 @@ struct Pending {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Delivery {
     NotDelivered,
-    Stopped { confirmed: usize },
-    PartialText { confirmed: usize },
+    Failed {
+        cause: &'static str,
+    },
+    Stopped {
+        confirmed: usize,
+    },
+    PartialText {
+        confirmed: usize,
+        cause: &'static str,
+    },
     Delivered,
     MissingAttachments(Vec<usize>),
-    Partial { failed_attachments: Vec<usize> },
+    Partial {
+        failed_attachments: Vec<usize>,
+        cause: &'static str,
+    },
 }
 
 impl Delivery {
@@ -551,7 +568,20 @@ impl Delivery {
             Self::Partial { .. }
             | Self::Stopped { .. }
             | Self::PartialText { .. }
+            | Self::Failed { .. }
             | Self::NotDelivered => false,
+        }
+    }
+
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        match self {
+            Self::Failed { cause }
+            | Self::PartialText { cause, .. }
+            | Self::Partial { cause, .. } => Some(cause),
+            Self::NotDelivered
+            | Self::Stopped { .. }
+            | Self::Delivered
+            | Self::MissingAttachments(_) => None,
         }
     }
 
@@ -569,8 +599,12 @@ impl Delivery {
                         return Self::Stopped { confirmed };
                     }
                     TransportError::PartialText { confirmed, source } => {
-                        cause = Some(source.category());
-                        Self::PartialText { confirmed }
+                        let reason = source.category();
+                        cause = Some(reason);
+                        Self::PartialText {
+                            confirmed,
+                            cause: reason,
+                        }
                     }
                     TransportError::AttachmentsMissing { failed } => {
                         Self::MissingAttachments(failed)
@@ -579,7 +613,8 @@ impl Delivery {
                         failed_attachments,
                         source,
                     } => {
-                        cause = Some(source.category());
+                        let reason = source.category();
+                        cause = Some(reason);
                         if let TransportError::ReplyRefused {
                             status: http,
                             service_code: code,
@@ -588,7 +623,10 @@ impl Delivery {
                             status = Some(http);
                             service_code = code;
                         }
-                        Self::Partial { failed_attachments }
+                        Self::Partial {
+                            failed_attachments,
+                            cause: reason,
+                        }
                     }
                     TransportError::Attachment(_)
                     | TransportError::AttachmentTask { .. }
@@ -613,7 +651,7 @@ impl Delivery {
                     | TransportError::Io(_)
                     | TransportError::InsecureSocket { .. }
                     | TransportError::Subject(_)
-                    | TransportError::Entropy(_) => Self::NotDelivered,
+                    | TransportError::Entropy(_) => Self::Failed { cause: category },
                 };
                 dekopon_core::error_event!(
                     event: "gateway_reply_failed",
@@ -1451,7 +1489,7 @@ impl Live {
             Delivery::PartialText { .. } => Some(Terminal::Failed(
                 "I couldn't deliver the rest of my answer.".to_owned(),
             )),
-            Delivery::NotDelivered | Delivery::Partial { .. } => {
+            Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
                 Some(Terminal::Failed("I couldn't deliver my answer.".to_owned()))
             }
         };
@@ -1701,10 +1739,12 @@ impl Live {
             Delivery::MissingAttachments(failed)
             | Delivery::Partial {
                 failed_attachments: failed,
+                ..
             } => Delivery::MissingAttachments(failed),
-            Delivery::NotDelivered | Delivery::Stopped { .. } | Delivery::PartialText { .. } => {
-                Delivery::MissingAttachments((0..count).collect())
-            }
+            Delivery::NotDelivered
+            | Delivery::Failed { .. }
+            | Delivery::Stopped { .. }
+            | Delivery::PartialText { .. } => Delivery::MissingAttachments((0..count).collect()),
         }
     }
 

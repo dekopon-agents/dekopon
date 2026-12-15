@@ -29,8 +29,11 @@ dekopon-broker-protocol.workspace = true
 dekopon-model.workspace = true
 dekopon-process.workspace = true
 dekopon-shell.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

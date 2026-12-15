@@ -553,8 +553,10 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
     let captured = CaptureLayer::workspace();
+    let exported = dekopon_test_support::ExportedSpans::default();
     let _subscriber = tracing_subscriber::registry()
         .with(captured.clone())
+        .with(exported.layer())
         .set_default();
     let space_forbid = format!(
         r#"@id("space-forbid") forbid(principal == Dekopon::Principal::"space",
@@ -616,6 +618,11 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     assert_eq!(decision.field("space.policy.ids"), Some("space-forbid"));
     assert_eq!(decision.field("provider"), Some("http-probe"));
     assert_eq!(decision.field("decision.reason"), Some("egress-denied"));
+    // A policy refusal is not a fault: the reason stays, the span is not red.
+    assert_eq!(
+        exported.statuses("broker.execute"),
+        [opentelemetry::trace::Status::Unset]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

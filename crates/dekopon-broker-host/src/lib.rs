@@ -127,6 +127,28 @@ impl HostCallRejection {
             Self::AssetCallRejected(_) => "asset-call-rejected",
         }
     }
+
+    #[must_use]
+    pub const fn is_fault(&self) -> bool {
+        use dekopon_provider_sdk::asset::AssetErrorCode;
+        match self {
+            Self::MonotonicOverflow | Self::RandomEntropy => true,
+            Self::Http(_) | Self::RandomTooLarge => false,
+            Self::AssetCallRejected(rejection) => match rejection.code {
+                AssetErrorCode::Io | AssetErrorCode::Internal => true,
+                AssetErrorCode::UnknownReference
+                | AssetErrorCode::Denied
+                | AssetErrorCode::SendsExhausted
+                | AssetErrorCode::AlreadySent
+                | AssetErrorCode::NotSeekable
+                | AssetErrorCode::InvalidEncoding
+                | AssetErrorCode::TooLarge
+                | AssetErrorCode::OverBudget
+                | AssetErrorCode::TooManyAssets
+                | AssetErrorCode::Unconfigured => false,
+            },
+        }
+    }
 }
 
 impl fmt::Display for HostCallRejection {
