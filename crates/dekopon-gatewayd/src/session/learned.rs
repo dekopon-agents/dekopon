@@ -108,11 +108,30 @@ enum Cell {
 impl fmt::Display for Cell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Text(text) => f.write_str(text),
+            Self::Text(text) => {
+                // A saved value can span lines; flattening it keeps one note per line and keeps
+                // a stored line from posing as a `[gateway: ...]` heading.
+                let mut lines = text.split(is_line_break).filter(|line| !line.is_empty());
+                if let Some(first) = lines.next() {
+                    f.write_str(first)?;
+                }
+                for line in lines {
+                    f.write_str(" ")?;
+                    f.write_str(line)?;
+                }
+                Ok(())
+            }
             Self::Number(number) => number.fmt(f),
             Self::Null(()) => Ok(()),
         }
     }
+}
+
+fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 fn run(
