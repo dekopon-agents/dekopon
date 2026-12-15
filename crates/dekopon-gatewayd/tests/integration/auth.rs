@@ -411,6 +411,7 @@ case "$MODE" in
   stale) printf 'Loading...%70s\r%.18s\r' '' "$TOKEN"; exit 0 ;;
   footer) printf 'Loading...\nfooter\n\033[2A\r\033[2K%.18s\r' "$TOKEN"; exit 0 ;;
   rehomed) printf '%s\n\033[H' "$TOKEN"; exit 0 ;;
+  preview) printf '%.18s (preview)\r%80s\r%.18s' "$TOKEN" '' "$TOKEN"; exit 0 ;;
   spaced) printf 'token:\033[1C%s\033[1C(valid)\n' "$TOKEN" ;;
   prepainted) printf '%100s\r\033[1m%.18s' '' "$TOKEN"; sleep 0.2; printf '\033[31m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
   split) printf '%.18s' "$TOKEN"; sleep 0.2; printf '\033[1m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
@@ -686,6 +687,25 @@ fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
         }
         stand_in.assert_config_removed(mode);
     }
+}
+
+#[test]
+fn claude_login_refuses_a_cut_redraw_of_an_erased_preview() {
+    let stand_in = StandIn::new();
+    let token_file = stand_in.token_file();
+    std::fs::write(&token_file, "previous token\n").expect("existing token file");
+
+    let output = stand_in.login("preview");
+
+    let shown = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert_eq!(
+        std::fs::read(&token_file).expect("token file"),
+        b"previous token\n"
+    );
+    assert!(shown.contains("runs into the end of its output"), "{shown}");
+    assert!(!shown.contains("sk-ant-"), "{shown}");
+    stand_in.assert_config_removed("preview");
 }
 
 #[test]
