@@ -159,9 +159,14 @@ impl std::error::Error for ProviderFailure {
 
 impl std::fmt::Display for ProviderFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A source prints itself whole, so a logged chain can find and withhold its words.
+        let words: &dyn std::fmt::Display = match &self.source {
+            Some(source) => source,
+            None => &self.diagnostic,
+        };
         match self.status {
-            Some(status) => write!(formatter, "HTTP {status}: {}", self.diagnostic),
-            None => write!(formatter, "HTTP: {}", self.diagnostic),
+            Some(status) => write!(formatter, "HTTP {status}: {words}"),
+            None => write!(formatter, "HTTP: {words}"),
         }
     }
 }
@@ -357,6 +362,31 @@ mod tests {
         assert_eq!(failure.to_string(), "HTTP 401: refused");
         failure.status = None;
         assert_eq!(failure.to_string(), "HTTP: refused");
+    }
+
+    #[test]
+    fn a_logged_credential_refusal_keeps_no_part_of_a_long_reply() {
+        // The token endpoint's detail is already as long as a diagnostic may be, so the
+        // failure's own prefix pushes the reply's tail past any copy cut to that length.
+        let max = crate::model::MAX_ERROR_BODY_BYTES as usize;
+        let detail = format!("lunch {}", "x".repeat(max - "lunch ".len()));
+        let source = ChatGptError::TokenRefused {
+            status: 500,
+            retry_after: None,
+            code: None,
+            detail: detail.into(),
+        };
+        let error = InferenceError::Provider(ProviderFailure::credential(500, None, source));
+        assert!(error.to_string().contains("lunch"));
+        let logged = dekopon_core::cause_chain(&error);
+        assert!(!logged.contains("lunch"), "{logged}");
+        assert_eq!(
+            logged,
+            format!(
+                "model request failed: HTTP 500: ChatGPT token endpoint returned HTTP 500: \
+                 [{max} bytes of remote text]"
+            )
+        );
     }
 
     #[test]

@@ -365,7 +365,7 @@ fn lineage_failed(reason: &str) {
 fn history_failed(error: &TransportError) {
     dekopon_core::warn_event!(
         event: "gateway_room_lineage_failed",
-        class: transport_reason(error),
+        class: &*transport_reason(error),
         error: error
     );
 }
@@ -613,11 +613,12 @@ fn pool_failed(reason: &str, detail: &str, retry: bool) -> Option<&'static str> 
     (!retry).then_some("failed")
 }
 
-fn transport_reason(error: &TransportError) -> &str {
+// A code Slack documents names the class; any other text Slack sent shows only its length.
+fn transport_reason(error: &TransportError) -> std::borrow::Cow<'_, str> {
     if let TransportError::Service { code } = error {
-        code
+        code.logged()
     } else {
-        error.category()
+        std::borrow::Cow::Borrowed(error.category())
     }
 }
 

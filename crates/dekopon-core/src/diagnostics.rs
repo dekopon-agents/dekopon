@@ -158,6 +158,8 @@ fn safe_text(error: &(dyn Error + 'static)) -> String {
             json.column()
         );
     }
+    // YAML parsing exists only on Unix builds of this crate.
+    #[cfg(unix)]
     if let Some(yaml) = error.downcast_ref::<serde_yaml::Error>().or_else(|| {
         match error.downcast_ref::<crate::yaml::YamlError>() {
             Some(crate::yaml::YamlError::Syntax(yaml)) => Some(yaml),
@@ -180,6 +182,7 @@ fn safe_text(error: &(dyn Error + 'static)) -> String {
 }
 
 /// Serde quotes a refused value as `"…"` and a refused key, variant or number as `` `…` ``.
+#[cfg(unix)]
 fn without_quoted(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text;

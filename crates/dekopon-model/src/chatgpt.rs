@@ -864,8 +864,19 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|source| ChatGptError::Protocol(secrets.sanitize(&source.to_string())))
+    // Serde quotes the value it refused, which can be a token or text the service echoed.
+    serde_json::from_slice(&bytes).map_err(|source| {
+        let problem = if source.is_data() {
+            "has a value of the wrong type or shape"
+        } else {
+            "is not valid JSON"
+        };
+        ChatGptError::Protocol(format!(
+            "authentication response {problem} at line {}, column {}",
+            source.line(),
+            source.column()
+        ))
+    })
 }
 
 async fn read_error_body(
@@ -3058,6 +3069,33 @@ mod tests {
             server.request_uris(),
             [format!("{}/prefix/token", server.base_url())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_token_response_keeps_the_refused_value_out_of_the_error() {
+        let server = MockServer::start(vec![MockResponse::json(json!({
+            "access_token": fake_access("acct-new"),
+            "refresh_token": "refresh-new",
+            "expires_in": "lunch",
+        }))]);
+        let temp = TempDir::new().expect("temporary directory");
+        let path = temp.path().join("auth.json");
+        save_credentials(&path, &credential_fixture("acct-old", "refresh-old", 0))
+            .expect("save credentials");
+        let credential = Arc::new(
+            CredentialFile::with_endpoints(&path, ChatGptEndpoints::local(&server.base_url()))
+                .expect("the credential opens"),
+        );
+
+        let refused = credential
+            .current(&refresh_client())
+            .await
+            .expect_err("a malformed token response is refused");
+
+        assert!(matches!(refused, ChatGptError::Protocol(_)), "{refused:?}");
+        let logged = dekopon_core::cause_chain(&refused);
+        assert!(!logged.contains("lunch"), "{logged}");
+        assert!(logged.contains("wrong type or shape at line"), "{logged}");
     }
 
     fn refresh_client() -> RefreshClient {
