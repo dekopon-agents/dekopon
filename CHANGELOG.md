@@ -7,6 +7,52 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.123.0] - 2026-12-15
+
+### Added
+
+- A secret-map binding with `sink: vmEgressProfile` pushes a file-held token, such as a Claude `setup-token` login, to vm-runner for its exact `allowedHosts` and `allowedPaths`. Such an entry takes no other sink, and a prefix path or no path is refused at load.
+- `egressProfile.agents` limits a capability's egress profile to the listed agents. Other agents' VM calls carry no push and need no rule.
+- Pressing Stop also ends work a plugin left running elsewhere, when the plugin declares how to end it through the new `dekopon:stop/work` import.
+- Read background job output, status and usable asset references by job number after a wait or completion notice, including from a thread reply to the message that started the job.
+
+### Changed
+
+- Every warning and error log line names its `event` in snake_case, its failure class in `error.type` and its cause chain in `error`; the per-line class fields (`category`, `reason`, `failure`, `cause`, `error.kind`, …) and the dotted event names listed in the pull request are replaced.
+- `jq --help` in the agent shell now says where it differs from jq: one-line output, large-integer rounding, a silent `debug`/`stderr`, exit 1 instead of 5, and the flags, filters and file input it refuses.
+- Partial Discord and Telegram replies report why delivery stopped.
+- Gateway reload warnings identify broker failures and generation outcomes.
+- Webhook listeners report connections refused at capacity and suppress repeated warnings.
+- Compute-heavy plugins yield less often while sharing the broker with short requests.
+- The broker skips unrelated providers' permission checks when starting a command.
+- Relaxed journal replay keeps conversations across tool changes for every agent, including agents without durable memory.
+- One chat service giving up no longer stops the gateway. The others keep answering, and the log says every five minutes which service is down, why and since when.
+
+### Removed
+
+- `gateway_reply_refused` and `gateway_reply_failed` no longer carry a `reason` field with the chat service's description; `service_code` and `http.response.status_code` remain.
+
+### Fixed
+
+- Direct Bedrock routes flag PDFs and Office files as unreadable while keeping them available to commands.
+- A local client's stop no longer stops a turn with the same conversation ID in another container.
+- Telegram bot tokens saved with stray spaces or line breaks work and stay out of failure logs.
+- Provider commands piped into jq on macOS no longer hang waiting for provider or child output to close.
+- A provider's JSONL save that fails partway, such as on a full disk, leaves the file as it was, and a broker killed while replacing one keeps the old contents. Replacing a file now needs room for a second copy within `maxRootBytes` and `startupMaxEntries`.
+- A daily digest stays scheduled after a failed check, and the channel gets a short note saying why it failed.
+- A gateway with no other traffic now acts on the next wake deadline after a delivery ends.
+- Agents can correct bad tool calls across multiple turns and finish their answers, with a limit on consecutive invalid attempts.
+
+### Security
+
+- Logged cause chains no longer carry request addresses (including Slack's signed upload address), a model provider's or chat service's own error text however short, refused config values or panic payloads; `console_error` no longer logs the console's report.
+
+## [dekopon-chart-0.99.12] - 2026-12-15
+
+### Changed
+
+- Chart 0.99.12 targets core v0.123.0 and renders the `v0.123.0` image tag.
+
 ## [0.122.0] - 2026-12-14
 
 ### Added

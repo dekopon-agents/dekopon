@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-agent"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "base64 0.23.1",
  "dekopon-broker-protocol",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-host"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-broker-protocol",
  "dekopon-capability",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-protocol"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "base64 0.23.1",
  "dekopon-capability",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-brokerd"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-capability"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-config"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-core",
  "dekopon-protocol",
@@ -1465,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-console"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "clap",
  "dekopon-config",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-core"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -1506,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-gatewayd"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-http-host"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-model"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-model-proxy"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-model-token-governor"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-core",
  "dekopon-test-support",
@@ -1690,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-policy"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "cedar-policy",
  "dekopon-capability",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-process"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-core",
  "tokio",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-protocol"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "clap",
  "dekopon-capability",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk-testkit"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "axum",
  "clap",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-shell"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "arbitrary",
  "base64 0.23.1",
@@ -1787,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-storage-host"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-capability",
  "dekopon-core",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-telemetry"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-test-support"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "dekopon-agent",
  "dekopon-broker-protocol",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-tui"
-version = "0.122.0"
+version = "0.123.0"
 dependencies = [
  "crossterm",
  "dekopon-agent",
