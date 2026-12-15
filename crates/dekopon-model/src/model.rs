@@ -611,22 +611,23 @@ pub struct CompletionOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CompletionSession {
     pub(crate) agent: AgentId,
-    pub(crate) conversation_id: String,
-    pub(crate) conversation_kind: &'static str,
+    pub(crate) conversation: SessionConversation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionConversation {
+    pub kind: &'static str,
+    pub container: Option<String>,
+    pub id: String,
+    pub thread: Option<String>,
 }
 
 impl CompletionOptions {
     #[must_use]
-    pub fn with_session(
-        mut self,
-        agent: AgentId,
-        conversation_id: impl Into<String>,
-        conversation_kind: &'static str,
-    ) -> Self {
+    pub fn with_session(mut self, agent: AgentId, conversation: SessionConversation) -> Self {
         self.session = Some(CompletionSession {
             agent,
-            conversation_id: conversation_id.into(),
-            conversation_kind,
+            conversation,
         });
         self
     }

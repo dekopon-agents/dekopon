@@ -5,7 +5,7 @@ use dekopon_agent::{
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::BrokerClient;
-use dekopon_model::error::InferenceError;
+use dekopon_model::{error::InferenceError, model::CompletionOptions};
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads};
 
@@ -13,7 +13,7 @@ use crate::{
     calls::{LiveCalls, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
     metering::ChatProviderGovernor,
-    session::ModelCache,
+    session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
 };
 
@@ -177,6 +177,15 @@ impl Children {
         let instructions = route.instructions.clone();
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
+        // The child's model call names the parent's conversation, so the thread's cost includes it.
+        let options = parent
+            .claim
+            .as_ref()
+            .and_then(|claim| claim.scope.as_ref())
+            .map(|chat| {
+                CompletionOptions::default()
+                    .with_session(agent.clone(), session_conversation(&chat.conversation))
+            });
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
         let model_runtime = tokio::runtime::Handle::current();
@@ -196,6 +205,10 @@ impl Children {
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
                         .with_skills(&skills);
+                    let inputs = match &options {
+                        Some(options) => inputs.with_options(options),
+                        None => inputs,
+                    };
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
@@ -280,7 +293,7 @@ pub(crate) mod tests {
         TurnEvent,
         model::{
             AssistantTurn, Backend, ChatModel, CompletionOptions, ModelFunctionCall, ModelKey,
-            ModelMessage, ModelTool, ModelToolCall,
+            ModelMessage, ModelTool, ModelToolCall, SessionConversation,
         },
     };
     use dekopon_model_token_governor::{Budget, ModelUsage};
@@ -307,6 +320,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Script {
         tools: Mutex<Vec<Vec<String>>>,
+        options: Mutex<Vec<CompletionOptions>>,
         entered: Notify,
         stopped: AtomicBool,
         calls: AtomicUsize,
@@ -358,10 +372,11 @@ pub(crate) mod tests {
             &self,
             messages: &[ModelMessage],
             tools: &[ModelTool],
-            _options: &CompletionOptions,
+            options: &CompletionOptions,
             _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         ) -> Result<AssistantTurn, InferenceError> {
             self.script.calls.fetch_add(1, Ordering::SeqCst);
+            self.script.options.lock().push(options.clone());
             self.script
                 .tools
                 .lock()
@@ -815,6 +830,55 @@ pub(crate) mod tests {
 
         assert_eq!(answer, "child answer");
         assert_eq!(used(), dekopon_model_token_governor::Tokens(1234));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_childs_model_call_names_the_parents_thread() {
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        let threads = ["1761900000.000100", "1761900000.000200"];
+        for thread in threads {
+            let conversation = Conversation {
+                kind: ConversationKind::Channel,
+                container: Some("T0123ABCD".to_owned()),
+                id: "C0123ABCD".to_owned(),
+                thread: Some(thread.to_owned()),
+            };
+            let tree = fixture.tree(Duration::from_secs(60));
+            let parent = fixture.register(
+                &claim("writer", ChatTransportKind::Local, conversation, None),
+                &tree,
+                None,
+            );
+            let answer = fixture
+                .children
+                .run(fixture.call(&parent), "local-qwen", task("say hi"))
+                .await
+                .unwrap();
+            assert_eq!(answer, "child answer");
+        }
+
+        let seen = fixture.script.options.lock().clone();
+        for thread in threads {
+            let expected = CompletionOptions::default()
+                .with_session(
+                    "writer".parse().unwrap(),
+                    SessionConversation {
+                        kind: "channel",
+                        container: Some("T0123ABCD".to_owned()),
+                        id: "C0123ABCD".to_owned(),
+                        thread: Some(thread.to_owned()),
+                    },
+                )
+                // The prompt loop adds its own cache markers to the options it is given.
+                .with_stable_system(1)
+                .with_stable_prefix(1);
+            assert_eq!(
+                seen.iter().filter(|options| **options == expected).count(),
+                1,
+                "thread {thread}'s child call, among {seen:?}"
+            );
+        }
+        assert_eq!(seen.len(), threads.len());
     }
 
     #[derive(Clone, Copy, Debug)]

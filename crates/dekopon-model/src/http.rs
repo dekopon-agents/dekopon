@@ -124,11 +124,17 @@ impl InferenceHttp {
         operation: impl Future<Output = (Result<AssistantTurn, InferenceError>, Progress)> + Send,
     ) -> Attempt {
         let session = options.session.as_ref();
+        let conversation = session.map(|session| &session.conversation);
         let span = tracing::info_span!(
             "model.complete",
             gen_ai.agent.name = session.map(|session| session.agent.as_str()),
-            conversation.id = session.map(|session| session.conversation_id.as_str()),
-            conversation.kind = session.map(|session| session.conversation_kind),
+            conversation.id = conversation.map(|conversation| conversation.id.as_str()),
+            conversation.kind = conversation.map(|conversation| conversation.kind),
+            // Absent parts read as empty, exactly as `gateway.session` writes them.
+            conversation.container = conversation
+                .map(|conversation| conversation.container.as_deref().unwrap_or_default()),
+            conversation.thread =
+                conversation.map(|conversation| conversation.thread.as_deref().unwrap_or_default()),
             model = model,
             model.name = name,
             model.backend = provider,

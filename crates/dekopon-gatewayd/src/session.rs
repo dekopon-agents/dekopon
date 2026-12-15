@@ -32,7 +32,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions},
+    model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -720,6 +720,17 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
         ids.pop_front();
     }
     ids
+}
+
+/// The conversation a model call names on its `model.complete` span, the same parts
+/// `gateway.session` records, so one filter selects a thread's calls.
+pub(crate) fn session_conversation(conversation: &Conversation) -> SessionConversation {
+    SessionConversation {
+        kind: conversation.kind.as_str(),
+        container: conversation.container.clone(),
+        id: conversation.id.clone(),
+        thread: conversation.thread.clone(),
+    }
 }
 
 fn same_native_conversation(left: &Conversation, right: &Conversation) -> bool {
@@ -3449,8 +3460,7 @@ async fn session_turn(
         .with_prompt_cache_key(cache_key.clone())
         .with_session(
             route.agent.clone(),
-            message.conversation.id.as_str(),
-            message.conversation.kind.as_str(),
+            session_conversation(&message.conversation),
         );
 
     let liveness = route
