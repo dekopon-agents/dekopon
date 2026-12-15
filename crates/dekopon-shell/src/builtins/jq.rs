@@ -29,16 +29,14 @@ macro_rules! flags {
     };
 }
 
-/// Named in a refused flag's message, which stays one line.
 const FLAGS: &str = flags!();
 
-/// What `jq --help` prints after `jq: `. `tests/jq.rs` runs an example of each line.
 pub(crate) const HELP: &str = concat!(
     flags!(),
     " (long forms: --raw-output --compact-output --null-input --slurp)\n",
     "Input comes from the pipe; a file name is refused.\n",
-    "Unlike jq: each result is one line, with or without -c; object keys come out sorted; ",
-    "integers past 64 bits lose precision (100000000000000000000 prints 1e+20); ",
+    "Unlike jq: each JSON result prints on one line, with or without -c; ",
+    "integers past 64 bits can lose precision (100000000000000000001 prints 1e+20); ",
     "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
     "Refused: every other flag (--argjson -e -j -R -S ...); ",
     "input inputs now env $ENV @csv @tsv IN INDEX tostream; regex look-around."
