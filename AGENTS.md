@@ -28,9 +28,9 @@ The model proposes; a separate broker authorizes and executes provider effects.
   `reaper.rs`, `provider_manager.rs`. Compiled-component cache: `crates/dekopon-broker-host/src/cwasm.rs`.
   Chart: `charts/dekopon/templates/deployment.yaml` and `values.yaml`.
 - Never read these whole; `git grep -n`, then `sed -n` the range: `crates/dekopon-gatewayd/src/tests.rs`
-  (840 KB), `CHANGELOG.md`, `crates/dekopon-agent/src/prompt.rs`, `crates/dekopon-broker/src/lib.rs`,
+  (over 900 KB), `CHANGELOG.md`, `crates/dekopon-agent/src/prompt.rs`, `crates/dekopon-broker/src/lib.rs`,
   `crates/dekopon-gatewayd/src/{config,session,asset,transport/slack}.rs`, `crates/dekopon-shell/src/interp.rs`,
-  `Cargo.lock`. Each is over 150 KB, and splitting them is planned (campaign-trail IDEA-0156).
+  `Cargo.lock`. Each is over 140 KB.
 
 ## Boundaries that must survive
 
