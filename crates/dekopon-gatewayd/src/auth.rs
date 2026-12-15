@@ -11,8 +11,9 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
+    auth_claude::{self, ClaudeLoginError},
     auth_result::{CommandResult, ModelAuthStatus},
-    cli::{AuthCommand, ChatGptAuthCommand, ExportFormat},
+    cli::{AuthCommand, ChatGptAuthCommand, ClaudeAuthCommand, ExportFormat},
 };
 
 const SECRET_KEY: &str = "chatgpt-auth.json";
@@ -30,6 +31,8 @@ const MANIFEST_HEADER: &str = "\
 pub enum AuthError {
     #[error(transparent)]
     ChatGpt(#[from] ChatGptError),
+    #[error(transparent)]
+    Claude(#[from] ClaudeLoginError),
     #[error("refusing to print ChatGPT credentials without --expose-credential")]
     ExposeNotAcknowledged,
     #[error(
@@ -43,6 +46,9 @@ pub enum AuthError {
 pub(crate) async fn execute(account: &AuthCommand) -> Result<CommandResult, AuthError> {
     match account {
         AuthCommand::ChatGpt { command } => execute_chatgpt(command).await,
+        AuthCommand::Claude {
+            command: ClaudeAuthCommand::Login { token_file },
+        } => Ok(CommandResult::Auth(auth_claude::login(token_file).await?)),
     }
 }
 

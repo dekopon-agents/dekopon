@@ -24,4 +24,13 @@ impl ModelAuthStatus {
             expired: status.expired,
         }
     }
+
+    pub(crate) fn claude(token_file: &std::path::Path) -> Self {
+        Self {
+            account: "claude",
+            credential_file: token_file.display().to_string(),
+            signed_in: true,
+            expired: false,
+        }
+    }
 }
