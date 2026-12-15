@@ -32,7 +32,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions},
+    model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -3449,8 +3449,12 @@ async fn session_turn(
         .with_prompt_cache_key(cache_key.clone())
         .with_session(
             route.agent.clone(),
-            message.conversation.id.as_str(),
-            message.conversation.kind.as_str(),
+            SessionConversation {
+                kind: message.conversation.kind.as_str(),
+                container: message.conversation.container.clone(),
+                id: message.conversation.id.clone(),
+                thread: message.conversation.thread.clone(),
+            },
         );
 
     let liveness = route
