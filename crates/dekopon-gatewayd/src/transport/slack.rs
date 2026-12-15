@@ -1222,7 +1222,7 @@ impl ChannelKindLookupError {
             Self::Request(error) if error.is_connect() => ("request", Some("connect")),
             Self::Request(_) => ("request", None),
             Self::MissingScope { needed: scope } => {
-                slack_error = Some("missing_scope");
+                slack_error = Some("missing_scope".into());
                 needed = scope.as_deref();
                 if needed.is_none() {
                     hint = Some("For private channels, check the groups:read bot scope");
@@ -1230,7 +1230,7 @@ impl ChannelKindLookupError {
                 ("response", Some("service"))
             }
             Self::Response(TransportError::Service { code }) => {
-                slack_error = Some(code.as_str());
+                slack_error = Some(code.logged());
                 ("response", Some("service"))
             }
             Self::Response(error) => ("response", Some(error.category())),
@@ -1245,7 +1245,7 @@ impl ChannelKindLookupError {
                 conversation.container = %dekopon_core::bounded_attribute(team),
                 conversation.id = %dekopon_core::bounded_attribute(channel),
                 message.id = %dekopon_core::bounded_attribute(ts),
-                slack.error = slack_error,
+                slack.error = slack_error.as_deref(),
                 slack.needed = needed,
                 hint,
                 cause_type,
@@ -2228,7 +2228,10 @@ impl SlackReplier {
             .map_err(super::request_failed)?;
         if !uploaded.status().is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", uploaded.status().as_u16()).into(),
+                code: dekopon_core::RemoteText::numbered(
+                    "http-",
+                    i64::from(uploaded.status().as_u16()),
+                ),
             });
         }
         Ok(UploadedFile {
@@ -3569,7 +3572,10 @@ impl AssetFetcher for SlackReplier {
             }
             if !response.status().is_success() {
                 return Err(TransportError::Service {
-                    code: response.status().as_u16().to_string().into(),
+                    code: dekopon_core::RemoteText::numbered(
+                        "",
+                        i64::from(response.status().as_u16()),
+                    ),
                 });
             }
             // Response size is sender-controlled and a chunked response need not declare a length
@@ -3791,17 +3797,85 @@ fn check_status(status: reqwest::StatusCode, body: &Value) -> Result<(), Transpo
     }
     Err(TransportError::Service {
         code: if status.is_success() {
-            body["error"]
-                .as_str()
-                .unwrap_or("unknown")
-                .chars()
-                .take(64)
-                .collect()
+            slack_error(body)
         } else {
-            format!("http-{}", status.as_u16())
-        }
-        .into(),
+            dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16()))
+        },
     })
+}
+
+/// Error codes Slack documents for the methods this driver calls. A logged cause keeps one of
+/// these, and only the length of any other `error`, which could be text Slack echoed back.
+const SLACK_ERRORS: &[&str] = &[
+    "access_denied",
+    "account_inactive",
+    "already_reacted",
+    "as_user_not_supported",
+    "cannot_reply_to_message",
+    "cant_update_message",
+    "channel_not_found",
+    "deprecated_endpoint",
+    "edit_window_closed",
+    "ekm_access_denied",
+    "enterprise_is_restricted",
+    "fatal_error",
+    "feature_disabled",
+    "file_not_found",
+    "internal_error",
+    "invalid_arg_name",
+    "invalid_arguments",
+    "invalid_auth",
+    "invalid_blocks",
+    "invalid_blocks_format",
+    "invalid_charset",
+    "invalid_cursor",
+    "invalid_form_data",
+    "invalid_post_type",
+    "is_archived",
+    "message_limit_exceeded",
+    "message_not_found",
+    "method_deprecated",
+    "missing_post_type",
+    "missing_scope",
+    "msg_too_long",
+    "no_permission",
+    "no_reaction",
+    "no_text",
+    "not_allowed_token_type",
+    "not_authed",
+    "not_in_channel",
+    "org_login_required",
+    "posting_to_general_channel_denied",
+    "ratelimited",
+    "request_timeout",
+    "restricted_action",
+    "restricted_action_non_threadable_channel",
+    "restricted_action_read_only_channel",
+    "restricted_action_thread_only_channel",
+    "service_unavailable",
+    "team_access_not_granted",
+    "team_added_to_org",
+    "thread_not_found",
+    "token_expired",
+    "token_revoked",
+    "too_many_attachments",
+    "too_many_reactions",
+    "two_factor_setup_required",
+    "unknown_method",
+    "user_not_found",
+];
+
+fn slack_error(body: &Value) -> dekopon_core::RemoteText {
+    let Some(code) = body["error"].as_str() else {
+        return "unknown".into();
+    };
+    SLACK_ERRORS
+        .iter()
+        .find(|known| **known == code)
+        .map_or_else(
+            || code.chars().take(64).collect::<String>().into(),
+            |known| (*known).into(),
+        )
 }
 
 #[cfg(test)]
@@ -5227,6 +5301,52 @@ mod driver_tests {
                 ],
                 "{status} {code}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_conversation_lookup_logs_only_a_code_slack_documents() {
+        // A one-word error looks like a code and can still be text Slack echoed back.
+        for (code, logged) in [
+            ("channel_not_found", "channel_not_found"),
+            ("lunch", "[5 bytes of remote text]"),
+            ("meet-me-at-noon", "[15 bytes of remote text]"),
+        ] {
+            let (capture, _guard) = crate::tests::capture_spans();
+            let mock = spawn_slack_mock(move |path, body| {
+                if path.starts_with("/api/conversations.info") {
+                    (200, json!({"ok": false, "error": code}))
+                } else {
+                    accepting(path, body)
+                }
+            });
+            let mut transport = transport(&mock.base, SlackExperience::Classic);
+            let mention = json!({
+                "type": "app_mention",
+                "channel": CHANNEL,
+                "user": USER,
+                "ts": INBOUND_TS,
+                "text": "how are things?",
+            });
+            let routed = transport
+                .routable(TEAM, &mention, &Span::none())
+                .await
+                .expect("readable");
+            assert!(routed.is_none(), "{code}");
+            let drops = capture.events_where(
+                "dekopon_gatewayd::transport::slack",
+                &[("event", "gateway_conversation_unresolved")],
+            );
+            assert_eq!(drops.len(), 1, "{code}");
+            assert_eq!(drops[0].field("slack.error"), Some(logged));
+            assert_eq!(
+                drops[0].field("error").map(str::to_owned),
+                Some(format!("chat service returned an error: {logged}"))
+            );
+            if code != "channel_not_found" {
+                let log = capture.text();
+                assert!(!log.contains(code), "{code} in {log}");
+            }
         }
     }
 

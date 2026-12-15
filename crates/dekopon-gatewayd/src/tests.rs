@@ -16029,16 +16029,11 @@ async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
     assert_eq!(http.calls().len(), 3);
     assert_eq!(event.field("cause"), Some("service"));
     assert_eq!(event.field("service_code"), Some("429"));
-    assert!(
-        event
-            .field("reason")
-            .unwrap()
-            .starts_with("chat flooded [REDACTED]")
-    );
+    assert_eq!(event.field("reason"), None);
 }
 
 #[tokio::test]
-async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media() {
+async fn telegram_first_part_refusals_log_the_code_and_not_the_description() {
     let http = spawn_http_mock(|path, _| {
         let echo = if path.contains("sendPhoto") {
             "private-answer"
@@ -16064,12 +16059,11 @@ async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media()
             capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].field("service_code"), Some("400"));
-        let reason = events[0].field("reason").unwrap();
-        assert!(reason.starts_with("Bad Request: message thread not found"));
-        assert!(reason.chars().count() <= 256);
+        assert_eq!(events[0].field("reason"), None);
         let log = capture.events_text();
         assert!(!log.contains("test-token"));
         assert!(!log.contains("private-answer"));
+        assert!(!log.contains("message thread not found"));
     }
     assert_eq!(http.calls().len(), 2);
 }
@@ -16123,12 +16117,8 @@ async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
             let events = capture.events_where("dekopon_gatewayd", &[("event", event)]);
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("error.type"), Some(category));
-            assert!(
-                events[0]
-                    .field("reason")
-                    .unwrap()
-                    .contains("message thread not found")
-            );
+            assert_eq!(events[0].field("service_code"), Some("400"));
+            assert_eq!(events[0].field("reason"), None);
             if capture.events_text().contains("test-token") {
                 leaks.push((loaded, event));
             }
@@ -16173,9 +16163,11 @@ async fn telegram_refusal_logs_omit_an_answer_quoted_without_its_footer() {
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
     assert_eq!(events.len(), 2);
     for event in events {
-        assert!(event.field("reason").unwrap().contains(cause));
+        assert_eq!(event.field("service_code"), Some("400"));
+        assert_eq!(event.field("reason"), None);
     }
     let log = capture.events_text();
+    assert!(!log.contains(cause));
     assert!(!log.contains("private answer"));
     assert!(!log.contains("private footer"));
 }
@@ -16207,10 +16199,7 @@ async fn telegram_logs_the_refusal_of_a_partial_notice_outside_a_session() {
     let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("service_code"), Some("400"));
-    assert_eq!(
-        events[0].field("reason"),
-        Some("Bad Request: message thread not found")
-    );
+    assert_eq!(events[0].field("reason"), None);
 }
 
 #[test]
@@ -16635,7 +16624,8 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
     let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("service_code"), Some("400"));
-    assert_eq!(events[0].field("reason"), Some("photo rejected"));
+    assert_eq!(events[0].field("reason"), None);
+    assert!(!capture.events_text().contains("photo rejected"));
     assert_eq!(
         http.calls().len(),
         2,

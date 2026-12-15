@@ -1153,6 +1153,12 @@ async fn a_logged_console_error_carries_its_class_and_safe_cause_and_not_the_rep
         .expect("the report stays")
         .to_string();
     assert!(screen.contains("meet me at noon"), "{screen}");
+    // A one-word reply looks like a code and can still be the person's word echoed back.
+    let short =
+        crate::session::SessionError::Model(dekopon_model::error::InferenceError::Provider(
+            dekopon_model::error::ProviderFailure::new(400, "lunch"),
+        ));
+    super::settle_turn(&mut app, false, Ok(Err(short)), &mut history, &stop);
     super::settle_turn(&mut app, false, Err(died), &mut history, &stop);
     let screen = app
         .last_error
@@ -1174,13 +1180,17 @@ async fn a_logged_console_error_carries_its_class_and_safe_cause_and_not_the_rep
                 Some("model request failed: HTTP 400: [32 bytes of remote text]")
             ),
             (
+                Some("run model turn"),
+                Some("model request failed: HTTP 400: [5 bytes of remote text]")
+            ),
+            (
                 Some("run model turn (the session task died)"),
                 Some("task panicked")
             ),
         ]
     );
     let text = capture.events_text();
-    for kept_off in ["noon", "broker socket", "ville-github"] {
+    for kept_off in ["noon", "lunch", "broker socket", "ville-github"] {
         assert!(!text.contains(kept_off), "{kept_off} in {text}");
     }
 }

@@ -465,7 +465,10 @@ impl AssetFetcher for TelegramDriver {
                 .map_err(super::request_failed)?;
             if !response.status().is_success() {
                 return Err(TransportError::Service {
-                    code: response.status().as_u16().to_string().into(),
+                    code: dekopon_core::RemoteText::numbered(
+                        "",
+                        i64::from(response.status().as_u16()),
+                    ),
                 });
             }
             let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
@@ -1120,7 +1123,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, Some((&text, footer)), || {
+        self.send_part(chat_id, message_thread_id, || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1141,7 +1144,7 @@ impl TelegramDriver {
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
         let result = self
-            .send_part(chat_id, message_thread_id, caption, || {
+            .send_part(chat_id, message_thread_id, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1176,7 +1179,6 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
-        text: Option<(&str, Option<&crate::progress::Footer>)>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
         let mut retry = RateLimitRetry::Once;
@@ -1216,75 +1218,22 @@ impl TelegramDriver {
             return Err(TransportError::ReplyRefused {
                 status: status.as_u16(),
                 service_code: code,
-                reason: body["description"]
-                    .as_str()
-                    .map(|description| refusal_reason(description, &self.token, text)),
             });
         }
     }
-}
-
-fn refusal_reason(
-    description: &str,
-    token: &Redacted<String>,
-    text: Option<(&str, Option<&crate::progress::Footer>)>,
-) -> super::ReplyReason {
-    let before_payload = |value: &str| {
-        let mut value = super::redact_description(value, token);
-        for boundary in ["{", "--"] {
-            if let Some(start) = value.find(boundary) {
-                value.truncate(start);
-            }
-        }
-        value
-    };
-    let mut reason = before_payload(description);
-    if let Some((text, footer)) = text {
-        let mut echoes = match footer {
-            Some(footer) => {
-                let line = footer.line();
-                [text, text.strip_suffix(line).unwrap_or_default(), line]
-            }
-            None => [text, "", ""],
-        }
-        .map(before_payload);
-        echoes.sort_unstable_by_key(|echo| std::cmp::Reverse(echo.len()));
-        for echo in echoes {
-            let echo = echo.trim();
-            if !echo.is_empty() {
-                reason = reason.replace(echo, "[REDACTED]");
-            }
-        }
-    }
-    let safe = reason
-        .split_inclusive(char::is_whitespace)
-        .map(|word| {
-            let bare = word.trim_end().trim_end_matches('.');
-            if bare.contains(['/', '.', '@']) {
-                "[REDACTED] "
-            } else {
-                word
-            }
-        })
-        .flat_map(str::chars)
-        .take(super::ReplyReason::MAX_CHARS)
-        .collect();
-    super::ReplyReason(safe)
 }
 
 fn first_part_failure(error: TransportError) -> TransportError {
     if let TransportError::ReplyRefused {
         status,
         service_code,
-        reason,
     } = &error
     {
         dekopon_core::warn_event!(
             event: "gateway_reply_refused",
             class: "service",
             http.response.status_code = status,
-            service_code,
-            reason = reason.as_ref().map(tracing::field::display)
+            service_code
         );
     }
     error
@@ -1300,11 +1249,10 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
     }
     Err(TransportError::Service {
         code: if status.is_success() {
-            described(&body)
+            described(&body).into()
         } else {
-            format!("http-{}", status.as_u16())
-        }
-        .into(),
+            dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16()))
+        },
     })
 }
 
@@ -2072,54 +2020,60 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_acknowledgement_logs_its_class_and_not_the_text_the_service_echoed() {
-        let capture = CaptureLayer::workspace();
-        let _subscriber = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let echoed = "Bad Request: start tag \"meet-me-at-noon\" for bot test-token";
-        let api = bot_api(move |method, body| match method {
-            "getUpdates" => accepted(json!([{
-                "update_id": 100,
-                "callback_query": {
-                    "id": "callback-1",
-                    "from": { "id": 16034700182_i64, "is_bot": false },
-                    "message": { "message_id": 9, "chat": { "id": 42, "type": "private" } },
-                    "data": "stop:42"
+        // A one-word description looks like a code and can still be the person's word.
+        for echoed in [
+            "Bad Request: start tag \"meet-me-at-noon\" for bot test-token",
+            "lunch",
+            "meet-me-at-noon",
+        ] {
+            let capture = CaptureLayer::workspace();
+            let _subscriber = tracing_subscriber::registry()
+                .with(capture.clone())
+                .set_default();
+            let api = bot_api(move |method, body| match method {
+                "getUpdates" => accepted(json!([{
+                    "update_id": 100,
+                    "callback_query": {
+                        "id": "callback-1",
+                        "from": { "id": 16034700182_i64, "is_bot": false },
+                        "message": { "message_id": 9, "chat": { "id": 42, "type": "private" } },
+                        "data": "stop:42"
+                    }
+                }])),
+                "answerCallbackQuery" => {
+                    json!({ "ok": false, "error_code": 400, "description": echoed })
                 }
-            }])),
-            "answerCallbackQuery" => {
-                json!({ "ok": false, "error_code": 400, "description": echoed })
-            }
-            _ => posting(method, body),
-        });
-        let mut transport = transport(&api.base);
-        transport.poll_once().await.expect("one poll cycle");
-        let failed = capture.events_where(
-            "dekopon_gatewayd",
-            &[
-                ("event", "gateway_transport_ack_failed"),
-                ("error.type", "service"),
-            ],
-        );
-        assert_eq!(failed.len(), 1, "{}", capture.events_text());
-        assert_eq!(
-            failed[0].field("error"),
-            Some(
-                format!(
-                    "chat service returned an error: [{} bytes of remote text]",
-                    echoed.len()
+                _ => posting(method, body),
+            });
+            let mut transport = transport(&api.base);
+            transport.poll_once().await.expect("one poll cycle");
+            let failed = capture.events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_transport_ack_failed"),
+                    ("error.type", "service"),
+                ],
+            );
+            assert_eq!(failed.len(), 1, "{}", capture.events_text());
+            assert_eq!(
+                failed[0].field("error"),
+                Some(
+                    format!(
+                        "chat service returned an error: [{} bytes of remote text]",
+                        echoed.len()
+                    )
+                    .as_str()
                 )
-                .as_str()
-            )
-        );
-        let logged = capture.text();
-        for echo in ["meet-me-at-noon", "test-token", "Bad Request"] {
-            assert!(!logged.contains(echo), "{echo} in {logged}");
+            );
+            let logged = capture.text();
+            for echo in ["meet-me-at-noon", "lunch", "test-token", "Bad Request"] {
+                assert!(!logged.contains(echo), "{echo} in {logged}");
+            }
+            assert!(matches!(
+                transport.next().await,
+                Ok(TransportEvent::CancelRequested(_))
+            ));
         }
-        assert!(matches!(
-            transport.next().await,
-            Ok(TransportEvent::CancelRequested(_))
-        ));
     }
 
     #[tokio::test]

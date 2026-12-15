@@ -761,15 +761,7 @@ impl WhatsappDriver {
             if throttled && retry.wait(delay.or(header)).await {
                 continue;
             }
-            let reason = error["error_data"]["details"]
-                .as_str()
-                .or_else(|| error["message"].as_str());
-            return Err(super::reply_refused(
-                status,
-                code,
-                reason,
-                &self.access_token,
-            ));
+            return Err(super::reply_refused(status, code));
         }
     }
 }
@@ -813,7 +805,7 @@ impl TypingLease for WhatsappDriver {
         let bytes = bounded_response(response).await?;
         if !status.is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", status.as_u16()).into(),
+                code: dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
             });
         }
         let value: Value =

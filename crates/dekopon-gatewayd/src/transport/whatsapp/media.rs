@@ -317,11 +317,13 @@ fn refused(reason: &str) {
     dekopon_core::warn_event!(event: "gateway_whatsapp_media_refused", class: reason);
 }
 
-pub(super) fn failure(reason: &str) -> TransportError {
-    refused(reason);
-    TransportError::Service {
-        code: reason.into(),
-    }
+pub(super) fn failure(reason: &'static str) -> TransportError {
+    coded(reason.into())
+}
+
+fn coded(code: dekopon_core::RemoteText) -> TransportError {
+    refused(&code);
+    TransportError::Service { code }
 }
 
 pub(super) fn request_failed(error: reqwest::Error) -> TransportError {
@@ -348,7 +350,10 @@ enum BodyFailure {
 impl BodyFailure {
     fn into_service(self) -> TransportError {
         match self {
-            Self::Status(status) => failure(&format!("http-{status}")),
+            Self::Status(status) => coded(dekopon_core::RemoteText::numbered(
+                "http-",
+                i64::from(status),
+            )),
             Self::TooLarge { .. } => failure("response-too-large"),
             Self::Transport(error) => error,
         }

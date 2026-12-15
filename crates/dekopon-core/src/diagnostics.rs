@@ -18,86 +18,108 @@ pub fn error_chain(error: &dyn Error) -> String {
 }
 
 /// Text another party wrote, such as a provider's error body or a chat service's error
-/// description. A person's screen shows it whole. A logged cause chain keeps it only when it is a
-/// short lower-case code, because such text can echo the message or a credential it was sent.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub struct RemoteText(String);
+/// description. A person's screen shows it whole. A logged cause chain shows only its length,
+/// however short, because a service can echo the message or credential it was sent. Text this
+/// program wrote, a status number, or a code matched against a list the service documents is a
+/// code, and a logged chain keeps it.
+#[derive(Clone, Debug)]
+pub struct RemoteText(Remote);
+
+#[derive(Clone, Debug)]
+enum Remote {
+    Code(Cow<'static, str>),
+    Prose(String),
+}
+
+impl Default for RemoteText {
+    fn default() -> Self {
+        Self(Remote::Prose(String::new()))
+    }
+}
 
 impl RemoteText {
     #[must_use]
     pub const fn new(text: String) -> Self {
-        Self(text)
+        Self(Remote::Prose(text))
+    }
+
+    /// A status the service sent as a number, such as `http-429` or `50013`.
+    #[must_use]
+    pub fn numbered(prefix: &'static str, number: i64) -> Self {
+        Self(Remote::Code(Cow::Owned(format!("{prefix}{number}"))))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        match &self.0 {
+            Remote::Code(code) => code,
+            Remote::Prose(text) => text,
+        }
     }
 
     /// How a logged cause chain prints this text.
     #[must_use]
     pub fn logged(&self) -> Cow<'_, str> {
-        if is_code(&self.0) {
-            Cow::Borrowed(&self.0)
-        } else {
-            Cow::Owned(format!("[{} bytes of remote text]", self.0.len()))
+        match &self.0 {
+            Remote::Code(code) => Cow::Borrowed(code),
+            Remote::Prose(text) => Cow::Owned(format!("[{} bytes of remote text]", text.len())),
         }
     }
-}
-
-const MAX_CODE_BYTES: usize = 64;
-// Longer runs look like a key or a token rather than a word.
-const MAX_CODE_SEGMENT_BYTES: usize = 24;
-
-fn is_code(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= MAX_CODE_BYTES
-        && text.split(['_', '-', '.']).all(|segment| {
-            !segment.is_empty()
-                && segment.len() <= MAX_CODE_SEGMENT_BYTES
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
 }
 
 impl Deref for RemoteText {
     type Target = str;
 
     fn deref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl fmt::Display for RemoteText {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
 impl Error for RemoteText {}
 
+/// Text the other party wrote.
 impl From<String> for RemoteText {
     fn from(text: String) -> Self {
-        Self(text)
+        Self(Remote::Prose(text))
     }
 }
 
-impl From<&str> for RemoteText {
-    fn from(text: &str) -> Self {
-        Self(text.to_owned())
+/// A code written into this program, which no service reply can supply.
+impl From<&'static str> for RemoteText {
+    fn from(code: &'static str) -> Self {
+        Self(Remote::Code(Cow::Borrowed(code)))
+    }
+}
+
+impl PartialEq for RemoteText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for RemoteText {}
+
+impl std::hash::Hash for RemoteText {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
     }
 }
 
 impl PartialEq<str> for RemoteText {
     fn eq(&self, other: &str) -> bool {
-        self.0 == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for RemoteText {
     fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
+        self.as_str() == *other
     }
 }
 
@@ -331,31 +353,34 @@ mod tests {
     }
 
     #[test]
-    fn a_logged_cause_keeps_a_remote_code_and_only_the_length_of_remote_prose() {
+    fn a_logged_cause_keeps_a_code_and_only_the_length_of_remote_text() {
         let echoed = Refused {
-            text: "Invalid 'messages[0]': meet me at noon, token sk-live-0123".into(),
+            text: "Invalid 'messages[0]': meet me at noon, token sk-live-0123"
+                .to_owned()
+                .into(),
         };
         assert!(error_chain(&echoed).contains("meet me at noon"));
         assert_eq!(
             cause_chain(&quoting("model request failed", echoed)),
             "model request failed: HTTP 400: [58 bytes of remote text]"
         );
-        for code in ["channel_not_found", "http-429", "50013", "invalid.request"] {
-            let refused = Refused { text: code.into() };
-            assert_eq!(cause_chain(&refused), format!("HTTP 400: {code}"));
-        }
-        for withheld in [
-            "Bad Request: chat not found",
-            "xoxb-0123456789abcdef0123456789",
-            "Channel_Not_Found",
-            "a".repeat(65).as_str(),
-            "",
+        for code in [
+            RemoteText::from("channel_not_found"),
+            RemoteText::numbered("http-", 429),
+            RemoteText::numbered("", 50013),
         ] {
+            let expected = format!("HTTP 400: {code}");
+            assert_eq!(cause_chain(&Refused { text: code }), expected);
+        }
+        // A reply that looks like a code is still the service's text.
+        for withheld in ["lunch", "meet-me-at-noon", "channel_not_found", "429"] {
             let refused = Refused {
-                text: withheld.into(),
+                text: withheld.to_owned().into(),
             };
-            assert!(!cause_chain(&refused).contains(withheld) || withheld.is_empty());
-            assert!(cause_chain(&refused).contains("bytes of remote text"));
+            assert_eq!(
+                cause_chain(&refused),
+                format!("HTTP 400: [{} bytes of remote text]", withheld.len())
+            );
         }
     }
 

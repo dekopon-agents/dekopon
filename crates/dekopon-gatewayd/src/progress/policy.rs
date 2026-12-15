@@ -564,7 +564,6 @@ impl Delivery {
                 let mut cause = None;
                 let mut service_code = None;
                 let mut status = None;
-                let mut reason = None;
                 let delivery = match error {
                     TransportError::AnswerStopped { confirmed } => {
                         return Self::Stopped { confirmed };
@@ -584,12 +583,10 @@ impl Delivery {
                         if let TransportError::ReplyRefused {
                             status: http,
                             service_code: code,
-                            reason: description,
                         } = *source
                         {
                             status = Some(http);
                             service_code = code;
-                            reason = description;
                         }
                         Self::Partial { failed_attachments }
                     }
@@ -623,7 +620,6 @@ impl Delivery {
                     class: category,
                     cause,
                     service_code,
-                    reason = reason.as_ref().map(tracing::field::display),
                     http.response.status_code = status,
                     error = causes
                 );

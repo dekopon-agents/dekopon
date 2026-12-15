@@ -379,10 +379,16 @@ mod tests {
                 format!("{wrapped}: HTTP 400: [46 bytes of remote text]")
             );
         }
-        let coded = InferenceError::Provider(ProviderFailure::new(429, "rate_limit_exceeded"));
-        assert_eq!(
-            dekopon_core::cause_chain(&coded),
-            "model request failed: HTTP 429: rate_limit_exceeded"
-        );
+        // A one-word reply can be the person's own word echoed back.
+        for echoed in ["lunch", "meet-me-at-noon", "rate_limit_exceeded"] {
+            let error = InferenceError::Provider(ProviderFailure::new(429, echoed));
+            assert_eq!(
+                dekopon_core::cause_chain(&error),
+                format!(
+                    "model request failed: HTTP 429: [{} bytes of remote text]",
+                    echoed.len()
+                )
+            );
+        }
     }
 }

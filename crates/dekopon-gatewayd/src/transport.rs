@@ -1012,7 +1012,6 @@ pub enum TransportError {
     ReplyRefused {
         status: u16,
         service_code: Option<i64>,
-        reason: Option<ReplyReason>,
     },
     #[error("chat service media is at least {size} bytes, over the {limit} byte download limit")]
     AssetTooLarge { size: u64, limit: u64 },
@@ -1489,53 +1488,18 @@ fn reply_body(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, Transp
     }
 }
 
-#[derive(Debug)]
-pub struct ReplyReason(String);
-
-impl ReplyReason {
-    const MAX_CHARS: usize = 256;
-}
-
-impl fmt::Display for ReplyReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-fn redact_description(description: &str, credential: &dekopon_core::Redacted<String>) -> String {
-    let text: String = description.chars().filter(|c| !c.is_control()).collect();
-    text.replace(credential.expose(), "[REDACTED]")
-}
-
-fn reply_refused(
-    status: reqwest::StatusCode,
-    service_code: Option<i64>,
-    description: Option<&str>,
-    credential: &dekopon_core::Redacted<String>,
-) -> TransportError {
-    let reason = description.map(|description| {
-        redact_description(description, credential)
-            .chars()
-            .take(ReplyReason::MAX_CHARS)
-            .collect::<String>()
-    });
+fn reply_refused(status: reqwest::StatusCode, service_code: Option<i64>) -> TransportError {
     dekopon_core::warn_event!(
         event: "gateway_reply_refused",
         class: "service",
         http.response.status_code = status.as_u16(),
-        service_code,
-        reason = reason.as_deref()
+        service_code
     );
     TransportError::Service {
-        code: reason
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| {
-                service_code.map_or_else(
-                    || format!("http-{}", status.as_u16()),
-                    |code| code.to_string(),
-                )
-            })
-            .into(),
+        code: service_code.map_or_else(
+            || dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
+            |code| dekopon_core::RemoteText::numbered("", code),
+        ),
     }
 }
 

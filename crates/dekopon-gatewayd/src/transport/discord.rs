@@ -393,7 +393,10 @@ impl DiscordTransport {
                         }
                         if FATAL_GATEWAY_CLOSE_CODES.contains(&code) {
                             return Err(TransportError::Service {
-                                code: format!("gateway-close-{code}").into(),
+                                code: dekopon_core::RemoteText::numbered(
+                                    "gateway-close-",
+                                    i64::from(code),
+                                ),
                             });
                         }
                     }
@@ -1385,7 +1388,10 @@ impl CancelButton for DiscordDriver {
             return Ok(());
         }
         Err(TransportError::Service {
-            code: format!("http-{}", response.status().as_u16()).into(),
+            code: dekopon_core::RemoteText::numbered(
+                "http-",
+                i64::from(response.status().as_u16()),
+            ),
         })
     }
 }
@@ -1524,7 +1530,10 @@ impl DiscordDriver {
             return Ok(());
         }
         Err(TransportError::Service {
-            code: format!("http-{}", response.status().as_u16()).into(),
+            code: dekopon_core::RemoteText::numbered(
+                "http-",
+                i64::from(response.status().as_u16()),
+            ),
         })
     }
 
@@ -1744,7 +1753,6 @@ impl DiscordDriver {
         Err(TransportError::ReplyRefused {
             status: status.as_u16(),
             service_code: body["code"].as_i64(),
-            reason: None,
         })
     }
 
@@ -1861,7 +1869,10 @@ impl DiscordDriver {
             .map_err(super::request_failed)?;
         if !response.status().is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", response.status().as_u16()).into(),
+                code: dekopon_core::RemoteText::numbered(
+                    "http-",
+                    i64::from(response.status().as_u16()),
+                ),
             });
         }
         let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
@@ -2299,10 +2310,10 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
         return Ok(body);
     }
     let code = body["code"].as_i64().filter(|code| *code != 0).map_or_else(
-        || format!("http-{}", status.as_u16()),
-        |code| code.to_string(),
+        || dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
+        |code| dekopon_core::RemoteText::numbered("", code),
     );
-    Err(TransportError::Service { code: code.into() })
+    Err(TransportError::Service { code })
 }
 
 #[cfg(test)]
@@ -2492,7 +2503,7 @@ mod unit_tests {
     fn fatal_gateway_close_codes_stop_instead_of_reconnecting_forever() {
         for code in [4004, 4010, 4011, 4012, 4013] {
             assert!(is_fatal(&TransportError::Service {
-                code: format!("gateway-close-{code}").into(),
+                code: dekopon_core::RemoteText::numbered("gateway-close-", i64::from(code)),
             }));
         }
         assert!(is_fatal(&TransportError::DisallowedIntents));
@@ -3025,7 +3036,6 @@ mod unit_tests {
             Err(TransportError::ReplyRefused {
                 status: 429,
                 service_code: None,
-                reason: None,
             })
         ));
         let until = driver
