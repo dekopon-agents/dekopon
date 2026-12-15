@@ -111,3 +111,19 @@ impl fmt::Display for SchemaVersion {
         write!(formatter, "{}", self.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{STEPS, SchemaVersion};
+
+    #[test]
+    fn the_store_schema_file_holds_the_latest_schema_version() {
+        let file = include_str!("../../store-schema");
+        let latest = SchemaVersion::latest(STEPS);
+        assert_eq!(
+            file,
+            format!("{latest}\n"),
+            "crates/dekopon-gatewayd/store-schema holds {file:?}, but SchemaVersion::latest(STEPS) is {latest}: write \"{latest}\" and a line feed to the file"
+        );
+    }
+}

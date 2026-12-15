@@ -11,7 +11,7 @@ documentation = "https://docs.rs/dekopon-gatewayd"
 readme = "README.md"
 keywords = ["agents", "daemon", "slack", "llm", "orchestration"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**", "examples/access/**", "tests/**", "README.md", "Cargo.toml"]
+include = ["src/**", "examples/access/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
 [features]
 fauxlack = []
