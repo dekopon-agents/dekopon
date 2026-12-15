@@ -6,7 +6,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::Resource;
 
-use crate::stdio::ReaderResource;
+use crate::stdio::{ReaderResource, StdioTrap};
 use crate::{StoreState, bindings::dekopon::spawn::run as wit};
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -141,17 +141,21 @@ impl StoreState {
         }
     }
 
-    pub(crate) async fn read_child(&mut self, generation: u64, length: usize) -> Vec<u8> {
+    pub(crate) async fn read_child(
+        &mut self,
+        generation: u64,
+        length: usize,
+    ) -> wasmtime::Result<Vec<u8>> {
         let Some(child) = self
             .spawn
             .child
             .as_mut()
             .filter(|child| child.generation == generation)
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(stream) = child.stdout.as_mut() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut buffer = vec![0; length];
         let parked = self.stdio.clock.park();
@@ -163,11 +167,11 @@ impl StoreState {
                 if count == 0 {
                     child.stdout = None;
                 }
-                buffer
+                Ok(buffer)
             }
-            Err(_) => {
+            Err(error) => {
                 child.stdout = None;
-                Vec::new()
+                Err(StdioTrap::ChildOutputReadFailed { kind: error.kind() }.into())
             }
         }
     }
@@ -277,7 +281,7 @@ mod tests {
         settings::SettingsState, storage::StorageState,
     };
 
-    use super::{ScriptRequest, SpawnState, SpawnTrap, UpcallRequest, wit};
+    use super::{Child, ScriptRequest, SpawnState, SpawnTrap, UpcallRequest, wit};
 
     fn script(request: Option<UpcallRequest>) -> ScriptRequest {
         match request.expect("upcall queued") {
@@ -333,7 +337,7 @@ mod tests {
         ));
         store.data_mut().drop(first.status).await.unwrap();
         assert!(
-            store.data_mut().read_child(1, 8).await.is_empty(),
+            store.data_mut().read_child(1, 8).await.unwrap().is_empty(),
             "abandoned child reader is stale"
         );
         let mut stdout = std::os::unix::net::UnixStream::from(request.streams.stdout);
@@ -418,6 +422,59 @@ mod tests {
             "reader consumes parent stdin"
         );
         store.data_mut().drop(second.status).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_child_output_read_traps_naming_it_and_a_clean_close_still_ends_it() {
+        use crate::stdio::tests::{breaking_stream, read, store};
+        use crate::stdio::{ReaderResource, StdioTrap};
+
+        let mut store = store();
+        let reader = store
+            .data_mut()
+            .table
+            .push(ReaderResource::Child(1))
+            .unwrap();
+        let (stdout, peer) = breaking_stream(b"partial output");
+        let (_reply, exit) = tokio::sync::oneshot::channel();
+        store.data_mut().spawn.child = Some(Child {
+            generation: 1,
+            stdout: Some(stdout),
+            exit,
+            pump: None,
+        });
+        assert_eq!(read(&mut store, &reader).await.unwrap(), b"partial output");
+        drop(peer);
+        let error = read(&mut store, &reader)
+            .await
+            .expect_err("a broken child output is not its end");
+        assert!(
+            matches!(
+                error.downcast_ref::<StdioTrap>(),
+                Some(StdioTrap::ChildOutputReadFailed {
+                    kind: std::io::ErrorKind::ConnectionReset
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "reading the child script's output failed: connection reset"
+        );
+
+        let (stdout, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stdout.set_nonblocking(true).unwrap();
+        std::io::Write::write_all(&mut peer, b"whole output").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let (_reply, exit) = tokio::sync::oneshot::channel();
+        store.data_mut().spawn.child = Some(Child {
+            generation: 1,
+            stdout: Some(tokio::net::UnixStream::from_std(stdout).unwrap()),
+            exit,
+            pump: None,
+        });
+        assert_eq!(read(&mut store, &reader).await.unwrap(), b"whole output");
+        assert!(read(&mut store, &reader).await.unwrap().is_empty());
     }
 
     #[tokio::test]
