@@ -320,7 +320,7 @@ fn refused(reason: &str) {
 pub(super) fn failure(reason: &str) -> TransportError {
     refused(reason);
     TransportError::Service {
-        code: reason.to_owned(),
+        code: reason.into(),
     }
 }
 
@@ -334,8 +334,9 @@ pub(super) fn request_failed(error: reqwest::Error) -> TransportError {
     } else {
         "request"
     };
+    let error = error.without_url();
     dekopon_core::warn_event!(event: "gateway_whatsapp_media_refused", class: cause, error: &error);
-    TransportError::Request(Box::new(error.without_url()))
+    TransportError::Request(Box::new(error))
 }
 
 enum BodyFailure {

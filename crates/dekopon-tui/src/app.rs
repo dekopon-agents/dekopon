@@ -219,7 +219,7 @@ impl App {
             target: "dekopon_tui::error",
             event: "console_error",
             class: report.operation.as_str(),
-            report = %report
+            error = report.cause.as_deref()
         );
         self.notice = Some(Notice::refusal(report.summary()));
         self.last_error = Some(report);

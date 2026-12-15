@@ -330,9 +330,7 @@ impl ProgressMessage for Surfaces {
             None
         };
         if let Some(code) = refused {
-            return Err(TransportError::Service {
-                code: code.to_owned(),
-            });
+            return Err(TransportError::Service { code: code.into() });
         }
         self.recorder
             .push(Call::SlackFinalize(Sent::of(reply, None)));
@@ -3781,7 +3779,7 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
         ),
         (
             TransportError::Service {
-                code: "internal_error".to_owned(),
+                code: "internal_error".into(),
             },
             vec![0, 1],
         ),

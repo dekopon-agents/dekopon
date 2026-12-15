@@ -465,7 +465,7 @@ impl AssetFetcher for TelegramDriver {
                 .map_err(super::request_failed)?;
             if !response.status().is_success() {
                 return Err(TransportError::Service {
-                    code: response.status().as_u16().to_string(),
+                    code: response.status().as_u16().to_string().into(),
                 });
             }
             let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
@@ -694,7 +694,7 @@ impl TelegramDriver {
             .is_some_and(|until| until > tokio::time::Instant::now())
         {
             return Err(TransportError::Service {
-                code: "cooldown".to_owned(),
+                code: "cooldown".into(),
             });
         }
         #[allow(
@@ -721,11 +721,11 @@ impl TelegramDriver {
         if let Some(retry) = retry_after_from_body(&body["parameters"], MAX_LIVENESS_COOLDOWN) {
             *self.liveness_cooldown_until.lock() = Some(tokio::time::Instant::now() + retry.wait);
             return Err(TransportError::Service {
-                code: "retry-after".to_owned(),
+                code: "retry-after".into(),
             });
         }
         Err(TransportError::Service {
-            code: described(&body),
+            code: described(&body).into(),
         })
     }
 
@@ -805,7 +805,7 @@ impl TelegramDriver {
         );
         if !reply.images.is_empty() || chunks.len() != 1 {
             return Err(TransportError::Service {
-                code: "answer-does-not-fit".to_owned(),
+                code: "answer-does-not-fit".into(),
             });
         }
         self.edit_text(
@@ -1303,7 +1303,8 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
             described(&body)
         } else {
             format!("http-{}", status.as_u16())
-        },
+        }
+        .into(),
     })
 }
 
@@ -2067,6 +2068,58 @@ mod tests {
             "the presser comes from the authenticated envelope, never from the payload"
         );
         assert_eq!(request.via, CancelVia::Button);
+    }
+
+    #[tokio::test]
+    async fn a_refused_acknowledgement_logs_its_class_and_not_the_text_the_service_echoed() {
+        let capture = CaptureLayer::workspace();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let echoed = "Bad Request: start tag \"meet-me-at-noon\" for bot test-token";
+        let api = bot_api(move |method, body| match method {
+            "getUpdates" => accepted(json!([{
+                "update_id": 100,
+                "callback_query": {
+                    "id": "callback-1",
+                    "from": { "id": 16034700182_i64, "is_bot": false },
+                    "message": { "message_id": 9, "chat": { "id": 42, "type": "private" } },
+                    "data": "stop:42"
+                }
+            }])),
+            "answerCallbackQuery" => {
+                json!({ "ok": false, "error_code": 400, "description": echoed })
+            }
+            _ => posting(method, body),
+        });
+        let mut transport = transport(&api.base);
+        transport.poll_once().await.expect("one poll cycle");
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_transport_ack_failed"),
+                ("error.type", "service"),
+            ],
+        );
+        assert_eq!(failed.len(), 1, "{}", capture.events_text());
+        assert_eq!(
+            failed[0].field("error"),
+            Some(
+                format!(
+                    "chat service returned an error: [{} bytes of remote text]",
+                    echoed.len()
+                )
+                .as_str()
+            )
+        );
+        let logged = capture.text();
+        for echo in ["meet-me-at-noon", "test-token", "Bad Request"] {
+            assert!(!logged.contains(echo), "{echo} in {logged}");
+        }
+        assert!(matches!(
+            transport.next().await,
+            Ok(TransportEvent::CancelRequested(_))
+        ));
     }
 
     #[tokio::test]

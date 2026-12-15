@@ -3619,7 +3619,7 @@ impl crate::transport::ChatHistory for LineageDriver {
             .is_ok()
         {
             return Err(TransportError::Service {
-                code: "internal_error".to_owned(),
+                code: "internal_error".into(),
             });
         }
         let found = self

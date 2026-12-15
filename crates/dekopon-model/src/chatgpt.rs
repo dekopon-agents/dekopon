@@ -805,7 +805,9 @@ async fn request_token<'a, const N: usize>(
         return Err(ChatGptError::TokenRefused {
             status,
             retry_after,
-            detail: secrets.sanitize(&oauth_detail(&body, code.as_deref())),
+            detail: secrets
+                .sanitize(&oauth_detail(&body, code.as_deref()))
+                .into(),
             code,
         });
     }
@@ -1205,7 +1207,8 @@ pub enum ChatGptError {
         status: u16,
         retry_after: Option<Duration>,
         code: Option<String>,
-        detail: String,
+        #[source]
+        detail: dekopon_core::RemoteText,
     },
     #[error("ChatGPT device login timed out after 15 minutes")]
     LoginTimeout,
@@ -3007,6 +3010,12 @@ mod tests {
             "the refusal must carry the OAuth code a caller classifies on, as a field"
         );
         assert!(detail.contains("token expired or revoked"), "{detail}");
+        let logged = dekopon_core::cause_chain(&refused);
+        assert!(!logged.contains("token expired or revoked"), "{logged}");
+        assert!(
+            logged.starts_with("ChatGPT token endpoint returned HTTP 400: ["),
+            "{logged}"
+        );
         assert!(!detail.contains(refresh), "{detail}");
         assert!(!detail.contains(&access), "{detail}");
         assert!(!refused.to_string().contains(refresh), "{refused}");

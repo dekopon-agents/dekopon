@@ -4153,7 +4153,7 @@ fn injected(kind: FailureKind) -> TransportError {
     match kind {
         FailureKind::Response => TransportError::Response,
         FailureKind::RateLimited => TransportError::Service {
-            code: "ratelimited".to_owned(),
+            code: "ratelimited".into(),
         },
         FailureKind::Closed => TransportError::Closed,
     }
@@ -13851,6 +13851,62 @@ async fn a_slack_reply_whose_every_upload_fails_is_not_delivered_and_shares_noth
 }
 
 #[tokio::test]
+async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
+    let (capture, _guard) = capture_spans();
+    let echoed = "invalid_arguments: 'meet me at noon' for xoxb-test-token";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let api = spawn_http_mock(move |path, _body| match path {
+        "/api/files.getUploadURLExternal" => {
+            let error = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                echoed
+            } else {
+                "internal_error"
+            };
+            json!({"ok": false, "error": error})
+        }
+        other => panic!("nothing is shared or posted after every upload failed: {other}"),
+    });
+    slack(&api.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Slack {
+                channel: "d0123abc".to_owned(),
+                thread_ts: None,
+            },
+            OutboundReply::with_images("two kittens", generated_images(2)),
+        )
+        .await
+        .expect_err("no upload succeeded");
+    let logged = |index: &str| {
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_reply_attachment_failed"),
+                ("error.type", "service"),
+                ("attachment.index", index),
+            ],
+        );
+        assert_eq!(failed.len(), 1, "{}", capture.events_text());
+        failed[0].field("error").map(str::to_owned)
+    };
+    assert_eq!(
+        logged("0"),
+        Some(format!(
+            "chat service returned an error: [{} bytes of remote text]",
+            echoed.len()
+        ))
+    );
+    assert_eq!(
+        logged("1").as_deref(),
+        Some("chat service returned an error: internal_error")
+    );
+    let log = capture.text();
+    for echo in ["meet me at noon", "xoxb-test-token", "invalid_arguments"] {
+        assert!(!log.contains(echo), "{echo} in {log}");
+    }
+}
+
+#[tokio::test]
 async fn a_dropped_slack_upload_logs_its_cause_and_not_the_signed_address() {
     let (capture, _guard) = capture_spans();
     let base = Arc::new(std::sync::OnceLock::new());
@@ -20210,7 +20266,7 @@ impl ChatTransport for RevokedTransport {
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async {
             Err(TransportError::Service {
-                code: "gateway-close-4004".to_owned(),
+                code: "gateway-close-4004".into(),
             })
         })
     }
@@ -23938,7 +23994,7 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
     for (status, body, expected) in [
         (
             400,
-            json!({"error":{"code":"content_filter","message":"blocked"}}),
+            json!({"error":{"code":"content_filter","message":"blocked by policy"}}),
             DECLINED,
         ),
         (400, json!({"error":{"message":FLAGGED}}), DECLINED),
@@ -23985,13 +24041,27 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/chat/completions");
         if let Some(diagnostic) = body["error"]["message"].as_str() {
+            // The provider's words can echo the prompt, so the log names their length and status.
+            let logged = format!("HTTP {status}: [{} bytes of remote text]", diagnostic.len());
             assert!(
                 capture.records().iter().any(|record| {
                     record.field("event") == Some("gateway_session_failed")
                         && record
                             .field("error")
-                            .is_some_and(|error| error.ends_with(diagnostic))
+                            .is_some_and(|error| error.ends_with(&logged))
                 }),
+                "{}",
+                capture.text()
+            );
+            assert!(
+                capture
+                    .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")])
+                    .iter()
+                    .all(|record| match record {
+                        dekopon_test_support::Record::Event { fields, .. } =>
+                            fields.values().all(|value| !value.contains(diagnostic)),
+                        dekopon_test_support::Record::Span { .. } => false,
+                    }),
                 "{}",
                 capture.text()
             );

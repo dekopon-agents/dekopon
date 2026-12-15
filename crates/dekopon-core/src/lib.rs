@@ -61,7 +61,8 @@ pub use backoff::Backoff;
 #[cfg(feature = "cli")]
 pub use cli_error::render_cli_error;
 pub use diagnostics::{
-    MAX_PROBLEM_BYTES, MAX_RENDERED_PROBLEMS, bounded_problems, cause_chain, error_chain,
+    MAX_PROBLEM_BYTES, MAX_RENDERED_PROBLEMS, RemoteText, bounded_problems, cause_chain,
+    error_chain,
 };
 #[doc(hidden)]
 pub use event::{EventMessage, is_event_name};

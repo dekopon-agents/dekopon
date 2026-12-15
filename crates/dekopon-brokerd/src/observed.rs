@@ -1,6 +1,5 @@
 use std::process::ExitCode;
 
-use dekopon_core::error_chain;
 use dekopon_core::offload;
 use dekopon_telemetry::Install;
 
@@ -29,10 +28,11 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
     let code = match work.await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            const CLASS: &str = "startup-or-serve";
             if deadline.is_none() {
                 dekopon_core::error_event!(
                     event: "broker_exit",
-                    class: "startup-or-serve",
+                    class: CLASS,
                     error: &error
                 );
                 ExitCode::FAILURE
@@ -43,8 +43,9 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
                         serde_json::json!({
                             "level": "ERROR",
                             "event": "broker_exit",
-                            "error": error_chain(&error),
-                            "message": "broker.exit",
+                            "error.type": CLASS,
+                            "error": dekopon_core::cause_chain(&error),
+                            "message": dekopon_core::EventMessage("broker_exit").to_string(),
                             "target": "dekopon_brokerd",
                         })
                     ),

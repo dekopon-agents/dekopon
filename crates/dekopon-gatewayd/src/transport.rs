@@ -1002,7 +1002,10 @@ pub enum TransportError {
     #[error("chat service request failed")]
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
-    Service { code: String },
+    Service {
+        #[source]
+        code: dekopon_core::RemoteText,
+    },
     #[error("Discord REST rate limit is still active")]
     RestCooldown,
     #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
@@ -1524,12 +1527,15 @@ fn reply_refused(
         reason = reason.as_deref()
     );
     TransportError::Service {
-        code: reason.filter(|text| !text.is_empty()).unwrap_or_else(|| {
-            service_code.map_or_else(
-                || format!("http-{}", status.as_u16()),
-                |code| code.to_string(),
-            )
-        }),
+        code: reason
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| {
+                service_code.map_or_else(
+                    || format!("http-{}", status.as_u16()),
+                    |code| code.to_string(),
+                )
+            })
+            .into(),
     }
 }
 

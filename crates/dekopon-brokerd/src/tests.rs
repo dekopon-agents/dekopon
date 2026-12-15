@@ -310,12 +310,13 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                 .expect("observed.rs emits one broker_exit JSON event");
             assert_eq!(event["event"], "broker_exit");
             assert_eq!(event["message"], "broker.exit");
+            assert_eq!(event["error.type"], "startup-or-serve");
+            let logged = event["error"].as_str().expect("error field");
             assert!(
-                !event["error"]
-                    .as_str()
-                    .expect("error field")
-                    .contains(sentinel)
+                logged.ends_with(&dekopon_core::cause_chain(&error)),
+                "{logged}"
             );
+            assert!(!logged.contains(sentinel), "{logged}");
             assert!(!String::from_utf8_lossy(&output.stdout).contains(sentinel));
             assert!(!String::from_utf8_lossy(&output.stderr).contains(sentinel));
         }

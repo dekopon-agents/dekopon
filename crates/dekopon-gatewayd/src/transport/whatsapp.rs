@@ -813,7 +813,7 @@ impl TypingLease for WhatsappDriver {
         let bytes = bounded_response(response).await?;
         if !status.is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", status.as_u16()),
+                code: format!("http-{}", status.as_u16()).into(),
             });
         }
         let value: Value =

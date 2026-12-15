@@ -291,7 +291,7 @@ impl DiscordTransport {
         }
         if self.session_starts.is_none_or(|limit| limit.remaining == 0) {
             return Err(TransportError::Service {
-                code: "session-start-limit-exhausted".to_owned(),
+                code: "session-start-limit-exhausted".into(),
             });
         }
         if let Some(previous) = self.last_identify {
@@ -309,7 +309,7 @@ impl DiscordTransport {
         };
         if limit.remaining == 0 {
             return Err(TransportError::Service {
-                code: "session-start-limit-exhausted".to_owned(),
+                code: "session-start-limit-exhausted".into(),
             });
         }
         limit.remaining -= 1;
@@ -393,7 +393,7 @@ impl DiscordTransport {
                         }
                         if FATAL_GATEWAY_CLOSE_CODES.contains(&code) {
                             return Err(TransportError::Service {
-                                code: format!("gateway-close-{code}"),
+                                code: format!("gateway-close-{code}").into(),
                             });
                         }
                     }
@@ -1385,7 +1385,7 @@ impl CancelButton for DiscordDriver {
             return Ok(());
         }
         Err(TransportError::Service {
-            code: format!("http-{}", response.status().as_u16()),
+            code: format!("http-{}", response.status().as_u16()).into(),
         })
     }
 }
@@ -1500,7 +1500,7 @@ impl DiscordDriver {
     ) -> Result<reqwest::Response, TransportError> {
         if self.rest_cooldown().is_some() {
             return Err(TransportError::Service {
-                code: "liveness-cooldown".to_owned(),
+                code: "liveness-cooldown".into(),
             });
         }
         let response = request
@@ -1512,7 +1512,7 @@ impl DiscordDriver {
         if response.status().as_u16() == 429 {
             self.rate_limit(response).await?;
             return Err(TransportError::Service {
-                code: "http-429".to_owned(),
+                code: "http-429".into(),
             });
         }
         Ok(response)
@@ -1524,7 +1524,7 @@ impl DiscordDriver {
             return Ok(());
         }
         Err(TransportError::Service {
-            code: format!("http-{}", response.status().as_u16()),
+            code: format!("http-{}", response.status().as_u16()).into(),
         })
     }
 
@@ -1607,14 +1607,14 @@ impl DiscordDriver {
     ) -> Result<(), TransportError> {
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
-                code: "answer-has-attachments".to_owned(),
+                code: "answer-has-attachments".into(),
             });
         }
         let mut bodies = answer_bodies(reply).into_iter();
         let mut body = bodies.next().ok_or(TransportError::Response)?;
         if bodies.next().is_some() {
             return Err(TransportError::Service {
-                code: "answer-too-long".to_owned(),
+                code: "answer-too-long".into(),
             });
         }
         if body.get("embeds").is_none() {
@@ -1861,7 +1861,7 @@ impl DiscordDriver {
             .map_err(super::request_failed)?;
         if !response.status().is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", response.status().as_u16()),
+                code: format!("http-{}", response.status().as_u16()).into(),
             });
         }
         let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
@@ -1902,7 +1902,7 @@ impl DiscordDriver {
         if response.status().as_u16() == 429 {
             self.rate_limit(response).await?;
             return Err(TransportError::Service {
-                code: "http-429".to_owned(),
+                code: "http-429".into(),
             });
         }
         let body = decode(response).await?;
@@ -2302,7 +2302,7 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
         || format!("http-{}", status.as_u16()),
         |code| code.to_string(),
     );
-    Err(TransportError::Service { code })
+    Err(TransportError::Service { code: code.into() })
 }
 
 #[cfg(test)]
@@ -2492,12 +2492,12 @@ mod unit_tests {
     fn fatal_gateway_close_codes_stop_instead_of_reconnecting_forever() {
         for code in [4004, 4010, 4011, 4012, 4013] {
             assert!(is_fatal(&TransportError::Service {
-                code: format!("gateway-close-{code}"),
+                code: format!("gateway-close-{code}").into(),
             }));
         }
         assert!(is_fatal(&TransportError::DisallowedIntents));
         assert!(!is_fatal(&TransportError::Service {
-            code: "gateway-close-4009".to_owned(),
+            code: "gateway-close-4009".into(),
         }));
     }
 

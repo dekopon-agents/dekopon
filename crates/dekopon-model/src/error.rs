@@ -134,7 +134,7 @@ pub(crate) enum Billing {
     OutOfCredit,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub struct ProviderFailure {
     pub(crate) billing: Billing,
     pub phase: FailurePhase,
@@ -142,9 +142,19 @@ pub struct ProviderFailure {
     pub request_id: Option<String>,
     pub retry_after: Option<std::time::Duration>,
     pub status: Option<u16>,
-    pub diagnostic: String,
-    #[source]
+    /// The provider's own words, unless `source` wrote them.
+    pub diagnostic: dekopon_core::RemoteText,
     source: Option<Box<ChatGptError>>,
+}
+
+impl std::error::Error for ProviderFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.source {
+            Some(source) => Some(source.as_ref()),
+            None if self.diagnostic.is_empty() => None,
+            None => Some(&self.diagnostic),
+        }
+    }
 }
 
 impl std::fmt::Display for ProviderFailure {
@@ -175,7 +185,7 @@ impl ProviderFailure {
             retry_after: None,
             status: Some(status),
             billing: Billing::Unspecified,
-            diagnostic: sanitize_diagnostic(diagnostic),
+            diagnostic: sanitize_diagnostic(diagnostic).into(),
             source: None,
         }
     }
@@ -192,7 +202,7 @@ impl ProviderFailure {
             retry_after,
             status: Some(status),
             billing: Billing::Unspecified,
-            diagnostic: sanitize_diagnostic(&source.to_string()),
+            diagnostic: sanitize_diagnostic(&source.to_string()).into(),
             source: Some(Box::new(source)),
         }
     }
@@ -335,7 +345,7 @@ pub enum AuthError {
 
 #[derive(Debug, Error)]
 #[error("{0}")]
-pub struct RateLimitError(pub ProviderFailure);
+pub struct RateLimitError(#[source] pub ProviderFailure);
 
 #[cfg(test)]
 mod tests {
@@ -347,5 +357,32 @@ mod tests {
         assert_eq!(failure.to_string(), "HTTP 401: refused");
         failure.status = None;
         assert_eq!(failure.to_string(), "HTTP: refused");
+    }
+
+    #[test]
+    fn a_logged_provider_failure_keeps_its_status_and_not_the_providers_words() {
+        let echoed = "Invalid 'messages[0].content': meet me at noon";
+        let failures: [fn(ProviderFailure) -> InferenceError; 3] = [
+            InferenceError::Provider,
+            |failure| RateLimitError(failure).into(),
+            |failure| AuthError::Provider(failure).into(),
+        ];
+        for (failure, wrapped) in failures.into_iter().zip([
+            "model request failed",
+            "model rate limited",
+            "model authentication failed",
+        ]) {
+            let error = failure(ProviderFailure::new(400, echoed));
+            assert!(error.to_string().contains("meet me at noon"));
+            assert_eq!(
+                dekopon_core::cause_chain(&error),
+                format!("{wrapped}: HTTP 400: [46 bytes of remote text]")
+            );
+        }
+        let coded = InferenceError::Provider(ProviderFailure::new(429, "rate_limit_exceeded"));
+        assert_eq!(
+            dekopon_core::cause_chain(&coded),
+            "model request failed: HTTP 429: rate_limit_exceeded"
+        );
     }
 }

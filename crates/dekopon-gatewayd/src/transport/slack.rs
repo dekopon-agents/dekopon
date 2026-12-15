@@ -1615,7 +1615,7 @@ impl ChatHistory for SlackReplier {
             Ok(Ok(source)) => source,
             Ok(Err(reason)) => return Ok(MoveLookup::Unconfirmed(reason.to_owned())),
             Err(TransportError::Service { code }) if !may_pass(&code) => {
-                return Ok(MoveLookup::Unconfirmed(code));
+                return Ok(MoveLookup::Unconfirmed(code.logged().into_owned()));
             }
             Err(error) => return Err(error),
         };
@@ -1717,7 +1717,7 @@ impl NativeStatus for SlackReplier {
         };
         if !self.agent_status_available.load(Ordering::Acquire) {
             return Err(TransportError::Service {
-                code: "feature_disabled".to_owned(),
+                code: "feature_disabled".into(),
             });
         }
         let (state, initiator) = match status {
@@ -1793,7 +1793,7 @@ impl InboundReaction for SlackReplier {
         }
         if !self.reaction_available.load(Ordering::Acquire) {
             return Err(TransportError::Service {
-                code: "missing_scope".to_owned(),
+                code: "missing_scope".into(),
             });
         }
         match self
@@ -1826,7 +1826,7 @@ impl SteerAck for SlackReplier {
         };
         if !self.reaction_available.load(Ordering::Acquire) {
             return Err(TransportError::Service {
-                code: "missing_scope".to_owned(),
+                code: "missing_scope".into(),
             });
         }
         match self
@@ -1937,12 +1937,12 @@ impl ProgressMessage for SlackReplier {
         };
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
-                code: "answer-has-attachments".to_owned(),
+                code: "answer-has-attachments".into(),
             });
         }
         if !fits_update(&reply.text) {
             return Err(TransportError::Service {
-                code: "answer-too-long".to_owned(),
+                code: "answer-too-long".into(),
             });
         }
         let body = json!({
@@ -2073,7 +2073,9 @@ impl SlackReplier {
                 && code != "unknown"
                 && !may_pass(&code)
             {
-                PostError::Refused { code }
+                PostError::Refused {
+                    code: code.to_string(),
+                }
             } else {
                 PostError::Unclear { cause }
             }
@@ -2226,7 +2228,7 @@ impl SlackReplier {
             .map_err(super::request_failed)?;
         if !uploaded.status().is_success() {
             return Err(TransportError::Service {
-                code: format!("http-{}", uploaded.status().as_u16()),
+                code: format!("http-{}", uploaded.status().as_u16()).into(),
             });
         }
         Ok(UploadedFile {
@@ -2313,7 +2315,7 @@ impl SlackReplier {
         };
         if !self.assistant_status_available.load(Ordering::Acquire) {
             return Err(TransportError::Service {
-                code: "feature_disabled".to_owned(),
+                code: "feature_disabled".into(),
             });
         }
         let result = self
@@ -2454,7 +2456,7 @@ impl SlackReplier {
     ) -> Result<Value, TransportError> {
         if self.progress_cooldown().is_some() {
             return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
+                code: "ratelimited".into(),
             });
         }
         let response = request
@@ -2469,7 +2471,7 @@ impl SlackReplier {
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             self.begin_cooldown(retry_after(response.headers()));
             return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
+                code: "ratelimited".into(),
             });
         }
         check_ok(response).await
@@ -2740,7 +2742,7 @@ impl SlackReplier {
     ) -> Result<reqwest::Response, TransportError> {
         if self.progress_cooldown().is_some() {
             return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
+                code: "ratelimited".into(),
             });
         }
         let response = self
@@ -2757,7 +2759,7 @@ impl SlackReplier {
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             self.begin_cooldown(retry_after(response.headers()));
             return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
+                code: "ratelimited".into(),
             });
         }
         Ok(response)
@@ -3567,7 +3569,7 @@ impl AssetFetcher for SlackReplier {
             }
             if !response.status().is_success() {
                 return Err(TransportError::Service {
-                    code: response.status().as_u16().to_string(),
+                    code: response.status().as_u16().to_string().into(),
                 });
             }
             // Response size is sender-controlled and a chunked response need not declare a length
@@ -3735,7 +3737,9 @@ fn listed(
         Ok(Some(Some(page))) => Ok(Ok(page)),
         Ok(Some(None)) => Ok(Err("pages".to_owned())),
         Ok(None) => Ok(Err("deadline".to_owned())),
-        Err(TransportError::Service { code }) if !may_pass(&code) => Ok(Err(code)),
+        Err(TransportError::Service { code }) if !may_pass(&code) => {
+            Ok(Err(code.logged().into_owned()))
+        }
         Err(error) => Err(error),
     }
 }
@@ -3795,7 +3799,8 @@ fn check_status(status: reqwest::StatusCode, body: &Value) -> Result<(), Transpo
                 .collect()
         } else {
             format!("http-{}", status.as_u16())
-        },
+        }
+        .into(),
     })
 }
 

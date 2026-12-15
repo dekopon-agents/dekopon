@@ -509,7 +509,7 @@ impl LocalDriver {
     ) -> Result<(), TransportError> {
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
-                code: "answer-has-attachments".to_owned(),
+                code: "answer-has-attachments".into(),
             });
         }
         let connection = Self::connection(&message.target)?;
