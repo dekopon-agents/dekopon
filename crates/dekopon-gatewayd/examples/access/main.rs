@@ -265,6 +265,8 @@ impl Listing<'_> {
                     let pairing = repositories.pairing(&pair, unused);
                     visit(pair, pairing)?;
                 }
+            } else if let TransportConfig::CheckWebhook { subject, .. } = transport {
+                visit(subject.clone(), Pairing::Known)?;
             } else {
                 for (subject, _) in broker.subjects() {
                     if subject.principal_kind() != PrincipalKind::Space
@@ -429,6 +431,11 @@ impl Case {
                     unknown.extend([Unknown::Id, Unknown::Subject]);
                 }
             }
+            TransportConfig::CheckWebhook { .. } => {
+                conversation.container = None;
+                "check".clone_into(&mut conversation.id);
+                conversation.thread = None;
+            }
             TransportConfig::DiscordGateway { .. }
             | TransportConfig::TelegramLongPoll { .. }
             | TransportConfig::Local { .. } => {}
@@ -459,6 +466,17 @@ impl Listing<'_> {
             mut unknown,
         } = Case::sample(transport, kind, subject, unused);
         let selector = &route.conversation;
+        if matches!(transport, TransportConfig::CheckWebhook { .. }) {
+            // A check runs only on its one fixed direct message.
+            return if kind == ConversationKind::DirectMessage && selector.matches(&conversation) {
+                vec![Case {
+                    conversation,
+                    unknown,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
         let mut cases = Vec::new();
         let variable_container = chat == ChatTransportKind::Local
             || (chat == ChatTransportKind::Discord && kind != ConversationKind::DirectMessage);

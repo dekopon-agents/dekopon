@@ -487,3 +487,30 @@ when { context has conversation && (["coding","ops"].contains(context.conversati
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_check_lists_only_its_subject_on_its_fixed_conversation() {
+    let (routes, snapshot) = configured(
+        "  - transport: chat\n    conversation: {kind: [directMessage]}\n    agent: reviewer\n",
+        POLICY,
+        "kind: checkWebhook, bind: '127.0.0.1:9091', secretEnv: EXAMPLE_HOOK, \
+         subject: 'drn:tel:number::15550100000'",
+        r#""drn:tel:*:*:*""#,
+        "  alice: {subjects: [drn:tel:number::15550100000], groups: [people]}
+  bob: {subjects: [drn:tel:number::15550100001], groups: [people]}",
+    )
+    .await;
+    let text = output(&routes, &snapshot);
+    let rows = text
+        .lines()
+        .filter(|line| line.starts_with("  "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            "  directMessage -/check  drn:tel:number::15550100000 -> alice via gateway (uid 501)  \
+          prompt=allowed  tools=http-probe.fetch"
+        ],
+        "{text}"
+    );
+}

@@ -1024,12 +1024,6 @@ where
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
-            usage.input_tokens = tracing::field::Empty,
-            usage.cached_input_tokens = tracing::field::Empty,
-            usage.cache_write_tokens = tracing::field::Empty,
-            usage.output_tokens = tracing::field::Empty,
-            usage.reasoning_output_tokens = tracing::field::Empty,
-            usage.total_tokens = tracing::field::Empty,
             stream.deltas = tracing::field::Empty,
             stream.first_delta_ms = tracing::field::Empty,
         );
@@ -1182,9 +1176,6 @@ where
         completed_turns = model_turns;
         if let Some(observer) = usage_observer {
             observer.observe(turn.usage);
-        }
-        if let Some(usage) = &turn.usage {
-            record_usage(&model_span, usage);
         }
         tracing::info!(
             target: "dekopon_agent::audit",
@@ -2411,27 +2402,6 @@ impl PromptError {
             Self::EmptyAnswer => "empty-answer",
             Self::MaxSteps { .. } => "max-steps",
         }
-    }
-}
-
-fn record_usage(span: &tracing::Span, usage: &ModelUsage) {
-    if let Some(tokens) = usage.input_tokens {
-        span.record("usage.input_tokens", tokens);
-    }
-    if let Some(tokens) = usage.cached_input_tokens {
-        span.record("usage.cached_input_tokens", tokens);
-    }
-    if let Some(tokens) = usage.cache_write_tokens {
-        span.record("usage.cache_write_tokens", tokens);
-    }
-    if let Some(tokens) = usage.output_tokens {
-        span.record("usage.output_tokens", tokens);
-    }
-    if let Some(tokens) = usage.reasoning_output_tokens {
-        span.record("usage.reasoning_output_tokens", tokens);
-    }
-    if let Some(tokens) = usage.total_tokens {
-        span.record("usage.total_tokens", tokens);
     }
 }
 

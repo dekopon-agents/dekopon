@@ -1811,12 +1811,12 @@ async fn native_only_restart_preserves_the_openrouter_history_prefix() {
 }
 
 #[tokio::test]
-async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
+async fn openrouter_calls_export_known_cache_counts_and_one_count_per_thread() {
     if std::env::var_os("DEKOPON_TEST_COMPLETION_SUBSCRIBER").is_none() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "tests::memory::openrouter_calls_export_known_cache_counts_and_session_coordinates",
+                "tests::memory::openrouter_calls_export_known_cache_counts_and_one_count_per_thread",
             ])
             .env("DEKOPON_TEST_COMPLETION_SUBSCRIBER", "1")
             .output()
@@ -1849,12 +1849,13 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
     )
     .install()
     .unwrap();
-    let cases = [("zero-cache", 0), ("positive-cache", 75)];
+    let cases = [("1761900000.000100", 0, 12), ("1761900000.000200", 75, 30)];
     let mut responses = cases
-        .map(|(_, cached)| {
+        .map(|(_, cached, completion)| {
             router_sse(json!({"model":"vendor/model",
                 "choices":[{"delta":{"content":"answered"},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":100,"completion_tokens":12,
+                "usage":{"prompt_tokens":100,"completion_tokens":completion,
+                    "total_tokens":100 + completion,
                     "prompt_tokens_details":{"cached_tokens":cached,"cache_write_tokens":0},
                     "completion_tokens_details":{"reasoning_tokens":0}}
             }))
@@ -1872,9 +1873,11 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
     let runner = journaled_runner(broker, Arc::<Router>::clone(&router), journal_dir.path());
     let route = router_route(window());
     let driver = Arc::new(RecordingDriver::default());
-    for (id, _) in cases {
-        let mut message = message("answer this");
-        message.conversation.id = id.to_owned();
+    for (thread, _, _) in cases {
+        let mut message = in_channel(message("answer this"));
+        message.conversation.container = Some("T0123ABCD".to_owned());
+        message.conversation.id = "C0123ABCD".to_owned();
+        message.conversation.thread = Some(thread.to_owned());
         run_session(
             Arc::clone(&runner),
             route.clone(),
@@ -1934,7 +1937,7 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
                 .find(|(key, _)| key.as_str() == name)
                 .map(|(_, value)| value)
         };
-        let expected_cache = cases.get(index).map(|&(_, cached)| cached);
+        let expected_cache = cases.get(index).map(|&(_, cached, _)| cached);
         for (name, expected) in [
             ("usage.cached_input_tokens", expected_cache),
             ("usage.cache_write_tokens", expected_cache.map(|_| 0)),
@@ -1948,15 +1951,93 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
             );
             assert_eq!(log_field(name), expected.map(AnyValue::Int).as_ref());
         }
-        if let Some(&(id, _)) = cases.get(index) {
+        if let Some(&(thread, _, _)) = cases.get(index) {
             for (key, value) in [
                 ("gen_ai.agent.name", "reviewer"),
-                ("conversation.id", id),
-                ("conversation.kind", "directMessage"),
+                ("conversation.kind", "channel"),
+                ("conversation.container", "T0123ABCD"),
+                ("conversation.id", "C0123ABCD"),
+                ("conversation.thread", thread),
             ] {
                 assert_eq!(span_field(key), Some(&SpanValue::String(value.into())));
             }
         }
+    }
+
+    for (thread, _, completion) in cases {
+        assert_thread_counted_once(&spans, &completions, thread, (100, completion));
+    }
+}
+
+fn assert_thread_counted_once(
+    spans: &[opentelemetry_sdk::trace::SpanData],
+    completions: &[&opentelemetry_sdk::trace::SpanData],
+    thread: &str,
+    (input, output): (u64, u64),
+) {
+    let tokens = |span: &opentelemetry_sdk::trace::SpanData, name: &str| {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == name)
+            .map_or(0, |attribute| {
+                attribute
+                    .value
+                    .as_str()
+                    .parse::<u64>()
+                    .expect("token count")
+            })
+    };
+    let provider_total = input + output;
+    let calls = completions
+        .iter()
+        .filter(|span| {
+            span.attributes.iter().any(|attribute| {
+                attribute.key.as_str() == "conversation.thread"
+                    && attribute.value.as_str() == thread
+            })
+        })
+        .collect::<Vec<_>>();
+    let [call] = calls.as_slice() else {
+        panic!(
+            "expected one model call for thread {thread}, got {}",
+            calls.len()
+        );
+    };
+    assert_eq!(tokens(call, "usage.total_tokens"), provider_total);
+    let turn = spans
+        .iter()
+        .filter(|span| span.span_context.trace_id() == call.span_context.trace_id())
+        .collect::<Vec<_>>();
+    let wrappers = turn
+        .iter()
+        .filter(|span| span.name == "prompt.model_turn")
+        .collect::<Vec<_>>();
+    assert!(
+        !wrappers.is_empty(),
+        "the turn's trace holds the agent's span around the call"
+    );
+    for wrapper in wrappers {
+        let repeated = wrapper
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.key.as_str().starts_with("usage."))
+            .map(|attribute| attribute.key.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            repeated.is_empty(),
+            "prompt.model_turn repeats {repeated:?}"
+        );
+    }
+    for (name, provider) in [
+        ("usage.input_tokens", input),
+        ("usage.output_tokens", output),
+        ("usage.total_tokens", provider_total),
+    ] {
+        let summed: u64 = turn.iter().map(|span| tokens(span, name)).sum();
+        assert_eq!(
+            summed, provider,
+            "{name} summed over thread {thread}'s turn"
+        );
     }
 }
 

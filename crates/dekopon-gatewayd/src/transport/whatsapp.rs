@@ -271,7 +271,14 @@ impl ChatTransport for WhatsappTransport {
                 .method_not_allowed_fallback(|| async {
                     content_free(StatusCode::METHOD_NOT_ALLOWED)
                 });
-            webhook::listen(self.bind, router, self.name.clone(), &mut self.server).await?;
+            webhook::listen(
+                self.bind,
+                router,
+                self.name.clone(),
+                webhook::WEBHOOK_REQUEST_TIMEOUT,
+                &mut self.server,
+            )
+            .await?;
             Ok(TransportIdentity::default())
         })
     }

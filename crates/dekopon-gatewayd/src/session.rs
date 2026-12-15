@@ -32,7 +32,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions},
+    model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -720,6 +720,17 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
         ids.pop_front();
     }
     ids
+}
+
+/// The conversation a model call names on its `model.complete` span, the same parts
+/// `gateway.session` records, so one filter selects a thread's calls.
+pub(crate) fn session_conversation(conversation: &Conversation) -> SessionConversation {
+    SessionConversation {
+        kind: conversation.kind.as_str(),
+        container: conversation.container.clone(),
+        id: conversation.id.clone(),
+        thread: conversation.thread.clone(),
+    }
 }
 
 fn same_native_conversation(left: &Conversation, right: &Conversation) -> bool {
@@ -2277,7 +2288,10 @@ async fn execute(
                 answer(driver, &message, BUSY_REPLY).await;
             }
             tracing::Span::current().record("outcome", MessageOutcome::Busy.label());
-            message.tracking.set(Stage::Finished(MessageOutcome::Busy));
+            message.tracking.finished(crate::message_status::TurnEnd {
+                outcome: MessageOutcome::Busy,
+                failure: None,
+            });
             receipts.finish(MessageOutcome::Busy);
             None
         }
@@ -2321,9 +2335,10 @@ async fn run_admitted(
     message.tracking.set(Stage::Processing);
     let Ended {
         outcome,
+        failure,
+        span_failure,
         deferred,
         delivery,
-        failure,
     } = session(
         runner,
         route,
@@ -2354,11 +2369,13 @@ async fn run_admitted(
     ))
     .await;
     let span = tracing::Span::current();
-    message.tracking.set(Stage::Finished(outcome));
+    message
+        .tracking
+        .finished(crate::message_status::TurnEnd { outcome, failure });
     span.record("outcome", outcome.label());
     if outcome.is_error() {
         span.record("otel.status_code", "error");
-        span.record("error.type", failure);
+        span.record("error.type", span_failure.or(failure));
     }
     receipts.settle(delivery).await;
     receipts.finish(outcome);
@@ -2368,9 +2385,10 @@ async fn run_admitted(
 
 struct Ended {
     outcome: MessageOutcome,
+    failure: Option<&'static str>,
+    span_failure: Option<&'static str>,
     deferred: Deferred,
     delivery: crate::wake::DeliveryDisposition,
-    failure: Option<&'static str>,
 }
 
 impl Ended {
@@ -2386,9 +2404,10 @@ impl From<MessageOutcome> for Ended {
     fn from(outcome: MessageOutcome) -> Self {
         Self {
             outcome,
+            failure: None,
+            span_failure: None,
             deferred: Deferred::default(),
             delivery: crate::wake::DeliveryDisposition::Handled,
-            failure: None,
         }
     }
 }
@@ -3097,7 +3116,12 @@ async fn session_turn(
     let (personalization, thread_model) =
         match personal_settings(runner, route, message, principal, &key).await {
             Ok(settings) => settings,
-            Err(crate::store::StoreFailed) => return Ended::failed("store"),
+            Err(crate::store::StoreFailed) => {
+                return Ended {
+                    span_failure: Some("store"),
+                    ..MessageOutcome::Failed.into()
+                };
+            }
         };
     let authored_instructions = match personalization.applied_prompt(route.private_prompt_overrides)
     {
@@ -3463,8 +3487,7 @@ async fn session_turn(
         .with_prompt_cache_key(cache_key.clone())
         .with_session(
             route.agent.clone(),
-            message.conversation.id.as_str(),
-            message.conversation.kind.as_str(),
+            session_conversation(&message.conversation),
         );
 
     let liveness = route
@@ -4277,9 +4300,10 @@ async fn session_turn(
                 } else {
                     MessageOutcome::ReplyFailed
                 },
+                failure: Some("session-task"),
+                span_failure: delivery.failure(),
                 deferred,
                 delivery: crate::wake::DeliveryDisposition::Handled,
-                failure: delivery.failure().or(Some("session-task")),
             };
         }
     };
@@ -4445,7 +4469,7 @@ async fn session_turn(
     }
 
     let text_answer = images.is_empty() && outcome.is_ok();
-    let (terminal, completed_outcome) = match &outcome {
+    let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
             let text = if !images.is_empty() {
                 bound_outbound(&outcome.answer)
@@ -4477,7 +4501,7 @@ async fn session_turn(
                 | ReplyTarget::Discord { .. }
                 | ReplyTarget::Telegram { .. }
                 | ReplyTarget::WhatsApp { .. } => sink.take_footer(),
-                ReplyTarget::GithubTrace | ReplyTarget::Local { .. } => None,
+                ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => None,
             };
             let terminal = match question {
                 Some(question) => {
@@ -4494,7 +4518,7 @@ async fn session_turn(
                 }
                 None => Terminal::Answered(reply.with_footer(footer)),
             };
-            (terminal, MessageOutcome::Answered)
+            (terminal, MessageOutcome::Answered, None)
         }
         Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal)))) => {
             tracing::info!(
@@ -4505,6 +4529,7 @@ async fn session_turn(
             (
                 Terminal::Failed(bound_outbound(&refusal.to_string())),
                 MessageOutcome::Refused,
+                None,
             )
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
@@ -4519,6 +4544,7 @@ async fn session_turn(
                     Terminal::Failed(UNREPORTED_WORK_REPLY.to_owned())
                 },
                 MessageOutcome::Failed,
+                Some("unreported-capability-work"),
             )
         }
         Err(error) => {
@@ -4590,7 +4616,7 @@ async fn session_turn(
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
-            (terminal, MessageOutcome::Failed)
+            (terminal, MessageOutcome::Failed, Some(error.category()))
         }
     };
     let leave_request = *leave_request.lock();
@@ -4797,9 +4823,10 @@ async fn session_turn(
         }
         Ended {
             outcome: completed_outcome,
+            failure,
+            span_failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
-            failure: turn_failure,
         }
     } else {
         Ended {
@@ -4808,11 +4835,12 @@ async fn session_turn(
             } else {
                 MessageOutcome::ReplyFailed
             },
-            deferred,
-            delivery: crate::wake::DeliveryDisposition::Handled,
+            failure: None,
             // A reply with no transport error behind it, such as a question with no thread to
             // ask in, still names why the span is red.
-            failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
+            span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
+            deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     }
 }

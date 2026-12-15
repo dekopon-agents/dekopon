@@ -24,6 +24,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use thiserror::Error;
 
+pub(crate) mod check;
 pub(crate) mod discord;
 #[cfg(feature = "fauxlack")]
 pub(crate) mod fauxlack;
@@ -564,6 +565,7 @@ pub(crate) enum ReplyTarget {
         recipient: String,
     },
     GithubTrace,
+    Check,
     Local {
         connection: u64,
     },

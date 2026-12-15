@@ -205,7 +205,10 @@ impl Anchor {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }
     pub(crate) fn from_inbound(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
-        if matches!(message.reply, ReplyTarget::Local { .. }) {
+        if matches!(
+            message.reply,
+            ReplyTarget::Local { .. } | ReplyTarget::Check
+        ) {
             return None;
         }
         Self::for_job(message, route)
