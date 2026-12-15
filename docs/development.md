@@ -52,18 +52,19 @@ on ARM64. Main and manual runs test and build on both ARM64 and x86-64.
 
 ## Releases
 
-Feature pull requests never edit `CHANGELOG.md`. Each user-visible change is one unwrapped commit-message
-line, `Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`.
+Feature pull requests never edit `CHANGELOG.md`. Each user-visible change is one unwrapped line,
+`Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`, in the squash message's last
+block of such lines.
 
 1. Dispatch [Release from main](../.github/workflows/release-from-main.yml) on `main` with a tested
    main commit SHA and both versions. Leave `publish_commit` empty. Review the changelog, version
    diff and file list in the log. To correct a bullet, paste its text without `- ` into `original`,
    enter the `replacement` and preview again.
 2. To publish, repeat those inputs with the full preview commit ID in `publish_commit`. Both tags
-   point to that child of the tested commit. The versions and cumulative changelog live there.
-   Main stays unchanged. The next cut takes history from the tag and new changes since its parent.
-3. If prep fails before tagging, the prep PR route remains available. With the previous tags, pinned
-   tools and warm Cargo caches, run [release prep](../scripts/release-prep.sh) with both versions.
+   point to that child of the tested commit, which holds the versions and changelog; main is
+   unchanged. The next cut takes history from the tag and new changes since its parent.
+3. If prep fails before tagging, run [release prep](../scripts/release-prep.sh) with both versions,
+   the previous tags, pinned tools and warm Cargo caches.
    Review and merge its edits, then dispatch **Cut release** on the merge with `v<version>` and
    `dekopon-chart-<version>`, dry run first.
 
