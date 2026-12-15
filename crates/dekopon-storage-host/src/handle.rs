@@ -766,7 +766,7 @@ pub(crate) fn wall_ms() -> Result<u64, StorageHostError> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ContinuityPolicy, Durability, OpenOptions, StorageGrantRequest, StorageHandle, StorageHost,
+        Durability, GrantContinuity, OpenOptions, StorageGrantRequest, StorageHandle, StorageHost,
         StorageLimits,
         layout::{scan_usage, usage_with_directory_entry},
     };
@@ -795,8 +795,7 @@ mod tests {
                 "scientist-slack",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                ContinuityPolicy::Relaxed,
-                b"authority".to_vec(),
+                GrantContinuity::Relaxed,
             ))
             .expect("grant");
         host.begin(grant).expect("transaction")

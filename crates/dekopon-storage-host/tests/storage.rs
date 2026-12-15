@@ -17,8 +17,9 @@ use std::{
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_core::error_chain;
 use dekopon_storage_host::{
-    ContinuityCheck, ContinuityPolicy, Durability, LegacyContinuity, MemoryContinuity, OpenOptions,
-    StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, UnprovenDisposition,
+    ContinuityCheck, ContinuityPolicy, Durability, GrantContinuity, LegacyContinuity,
+    MemoryContinuity, OpenOptions, StorageGrantRequest, StorageHost, StorageHostError,
+    StorageLimits, UnprovenDisposition,
 };
 use dekopon_test_support::{CaptureLayer, snapshot_tree};
 use tempfile::TempDir;
@@ -77,8 +78,7 @@ fn vfs_request(invocation: &str, access: StorageAccess) -> StorageGrantRequest {
         "scientist-slack",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        ContinuityPolicy::Relaxed,
-        b"authority".to_vec(),
+        GrantContinuity::Relaxed,
     )
 }
 
@@ -102,8 +102,12 @@ fn scoped_request(
         "scientist-slack",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        continuity,
-        surface.to_vec(),
+        match continuity {
+            ContinuityPolicy::Relaxed => GrantContinuity::Relaxed,
+            ContinuityPolicy::Paranoid => GrantContinuity::Paranoid {
+                surface: surface.to_vec(),
+            },
+        },
     )
 }
 
@@ -160,8 +164,7 @@ fn durable_request(
         "scientist-slack",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        ContinuityPolicy::Relaxed,
-        format!("{provider}-authority").into_bytes(),
+        GrantContinuity::Relaxed,
     )
     .with_shared_namespace(namespace.map(|name| name.parse().expect("namespace")))
 }
@@ -625,8 +628,7 @@ fn every_trusted_scope_dimension_isolated_from_the_others() {
                 transport,
                 channel,
                 conversation,
-                ContinuityPolicy::Relaxed,
-                b"authority".to_vec(),
+                GrantContinuity::Relaxed,
             ))
             .expect("reader grant");
         let mut transaction = host.begin(grant).expect("reader transaction");
@@ -2234,8 +2236,7 @@ fn space_storage_separates_channels_and_shares_threads_across_speakers() {
                     transport,
                     channel,
                     thread,
-                    ContinuityPolicy::Relaxed,
-                    subject.as_bytes().to_vec(),
+                    GrantContinuity::Relaxed,
                 )
                 .with_space_key(Some(dekopon_core::SpaceKey {
                     agent: "reviewer".parse().expect("agent"),
@@ -2328,8 +2329,21 @@ fn memory_request(
     access: StorageAccess,
     continuity: MemoryContinuity,
 ) -> StorageGrantRequest {
-    request(b"unused", ContinuityPolicy::Paranoid, invocation, access)
-        .with_memory_continuity(continuity)
+    StorageGrantRequest::new(
+        invocation.parse().expect("invocation"),
+        "memory.chat.record".parse().expect("capability"),
+        "memory-chat".parse().expect("provider"),
+        StorageInterface::Jsonl,
+        access,
+        StorageScope::PrivateConversation,
+        "reviewer".parse().expect("agent"),
+        "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+        "slack",
+        "scientist-slack",
+        "c0123abc",
+        "c0123abc:1712345678.000100",
+        GrantContinuity::Memory(continuity),
+    )
 }
 
 fn paranoid(

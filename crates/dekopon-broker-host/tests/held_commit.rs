@@ -18,7 +18,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{Actor, InvocationId, TraceId};
 use dekopon_storage_host::{
-    ContinuityPolicy, StorageGrant, StorageGrantRequest, StorageHost, StorageLimits,
+    GrantContinuity, StorageGrant, StorageGrantRequest, StorageHost, StorageLimits,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -87,8 +87,7 @@ impl Host {
             "scientist-slack",
             "c0cdh8pfhkk",
             "unused",
-            ContinuityPolicy::Relaxed,
-            Vec::new(),
+            GrantContinuity::Relaxed,
         )
         .with_workspace(
             ConversationLevel::Thread,

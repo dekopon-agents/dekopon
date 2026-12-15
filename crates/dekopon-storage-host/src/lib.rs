@@ -158,11 +158,9 @@ pub enum MemoryContinuity {
     },
 }
 
-pub(crate) enum Comparison {
-    Provider {
-        policy: ContinuityPolicy,
-        surface: Vec<u8>,
-    },
+pub enum GrantContinuity {
+    Relaxed,
+    Paranoid { surface: Vec<u8> },
     Memory(MemoryContinuity),
 }
 
@@ -207,7 +205,7 @@ pub struct StorageGrantRequest {
     transport: String,
     channel: String,
     conversation: String,
-    comparison: Comparison,
+    continuity: GrantContinuity,
     shared_namespace: Option<ProviderId>,
     space_key: Option<dekopon_core::SpaceKey>,
     principal: Option<PrincipalId>,
@@ -240,8 +238,7 @@ impl StorageGrantRequest {
         transport: impl Into<String>,
         channel: impl Into<String>,
         conversation: impl Into<String>,
-        continuity_policy: ContinuityPolicy,
-        authority_surface: Vec<u8>,
+        continuity: GrantContinuity,
     ) -> Self {
         Self {
             invocation,
@@ -256,10 +253,7 @@ impl StorageGrantRequest {
             transport: transport.into(),
             channel: channel.into(),
             conversation: conversation.into(),
-            comparison: Comparison::Provider {
-                policy: continuity_policy,
-                surface: authority_surface,
-            },
+            continuity,
             shared_namespace: None,
             space_key: None,
             principal: None,
@@ -302,12 +296,6 @@ impl StorageGrantRequest {
     #[must_use]
     pub fn with_shared_namespace(mut self, namespace: Option<ProviderId>) -> Self {
         self.shared_namespace = namespace;
-        self
-    }
-
-    #[must_use]
-    pub fn with_memory_continuity(mut self, continuity: MemoryContinuity) -> Self {
-        self.comparison = Comparison::Memory(continuity);
         self
     }
 
@@ -377,8 +365,8 @@ impl StorageGrantRequest {
     pub(crate) fn scope(&self) -> StorageScope {
         self.scope
     }
-    pub(crate) const fn comparison(&self) -> &Comparison {
-        &self.comparison
+    pub(crate) const fn continuity(&self) -> &GrantContinuity {
+        &self.continuity
     }
 }
 

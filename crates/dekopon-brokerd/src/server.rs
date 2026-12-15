@@ -698,13 +698,19 @@ async fn handle(
                     .await;
                 }
             };
-            let granted = broker
-                .capability_surface(context, peer.attestor.as_ref(), attestation.as_ref())
-                .is_some_and(|(capabilities, _, _, _)| {
-                    capabilities
-                        .iter()
-                        .any(|available| available.capability.id == capability)
-                });
+            let granted = tracing::info_span!(
+                parent: &span,
+                "broker.command_grant",
+                capability = %capability
+            )
+            .in_scope(|| {
+                broker.proposal_granted(
+                    context,
+                    peer.attestor.as_ref(),
+                    attestation.as_ref(),
+                    &capability,
+                )
+            });
             if !granted {
                 return answer_run(&mut stream, limits, RunOutcome::NotGranted { capability })
                     .await;

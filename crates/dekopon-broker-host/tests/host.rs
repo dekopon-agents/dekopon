@@ -25,7 +25,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
 use dekopon_storage_host::{
-    ContinuityPolicy, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
+    GrantContinuity, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
@@ -1785,8 +1785,7 @@ fn probe_storage_grant(invocation: &str, subject: &str) -> StorageGrantRequest {
         "probe-transport",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        ContinuityPolicy::Relaxed,
-        b"probe-authority".to_vec(),
+        GrantContinuity::Relaxed,
     )
 }
 
@@ -1860,8 +1859,7 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
                     "probe-transport",
                     "c0123abc",
                     "c0123abc:1712345678.000100",
-                    ContinuityPolicy::Relaxed,
-                    b"probe-authority".to_vec(),
+                    GrantContinuity::Relaxed,
                 )
                 .with_shared_namespace(granted.map(|name| name.parse().expect("namespace"))),
             )
@@ -1983,8 +1981,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
                 "probe-transport",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                ContinuityPolicy::Relaxed,
-                b"probe-authority".to_vec(),
+                GrantContinuity::Relaxed,
             ))
             .expect("grant");
         let before = snapshot_storage_tree(&root);

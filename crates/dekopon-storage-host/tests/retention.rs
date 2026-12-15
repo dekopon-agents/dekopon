@@ -13,7 +13,7 @@ use std::{
 
 use dekopon_capability::{StorageAccess, StorageInterface, StorageRetention, StorageScope};
 use dekopon_storage_host::{
-    ContinuityPolicy, RetentionPolicies, StorageGrantRequest, StorageHost, StorageLimits,
+    GrantContinuity, RetentionPolicies, StorageGrantRequest, StorageHost, StorageLimits,
 };
 
 fn request(
@@ -64,11 +64,12 @@ fn request_at(
         "c0123abc",
         conversation,
         if scope == StorageScope::PrivateConversation {
-            ContinuityPolicy::Paranoid
+            GrantContinuity::Paranoid {
+                surface: surface.to_vec(),
+            }
         } else {
-            ContinuityPolicy::Relaxed
+            GrantContinuity::Relaxed
         },
-        surface.to_vec(),
     )
 }
 

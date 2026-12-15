@@ -1058,7 +1058,7 @@ mod tests {
     async fn storage_copy_preserves_the_source_and_refuses_an_existing_instance() {
         use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
         use dekopon_storage_host::{
-            ContinuityPolicy, OpenOptions, StorageCopyError, StorageGrantRequest, StorageHost,
+            GrantContinuity, OpenOptions, StorageCopyError, StorageGrantRequest, StorageHost,
             StorageHostError, StorageLimits,
         };
         use std::{os::unix::fs::OpenOptionsExt as _, process::ExitCode};
@@ -1123,11 +1123,12 @@ mod tests {
                 "d0123abc",
                 "d0123abc",
                 if scope == StorageScope::Agent {
-                    ContinuityPolicy::Paranoid
+                    GrantContinuity::Paranoid {
+                        surface: surface.to_vec(),
+                    }
                 } else {
-                    ContinuityPolicy::Relaxed
+                    GrantContinuity::Relaxed
                 },
-                surface.to_vec(),
             )
             .with_principal("alice".parse().unwrap())
         };

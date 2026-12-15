@@ -10,9 +10,8 @@ use dekopon_core::{AgentId, PrincipalId, ProviderId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Comparison, ContinuityCheck, ContinuityPolicy, LegacyContinuity, MemoryContinuity,
-    StorageGrantRequest, StorageHostError, StorageLimits, UnprovenDisposition, agent_values,
-    instance_values,
+    ContinuityCheck, GrantContinuity, LegacyContinuity, MemoryContinuity, StorageGrantRequest,
+    StorageHostError, StorageLimits, UnprovenDisposition, agent_values, instance_values,
     key::{
         DOMAIN_AUDIT_SCOPE, DOMAIN_AUTHORITY, DOMAIN_GENERATION, commitment, logical_path_token,
         random_bytes, token,
@@ -402,7 +401,7 @@ impl NamespacePlan {
             select_generation(
                 base,
                 &base_token,
-                request.comparison(),
+                request.continuity(),
                 pointer_length,
                 maximum_entries,
                 reset,
@@ -539,20 +538,16 @@ impl NamespacePlan {
 fn select_generation(
     base: Option<&Directory>,
     base_token: &str,
-    comparison: &Comparison,
+    continuity: &GrantContinuity,
     pointer_length: Option<u64>,
     maximum_entries: u64,
     reset: bool,
 ) -> Result<Selection, StorageHostError> {
-    match comparison {
-        Comparison::Provider {
-            policy: ContinuityPolicy::Relaxed,
-            ..
-        } => select_relaxed(base, base_token, pointer_length, maximum_entries, reset),
-        Comparison::Provider {
-            policy: ContinuityPolicy::Paranoid,
-            surface,
-        } => {
+    match continuity {
+        GrantContinuity::Relaxed => {
+            select_relaxed(base, base_token, pointer_length, maximum_entries, reset)
+        }
+        GrantContinuity::Paranoid { surface } => {
             let authority = token(DOMAIN_AUTHORITY, &[surface]);
             let previous = match base {
                 Some(base) if !reset => read_pointer(base, base_token)?,
@@ -590,7 +585,7 @@ fn select_generation(
                     .in_namespace(base_token, None)),
             }
         }
-        Comparison::Memory(MemoryContinuity::Relaxed) => select_relaxed(
+        GrantContinuity::Memory(MemoryContinuity::Relaxed) => select_relaxed(
             base,
             base_token,
             pointer_length,
@@ -599,7 +594,7 @@ fn select_generation(
             // relaxed period left behind.
             reset || pointer_length.is_some(),
         ),
-        Comparison::Memory(MemoryContinuity::Paranoid {
+        GrantContinuity::Memory(MemoryContinuity::Paranoid {
             surface,
             legacy,
             on_unproven,
