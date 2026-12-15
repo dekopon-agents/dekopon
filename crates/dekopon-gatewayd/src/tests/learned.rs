@@ -1,7 +1,7 @@
 use super::*;
 use dekopon_broker_protocol::{Arg, BrokerResponse, ChatTransportKind, RunOutcome};
 use dekopon_test_support::BrokerFixture;
-use rusqlite::Connection;
+use rusqlite::{Connection, types::ValueRef};
 use std::io::Write as _;
 
 fn learned_skills() -> Arc<[dekopon_config::Skill]> {
@@ -11,17 +11,47 @@ fn learned_skills() -> Arc<[dekopon_config::Skill]> {
         .into()
 }
 
-fn query(database: &Connection, sql: &str, mut stdout: fs::File) -> rusqlite::Result<()> {
+fn rows(database: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<serde_json::Value>>> {
     let mut statement = database.prepare(sql)?;
     let columns = statement.column_count();
     let mut rows = statement.query([])?;
+    let mut read = Vec::new();
     while let Some(row) = rows.next()? {
-        for index in 0..columns {
-            write!(stdout, "{}\t", row.get::<_, String>(index)?).unwrap();
-        }
-        writeln!(stdout).unwrap();
+        read.push(
+            (0..columns)
+                .map(|index| {
+                    Ok(match row.get_ref(index)? {
+                        ValueRef::Null => serde_json::Value::Null,
+                        ValueRef::Integer(value) => json!(value),
+                        ValueRef::Real(value) => json!(value),
+                        ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
+                        ValueRef::Blob(_) => panic!("no blobs in the learned tables"),
+                    })
+                })
+                .collect::<rusqlite::Result<_>>()?,
+        );
     }
-    Ok(())
+    Ok(read)
+}
+
+fn envelope(sql: &str, rows: Vec<Vec<serde_json::Value>>) -> String {
+    json!({
+        "results": [{"sql": sql, "rows": rows}],
+        "storage": {"host_calls": 3, "files_opened": 1, "bytes_read": 8192},
+    })
+    .to_string()
+}
+
+fn tab_separated(_sql: &str, rows: Vec<Vec<serde_json::Value>>) -> String {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.as_str().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\t")
+                + "\n"
+        })
+        .collect()
 }
 
 fn listing(name: &str) -> ResponseEnvelope {
@@ -35,6 +65,14 @@ fn listing(name: &str) -> ResponseEnvelope {
 }
 
 fn databases(directory: &Path, schema: &'static str) -> BrokerFixture {
+    printing(directory, schema, envelope)
+}
+
+fn printing(
+    directory: &Path,
+    schema: &'static str,
+    print: fn(&str, Vec<Vec<serde_json::Value>>) -> String,
+) -> BrokerFixture {
     let mut instances = HashMap::new();
     BrokerFixture::scripted(directory, move |request, mut descriptors| {
         if let BrokerRequest::Capabilities {
@@ -74,8 +112,13 @@ fn databases(directory: &Path, schema: &'static str) -> BrokerFixture {
                 db.execute_batch(schema).unwrap();
                 db
             });
-        let result = match query(db, sql, descriptors.pop().unwrap().into()) {
-            Ok(()) => record_success(),
+        let result = match rows(db, sql) {
+            Ok(rows) => {
+                fs::File::from(descriptors.pop().unwrap())
+                    .write_all(print(sql, rows).as_bytes())
+                    .unwrap();
+                record_success()
+            }
             Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
         };
         let response = ResponseEnvelope {
@@ -185,6 +228,20 @@ async fn a_new_dm_gets_only_its_senders_facts_and_procedure_index() {
             .iter()
             .any(|(_, text)| text.contains("Sort fixes first"))
     );
+    let notes = &current[current.find("[gateway: Facts about this person").unwrap()..];
+    for envelope in ["results", "sql", "rows", "storage", "SELECT", "{", "["] {
+        assert!(
+            !notes.replace("[gateway: ", "").contains(envelope),
+            "{notes}"
+        );
+    }
+    let lines = notes.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 5, "{notes}");
+    assert!(lines[1].starts_with("- github-login: octo-example (asked, 20"));
+    assert!(lines[1].ends_with(')'));
+    assert_eq!(lines[2], "");
+    assert!(lines[3].starts_with("[gateway: Saved procedures."));
+    assert_eq!(lines[4], "- weekly-release: Use when drafting releases");
     assert!(tool_message(&models, 3).contains("Sort fixes first"));
     for index in [4, 5] {
         assert!(
@@ -282,6 +339,42 @@ async fn a_dm_from_someone_who_taught_nothing_reads_no_notes_and_fails_no_call()
             .iter()
             .all(|record| record.field("event") != Some("gateway_learned_lookup_failed"))
     );
+}
+
+#[tokio::test]
+async fn output_that_is_not_the_plugins_envelope_adds_no_note_and_logs_a_failure() {
+    let (capture, _guard) = capture_spans();
+    let dir = temporary();
+    let broker = printing(
+        dir.path(),
+        "CREATE TABLE agent_fact(key TEXT, value TEXT, source TEXT, updated TEXT);
+         INSERT INTO agent_fact VALUES ('github-login','octo-example','asked','2026-12-15');",
+        tab_separated,
+    );
+    let models = ModelScript::new([answer("ready")]);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner(endpoint(&broker), Arc::clone(&models), 4),
+        route,
+        message("hello"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["ready"]);
+    assert!(
+        models.prompt(0).iter().all(|(_, text)| {
+            !text.contains("grant no authority") && !text.contains("agent_fact")
+        })
+    );
+    let records = capture.records();
+    let failures = records
+        .iter()
+        .filter(|record| record.field("event") == Some("gateway_learned_lookup_failed"))
+        .map(|record| record.field("skill"))
+        .collect::<Vec<_>>();
+    assert_eq!(failures, [Some("learned-facts"), Some("learned-skills")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
