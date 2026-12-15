@@ -235,7 +235,7 @@ pub fn constraint_sets<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use dekopon_capability::EffectKind;
     use dekopon_core::{CapabilityId, ProviderId, RiskLevel};
@@ -270,6 +270,25 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<CapabilityConfig>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn an_egress_profile_reaches_every_agent_only_when_the_agents_key_is_absent() {
+        let agents = |profile: &str| {
+            serde_yaml::from_str::<CapabilityConfig>(&format!(
+                "egressProfile:\n  drn: drn:secret:anthropic/claude\n{profile}"
+            ))
+            .map(|config| config.egress_profile.expect("a profile").agents)
+        };
+        assert_eq!(agents("").expect("every agent"), None);
+        assert_eq!(
+            agents("  agents: [builder]\n").expect("one agent"),
+            Some(["builder".parse().expect("agent")].into())
+        );
+        for blank in ["  agents:\n", "  agents: []\n"] {
+            assert_eq!(agents(blank).expect("no agent"), Some(BTreeSet::new()));
+        }
+        assert!(agents("  agents: null\n").is_err());
     }
 
     fn id(value: &str) -> CapabilityId {

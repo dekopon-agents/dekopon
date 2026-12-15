@@ -541,6 +541,9 @@ fn capability_authority_commits_exactly_these_fields() {
     let mut encoded = AuthorityEncoder::new();
     encode_capability_authority(
         &mut encoded,
+        &Actor::Agent {
+            agent: "reviewer".parse().expect("agent"),
+        },
         &"cli-probe.upper"
             .parse::<CapabilityId>()
             .expect("valid fixture"),
@@ -582,6 +585,9 @@ fn capability_authority_commits_exactly_these_fields() {
     let mut encoded = AuthorityEncoder::new();
     encode_capability_authority(
         &mut encoded,
+        &Actor::Agent {
+            agent: "reviewer".parse().expect("agent"),
+        },
         &"cli-probe.upper"
             .parse::<CapabilityId>()
             .expect("valid fixture"),
@@ -2762,6 +2768,31 @@ fn surface(broker: &Broker, memory_route: bool) -> Vec<u8> {
             &broker.current_operational().expect("operational"),
         )
         .expect("surface")
+}
+
+#[tokio::test]
+async fn an_egress_profile_for_one_agent_leaves_another_agents_authority_generation_alone() {
+    let dirs = [(); 4].map(|()| tempfile::tempdir().expect("tempdir"));
+    let mut surfaces = Vec::new();
+    for (dir, agents) in dirs.iter().zip([
+        None,
+        Some(Some("builder")),
+        Some(Some("reviewer")),
+        Some(None),
+    ]) {
+        let mut broker = SurfaceBroker::new(dir.path(), &[("cli-probe.upper", "cli-probe")]);
+        broker.constraints[0].1.egress_profile = agents.map(|agent| super::EgressProfile {
+            drn: SECRET_DRN.parse().expect("secret"),
+            agents: agent.map(|agent| [agent.parse().expect("agent")].into()),
+        });
+        surfaces.push(surface(&broker.build().await, false));
+    }
+    let [bare, others, own, every] = &surfaces[..] else {
+        panic!("four surfaces");
+    };
+    assert_eq!(others, bare, "the caller is reviewer, not builder");
+    assert_ne!(own, bare);
+    assert_eq!(own, every);
 }
 
 #[tokio::test]

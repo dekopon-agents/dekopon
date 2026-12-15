@@ -2376,6 +2376,8 @@ mod control_reload_tests;
 mod reload_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vm_login_tests;
 
 fn render_problems(problems: &[capabilities::CapabilityProblem]) -> String {
     problems
