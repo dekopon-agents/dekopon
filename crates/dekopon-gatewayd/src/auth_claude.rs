@@ -2,7 +2,6 @@ use std::{
     fs::{self, Permissions},
     io::{self, PipeReader, Write as _},
     num::NonZeroU16,
-    ops::Range,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Child, ExitStatus},
@@ -93,18 +92,9 @@ pub enum ClaudeLoginError {
 }
 
 pub(crate) async fn login(token_file: &Path) -> Result<ModelAuthStatus, ClaudeLoginError> {
-    check_directory(token_file)?;
-    let config = tempfile::Builder::new()
-        .prefix("dekopon-claude-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(ClaudeLoginError::ConfigDirectory)?;
-    // The umask trims the mode given at creation; this sets it whatever the umask.
-    fs::set_permissions(config.path(), Permissions::from_mode(0o700))
-        .map_err(ClaudeLoginError::ConfigDirectory)?;
     let (cancel, mut interrupt) = io::pipe().map_err(ClaudeLoginError::Terminal)?;
-    let config_path = config.path().to_path_buf();
-    let mut session = offload(move || converse(&config_path, &cancel));
+    let path = token_file.to_path_buf();
+    let mut session = offload(move || store(&path, &cancel));
     let joined = tokio::select! {
         joined = &mut session => joined,
         signal = tokio::signal::ctrl_c() => {
@@ -127,10 +117,24 @@ pub(crate) async fn login(token_file: &Path) -> Result<ModelAuthStatus, ClaudeLo
             session.await
         }
     };
-    remove_config(config);
-    let token = joined.map_err(ClaudeLoginError::Session)??.token()?;
-    replace_private_file(token_file, token.expose().as_bytes()).map_err(ClaudeLoginError::Write)?;
+    joined.map_err(ClaudeLoginError::Session)??;
     Ok(ModelAuthStatus::claude(token_file))
+}
+
+fn store(token_file: &Path, cancel: &PipeReader) -> Result<(), ClaudeLoginError> {
+    check_directory(token_file)?;
+    let config = tempfile::Builder::new()
+        .prefix("dekopon-claude-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(ClaudeLoginError::ConfigDirectory)?;
+    // The umask trims the mode given at creation; this sets it whatever the umask.
+    fs::set_permissions(config.path(), Permissions::from_mode(0o700))
+        .map_err(ClaudeLoginError::ConfigDirectory)?;
+    let transcript = converse(config.path(), cancel);
+    remove_config(config);
+    let token = transcript?.token()?;
+    replace_private_file(token_file, token.expose().as_bytes()).map_err(ClaudeLoginError::Write)
 }
 
 // Checked before `claude` starts so the operator does not sign in for nothing.
@@ -254,13 +258,10 @@ fn converse(config: &Path, cancel: &PipeReader) -> Result<Transcript, ClaudeLogi
     let (controller, mut child) = start(config)?;
     let mut screen = Screen::new();
     match relay(&mut child, &controller, cancel, &mut screen) {
-        Ok(Ending::Exited(status)) => {
-            show(screen.finish())?;
-            Ok(Transcript {
-                status,
-                tokens: screen.tokens,
-            })
-        }
+        Ok(Ending::Exited(status)) => Ok(Transcript {
+            status,
+            tokens: screen.finish(),
+        }),
         Ok(Ending::Cancelled) => {
             stop(&mut child);
             Err(ClaudeLoginError::Interrupted)
@@ -433,174 +434,378 @@ impl Tokens {
     }
 }
 
+// The screen is read just before each control, escape or string the child sends takes effect,
+// so a word is seen before it can be erased, scrolled away or overwritten.
+struct Screen {
+    parser: vt100::Parser,
+    events: vte::Parser,
+    pending: Pending,
+    // Where the cursor stood when the text printed since the last look began.
+    mark: (u16, u16),
+    seen: Vec<Seen>,
+    addresses: Vec<String>,
+    tokens: Tokens,
+}
+
+#[derive(Default)]
+struct Pending {
+    dispatch: Option<Dispatch>,
+    printed: bool,
+}
+
 #[derive(Clone, Copy)]
-enum Reading {
-    Drawing,
-    Ended,
+enum Dispatch {
+    LineFeed,
+    Repeat,
+    Other,
 }
 
-// A word ends at a drawn blank, or at an undrawn cell where the next character may still land.
-#[derive(Clone, Copy)]
-enum WordEnd {
-    Drawn,
-    Open { row: u16, col: u16 },
-}
+impl vte::Perform for Pending {
+    fn print(&mut self, _: char) {
+        self.printed = true;
+    }
 
-struct Word {
-    text: String,
-    end: WordEnd,
-}
+    fn execute(&mut self, byte: u8) {
+        self.dispatch = Some(match byte {
+            b'\n' | 0x0b | 0x0c => Dispatch::LineFeed,
+            _ => Dispatch::Other,
+        });
+    }
 
-impl Word {
-    fn complete(&self, cursor: (u16, u16)) -> bool {
-        match self.end {
-            WordEnd::Drawn => true,
-            WordEnd::Open { row, col } => (row, col) != cursor,
-        }
+    fn hook(&mut self, _: &vte::Params, _: &[u8], _: bool, _: char) {
+        self.dispatch = Some(Dispatch::Other);
+    }
+
+    fn unhook(&mut self) {
+        self.dispatch = Some(Dispatch::Other);
+    }
+
+    fn osc_dispatch(&mut self, _: &[&[u8]], _: bool) {
+        self.dispatch = Some(Dispatch::Other);
+    }
+
+    fn csi_dispatch(&mut self, _: &vte::Params, _: &[u8], _: bool, action: char) {
+        self.dispatch = Some(match action {
+            'b' => Dispatch::Repeat,
+            _ => Dispatch::Other,
+        });
+    }
+
+    fn esc_dispatch(&mut self, _: &[u8], _: bool, _: u8) {
+        self.dispatch = Some(Dispatch::Other);
     }
 }
 
-// Words are read off the rendered screen, so escapes, styling and cursor moves count only for
-// what they draw; a word is complete once the screen shows it ended.
-struct Screen {
-    parser: vt100::Parser,
-    addresses: Vec<String>,
-    tokens: Tokens,
+// `ended`: the screen has shown this word, as it now reads, followed by a drawn cell or a line feed.
+struct Seen {
+    word: Word,
+    ended: bool,
+}
+
+struct Word {
+    start: (u16, u16),
+    end: (u16, u16),
+    text: String,
+}
+
+impl Word {
+    fn is_token(&self) -> bool {
+        self.text.contains(TOKEN_PREFIX)
+    }
+
+    fn is_watched(&self) -> bool {
+        self.is_token()
+            || ADDRESSES
+                .iter()
+                .any(|address| self.text.starts_with(address))
+    }
+
+    // The cursor is in the word or where its next character would land.
+    fn holds(&self, cursor: (u16, u16)) -> bool {
+        self.start <= cursor && cursor <= self.after()
+    }
+
+    fn after(&self) -> (u16, u16) {
+        (self.end.0, self.end.1 + 1)
+    }
 }
 
 impl Screen {
     fn new() -> Self {
         Self {
             parser: vt100::Parser::new(ROWS, COLUMNS, 0),
+            events: vte::Parser::new(),
+            pending: Pending::default(),
+            mark: (0, 0),
+            seen: Vec::new(),
             addresses: Vec::new(),
             tokens: Tokens::None,
         }
     }
 
-    // An escape can erase a line, clear the screen or leave the alternate one, and a line feed on
-    // the bottom row scrolls the top row away, so before each the lines the cursor left and is on
-    // are read.
+    // Returns the sign-in addresses this read settled: ended, not yet shown, and with the cursor
+    // gone from them, so one still being painted over blanks is not shown cut short.
     fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        let mut fresh = Vec::new();
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let at = rest
-                .iter()
-                .skip(1)
-                .position(|byte| matches!(byte, 0x1b | b'\n' | 0x0b | 0x0c))
-                .map_or(rest.len(), |at| at + 1);
-            let (drawn, next) = rest.split_at(at);
-            let left = self.cursor_row();
-            self.parser.process(drawn);
-            let on = self.cursor_row();
-            self.read_line(left, &mut fresh);
-            if on != left {
-                self.read_line(on, &mut fresh);
+        let mut from = 0;
+        for (at, byte) in bytes.iter().enumerate() {
+            self.events
+                .advance(&mut self.pending, std::slice::from_ref(byte));
+            let Some(dispatch) = self.pending.dispatch.take() else {
+                continue;
+            };
+            self.parser.process(bytes.get(from..at).unwrap_or_default());
+            self.look();
+            if let Dispatch::LineFeed = dispatch {
+                self.end_line();
             }
-            if next.first().is_some_and(|byte| *byte != 0x1b) && on + 1 >= ROWS.get() {
-                self.read_line(0, &mut fresh);
+            self.parser.process(std::slice::from_ref(byte));
+            from = at + 1;
+            match dispatch {
+                Dispatch::Repeat => self.pending.printed = true,
+                Dispatch::LineFeed | Dispatch::Other => {
+                    self.mark = self.parser.screen().cursor_position();
+                }
             }
-            rest = next;
         }
-        fresh
+        self.parser.process(bytes.get(from..).unwrap_or_default());
+        self.look();
+        self.settled()
     }
 
-    fn finish(&mut self) -> Vec<String> {
-        let mut fresh = Vec::new();
-        self.read(Reading::Ended, 0..ROWS.get(), &mut fresh);
-        fresh
-    }
-
-    fn cursor_row(&self) -> u16 {
-        self.parser.screen().cursor_position().0
-    }
-
-    fn read_line(&mut self, row: u16, fresh: &mut Vec<String>) {
+    fn finish(mut self) -> Tokens {
+        self.look();
         let screen = self.parser.screen();
-        let mut first = row;
-        while first > 0 && screen.row_wrapped(first - 1) {
-            first -= 1;
+        let found = (0..ROWS.get())
+            .filter(|row| *row == 0 || !screen.row_wrapped(row - 1))
+            .flat_map(|row| words_between(screen, (row, 0), (ROWS.get(), 0)))
+            .collect();
+        self.watch(found);
+        for mut seen in std::mem::take(&mut self.seen) {
+            if seen.word.is_token() {
+                seen.ended = seen.ended || followed(self.parser.screen(), &seen.word);
+                self.count(seen);
+            }
         }
-        let mut last = row;
-        while last + 1 < ROWS.get() && screen.row_wrapped(last) {
-            last += 1;
-        }
-        self.read(Reading::Drawing, first..last + 1, fresh);
+        self.tokens
     }
 
-    fn read(&mut self, reading: Reading, rows: Range<u16>, fresh: &mut Vec<String>) {
+    fn look(&mut self) {
         let screen = self.parser.screen();
         let cursor = screen.cursor_position();
-        for word in words(screen, rows) {
-            let complete = word.complete(cursor);
-            if word.text.contains(TOKEN_PREFIX) {
-                let candidate = match (complete, reading) {
-                    (true, Reading::Drawing | Reading::Ended) => candidate(word.text),
-                    (false, Reading::Ended) => Candidate::Unfinished,
-                    (false, Reading::Drawing) => continue,
-                };
-                let tokens = std::mem::take(&mut self.tokens);
-                self.tokens = tokens.add(candidate);
-                continue;
+        let printed = std::mem::take(&mut self.pending.printed).then_some(cursor);
+        let rechecked = std::mem::take(&mut self.seen)
+            .into_iter()
+            .map(|seen| recheck(screen, seen, printed))
+            .collect::<Vec<_>>();
+        let found = match printed {
+            Some(_) if self.mark <= cursor => words_between(screen, self.mark, cursor),
+            Some(_) => words_between(screen, (line_start(screen, cursor.0), 0), cursor),
+            None => Vec::new(),
+        };
+        for result in rechecked {
+            match result {
+                Ok(seen) => self.keep(seen),
+                Err(lost) if lost.ended && lost.word.is_token() => self.count(lost),
+                Err(_) => {}
             }
-            if !complete
-                || word.text.contains(SECRET_MARK)
-                || !word.text.bytes().all(|byte| byte.is_ascii_graphic())
-                || !ADDRESSES
-                    .iter()
-                    .any(|address| word.text.starts_with(address))
+        }
+        self.watch(found);
+        self.mark = cursor;
+    }
+
+    fn watch(&mut self, found: Vec<Word>) {
+        for word in found {
+            if word.is_watched() && !self.seen.iter().any(|seen| seen.word.start == word.start) {
+                let ended = followed(self.parser.screen(), &word);
+                self.seen.push(Seen { word, ended });
+            }
+        }
+    }
+
+    fn keep(&mut self, seen: Seen) {
+        match self
+            .seen
+            .iter_mut()
+            .find(|kept| kept.word.start == seen.word.start)
+        {
+            Some(kept) if kept.word.text == seen.word.text => kept.ended |= seen.ended,
+            Some(_) => {}
+            None => self.seen.push(seen),
+        }
+    }
+
+    // The child sent a line feed: every word ending on the cursor's row has seen its line end.
+    fn end_line(&mut self) {
+        let row = self.parser.screen().cursor_position().0;
+        for seen in &mut self.seen {
+            if seen.word.end.0 == row {
+                seen.ended = true;
+            }
+        }
+    }
+
+    fn count(&mut self, seen: Seen) {
+        let candidate = if seen.ended {
+            candidate(seen.word.text)
+        } else {
+            Candidate::Unfinished
+        };
+        let tokens = std::mem::take(&mut self.tokens);
+        self.tokens = tokens.add(candidate);
+    }
+
+    fn settled(&mut self) -> Vec<String> {
+        let cursor = self.parser.screen().cursor_position();
+        let mut fresh = Vec::new();
+        for seen in &self.seen {
+            let text = &seen.word.text;
+            if !seen.ended
+                || seen.word.is_token()
+                || seen.word.holds(cursor)
+                || text.contains(SECRET_MARK)
+                || !text.bytes().all(|byte| byte.is_ascii_graphic())
+                || self.addresses.len() >= MAX_ADDRESSES
+                || self.addresses.contains(text)
             {
                 continue;
             }
-            if self.addresses.len() < MAX_ADDRESSES && !self.addresses.contains(&word.text) {
-                self.addresses.push(word.text.clone());
-                fresh.push(word.text);
-            }
+            self.addresses.push(text.clone());
+            fresh.push(text.clone());
         }
+        fresh
     }
 }
 
-fn words(screen: &vt100::Screen, rows: Range<u16>) -> Vec<Word> {
-    let mut words = Vec::new();
+// The word still at its start, grown in place, or moved up a row by a scroll; else it is lost.
+// A word that grew is a new reading: what it was never counts, so a word painted over blanks,
+// or around a cursor trip elsewhere, counts once, whole. Text printed since the last look ends
+// where the cursor now is; ending past the word, it drew something after it.
+fn recheck(screen: &vt100::Screen, seen: Seen, printed: Option<(u16, u16)>) -> Result<Seen, Seen> {
+    let (row, col) = seen.word.start;
+    match word_at(screen, (row, col)) {
+        Some(word) if word.text == seen.word.text => Ok(Seen {
+            ended: seen.ended || printed.is_some_and(|cursor| cursor > word.after()),
+            word,
+        }),
+        Some(word) if word.text.starts_with(&seen.word.text) => Ok(Seen {
+            ended: followed(screen, &word),
+            word,
+        }),
+        Some(_) | None => match row
+            .checked_sub(1)
+            .and_then(|up| word_at(screen, (up, col)))
+            .filter(|word| word.text == seen.word.text)
+        {
+            Some(word) => Ok(Seen {
+                ended: seen.ended || followed(screen, &word),
+                word,
+            }),
+            None => Err(seen),
+        },
+    }
+}
+
+fn is_word_cell(cell: &vt100::Cell) -> bool {
+    cell.has_contents() && !cell.contents().chars().all(char::is_whitespace)
+}
+
+fn next_cell(
+    screen: &vt100::Screen,
+    (row, col): (u16, u16),
+    across_lines: bool,
+) -> Option<(u16, u16)> {
+    if col + 1 < COLUMNS.get() {
+        Some((row, col + 1))
+    } else if row + 1 < ROWS.get() && (across_lines || screen.row_wrapped(row)) {
+        Some((row + 1, 0))
+    } else {
+        None
+    }
+}
+
+fn previous_cell(screen: &vt100::Screen, (row, col): (u16, u16)) -> Option<(u16, u16)> {
+    match (row, col) {
+        (_, 1..) => Some((row, col.min(COLUMNS.get()) - 1)),
+        (1.., 0) if screen.row_wrapped(row - 1) => Some((row - 1, COLUMNS.get() - 1)),
+        _ => None,
+    }
+}
+
+// The cell before `at` when it belongs to the same word, a wide character's second half included.
+fn joins_previous(screen: &vt100::Screen, at: (u16, u16)) -> Option<(u16, u16)> {
+    let before = previous_cell(screen, at)?;
+    screen
+        .cell(before.0, before.1)
+        .filter(|cell| cell.is_wide_continuation() || is_word_cell(cell))
+        .map(|_| before)
+}
+
+fn line_start(screen: &vt100::Screen, mut row: u16) -> u16 {
+    while row > 0 && screen.row_wrapped(row - 1) {
+        row -= 1;
+    }
+    row
+}
+
+fn word_at(screen: &vt100::Screen, start: (u16, u16)) -> Option<Word> {
+    if !screen
+        .cell(start.0, start.1)
+        .is_some_and(|cell| !cell.is_wide_continuation() && is_word_cell(cell))
+        || joins_previous(screen, start).is_some()
+    {
+        return None;
+    }
     let mut text = String::new();
-    let mut end = |text: &mut String, end: WordEnd| {
-        if !text.is_empty() {
-            words.push(Word {
-                text: std::mem::take(text),
-                end,
-            });
-        }
-    };
-    let last = rows.end;
-    for row in rows {
-        for col in 0..COLUMNS.get() {
-            let Some(cell) = screen.cell(row, col) else {
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                continue;
+    let mut end = start;
+    let mut at = Some(start);
+    while let Some(position) = at {
+        match screen.cell(position.0, position.1) {
+            Some(cell) if cell.is_wide_continuation() => {}
+            Some(cell) if is_word_cell(cell) => {
+                text.push_str(cell.contents());
+                end = position;
             }
-            let contents = cell.contents();
-            if !contents.chars().all(char::is_whitespace) {
-                text.push_str(contents);
-            } else if cell.has_contents() {
-                end(&mut text, WordEnd::Drawn);
-            } else {
-                end(&mut text, WordEnd::Open { row, col });
-            }
+            Some(_) | None => break,
         }
-        if !screen.row_wrapped(row) {
-            end(
-                &mut text,
-                WordEnd::Open {
-                    row,
-                    col: COLUMNS.get(),
-                },
-            );
+        at = next_cell(screen, position, false);
+    }
+    Some(Word { start, end, text })
+}
+
+// The words on the line from the one `from` is in, up to the one `to` is in, across soft wraps.
+fn words_between(screen: &vt100::Screen, mut from: (u16, u16), to: (u16, u16)) -> Vec<Word> {
+    while let Some(before) = joins_previous(screen, from) {
+        from = before;
+    }
+    let mut words = Vec::new();
+    let mut at = Some(from);
+    while let Some(position) = at
+        && position <= to
+    {
+        match word_at(screen, position) {
+            Some(word) => {
+                at = next_cell(screen, word.end, false);
+                words.push(word);
+            }
+            None => at = next_cell(screen, position, false),
         }
     }
-    end(&mut text, WordEnd::Open { row: last, col: 0 });
     words
+}
+
+// Anything drawn after the word, a blank included, shows that it ended.
+fn followed(screen: &vt100::Screen, word: &Word) -> bool {
+    let mut at = next_cell(screen, word.end, true);
+    while let Some(position) = at {
+        if screen
+            .cell(position.0, position.1)
+            .is_some_and(|cell| cell.has_contents() && !cell.is_wide_continuation())
+        {
+            return true;
+        }
+        at = next_cell(screen, position, true);
+    }
+    false
 }
 
 fn candidate(word: String) -> Candidate {
@@ -621,21 +826,20 @@ mod tests {
     const TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
     const ADDRESS: &str = "https://claude.ai/oauth/authorize?code=true&state=made-up";
 
-    fn read(chunks: &[&[u8]]) -> (Screen, Vec<String>) {
+    fn read(chunks: &[&[u8]]) -> (Tokens, Vec<String>) {
         let mut screen = Screen::new();
         let mut shown = Vec::new();
         for chunk in chunks {
             shown.extend(screen.feed(chunk));
         }
-        shown.extend(screen.finish());
-        (screen, shown)
+        (screen.finish(), shown)
     }
 
     fn outcome(chunks: &[&[u8]]) -> Result<String, ClaudeLoginError> {
-        let (screen, _) = read(chunks);
+        let (tokens, _) = read(chunks);
         Transcript {
             status: ExitStatus::from_raw(0),
-            tokens: screen.tokens,
+            tokens,
         }
         .token()
         .map(dekopon_core::Redacted::into_inner)
@@ -669,9 +873,9 @@ mod tests {
     #[test]
     fn a_token_inside_an_address_hides_the_address_and_writes_nothing() {
         let output = format!("https://docs.example.test/help?t={TOKEN}\r\n{TOKEN}\r\n");
-        let (screen, shown) = read(&[output.as_bytes()]);
+        let (tokens, shown) = read(&[output.as_bytes()]);
         assert!(shown.is_empty(), "{shown:?}");
-        assert!(matches!(screen.tokens, Tokens::Malformed));
+        assert!(matches!(tokens, Tokens::Malformed));
     }
 
     #[test]
@@ -708,7 +912,18 @@ mod tests {
     #[test]
     fn a_token_that_runs_into_the_end_of_the_output_is_refused() {
         let styled = format!("token:\r\n\x1b[1m{TOKEN}\x1b[0m\x1b[?25h");
-        for output in [&TOKEN[..18], TOKEN, styled.as_str()] {
+        let cut = &TOKEN[..18];
+        let homed = format!("token:\r\n{cut}\x1b[H");
+        let backed = format!("token:\r\n{cut}\x1b[1D");
+        let returned = format!("token:\r\n{cut}\r");
+        for output in [
+            cut,
+            TOKEN,
+            styled.as_str(),
+            homed.as_str(),
+            backed.as_str(),
+            returned.as_str(),
+        ] {
             assert!(
                 matches!(
                     outcome(&[output.as_bytes()]),
@@ -742,11 +957,66 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_move_ends_a_word() {
-        let output = format!("{TOKEN}\x1b[1C{ADDRESS}\x1b[2;1H");
-        let (screen, shown) = read(&[output.as_bytes()]);
+    fn a_later_drawn_cell_ends_a_word_wherever_the_cursor_is_left() {
+        let output = format!("{TOKEN}\x1b[1C{ADDRESS}\x1b[3C.\x1b[2;1H");
+        let (tokens, shown) = read(&[output.as_bytes()]);
         assert_eq!(shown, [ADDRESS]);
-        assert!(matches!(screen.tokens, Tokens::One(_)));
+        assert!(matches!(tokens, Tokens::One(_)));
+        let parked = format!("{TOKEN}\x1b[3CStore\x1b[{}G", TOKEN.len() + 1);
+        assert_eq!(outcome(&[parked.as_bytes()]).unwrap(), TOKEN);
+    }
+
+    #[test]
+    fn a_word_painted_over_blanks_counts_and_shows_once_whole() {
+        let (first, second) = TOKEN.split_at(18);
+        let (start, rest) = ADDRESS.split_at(40);
+        let blanks = format!("{}\r", " ".repeat(80));
+        let (tokens, shown) = read(&[
+            blanks.as_bytes(),
+            start.as_bytes(),
+            b"\x1b[31m",
+            rest.as_bytes(),
+            b"\r\n",
+            blanks.as_bytes(),
+            first.as_bytes(),
+            b"\x1b[31m",
+            second.as_bytes(),
+            b"\x1b[0m\r\n",
+        ]);
+        assert_eq!(shown, [ADDRESS]);
+        assert!(
+            matches!(&tokens, Tokens::One(token) if token.expose() == TOKEN),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn a_word_finished_after_a_trip_to_the_top_counts_and_shows_once_whole() {
+        let (first, second) = TOKEN.split_at(18);
+        let (start, rest) = ADDRESS.split_at(40);
+        let trip: &[u8] = b"\x1b7\x1b[H\x1b[1m*\x1b[0m\x1b8";
+        let (tokens, shown) = read(&[
+            b"Sign in: ",
+            start.as_bytes(),
+            trip,
+            rest.as_bytes(),
+            b"\r\ntoken: ",
+            first.as_bytes(),
+            trip,
+            second.as_bytes(),
+            b"\r\n",
+        ]);
+        assert_eq!(shown, [ADDRESS]);
+        assert!(
+            matches!(&tokens, Tokens::One(token) if token.expose() == TOKEN),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn a_token_on_the_bottom_row_survives_the_scroll_its_line_feed_makes() {
+        let output = format!("{}{TOKEN}\r\n", "line\r\n".repeat(47));
+        assert_eq!(outcome(&[output.as_bytes()]).unwrap(), TOKEN);
     }
 
     #[test]

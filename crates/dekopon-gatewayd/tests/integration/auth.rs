@@ -392,7 +392,12 @@ ls -ld "$CLAUDE_CONFIG_DIR" | cut -c1-10 > "$RECORD/config-mode"
 printf '%s' "$$" > "$RECORD/pid"
 if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then echo yes > "$RECORD/terminal"; fi
 echo "Welcome to the stand-in"
-printf 'Sign in: \033]8;;%s\007\033[2m%s\033[0m\n' "$ADDRESS" "$ADDRESS"
+start=$(printf '%.40s' "$ADDRESS")
+case "$MODE" in
+  prepainted) printf '%100s\rSign in: %s' '' "$start"; sleep 0.2; printf '\033[2m%s\033[0m\n' "${ADDRESS#"$start"}" ;;
+  saved) printf 'Sign in: %s\0337\033[H*\0338' "$start"; sleep 0.2; printf '%s\n' "${ADDRESS#"$start"}" ;;
+  *) printf 'Sign in: \033]8;;%s\007\033[2m%s\033[0m\n' "$ADDRESS" "$ADDRESS" ;;
+esac
 printf 'Paste code here if prompted > '
 IFS= read -r code
 printf '%s' "$code" > "$RECORD/code"
@@ -402,6 +407,10 @@ case "$MODE" in
   two) echo "$TOKEN"; echo "${TOKEN}2" ;;
   last) printf '%s' "$TOKEN"; exit 0 ;;
   partial) printf '%.18s' "$TOKEN"; exit 0 ;;
+  homed) printf '%.18s\033[H' "$TOKEN"; exit 0 ;;
+  backed) printf '%.18s\033[1D' "$TOKEN"; exit 0 ;;
+  prepainted) printf '%100s\r\033[1m%.18s' '' "$TOKEN"; sleep 0.2; printf '\033[31m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
+  saved) printf '%.18s\0337\033[H*\0338' "$TOKEN"; sleep 0.2; printf '%s\n' "${TOKEN#??????????????????}" ;;
   styled) printf '%.18s\033[1m%s\033[0m\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
   drawn) printf '\033[2CYour\033[1COAuth\033[1Ctoken:\033[1C\033[1m%.18s\033[?25l\033(B\033[38;5;246m%s\033[0m\033[?25h\033[1C(valid\033[1Cfor\033[1Ca\033[1Cyear)\n' "$TOKEN" "${TOKEN#??????????????????}" ;;
   tty) printf '%s\n' "$MARKER" > /dev/tty && echo yes > "$RECORD/tty"; echo "$TOKEN" ;;
@@ -526,6 +535,11 @@ fn assert_written(stand_in: &StandIn, output: &Output, context: &str) {
     assert_eq!(mode & 0o777, 0o600, "{context}");
     let shown = shown(output);
     assert!(shown.contains(STAND_IN_ADDRESS), "{context}: {shown}");
+    assert_eq!(
+        shown.matches("Sign in to Claude at").count(),
+        1,
+        "{context}: {shown}"
+    );
     assert!(shown.contains(CODE_PROMPT), "{context}: {shown}");
     assert!(
         shown.contains(&token_file.display().to_string()),
@@ -553,9 +567,7 @@ fn assert_written(stand_in: &StandIn, output: &Output, context: &str) {
 
 #[test]
 fn claude_login_writes_the_token_privately_and_shows_only_the_address() {
-    // `styled` recolours the token mid-word; `drawn` also splits it with a cursor-hide and a
-    // charset switch and draws the spaces around it as cursor moves.
-    for mode in ["ok", "styled", "drawn"] {
+    for mode in ["ok", "styled", "drawn", "prepainted", "saved"] {
         let stand_in = StandIn::new();
 
         let output = stand_in.login(mode);
@@ -589,6 +601,8 @@ fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
         ("two", "more than one token"),
         ("last", "runs into the end of its output"),
         ("partial", "runs into the end of its output"),
+        ("homed", "runs into the end of its output"),
+        ("backed", "runs into the end of its output"),
         ("glued", "not one printable ASCII word"),
         ("help", "not one printable ASCII word"),
     ] {
