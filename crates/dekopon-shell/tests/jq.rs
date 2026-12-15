@@ -688,3 +688,142 @@ fn a_jq_worker_starts_with_an_empty_environment() {
         .expect("a running jq worker was found");
     assert_eq!(environ, format!("{JQ_WORKER_MARKER}=1\0").into_bytes());
 }
+
+#[test]
+fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
+    enum Shows {
+        Exactly(&'static str),
+        Saying(&'static str),
+    }
+    use Shows::{Exactly, Saying};
+    worker();
+    let run =
+        |script: &str| Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
+    let help = run("jq --help");
+    assert_eq!(help.exit_code.get(), 0, "{help:?}");
+    let help = help.output;
+    let cases = [
+        (
+            "one line, with or without -c",
+            "echo '{\"a\": [1, 2]}' | jq .",
+            0,
+            Exactly("{\"a\":[1,2]}"),
+        ),
+        (
+            "object keys come out sorted",
+            "echo '{\"b\": 1, \"a\": 2}' | jq .",
+            0,
+            Exactly("{\"a\":2,\"b\":1}"),
+        ),
+        (
+            "100000000000000000000 prints 1e+20",
+            "jq -n 100000000000000000000",
+            0,
+            Exactly("1e+20"),
+        ),
+        (
+            "debug and stderr print nothing extra",
+            "jq -n '1 | debug | stderr'",
+            0,
+            Exactly("1"),
+        ),
+        (
+            "a failing filter exits 1, not 5",
+            "jq -n 'error(\"x\")'",
+            1,
+            Saying("jq: \"x\""),
+        ),
+        (
+            "a file name is refused",
+            "echo 1 | jq . input.json",
+            2,
+            Saying("unexpected argument \"input.json\""),
+        ),
+        (
+            "--argjson",
+            "jq -n --argjson s 1 '$s'",
+            2,
+            Saying("not yet supported: --argjson"),
+        ),
+        ("-e", "jq -e -n 1", 2, Saying("not yet supported: -e")),
+        ("-j", "jq -j -n 1", 2, Saying("not yet supported: -j")),
+        ("-R", "echo a | jq -R .", 2, Saying("not yet supported: -R")),
+        ("-S", "jq -S -n 1", 2, Saying("not yet supported: -S")),
+        (
+            "input ",
+            "jq -n input",
+            1,
+            Saying("undefined filter \"input\""),
+        ),
+        (
+            "inputs",
+            "jq -n '[inputs]'",
+            1,
+            Saying("undefined filter \"inputs\""),
+        ),
+        ("now", "jq -n now", 1, Saying("undefined filter \"now\"")),
+        ("env", "jq -n env", 1, Saying("undefined filter \"env\"")),
+        (
+            "$ENV",
+            "jq -n '$ENV'",
+            1,
+            Saying("undefined variable \"$ENV\""),
+        ),
+        (
+            "@csv",
+            "jq -n '[1] | @csv'",
+            1,
+            Saying("undefined filter \"@csv\""),
+        ),
+        (
+            "@tsv",
+            "jq -n '[1] | @tsv'",
+            1,
+            Saying("undefined filter \"@tsv\""),
+        ),
+        (
+            "IN ",
+            "jq -n '1 | IN(1)'",
+            1,
+            Saying("undefined filter \"IN\""),
+        ),
+        (
+            "INDEX",
+            "jq -n 'INDEX(.)'",
+            1,
+            Saying("undefined filter \"INDEX\""),
+        ),
+        (
+            "tostream",
+            "jq -n '[1] | tostream'",
+            1,
+            Saying("undefined filter \"tostream\""),
+        ),
+        (
+            "regex look-around",
+            "jq -n '\"ab\" | test(\"a(?=b)\")'",
+            1,
+            Saying("look-around is not supported"),
+        ),
+    ];
+    for (claim, script, code, shows) in cases {
+        assert!(
+            help.contains(claim),
+            "jq --help no longer says {claim:?}: {help}"
+        );
+        let outcome = run(script);
+        let shown = match shows {
+            Exactly(output) => outcome.output == output,
+            Saying(text) => outcome.output.contains(text),
+        };
+        assert!(
+            outcome.exit_code.get() == code && shown,
+            "{script} no longer matches the help's {claim:?}; change the help: {outcome:?}"
+        );
+    }
+    let refused = run("jq --argjson s 1 .");
+    assert_eq!(
+        refused.output,
+        "jq: option not yet supported: --argjson (supported: -r -c -n -s --arg NAME VALUE)"
+    );
+}

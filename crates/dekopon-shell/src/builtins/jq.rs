@@ -23,7 +23,26 @@ use crate::{
 
 const HOST_REACHING_FILTERS: &[&str] = &["env", "now"];
 
-pub(crate) const HELP: &str = "-r -c -n -s --arg NAME VALUE";
+macro_rules! flags {
+    () => {
+        "-r -c -n -s --arg NAME VALUE"
+    };
+}
+
+/// Named in a refused flag's message, which stays one line.
+const FLAGS: &str = flags!();
+
+/// What `jq --help` prints after `jq: `. `tests/jq.rs` runs an example of each line.
+pub(crate) const HELP: &str = concat!(
+    flags!(),
+    " (long forms: --raw-output --compact-output --null-input --slurp)\n",
+    "Input comes from the pipe; a file name is refused.\n",
+    "Unlike jq: each result is one line, with or without -c; object keys come out sorted; ",
+    "integers past 64 bits lose precision (100000000000000000000 prints 1e+20); ",
+    "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
+    "Refused: every other flag (--argjson -e -j -R -S ...); ",
+    "input inputs now env $ENV @csv @tsv IN INDEX tostream; regex look-around."
+);
 
 pub(crate) fn valid_name(name: &str) -> bool {
     let mut chars = name.bytes();
@@ -80,7 +99,7 @@ pub(crate) fn options(arguments: &[String]) -> Result<Options, CommandFailure> {
             .arg(Arg::new("filter").required(true)),
         arguments,
         "jq",
-        HELP,
+        FLAGS,
     )?;
     let mut bindings: Vec<(String, String)> = Vec::new();
     if let Some(values) = matches.get_many::<String>("arg") {
