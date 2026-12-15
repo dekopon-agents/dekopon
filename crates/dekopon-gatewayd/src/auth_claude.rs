@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, Permissions},
     io::{self, PipeReader, Write as _},
     num::NonZeroU16,
@@ -428,6 +429,14 @@ impl Tokens {
 struct Screen {
     parser: vt100::Parser,
     shown: Option<String>,
+    // Token-like words the child followed with a printed space or a line break, by text. A later
+    // frame that cuts, erases or rewrites such a word leaves a text that is not in here.
+    ended: HashSet<String>,
+}
+
+enum Break {
+    Space,
+    Line,
 }
 
 impl Screen {
@@ -435,11 +444,14 @@ impl Screen {
         Self {
             parser: vt100::Parser::new(ROWS, COLUMNS, SCROLLBACK),
             shown: None,
+            ended: HashSet::new(),
         }
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Option<String> {
-        self.parser.process(bytes);
+        for piece in bytes.split_inclusive(|byte| matches!(byte, b' ' | b'\n')) {
+            self.draw(piece);
+        }
         let screen = self.parser.screen();
         let rows = (0..ROWS.get()).map(|row| read_row(screen, row)).collect();
         let page = Page::new(rows, 0, screen.cursor_position());
@@ -460,16 +472,58 @@ impl Screen {
         }
     }
 
+    // Draws a piece holding at most one space or line feed, at its end, and notes what that ends.
+    fn draw(&mut self, piece: &[u8]) {
+        let Some((&last, rest)) = piece.split_last() else {
+            return;
+        };
+        self.parser.process(rest);
+        let (row, col) = self.parser.screen().cursor_position();
+        if last == b'\n' {
+            self.note(row, col, &Break::Line);
+        }
+        self.parser.process(&[last]);
+        let screen = self.parser.screen();
+        // A space inside an escape sequence draws nothing and leaves the cursor where it was.
+        let printed = last == b' ' && screen.cursor_position() == (row, col.saturating_add(1));
+        let after_text = col
+            .checked_sub(1)
+            .and_then(|left| screen.cell(row, left))
+            .is_none_or(|cell| !cell.contents().trim().is_empty());
+        if printed && after_text {
+            self.note(row, col, &Break::Space);
+        }
+    }
+
+    // A line break ends every word on the cursor's line; a space ends the word right before it.
+    fn note(&mut self, row: u16, col: u16, end: &Break) {
+        let line = line_at(self.parser.screen(), row, col);
+        self.ended.extend(
+            line.words()
+                .into_iter()
+                .filter(|word| match end {
+                    Break::Line => true,
+                    Break::Space => (word.line, word.end) == line.cursor,
+                })
+                .map(|word| word.text)
+                .filter(|text| text.contains(TOKEN_PREFIX)),
+        );
+    }
+
     fn tokens(mut self) -> Tokens {
         let page = self.history();
         page.words()
             .into_iter()
             .filter(|word| word.text.contains(TOKEN_PREFIX))
             .fold(Tokens::None, |tokens, word| {
-                let candidate = if page.ended(&word) {
-                    candidate(word.text)
-                } else {
-                    Candidate::Unfinished
+                let candidate = match candidate(word.text) {
+                    Candidate::Token(token) if !self.ended.contains(token.expose()) => {
+                        Candidate::Unfinished
+                    }
+                    Candidate::Token(token) => Candidate::Token(token),
+                    Candidate::Oversized => Candidate::Oversized,
+                    Candidate::Malformed => Candidate::Malformed,
+                    Candidate::Unfinished => Candidate::Unfinished,
                 };
                 tokens.add(candidate)
             })
@@ -493,9 +547,7 @@ impl Screen {
 }
 
 enum Slot {
-    // Never drawn, or erased.
-    Unused,
-    // A space or other blank the child drew.
+    // Never drawn, erased, or a drawn space.
     Blank,
     Text(String),
     // The second half of a wide character.
@@ -507,14 +559,32 @@ struct Row {
     wrapped: bool,
 }
 
+// The line holding the screen's `row`, joined across soft wraps, with (`row`, `col`) its cursor.
+fn line_at(screen: &vt100::Screen, row: u16, col: u16) -> Page {
+    let mut first = row;
+    while let Some(above) = first.checked_sub(1)
+        && screen.row_wrapped(above)
+    {
+        first = above;
+    }
+    let mut last = row;
+    while screen.row_wrapped(last)
+        && let Some(below) = last.checked_add(1)
+        && below < ROWS.get()
+    {
+        last = below;
+    }
+    let rows = (first..=last).map(|at| read_row(screen, at)).collect();
+    Page::new(rows, 0, (row.saturating_sub(first), col))
+}
+
 fn read_row(screen: &vt100::Screen, row: u16) -> Row {
     let slots = (0..COLUMNS.get())
         .map(|col| match screen.cell(row, col) {
             Some(cell) if cell.is_wide_continuation() => Slot::Tail,
-            Some(cell) if !cell.has_contents() => Slot::Unused,
             Some(cell) if cell.contents().chars().all(char::is_whitespace) => Slot::Blank,
             Some(cell) => Slot::Text(cell.contents().to_owned()),
-            None => Slot::Unused,
+            None => Slot::Blank,
         })
         .collect();
     Row {
@@ -527,7 +597,6 @@ fn read_row(screen: &vt100::Screen, row: u16) -> Row {
 struct Page {
     lines: Vec<Vec<Slot>>,
     cursor: (usize, usize),
-    last_drawn: Option<(usize, usize)>,
 }
 
 struct Word {
@@ -562,16 +631,7 @@ impl Page {
             }
             open = row.wrapped;
         }
-        let last_drawn = lines.iter().enumerate().rev().find_map(|(index, line)| {
-            line.iter()
-                .rposition(|slot| !matches!(slot, Slot::Unused))
-                .map(|at| (index, at))
-        });
-        Self {
-            lines,
-            cursor,
-            last_drawn,
-        }
+        Self { lines, cursor }
     }
 
     fn words(&self) -> Vec<Word> {
@@ -593,7 +653,7 @@ impl Page {
                             text: text.clone(),
                         });
                     }
-                    (Slot::Unused | Slot::Blank | Slot::Tail, _) => words.extend(open.take()),
+                    (Slot::Blank | Slot::Tail, _) => words.extend(open.take()),
                 }
             }
             words.extend(open);
@@ -603,15 +663,6 @@ impl Page {
 
     fn holds_cursor(&self, word: &Word) -> bool {
         (word.line, word.start) < self.cursor && self.cursor <= (word.line, word.end)
-    }
-
-    // Ended only if the output went on past the word: something drawn at or after the slot behind
-    // it, or the cursor further on. Undrawn cells prove nothing, and a word the cursor stands in or
-    // just after runs into the end of the output, whatever an earlier frame left behind it.
-    fn ended(&self, word: &Word) -> bool {
-        let next = (word.line, word.end);
-        !self.holds_cursor(word)
-            && (self.cursor > next || self.last_drawn.is_some_and(|last| last >= next))
     }
 
     fn is_address(&self, word: &Word) -> bool {
@@ -724,6 +775,10 @@ mod tests {
         let repainted = format!("old frame\r\nmore\r\n\x1b[H\x1b[2Jtoken:\r\n{TOKEN}\r\n");
         let redrawn = format!("\r\x1b[2K{TOKEN}\x1b[39m\r\n");
         let blanks = format!("{}\r", " ".repeat(80));
+        let homed = format!("{TOKEN}\r\n\x1b[H");
+        let spaced = format!("token:\x1b[1C{TOKEN}\x1b[1C(valid\r\n");
+        // The final frame redraws a word an earlier one ended, unchanged.
+        let again = format!("{TOKEN}\r\n\x1b[H{TOKEN}");
         for chunks in [
             &[styled.as_bytes()][..],
             &[
@@ -747,6 +802,9 @@ mod tests {
             ],
             &[TOKEN.as_bytes(), b" \r"],
             &[TOKEN.as_bytes(), b"\r\n"],
+            &[homed.as_bytes()],
+            &[spaced.as_bytes()],
+            &[again.as_bytes()],
         ] {
             assert_eq!(outcome(chunks).unwrap(), TOKEN, "{chunks:?}");
         }
@@ -761,8 +819,10 @@ mod tests {
         let returned = format!("token:\r\n{cut}\r");
         // An earlier frame's blanks and footer are still on the screen.
         let over_blanks = format!("{}\r{cut}", " ".repeat(80));
-        let over_footer = format!("Loading...\r\nfooter\r\n\x1b[2A\r\x1b[2K{cut}");
-        let redrawn = format!("{TOKEN}\r\n{TOKEN}");
+        let over_loading = format!("Loading...{}\r{cut}\r", " ".repeat(70));
+        let over_footer = format!("Loading...\r\nfooter\r\n\x1b[2A\r\x1b[2K{cut}\r");
+        let erased = format!("{TOKEN}\r\n\x1b[H\x1b[2J{cut}\r");
+        let titled = format!("{}\r{cut}\x1b]0;a title\x07\r", " ".repeat(80));
         for output in [
             cut,
             TOKEN,
@@ -771,8 +831,10 @@ mod tests {
             backed.as_str(),
             returned.as_str(),
             over_blanks.as_str(),
+            over_loading.as_str(),
             over_footer.as_str(),
-            redrawn.as_str(),
+            erased.as_str(),
+            titled.as_str(),
         ] {
             assert!(
                 matches!(

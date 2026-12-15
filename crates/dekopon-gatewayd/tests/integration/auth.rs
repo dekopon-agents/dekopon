@@ -408,6 +408,10 @@ case "$MODE" in
   partial) printf '%.18s' "$TOKEN"; exit 0 ;;
   homed) printf '%.18s\033[H' "$TOKEN"; exit 0 ;;
   backed) printf '%.18s\033[1D' "$TOKEN"; exit 0 ;;
+  stale) printf 'Loading...%70s\r%.18s\r' '' "$TOKEN"; exit 0 ;;
+  footer) printf 'Loading...\nfooter\n\033[2A\r\033[2K%.18s\r' "$TOKEN"; exit 0 ;;
+  rehomed) printf '%s\n\033[H' "$TOKEN"; exit 0 ;;
+  spaced) printf 'token:\033[1C%s\033[1C(valid)\n' "$TOKEN" ;;
   prepainted) printf '%100s\r\033[1m%.18s' '' "$TOKEN"; sleep 0.2; printf '\033[31m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
   split) printf '%.18s' "$TOKEN"; sleep 0.2; printf '\033[1m%s\033[0m\n' "${TOKEN#??????????????????}" ;;
   loading) for i in 1 2 3; do printf 'Loading...'; sleep 0.1; printf '\r\033[2K'; done; printf '%s\n' "$TOKEN" ;;
@@ -465,6 +469,48 @@ impl StandIn {
             .write_all(b"made-up-code\n")
             .expect("type the code");
         child.wait_with_output().expect("CLI process finishes")
+    }
+
+    // Types the code only after the address is on the operator's screen, as an operator must.
+    fn login_once_shown(&self, mode: &str) -> Output {
+        use std::io::{Read as _, Write as _};
+        let mut child = self.start(mode);
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let mut seen = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while !String::from_utf8_lossy(&seen).contains(STAND_IN_ADDRESS) {
+            let mut fds = [rustix::event::PollFd::new(
+                &stderr,
+                rustix::event::PollFlags::IN,
+            )];
+            let timeout = rustix::event::Timespec {
+                tv_sec: 30,
+                tv_nsec: 0,
+            };
+            let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll stderr");
+            let read = match ready {
+                0 => 0,
+                _ => stderr.read(&mut buffer).expect("read stderr"),
+            };
+            if read == 0 {
+                child.kill().expect("stop the CLI");
+                panic!(
+                    "{mode}: address not shown before the code: {}",
+                    String::from_utf8_lossy(&seen)
+                );
+            }
+            seen.extend_from_slice(&buffer[..read]);
+        }
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(b"made-up-code\n")
+            .expect("type the code");
+        let mut output = child.wait_with_output().expect("CLI process finishes");
+        stderr.read_to_end(&mut seen).expect("read stderr");
+        output.stderr = seen;
+        output
     }
 
     fn command(&self, mode: &str, token_file: &std::path::Path) -> Command {
@@ -566,10 +612,18 @@ fn assert_written(stand_in: &StandIn, output: &Output, context: &str) {
 
 #[test]
 fn claude_login_writes_the_token_privately_and_shows_only_the_address() {
-    for mode in ["ok", "split", "loading", "repaint", "prepainted"] {
+    for mode in [
+        "ok",
+        "split",
+        "loading",
+        "repaint",
+        "prepainted",
+        "rehomed",
+        "spaced",
+    ] {
         let stand_in = StandIn::new();
 
-        let output = stand_in.login(mode);
+        let output = stand_in.login_once_shown(mode);
 
         assert_written(&stand_in, &output, mode);
         assert!(!shown(&output).contains("left files"), "{}", shown(&output));
@@ -602,6 +656,8 @@ fn claude_login_leaves_an_existing_file_alone_when_it_cannot_find_one_token() {
         ("partial", "runs into the end of its output"),
         ("homed", "runs into the end of its output"),
         ("backed", "runs into the end of its output"),
+        ("stale", "runs into the end of its output"),
+        ("footer", "runs into the end of its output"),
         ("glued", "not one printable ASCII word"),
         ("help", "not one printable ASCII word"),
     ] {
