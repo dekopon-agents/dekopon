@@ -62,11 +62,10 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             wake,
             result: wake::TickResult::Panicked,
         }) => {
-            tracing::error!(
-                event = "gateway_wake_task_failed",
-                wake.id = %wake,
-                failure = "panicked",
-                "gateway.wake.task.failed"
+            dekopon_core::error_event!(
+                event: "gateway_wake_task_failed",
+                class: "panicked",
+                wake.id = %wake
             );
             None
         }
@@ -75,10 +74,9 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             ..
         }) => None,
         Err(error) => {
-            tracing::error!(
-                event = "gateway_wake_task_failed",
-                failure = dekopon_core::TaskOutcome::from_join_error(error).category(),
-                "gateway.wake.task.failed"
+            dekopon_core::error_event!(
+                event: "gateway_wake_task_failed",
+                class: dekopon_core::TaskOutcome::from_join_error(error).category()
             );
             None
         }
@@ -575,7 +573,7 @@ impl Gateway {
             && let Ok(Err(crate::store::StoreFailed)) =
                 offload(move || store.first_served(SystemTime::now())).await
         {
-            tracing::error!(event = "gateway_store_failed", "gateway.store.failed");
+            dekopon_core::error_event!(event: "gateway_store_failed", class: "first-served");
         }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {
@@ -638,15 +636,18 @@ impl Gateway {
                             }
                         }
                         Ok(Err(crate::store::StoreFailed)) => {
-                            tracing::error!(event = "gateway_wake_store_failed", wakes = "stopped", "gateway.wake.store.failed");
+                            dekopon_core::error_event!(
+                                event: "gateway_wake_store_failed",
+                                class: "store-failed",
+                                wakes = "stopped"
+                            );
                             wakes = None;
                         }
                         Err(error) => {
-                            tracing::error!(
-                                event = "gateway_wake_store_failed",
-                                failure = dekopon_core::TaskOutcome::from(error).category(),
-                                wakes = "stopped",
-                                "gateway.wake.store.failed"
+                            dekopon_core::error_event!(
+                                event: "gateway_wake_store_failed",
+                                class: dekopon_core::TaskOutcome::from(error).category(),
+                                wakes = "stopped"
                             );
                             wakes = None;
                         }
@@ -807,9 +808,9 @@ impl Gateway {
         .await
         .is_err()
         {
-            tracing::warn!(
-                event = "gateway_sessions_abandoned",
-                "gateway.sessions.abandoned"
+            dekopon_core::warn_event!(
+                event: "gateway_sessions_abandoned",
+                class: "shutdown-timeout"
             );
             sessions.abort_all();
             controls.abort_all();
@@ -836,10 +837,7 @@ impl Gateway {
             .await
             .is_err()
         {
-            tracing::warn!(
-                event = "gateway_left_work_cancel_abandoned",
-                "gateway.left_work.cancel.abandoned"
-            );
+            dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
         }
         outcome
     }
@@ -1145,11 +1143,7 @@ impl Gateway {
                 .instrument(tracing::Span::current()),
             );
         } else {
-            tracing::warn!(
-                event = "slack_question_edit_failed",
-                category = "busy",
-                "slack.question.edit.failed"
-            );
+            dekopon_core::warn_event!(event: "slack_question_edit_failed", class: "busy");
         }
         true
     }
@@ -1408,12 +1402,18 @@ impl Gateway {
                 let delivery = match delivery {
                     Ok(Ok(delivery)) => delivery,
                     Ok(Err(crate::store::StoreFailed)) => {
-                        tracing::error!(event = "gateway_wake_store_failed", "gateway.wake.store.failed");
+                        dekopon_core::error_event!(
+                            event: "gateway_wake_store_failed",
+                            class: "store-failed"
+                        );
                         ticket.answer(transport::github::Acked::Busy);
                         return;
                     }
                     Err(error) => {
-                        tracing::error!(event = "gateway_wake_store_failed", failure = dekopon_core::TaskOutcome::from(error).category(), "gateway.wake.store.failed");
+                        dekopon_core::error_event!(
+                            event: "gateway_wake_store_failed",
+                            class: dekopon_core::TaskOutcome::from(error).category()
+                        );
                         ticket.answer(transport::github::Acked::Busy);
                         return;
                     }
@@ -1490,13 +1490,9 @@ impl Gateway {
             return;
         };
         let Some(driver) = self.drivers.get(&message.transport).cloned() else {
-            message.receive_span.in_scope(|| {
-                tracing::error!(
-                    event = "gateway_message_ignored",
-                    reason = "no-driver",
-                    "gateway.message.ignored"
-                )
-            });
+            message.receive_span.in_scope(
+                || dekopon_core::error_event!(event: "gateway_message_ignored", class: "no-driver"),
+            );
             collection::disposition(&message.receive_span, "no-driver");
             return;
         };
@@ -1537,10 +1533,11 @@ impl Gateway {
             return;
         }
         receipt.in_scope(|| {
-            tracing::warn!(
-            event = "gateway_wake_orphaned",
-            wake.id = %id,
-            "gateway.wake.orphaned")
+            dekopon_core::warn_event!(
+                event: "gateway_wake_orphaned",
+                class: "not-answering",
+                wake.id = %id
+            )
         });
         sessions.spawn(
             async move {
@@ -1609,7 +1606,7 @@ fn persist_follow_leave(
         .await
         {
             Ok(Ok(())) => {}
-            _ => tracing::warn!(
+            _ => dekopon_core::warn_event!(
                 audit.event = "gateway.follow",
                 operation = "refused",
                 route,
@@ -1820,15 +1817,15 @@ impl ReloadState {
                     .take(MAX_RENDERED_PROBLEMS)
                     .map(|(category, _)| *category)
                     .collect::<Vec<_>>();
-                tracing::warn!(
-                    event = "gateway_reload_refused",
+                dekopon_core::warn_event!(
+                    event: "gateway_reload_refused",
+                    class: "invalid-candidate",
                     applied = false,
                     active_generation.digest = %self.gateway_digest,
                     rejected_generation.digest = %report.raw.digest(),
                     problems = entries.len(),
                     categories = %categories.join(","),
-                    error = %error,
-                    "gateway.reload.refused"
+                    error = %error
                 );
             }
             return;
@@ -1844,10 +1841,10 @@ impl ReloadState {
                 return;
             }
             match unsettled {
-                Unsettled::Monitor(cause) => tracing::warn!(
-                    event = "gateway_reload_monitor_failed",
-                    cause = %cause,
-                    "gateway.reload.monitor.failed"
+                Unsettled::Monitor(cause) => dekopon_core::warn_event!(
+                    event: "gateway_reload_monitor_failed",
+                    class: "broker-monitor",
+                    cause = %cause
                 ),
                 Unsettled::Refused {
                     reason,
@@ -1855,27 +1852,25 @@ impl ReloadState {
                     observation,
                 } => {
                     self.rejected = Some(raw);
-                    tracing::warn!(
-                        event = "gateway_reload_refused",
+                    dekopon_core::warn_event!(
+                        event: "gateway_reload_refused",
+                        class: reason,
                         applied = false,
                         active_generation.digest = %self.gateway_digest,
                         rejected_generation.digest = %raw.digest(),
-                        reason,
                         cause = %cause,
-                        observation = observation.as_ref().map(tracing::field::display),
-                        "gateway.reload.refused"
+                        observation = observation.as_ref().map(tracing::field::display)
                     );
                 }
                 Unsettled::Proxy(error) => {
                     self.rejected = Some(raw);
-                    tracing::warn!(
-                        event = "gateway_reload_refused",
+                    dekopon_core::warn_event!(
+                        event: "gateway_reload_refused",
+                        class: "proxy-model",
                         applied = false,
                         active_generation.digest = %self.gateway_digest,
                         rejected_generation.digest = %raw.digest(),
-                        reason = "proxy-model",
-                        error = %reload_problem(&GatewaydError::Proxy(error)),
-                        "gateway.reload.refused"
+                        error = %reload_problem(&GatewaydError::Proxy(error))
                     );
                 }
             }
@@ -2085,7 +2080,12 @@ mod snapshot_tests {
             assert_eq!(entries[0].0, "configuration");
             let expected = format!("{}: proxy TLS files are unusable", path.display());
             assert_eq!(entries[0].1, expected);
-            tracing::warn!(event = "gateway_reload_refused", applied = false, error = %entries[0].1);
+            dekopon_core::warn_event!(
+                event: "gateway_reload_refused",
+                class: "configuration",
+                applied = false,
+                error = %entries[0].1
+            );
             let refused =
                 capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
             assert_eq!(refused.len(), index + 1);
@@ -2115,7 +2115,12 @@ mod snapshot_tests {
         );
         let (capture, _guard) = crate::tests::capture_spans();
         let reason = reload_problem(&problem);
-        tracing::warn!(event = "gateway_reload_refused", applied = false, error = %reason);
+        dekopon_core::warn_event!(
+            event: "gateway_reload_refused",
+            class: "probe",
+            applied = false,
+            error = %reason
+        );
         let refused =
             capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
         assert_eq!(refused.len(), 1);

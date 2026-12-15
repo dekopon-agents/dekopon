@@ -247,10 +247,10 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             }
         }
         Ok(None) => {}
-        Err(_) => tracing::warn!(
-            event = "gateway_journal_append_failed",
-            reason = "task",
-            "gateway.journal.append.failed"
+        Err(error) => dekopon_core::warn_event!(
+            event: "gateway_journal_append_failed",
+            class: "task",
+            failure = dekopon_core::TaskOutcome::from(error).category()
         ),
     }
     if !follows.is_empty() {
@@ -261,7 +261,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         })
         .await;
         if written.is_err() {
-            tracing::warn!(
+            dekopon_core::warn_event!(
                 audit.event = "gateway.follow",
                 operation = "refused",
                 reason = "task",

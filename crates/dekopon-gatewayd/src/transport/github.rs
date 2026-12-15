@@ -174,8 +174,13 @@ struct StateData {
 
 fn refuse(state: &StateData, reason: Refusal, status: StatusCode) -> Response {
     if let Some(suppressed) = state.refusals.lock()[reason.index()].admit() {
-        tracing::warn!(event = "gateway_github_webhook_refused", transport = %state.name,
-            reason = reason.reason(), status = status.as_u16(), suppressed, "gateway.github.webhook.refused");
+        dekopon_core::warn_event!(
+            event: "gateway_github_webhook_refused",
+            class: reason.reason(),
+            transport = %state.name,
+            status = status.as_u16(),
+            suppressed
+        );
     }
     webhook::content_free(status)
 }
@@ -1018,7 +1023,7 @@ pub(crate) mod tests {
                     "dekopon_gatewayd",
                     &[
                         ("event", "gateway_github_webhook_refused"),
-                        ("reason", "timeout")
+                        ("error.type", "timeout")
                     ]
                 )
                 .len(),
@@ -1092,7 +1097,7 @@ pub(crate) mod tests {
                     "dekopon_gatewayd",
                     &[
                         ("event", "gateway_github_webhook_refused"),
-                        ("reason", "timeout")
+                        ("error.type", "timeout")
                     ]
                 )
                 .len(),
@@ -1367,7 +1372,7 @@ pub(crate) mod tests {
             "dekopon_gatewayd",
             &[
                 ("event", "gateway_github_webhook_refused"),
-                ("reason", "signature"),
+                ("error.type", "signature"),
                 ("transport", "github"),
                 ("status", "401"),
             ],

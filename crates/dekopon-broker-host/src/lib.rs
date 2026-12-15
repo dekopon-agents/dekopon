@@ -819,7 +819,11 @@ fn compile_component(
         if let Ok(compiled) = &mut result {
             compiled.compile_ms = elapsed_ms;
         }
-        let outcome = if result.is_ok() { "succeeded" } else { "failed" };
+        let outcome = if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
         span.record("elapsed_us", elapsed_us);
         span.record("elapsed_ms", elapsed_ms);
         span.record("outcome", outcome);
@@ -828,7 +832,13 @@ fn compile_component(
         }
         match &result {
             Ok(_) => tracing::info!(elapsed_us, outcome, "provider.load.finished"),
-            Err(error) => tracing::error!(elapsed_us, outcome, error = %dekopon_core::bounded_attribute(&dekopon_core::error_chain(error)), "provider.load.failed"),
+            Err(error) => dekopon_core::error_event!(
+                event: "provider_load_failed",
+                class: "load",
+                error: error,
+                elapsed_us,
+                outcome
+            ),
         }
         result
     })
@@ -1210,10 +1220,11 @@ impl BrokerWasmProvider {
         let json = match self.run_command(&["--help".to_owned()], false).await {
             Ok(json) => json,
             Err(error) => {
-                tracing::warn!(
-                    provider = %self.manifest.id,
-                    error = %dekopon_core::bounded_attribute(&dekopon_core::error_chain(&error)),
-                    "provider.help.failed"
+                dekopon_core::warn_event!(
+                    event: "provider_help_failed",
+                    class: "provider",
+                    error: &error,
+                    provider = %self.manifest.id
                 );
                 return None;
             }
@@ -1221,10 +1232,11 @@ impl BrokerWasmProvider {
         let outcome = match serde_json::from_str::<CommandRunOutcome>(&json) {
             Ok(outcome) => outcome,
             Err(error) => {
-                tracing::warn!(
-                    provider = %self.manifest.id,
-                    error = %error,
-                    "provider.help.failed"
+                dekopon_core::warn_event!(
+                    event: "provider_help_failed",
+                    class: "decode",
+                    error: &error,
+                    provider = %self.manifest.id
                 );
                 return None;
             }
@@ -1236,9 +1248,10 @@ impl BrokerWasmProvider {
                 Some(bounded_command_word_help(stdout))
             }
             _ => {
-                tracing::warn!(
-                    provider = %self.manifest.id,
-                    "provider.help.failed"
+                dekopon_core::warn_event!(
+                    event: "provider_help_failed",
+                    class: "no-help",
+                    provider = %self.manifest.id
                 );
                 None
             }

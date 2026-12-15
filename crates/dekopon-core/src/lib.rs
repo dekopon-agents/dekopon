@@ -23,6 +23,7 @@ mod cli_error;
 mod diagnostics;
 #[cfg(unix)]
 pub mod env_file;
+mod event;
 mod failure;
 #[cfg(unix)]
 pub mod fragments;
@@ -59,7 +60,11 @@ pub use attribute::{BoundedDisplay, MAX_ATTRIBUTE_BYTES, bounded_attribute, boun
 pub use backoff::Backoff;
 #[cfg(feature = "cli")]
 pub use cli_error::render_cli_error;
-pub use diagnostics::{MAX_PROBLEM_BYTES, MAX_RENDERED_PROBLEMS, bounded_problems, error_chain};
+pub use diagnostics::{
+    MAX_PROBLEM_BYTES, MAX_RENDERED_PROBLEMS, bounded_problems, cause_chain, error_chain,
+};
+#[doc(hidden)]
+pub use event::{EventMessage, is_event_name};
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
 pub use http_error::HttpErrorCode;
 #[cfg(feature = "offload-tracing")]

@@ -273,12 +273,12 @@ impl Broker {
             if resolved == candidate.resolved_digest {
                 candidates.push(snapshot);
             } else {
-                tracing::warn!(
-                    event = "storage_continuity_candidate_stale",
+                dekopon_core::warn_event!(
+                    event: "storage_continuity_candidate_stale",
+                    class: "digest-changed",
                     category = "storage",
                     storage.continuity.configured = %candidate.resolved_digest,
-                    storage.continuity.resolved = %resolved,
-                    "storage.continuity.candidate_stale"
+                    storage.continuity.resolved = %resolved
                 );
             }
             reports.push(CandidateReport {

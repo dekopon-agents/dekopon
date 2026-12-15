@@ -406,9 +406,9 @@ impl Sender {
 }
 
 fn overflow_unpersisted() {
-    tracing::warn!(
-        event = "gateway_memory_summary_write_failed",
-        "could not persist summary overflow"
+    dekopon_core::warn_event!(
+        event: "gateway_memory_summary_write_failed",
+        class: "waiting-list-full"
     );
 }
 
@@ -458,12 +458,12 @@ async fn dispatch(
                                         if !*cancelled.borrow()
                                             && let Err(error) = mark_later(&journal, &write, turn, SummaryFailure::Panicked, "summary task panicked")
                                         {
-                                            tracing::warn!(
-                                                event = "gateway_memory_summary_write_failed",
+                                            dekopon_core::warn_event!(
+                                                event: "gateway_memory_summary_write_failed",
+                                                class: error.label(),
+                                                error: &error,
                                                 memory.record.id = write.record.0.get(),
-                                                memory.summary.part = write.part.get(),
-                                                error = %error,
-                                                "could not persist summary panic"
+                                                memory.summary.part = write.part.get()
                                             );
                                         }
                                         Next::Stop
@@ -543,14 +543,13 @@ async fn run(
         Err(crate::threads::Failure::Task(dekopon_core::TaskOutcome::Cancelled)) => Next::Stop,
         Err(failure) => {
             span.in_scope(|| {
-                tracing::warn!(
-                    event = "gateway_memory_summary_refused",
+                dekopon_core::warn_event!(
+                    event: "gateway_memory_summary_refused",
+                    class: failure.category(),
+                    error: &failure,
                     memory.record.id = record.0.get(),
                     memory.summary.part = part.get(),
-                    reason = failure.category(),
-                    limit.maximum = thread_owner.maximum,
-                    error = %failure,
-                    "gateway.memory.summary.refused"
+                    limit.maximum = thread_owner.maximum
                 )
             });
             Next::Stop
@@ -566,12 +565,12 @@ fn unconfigured(journal: &Journal, task: &SlotTask, reason: &str) -> Next {
         SummaryFailure::Unconfigured,
         reason,
     ) {
-        tracing::warn!(
-            event = "gateway_memory_summary_write_failed",
+        dekopon_core::warn_event!(
+            event: "gateway_memory_summary_write_failed",
+            class: error.label(),
+            error: &error,
             memory.record.id = task.record.0.get(),
-            memory.summary.part = task.part.get(),
-            error = %error,
-            "could not persist summary refusal"
+            memory.summary.part = task.part.get()
         );
     }
     Next::Stop
@@ -725,10 +724,10 @@ fn load(resources: &Resources, task: &SlotTask) -> Result<Snapshot, Next> {
             match task.subject {
                 Subject::Record => {}
                 Subject::Asset(_) => {
-                    tracing::warn!(
-                        event = "gateway_memory_summary_refused",
-                        reason = error.label(),
-                        "asset summary header unavailable"
+                    dekopon_core::warn_event!(
+                        event: "gateway_memory_summary_refused",
+                        class: error.label(),
+                        error: &error
                     );
                     return Err(Next::Stop);
                 }
@@ -1110,12 +1109,13 @@ fn fail(
     match write_slot(&resources.journal, task, from, failed, turn) {
         Ok(false) => evicted(resources, task),
         Ok(true) => next,
-        Err(_error) => {
-            tracing::warn!(
-                event = "gateway_memory_summary_write_failed",
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_memory_summary_write_failed",
+                class: error.label(),
+                error: &error,
                 memory.record.id = task.record.0.get(),
-                memory.summary.part = task.part.get(),
-                "could not persist summary failure"
+                memory.summary.part = task.part.get()
             );
             next
         }

@@ -162,7 +162,7 @@ async fn each_resolution_mints_the_fixed_subject_and_audience_with_the_current_b
         "dekopon_brokerd::secrets",
         &[
             ("event", "secret_source_resolution_failed"),
-            ("category", "rejected"),
+            ("error.type", "rejected"),
         ],
     );
     assert_eq!(records.len(), 1, "{records:?}");

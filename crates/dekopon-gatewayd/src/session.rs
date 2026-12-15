@@ -1855,11 +1855,11 @@ impl Recall<'_> {
             Ok(Err(error)) => {
                 let reason = error.label();
                 facts.push(MemoryFact::RecallFailed { reason });
-                tracing::warn!(
-                    event = "gateway_recall_failed",
-                    source = "journal",
-                    reason,
-                    "gateway.recall.failed"
+                dekopon_core::warn_event!(
+                    event: "gateway_recall_failed",
+                    class: reason,
+                    error: &error,
+                    source = "journal"
                 );
                 if let RecallFailure::Corrupt(stem) = error {
                     *corrupt = Some(stem);
@@ -1868,12 +1868,11 @@ impl Recall<'_> {
             }
             Err(error) => {
                 facts.push(MemoryFact::RecallFailed { reason: "task" });
-                tracing::warn!(
-                    event = "gateway_recall_failed",
+                dekopon_core::warn_event!(
+                    event: "gateway_recall_failed",
+                    class: "task",
                     source = "journal",
-                    reason = "task",
-                    failure = dekopon_core::TaskOutcome::from(error).category(),
-                    "gateway.recall.failed"
+                    failure = dekopon_core::TaskOutcome::from(error).category()
                 );
                 None
             }
@@ -2703,7 +2702,11 @@ async fn session_turn(
     let time_reference = match task_time_reference(now) {
         Ok(reference) => reference,
         Err(error) => {
-            tracing::error!(event = "gateway_session_failed", category = "time-reference", %error, "gateway.session.failed");
+            dekopon_core::error_event!(
+                event: "gateway_session_failed",
+                class: "time-reference",
+                error: &error
+            );
             return MessageOutcome::Failed.into();
         }
     };
@@ -2910,11 +2913,10 @@ async fn session_turn(
             return MessageOutcome::Unauthorized.into();
         }
         Err(error) => {
-            tracing::error!(
-                event = "gateway_session_failed",
-                category = error.category(),
-                error = %error,
-                "gateway.session.failed"
+            dekopon_core::error_event!(
+                event: "gateway_session_failed",
+                class: error.category(),
+                error: &error
             );
             if !is_follow && !is_space_wake && answer(driver, message, FAILURE_REPLY).await {
                 reply_delivered(MessageOutcome::Failed);
@@ -2977,11 +2979,10 @@ async fn session_turn(
                 return MessageOutcome::Unauthorized.into();
             }
             Err(error) => {
-                tracing::error!(
-                    event = "gateway_session_failed",
-                    category = "wake-delivery-authorization-task",
-                    error = %error,
-                    "gateway.session.failed"
+                dekopon_core::error_event!(
+                    event: "gateway_session_failed",
+                    class: "wake-delivery-authorization-task",
+                    error: &error
                 );
                 return MessageOutcome::Failed.into();
             }
@@ -3219,11 +3220,10 @@ async fn session_turn(
                 })
                 .await
                 {
-                    tracing::error!(
-                        event = "gateway_session_failed",
-                        category = "asset-task",
-                        failure = dekopon_core::TaskOutcome::from(error).category(),
-                        "gateway.session.failed"
+                    dekopon_core::error_event!(
+                        event: "gateway_session_failed",
+                        class: "asset-task",
+                        failure = dekopon_core::TaskOutcome::from(error).category()
                     );
                     return MessageOutcome::Failed.into();
                 }
@@ -3316,11 +3316,10 @@ async fn session_turn(
     {
         Ok(registered) => registered,
         Err(error) => {
-            tracing::error!(
-                event = "gateway_session_failed",
-                category = "asset-task",
-                failure = dekopon_core::TaskOutcome::from(error).category(),
-                "gateway.session.failed"
+            dekopon_core::error_event!(
+                event: "gateway_session_failed",
+                class: "asset-task",
+                failure = dekopon_core::TaskOutcome::from(error).category()
             );
             return MessageOutcome::Failed.into();
         }
@@ -3987,11 +3986,11 @@ async fn session_turn(
                             memory_facts.push(MemoryFact::RecallFailed {
                                 reason: error.label(),
                             });
-                            tracing::warn!(
-                                event = "gateway_recall_failed",
-                                source = "journal",
-                                reason = error.label(),
-                                "gateway.recall.failed"
+                            dekopon_core::warn_event!(
+                                event: "gateway_recall_failed",
+                                class: error.label(),
+                                error: &error,
+                                source = "journal"
                             );
                             (Vec::new(), None, ReplaySource::Journal)
                         }
@@ -4227,12 +4226,11 @@ async fn session_turn(
                 Seal::Sealed { .. } => {}
             }
             progress.seal();
-            tracing::error!(
-                event = "gateway_session_failed",
-                category = "session-task",
-                failure = failure.category(),
-                error = %failure,
-                "gateway.session.failed"
+            dekopon_core::error_event!(
+                event: "gateway_session_failed",
+                class: "session-task",
+                error: &failure,
+                failure = failure.category()
             );
             let terminal = if room_follow {
                 Terminal::Failed(follow_failure(SESSION_TASK_REPLY))
@@ -4495,10 +4493,9 @@ async fn session_turn(
             )
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
-            tracing::error!(
-                event = "gateway_session_failed",
-                category = "unreported-capability-work",
-                "gateway.session.failed"
+            dekopon_core::error_event!(
+                event: "gateway_session_failed",
+                class: "unreported-capability-work"
             );
             (
                 if (is_follow && !room_follow) || is_space_wake {
@@ -4510,11 +4507,10 @@ async fn session_turn(
             )
         }
         Err(error) => {
-            tracing::error!(
-                event = "gateway_session_failed",
-                category = error.category(),
-                error = %error,
-                "gateway.session.failed"
+            dekopon_core::error_event!(
+                event: "gateway_session_failed",
+                class: error.category(),
+                error: error
             );
             let terminal = match error {
                 SessionError::Model(InferenceError::OverBudget(_)) => {
@@ -4742,7 +4738,7 @@ async fn session_turn(
                     "gateway.follow"
                 ),
                 Ok(Ok(())) => {}
-                _ => tracing::warn!(
+                _ => dekopon_core::warn_event!(
                     audit.event = "gateway.follow",
                     operation = "refused",
                     route = index,
@@ -4769,7 +4765,7 @@ async fn session_turn(
                     route = index,
                     "gateway.follow"
                 ),
-                _ => tracing::warn!(
+                _ => dekopon_core::warn_event!(
                     audit.event = "gateway.follow",
                     operation = "refused",
                     route = index,
@@ -4841,17 +4837,21 @@ async fn sealed_conversation(
     let journal = Arc::clone(journal);
     let stem = key.journal_stem();
     let result = offload(move || journal.sealed(&stem, forget_after)).await;
-    let reason = match result {
+    match result {
         Ok(Ok(sealed)) => return sealed,
-        Ok(Err(error)) => error.label(),
-        Err(_) => "task",
-    };
-    tracing::warn!(
-        event = "gateway_recall_failed",
-        source = "seal",
-        reason,
-        "gateway.recall.failed"
-    );
+        Ok(Err(error)) => dekopon_core::warn_event!(
+            event: "gateway_recall_failed",
+            class: error.label(),
+            error: &error,
+            source = "seal"
+        ),
+        Err(error) => dekopon_core::warn_event!(
+            event: "gateway_recall_failed",
+            class: "task",
+            source = "seal",
+            failure = dekopon_core::TaskOutcome::from(error).category()
+        ),
+    }
     None
 }
 
@@ -4874,14 +4874,14 @@ pub(crate) async fn seal_conversation(
                 route = route.route_index,
                 "gateway.follow"
             ),
-            Ok(Err(error)) => tracing::warn!(
+            Ok(Err(error)) => dekopon_core::warn_event!(
                 audit.event = "gateway.follow",
                 operation = "refused",
                 route = route.route_index,
                 reason = error.label(),
                 "gateway.follow"
             ),
-            Err(_) => tracing::warn!(
+            Err(_) => dekopon_core::warn_event!(
                 audit.event = "gateway.follow",
                 operation = "refused",
                 route = route.route_index,
@@ -4900,16 +4900,19 @@ pub(crate) async fn seal_conversation(
     let journal = Arc::clone(journal);
     let stem = key.journal_stem();
     let result = offload(move || journal.seal(&stem, seal.at)).await;
-    let reason = match result {
+    match result {
         Ok(Ok(())) => return true,
-        Ok(Err(error)) => error.label(),
-        Err(_) => "task",
-    };
-    tracing::warn!(
-        event = "gateway_journal_seal_failed",
-        reason,
-        "gateway.journal.seal.failed"
-    );
+        Ok(Err(error)) => dekopon_core::warn_event!(
+            event: "gateway_journal_seal_failed",
+            class: error.label(),
+            error: &error
+        ),
+        Err(error) => dekopon_core::warn_event!(
+            event: "gateway_journal_seal_failed",
+            class: "task",
+            failure = dekopon_core::TaskOutcome::from(error).category()
+        ),
+    }
     false
 }
 
@@ -5152,10 +5155,9 @@ async fn personal_settings(
     })
     .await
     .unwrap_or_else(|error| {
-        tracing::warn!(
-            event = "personal_settings_read_task_failed",
-            error = %error,
-            "personal.settings.read.task.failed"
+        dekopon_core::warn_event!(
+            event: "personal_settings_read_task_failed",
+            class: dekopon_core::TaskOutcome::from(error).category()
         );
         Err(crate::store::StoreFailed)
     });
@@ -5382,10 +5384,9 @@ async fn record_delivered_turn(
         return;
     };
     let Some(delivery) = delivery_identity(message, message_id, &claim) else {
-        tracing::warn!(
-            event = "gateway_memory_record_failed",
-            category = "delivery-identity",
-            "gateway.memory.record.failed"
+        dekopon_core::warn_event!(
+            event: "gateway_memory_record_failed",
+            class: "delivery-identity"
         );
         return;
     };
@@ -5397,11 +5398,7 @@ async fn record_delivered_turn(
         assistant,
     );
     if !turn.is_bounded() {
-        tracing::warn!(
-            event = "gateway_memory_record_skipped",
-            reason = "turn-too-large",
-            "gateway.memory.record.skipped"
-        );
+        dekopon_core::warn_event!(event: "gateway_memory_record_skipped", class: "turn-too-large");
         return;
     }
     let result: Result<(), MemoryRecordFailure> = async {
@@ -5419,10 +5416,10 @@ async fn record_delivered_turn(
     }
     .await;
     if let Err(error) = result {
-        tracing::warn!(
-            event = "gateway_memory_record_failed",
-            category = memory_record_category(&error),
-            "gateway.memory.record.failed"
+        dekopon_core::warn_event!(
+            event: "gateway_memory_record_failed",
+            class: memory_record_category(&error),
+            error: &error
         );
     }
 }
@@ -5503,8 +5500,11 @@ pub(crate) fn memory_record_outcome_category(result: &InvocationResult) -> Optio
     }
 }
 
+#[derive(Debug, Error)]
 enum MemoryRecordFailure {
-    Broker(BrokerLegError),
+    #[error("the broker could not be asked to remember the turn")]
+    Broker(#[source] BrokerLegError),
+    #[error("the memory provider did not record the turn ({0})")]
     Outcome(&'static str),
 }
 

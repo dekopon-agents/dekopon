@@ -182,7 +182,12 @@ impl Cache {
                     }
                 }
                 remove(&index, "compiled index")?;
-                tracing::warn!(path = %fault_path.display(), reason = %error, "provider.cwasm.repaired");
+                dekopon_core::warn_event!(
+                    event: "provider_cwasm_repaired",
+                    class: "unusable-artifact",
+                    error: error.as_ref(),
+                    path = %fault_path.display()
+                );
                 repaired = true;
             }
         }
@@ -211,7 +216,12 @@ impl Cache {
         if existing && let Err(error) = stage("verify", entry.bytes, || verify(&object, &entry)) {
             refuse_unreadable(&error)?;
             remove(&object, "compiled artifact")?;
-            tracing::warn!(path = %object.display(), reason = %error, "provider.cwasm.repaired");
+            dekopon_core::warn_event!(
+                event: "provider_cwasm_repaired",
+                class: "unusable-artifact",
+                error: error.as_ref(),
+                path = %object.display()
+            );
             reusable = false;
             repaired = true;
         }
@@ -487,7 +497,15 @@ pub(crate) fn stage<T>(
         span.record("outcome", outcome);
         match &result {
             Ok(_) => tracing::info!(stage, bytes, elapsed_us, outcome, "provider.stage.finished"),
-            Err(_) => tracing::error!(stage, bytes, elapsed_us, outcome, "provider.stage.failed"),
+            Err(error) => dekopon_core::error_event!(
+                event: "provider_stage_failed",
+                class: stage,
+                error: error.as_ref(),
+                stage,
+                bytes,
+                elapsed_us,
+                outcome
+            ),
         }
         result
     })

@@ -337,7 +337,11 @@ impl SlackReplier {
 
     pub(crate) async fn close_question(&self, edit: Value) {
         if let Err(error) = self.liveness_call("chat.update", &edit).await {
-            tracing::warn!(event = "slack_question_edit_failed", category = error.category(), error = %error, "slack.question.edit.failed");
+            dekopon_core::warn_event!(
+                event: "slack_question_edit_failed",
+                class: error.category(),
+                error: &error
+            );
         }
     }
 }

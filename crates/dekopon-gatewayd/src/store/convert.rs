@@ -129,10 +129,10 @@ impl LegacyInputs {
         {
             let aside = converted_path(path);
             if let Err(error) = fs::rename(path, &aside) {
-                tracing::warn!(
-                    event = "gateway_store_conversion_retire_failed",
-                    error.kind = ?error.kind(),
-                    "gateway.store.conversion.retire.failed"
+                dekopon_core::warn_event!(
+                    event: "gateway_store_conversion_retire_failed",
+                    class: error.kind(),
+                    error: &error
                 );
             }
         }
@@ -144,10 +144,10 @@ impl LegacyInputs {
                     && let Err(error) = fs::remove_file(&path)
                     && error.kind() != io::ErrorKind::NotFound
                 {
-                    tracing::warn!(
-                        event = "gateway_store_conversion_retire_failed",
-                        error.kind = ?error.kind(),
-                        "gateway.store.conversion.retire.failed"
+                    dekopon_core::warn_event!(
+                        event: "gateway_store_conversion_retire_failed",
+                        class: error.kind(),
+                        error: &error
                     );
                 }
             }
@@ -190,11 +190,16 @@ fn legacy_follows(journal: &Path) -> Result<Vec<(String, FollowMarker)>, StoreEr
             .read_to_end(&mut bytes)?;
         match serde_json::from_slice::<FollowMarker>(&bytes) {
             Ok(marker) if marker.at_ms < marker.until_ms => follows.push((key, marker)),
-            Ok(_) | Err(_) => tracing::warn!(
-                event = "gateway_follow",
-                operation = "refused",
-                reason = "corrupt",
-                "gateway.follow"
+            Ok(_) => dekopon_core::warn_event!(
+                event: "gateway_follow",
+                class: "corrupt",
+                operation = "refused"
+            ),
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_follow",
+                class: "corrupt",
+                error: &error,
+                operation = "refused"
             ),
         }
     }

@@ -181,11 +181,7 @@ impl MemoryNotice {
             notice.text.push_str(reader.hint());
         }
         if notice.text.len() > Self::MAX_BYTES {
-            tracing::warn!(
-                event = "gateway_memory_notice_failed",
-                reason = "size",
-                "gateway.memory.notice.failed"
-            );
+            dekopon_core::warn_event!(event: "gateway_memory_notice_failed", class: "size");
             return None;
         }
         Some(notice)

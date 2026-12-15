@@ -4188,7 +4188,7 @@ async fn a_pool_carry_answer_that_cannot_pass_is_final_and_names_its_cause() {
             &[("event", "gateway_room_lineage_pool_failed")],
         );
         assert_eq!(failed.len(), index + 1, "{code}");
-        assert_eq!(failed[index].field("reason"), Some(code));
+        assert_eq!(failed[index].field("error.type"), Some(code));
         assert_eq!(
             failed[index].field("lineage.retry"),
             Some("false"),
@@ -4241,7 +4241,7 @@ async fn a_corrupt_source_journal_settles_and_the_workspace_still_moves() {
         &[("event", "gateway_room_lineage_records_dropped")],
     );
     assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].field("reason"), Some("corrupt"));
+    assert_eq!(dropped[0].field("error.type"), Some("corrupt"));
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("lineage.outcome"), Some("carried"));
@@ -4309,7 +4309,7 @@ async fn a_thread_copied_before_a_later_one_fails_still_queues_its_summaries() {
         &[("event", "gateway_room_lineage_failed")],
     );
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("reason"), Some("io"));
+    assert_eq!(failed[0].field("error.type"), Some("io"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4404,7 +4404,7 @@ async fn a_slack_answer_that_may_pass_leaves_the_move_for_the_next_turn() {
         &[("event", "gateway_room_lineage_failed")],
     );
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("reason"), Some("internal_error"));
+    assert_eq!(failed[0].field("error.type"), Some("internal_error"));
 }
 
 const ALICE_SENT: &[u8] = b"\x89PNG\r\n\x1a\nalice-sent";
@@ -5401,7 +5401,7 @@ fn check_interruption_trace(trace: &str, interruption: Interruption) {
     );
     assert!(!trace.contains("terminal_answered"));
     if interruption == Interruption::Reject {
-        assert!(trace.contains("category=\"partial-text\""));
+        assert!(trace.contains("error.type=partial-text"));
         assert!(trace.contains("cause=\"service\""));
     }
 }

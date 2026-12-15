@@ -81,15 +81,21 @@ where
                 Ok(Err(error)) => {
                     if unreadable.insert(path.clone()) && !new_generation {
                         current.mark_record_invalid(&drn);
-                        tracing::error!(event = "broker_credential_record_invalid", credential = %drn, category = error.category(), instruction = "delete the record and provide a new seed", "broker.credential.record.invalid");
+                        dekopon_core::error_event!(
+                            event: "broker_credential_record_invalid",
+                            class: error.category(),
+                            error: &error,
+                            credential = %drn,
+                            instruction = "delete the record and provide a new seed"
+                        );
                     }
                     false
                 }
-                Err(_join) => {
+                Err(error) => {
                     if unreadable.insert(path.clone()) && !new_generation {
-                        tracing::error!(
-                            event = "broker_credential_record_inspection_failed",
-                            "broker.credential.record.inspection.failed"
+                        dekopon_core::error_event!(
+                            event: "broker_credential_record_inspection_failed",
+                            class: dekopon_core::TaskOutcome::from(error).category()
                         );
                     }
                     false
@@ -122,7 +128,12 @@ where
                     match joined.unwrap_or(Err(SourceError::Internal)) {
                         Ok(()) => { retry.remove(&path); }
                         Err(error) => {
-                            tracing::warn!(event = "broker_credential_scheduled_failed", credential = %drn, category = error.category(), "broker.credential.scheduled.failed");
+                            dekopon_core::warn_event!(
+                                event: "broker_credential_scheduled_failed",
+                                class: error.category(),
+                                error: &error,
+                                credential = %drn
+                            );
                             retry.insert(path, now.saturating_add(oauth2::retry_seconds()));
                         }
                     }

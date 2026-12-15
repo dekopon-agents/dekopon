@@ -486,7 +486,12 @@ async fn call(
     let upstream = match send(&proxy.http, model, dialect, headers, Bytes::from(rewritten)).await {
         Ok(response) => response,
         Err(error) => {
-            tracing::warn!(target: "model", event = "proxy.upstream_failed", error.kind = error.kind(), error = %error, "proxy.upstream_failed");
+            dekopon_core::warn_event!(
+                target: "model",
+                event: "proxy_upstream_failed",
+                class: error.kind(),
+                error: &error
+            );
             let outcome = match error {
                 SendError::Credential(_) => Outcome::NotSent,
                 SendError::Request(_) => Outcome::Failed,
@@ -510,6 +515,10 @@ enum SendError {
 }
 
 impl SendError {
+    fn request(source: reqwest::Error) -> Self {
+        Self::Request(source.without_url())
+    }
+
     const fn kind(&self) -> &'static str {
         match self {
             Self::Credential(_) => "credential",
@@ -539,12 +548,12 @@ async fn send(
             .header("x-api-key", api_key.expose().as_str())
             .send()
             .await
-            .map_err(SendError::Request),
+            .map_err(SendError::request),
         Upstream::OpenRouter { api_key, .. } => request
             .bearer_auth(api_key.expose())
             .send()
             .await
-            .map_err(SendError::Request),
+            .map_err(SendError::request),
         Upstream::Codex {
             credential,
             refresh,
@@ -561,7 +570,7 @@ async fn send(
                 .header("chatgpt-account-id", &current.account_id)
                 .send()
                 .await
-                .map_err(SendError::Request)?;
+                .map_err(SendError::request)?;
             match retry {
                 Some(retry) if response.status() == StatusCode::UNAUTHORIZED => {
                     drop(response);
@@ -572,7 +581,7 @@ async fn send(
                         .header("chatgpt-account-id", &refreshed.account_id)
                         .send()
                         .await
-                        .map_err(SendError::Request)
+                        .map_err(SendError::request)
                 }
                 Some(_) | None => Ok(response),
             }

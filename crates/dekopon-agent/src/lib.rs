@@ -294,10 +294,10 @@ pub fn session_trace_parent() -> TraceParent {
 fn minted_trace_parent() -> TraceParent {
     let mut bytes = [0_u8; 24];
     if let Err(error) = getrandom::fill(&mut bytes) {
-        tracing::warn!(
-            event = "session_trace_entropy_unavailable",
-            error = %error,
-            "session.trace.entropy.unavailable"
+        dekopon_core::warn_event!(
+            event: "session_trace_entropy_unavailable",
+            class: "entropy",
+            error: &error
         );
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1106,7 +1106,7 @@ impl BrokerLeg {
                 );
             }
             Some(Err(refusal)) => {
-                tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.reason() }, "agent.chat_asset_input.refused");
+                dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.reason() }, "agent.chat_asset_input.refused");
                 return (
                     RunResult::Returned(CapabilityCallResult::Denied {
                         reason: format!(
@@ -1565,10 +1565,10 @@ impl BrokerLeg {
             Ok(Some((reader, feed))) => (Some(reader), Some(feed)),
             Ok(None) => (None, None),
             Err(error) => {
-                tracing::warn!(
-                    event = "gateway_child_stdin_unavailable",
-                    error = %error,
-                    "gateway.child.stdin.unavailable"
+                dekopon_core::warn_event!(
+                    event: "gateway_child_stdin_unavailable",
+                    class: error.kind(),
+                    error: &error
                 );
                 return UpcallExit {
                     status: ExitCode::FAILURE.get(),
@@ -1618,11 +1618,11 @@ impl BrokerLeg {
             let _ = finished.send(outcome.ok());
         });
         if let Err(error) = spawned {
-            tracing::warn!(
-                event = "gateway_child_thread_unstarted",
-                parent = %parent,
-                error = %error,
-                "gateway.child.thread.unstarted"
+            dekopon_core::warn_event!(
+                event: "gateway_child_thread_unstarted",
+                class: error.kind(),
+                error: &error,
+                parent = %parent
             );
             return UpcallExit {
                 status: ExitCode::FAILURE.get(),
@@ -1640,10 +1640,10 @@ impl BrokerLeg {
             never = pumped => match never {},
         };
         let Some(outcome) = outcome else {
-            tracing::warn!(
-                event = "gateway_child_script_panicked",
-                parent = %parent,
-                "gateway.child.script.panicked"
+            dekopon_core::warn_event!(
+                event: "gateway_child_script_panicked",
+                class: "panicked",
+                parent = %parent
             );
             return UpcallExit {
                 status: CHILD_PANICKED,

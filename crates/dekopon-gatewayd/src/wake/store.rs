@@ -658,11 +658,10 @@ impl WakeStore {
             };
             match Wake::from_row(row, offer) {
                 Some(wake) => wakes.push(wake),
-                None => tracing::warn!(
-                    event = "gateway_wake_restore_skipped",
-                    wake.id = %id,
-                    reason = "invalid",
-                    "gateway.wake.restore.skipped"
+                None => dekopon_core::warn_event!(
+                    event: "gateway_wake_restore_skipped",
+                    class: "invalid",
+                    wake.id = %id
                 ),
             }
         }

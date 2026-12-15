@@ -1090,7 +1090,11 @@ where
         match transcript {
             Ok(transcript) => {
                 if let Err(error) = transcript.emit(&mut prompt_segment) {
-                    tracing::warn!(io.kind = %error.kind(), "agent.model.prompt.incomplete");
+                    dekopon_core::warn_event!(
+                        event: "agent_model_prompt_incomplete",
+                        class: error.kind(),
+                        error: &error
+                    );
                 }
             }
             Err(_unserializable) => prompt_segment(1, "<unserializable>"),
@@ -1156,7 +1160,7 @@ where
                 return Err(InferenceError::OverBudget(refusal).into());
             }
             Err(error) => {
-                tracing::error!(
+                dekopon_core::error_event!(
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "accounting.model.turn",
@@ -1325,7 +1329,7 @@ where
             });
         }
         if turn.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
-            tracing::error!(
+            dekopon_core::error_event!(
                 target: "dekopon_agent::audit",
                 {
                     audit.event = "agent.tool.rejected",
@@ -1692,7 +1696,7 @@ pub fn format_script_outcome(outcome: &ScriptOutcome) -> String {
 
 fn reject_tool_call(model_turn: u32, call_id: &str, error_type: &'static str, fed_back: bool) {
     if fed_back {
-        tracing::warn!(
+        dekopon_core::warn_event!(
             target: "dekopon_agent::audit",
             {
                 audit.event = "agent.tool.rejected",
@@ -1704,7 +1708,7 @@ fn reject_tool_call(model_turn: u32, call_id: &str, error_type: &'static str, fe
             "agent.tool.rejected"
         );
     } else {
-        tracing::error!(
+        dekopon_core::error_event!(
             target: "dekopon_agent::audit",
             {
                 audit.event = "agent.tool.rejected",
@@ -1719,7 +1723,7 @@ fn reject_tool_call(model_turn: u32, call_id: &str, error_type: &'static str, fe
 }
 
 fn reject_empty_tool_call(model_turn: u32, position: usize) {
-    tracing::error!(target: "dekopon_agent::audit", {
+    dekopon_core::error_event!(target: "dekopon_agent::audit", {
         audit.event = "agent.tool.rejected",
         model.turn = model_turn,
         tool_call.position = position,

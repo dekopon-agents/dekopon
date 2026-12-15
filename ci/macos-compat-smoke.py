@@ -653,7 +653,7 @@ def slack_turns(root, slack, requests, stop_started, stop_release, stop_finished
         if channel == "cdenied":
             broker_events = [json.loads(line) for line in (root / "broker.log").read_text().splitlines()]
             if not any(event.get("event") == "broker_capabilities_refused"
-                       and event.get("reason") == "agent-denied" and event.get("subject") == SUBJECT
+                       and event.get("error.type") == "agent-denied" and event.get("subject") == SUBJECT
                        and event.get("agent") == "smoke" and event.get("via") == "dekopon-gatewayd"
                        and json.loads(event.get("policy_ids", "[]")) == ["slack-review-prompt"]
                        for event in broker_events):

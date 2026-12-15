@@ -314,11 +314,7 @@ fn has_heic_brand(bytes: &[u8]) -> bool {
 }
 
 fn refused(reason: &str) {
-    tracing::warn!(
-        event = "gateway_whatsapp_media_refused",
-        reason,
-        "gateway.whatsapp.media.refused"
-    );
+    dekopon_core::warn_event!(event: "gateway_whatsapp_media_refused", class: reason);
 }
 
 pub(super) fn failure(reason: &str) -> TransportError {
@@ -338,11 +334,7 @@ pub(super) fn request_failed(error: reqwest::Error) -> TransportError {
     } else {
         "request"
     };
-    tracing::warn!(
-        event = "gateway_whatsapp_media_refused",
-        reason = cause,
-        "gateway.whatsapp.media.refused"
-    );
+    dekopon_core::warn_event!(event: "gateway_whatsapp_media_refused", class: cause, error: &error);
     TransportError::Request(Box::new(error.without_url()))
 }
 
@@ -402,12 +394,10 @@ async fn read_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>,
 pub(super) async fn json_response(response: reqwest::Response) -> Result<Value, TransportError> {
     let bytes = read_body(response, MAX_GRAPH_RESPONSE_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(|source| {
-        tracing::warn!(
-            event = "gateway_whatsapp_media_refused",
-            reason = "json",
-            line = source.line(),
-            column = source.column(),
-            "gateway.whatsapp.media.refused"
+        dekopon_core::warn_event!(
+            event: "gateway_whatsapp_media_refused",
+            class: "json",
+            error: &source
         );
         TransportError::MalformedResponse(source)
     })
@@ -502,7 +492,11 @@ impl Upload {
 impl WhatsappDriver {
     fn download_url(&self, value: &str) -> Result<reqwest::Url, TransportError> {
         let url = reqwest::Url::parse(value).map_err(|source| {
-            tracing::warn!(event = "gateway_whatsapp_media_refused", reason = "url-parse", cause = %source, "gateway.whatsapp.media.refused");
+            dekopon_core::warn_event!(
+                event: "gateway_whatsapp_media_refused",
+                class: "url-parse",
+                error: &source
+            );
             TransportError::Response
         })?;
         let trusted = url.scheme() == "https"
@@ -539,8 +533,13 @@ impl WhatsappDriver {
         if accepted == 0 {
             return error;
         }
-        tracing::warn!(event = "gateway_whatsapp_reply_partial", transport = %self.transport,
-            category = error.category(), delivered = accepted, "gateway.whatsapp.reply.partial");
+        dekopon_core::warn_event!(
+            event: "gateway_whatsapp_reply_partial",
+            class: error.category(),
+            error: &error,
+            transport = %self.transport,
+            delivered = accepted
+        );
         TransportError::PartialDelivery {
             failed_attachments: unsent.collect(),
             source: Box::new(error),

@@ -1062,6 +1062,10 @@ pub enum TransportError {
     Entropy(#[source] getrandom::Error),
 }
 
+fn request_failed(source: reqwest::Error) -> TransportError {
+    TransportError::Request(Box::new(source.without_url()))
+}
+
 impl TransportError {
     pub const fn category(&self) -> &'static str {
         match self {
@@ -1402,10 +1406,10 @@ pub(crate) fn jitter_below(upper: u64) -> u64 {
     }
     let mut bytes = [0_u8; 8];
     if let Err(error) = getrandom::fill(&mut bytes) {
-        tracing::warn!(
-            event = "gateway_transport_jitter_unavailable",
-            error = %error,
-            "gateway.transport.jitter.unavailable"
+        dekopon_core::warn_event!(
+            event: "gateway_transport_jitter_unavailable",
+            class: "entropy",
+            error: &error
         );
         return 0;
     }
@@ -1512,12 +1516,12 @@ fn reply_refused(
             .take(ReplyReason::MAX_CHARS)
             .collect::<String>()
     });
-    tracing::warn!(
-        event = "gateway_reply_refused",
+    dekopon_core::warn_event!(
+        event: "gateway_reply_refused",
+        class: "service",
         http.response.status_code = status.as_u16(),
         service_code,
-        reason = reason.as_deref(),
-        "gateway.reply.refused"
+        reason = reason.as_deref()
     );
     TransportError::Service {
         code: reason.filter(|text| !text.is_empty()).unwrap_or_else(|| {

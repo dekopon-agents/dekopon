@@ -14,7 +14,7 @@ pub(crate) fn finish(
     code
 }
 
-pub(crate) async fn observed<E: std::error::Error>(
+pub(crate) async fn observed<E: std::error::Error + 'static>(
     install: Install,
     work: impl Future<Output = Result<(), E>>,
     deadline: Option<dekopon_brokerd::ShutdownDeadline>,
@@ -30,7 +30,11 @@ pub(crate) async fn observed<E: std::error::Error>(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if deadline.is_none() {
-                tracing::error!(event = "broker_exit", error = %error_chain(&error), "broker.exit");
+                dekopon_core::error_event!(
+                    event: "broker_exit",
+                    class: "startup-or-serve",
+                    error: &error
+                );
                 ExitCode::FAILURE
             } else {
                 diagnostic(
@@ -94,10 +98,10 @@ pub(crate) async fn observed<E: std::error::Error>(
         }
     };
     if let Err(error) = flushed {
-        tracing::error!(
-            event = "broker_telemetry_shutdown_failed",
-            error = %error,
-            "broker.telemetry.shutdown.failed"
+        dekopon_core::error_event!(
+            event: "broker_telemetry_shutdown_failed",
+            class: "telemetry-shutdown",
+            error: &error
         );
     }
     code

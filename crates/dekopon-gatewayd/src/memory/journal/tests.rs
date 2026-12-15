@@ -211,7 +211,7 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
             &[("event", "gateway_journal_tail_truncated")],
         );
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].field("reason"), Some("incomplete-record"));
+        assert_eq!(warnings[0].field("error.type"), Some("incomplete-record"));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(recalled_pins(&journal), [None, Some(Rung::Native)]);
     }
@@ -1023,7 +1023,7 @@ fn a_turn_larger_than_the_agent_cap_is_refused_without_evicting_older_turns() {
         "dekopon_gatewayd",
         &[
             ("event", "gateway_memory_retention_failed"),
-            ("reason", "agent-byte-cap"),
+            ("error.type", "agent-byte-cap"),
         ],
     );
     assert_eq!(failures.len(), 1);

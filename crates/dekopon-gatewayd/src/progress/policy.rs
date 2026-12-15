@@ -560,6 +560,7 @@ impl Delivery {
             Ok(()) => Self::Delivered,
             Err(error) => {
                 let category = error.category();
+                let causes = dekopon_core::cause_chain(&error);
                 let mut cause = None;
                 let mut service_code = None;
                 let mut status = None;
@@ -617,14 +618,14 @@ impl Delivery {
                     | TransportError::Subject(_)
                     | TransportError::Entropy(_) => Self::NotDelivered,
                 };
-                tracing::error!(
-                    event = "gateway_reply_failed",
-                    category,
+                dekopon_core::error_event!(
+                    event: "gateway_reply_failed",
+                    class: category,
                     cause,
                     service_code,
                     reason = reason.as_ref().map(tracing::field::display),
                     http.response.status_code = status,
-                    "gateway.reply.failed"
+                    error = causes
                 );
                 delivery
             }

@@ -855,9 +855,10 @@ async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
     assert!(matches!(result, Err(SourceError::Io)));
     let errors = capture.events_where(
         "credential",
-        &[("event", "broker.credential.refresh_save_failed")],
+        &[("event", "broker_credential_refresh_save_failed")],
     );
     assert_eq!(errors.len(), 1);
+    assert!(errors[0].field("error").is_some());
     let on_disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(on_disk["refresh"], OLD_REFRESH);
     assert_eq!(

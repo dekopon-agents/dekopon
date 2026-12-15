@@ -178,7 +178,7 @@ impl DiscordTransport {
             .header("authorization", format!("Bot {}", self.token.expose()))
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         let body = decode(response).await?;
         let gateway = body["url"].as_str().ok_or(TransportError::Response)?;
         // Validate the gateway URL before retaining it, since the bot token is sent to it on
@@ -1380,7 +1380,7 @@ impl CancelButton for DiscordDriver {
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -1508,7 +1508,7 @@ impl DiscordDriver {
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
             self.rate_limit(response).await?;
             return Err(TransportError::Service {
@@ -1732,10 +1732,7 @@ impl DiscordDriver {
         if status.is_success() {
             return decode(response).await.map(Some);
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body = super::reply_body(status, &bytes)?;
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             && let Some(wait) = self.record_rate_limit(&body)
@@ -1782,17 +1779,11 @@ impl DiscordDriver {
         if self.rest_cooldown().is_some() {
             return Err(TransportError::RestCooldown);
         }
-        request
-            .send()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))
+        request.send().await.map_err(super::request_failed)
     }
 
     async fn rate_limit(&self, response: reqwest::Response) -> Result<Duration, TransportError> {
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
         self.record_rate_limit(&body)
@@ -1867,7 +1858,7 @@ impl DiscordDriver {
             .get(url)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if !response.status().is_success() {
             return Err(TransportError::Service {
                 code: format!("http-{}", response.status().as_u16()),
@@ -1875,11 +1866,7 @@ impl DiscordDriver {
         }
         let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let mut body = asset_buffer(response.content_length(), limit);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
             let size = body.len().saturating_add(chunk.len()) as u64;
             if size > max_bytes {
                 return Err(TransportError::AssetTooLarge {
@@ -1911,7 +1898,7 @@ impl DiscordDriver {
             .header("authorization", format!("Bot {}", self.token.expose()))
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
             self.rate_limit(response).await?;
             return Err(TransportError::Service {
@@ -2300,15 +2287,12 @@ fn client() -> Result<reqwest::Client, TransportError> {
             " (+https://github.com/dekopon-agents/dekopon)"
         ))
         .build()
-        .map_err(|source| TransportError::Request(Box::new(source)))
+        .map_err(super::request_failed)
 }
 
 async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|source| TransportError::Request(Box::new(source)))?;
+    let bytes = response.bytes().await.map_err(super::request_failed)?;
     let body =
         serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
     if status.is_success() {

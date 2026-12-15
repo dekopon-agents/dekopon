@@ -204,10 +204,10 @@ impl LocalTransport {
                     });
                     if let Err(error) = driver.emit(connection, &refusal).await {
                         received.in_scope(|| {
-                            tracing::error!(
-                                event = "gateway_reply_failed",
-                                category = error.category(),
-                                "gateway.reply.failed"
+                            dekopon_core::error_event!(
+                                event: "gateway_reply_failed",
+                                class: error.category(),
+                                error: &error
                             )
                         });
                         break;

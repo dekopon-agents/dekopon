@@ -90,7 +90,7 @@ impl TelegramTransport {
         token.retain(|c| !c.is_whitespace());
         let http = credential_client(POLL_TIMEOUT)
             .build()
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         Ok(Self {
             name,
             http: http.clone(),
@@ -117,7 +117,14 @@ impl TelegramTransport {
             self.driver.url("getUpdates"),
             self.offset
         );
-        let body = decode(self.http.get(url).send().await.map_err(request_failed)?).await?;
+        let body = decode(
+            self.http
+                .get(url)
+                .send()
+                .await
+                .map_err(super::request_failed)?,
+        )
+        .await?;
         let updates = body["result"]
             .as_array()
             .ok_or(TransportError::Response)?
@@ -146,11 +153,11 @@ impl TelegramTransport {
                     // or the button spins until the run notices it stopped.
                     let driver = Arc::clone(&self.driver);
                     if let Err(error) = driver.ack(&press).instrument(received.clone()).await {
-                        tracing::warn!(
-                            event = "gateway_transport_ack_failed",
-                            transport = %self.name,
-                            category = error.category(),
-                            "gateway.transport.ack.failed"
+                        dekopon_core::warn_event!(
+                            event: "gateway_transport_ack_failed",
+                            class: error.category(),
+                            error: &error,
+                            transport = %self.name
                         );
                     }
                     self.pending
@@ -389,7 +396,7 @@ impl ChatTransport for TelegramTransport {
                     .get(self.driver.url("getMe"))
                     .send()
                     .await
-                    .map_err(request_failed)?,
+                    .map_err(super::request_failed)?,
             )
             .await?;
             let handle = body["result"]["username"]
@@ -440,7 +447,7 @@ impl AssetFetcher for TelegramDriver {
                     .query(&[("file_id", file_id.as_str())])
                     .send()
                     .await
-                    .map_err(request_failed)?,
+                    .map_err(super::request_failed)?,
             )
             .await?;
             let path = described["result"]["file_path"]
@@ -455,7 +462,7 @@ impl AssetFetcher for TelegramDriver {
                 ))
                 .send()
                 .await
-                .map_err(request_failed)?;
+                .map_err(super::request_failed)?;
             if !response.status().is_success() {
                 return Err(TransportError::Service {
                     code: response.status().as_u16().to_string(),
@@ -471,7 +478,7 @@ impl AssetFetcher for TelegramDriver {
                 });
             }
             let mut body = asset_buffer(response.content_length(), limit);
-            while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
+            while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
                 let size = body.len().saturating_add(chunk.len()) as u64;
                 if size > max_bytes {
                     return Err(TransportError::AssetTooLarge {
@@ -703,8 +710,8 @@ impl TelegramDriver {
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(request_failed)?;
-        let bytes = response.bytes().await.map_err(request_failed)?;
+            .map_err(super::request_failed)?;
+        let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
         if body["ok"] == Value::Bool(true) {
@@ -1175,13 +1182,13 @@ impl TelegramDriver {
         let mut retry = RateLimitRetry::Once;
         loop {
             let response = request()
-                .map_err(request_failed)?
+                .map_err(super::request_failed)?
                 .send()
                 .await
-                .map_err(request_failed)?;
+                .map_err(super::request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
-            let bytes = response.bytes().await.map_err(request_failed)?;
+            let bytes = response.bytes().await.map_err(super::request_failed)?;
             let mut body = super::reply_body(status, &bytes)?;
             if status.is_success() && body["ok"] == true {
                 let result = body["result"].take();
@@ -1272,24 +1279,20 @@ fn first_part_failure(error: TransportError) -> TransportError {
         reason,
     } = &error
     {
-        tracing::warn!(
-            event = "gateway_reply_refused",
+        dekopon_core::warn_event!(
+            event: "gateway_reply_refused",
+            class: "service",
             http.response.status_code = status,
             service_code,
-            reason = reason.as_ref().map(tracing::field::display),
-            "gateway.reply.refused"
+            reason = reason.as_ref().map(tracing::field::display)
         );
     }
     error
 }
 
-fn request_failed(source: reqwest::Error) -> TransportError {
-    TransportError::Request(Box::new(source.without_url()))
-}
-
 async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
     let status = response.status();
-    let bytes = response.bytes().await.map_err(request_failed)?;
+    let bytes = response.bytes().await.map_err(super::request_failed)?;
     let body =
         serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
     if status.is_success() && body["ok"] == Value::Bool(true) {

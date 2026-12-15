@@ -151,13 +151,12 @@ impl RefusalLog {
 fn refuse(state: &WebhookState, refusal: Refusal, status: StatusCode) -> Response {
     let admitted = state.refusals.lock().admit(refusal, Instant::now());
     if let Some(suppressed) = admitted {
-        tracing::warn!(
-            event = "gateway_whatsapp_webhook_refused",
+        dekopon_core::warn_event!(
+            event: "gateway_whatsapp_webhook_refused",
+            class: refusal.reason(),
             transport = %state.name,
-            reason = refusal.reason(),
             status = status.as_u16(),
-            suppressed,
-            "gateway.whatsapp.webhook.refused"
+            suppressed
         );
     }
     content_free(status)

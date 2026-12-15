@@ -204,7 +204,7 @@ impl ConsoleSink {
                     let total = dropped.load(Ordering::Relaxed);
                     if total != reported {
                         NOTICE_DROPPED.set(false);
-                        tracing::warn!(
+                        dekopon_core::warn_event!(
                             audit.event = "telemetry.console.dropped",
                             console.dropped.lines = total,
                             "telemetry.console.dropped"
@@ -316,7 +316,7 @@ impl ConsoleWorker {
         *self.state.lock() = ConsoleState::Direct(output);
         let total = self.dropped.load(Ordering::Relaxed);
         if total != reported {
-            tracing::warn!(
+            dekopon_core::warn_event!(
                 audit.event = "telemetry.console.dropped",
                 console.dropped.lines = total,
                 "telemetry.console.dropped"

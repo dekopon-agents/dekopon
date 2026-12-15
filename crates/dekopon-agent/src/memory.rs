@@ -159,15 +159,20 @@ impl RecordBuilder {
                             bytes,
                         }));
                     } else {
-                        tracing::warn!(
+                        dekopon_core::warn_event!(
+                            event: "agent_memory_opaque_dropped",
+                            class: "too-large",
                             memory.opaque.dropped = 1,
-                            memory.opaque.bytes = bytes.bytes().len(),
-                            "memory opaque capture exceeded its cap"
+                            memory.opaque.bytes = bytes.bytes().len()
                         );
                     }
                 }
             }
-            Err(error) => tracing::warn!(%error, "memory opaque capture failed"),
+            Err(error) => dekopon_core::warn_event!(
+                event: "agent_memory_opaque_failed",
+                class: "encode",
+                error: &error
+            ),
         }
         if let Some(text) = &turn.content {
             self.original

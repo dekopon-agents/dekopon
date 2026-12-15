@@ -216,23 +216,21 @@ impl ChatGptSubscription {
             _ => (true, "credential-unusable"),
         };
         if permanent {
-            tracing::error!(
-                event = "broker_chatgpt_credential_reauth_required",
+            dekopon_core::error_event!(
+                event: "broker_chatgpt_credential_reauth_required",
+                class: category,
+                error: error,
                 credential = %self.drn,
                 path = %self.credential.path().display(),
-                category = category,
-                error = %error_chain(error),
-                remedy = "dekopon-gatewayd auth chatgpt login --auth-file",
-                "broker.chatgpt.credential.reauth.required"
+                remedy = "dekopon-gatewayd auth chatgpt login --auth-file"
             );
             RefreshError::ReauthorizationRequired
         } else {
-            tracing::warn!(
-                event = "broker_chatgpt_credential_refresh_failed",
-                credential = %self.drn,
-                category = category,
-                error = %error_chain(error),
-                "broker.chatgpt.credential.refresh.failed"
+            dekopon_core::warn_event!(
+                event: "broker_chatgpt_credential_refresh_failed",
+                class: category,
+                error: error,
+                credential = %self.drn
             );
             RefreshError::Unavailable { category }
         }

@@ -463,26 +463,25 @@ where
     assets.shutdown().await;
     while let Some(result) = readers.join_next().await {
         match result {
-            Ok(Err(problem)) => tracing::warn!(
-                event = "gateway_transport_stopped",
-                transport = %problem.transport,
-                category = problem.source.category(),
-                "gateway.transport.stopped"
+            Ok(Err(problem)) => dekopon_core::warn_event!(
+                event: "gateway_transport_stopped",
+                class: problem.source.category(),
+                error: &problem.source,
+                transport = %problem.transport
             ),
-            Err(error) if !error.is_cancelled() => tracing::error!(
-                event = "gateway_transport_task_failed",
-                failure = dekopon_core::TaskOutcome::from_join_error(error).category(),
-                "gateway.transport.task.failed"
+            Err(error) if !error.is_cancelled() => dekopon_core::error_event!(
+                event: "gateway_transport_task_failed",
+                class: dekopon_core::TaskOutcome::from_join_error(error).category()
             ),
             Ok(Ok(())) | Err(_) => {}
         }
     }
     drop(sender);
     if let Err(error) = terminal {
-        tracing::error!(
-            event = "gateway_stopped",
-            reason = "transport-failed",
-            "gateway.stopped"
+        dekopon_core::error_event!(
+            event: "gateway_stopped",
+            class: "transport-failed",
+            error: &error
         );
         return Err(error);
     }
@@ -496,35 +495,31 @@ where
             Ok(())
         }
         ServeOutcome::TransportsLost => {
-            tracing::error!(
-                event = "gateway_stopped",
-                reason = "transports-lost",
-                "gateway.stopped"
-            );
+            dekopon_core::error_event!(event: "gateway_stopped", class: "transports-lost");
             Err(GatewaydError::TransportsLost)
         }
         ServeOutcome::ReloadStopped(cause) => {
-            tracing::error!(
-                event = "gateway_stopped",
-                reason = "reload-stopped",
-                "gateway.stopped"
+            dekopon_core::error_event!(
+                event: "gateway_stopped",
+                class: "reload-stopped",
+                error: cause.as_ref()
             );
             Err(*cause)
         }
         ServeOutcome::ReloadPanicked(failure) => {
-            tracing::error!(
-                event = "gateway_stopped",
-                reason = "reload-task-failed",
-                "gateway.stopped"
+            dekopon_core::error_event!(
+                event: "gateway_stopped",
+                class: "reload-task-failed",
+                error: &failure
             );
             Err(GatewaydError::ReloadTask(failure))
         }
         ServeOutcome::StoreFailed(cause) => {
-            tracing::error!(
-                event = "gateway_stopped",
-                reason = "store-failed",
-                error.category = cause.category(),
-                "gateway.stopped"
+            dekopon_core::error_event!(
+                event: "gateway_stopped",
+                class: "store-failed",
+                error: &cause,
+                error.category = cause.category()
             );
             Err(GatewaydError::Store(cause))
         }
@@ -572,10 +567,10 @@ async fn acquire_store(
     let acquired = match persistence {
         store::Persistence::Memory => {
             if config.wakes.is_some() || config.routes.iter().any(|route| route.follow) {
-                tracing::warn!(
-                    event = "gateway_store_memory",
-                    warning = "waits-lost-on-restart",
-                    "gateway.store.memory"
+                dekopon_core::warn_event!(
+                    event: "gateway_store_memory",
+                    class: "memory-only",
+                    warning = "waits-lost-on-restart"
                 );
             }
             return Ok((None, None, restored));
@@ -762,10 +757,10 @@ fn start_metering_tasks(
 ) -> Result<(JoinSet<()>, Option<Arc<dekopon_model_proxy::ModelProxy>>), GatewaydError> {
     let mut owned_tasks = JoinSet::new();
     for subject in proxy::listed_guests(config.proxy.as_ref()) {
-        tracing::warn!(
-            event = "gateway_proxy_guest_models_deprecated",
-            vm.subject = subject,
-            "gateway.proxy.guest_models_deprecated"
+        dekopon_core::warn_event!(
+            event: "gateway_proxy_guest_models_deprecated",
+            class: "deprecated",
+            vm.subject = subject
         );
     }
     let boot_proxy = config
@@ -1196,11 +1191,7 @@ fn observe_session(result: Result<(), tokio::task::JoinError>) {
         && !error.is_cancelled()
     {
         let failure = dekopon_core::TaskOutcome::from_join_error(error);
-        tracing::error!(
-            event = "gateway_session_task_failed",
-            failure = failure.category(),
-            "gateway.session.task.failed"
-        );
+        dekopon_core::error_event!(event: "gateway_session_task_failed", class: failure.category());
     }
 }
 
@@ -1273,23 +1264,39 @@ fn spawn_tick(
             )
         }))
     });
-    let result = ticket.spawn(threads::Work::Tick, move || {
-        let _admission = admission;
-        wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
-    }).map_err(|error| {
-        tracing::error!(event = "gateway_wake_task_failed", error.kind = ?error.kind(), "gateway.wake.task.failed");
-        threads::Failure::Spawn { kind: error.kind() }
-    })?;
+    let result = ticket
+        .spawn(threads::Work::Tick, move || {
+            let _admission = admission;
+            wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
+        })
+        .map_err(|error| {
+            dekopon_core::error_event!(
+                event: "gateway_wake_task_failed",
+                class: error.kind(),
+                error: &error
+            );
+            threads::Failure::Spawn { kind: error.kind() }
+        })?;
     ticks.spawn(async move {
         match result.await {
             Ok(Ok(end)) => end,
             Ok(Err(failure)) => {
-                tracing::error!(event = "gateway_wake_task_failed", failure = failure.category(), error = %failure, "gateway.wake.task.failed");
-                wake::TickEnd { wake, result: wake::TickResult::Panicked }
+                dekopon_core::error_event!(
+                    event: "gateway_wake_task_failed",
+                    class: failure.category(),
+                    error: &failure
+                );
+                wake::TickEnd {
+                    wake,
+                    result: wake::TickResult::Panicked,
+                }
             }
             Err(_closed) => {
-                tracing::error!(event = "gateway_wake_task_failed", failure = "cancelled", "gateway.wake.task.failed");
-                wake::TickEnd { wake, result: wake::TickResult::Gone }
+                dekopon_core::error_event!(event: "gateway_wake_task_failed", class: "cancelled");
+                wake::TickEnd {
+                    wake,
+                    result: wake::TickResult::Gone,
+                }
             }
         }
     });
@@ -1394,13 +1401,12 @@ async fn read_transport(
     };
     loop {
         for transport in std::iter::once(&name).chain(&sibling) {
-            tracing::error!(
-                event = "gateway_transport_down",
+            dekopon_core::error_event!(
+                event: "gateway_transport_down",
+                class: cause.category(),
+                error: &error,
                 transport = %transport,
-                category = cause.category(),
-                error = %dekopon_core::error_chain(&error),
-                since = %since,
-                "gateway.transport.down"
+                since = %since
             );
         }
         tokio::time::sleep(DOWN_REPORT_INTERVAL).await;

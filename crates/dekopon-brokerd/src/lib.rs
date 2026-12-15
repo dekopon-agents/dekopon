@@ -144,10 +144,10 @@ fn raise_nofile_limit() -> rustix::process::Rlimit {
             },
         )
     {
-        tracing::warn!(
-            event = "broker_fd_limit_raise_failed",
-            error = %error,
-            "broker.fd_limit.raise.failed"
+        dekopon_core::warn_event!(
+            event: "broker_fd_limit_raise_failed",
+            class: error.kind(),
+            error: &error
         );
     }
     getrlimit(Resource::Nofile)
@@ -247,10 +247,10 @@ where
         // Unlinking at admission close sends a new connect to NotFound, which clients retry,
         // instead of into a listener that will never accept it.
         if let Err(error) = socket_guard.cleanup() {
-            tracing::warn!(
-                event = "broker_socket_cleanup_failed",
-                error = %error_chain(&error),
-                "broker.socket.cleanup.failed"
+            dekopon_core::warn_event!(
+                event: "broker_socket_cleanup_failed",
+                class: "cleanup",
+                error: &error
             );
         }
     };
@@ -288,10 +288,10 @@ where
     // mask the real failure and skip logging broker_stopped.
     let cleanup = socket_guard.cleanup();
     if let Err(error) = &cleanup {
-        tracing::warn!(
-            event = "broker_socket_cleanup_failed",
-            error = %error_chain(error),
-            "broker.socket.cleanup.failed"
+        dekopon_core::warn_event!(
+            event: "broker_socket_cleanup_failed",
+            class: "cleanup",
+            error: error
         );
     }
 
@@ -716,24 +716,24 @@ impl Coordination {
             let mut state = self.state.lock();
             if state.unreported(refusal) {
                 if unreadable {
-                    tracing::warn!(
-                        event = "broker_reload_monitor_failed",
+                    dekopon_core::warn_event!(
+                        event: "broker_reload_monitor_failed",
+                        class: "config-unreadable",
                         applied = false,
                         active_generation.digest = %state.active.digest,
                         rejected_generation.digest = %raw.digest(),
-                        error = %error,
-                        "broker.reload.monitor.failed"
+                        error = %error
                     );
                 } else {
                     state.rejected = Some(raw);
-                    tracing::warn!(
-                        event = "broker_reload_refused",
+                    dekopon_core::warn_event!(
+                        event: "broker_reload_refused",
+                        class: "candidate-refused",
                         applied = false,
                         active_generation.digest = %state.active.digest,
                         rejected_generation.digest = %raw.digest(),
                         problems = count,
-                        error = %error,
-                        "broker.reload.refused"
+                        error = %error
                     );
                 }
             }
@@ -2057,7 +2057,7 @@ pub enum StartupWarning {
 impl StartupWarning {
     fn log(&self) {
         match self {
-            Self::UnresolvedPolicyName { policy, kind, name } => tracing::warn!(
+            Self::UnresolvedPolicyName { policy, kind, name } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 {
                     audit.event = "policy.name.unresolved",
@@ -2067,12 +2067,12 @@ impl StartupWarning {
                 },
                 "{self}"
             ),
-            Self::UnloadedCapability(problem) => tracing::warn!(
+            Self::UnloadedCapability(problem) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "unloaded-capability" },
                 "{problem}"
             ),
-            Self::Broker(warning) => tracing::warn!(
+            Self::Broker(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 {
                     audit.event = "config.startup.warning",
@@ -2081,24 +2081,24 @@ impl StartupWarning {
                 },
                 "{warning}"
             ),
-            Self::Skipped { .. } | Self::RelaxedVerification { .. } => tracing::warn!(
+            Self::Skipped { .. } | Self::RelaxedVerification { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "skipped-stage" },
                 "{self}"
             ),
-            Self::SecretLint(warning) => tracing::warn!(
+            Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "secret-lint" },
                 "{warning}"
             ),
-            Self::ScopeKinds { .. } => tracing::warn!(
+            Self::ScopeKinds { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "wildcard-kind-scope" },
                 "{self}"
             ),
             Self::DefaultSecretsUnchecked
             | Self::SecretRequired { .. }
-            | Self::IdentitiesRequired => tracing::warn!(
+            | Self::IdentitiesRequired => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "unchecked-reference" },
                 "{self}"

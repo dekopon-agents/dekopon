@@ -215,11 +215,11 @@ impl App {
     }
 
     pub fn record_error(&mut self, report: ErrorReport) {
-        tracing::warn!(
+        dekopon_core::warn_event!(
             target: "dekopon_tui::error",
-            operation = report.operation.as_str(),
-            report = %report,
-            "console error"
+            event: "console_error",
+            class: report.operation.as_str(),
+            report = %report
         );
         self.notice = Some(Notice::refusal(report.summary()));
         self.last_error = Some(report);

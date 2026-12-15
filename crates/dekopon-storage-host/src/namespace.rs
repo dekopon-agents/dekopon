@@ -68,7 +68,11 @@ impl ResourceIdentity {
             return Err(StorageHostError::InvalidArgument);
         }
         let bytes = serde_json::to_vec(self).map_err(|error| {
-            tracing::error!(error = %error, "storage.identity.unencodable");
+            dekopon_core::error_event!(
+                event: "storage_identity_unencodable",
+                class: "encode",
+                error: &error
+            );
             StorageHostError::Arithmetic
         })?;
         if bytes.len() > 4_096 {
@@ -180,7 +184,11 @@ pub fn copy_agent_database(
             Ok::<_, StorageHostError>(())
         })();
         if let Err(error) = cleanup {
-            tracing::warn!(error = %dekopon_core::error_chain(&error), "storage.copy.cleanup");
+            dekopon_core::warn_event!(
+                event: "storage_copy_cleanup",
+                class: error.class(),
+                error: &error
+            );
         }
     }
     result.map_err(StorageCopyError::from)
@@ -656,12 +664,11 @@ fn select_generation(
                             )
                         }
                         (Err(check), UnprovenDisposition::Refuse) => {
-                            tracing::warn!(
-                                event = "storage_continuity_unproven",
+                            dekopon_core::warn_event!(
+                                event: "storage_continuity_unproven",
+                                class: check.label(),
                                 category = "storage",
-                                storage.namespace = %base_token,
-                                storage.continuity.check = check.label(),
-                                "storage.continuity.unproven"
+                                storage.namespace = %base_token
                             );
                             Err(StorageHostError::ContinuityUnproven { check })
                         }

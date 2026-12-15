@@ -168,7 +168,7 @@ impl SlackTransport {
     ) -> Result<Self, TransportError> {
         let http = credential_client(SLACK_REQUEST_TIMEOUT)
             .build()
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         let thread_ownership = Arc::new(SlackThreadOwnership::new(OWNED_THREAD_CAPACITY));
         Ok(Self {
             name: name.clone(),
@@ -230,7 +230,11 @@ impl SlackTransport {
             .and_then(|url| match reqwest::Url::parse(url) {
                 Ok(url) => url.host_str().map(str::to_owned),
                 Err(error) => {
-                    tracing::warn!(%error, "slack.workspace_url.invalid");
+                    dekopon_core::warn_event!(
+                        event: "slack_workspace_url_invalid",
+                        class: "url-parse",
+                        error: &error
+                    );
                     None
                 }
             });
@@ -250,11 +254,11 @@ impl SlackTransport {
         let socket = match timeout(self.deadline, open_socket(url)).await {
             Ok(socket) => socket?,
             Err(_) => {
-                tracing::warn!(
-                    event = "gateway_transport_silent",
+                dekopon_core::warn_event!(
+                    event: "gateway_transport_silent",
+                    class: "open-timeout",
                     transport = %self.name,
-                    phase = "open",
-                    "gateway.transport.silent"
+                    phase = "open"
                 );
                 return Err(TransportError::Closed);
             }
@@ -275,11 +279,11 @@ impl SlackTransport {
             Ok(Some(Ok(Message::Close(_))) | None) => return Err(TransportError::Closed),
             Ok(Some(Err(source))) => return Err(TransportError::Request(Box::new(source))),
             Err(_) => {
-                tracing::warn!(
-                    event = "gateway_transport_silent",
+                dekopon_core::warn_event!(
+                    event: "gateway_transport_silent",
+                    class: "read-timeout",
                     transport = %self.name,
-                    phase = "read",
-                    "gateway.transport.silent"
+                    phase = "read"
                 );
                 return Err(TransportError::Closed);
             }
@@ -342,12 +346,12 @@ impl SlackTransport {
             return Ok(());
         };
         if let Err(error) = button.ack(&press).await {
-            tracing::warn!(
-                event = "gateway_progress_degraded",
+            dekopon_core::warn_event!(
+                event: "gateway_progress_degraded",
+                class: error.category(),
+                error: &error,
                 transport = %self.name,
-                surface = "cancel-ack",
-                category = error.category(),
-                "gateway.progress.degraded"
+                surface = "cancel-ack"
             );
         }
         self.pending
@@ -1203,6 +1207,14 @@ impl ChannelKindLookupError {
         let mut slack_error = None;
         let mut needed = None;
         let mut hint = None;
+        let error = match self {
+            Self::Request(error) => Some(dekopon_core::cause_chain(error)),
+            Self::Response(error) => Some(dekopon_core::cause_chain(error)),
+            Self::InvalidChannelId
+            | Self::RateLimited
+            | Self::MissingScope { .. }
+            | Self::Flags => None,
+        };
         let (cause, cause_type) = match self {
             Self::InvalidChannelId => ("channel-id", None),
             Self::RateLimited => ("rate-limited", None),
@@ -1226,8 +1238,9 @@ impl ChannelKindLookupError {
         };
         received.record("drop.reason", "conversation-unresolved");
         if let Some(ts) = mention_ts {
-            tracing::warn!(
-                event = "gateway_conversation_unresolved",
+            dekopon_core::warn_event!(
+                event: "gateway_conversation_unresolved",
+                class: cause,
                 transport,
                 conversation.container = %dekopon_core::bounded_attribute(team),
                 conversation.id = %dekopon_core::bounded_attribute(channel),
@@ -1235,9 +1248,8 @@ impl ChannelKindLookupError {
                 slack.error = slack_error,
                 slack.needed = needed,
                 hint,
-                cause,
                 cause_type,
-                "Ignored Slack mention because conversations.info could not resolve the conversation"
+                error
             );
             return;
         }
@@ -1657,11 +1669,7 @@ impl ChatHistory for SlackReplier {
         const MAX_METADATA_BYTES: usize = 512 * 1024;
         let status = response.status();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
             if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
                 return Err(TransportError::AssetTooLarge {
                     size: bytes.len().saturating_add(chunk.len()) as u64,
@@ -1723,11 +1731,12 @@ impl NativeStatus for SlackReplier {
             && permanent_agent_error(error)
             && self.agent_status_available.swap(false, Ordering::AcqRel)
         {
-            tracing::warn!(
-                event = "gateway_progress_degraded",
+            dekopon_core::warn_event!(
+                event: "gateway_progress_degraded",
+                class: error.category(),
+                error: error,
                 transport = "slack",
-                surface = "agent-status",
-                "gateway.progress.degraded"
+                surface = "agent-status"
             );
         }
         result
@@ -2007,16 +2016,16 @@ impl TextPosts<'_> {
                 .body(encoded.clone())
                 .send()
                 .await
-                .map_err(|source| TransportError::Request(Box::new(source)))
+                .map_err(super::request_failed)
         };
         let mut response = post().await?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let backoff = retry_after(response.headers()).as_secs();
-            tracing::warn!(
-                event = "gateway_reply_rate_limited",
+            dekopon_core::warn_event!(
+                event: "gateway_reply_rate_limited",
+                class: "rate-limited",
                 transport = "slack",
-                retry_after_seconds = backoff,
-                "gateway.reply.rate.limited"
+                retry_after_seconds = backoff
             );
             drop(response);
             tokio::select! {
@@ -2051,11 +2060,10 @@ impl SlackReplier {
         }
         self.send_reply(target, reply, stop).await.map_err(|error| {
             let cause = error.category();
-            tracing::warn!(
-                event = "gateway_slack_post_failed",
-                category = cause,
-                error = %error,
-                "gateway.slack.post.failed"
+            dekopon_core::warn_event!(
+                event: "gateway_slack_post_failed",
+                class: error.category(),
+                error: &error
             );
             if let TransportError::AttachmentsMissing { failed } = error {
                 PostError::Partial { failed }
@@ -2117,12 +2125,12 @@ impl SlackReplier {
             match upload {
                 Ok(file) => uploaded.push(file),
                 Err(error) => {
-                    tracing::warn!(
-                        event = "gateway_reply_attachment_failed",
+                    dekopon_core::warn_event!(
+                        event: "gateway_reply_attachment_failed",
+                        class: error.category(),
+                        error: &error,
                         transport = "slack",
-                        attachment.index = index,
-                        category = error.category(),
-                        "gateway.reply.attachment.failed"
+                        attachment.index = index
                     );
                     missing.push(index);
                     cause.get_or_insert(error);
@@ -2161,12 +2169,12 @@ impl SlackReplier {
                 if logged.next_if_eq(&index).is_some() {
                     continue;
                 }
-                tracing::warn!(
-                    event = "gateway_reply_attachment_failed",
+                dekopon_core::warn_event!(
+                    event: "gateway_reply_attachment_failed",
+                    class: error.category(),
+                    error: &error,
                     transport = "slack",
-                    attachment.index = index,
-                    category = error.category(),
-                    "gateway.reply.attachment.failed"
+                    attachment.index = index
                 );
             }
             return Err(error);
@@ -2194,7 +2202,7 @@ impl SlackReplier {
                 .form(&[("filename", filename.as_str()), ("length", length.as_str())])
                 .send()
                 .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?,
+                .map_err(super::request_failed)?,
         )
         .await?;
         let upload_url = described["upload_url"]
@@ -2215,7 +2223,7 @@ impl SlackReplier {
             .body(image.bytes)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if !uploaded.status().is_success() {
             return Err(TransportError::Service {
                 code: format!("http-{}", uploaded.status().as_u16()),
@@ -2270,7 +2278,7 @@ impl SlackReplier {
                 .body(serde_json::to_vec(&body).map_err(|_| TransportError::Response)?)
                 .send()
                 .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?,
+                .map_err(super::request_failed)?,
         )
         .await?;
         let shared = completed["files"].as_array();
@@ -2325,11 +2333,12 @@ impl SlackReplier {
                 .assistant_status_available
                 .swap(false, Ordering::AcqRel)
         {
-            tracing::warn!(
-                event = "gateway_progress_degraded",
+            dekopon_core::warn_event!(
+                event: "gateway_progress_degraded",
+                class: error.category(),
+                error: error,
                 transport = "slack",
-                surface = "assistant-status",
-                "gateway.progress.degraded"
+                surface = "assistant-status"
             );
         }
         result
@@ -2359,12 +2368,12 @@ impl SlackReplier {
         if let Some(cause) = PermanentReactionError::classify(error)
             && self.reaction_available.swap(false, Ordering::AcqRel)
         {
-            tracing::warn!(
-                event = "gateway_progress_degraded",
+            dekopon_core::warn_event!(
+                event: "gateway_progress_degraded",
+                class: cause.category(),
+                error: error,
                 transport = %self.name,
-                surface = "reaction",
-                category = cause.category(),
-                "gateway.progress.degraded"
+                surface = "reaction"
             );
         }
     }
@@ -2456,7 +2465,7 @@ impl SlackReplier {
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             self.begin_cooldown(retry_after(response.headers()));
             return Err(TransportError::Service {
@@ -2744,7 +2753,7 @@ impl SlackReplier {
             )
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+            .map_err(super::request_failed)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             self.begin_cooldown(retry_after(response.headers()));
             return Err(TransportError::Service {
@@ -3565,11 +3574,7 @@ impl AssetFetcher for SlackReplier {
             // at all, so only the cutoff applied while reading each chunk actually bounds it.
             let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
             let mut body = asset_buffer(response.content_length(), limit);
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
                 let size = body.len().saturating_add(chunk.len()) as u64;
                 if size > max_bytes {
                     return Err(TransportError::AssetTooLarge {
@@ -3598,7 +3603,7 @@ impl SlackReplier {
             )
             .send()
             .await
-            .map_err(|source| TransportError::Request(Box::new(source)))
+            .map_err(super::request_failed)
     }
 }
 
@@ -3657,7 +3662,7 @@ async fn post_form(
         .body(Vec::new())
         .send()
         .await
-        .map_err(|source| TransportError::Request(Box::new(source)))?;
+        .map_err(super::request_failed)?;
     check_ok(response).await
 }
 
@@ -3772,10 +3777,7 @@ async fn check_ok(response: reqwest::Response) -> Result<Value, TransportError> 
 }
 
 async fn read_json(response: reqwest::Response) -> Result<Value, TransportError> {
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|source| TransportError::Request(Box::new(source)))?;
+    let bytes = response.bytes().await.map_err(super::request_failed)?;
     serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)
 }
 
@@ -4319,7 +4321,7 @@ mod driver_tests {
             .collect();
         assert_eq!(degraded.len(), 1, "{}", capture.events_text());
         assert_eq!(degraded[0].field("transport"), Some("scientist-slack"));
-        assert_eq!(degraded[0].field("category"), Some(code));
+        assert_eq!(degraded[0].field("error.type"), Some(code));
         let records = capture.text();
         for token in ["xoxb-test-bot-token", "xapp-test-app-token"] {
             assert!(!records.contains(token));
@@ -5177,7 +5179,7 @@ mod driver_tests {
                 drops[0],
                 dekopon_test_support::Record::Event { level: "WARN", .. }
             ));
-            assert_eq!(drops[0].field("cause"), Some(cause));
+            assert_eq!(drops[0].field("error.type"), Some(cause));
             assert_eq!(drops[0].field("slack.error"), slack_error);
             assert_eq!(drops[0].field("slack.needed"), None);
             assert_eq!(drops[0].field("hint"), None);

@@ -584,7 +584,7 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
     assert!(!capture.events_text().contains("private-body"));
     let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
     assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].field("reason"), Some("broker-prepare"));
+    assert_eq!(refused[0].field("error.type"), Some("broker-prepare"));
     assert_eq!(refused[0].field("cause"), Some("refused"));
 }
 
@@ -703,7 +703,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     gateway.reconcile().await;
     let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
     assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].field("reason"), Some("proxy-model"));
+    assert_eq!(refused[0].field("error.type"), Some("proxy-model"));
     let error = refused[0]
         .field("error")
         .expect("the refusal names its reason");
@@ -727,7 +727,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     gateway.reconcile().await;
     let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
     assert_eq!(refused.len(), 2);
-    assert_eq!(refused[1].field("reason"), Some("proxy-model"));
+    assert_eq!(refused[1].field("error.type"), Some("proxy-model"));
     let error = refused[1].field("error").unwrap();
     assert!(
         error.contains("\"claude\" credential could not be opened"),
