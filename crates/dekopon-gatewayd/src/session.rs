@@ -1799,7 +1799,19 @@ impl CancelOutcome {
     }
 }
 
-pub(crate) struct PendingNotice(StopCause);
+pub(crate) enum PendingNotice {
+    Stopped(StopCause),
+    Undelivered(crate::progress::UndeliveredAnswer),
+}
+
+impl PendingNotice {
+    fn text(&self) -> String {
+        match self {
+            Self::Stopped(cause) => cause.notice(),
+            Self::Undelivered(answer) => answer.notice(),
+        }
+    }
+}
 
 pub(crate) struct SessionRunner {
     pub broker: ResolvedBroker,
@@ -3390,7 +3402,7 @@ async fn session_turn(
         .pending_notices
         .lock()
         .remove(&key)
-        .map(|PendingNotice(cause)| cause.notice());
+        .map(|notice| notice.text());
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
     let text = PromptFrame {
         inventory: Some(&inventory),
@@ -4653,6 +4665,12 @@ async fn session_turn(
         revoke_thread_ownership(runner, message).await;
     }
     let delivery = progress.terminal(terminal).await;
+    if let Delivery::Undelivered { answer, .. } = &delivery {
+        runner
+            .pending_notices
+            .lock()
+            .insert(key.clone(), PendingNotice::Undelivered(answer.clone()));
+    }
     let delivered = delivery.accepted();
     if delivered {
         reply_delivered(completed_outcome);
@@ -4727,7 +4745,7 @@ async fn session_turn(
         (
             Ok(_),
             Delivery::Stopped { .. }
-            | Delivery::PartialText { .. }
+            | Delivery::Undelivered { .. }
             | Delivery::Failed { .. }
             | Delivery::NotDelivered,
         ) => AssetDeliveryDisposition::Failed,
@@ -4977,7 +4995,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     runner
         .pending_notices
         .lock()
-        .insert(key.clone(), PendingNotice(cause));
+        .insert(key.clone(), PendingNotice::Stopped(cause));
     Terminal::Stopped(cause)
 }
 

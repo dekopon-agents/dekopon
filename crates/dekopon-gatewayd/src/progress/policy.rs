@@ -24,15 +24,15 @@ use crate::{
         WorkingReaction,
     },
     progress::{
-        KeepAlive, StopCause,
+        KeepAlive, StopCause, UndeliveredAnswer,
         adapter::{EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         text::{LiveNote, ProgressDetail, ProgressText, RenderState},
     },
     session::SessionCancellation,
     transport::{
-        ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, ReplyTarget, Status,
-        StreamedText, TextStream, TransportError, slack::plan::Plan,
+        ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
+        Status, StreamedText, TextStream, TransportError, slack::plan::Plan,
     },
 };
 
@@ -42,6 +42,12 @@ const RETRY_REFRESH: Duration = Duration::from_secs(15);
 const STATUS_RETRY: Duration = Duration::from_secs(15);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
+
+#[derive(Clone, Copy)]
+enum MissedDeadline {
+    PostAgain,
+    Unconfirmed,
+}
 
 pub(crate) async fn bounded<T>(
     call: impl std::future::Future<Output = Result<T, TransportError>>,
@@ -184,7 +190,7 @@ impl Coordination {
     fn accept(&self, delivery: &Delivery, text: Option<String>) {
         *self.accepted.lock() = match delivery {
             Delivery::Delivered | Delivery::MissingAttachments(_) => text,
-            Delivery::Stopped { confirmed } | Delivery::PartialText { confirmed, .. } => {
+            Delivery::Stopped { confirmed } | Delivery::Undelivered { confirmed, .. } => {
                 text.filter(|_| *confirmed > 0).map(|mut text| {
                     text.truncate(*confirmed);
                     text
@@ -549,9 +555,10 @@ pub(crate) enum Delivery {
     Stopped {
         confirmed: usize,
     },
-    PartialText {
+    Undelivered {
         confirmed: usize,
         cause: &'static str,
+        answer: UndeliveredAnswer,
     },
     Delivered,
     MissingAttachments(Vec<usize>),
@@ -567,7 +574,7 @@ impl Delivery {
             Self::Delivered | Self::MissingAttachments(_) => true,
             Self::Partial { .. }
             | Self::Stopped { .. }
-            | Self::PartialText { .. }
+            | Self::Undelivered { .. }
             | Self::Failed { .. }
             | Self::NotDelivered => false,
         }
@@ -576,7 +583,7 @@ impl Delivery {
     pub(crate) fn failure(&self) -> Option<&'static str> {
         match self {
             Self::Failed { cause }
-            | Self::PartialText { cause, .. }
+            | Self::Undelivered { cause, .. }
             | Self::Partial { cause, .. } => Some(cause),
             Self::NotDelivered
             | Self::Stopped { .. }
@@ -598,12 +605,26 @@ impl Delivery {
                     TransportError::AnswerStopped { confirmed } => {
                         return Self::Stopped { confirmed };
                     }
-                    TransportError::PartialText { confirmed, source } => {
+                    TransportError::Undelivered {
+                        confirmed,
+                        fate,
+                        source,
+                    } => {
                         let reason = source.category();
                         cause = Some(reason);
-                        Self::PartialText {
+                        let said = if let TransportError::Service { code } = &*source {
+                            format!("Slack said {}", code.logged())
+                        } else {
+                            source.category().to_owned()
+                        };
+                        Self::Undelivered {
                             confirmed,
                             cause: reason,
+                            answer: UndeliveredAnswer {
+                                fate,
+                                rest: confirmed > 0,
+                                said,
+                            },
                         }
                     }
                     TransportError::AttachmentsMissing { failed } => {
@@ -1475,6 +1496,11 @@ impl Live {
                 })
                 .await;
             self.coordination.accept(&delivery, self.sent.take());
+            if let Delivery::Undelivered { answer, .. } = &delivery {
+                let line = OutboundReply::text(answer.line());
+                self.finalize_in_place(line, generation, MissedDeadline::PostAgain)
+                    .await;
+            }
             delivery
         }
     }
@@ -1485,9 +1511,9 @@ impl Live {
             Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
                 self.cancellation.source().unwrap_or(CancelSource::Operator),
             ))),
-            Delivery::PartialText { .. } => Some(Terminal::Failed(
-                "I couldn't deliver the rest of my answer.".to_owned(),
-            )),
+            Delivery::Undelivered { answer, .. } => {
+                Some(Terminal::Failed(answer.line().to_owned()))
+            }
             Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
                 Some(Terminal::Failed("I couldn't deliver my answer.".to_owned()))
             }
@@ -1508,8 +1534,12 @@ impl Live {
             Some(Terminal::Failed(line)) => line,
             Some(Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_)) | None => return,
         };
-        self.finalize_in_place(OutboundReply::text(line), generation)
-            .await;
+        self.finalize_in_place(
+            OutboundReply::text(line),
+            generation,
+            MissedDeadline::PostAgain,
+        )
+        .await;
     }
 
     async fn send_terminal(
@@ -1520,7 +1550,10 @@ impl Live {
     ) -> Delivery {
         record_terminal(&terminal, &self.counters, self.edits, self.keep_alives);
         match terminal {
-            Terminal::Answered(reply) => self.finalize(reply, generation).await,
+            Terminal::Answered(reply) => {
+                self.finalize(reply, generation, MissedDeadline::Unconfirmed)
+                    .await
+            }
             Terminal::Question(task) => {
                 let (Some(slack), Some(target)) = (self.driver.slack(), self.target.as_ref())
                 else {
@@ -1530,13 +1563,19 @@ impl Live {
                 Delivery::of(slack.ask(target, task).await)
             }
             Terminal::Failed(line) if self.visibility.defers_activity() => {
-                self.finalize(OutboundReply::text(line), generation).await
+                self.finalize(
+                    OutboundReply::text(line),
+                    generation,
+                    MissedDeadline::PostAgain,
+                )
+                .await
             }
             Terminal::Failed(line) => match streamed {
                 Some(partial) => {
                     self.finalize(
                         OutboundReply::text(ended(partial.as_str(), &line)),
                         generation,
+                        MissedDeadline::PostAgain,
                     )
                     .await
                 }
@@ -1557,12 +1596,17 @@ impl Live {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
+                            MissedDeadline::PostAgain,
                         )
                         .await
                     }
                     (StopCause::Cancelled(_), None) => {
-                        self.finalize(OutboundReply::text(stopped), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(stopped),
+                            generation,
+                            MissedDeadline::PostAgain,
+                        )
+                        .await
                     }
                     (
                         StopCause::Model(..)
@@ -1574,6 +1618,7 @@ impl Live {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
+                            MissedDeadline::PostAgain,
                         )
                         .await
                     }
@@ -1596,8 +1641,12 @@ impl Live {
             Terminal::Silent => {
                 match streamed.filter(|partial| !partial.is_empty()) {
                     Some(partial) => {
-                        self.finalize_in_place(OutboundReply::text(partial.as_str()), generation)
-                            .await;
+                        self.finalize_in_place(
+                            OutboundReply::text(partial.as_str()),
+                            generation,
+                            MissedDeadline::PostAgain,
+                        )
+                        .await;
                     }
                     None => self.discard().await,
                 }
@@ -1631,17 +1680,27 @@ impl Live {
             .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
     }
 
-    async fn finalize(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
+    async fn finalize(
+        &mut self,
+        reply: OutboundReply,
+        generation: u64,
+        missed: MissedDeadline,
+    ) -> Delivery {
         if self.message.is_some()
             && self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
         {
             self.discard().await;
             return self.deliver(reply).await;
         }
-        self.finalize_in_place(reply, generation).await
+        self.finalize_in_place(reply, generation, missed).await
     }
 
-    async fn finalize_in_place(&mut self, mut reply: OutboundReply, generation: u64) -> Delivery {
+    async fn finalize_in_place(
+        &mut self,
+        mut reply: OutboundReply,
+        generation: u64,
+        missed: MissedDeadline,
+    ) -> Delivery {
         if let Some(message) = self.message.clone() {
             let driver = Arc::clone(&self.driver);
             let mut below = Self::images_thread(&message, &reply)
@@ -1691,7 +1750,19 @@ impl Live {
                     );
                     if category == DEADLINE_MISSED {
                         self.message = None;
-                        return self.deliver(reply).await;
+                        return match missed {
+                            MissedDeadline::PostAgain => self.deliver(reply).await,
+                            // The edit may still land, and an answer is never posted twice.
+                            MissedDeadline::Unconfirmed => Delivery::Undelivered {
+                                confirmed: 0,
+                                cause: DEADLINE_MISSED,
+                                answer: UndeliveredAnswer {
+                                    fate: PostFate::Unconfirmed,
+                                    rest: false,
+                                    said: DEADLINE_MISSED.to_owned(),
+                                },
+                            },
+                        };
                     }
                 }
                 None => {}
@@ -1743,7 +1814,7 @@ impl Live {
             Delivery::NotDelivered
             | Delivery::Failed { .. }
             | Delivery::Stopped { .. }
-            | Delivery::PartialText { .. } => Delivery::MissingAttachments((0..count).collect()),
+            | Delivery::Undelivered { .. } => Delivery::MissingAttachments((0..count).collect()),
         }
     }
 

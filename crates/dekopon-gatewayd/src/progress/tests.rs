@@ -2216,9 +2216,12 @@ async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline_does_not() {
-    let reply = || Call::Reply("the answer".to_owned());
-    for (refused, tail) in [(true, vec![Call::Delete, reply()]), (false, vec![reply()])] {
+async fn a_refused_finalize_is_posted_again_but_one_that_missed_its_deadline_is_not() {
+    let reply = |text: &str| Call::Reply(text.to_owned());
+    for (refused, tail) in [
+        (true, vec![Call::Delete, reply("the answer")]),
+        (false, vec![reply("I may not have delivered my answer.")]),
+    ] {
         let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
         harness.sink.emit(started());
         harness.sink.emit(answered_with_tool(1));
@@ -2232,9 +2235,10 @@ async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline
             .policy
             .terminal(Terminal::Answered(OutboundReply::text("the answer")))
             .await;
-        assert!(
+        assert_eq!(
             delivered.accepted(),
-            "refused: {refused}: the fallback is what delivered it"
+            refused,
+            "refused: {refused}: a late edit may still land, so the answer is not posted again"
         );
         let writes = harness.recorder.writes();
         assert!(
@@ -3733,7 +3737,8 @@ async fn an_image_answer_moves_below_a_steer_or_past_the_post_limit_as_before() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_image_answer_whose_edit_is_refused_or_late_keeps_its_images() {
+async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_one_is_not_posted_again()
+{
     for refused in [true, false] {
         let (mut policy, sink, recorder) = start_slack();
         sink.emit(started());
@@ -3749,21 +3754,24 @@ async fn an_image_answer_whose_edit_is_refused_or_late_keeps_its_images() {
             .terminal(Terminal::Answered(image_answer("done", 1)))
             .await;
 
-        assert_eq!(
-            delivered,
-            crate::progress::Delivery::Delivered,
-            "refused: {refused}"
-        );
-        let whole = Call::SlackReply(Sent {
-            text: "done".to_owned(),
-            footer: Some(answer_footer().line().to_owned()),
-            images: 1,
-            thread_ts: None,
-        });
+        assert_eq!(delivered.accepted(), refused, "refused: {refused}");
         let tail = if refused {
-            vec![Call::Delete, whole]
+            vec![
+                Call::Delete,
+                Call::SlackReply(Sent {
+                    text: "done".to_owned(),
+                    footer: Some(answer_footer().line().to_owned()),
+                    images: 1,
+                    thread_ts: None,
+                }),
+            ]
         } else {
-            vec![whole]
+            vec![Call::SlackReply(Sent {
+                text: "I may not have delivered my answer.".to_owned(),
+                footer: None,
+                images: 0,
+                thread_ts: None,
+            })]
         };
         let writes = recorder.writes();
         assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
