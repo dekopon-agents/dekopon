@@ -3,6 +3,8 @@ use std::time::Duration;
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
 use dekopon_model::error::{InferenceError, InferenceErrorKind, TransportFailure};
 
+use crate::transport::PostFate;
+
 use crate::session::{
     EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
     MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY,
@@ -72,6 +74,50 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
         } => "budget:wall-clock",
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UndeliveredAnswer {
+    pub fate: PostFate,
+    pub rest: bool,
+    pub said: String,
+}
+
+impl UndeliveredAnswer {
+    // Slack's code when it gave one, from the documented list or as its length, else the cause.
+    pub(crate) fn said(source: &crate::transport::TransportError) -> String {
+        if let crate::transport::TransportError::Service { code } = source {
+            format!("Slack said {}", code.logged())
+        } else {
+            source.category().to_owned()
+        }
+    }
+
+    pub(crate) const fn line(&self) -> &'static str {
+        match (self.fate, self.rest) {
+            (PostFate::Refused, false) => "I couldn't deliver my answer.",
+            (PostFate::Refused, true) => "I couldn't deliver the rest of my answer.",
+            (PostFate::Unconfirmed, false) => "I may not have delivered my answer.",
+            (PostFate::Unconfirmed, true) => "I may not have delivered the rest of my answer.",
+        }
+    }
+
+    pub(crate) fn notice(&self) -> String {
+        let answer = if self.rest {
+            "The rest of your previous answer"
+        } else {
+            "Your previous answer"
+        };
+        let said = &self.said;
+        match self.fate {
+            PostFate::Refused => format!(
+                "[gateway: {answer} was not delivered ({said}). The person has not seen it.]"
+            ),
+            PostFate::Unconfirmed => format!(
+                "[gateway: {answer} may not have been delivered ({said}). The person may have seen it.]"
+            ),
+        }
     }
 }
 

@@ -5441,7 +5441,7 @@ fn check_interruption_trace(trace: &str, interruption: Interruption) {
     );
     assert!(!trace.contains("terminal_answered"));
     if interruption == Interruption::Reject {
-        assert!(trace.contains("error.type=partial-text"));
+        assert!(trace.contains("error.type=undelivered"));
         assert!(trace.contains("cause=\"service\""));
     }
 }

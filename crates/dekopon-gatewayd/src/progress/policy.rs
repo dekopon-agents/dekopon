@@ -24,15 +24,15 @@ use crate::{
         WorkingReaction,
     },
     progress::{
-        KeepAlive, StopCause,
+        KeepAlive, StopCause, UndeliveredAnswer,
         adapter::{EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         text::{LiveNote, ProgressDetail, ProgressText, RenderState},
     },
     session::SessionCancellation,
     transport::{
-        ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, ReplyTarget, Status,
-        StreamedText, TextStream, TransportError, slack::plan::Plan,
+        ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
+        Status, StreamedText, TextStream, TransportError, slack::plan::Plan,
     },
 };
 
@@ -42,6 +42,45 @@ const RETRY_REFRESH: Duration = Duration::from_secs(15);
 const STATUS_RETRY: Duration = Duration::from_secs(15);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
+
+// What replaces the progress message. An answer whose edit may have reached Slack is never posted
+// again; a line can be.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Finalizing {
+    Answer,
+    Line,
+}
+
+enum EditFailure {
+    Late,
+    Refused(&'static str),
+    MayHaveLanded(TransportError),
+}
+
+impl EditFailure {
+    fn of(
+        edited: Result<Result<(), TransportError>, tokio::time::error::Elapsed>,
+    ) -> Result<(), Self> {
+        match edited {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(TransportError::Undelivered {
+                fate: PostFate::Unconfirmed,
+                source,
+                ..
+            })) => Err(Self::MayHaveLanded(*source)),
+            Ok(Err(error)) => Err(Self::Refused(error.category())),
+            Err(_elapsed) => Err(Self::Late),
+        }
+    }
+
+    fn category(&self) -> &'static str {
+        match self {
+            Self::Late => DEADLINE_MISSED,
+            Self::Refused(category) => category,
+            Self::MayHaveLanded(source) => source.category(),
+        }
+    }
+}
 
 pub(crate) async fn bounded<T>(
     call: impl std::future::Future<Output = Result<T, TransportError>>,
@@ -184,7 +223,7 @@ impl Coordination {
     fn accept(&self, delivery: &Delivery, text: Option<String>) {
         *self.accepted.lock() = match delivery {
             Delivery::Delivered | Delivery::MissingAttachments(_) => text,
-            Delivery::Stopped { confirmed } | Delivery::PartialText { confirmed, .. } => {
+            Delivery::Stopped { confirmed } | Delivery::Undelivered { confirmed, .. } => {
                 text.filter(|_| *confirmed > 0).map(|mut text| {
                     text.truncate(*confirmed);
                     text
@@ -549,9 +588,10 @@ pub(crate) enum Delivery {
     Stopped {
         confirmed: usize,
     },
-    PartialText {
+    Undelivered {
         confirmed: usize,
         cause: &'static str,
+        answer: UndeliveredAnswer,
     },
     Delivered,
     MissingAttachments(Vec<usize>),
@@ -567,16 +607,28 @@ impl Delivery {
             Self::Delivered | Self::MissingAttachments(_) => true,
             Self::Partial { .. }
             | Self::Stopped { .. }
-            | Self::PartialText { .. }
+            | Self::Undelivered { .. }
             | Self::Failed { .. }
             | Self::NotDelivered => false,
+        }
+    }
+
+    fn unconfirmed(cause: &'static str, said: String) -> Self {
+        Self::Undelivered {
+            confirmed: 0,
+            cause,
+            answer: UndeliveredAnswer {
+                fate: PostFate::Unconfirmed,
+                rest: false,
+                said,
+            },
         }
     }
 
     pub(crate) fn failure(&self) -> Option<&'static str> {
         match self {
             Self::Failed { cause }
-            | Self::PartialText { cause, .. }
+            | Self::Undelivered { cause, .. }
             | Self::Partial { cause, .. } => Some(cause),
             Self::NotDelivered
             | Self::Stopped { .. }
@@ -598,12 +650,21 @@ impl Delivery {
                     TransportError::AnswerStopped { confirmed } => {
                         return Self::Stopped { confirmed };
                     }
-                    TransportError::PartialText { confirmed, source } => {
+                    TransportError::Undelivered {
+                        confirmed,
+                        fate,
+                        source,
+                    } => {
                         let reason = source.category();
                         cause = Some(reason);
-                        Self::PartialText {
+                        Self::Undelivered {
                             confirmed,
                             cause: reason,
+                            answer: UndeliveredAnswer {
+                                fate,
+                                rest: confirmed > 0,
+                                said: UndeliveredAnswer::said(&source),
+                            },
                         }
                     }
                     TransportError::AttachmentsMissing { failed } => {
@@ -1469,47 +1530,70 @@ impl Live {
                     self.clear_status_text().await
                 }
             }
+            let answered = matches!(terminal, Terminal::Answered(_));
             let delivery = self
                 .deliver_with_status(async |live| {
                     live.send_terminal(terminal, generation, streamed).await
                 })
                 .await;
             self.coordination.accept(&delivery, self.sent.take());
+            // Only an answer is reported here: a stop or failure line that couldn't be posted keeps
+            // the cause it already has.
+            if answered
+                && matches!(
+                    delivery,
+                    Delivery::Undelivered { .. } | Delivery::Stopped { .. }
+                )
+                && let Some(line) = self.notice_line(self.notice(&delivery))
+            {
+                self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+                    .await;
+            }
             delivery
         }
     }
 
     async fn report_parts(&mut self, terminal: &Terminal, delivery: &Delivery, generation: u64) {
-        let notice = match delivery {
-            Delivery::Delivered | Delivery::MissingAttachments(_) => None,
-            Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
-                self.cancellation.source().unwrap_or(CancelSource::Operator),
-            ))),
-            Delivery::PartialText { .. } => Some(Terminal::Failed(
-                "I couldn't deliver the rest of my answer.".to_owned(),
-            )),
-            Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
-                Some(Terminal::Failed("I couldn't deliver my answer.".to_owned()))
-            }
-        };
+        let notice = self.notice(delivery);
         record_terminal(
             notice.as_ref().unwrap_or(terminal),
             &self.counters,
             self.edits,
             self.keep_alives,
         );
-        let line = match notice {
-            Some(Terminal::Stopped(StopCause::Cancelled(CancelSource::User { .. })))
+        let Some(line) = self.notice_line(notice) else {
+            return;
+        };
+        self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+            .await;
+    }
+
+    fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
+        match delivery {
+            Delivery::Delivered | Delivery::MissingAttachments(_) => None,
+            Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
+                self.cancellation.source().unwrap_or(CancelSource::Operator),
+            ))),
+            Delivery::Undelivered { answer, .. } => {
+                Some(Terminal::Failed(answer.line().to_owned()))
+            }
+            Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
+                Some(Terminal::Failed("I couldn't deliver my answer.".to_owned()))
+            }
+        }
+    }
+
+    fn notice_line(&self, notice: Option<Terminal>) -> Option<String> {
+        match notice? {
+            Terminal::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
                 if self.coordination.has_posts() =>
             {
-                return;
+                None
             }
-            Some(Terminal::Stopped(cause)) => cause.line(&self.liveness.templates),
-            Some(Terminal::Failed(line)) => line,
-            Some(Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_)) | None => return,
-        };
-        self.finalize_in_place(OutboundReply::text(line), generation)
-            .await;
+            Terminal::Stopped(cause) => Some(cause.line(&self.liveness.templates)),
+            Terminal::Failed(line) => Some(line),
+            Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_) => None,
+        }
     }
 
     async fn send_terminal(
@@ -1520,7 +1604,7 @@ impl Live {
     ) -> Delivery {
         record_terminal(&terminal, &self.counters, self.edits, self.keep_alives);
         match terminal {
-            Terminal::Answered(reply) => self.finalize(reply, generation).await,
+            Terminal::Answered(reply) => self.finalize(reply, generation, Finalizing::Answer).await,
             Terminal::Question(task) => {
                 let (Some(slack), Some(target)) = (self.driver.slack(), self.target.as_ref())
                 else {
@@ -1530,13 +1614,15 @@ impl Live {
                 Delivery::of(slack.ask(target, task).await)
             }
             Terminal::Failed(line) if self.visibility.defers_activity() => {
-                self.finalize(OutboundReply::text(line), generation).await
+                self.finalize(OutboundReply::text(line), generation, Finalizing::Line)
+                    .await
             }
             Terminal::Failed(line) => match streamed {
                 Some(partial) => {
                     self.finalize(
                         OutboundReply::text(ended(partial.as_str(), &line)),
                         generation,
+                        Finalizing::Line,
                     )
                     .await
                 }
@@ -1557,11 +1643,12 @@ impl Live {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
+                            Finalizing::Line,
                         )
                         .await
                     }
                     (StopCause::Cancelled(_), None) => {
-                        self.finalize(OutboundReply::text(stopped), generation)
+                        self.finalize(OutboundReply::text(stopped), generation, Finalizing::Line)
                             .await
                     }
                     (
@@ -1574,6 +1661,7 @@ impl Live {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
+                            Finalizing::Line,
                         )
                         .await
                     }
@@ -1596,8 +1684,12 @@ impl Live {
             Terminal::Silent => {
                 match streamed.filter(|partial| !partial.is_empty()) {
                     Some(partial) => {
-                        self.finalize_in_place(OutboundReply::text(partial.as_str()), generation)
-                            .await;
+                        self.finalize_in_place(
+                            OutboundReply::text(partial.as_str()),
+                            generation,
+                            Finalizing::Line,
+                        )
+                        .await;
                     }
                     None => self.discard().await,
                 }
@@ -1631,31 +1723,48 @@ impl Live {
             .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
     }
 
-    async fn finalize(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
+    async fn finalize(
+        &mut self,
+        reply: OutboundReply,
+        generation: u64,
+        finalizing: Finalizing,
+    ) -> Delivery {
         if self.message.is_some()
             && self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
         {
             self.discard().await;
-            return self.deliver(reply).await;
+            return self.deliver_as(reply, finalizing).await;
         }
-        self.finalize_in_place(reply, generation).await
+        self.finalize_in_place(reply, generation, finalizing).await
     }
 
-    async fn finalize_in_place(&mut self, mut reply: OutboundReply, generation: u64) -> Delivery {
+    async fn finalize_in_place(
+        &mut self,
+        mut reply: OutboundReply,
+        generation: u64,
+        finalizing: Finalizing,
+    ) -> Delivery {
         if let Some(message) = self.message.clone() {
             let driver = Arc::clone(&self.driver);
             let mut below = Self::images_thread(&message, &reply)
                 .map(|thread| (thread, std::mem::take(&mut reply.images)));
             let finalized = if self.streaming {
                 match driver.stream() {
-                    Some(stream) => {
-                        Some(bounded(stream.finalize(&message, &reply, generation)).await)
-                    }
+                    Some(stream) => Some(EditFailure::of(
+                        tokio::time::timeout(
+                            CALL_DEADLINE,
+                            stream.finalize(&message, &reply, generation),
+                        )
+                        .await,
+                    )),
                     None => None,
                 }
             } else {
                 match driver.progress() {
-                    Some(progress) => Some(bounded(progress.finalize(&message, &reply)).await),
+                    Some(progress) => Some(EditFailure::of(
+                        tokio::time::timeout(CALL_DEADLINE, progress.finalize(&message, &reply))
+                            .await,
+                    )),
                     None => None,
                 }
             };
@@ -1680,25 +1789,45 @@ impl Live {
                         None => Delivery::Delivered,
                     };
                 }
-                Some(Err(category)) => {
+                Some(Err(failure)) => {
                     tracing::debug!(
                         event = "gateway_progress_rendered",
                         transport = %self.transport,
                         primitive = "finalize",
                         outcome = "error",
-                        category,
+                        category = failure.category(),
                         "gateway.progress.rendered"
                     );
-                    if category == DEADLINE_MISSED {
-                        self.message = None;
-                        return self.deliver(reply).await;
+                    let slack = matches!(message.target, LivenessTarget::Slack { .. });
+                    match (failure, finalizing) {
+                        // The edit may still land, so the progress message is left as it is and the
+                        // answer is not posted again.
+                        (EditFailure::MayHaveLanded(source), Finalizing::Answer) => {
+                            self.message = None;
+                            return Delivery::unconfirmed(
+                                source.category(),
+                                UndeliveredAnswer::said(&source),
+                            );
+                        }
+                        (EditFailure::Late, Finalizing::Answer) if slack => {
+                            self.message = None;
+                            return Delivery::unconfirmed(
+                                DEADLINE_MISSED,
+                                DEADLINE_MISSED.to_owned(),
+                            );
+                        }
+                        (EditFailure::Late, _) => {
+                            self.message = None;
+                            return self.deliver_as(reply, finalizing).await;
+                        }
+                        (EditFailure::Refused(_) | EditFailure::MayHaveLanded(_), _) => {}
                     }
                 }
                 None => {}
             }
             self.discard().await;
         }
-        self.deliver(reply).await
+        self.deliver_as(reply, finalizing).await
     }
 
     // The images follow in the progress post's own thread, since a classic DM's reply target has none.
@@ -1743,7 +1872,7 @@ impl Live {
             Delivery::NotDelivered
             | Delivery::Failed { .. }
             | Delivery::Stopped { .. }
-            | Delivery::PartialText { .. } => Delivery::MissingAttachments((0..count).collect()),
+            | Delivery::Undelivered { .. } => Delivery::MissingAttachments((0..count).collect()),
         }
     }
 
@@ -1770,6 +1899,23 @@ impl Live {
         let driver = Arc::clone(&self.driver);
         self.sent = Some(reply.text.clone());
         Delivery::of(driver.reply(&self.reply, reply).await)
+    }
+
+    // An answer goes the way a direct one does, so a stop still ends it.
+    async fn deliver_as(&mut self, reply: OutboundReply, finalizing: Finalizing) -> Delivery {
+        let driver = Arc::clone(&self.driver);
+        let parts = match finalizing {
+            Finalizing::Answer => driver.text_posts(&reply),
+            Finalizing::Line => None,
+        };
+        let Some(parts) = parts else {
+            return self.deliver(reply).await;
+        };
+        self.sent = Some(reply.text.clone());
+        self.cancellation.start_delivery();
+        let result = parts.send(&self.reply, &self.cancellation.signal()).await;
+        self.cancellation.finish_delivery();
+        Delivery::of(result)
     }
 
     fn drain_plan(&mut self, events: &mut mpsc::Receiver<QueuedEvent>) {

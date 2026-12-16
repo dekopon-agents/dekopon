@@ -38,11 +38,11 @@ use crate::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
         ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
         MessageId, MessageRef, MoveHistory, MoveLookup, MoveMarker, MoveScan, MovedFrom,
-        NativeStatus, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, SeenIds,
-        SlackRoomText, Status, StatusText, SteerAck, StopPlace, ThreadClaim, ThreadContinuation,
-        ThreadOwnership, TransportError, TransportEvent, TransportIdentity, asset_buffer,
-        bound_inbound, credential_client, floor_boundary, receive_span, record_conversation,
-        reserve_for_chunk,
+        NativeStatus, OutboundReply, PostFate, ProgressLimits, ProgressMessage, ReplyTarget,
+        SeenIds, SlackRoomText, Status, StatusText, SteerAck, StopPlace, ThreadClaim,
+        ThreadContinuation, ThreadOwnership, TransportError, TransportEvent, TransportIdentity,
+        asset_buffer, bound_inbound, credential_client, floor_boundary, receive_span,
+        record_conversation, reserve_for_chunk,
     },
 };
 
@@ -1411,12 +1411,35 @@ pub(crate) struct TextPosts<'a> {
 
 impl TextPosts<'_> {
     pub(crate) fn fits_update(&self) -> bool {
-        fits_update(&self.reply.text)
+        fits_update(&self.reply.text) && tables_fit(&self.reply.text)
     }
 
     pub(crate) fn needs_split(&self) -> bool {
-        self.reply.text.chars().nth(MARKDOWN_MAX_CHARS).is_some()
-            || smaller_markdown_budget(&self.reply.text).is_some()
+        match self.parts().as_slice() {
+            [] => false,
+            [only] => only.form == Form::Plain && !fits_update(&only.text),
+            [_, _, ..] => true,
+        }
+    }
+
+    fn parts(&self) -> Vec<Part> {
+        let text = &self.reply.text;
+        let tables = Table::scan(text);
+        super::message_parts(text, MARKDOWN_MAX_CHARS, super::TextUnit::Scalar, |part| {
+            smaller_markdown_budget(text, &tables, part)
+        })
+        .map(|part| {
+            let plain = tables
+                .iter()
+                .any(|table| !table.fits && table.overlaps(&part.source));
+            Part {
+                form: if plain { Form::Plain } else { Form::Blocks },
+                text: part.text,
+                source: part.source,
+                reopened: part.reopened,
+            }
+        })
+        .collect()
     }
 
     pub(crate) async fn send(
@@ -1424,63 +1447,348 @@ impl TextPosts<'_> {
         target: &ReplyTarget,
         stop: &CancelSignal,
     ) -> Result<(), TransportError> {
-        if !self.needs_split() {
-            return self
-                .post_answer(
-                    target,
-                    &self.reply.text,
-                    self.reply.footer.as_ref(),
-                    stop,
-                    0,
-                )
-                .await;
+        let text = &self.reply.text;
+        let mut parts = self.parts();
+        if parts.is_empty() {
+            parts.push(Part {
+                text: text.clone(),
+                source: 0..text.len(),
+                reopened: 0,
+                form: Form::Blocks,
+            });
         }
-        let parts = super::message_parts(
-            &self.reply.text,
-            MARKDOWN_MAX_CHARS,
-            super::TextUnit::Scalar,
-            smaller_markdown_budget,
-        );
-        for part in parts {
-            let confirmed = part.source.start;
-            let footer = if part.source.end == self.reply.text.len() {
+        let mut confirmed = 0;
+        for part in &parts {
+            let footer = if part.source.end == text.len() {
                 self.reply.footer.as_ref()
             } else {
                 None
             };
-            let result = self
-                .post_answer(target, &part.text, footer, stop, confirmed)
-                .await;
-            match result {
-                Ok(()) => {}
-                Err(error @ TransportError::AnswerStopped { .. }) => return Err(error),
-                Err(source) if confirmed > 0 => {
-                    return Err(TransportError::PartialText {
+            let sent = match part.form {
+                Form::Blocks => {
+                    match self
+                        .post(target, &part.text, Formatting::Blocks(footer), stop)
+                        .await
+                    {
+                        Err(PostFailure::Lost(
+                            PostFate::Refused,
+                            TransportError::Service { code },
+                        )) if BLOCK_REFUSALS.contains(&code.as_str()) => {
+                            dekopon_core::warn_event!(
+                                event: "gateway_slack_answer_plain",
+                                class: "refused",
+                                slack.error = code.as_str()
+                            );
+                            self.post_plain(target, part, stop, &mut confirmed).await
+                        }
+                        sent => sent,
+                    }
+                }
+                Form::Plain => {
+                    dekopon_core::warn_event!(
+                        event: "gateway_slack_answer_plain",
+                        class: "table-limits"
+                    );
+                    self.post_plain(target, part, stop, &mut confirmed).await
+                }
+            };
+            match sent {
+                Ok(()) => confirmed = part.source.end,
+                Err(PostFailure::Stopped) => {
+                    return Err(TransportError::AnswerStopped { confirmed });
+                }
+                Err(PostFailure::Lost(fate, source)) => {
+                    return Err(TransportError::Undelivered {
                         confirmed,
+                        fate,
                         source: Box::new(source),
                     });
                 }
-                Err(error) => return Err(error),
             }
+        }
+        Ok(())
+    }
+
+    async fn post_plain(
+        &self,
+        target: &ReplyTarget,
+        part: &Part,
+        stop: &CancelSignal,
+        confirmed: &mut usize,
+    ) -> Result<(), PostFailure> {
+        let content_end = part.text.trim_end().len();
+        // The last post keeps room for the dropped-formatting line, so that line can't fail alone
+        // after the text landed.
+        let dropped = FORMATTING_DROPPED.chars().count() + 2;
+        let mut posts: Vec<_> = super::message_parts(
+            &part.text,
+            PLAIN_MAX_CHARS,
+            super::TextUnit::Scalar,
+            |post: &super::MessagePart| {
+                (post.source.end >= content_end
+                    && post.text.chars().count() + dropped > PLAIN_MAX_CHARS)
+                    .then_some(PLAIN_MAX_CHARS - dropped)
+            },
+        )
+        .take_while(|post| post.source.start < content_end)
+        .map(|post| {
+            let shown = post.source.end.saturating_sub(part.reopened);
+            (post.text, part.source.start + shown.min(part.source.len()))
+        })
+        .collect();
+        if let Some((last, _)) = posts.last_mut() {
+            last.push_str("\n\n");
+            last.push_str(FORMATTING_DROPPED);
+        }
+        for (text, shown) in posts {
+            self.post(target, &text, Formatting::Plain, stop).await?;
+            *confirmed = shown;
         }
         Ok(())
     }
 }
 
+struct Part {
+    text: String,
+    source: std::ops::Range<usize>,
+    reopened: usize,
+    form: Form,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Form {
+    Blocks,
+    Plain,
+}
+
+#[derive(Clone, Copy)]
+enum Formatting<'a> {
+    Blocks(Option<&'a crate::progress::Footer>),
+    Plain,
+}
+
+enum PostFailure {
+    Stopped,
+    Lost(PostFate, TransportError),
+}
+
+// Refusals of the blocks alone: the same text without them can still post.
+const BLOCK_REFUSALS: [&str; 3] = [
+    "invalid_blocks",
+    "invalid_blocks_format",
+    "msg_blocks_too_long",
+];
+// chat.postMessage recommends at most 4,000 characters of `text`.
+const PLAIN_MAX_CHARS: usize = 4_000;
+const FORMATTING_DROPPED: &str = "(Slack couldn't show this formatted, so it went as plain text.)";
+// The table block's limits; Slack documents none of its own for a markdown block's tables.
+const TABLE_MAX_CELL_CHARS: usize = 10_000;
+const TABLE_MAX_ROWS: usize = 100;
+const TABLE_MAX_COLUMNS: usize = 20;
+const CONNECT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
 fn fits_update(text: &str) -> bool {
     text.chars().nth(PROGRESS_MAX_CHARS).is_none()
 }
 
-fn smaller_markdown_budget(text: &str) -> Option<usize> {
-    // Escaping a bare "1." line can add one backslash per three characters.
-    const ESCAPED_MAX: usize = MARKDOWN_MAX_CHARS * 3 / 4;
-    (text.len() > ESCAPED_MAX
-        && text.contains(['.', ')'])
-        && escape_bare_list_markers(text)
+fn tables_fit(text: &str) -> bool {
+    Table::scan(text).iter().all(|table| table.fits)
+}
+
+fn smaller_markdown_budget(
+    text: &str,
+    tables: &[Table],
+    part: &super::MessagePart,
+) -> Option<usize> {
+    let units_to = |offset: usize| {
+        part.text[..part.reopened + offset - part.source.start]
             .chars()
-            .nth(MARKDOWN_MAX_CHARS)
-            .is_some())
-    .then_some(ESCAPED_MAX)
+            .count()
+    };
+    let budget = escaped_budget(&part.text);
+    let mut cells = 0;
+    for table in tables
+        .iter()
+        .filter(|table| table.fits && table.overlaps(&part.source))
+    {
+        let keeps_whole = table.start() > part.source.start
+            && table.units <= MARKDOWN_MAX_CHARS
+            && !text[part.source.start..table.start()].trim().is_empty();
+        if keeps_whole && part.source.end < table.end {
+            return Some(budget.map_or(units_to(table.start()), |budget| {
+                budget.min(units_to(table.start()))
+            }));
+        }
+        for row in table
+            .rows
+            .iter()
+            .filter(|row| part.source.contains(&row.start))
+        {
+            cells += row.cells;
+            if cells > TABLE_MAX_CELL_CHARS {
+                let cut = units_to(if keeps_whole {
+                    table.start()
+                } else {
+                    row.start
+                });
+                return Some(budget.map_or(cut, |budget| budget.min(cut)));
+            }
+        }
+    }
+    budget
+}
+
+// The most characters of `text` whose markdown, once its bare list markers are escaped, still
+// fits a block.
+fn escaped_budget(text: &str) -> Option<usize> {
+    let escapes = list_marker_escapes(text);
+    text.chars()
+        .nth(MARKDOWN_MAX_CHARS - escapes.len().min(MARKDOWN_MAX_CHARS))?;
+    let mut pending = escapes.iter().peekable();
+    let mut added = 0;
+    let mut fits = 0;
+    for (units, (offset, _)) in text.char_indices().enumerate() {
+        while pending.next_if(|at| **at <= offset).is_some() {
+            added += 1;
+        }
+        if units + added > MARKDOWN_MAX_CHARS {
+            break;
+        }
+        fits = units;
+    }
+    Some(fits)
+}
+
+struct Table {
+    rows: Vec<TableRow>,
+    end: usize,
+    units: usize,
+    fits: bool,
+}
+
+struct TableRow {
+    start: usize,
+    cells: usize,
+}
+
+impl Table {
+    fn start(&self) -> usize {
+        self.rows.first().map_or(self.end, |row| row.start)
+    }
+
+    fn overlaps(&self, range: &std::ops::Range<usize>) -> bool {
+        self.start() < range.end && range.start < self.end
+    }
+
+    fn scan(text: &str) -> Vec<Self> {
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            lines.push((offset, line));
+            offset += line.len();
+        }
+        // The splitter's own fences, so a table is found exactly where a cut treats text as prose.
+        let fenced: Vec<_> = super::Fence::scan(text, usize::MAX, super::TextUnit::Scalar)
+            .into_iter()
+            .map(|fence| fence.opener.start..fence.end)
+            .collect();
+        let prose = |offset: usize| !fenced.iter().any(|fence| fence.contains(&offset));
+        let mut tables = Vec::new();
+        let mut index = 0;
+        while let Some(&(start, line)) = lines.get(index) {
+            index += 1;
+            if !prose(start) {
+                continue;
+            }
+            let Some(header) = table_cells(line) else {
+                continue;
+            };
+            let Some(&(delimiter_start, delimiter)) = lines.get(index) else {
+                continue;
+            };
+            if !prose(delimiter_start) || delimiter_columns(delimiter) != Some(header.len()) {
+                continue;
+            }
+            index += 1;
+            let mut rows = vec![TableRow {
+                start,
+                cells: header.iter().sum(),
+            }];
+            let mut longest = line.chars().count().max(delimiter.chars().count());
+            let mut end = delimiter_start + delimiter.len();
+            while let Some(&(row_start, row)) = lines.get(index)
+                && prose(row_start)
+                && let Some(cells) = table_cells(row)
+            {
+                index += 1;
+                rows.push(TableRow {
+                    start: row_start,
+                    cells: cells.iter().sum(),
+                });
+                longest = longest.max(row.chars().count());
+                end = row_start + row.len();
+            }
+            let units = text[start..end].chars().count();
+            let fits = rows.len() <= TABLE_MAX_ROWS
+                && header.len() <= TABLE_MAX_COLUMNS
+                && rows.iter().map(|row| row.cells).sum::<usize>() <= TABLE_MAX_CELL_CHARS
+                && longest <= MARKDOWN_MAX_CHARS;
+            tables.push(Self {
+                rows,
+                end,
+                units,
+                fits,
+            });
+        }
+        tables
+    }
+}
+
+fn table_cells(line: &str) -> Option<Vec<usize>> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut escaped = false;
+    let mut piped = false;
+    for character in line.chars() {
+        if character == '|' && !escaped {
+            piped = true;
+            cells.push(cell.trim().chars().count());
+            cell.clear();
+        } else {
+            cell.push(character);
+        }
+        escaped = character == '\\' && !escaped;
+    }
+    cells.push(cell.trim().chars().count());
+    if !piped {
+        return None;
+    }
+    if line.starts_with('|') {
+        cells.remove(0);
+    }
+    if line.ends_with('|') && !line.ends_with("\\|") {
+        cells.pop();
+    }
+    (!cells.is_empty()).then_some(cells)
+}
+
+fn delimiter_columns(line: &str) -> Option<usize> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    let mut columns = 0;
+    for cell in line.split('|') {
+        let dashes = cell.trim().trim_start_matches(':').trim_end_matches(':');
+        if dashes.is_empty() || !dashes.bytes().all(|byte| byte == b'-') {
+            return None;
+        }
+        columns += 1;
+    }
+    Some(columns)
 }
 
 #[async_trait]
@@ -1945,13 +2253,18 @@ impl ProgressMessage for SlackReplier {
                 code: "answer-too-long".into(),
             });
         }
+        if !tables_fit(&reply.text) {
+            return Err(TransportError::Service {
+                code: "answer-table-limits".into(),
+            });
+        }
         let body = json!({
             "channel": channel_id,
             "ts": message.id,
             "text": reply.text,
             "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_uuid)?,
         });
-        self.liveness_call("chat.update", &body).await?;
+        self.edit_answer(&body).await?;
         self.remember_answer(
             channel_id,
             &message.id,
@@ -1976,22 +2289,25 @@ impl CancelButton for SlackReplier {
 }
 
 impl TextPosts<'_> {
-    async fn post_answer(
+    async fn post(
         &self,
         target: &ReplyTarget,
         text: &str,
-        footer: Option<&crate::progress::Footer>,
+        formatting: Formatting<'_>,
         stop: &CancelSignal,
-        confirmed: usize,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), PostFailure> {
+        let refused = |error| PostFailure::Lost(PostFate::Refused, error);
         let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(TransportError::Response);
+            return Err(refused(TransportError::Response));
         };
-        let mut body = json!({
-            "channel": channel,
-            "text": text,
-            "blocks": answer_blocks(text, footer, footer_uuid)?,
-        });
+        let mut body = json!({ "channel": channel, "text": text });
+        match formatting {
+            Formatting::Blocks(footer) => {
+                body["blocks"] = answer_blocks(text, footer, footer_uuid).map_err(refused)?;
+            }
+            // Without blocks Slack still renders `text` as mrkdwn unless told not to.
+            Formatting::Plain => body["mrkdwn"] = Value::Bool(false),
+        }
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
         }
@@ -2000,12 +2316,15 @@ impl TextPosts<'_> {
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map \
                       keys and serde_json::Number rejects non-finite floats"
         )]
-        let encoded = serde_json::to_vec(&body).map_err(|_| TransportError::Response)?;
-        let post = || async {
+        let encoded = serde_json::to_vec(&body).map_err(|_| refused(TransportError::Response))?;
+        let mut connect_retries = CONNECT_RETRY_DELAYS.iter().enumerate();
+        let mut rate_limit = super::RateLimitRetry::Once;
+        let response = loop {
             if stop.is_cancelled() {
-                return Err(TransportError::AnswerStopped { confirmed });
+                return Err(PostFailure::Stopped);
             }
-            self.driver
+            let sent = self
+                .driver
                 .http
                 .post(format!("{}/api/chat.postMessage", self.driver.endpoint))
                 .header(
@@ -2015,31 +2334,59 @@ impl TextPosts<'_> {
                 .header("content-type", "application/json; charset=utf-8")
                 .body(encoded.clone())
                 .send()
-                .await
-                .map_err(super::request_failed)
-        };
-        let mut response = post().await?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let backoff = retry_after(response.headers()).as_secs();
-            dekopon_core::warn_event!(
-                event: "gateway_reply_rate_limited",
-                class: "rate-limited",
-                transport = "slack",
-                retry_after_seconds = backoff
-            );
-            drop(response);
+                .await;
+            let delay = match sent {
+                Err(error) => match (send_fate(&error), connect_retries.next()) {
+                    (PostFate::Refused, Some((retry, delay))) => {
+                        dekopon_core::warn_event!(
+                            event: "gateway_slack_post_retried",
+                            class: "connect",
+                            retry = retry + 1,
+                            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+                        );
+                        *delay
+                    }
+                    (fate, _) => {
+                        return Err(PostFailure::Lost(fate, super::request_failed(error)));
+                    }
+                },
+                Ok(response)
+                    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && rate_limit.take() =>
+                {
+                    let backoff = retry_after(response.headers());
+                    dekopon_core::warn_event!(
+                        event: "gateway_reply_rate_limited",
+                        class: "rate-limited",
+                        transport = "slack",
+                        retry_after_seconds = backoff.as_secs()
+                    );
+                    backoff
+                }
+                Ok(response) => break response,
+            };
             tokio::select! {
                 biased;
-                () = stop.cancelled() => return Err(TransportError::AnswerStopped { confirmed }),
-                () = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                () = stop.cancelled() => return Err(PostFailure::Stopped),
+                () = tokio::time::sleep(delay) => {}
             }
-            response = post().await?;
-        }
-        let body = check_ok(response).await?;
-        let response_channel = body["channel"].as_str().ok_or(TransportError::Response)?;
-        let timestamp = body["ts"].as_str().ok_or(TransportError::Response)?;
-        if response_channel != channel || !canonical_timestamp(timestamp) {
-            return Err(TransportError::Response);
+        };
+        let body = judge_answer(response)
+            .await
+            .map_err(|(fate, error)| PostFailure::Lost(fate, error))?;
+        let response_channel = body["channel"].as_str();
+        let timestamp = body["ts"].as_str().filter(|ts| canonical_timestamp(ts));
+        let (Some(response_channel), Some(timestamp)) = (response_channel, timestamp) else {
+            return Err(PostFailure::Lost(
+                PostFate::Unconfirmed,
+                TransportError::Response,
+            ));
+        };
+        if response_channel != channel {
+            return Err(PostFailure::Lost(
+                PostFate::Unconfirmed,
+                TransportError::Response,
+            ));
         }
         self.driver
             .remember_answer(channel, timestamp, text, self.reply.slack_turn.as_ref());
@@ -2059,7 +2406,16 @@ impl SlackReplier {
             return Err(PostError::TooLong);
         }
         self.send_reply(target, reply, stop).await.map_err(|error| {
-            let cause = error.category();
+            let cause = if let TransportError::Undelivered {
+                confirmed: 0,
+                source,
+                ..
+            } = &error
+            {
+                source.category()
+            } else {
+                error.category()
+            };
             dekopon_core::warn_event!(
                 event: "gateway_slack_post_failed",
                 class: error.category(),
@@ -2069,12 +2425,24 @@ impl SlackReplier {
                 PostError::Partial { failed }
             } else if let TransportError::AnswerStopped { .. } = error {
                 PostError::Stopped
-            } else if let TransportError::Service { code } = error
+            } else if let TransportError::Service { code } = &error
                 && code != "unknown"
-                && !may_pass(&code)
+                && !may_pass(code)
             {
                 PostError::Refused {
-                    code: code.to_string(),
+                    code: code.logged().into_owned(),
+                }
+            } else if let TransportError::Undelivered {
+                confirmed: 0,
+                fate: PostFate::Refused,
+                source,
+            } = &error
+                && let TransportError::Service { code } = &**source
+                && code != "unknown"
+                && !may_pass(code)
+            {
+                PostError::Refused {
+                    code: code.logged().into_owned(),
                 }
             } else {
                 PostError::Unclear { cause }
@@ -2451,6 +2819,59 @@ impl SlackReplier {
             .header("content-type", "application/json; charset=utf-8")
             .body(encoded);
         self.liveness_request(request).await
+    }
+
+    // An answer's edit that may have reached Slack comes back as `Undelivered` and `Unconfirmed`,
+    // so it is never sent again.
+    async fn edit_answer(&self, body: &Value) -> Result<(), TransportError> {
+        let unconfirmed = |source| TransportError::Undelivered {
+            confirmed: 0,
+            fate: PostFate::Unconfirmed,
+            source: Box::new(source),
+        };
+        if self.progress_cooldown().is_some() {
+            return Err(TransportError::Service {
+                code: "ratelimited".into(),
+            });
+        }
+        #[allow(
+            clippy::map_err_ignore,
+            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
+                      and serde_json::Number rejects non-finite floats"
+        )]
+        let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
+        let sent = self
+            .http
+            .post(format!("{}/api/chat.update", self.endpoint))
+            .header("content-type", "application/json; charset=utf-8")
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            )
+            .timeout(LIVENESS_REQUEST_TIMEOUT)
+            .body(encoded)
+            .send()
+            .await;
+        let response = match sent {
+            Err(error) => {
+                return Err(match send_fate(&error) {
+                    PostFate::Refused => super::request_failed(error),
+                    PostFate::Unconfirmed => unconfirmed(super::request_failed(error)),
+                });
+            }
+            Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                self.begin_cooldown(retry_after(response.headers()));
+                return Err(TransportError::Service {
+                    code: "ratelimited".into(),
+                });
+            }
+            Ok(response) => response,
+        };
+        match judge_answer(response).await {
+            Ok(_) => Ok(()),
+            Err((PostFate::Refused, error)) => Err(error),
+            Err((PostFate::Unconfirmed, error)) => Err(unconfirmed(error)),
+        }
     }
 
     async fn liveness_request(
@@ -2887,11 +3308,24 @@ fn markdown_block(text: &str) -> Value {
 
 fn escape_bare_list_markers(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
+    let mut from = 0;
+    for at in list_marker_escapes(text) {
+        escaped.push_str(&text[from..at]);
+        escaped.push('\\');
+        from = at;
+    }
+    escaped.push_str(&text[from..]);
+    escaped
+}
+
+// Where a backslash goes before the `.` or `)` of each bare list marker outside fenced code.
+fn list_marker_escapes(text: &str) -> Vec<usize> {
+    let mut escapes = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for (index, line) in text.split('\n').enumerate() {
-        if index > 0 {
-            escaped.push('\n');
-        }
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let start = offset;
+        offset += line.len() + 1;
         let body = line.trim_start_matches(' ');
         let indent = line.len() - body.len();
         let run = fence_run(body);
@@ -2908,15 +3342,10 @@ fn escape_bare_list_markers(text: &str) -> String {
         } else if indent <= 3
             && let Some(digits) = bare_list_marker(body)
         {
-            let (marker, rest) = line.split_at(indent + digits);
-            escaped.push_str(marker);
-            escaped.push('\\');
-            escaped.push_str(rest);
-            continue;
+            escapes.push(start + indent + digits);
         }
-        escaped.push_str(line);
     }
-    escaped
+    escapes
 }
 
 fn fence_run(line: &str) -> Option<(char, usize)> {
@@ -3021,7 +3450,7 @@ impl PermanentReactionError {
             | TransportError::InsecureSocket { .. }
             | TransportError::Subject(_)
             | TransportError::AnswerStopped { .. }
-            | TransportError::PartialText { .. }
+            | TransportError::Undelivered { .. }
             | TransportError::Entropy(_) => None,
         }
     }
@@ -3779,6 +4208,61 @@ fn canonical_timestamp(value: &str) -> bool {
     })
 }
 
+// Judges the response to a post or edit of an answer: refused when Slack turned it down, and
+// unconfirmed when it may have taken it.
+async fn judge_answer(response: reqwest::Response) -> Result<Value, (PostFate, TransportError)> {
+    let status = response.status();
+    if !status.is_success() {
+        let code = dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16()));
+        let fate = if status.is_client_error() {
+            PostFate::Refused
+        } else {
+            PostFate::Unconfirmed
+        };
+        return Err((fate, TransportError::Service { code }));
+    }
+    let body = read_json(response)
+        .await
+        .map_err(|error| (PostFate::Unconfirmed, error))?;
+    match body["ok"].as_bool() {
+        Some(true) => Ok(body),
+        Some(false) => {
+            let code = slack_error(&body);
+            if let Some(messages) = body["response_metadata"]["messages"].as_array() {
+                let said = dekopon_core::RemoteText::new(
+                    messages
+                        .iter()
+                        .map(|message| message.as_str().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_post_refused",
+                    class: "service",
+                    slack.error = &*code.logged(),
+                    slack.messages = &*said.logged()
+                );
+            }
+            // chat.postMessage documents that these two may have partly succeeded.
+            let fate = match code.as_str() {
+                "internal_error" | "fatal_error" => PostFate::Unconfirmed,
+                _ => PostFate::Refused,
+            };
+            Err((fate, TransportError::Service { code }))
+        }
+        None => Err((PostFate::Unconfirmed, TransportError::Response)),
+    }
+}
+
+// Only a connection that never opened proves Slack never saw the request.
+fn send_fate(error: &reqwest::Error) -> PostFate {
+    if error.is_connect() {
+        PostFate::Refused
+    } else {
+        PostFate::Unconfirmed
+    }
+}
+
 async fn check_ok(response: reqwest::Response) -> Result<Value, TransportError> {
     let status = response.status();
     let body = read_json(response).await?;
@@ -3837,6 +4321,7 @@ const SLACK_ERRORS: &[&str] = &[
     "method_deprecated",
     "missing_post_type",
     "missing_scope",
+    "msg_blocks_too_long",
     "msg_too_long",
     "no_permission",
     "no_reaction",
@@ -3892,6 +4377,7 @@ mod driver_tests {
     use dekopon_agent::{CancelVia, attachment::GeneratedImage};
     use dekopon_broker_protocol::ChatTransportKind;
     use dekopon_core::Redacted;
+    use dekopon_process::CancelSignal;
     use dekopon_test_support::CaptureLayer;
     use serde_json::{Value, json};
     use tracing::{Instrument as _, Span};
@@ -4041,16 +4527,26 @@ mod driver_tests {
         }
     }
 
+    fn spawn_slack_mock<H>(handler: H) -> SlackMock
+    where
+        H: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    {
+        serve_slack_mock(
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds"),
+            handler,
+        )
+    }
+
+    // A status of 0 closes the connection after reading the request, without an answer.
     #[allow(
         clippy::let_underscore_must_use,
         reason = "a mock that cannot finish writing its canned response leaves the call under test \
                   without one, which is what the calling test already asserts on"
     )]
-    fn spawn_slack_mock<H>(handler: H) -> SlackMock
+    fn serve_slack_mock<H>(listener: std::net::TcpListener, handler: H) -> SlackMock
     where
         H: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
     {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         let address = listener.local_addr().expect("mock endpoint address");
         listener
             .set_nonblocking(true)
@@ -4080,6 +4576,9 @@ mod driver_tests {
                     };
                     recorded.lock().push((path.clone(), body.clone()));
                     let (status, response) = handler(&path, &body);
+                    if status == 0 {
+                        return;
+                    }
                     let payload = serde_json::to_vec(&response).expect("mock response serializes");
                     let mut head = format!(
                         "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
@@ -5348,6 +5847,703 @@ mod driver_tests {
                 assert!(!log.contains(code), "{code} in {log}");
             }
         }
+    }
+
+    fn answer_target() -> ReplyTarget {
+        ReplyTarget::Slack {
+            channel: CHANNEL.to_owned(),
+            thread_ts: Some(INBOUND_TS.to_owned()),
+        }
+    }
+
+    fn footed(text: &str) -> OutboundReply {
+        OutboundReply::text(text).with_footer(Some(crate::progress::Footer::new(
+            &["model-a".into()],
+            1,
+            Duration::from_secs(7),
+        )))
+    }
+
+    async fn send_answer(
+        endpoint: &str,
+        reply: &OutboundReply,
+        stop: &dekopon_process::CancelSignal,
+    ) -> Result<(), TransportError> {
+        let replier = replier(endpoint, SlackExperience::Classic);
+        ChatDriver::text_posts(&replier, reply)
+            .expect("a text answer posts as text")
+            .send(&answer_target(), stop)
+            .await
+    }
+
+    fn table(rows: usize, cell: usize) -> String {
+        let mut table = "| left | right |\n| --- | --- |\n".to_owned();
+        for row in 0..rows {
+            let fill = char::from(b'a' + u8::try_from(row % 26).unwrap());
+            let cell = fill.to_string().repeat(cell);
+            table.push_str(&format!("| {cell} | {cell} |\n"));
+        }
+        table
+    }
+
+    fn table_cell_chars(markdown: &str) -> usize {
+        markdown
+            .lines()
+            .filter(|line| line.starts_with('|') && !line.starts_with("| ---"))
+            .flat_map(|line| line.split('|'))
+            .map(|cell| cell.trim().chars().count())
+            .sum()
+    }
+
+    fn answer_posts(mock: &SlackMock) -> Vec<Value> {
+        mock.calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| body)
+            .collect()
+    }
+
+    fn is_table_block(post: &Value) -> bool {
+        post["blocks"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.lines().any(|line| line.starts_with('|')))
+    }
+
+    #[tokio::test]
+    async fn tables_go_in_ordered_parts_within_the_cell_limit_without_cutting_a_row() {
+        for cell in [250, 273] {
+            let text = format!(
+                "Intro.\n\n{}\nBetween.\n\n{}\nOutro.\n",
+                table(11, cell),
+                table(11, cell)
+            );
+            let mock = spawn_slack_mock(accepting);
+            send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+                .await
+                .unwrap();
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), 2, "cell width {cell}");
+            let mut received = String::new();
+            for (index, post) in posts.iter().enumerate() {
+                let markdown = post["blocks"][0]["text"].as_str().unwrap();
+                assert!(markdown.chars().count() <= 12_000);
+                assert!(table_cell_chars(markdown) <= 10_000, "cell width {cell}");
+                assert!(
+                    markdown
+                        .lines()
+                        .filter(|line| line.starts_with('|'))
+                        .all(|line| line.ends_with('|')),
+                    "a cut fell inside a row"
+                );
+                let footed = post["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|block| block["type"] == "context");
+                assert_eq!(footed, index + 1 == posts.len());
+                received.push_str(post["text"].as_str().unwrap());
+            }
+            assert_eq!(received, text);
+        }
+        assert!(table_cell_chars(&format!("{}{}", table(11, 273), table(11, 273))) > 12_000);
+        assert!(
+            format!(
+                "Intro.\n\n{}\nBetween.\n\n{}\nOutro.\n",
+                table(11, 250),
+                table(11, 250)
+            )
+            .chars()
+            .count()
+                < 12_000,
+            "the narrower case is cut by the cell limit alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_over_the_limit_only_after_escaping_is_cut_to_fit() {
+        let text = "1.\n".repeat(4_000);
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        assert!(posts.len() > 1);
+        let mut received = String::new();
+        for post in &posts {
+            let markdown = post["blocks"][0]["text"].as_str().unwrap();
+            assert!(markdown.contains("1\\."));
+            assert!(markdown.chars().count() <= 12_000);
+            received.push_str(post["text"].as_str().unwrap());
+        }
+        assert_eq!(received, text);
+    }
+
+    #[tokio::test]
+    async fn a_table_that_fits_a_part_is_not_cut_across_two() {
+        let text = format!("{}\n\n{}", "x".repeat(9_000), table(10, 200));
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0]["text"], format!("{}\n\n", "x".repeat(9_000)));
+        assert_eq!(posts[1]["text"], table(10, 200));
+    }
+
+    #[tokio::test]
+    async fn a_short_answer_with_two_small_tables_goes_as_one_post() {
+        let text = format!(
+            "{}\n{}\n{}",
+            "x".repeat(2_900),
+            table(3, 10),
+            "y".repeat(2_900)
+        );
+        let text = format!("{text}\n{}", table(3, 10));
+        assert!((6_000..6_200).contains(&text.chars().count()));
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["text"], text.as_str());
+        assert_eq!(posts[0]["blocks"][0]["type"], "markdown");
+    }
+
+    #[tokio::test]
+    async fn a_table_over_the_row_limit_is_sent_plain_without_a_refusal_first() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let text = format!("Here it is:\n\n{}", table(101, 3));
+        let reply = footed(&text);
+        let replier = replier(UNREACHABLE, SlackExperience::Classic);
+        let posts = ChatDriver::text_posts(&replier, &reply).unwrap();
+        assert!(!posts.fits_update(), "the edit in place would carry blocks");
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &reply, &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        let mut received = String::new();
+        for post in &posts {
+            assert!(post.get("blocks").is_none(), "{post}");
+            assert_eq!(post["mrkdwn"], false, "{post}");
+            let text = post["text"].as_str().unwrap();
+            assert!(text.chars().count() <= 4_000);
+            received.push_str(text);
+        }
+        assert_eq!(
+            received.strip_suffix(super::FORMATTING_DROPPED),
+            Some(format!("{text}\n\n").as_str())
+        );
+        let chosen = capture.events_where(
+            "dekopon_gatewayd::transport::slack",
+            &[("event", "gateway_slack_answer_plain")],
+        );
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].field("error.type"), Some("table-limits"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_table_reaches_the_person_as_plain_text() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let text = format!(
+            "{}\n\n{}\n{}\n",
+            "Before the table. ".repeat(300),
+            table(5, 20),
+            "After the table. ".repeat(200)
+        );
+        let mock = spawn_slack_mock(|path, body| {
+            if path == "/api/chat.postMessage" && is_table_block(body) {
+                (200, json!({"ok": false, "error": "invalid_blocks"}))
+            } else {
+                accepting(path, body)
+            }
+        });
+        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        assert!(is_table_block(&posts[0]));
+        let mut received = String::new();
+        for post in &posts[1..] {
+            assert!(post.get("blocks").is_none());
+            assert_eq!(post["mrkdwn"], false, "{post}");
+            let text = post["text"].as_str().unwrap();
+            assert!(text.chars().count() <= 4_000);
+            received.push_str(text);
+        }
+        assert!(posts.len() > 3, "the plain text needs several posts");
+        let received = received
+            .strip_suffix(super::FORMATTING_DROPPED)
+            .expect("the dropped-formatting line comes last");
+        assert_eq!(received.trim_end(), text.trim_end());
+        let fallback = capture.events_where(
+            "dekopon_gatewayd::transport::slack",
+            &[("event", "gateway_slack_answer_plain")],
+        );
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].field("error.type"), Some("refused"));
+        assert_eq!(fallback[0].field("slack.error"), Some("invalid_blocks"));
+    }
+
+    #[tokio::test]
+    async fn msg_blocks_too_long_is_logged_as_slacks_own_code() {
+        let mock = spawn_slack_mock(|path, body| match path {
+            "/api/chat.postMessage" => (
+                200,
+                json!({"ok": false, "error": "msg_blocks_too_long",
+                    "response_metadata": {"messages": ["[ERROR] echoed text"]}}),
+            ),
+            _ => accepting(path, body),
+        });
+        let (capture, _guard) = crate::tests::capture_spans();
+        let error = send_answer(&mock.base, &footed("Answer."), &CancelSignal::never())
+            .await
+            .unwrap_err();
+        let TransportError::Undelivered {
+            confirmed: 0,
+            fate: super::PostFate::Refused,
+            ..
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        let logged = dekopon_core::cause_chain(&error);
+        assert!(logged.ends_with("msg_blocks_too_long"), "{logged}");
+        assert!(!logged.contains("bytes of remote text"), "{logged}");
+        let posts = answer_posts(&mock);
+        assert_eq!(posts.len(), 2, "one formatted try, then one plain one");
+        assert!(posts[1].get("blocks").is_none());
+        let log = capture.text();
+        assert!(!log.contains("echoed text"), "{log}");
+        assert!(log.contains("[19 bytes of remote text]"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_post_that_never_reached_slack_is_tried_again() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let endpoint = format!("http://{address}");
+        let retries = capture.clone();
+        let listening = tokio::spawn(async move {
+            while retries
+                .events_where(
+                    "dekopon_gatewayd::transport::slack",
+                    &[("event", "gateway_slack_post_retried")],
+                )
+                .len()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting)
+        });
+        send_answer(&endpoint, &footed("Answer."), &CancelSignal::never())
+            .await
+            .unwrap();
+        let mock = listening.await.unwrap();
+        assert_eq!(answer_posts(&mock).len(), 1);
+        let retried = capture.events_where(
+            "dekopon_gatewayd::transport::slack",
+            &[("event", "gateway_slack_post_retried")],
+        );
+        assert_eq!(retried.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_post_that_never_connects_is_tried_three_times_then_refused() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            send_answer(UNREACHABLE, &footed("Answer."), &CancelSignal::never()),
+        )
+        .await
+        .expect("the retries are bounded")
+        .unwrap_err();
+        let TransportError::Undelivered {
+            confirmed: 0,
+            fate: super::PostFate::Refused,
+            source,
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(source.category(), "request");
+        let retried = capture.events_where(
+            "dekopon_gatewayd::transport::slack",
+            &[("event", "gateway_slack_post_retried")],
+        );
+        assert_eq!(retried.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_a_retry_wait_ends_it_at_once() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (handle, stop) = CancelSignal::pair();
+        let retries = capture.clone();
+        let stopping = tokio::spawn(async move {
+            while retries
+                .events_where(
+                    "dekopon_gatewayd::transport::slack",
+                    &[("event", "gateway_slack_post_retried")],
+                )
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+            handle.cancel();
+        });
+        let sent = tokio::time::timeout(
+            Duration::from_millis(900),
+            send_answer(UNREACHABLE, &footed("Answer."), &stop),
+        )
+        .await
+        .expect("the stop ends the one-second wait");
+        stopping.await.unwrap();
+        assert!(matches!(
+            sent,
+            Err(TransportError::AnswerStopped { confirmed: 0 })
+        ));
+        let retried = capture.events_where(
+            "dekopon_gatewayd::transport::slack",
+            &[("event", "gateway_slack_post_retried")],
+        );
+        assert_eq!(retried.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_post_that_may_have_landed_is_never_sent_again() {
+        for (status, response, cause) in [
+            (503, json!({"ok": false}), "http-503"),
+            (
+                200,
+                json!({"ok": false, "error": "internal_error"}),
+                "internal_error",
+            ),
+            (
+                200,
+                json!({"ok": false, "error": "fatal_error"}),
+                "fatal_error",
+            ),
+            (200, json!({"ok": true, "channel": CHANNEL}), "response"),
+            (0, Value::Null, "request"),
+        ] {
+            let (capture, _guard) = crate::tests::capture_spans();
+            let mock = spawn_slack_mock(move |path, body| match path {
+                "/api/chat.postMessage" => (status, response.clone()),
+                _ => accepting(path, body),
+            });
+            let table = format!("A table:\n\n{}", table(2, 3));
+            let error = send_answer(&mock.base, &footed(&table), &CancelSignal::never())
+                .await
+                .unwrap_err();
+            let TransportError::Undelivered {
+                confirmed: 0,
+                fate: super::PostFate::Unconfirmed,
+                source,
+            } = &error
+            else {
+                panic!("{cause}: {error:?}");
+            };
+            let said = if let TransportError::Service { code } = &**source {
+                code.to_string()
+            } else {
+                source.category().to_owned()
+            };
+            assert_eq!(said, cause);
+            assert_eq!(
+                answer_posts(&mock).len(),
+                1,
+                "{cause}: one try, no fallback"
+            );
+            assert!(
+                capture
+                    .text()
+                    .lines()
+                    .all(|line| !line.contains("gateway_slack_post_retried"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_is_not_about_blocks_is_neither_retried_nor_sent_plain() {
+        for code in ["channel_not_found", "not_in_channel"] {
+            let mock = spawn_slack_mock(move |path, body| match path {
+                "/api/chat.postMessage" => (200, json!({"ok": false, "error": code})),
+                _ => accepting(path, body),
+            });
+            let error = send_answer(&mock.base, &footed("Answer."), &CancelSignal::never())
+                .await
+                .unwrap_err();
+            let TransportError::Undelivered {
+                confirmed: 0,
+                fate: super::PostFate::Refused,
+                source,
+            } = &error
+            else {
+                panic!("{code}: {error:?}");
+            };
+            assert!(matches!(&**source, TransportError::Service { code: said } if said == code));
+            assert_eq!(answer_posts(&mock).len(), 1, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fitting_row_or_fence_before_escaped_markers_stays_whole() {
+        let row = format!("| {} | b |", "w".repeat(9_450));
+        let fence = format!("```\n{}\n```", "f".repeat(9_600));
+        for (whole, markers) in [
+            (format!("| left | right |\n| --- | --- |\n{row}\n"), 800),
+            (format!("{fence}\n"), 790),
+        ] {
+            let text = format!("{whole}{}", "1.\n".repeat(markers));
+            assert!(
+                text.chars().count() <= 12_000,
+                "only escaping crosses the limit"
+            );
+            let mock = spawn_slack_mock(accepting);
+            send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+                .await
+                .unwrap();
+            let posts = answer_posts(&mock);
+            assert!(posts.len() > 1);
+            let mut received = String::new();
+            for post in &posts {
+                let markdown = post["blocks"][0]["text"].as_str().unwrap();
+                assert!(markdown.chars().count() <= 12_000);
+                received.push_str(post["text"].as_str().unwrap());
+            }
+            assert!(
+                posts[0]["text"].as_str().unwrap().starts_with(&whole),
+                "the row or fence goes whole, ahead of the numbered lines"
+            );
+            assert_eq!(received, text);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_that_only_looks_like_a_fence_hides_no_table() {
+        let text = format!("```example```\n\n{}", table(101, 3));
+        let reply = footed(&text);
+        let replier = replier(UNREACHABLE, SlackExperience::Classic);
+        let posts = ChatDriver::text_posts(&replier, &reply).unwrap();
+        assert!(!posts.fits_update());
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &reply, &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        assert!(posts.iter().all(|post| post.get("blocks").is_none()));
+        assert!(posts.iter().all(|post| post["mrkdwn"] == false));
+    }
+
+    #[tokio::test]
+    async fn the_dropped_formatting_line_rides_on_the_last_plain_post() {
+        for length in [3_950, 4_000, 7_990] {
+            let text = "z".repeat(length);
+            let mock = spawn_slack_mock(|path, body| match path {
+                "/api/chat.postMessage" if body.get("blocks").is_some() => {
+                    (200, json!({"ok": false, "error": "invalid_blocks"}))
+                }
+                "/api/chat.postMessage" if body["text"] == super::FORMATTING_DROPPED => {
+                    (200, json!({"ok": false, "error": "msg_too_long"}))
+                }
+                _ => accepting(path, body),
+            });
+            send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+                .await
+                .unwrap();
+            let posts = answer_posts(&mock);
+            let plain: Vec<_> = posts[1..]
+                .iter()
+                .map(|post| post["text"].as_str().unwrap())
+                .collect();
+            assert!(plain.iter().all(|text| text.chars().count() <= 4_000));
+            let (last, before) = plain.split_last().unwrap();
+            let last = last
+                .strip_suffix(super::FORMATTING_DROPPED)
+                .expect("the line comes last");
+            assert!(
+                !last.trim().is_empty(),
+                "{length}: the line never goes alone"
+            );
+            assert_eq!(format!("{}{}", before.concat(), last.trim_end()), text);
+        }
+    }
+
+    async fn answer_after_progress(
+        handler: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+        cancellation: crate::session::SessionCancellation,
+    ) -> (crate::progress::Delivery, SlackMock) {
+        use crate::progress::{ProgressPolicy, Terminal};
+        use dekopon_agent::{ProgressEvent, ProgressSink as _};
+
+        let posted = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::clone(&posted);
+        let mock = spawn_slack_mock(move |path, body| {
+            if path == "/api/chat.postMessage" {
+                observed.notify_one();
+            }
+            handler(path, body)
+        });
+        let transport = transport(&mock.base, SlackExperience::Classic);
+        let mut inputs = reaction_progress_inputs(&transport, INBOUND_TS);
+        inputs.cancellation = cancellation;
+        let (mut policy, sink) = ProgressPolicy::start(inputs);
+        sink.emit(ProgressEvent::Started {
+            agent: "tester".to_owned(),
+            max_steps: 8,
+        });
+        sink.emit(ProgressEvent::Answered {
+            turn: 1,
+            tool_calls: 1,
+            duration: Duration::ZERO,
+            first_delta: None,
+        });
+        tokio::time::timeout(Duration::from_secs(5), posted.notified())
+            .await
+            .expect("the started turn posts its progress message");
+        let delivery = policy
+            .terminal(Terminal::Answered(OutboundReply::text("All good.")))
+            .await;
+        (delivery, mock)
+    }
+
+    fn posted_texts(mock: &SlackMock) -> Vec<String> {
+        answer_posts(mock)
+            .iter()
+            .map(|post| post["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_answer_edit_that_may_have_landed_is_left_in_place_and_never_posted_again() {
+        for (status, response, said) in [
+            (0, Value::Null, "request"),
+            (503, json!({"ok": false}), "Slack said http-503"),
+            (
+                200,
+                json!({"ok": false, "error": "internal_error"}),
+                "Slack said internal_error",
+            ),
+            (
+                200,
+                json!({"ok": false, "error": "fatal_error"}),
+                "Slack said fatal_error",
+            ),
+            (200, json!("not a Slack reply"), "response"),
+        ] {
+            let (delivery, mock) = answer_after_progress(
+                move |path, body| match path {
+                    "/api/chat.update" if body["text"] == "All good." => (status, response.clone()),
+                    _ => accepting(path, body),
+                },
+                crate::session::SessionCancellation::new(),
+            )
+            .await;
+            let crate::progress::Delivery::Undelivered {
+                confirmed: 0,
+                answer,
+                ..
+            } = &delivery
+            else {
+                panic!("{said}: {delivery:?}");
+            };
+            assert_eq!(answer.fate, super::PostFate::Unconfirmed, "{said}");
+            assert_eq!(answer.said, said);
+            let calls = mock.calls();
+            assert!(
+                calls.iter().all(|(path, _)| path != "/api/chat.delete"),
+                "{said}: the edit is left as it is"
+            );
+            let posts = posted_texts(&mock);
+            assert_eq!(
+                posts[1..],
+                ["I may not have delivered my answer."],
+                "{said}: the answer is not posted again"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_edit_slack_refused_is_replaced_by_a_post() {
+        let (delivery, mock) = answer_after_progress(
+            |path, body| match path {
+                "/api/chat.update" if body["text"] == "All good." => {
+                    (200, json!({"ok": false, "error": "cant_update_message"}))
+                }
+                _ => accepting(path, body),
+            },
+            crate::session::SessionCancellation::new(),
+        )
+        .await;
+        assert!(delivery.accepted(), "{delivery:?}");
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|(path, _)| path == "/api/chat.delete")
+        );
+        assert_eq!(posted_texts(&mock)[1..], ["All good."]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_of_an_answer_posted_after_its_edit_was_refused() {
+        let cancellation = crate::session::SessionCancellation::new();
+        let stop = cancellation.clone();
+        let (delivery, mock) = answer_after_progress(
+            move |path, body| match path {
+                "/api/chat.update" if body["text"] == "All good." => {
+                    (200, json!({"ok": false, "error": "cant_update_message"}))
+                }
+                "/api/chat.postMessage" if body["text"] == "All good." => {
+                    assert!(stop.cancel(dekopon_agent::CancelSource::Operator));
+                    (429, json!({"ok": false, "error": "ratelimited"}))
+                }
+                _ => accepting(path, body),
+            },
+            cancellation,
+        )
+        .await;
+        assert!(
+            matches!(
+                delivery,
+                crate::progress::Delivery::Stopped { confirmed: 0 }
+            ),
+            "{delivery:?}"
+        );
+        let answers = posted_texts(&mock)
+            .into_iter()
+            .filter(|text| text == "All good.")
+            .count();
+        assert_eq!(answers, 1, "the stop ends the wait before another try");
+    }
+
+    #[tokio::test]
+    async fn an_edit_never_carries_a_table_over_its_limits() {
+        let mock = spawn_slack_mock(accepting);
+        let replier = replier(&mock.base, SlackExperience::Classic);
+        let message = MessageRef {
+            target: LivenessTarget::Slack {
+                channel_id: CHANNEL.to_owned(),
+                thread_ts: INBOUND_TS.to_owned(),
+                message_ts: INBOUND_TS.to_owned(),
+                initiator_user_id: USER.to_owned(),
+                conversation_id: CONVERSATION.to_owned(),
+            },
+            id: POSTED_TS.to_owned(),
+        };
+        let caption = OutboundReply::text(format!("A caption:\n\n{}", table(101, 1)));
+        let refused = ProgressMessage::finalize(&replier, &message, &caption)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, TransportError::Service { code } if code == "answer-table-limits"),
+            "{refused:?}"
+        );
+        assert!(mock.calls().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

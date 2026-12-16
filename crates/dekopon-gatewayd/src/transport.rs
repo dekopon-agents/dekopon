@@ -1030,9 +1030,10 @@ pub enum TransportError {
     MalformedResponse(#[source] serde_json::Error),
     #[error("answer delivery stopped after {confirmed} bytes")]
     AnswerStopped { confirmed: usize },
-    #[error("chat service accepted only {confirmed} bytes of the answer")]
-    PartialText {
+    #[error("chat service did not take the answer ({confirmed} bytes confirmed)")]
+    Undelivered {
         confirmed: usize,
+        fate: PostFate,
         #[source]
         source: Box<TransportError>,
     },
@@ -1066,6 +1067,12 @@ pub enum TransportError {
     Entropy(#[source] getrandom::Error),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostFate {
+    Refused,
+    Unconfirmed,
+}
+
 fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))
 }
@@ -1089,7 +1096,7 @@ impl TransportError {
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
             Self::AnswerStopped { .. } => "answer-stopped",
-            Self::PartialText { .. } => "partial-text",
+            Self::Undelivered { .. } => "undelivered",
             Self::PartialDelivery { .. } => "partial-delivery",
             Self::AttachmentsMissing { .. } => "attachments-missing",
             Self::Closed => "closed",
@@ -1185,7 +1192,7 @@ pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec
         return vec!["[empty response]".to_owned()];
     }
     let content_end = text.trim_end().len();
-    message_parts(text, max_units, unit, |_| None)
+    message_parts(text, max_units, unit, |_: &MessagePart| None)
         .take_while(|part| part.source.start < content_end)
         .map(|part| part.text)
         .collect()
@@ -1194,13 +1201,14 @@ pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec
 struct MessagePart {
     text: String,
     source: Range<usize>,
+    reopened: usize,
 }
 
 fn message_parts(
     text: &str,
     max_units: usize,
     unit: TextUnit,
-    smaller_budget: impl Fn(&str) -> Option<usize>,
+    smaller_budget: impl Fn(&MessagePart) -> Option<usize>,
 ) -> impl Iterator<Item = MessagePart> {
     let fences = Fence::scan(text, max_units, unit);
     let content_end = text.trim_end().len();
@@ -1210,8 +1218,10 @@ fn message_parts(
             return None;
         }
         let build = |budget| message_part(text, start, &fences, budget, unit, content_end);
-        let mut part = build(max_units);
-        if let Some(budget) = smaller_budget(&part.text) {
+        let mut budget = max_units;
+        let mut part = build(budget);
+        while let Some(smaller) = smaller_budget(&part).filter(|smaller| *smaller < budget) {
+            budget = smaller;
             part = build(budget);
         }
         start = part.source.end;
@@ -1393,6 +1403,7 @@ fn message_part(
     MessagePart {
         text: chunk,
         source: start..end,
+        reopened: reopen.map_or(0, |fence| fence.opener.len()),
     }
 }
 

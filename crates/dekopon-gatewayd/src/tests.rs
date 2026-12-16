@@ -8448,6 +8448,154 @@ async fn slack_reopens_fenced_code_in_each_message() {
     assert_eq!(received, code);
 }
 
+#[tokio::test]
+async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm() {
+    let answer_text = "NEVER-SEEN\n\n| left | right |\n| --- | --- |\n| a | b |\n";
+    for (case, line, notice) in [
+        (
+            "refused",
+            "I couldn't deliver my answer.",
+            "[gateway: Your previous answer was not delivered (Slack said msg_too_long). The person has not seen it.]",
+        ),
+        (
+            "lost",
+            "I may not have delivered my answer.",
+            "[gateway: Your previous answer may not have been delivered (Slack said http-503). The person may have seen it.]",
+        ),
+        (
+            "internal",
+            "I may not have delivered my answer.",
+            "[gateway: Your previous answer may not have been delivered (Slack said internal_error). The person may have seen it.]",
+        ),
+        (
+            "no-ts",
+            "I may not have delivered my answer.",
+            "[gateway: Your previous answer may not have been delivered (response). The person may have seen it.]",
+        ),
+        (
+            "unreachable",
+            "I couldn't deliver my answer.",
+            "[gateway: Your previous answer was not delivered (request). The person has not seen it.]",
+        ),
+        (
+            "stop-line-refused",
+            crate::session::EMPTY_ANSWER_REPLY,
+            "[gateway: the previous turn stopped before answering: the model returned an empty answer. Capability calls already made were not undone.]",
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        let first_answer = if case == "stop-line-refused" {
+            ""
+        } else {
+            answer_text
+        };
+        let models = ModelScript::new([answer(first_answer), answer("second answer")]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let route = persistent_route(model_config(), window());
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&posts);
+        let endpoint = if case == "unreachable" {
+            "http://127.0.0.1:1".to_owned()
+        } else {
+            serve_http(move |path, _, body| {
+                let post: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let (status, response) = match path {
+                    "/api/chat.postMessage" => {
+                        recorded.lock().push(post.clone());
+                        let answer = post["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("NEVER-SEEN");
+                        match (case, answer, post.get("blocks").is_some()) {
+                            ("refused", true, true) => {
+                                (200, json!({"ok": false, "error": "invalid_blocks"}))
+                            }
+                            ("refused", true, false) => {
+                                (200, json!({"ok": false, "error": "msg_too_long"}))
+                            }
+                            ("lost", true, _) => (503, json!({"ok": false})),
+                            ("internal", true, _) => {
+                                (200, json!({"ok": false, "error": "internal_error"}))
+                            }
+                            ("no-ts", true, _) => {
+                                (200, json!({"ok": true, "channel": post["channel"]}))
+                            }
+                            ("stop-line-refused", _, _) => {
+                                (200, json!({"ok": false, "error": "msg_too_long"}))
+                            }
+                            _ => (
+                                200,
+                                json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"}),
+                            ),
+                        }
+                    }
+                    _ => (200, json!({"ok": true})),
+                };
+                let body = response.to_string();
+                format!(
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            })
+        };
+        let mut first = message("first question");
+        first.reply = ReplyTarget::Slack {
+            channel: "C1".into(),
+            thread_ts: Some("1700000000.000001".into()),
+        };
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            first,
+            slack(&endpoint).driver(),
+        )
+        .await;
+        run_session(
+            Arc::clone(&runner),
+            route,
+            message("second question"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let prompt = models.prompt(1);
+        assert_eq!(
+            prompt.last().unwrap().1,
+            format!("[gateway: unmapped participant]\n{notice}\nsecond question"),
+            "{case}"
+        );
+        assert!(
+            prompt.iter().all(|(_, text)| !text.contains("NEVER-SEEN")),
+            "{case}: the conversation keeps no text of the answer"
+        );
+        let posts = posts.lock();
+        let shown: Vec<_> = posts
+            .iter()
+            .filter_map(|post| post["text"].as_str())
+            .filter(|text| !text.contains("NEVER-SEEN"))
+            .collect();
+        match case {
+            "refused" => {
+                assert_eq!(shown, [line], "{case}");
+                assert_eq!(posts.len(), 3, "{case}: formatted, plain, then the line");
+            }
+            "lost" | "internal" | "no-ts" => {
+                assert_eq!(shown, [line], "{case}");
+                assert_eq!(posts.len(), 2, "{case}: one try, then the line");
+            }
+            "stop-line-refused" => {
+                assert_eq!(shown, [line], "{case}: the stop line, and no second line");
+            }
+            _ => assert!(
+                posts.is_empty(),
+                "{case}: even the line could not be posted"
+            ),
+        }
+    }
+}
+
 fn message_from(subject: &str, text: &str) -> InboundMessage {
     InboundMessage {
         subject: dekopon_core::AttestedSubject::one(subject.parse().expect("subject"))
