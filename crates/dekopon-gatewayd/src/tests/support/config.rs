@@ -1,0 +1,127 @@
+use crate::tests::*;
+
+pub(crate) fn document(directory: &Path) -> Value {
+    json!({
+        "apiVersion": config::CONFIG_API_VERSION,
+        "catalogPath": directory.join("dekopon.yaml"),
+        "broker": { "socketPath": directory.join("broker.sock"), "serverUid": 501 },
+        "transports": [
+            { "name": "dev", "kind": "local", "socketPath": directory.join("dev.sock") }
+        ],
+        "models": [
+            {
+                "name": "local-qwen",
+                "kind": "openaiCompatible",
+                "endpoint": "http://127.0.0.1:11434/v1",
+                "model": "qwen3",
+                "timeoutMs": 120_000,
+                "classes": ["reasoning"]
+            }
+        ],
+        "routes": [
+            {
+                "transport": "dev",
+                "conversation": { "kind": ["directMessage"] },
+                "agent": "reviewer"
+            }
+        ]
+    })
+}
+
+pub(crate) fn write_config(directory: &Path, document: &Value) -> PathBuf {
+    let path = directory.join("dekopon-gatewayd.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(document).expect("config serializes"),
+    )
+    .expect("write config fixture");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure config fixture");
+    path
+}
+
+pub(crate) async fn load(
+    directory: &Path,
+    document: &Value,
+) -> Result<crate::ResolvedConfig, config::ConfigError> {
+    config::load(write_config(directory, document), crate::current_uid()).await
+}
+
+pub(crate) fn reports(error: &ConfigError, matcher: fn(&ConfigProblem) -> bool) -> bool {
+    matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(matcher))
+}
+
+pub(crate) fn temporary() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+        .expect("private temporary directory");
+    directory
+}
+
+pub(crate) fn catalog_text(enabled: bool, model_class: Option<&str>) -> String {
+    let class = model_class.map_or(String::new(), |class| format!("  modelClass: {class}\n"));
+    format!(
+        "apiVersion: dekopon.dev/v1alpha1\n\
+         kind: Agent\n\
+         metadata:\n  name: reviewer\n\
+         spec:\n  description: Reviews things\n  enabled: {enabled}\n  \
+         instructions: Answer briefly and never claim authority.\n{class}"
+    )
+}
+
+pub(crate) fn catalog(enabled: bool, model_class: Option<&str>) -> LocalCatalog {
+    LocalCatalog::from_str(
+        Path::new("dekopon.yaml"),
+        &catalog_text(enabled, model_class),
+    )
+    .expect("catalog fixture parses")
+}
+
+pub(crate) async fn resolved(directory: &Path, document: &Value) -> crate::ResolvedConfig {
+    load(directory, document)
+        .await
+        .expect("configuration resolves")
+}
+
+pub(crate) fn check_fixture(root: &Path, agent: &str, fragments: &[(&str, Value)]) -> PathBuf {
+    let directory = root.join("gatewayd.d");
+    fs::create_dir(&directory).expect("create gatewayd.d");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).expect("private gatewayd.d");
+    fs::write(
+        root.join("dekopon.yaml"),
+        catalog_text(true, Some("reasoning")),
+    )
+    .expect("write catalog fixture");
+    let whole = document(root);
+    let mut chat = json!({
+        "apiVersion": config::CONFIG_API_VERSION,
+        "transports": [
+            { "name": "chat", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_CHECK_NEVER_SET" }
+        ],
+        "routes": [
+            { "transport": "chat", "conversation": { "kind": ["directMessage"] }, "agent": agent }
+        ]
+    });
+    let host = json!({
+        "apiVersion": config::CONFIG_API_VERSION,
+        "catalogPath": whole["catalogPath"],
+        "broker": whole["broker"],
+        "models": whole["models"]
+    });
+    for (name, fragment) in [("chat.yaml", chat.take()), ("host.yaml", host)]
+        .into_iter()
+        .chain(
+            fragments
+                .iter()
+                .map(|(name, fragment)| (*name, fragment.clone())),
+        )
+    {
+        let path = directory.join(name);
+        fs::write(
+            &path,
+            serde_json::to_vec(&fragment).expect("fragment serializes"),
+        )
+        .expect("write fragment");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure fragment");
+    }
+    directory
+}

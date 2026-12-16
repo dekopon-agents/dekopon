@@ -1,0 +1,352 @@
+use super::*;
+
+#[tokio::test]
+async fn a_configuration_directory_keeps_each_route_with_its_transport() {
+    let root = temporary();
+    let fragments = root.path().join("gatewayd.d");
+    fs::create_dir(&fragments).expect("create gatewayd.d");
+    fs::set_permissions(&fragments, fs::Permissions::from_mode(0o700)).expect("private gatewayd.d");
+    let whole = document(root.path());
+    let write = |name: &str, keys: &[&str]| {
+        let mut fragment = json!({"apiVersion": config::CONFIG_API_VERSION});
+        for key in keys {
+            fragment[*key] = whole[*key].clone();
+        }
+        let path = fragments.join(name);
+        fs::write(
+            &path,
+            serde_json::to_vec(&fragment).expect("fragment serializes"),
+        )
+        .expect("write fragment");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure fragment");
+    };
+    write("host.yaml", &["catalogPath", "broker"]);
+    write("models.yaml", &["models"]);
+    write("dev.yaml", &["transports", "routes"]);
+    let resolved = config::load(&fragments, crate::current_uid())
+        .await
+        .expect("a transport and its routes in one fragment resolve");
+    assert_eq!(resolved.routes.len(), 1);
+
+    write("dev.yaml", &["transports"]);
+    write("models.yaml", &["models", "routes"]);
+    let error = config::load(&fragments, crate::current_uid())
+        .await
+        .expect_err("a route away from its transport would reorder with file names");
+    assert!(
+        matches!(error, ConfigError::RouteOutsideTransportFragment { routes } if routes.len() == 1)
+    );
+}
+
+#[tokio::test]
+async fn check_passes_a_directory_whose_transport_token_variable_is_unset() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+
+    let report = crate::check(&directory, None, None).await;
+
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(report.warnings.iter().any(|warning| matches!(
+        warning,
+        crate::CheckWarning::TransportCredential { transport, variable }
+            if transport == "chat" && variable == "DEKOPON_GATEWAYD_CHECK_NEVER_SET"
+    )));
+}
+
+#[tokio::test]
+async fn run_refuses_with_exactly_the_problem_check_reports() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "nobody", &[]);
+
+    let report = crate::check(&directory, None, None).await;
+    let error = crate::run(&directory, std::future::pending(), 32)
+        .await
+        .expect_err("a route naming an absent agent cannot serve");
+
+    let [problem] = report.problems.as_slice() else {
+        panic!("one problem: {:?}", report.problems);
+    };
+    assert!(matches!(error, crate::GatewaydError::Route(_)), "{error:?}");
+    assert_eq!(
+        dekopon_core::error_chain(&error),
+        dekopon_core::error_chain(problem)
+    );
+    assert!(report.warnings.iter().any(|warning| matches!(
+        warning,
+        crate::CheckWarning::Skipped {
+            stage: crate::Stage::Credentials
+        }
+    )));
+}
+
+#[tokio::test]
+async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let path = directory.join("chat.yaml");
+    let mut chat: Value =
+        serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
+    chat["routes"][0]["indicators"] = json!({"mode": "native", "statusText": true});
+    fs::write(
+        &path,
+        serde_json::to_vec(&chat).expect("serialize fragment"),
+    )
+    .expect("write fragment");
+    let report = crate::check(&directory, None, None).await;
+    let boot = crate::run(&directory, std::future::pending(), 32)
+        .await
+        .expect_err("invalid surface refuses boot");
+    let [problem] = report.problems.as_slice() else {
+        panic!("one check problem: {:?}", report.problems);
+    };
+    assert!(
+        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "statusText", .. })))
+    );
+    assert!(matches!(
+        &boot,
+        crate::GatewaydError::Config(ConfigError::Invalid { .. })
+    ));
+    assert_eq!(
+        dekopon_core::error_chain(&boot),
+        dekopon_core::error_chain(problem)
+    );
+}
+
+#[tokio::test]
+async fn obsolete_route_follow_refuses_check_and_boot() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let path = directory.join("chat.yaml");
+    let mut chat: Value =
+        serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
+    chat["routes"][0]["follow"] = json!(true);
+    fs::write(&path, serde_json::to_vec(&chat).unwrap()).unwrap();
+    let report = crate::check(&directory, None, None).await;
+    let boot = crate::run(&directory, std::future::pending(), 32)
+        .await
+        .expect_err("invalid follow refuses boot");
+    let [problem] = report.problems.as_slice() else {
+        panic!("expected one config refusal: {:?}", report.problems);
+    };
+    assert!(dekopon_core::error_chain(problem).contains("grant stay and leave in Cedar"));
+    assert_eq!(
+        dekopon_core::error_chain(&boot),
+        dekopon_core::error_chain(problem)
+    );
+}
+
+#[tokio::test]
+async fn unknown_indicator_value_produces_only_a_file_parse_diagnostic() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let path = directory.join("chat.yaml");
+    let mut chat: Value =
+        serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
+    chat["routes"][0]["indicators"] = json!({"reaction": {"seen": "maybe"}});
+    fs::write(
+        &path,
+        serde_json::to_vec(&chat).expect("serialize fragment"),
+    )
+    .expect("write fragment");
+    let report = crate::check(&directory, None, None).await;
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Config(ConfigError::Decode { .. })
+    )));
+    assert!(!report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Config(ConfigError::Invalid { .. })
+    )));
+    let boot = crate::run(&directory, std::future::pending(), 32)
+        .await
+        .expect_err("parse failure refuses boot");
+    assert!(matches!(
+        boot,
+        crate::GatewaydError::Config(ConfigError::Decode { .. })
+    ));
+}
+
+#[tokio::test]
+async fn deployed_liveness_fragment_refuses_in_check_and_boot() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let path = directory.join("chat.yaml");
+    let mut chat: Value =
+        serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
+    chat["transports"][0]["liveness"] = json!({"mode": "native", "classicFallback": "reaction"});
+    fs::write(
+        &path,
+        serde_json::to_vec(&chat).expect("serialize fragment"),
+    )
+    .expect("write fragment");
+    let report = crate::check(&directory, None, None).await;
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Config(ConfigError::Decode { .. })
+    )));
+    let boot = crate::run(&directory, std::future::pending(), 32)
+        .await
+        .expect_err("legacy key refuses boot");
+    assert!(matches!(
+        boot,
+        crate::GatewaydError::Config(ConfigError::Decode { .. })
+    ));
+}
+
+#[tokio::test]
+async fn check_reports_an_unknown_route_agent_beside_a_fragment_collision() {
+    let root = temporary();
+    let directory = check_fixture(
+        root.path(),
+        "nobody",
+        &[(
+            "twice.yaml",
+            json!({"apiVersion": config::CONFIG_API_VERSION, "catalogPath": "/elsewhere.yaml"}),
+        )],
+    );
+
+    let report = crate::check(&directory, None, None).await;
+
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Config(ConfigError::Fragments(
+            dekopon_core::fragments::FragmentError::Conflicts { conflicts }
+        )) if conflicts.iter().any(|conflict| conflict.key == "catalogPath")
+    )));
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Route(RouteError { problems })
+            if problems.iter().any(|problem| matches!(
+                problem,
+                RouteProblem::UnknownAgent { .. }
+            ))
+    )));
+}
+
+#[tokio::test]
+async fn malformed_single_file_names_the_file_without_model_or_route_diagnostics() {
+    let root = temporary();
+    let path = root.path().join("gateway.yaml");
+    fs::write(&path, "models: [\n").unwrap();
+    let report = crate::check(&path, None, Some(&crate::ProbeScope::Every)).await;
+    assert!(
+        matches!(report.problems.as_slice(), [crate::GatewaydError::Config(
+        ConfigError::Decode { path: Some(failed), .. }
+    )] if failed == &path)
+    );
+    assert!(report.warnings.iter().any(|warning| matches!(
+        warning,
+        crate::CheckWarning::Skipped {
+            stage: crate::Stage::Routes
+        }
+    )));
+}
+
+#[tokio::test]
+async fn a_fragment_conflict_and_resolve_refusal_are_both_reported() {
+    let root = temporary();
+    let directory = check_fixture(
+        root.path(),
+        "reviewer",
+        &[(
+            "collision.yaml",
+            json!({"apiVersion": config::CONFIG_API_VERSION, "catalogPath": "/elsewhere.yaml", "models": [{"name": "", "kind": "openaiCompatible", "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen3", "timeoutMs": 120_000}]}),
+        )],
+    );
+    let report = crate::check(&directory, None, None).await;
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Config(ConfigError::Fragments(
+            dekopon_core::fragments::FragmentError::Conflicts { .. }
+        ))
+    )));
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Config(ConfigError::Invalid { problems, .. })
+            if problems.iter().any(|problem| matches!(problem, ConfigProblem::UnnamedModel))
+    )));
+}
+
+#[tokio::test]
+async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_route_ids() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let path = directory.join("broken.yaml");
+    fs::write(&path, "models: [\n").expect("malformed fragment");
+    let report = crate::check(&directory, None, Some(&crate::ProbeScope::Every)).await;
+    assert!(
+        matches!(report.problems.as_slice(), [crate::GatewaydError::Config(
+        ConfigError::DecodeFragment { path: failed, .. }
+    )] if failed == &path)
+    );
+    assert!(report.warnings.iter().any(|warning| matches!(
+        warning,
+        crate::CheckWarning::Skipped {
+            stage: crate::Stage::Routes
+        }
+    )));
+    let bad = config::source_snapshot(&directory, None, crate::current_uid())
+        .await
+        .unwrap();
+    assert_eq!(
+        bad,
+        config::source_snapshot(&directory, None, crate::current_uid())
+            .await
+            .unwrap()
+    );
+    fs::write(
+        &path,
+        format!("apiVersion: {}\n", config::CONFIG_API_VERSION),
+    )
+    .unwrap();
+    assert_ne!(
+        bad,
+        config::source_snapshot(&directory, None, crate::current_uid())
+            .await
+            .unwrap()
+    );
+    let repaired = crate::check(&directory, None, None).await;
+    assert!(repaired.problems.is_empty(), "{repaired:?}");
+}
+
+#[tokio::test]
+async fn fauxlack_config_parses_but_check_refuses_it_without_a_service_in_every_build() {
+    let directory = temporary();
+    let mut config = document(directory.path());
+    config["transports"] = json!([
+        {"name": "chat", "kind": "fauxlack", "server": "acme", "bot": "udekopon"},
+        {"name": "chat", "kind": "fauxlack", "server": "acme", "bot": "udekopon"}
+    ]);
+    let path = write_config(directory.path(), &config);
+    let report = crate::check(&path, None, None).await;
+    let problems = report
+        .problems
+        .iter()
+        .find_map(|error| {
+            if let crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) = error {
+                Some(problems)
+            } else {
+                None
+            }
+        })
+        .expect("aggregate config refusal");
+    assert!(
+        problems
+            .iter()
+            .any(|p| matches!(p, ConfigProblem::FauxlackService { .. }))
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| matches!(p, ConfigProblem::DuplicateTransport { .. }))
+    );
+    let reply: ReplyTarget = serde_json::from_value(
+        json!({"kind": "fauxlack", "server": "acme", "container": "cteam", "thread": "m1"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(reply).unwrap()["kind"], "fauxlack");
+    let asset: crate::asset::AssetSourceRef =
+        serde_json::from_value(json!({"kind": "fauxlack", "server": "acme", "file": "f1"}))
+            .unwrap();
+    assert_eq!(serde_json::to_value(asset).unwrap()["kind"], "fauxlack");
+}

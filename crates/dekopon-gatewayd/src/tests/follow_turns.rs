@@ -1,0 +1,434 @@
+use super::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
+    use dekopon_shell::CapabilityInvoker as _;
+    let fixture = SlackFollowFixture::new().await;
+    fixture
+        .table
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
+        .unwrap();
+    fixture.table.leave(&fixture.key).unwrap();
+    let directory = &fixture.directory;
+    let mut broker = dekopon_test_support::BrokerFixture::answering(
+        directory.path(),
+        [
+            ResponseEnvelope::chat_capabilities(
+                vec![capability("dekopon-provider-follow.stay")],
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+                Some("speaker".parse().unwrap()),
+            ),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
+    );
+    let socket = spawn_socket_mock(vec![events_envelope(
+        "resume",
+        app_mention(
+            "u8other",
+            "1700000000.000002",
+            Some("1700000000.000001"),
+            "<@u0botbot> follow again",
+        ),
+    )]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
+    transport.connect().await.unwrap();
+    let message = next_message(&mut transport).await;
+    assert_eq!(message.addressed, Some(true));
+    let route = fixture.routes.route(&message).unwrap();
+    let claim = Attestation::for_chat(
+        message.subject.clone(),
+        route.agent.clone(),
+        dekopon_broker_protocol::ChatScopeClaim {
+            level: None,
+            participant: None,
+            github: None,
+            transport: message.transport.parse().unwrap(),
+            kind: message.transport_kind,
+            conversation: message.conversation.clone(),
+            delivery: None,
+            trigger: message.message_id.trigger(),
+        },
+    );
+    let client = dekopon_broker_protocol::BrokerClient::new(
+        broker.socket(),
+        crate::current_uid(),
+        FrameLimits::default(),
+    )
+    .unwrap();
+    let leg = dekopon_agent::BrokerLeg::connect(client, Some(claim.clone()))
+        .await
+        .unwrap();
+    let table = Arc::clone(&fixture.table);
+    let key = crate::follow::follow_key(
+        &route.transport,
+        route.agent.as_str(),
+        message.conversation.container.as_deref(),
+        &message.conversation.key(),
+    );
+    let home = follow_home(&message);
+    let invoker = crate::follow::FollowInvoker::new(
+        leg,
+        Some((Arc::clone(&table), key.clone(), home.clone(), 0)),
+    );
+    let pending = invoker.pending_follows();
+    let result = tokio::task::spawn_blocking(move || {
+        let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let calls = dekopon_process::CallBudget::new(2);
+        invoker.invoke(
+            dekopon_shell::CommandProposal::new("dekopon-provider-follow.stay", json!({}), None),
+            dekopon_shell::Streams {
+                stdin: None,
+                stdout: std::os::fd::OwnedFd::from(stdout),
+            },
+            &dekopon_process::TreeContext::new(
+                dekopon_process::Limits::default(),
+                calls,
+                dekopon_test_support::shell_threads(),
+            ),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        dekopon_shell::CapabilityCallResult::Succeeded
+    ));
+    let requested = broker.request().await;
+    assert!(
+        matches!(requested.request, BrokerRequest::Capabilities { attestation: Some(ref actual), .. } if actual == &claim)
+    );
+    let invoked = broker.request().await;
+    let BrokerRequest::Invoke {
+        attestation,
+        invocation,
+        ..
+    } = invoked.request
+    else {
+        panic!("broker did not receive an invocation")
+    };
+    let actual = attestation.expect("invocation carries its chat attestation");
+    assert_eq!(actual.subjects.name(), claim.subjects.name());
+    assert_eq!(actual.agent, claim.agent);
+    assert_eq!(actual.scope, claim.scope);
+    assert!(actual.binds(&invocation.id));
+    assert_eq!(
+        invocation.capability.to_string(),
+        "dekopon-provider-follow.stay"
+    );
+    assert_eq!(invocation.input, json!({}));
+    for follow in std::mem::take(&mut *pending.lock()) {
+        follow.write();
+    }
+    let crate::follow::FollowHome::Conversation(home) = home else {
+        unreachable!("a parsed transport has a conversation home")
+    };
+    let persisted = fixture
+        .store
+        .snapshot_for_test(&home)
+        .expect("the follow persisted");
+    let follows = persisted
+        .follows
+        .into_iter()
+        .map(|row| (crate::follow::FollowHome::Conversation(home.clone()), row))
+        .collect();
+    assert!(matches!(
+        crate::follow::FollowTable::restored(None, follows, SystemTime::now())
+            .ticket(&key, SystemTime::now()),
+        crate::follow::FollowTicket::Active { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one follow witness spans two speakers and their ordered broker requests"
+)]
+async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
+    let directory = temporary();
+    let mut broker = dekopon_test_support::BrokerFixture::answering(
+        directory.path(),
+        [
+            ResponseEnvelope::chat_capabilities(
+                vec![capability("cli-probe.reverse")],
+                vec!["probe".into()],
+                BTreeMap::new(),
+                None,
+                Some("owner".parse().unwrap()),
+            ),
+            ResponseEnvelope::chat_capabilities(
+                vec![capability("cli-probe.upper")],
+                vec!["probe".into()],
+                BTreeMap::new(),
+                None,
+                Some("non-owner".parse().unwrap()),
+            ),
+            ResponseEnvelope::command_run(serde_json::from_value(json!({
+                "outcome": "proposed", "capability": "cli-probe.reverse", "input": {"text": "secret"}
+            })).unwrap()),
+            upper_proposal("hello"),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
+    );
+    let models = ModelScript::new([
+        answer("Owner replied."),
+        script_call("probe reverse --text secret"),
+        script_call("probe upper --text hello"),
+        answer("The probe answered HELLO."),
+    ]);
+    let mut runner = Arc::into_inner(runner(
+        ResolvedBroker {
+            socket_path: broker.socket().to_path_buf(),
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        Arc::clone(&models),
+        4,
+    ))
+    .unwrap();
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let mut route = route(model_config());
+    route.follow = true;
+    let mut inbound = message_from("drn:tel:number::16034700183", "check hello");
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
+    let key = crate::follow::follow_key(
+        &route.transport,
+        route.agent.as_str(),
+        inbound.conversation.container.as_deref(),
+        &inbound.conversation.key(),
+    );
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    runner.follow = Some(table);
+    let driver = Arc::new(RecordingDriver::default());
+    let runner = Arc::new(runner);
+    let mut owner = message_from(
+        "drn:tel:number::16034700182",
+        "owner invites another speaker",
+    );
+    owner.message_id = MessageId::Follow("owner-id".into(), 0);
+    for speaker in [owner.clone(), inbound.clone()] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                speaker,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            ),
+        )
+        .await
+        .expect("follow turn completes");
+    }
+    assert_eq!(
+        driver.replies(),
+        ["Owner replied.", "The probe answered HELLO."]
+    );
+    assert_eq!(models.requests(), 4);
+    let previous = broker.request().await;
+    let BrokerRequest::Capabilities {
+        attestation: Some(owner_claim),
+        ..
+    } = previous.request
+    else {
+        panic!("owner turn must open its own leg: {previous:?}");
+    };
+    assert_eq!(owner_claim.subjects, owner.subject);
+    assert_eq!(
+        owner_claim.scope.as_ref().unwrap().trigger,
+        dekopon_broker_protocol::Trigger::Message
+    );
+    let capabilities = broker.request().await;
+    let BrokerRequest::Capabilities {
+        attestation: Some(claim),
+        ..
+    } = capabilities.request
+    else {
+        panic!("first request must open the speaker's leg: {capabilities:?}");
+    };
+    assert_eq!(claim.subjects, inbound.subject);
+    assert_eq!(
+        claim.scope.as_ref().unwrap().trigger,
+        dekopon_broker_protocol::Trigger::Message
+    );
+    let unlisted = broker.request().await;
+    let BrokerRequest::Run {
+        attestation: Some(unlisted_claim),
+        word: unlisted_word,
+        argv: unlisted_argv,
+        ..
+    } = unlisted.request
+    else {
+        panic!("unlisted command is resolved without invocation: {unlisted:?}");
+    };
+    assert_eq!(unlisted_claim.subjects, inbound.subject);
+    assert_eq!(
+        unlisted_claim.scope.as_ref().unwrap().trigger,
+        dekopon_broker_protocol::Trigger::Message
+    );
+    assert_eq!(unlisted_word, "probe");
+    assert_eq!(
+        unlisted_argv,
+        ["reverse", "--text", "secret"]
+            .map(|text| dekopon_broker_protocol::Arg::Text(text.to_owned()))
+    );
+    let command = broker.request().await;
+    let BrokerRequest::Run {
+        attestation: Some(claim),
+        word,
+        argv,
+        invocation,
+        ..
+    } = command.request
+    else {
+        panic!("second request must resolve the named command: {command:?}");
+    };
+    assert_eq!(claim.subjects, inbound.subject);
+    assert_eq!(
+        claim.scope.as_ref().unwrap().trigger,
+        dekopon_broker_protocol::Trigger::Message
+    );
+    assert_eq!(word, "probe");
+    assert_eq!(
+        argv,
+        ["upper", "--text", "hello"]
+            .map(|text| dekopon_broker_protocol::Arg::Text(text.to_owned()))
+    );
+    assert!(claim.binds(&invocation));
+    assert!(
+        broker.recorded().is_empty(),
+        "two fresh capabilities requests, one permitted invocation and no unlisted invocation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts() {
+    for (label, response) in [
+        (
+            "unmapped",
+            ResponseEnvelope::error(dekopon_broker_protocol::ERROR_UNAUTHENTICATED, "unmapped"),
+        ),
+        (
+            "forbidden",
+            ResponseEnvelope::error(dekopon_broker_protocol::ERROR_UNAUTHENTICATED, "forbidden"),
+        ),
+        (
+            "empty-or-revoked",
+            ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new()),
+        ),
+    ] {
+        let directory = temporary();
+        let mut broker =
+            dekopon_test_support::BrokerFixture::answering(directory.path(), [response]);
+        let resolved = ResolvedBroker {
+            socket_path: broker.socket().to_path_buf(),
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        };
+        let models = ModelScript::forbidden();
+        let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        let mut route = route(model_config());
+        route.follow = true;
+        let mut inbound = message_from("drn:tel:number::16034700183", "ambient sentinel");
+        inbound.message_id = MessageId::Follow("native-id".into(), 0);
+        let key = crate::follow::follow_key(
+            &route.transport,
+            route.agent.as_str(),
+            inbound.conversation.container.as_deref(),
+            &inbound.conversation.key(),
+        );
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        runner.follow = Some(table);
+        let driver = Arc::new(RecordingDriver::default());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_session(
+                Arc::new(runner),
+                route,
+                inbound.clone(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            ),
+        )
+        .await
+        .expect("refused turn completes");
+        assert_eq!(models.requests(), 0, "{label}");
+        assert!(driver.replies().is_empty(), "{label}");
+        let request = broker.request().await;
+        assert!(
+            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(ref claim), .. }
+                if claim.subjects == inbound.subject
+                    && claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Message)),
+            "{label}"
+        );
+        assert!(
+            broker.recorded().is_empty(),
+            "{label}: no capability invocation"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_inactive_follow_turn_records_only_category_metadata() {
+    let directory = temporary();
+    let (capture, _guard) = capture_spans();
+    let mut broker = dekopon_test_support::BrokerFixture::answering(directory.path(), []);
+    let resolved = ResolvedBroker {
+        socket_path: broker.socket().to_path_buf(),
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    };
+    let models = ModelScript::forbidden();
+    let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
+    runner.follow = Some(Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    )));
+    let mut route = route(model_config());
+    route.follow = true;
+    let mut inbound = message_from("drn:tel:number::16034700183", "private payload sentinel");
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        Arc::new(runner),
+        route,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(models.requests(), 0);
+    assert!(broker.recorded().is_empty());
+    assert!(driver.replies().is_empty());
+    let events = capture.events_where("dekopon_gatewayd", &[("audit.event", "gateway.follow")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("operation"), Some("refused"));
+    assert_eq!(events[0].field("reason"), Some("inactive"));
+    for forbidden in [
+        "subject",
+        "principal",
+        "conversation",
+        "text",
+        "payload",
+        "capabilities",
+    ] {
+        assert_eq!(events[0].field(forbidden), None);
+    }
+}
