@@ -113,7 +113,7 @@ For memory that outlives retention, the broker hosts a storage provider on three
 routes. When Cedar grants all three to the sender, the gateway records each turn the chat service
 accepted; the model never records. Stored turns never enter a prompt on their own. Recording does
 not deduplicate; nothing is exported or encrypted at rest. A fourth route, granted separately,
-removes the turns it is given from shared memory.
+deletes given turns from the sender's durable memory.
 
 Only agents in `enabledAgents` get durable memory.
 [`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective
