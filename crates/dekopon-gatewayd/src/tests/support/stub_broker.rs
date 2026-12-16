@@ -1,0 +1,484 @@
+use crate::tests::*;
+
+pub(crate) fn capability(id: &str) -> AvailableCapability {
+    serde_json::from_value(json!({
+        "provider": "cli-probe",
+        "capability": {
+            "id": id,
+            "description": "Upper-cases the text",
+            "effect": "read-only",
+            "risk": "Low",
+            "inputSchema": {"type": "object"}
+        }
+    }))
+    .expect("capability fixture decodes")
+}
+
+pub(crate) fn memory_surface_response() -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![
+            capability("memory.chat.recent"),
+            capability("memory.chat.search"),
+        ],
+        vec!["memory".to_owned()],
+        BTreeMap::new(),
+        Some(ChatMemorySurface {
+            max_lookback_turns: 200,
+            prompt_note: "Durable memory is available only on demand.".to_owned(),
+        }),
+        None,
+    )
+}
+
+pub(crate) fn record_result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
+    serde_json::from_value(json!({
+        "invocation": "record-result-fixture",
+        "decision": {
+            "decisionId": "record-result-decision",
+            "authorizedBy": "broker",
+            "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "outcome": outcome,
+        "error": error,
+        "evidence": []
+    }))
+    .expect("record result fixture decodes")
+}
+
+pub(crate) fn record_success() -> InvocationResult {
+    record_result(InvocationOutcome::Succeeded, None)
+}
+
+pub(crate) fn probe_listing() -> ResponseEnvelope {
+    ResponseEnvelope::capabilities(
+        vec![capability("cli-probe.upper")],
+        vec!["probe".to_owned()],
+        BTreeMap::from([("probe".to_owned(), "Usage: probe <COMMAND>\n".to_owned())]),
+    )
+}
+
+pub(crate) fn upper_proposal(text: &str) -> ResponseEnvelope {
+    ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed",
+            "capability": "cli-probe.upper",
+            "input": {"text": text}
+        }))
+        .expect("proposal fixture decodes"),
+    )
+}
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "the stub's observation channel is unbounded and its reply goes to a socket the test \
+              owns; either failing shows up as the test's own missing request or timeout"
+)]
+pub(crate) async fn stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_broker_assets(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, Vec::new()))
+            .collect(),
+    )
+    .await
+}
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "fixture observer and socket are test-owned; absent observations fail the calling test"
+)]
+pub(crate) async fn stub_broker_assets(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(directory, responses, &[]).await
+}
+
+pub(crate) const FIXTURE_JOB_ACTIONS: &[&str] = &[
+    "gateway-actions.start-job",
+    "gateway-actions.start-read-only-probe-job",
+    "gateway-actions.list-jobs",
+    "gateway-actions.wait-jobs",
+    "gateway-actions.cancel-job",
+];
+
+pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
+    "gateway-actions.schedule-wake",
+    "gateway-actions.watch",
+    "gateway-actions.repeat",
+    "gateway-actions.schedule-digest",
+    "gateway-actions.list-wakes",
+    "gateway-actions.cancel-wake",
+    "gateway-actions.list-subscriptions",
+    "gateway-actions.cancel-subscription",
+    "gateway-actions.check-watch",
+    "gateway-actions.deliver-wake",
+];
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "closed test sockets signal failure to the caller"
+)]
+pub(crate) async fn host_action_responses(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        actions,
+    )
+    .await
+}
+
+pub(crate) async fn stub_with_host_actions(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    scripted_broker(directory, responses, actions, None).await
+}
+
+#[derive(Default)]
+pub(crate) struct HeldRun {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
+pub(crate) async fn scripted_broker(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+    mut hold: Option<Arc<HeldRun>>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    let actions: Vec<String> = actions.iter().map(ToString::to_string).collect();
+    let socket = directory.join("broker.sock");
+    let listener = UnixListener::bind(&socket).expect("bind stub broker");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure stub socket");
+    let (observed, receiver) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut responses = responses.into_iter().collect();
+        while !VecDeque::is_empty(&responses) || !actions.is_empty() {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut stream = DescriptorStream::new(stream);
+            let Ok((request, _inputs)) = stream
+                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                .await
+            else {
+                return;
+            };
+            if matches!(request.request, BrokerRequest::Run { .. })
+                && let Some(hold) = hold.take()
+            {
+                hold.reached.notify_one();
+                hold.release.notified().await;
+            }
+            let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
+                if actions.iter().any(|action| action == invocation.capability.as_str()));
+            let (mut response, descriptors) = if authorization {
+                (
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                    vec![],
+                )
+            } else {
+                let reply = dekopon_test_support::next_broker_reply(&request, &mut responses);
+                drop(observed.send(request));
+                let Some(reply) = reply else {
+                    return;
+                };
+                reply
+            };
+            if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
+                &mut response.response
+            {
+                capabilities.extend(actions.iter().map(|action| capability(action)));
+            }
+            use std::os::fd::AsFd;
+            let passed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
+            drop(
+                stream
+                    .write_frame(&response, &passed, FrameLimits::default())
+                    .await,
+            );
+        }
+    });
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        receiver,
+    )
+}
+
+pub(crate) fn asset_response(
+    bytes: &[u8],
+    label: &str,
+) -> (ResponseEnvelope, Vec<std::os::fd::OwnedFd>) {
+    let blob = dekopon_model::asset::DiskBlob::from_bytes(bytes).unwrap();
+    let metadata = dekopon_broker_protocol::NewAsset {
+        descriptor: 0,
+        content_type: label.to_owned(),
+        encoding: dekopon_broker_protocol::AssetEncoding::Identity,
+        bytes: bytes.len() as u64,
+        sha256: "0".repeat(64),
+        derivation: None,
+    };
+    (
+        ResponseEnvelope::invocation(record_success(), vec![metadata], Vec::new(), Vec::new()),
+        vec![blob.descriptor().unwrap()],
+    )
+}
+
+pub(crate) fn plain_response(
+    response: ResponseEnvelope,
+) -> (ResponseEnvelope, Vec<std::os::fd::OwnedFd>) {
+    (response, Vec::new())
+}
+
+pub(crate) fn queued_response(id: u64) -> (ResponseEnvelope, Vec<std::os::fd::OwnedFd>) {
+    plain_response(ResponseEnvelope::invocation(
+        record_success(),
+        Vec::new(),
+        Vec::new(),
+        vec![id],
+    ))
+}
+
+pub(crate) fn capability_listings(
+    observed: &mut mpsc::UnboundedReceiver<RequestEnvelope>,
+) -> usize {
+    let mut count = 0;
+    while let Ok(request) = observed.try_recv() {
+        assert!(
+            matches!(
+                request.request,
+                BrokerRequest::Capabilities {
+                    attestation: Some(Attestation { scope: Some(_), .. }),
+                    ..
+                }
+            ),
+            "every session opens a chat-scoped attested leg: {request:?}"
+        );
+        count += 1;
+    }
+    count
+}
+
+pub(crate) fn listings(count: usize, capabilities: &[&str]) -> Vec<ResponseEnvelope> {
+    (0..count)
+        .map(|_| {
+            ResponseEnvelope::capabilities(
+                capabilities
+                    .iter()
+                    .map(|identifier| capability(identifier))
+                    .collect(),
+                Vec::new(),
+                BTreeMap::new(),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn principal_listing(principal: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        Vec::new(),
+        BTreeMap::new(),
+        None,
+        Some(principal.parse().expect("valid principal fixture")),
+    )
+}
+
+pub(crate) fn principal_listings(principals: &[&str]) -> Vec<ResponseEnvelope> {
+    principals
+        .iter()
+        .map(|principal| principal_listing(principal))
+        .collect()
+}
+
+pub(crate) async fn parked_broker(
+    directory: &Path,
+    answer_first: Vec<ResponseEnvelope>,
+    parked_answer: ResponseEnvelope,
+) -> (
+    ResolvedBroker,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let socket = directory.join("broker.sock");
+    let listener = UnixListener::bind(&socket).expect("bind parked broker");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+        .expect("secure parked broker socket");
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::clone(&reached);
+    let released = Arc::clone(&release);
+    tokio::spawn(async move {
+        let mut responses = answer_first
+            .into_iter()
+            .chain([parked_answer])
+            .map(|response| (response, Vec::new()))
+            .collect();
+        while !VecDeque::is_empty(&responses) {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut stream = DescriptorStream::new(stream);
+            let Ok((request, inputs)) = stream
+                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                .await
+            else {
+                return;
+            };
+            let (response, _) =
+                dekopon_test_support::next_broker_reply(&request, &mut responses).unwrap();
+            if responses.is_empty() {
+                entered.notify_one();
+                released.notified().await;
+            }
+            drop(inputs);
+            if stream
+                .write_frame(&response, &[], FrameLimits::default())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        reached,
+        release,
+    )
+}
+
+pub(crate) async fn start_chat_broker(
+    directory: &Path,
+    policy: &str,
+    mut config: Value,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
+    use tracing::instrument::WithSubscriber as _;
+
+    let socket = directory.join("broker.sock");
+    let config_path = directory.join("broker.json");
+    let policy_path = directory.join("policies.cedar");
+    config["apiVersion"] = json!(dekopon_brokerd::CONFIG_API_VERSION);
+    config["socketPath"] = json!(socket);
+    config["policiesPath"] = json!(policy_path);
+    config["identities"] = json!([{"uid": crate::current_uid(), "principal": "gateway",
+        "actor": {"type":"service", "principal":"gateway"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}]);
+    fs::write(&policy_path, policy).unwrap();
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    dekopon_brokerd::enable_test_component_memoization();
+    let broker_task = tokio::spawn(
+        async move {
+            dekopon_brokerd::run(
+                config_path,
+                async move {
+                    stopped.await.unwrap();
+                },
+                dekopon_brokerd::ShutdownDeadline::default(),
+            )
+            .await
+            .expect("broker runs");
+        }
+        .with_current_subscriber(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            assert!(!broker_task.is_finished(), "broker starts");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("broker socket ready");
+    let broker = ResolvedBroker {
+        socket_path: socket,
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    };
+    (broker, broker_task)
+}
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "fixture observer and socket are test-owned; absent observations fail the calling test"
+)]
+pub(crate) async fn naming_broker(
+    directory: &Path,
+    names: &[(&str, &str)],
+) -> (ResolvedBroker, Arc<Mutex<Vec<String>>>) {
+    let socket = directory.join("broker.sock");
+    let listener = UnixListener::bind(&socket).expect("bind stub broker");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure stub socket");
+    let names = names
+        .iter()
+        .map(|(subject, principal)| ((*subject).to_owned(), (*principal).to_owned()))
+        .collect::<HashMap<_, _>>();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = DescriptorStream::new(stream);
+            let Ok((request, _)) = stream
+                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                .await
+            else {
+                continue;
+            };
+            let BrokerRequest::Capabilities {
+                attestation: Some(claim),
+                ..
+            } = request.request
+            else {
+                continue;
+            };
+            let subject = claim.subjects.name().canonical();
+            observed.lock().push(subject.clone());
+            let response = match names.get(&subject) {
+                Some(principal) => ResponseEnvelope::chat_capabilities(
+                    vec![capability("cli-probe.upper")],
+                    Vec::new(),
+                    BTreeMap::new(),
+                    None,
+                    Some(principal.parse().expect("valid principal fixture")),
+                ),
+                None => ResponseEnvelope::error(
+                    dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
+                    "attestation refused",
+                ),
+            };
+            let _ = stream
+                .write_frame(&response, &[], FrameLimits::default())
+                .await;
+        }
+    });
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        asked,
+    )
+}

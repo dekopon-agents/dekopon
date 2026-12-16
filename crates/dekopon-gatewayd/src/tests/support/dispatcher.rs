@@ -1,0 +1,125 @@
+use crate::tests::*;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing serving fixtures share one test setup"
+)]
+pub(crate) async fn serve<F>(
+    runner: Arc<SessionRunner>,
+    routes: Arc<RoutingTable>,
+    identities: Arc<BTreeMap<String, TransportIdentity>>,
+    drivers: Arc<BTreeMap<String, Arc<dyn ChatDriver>>>,
+    stop_words: Arc<Vec<String>>,
+    receiver: mpsc::Receiver<TransportEvent>,
+    shutdown: F,
+    grace: Duration,
+    collector: crate::collection::Collector,
+) -> crate::ServeOutcome
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    crate::gateway::Gateway::new(runner, routes, identities, drivers, stop_words)
+        .serve(receiver, shutdown, grace, collector)
+        .await
+}
+
+pub(crate) struct Dispatcher<'a> {
+    runner: &'a Arc<SessionRunner>,
+    routes: &'a Arc<RoutingTable>,
+    pub(crate) identities: BTreeMap<String, TransportIdentity>,
+    pub(crate) drivers: BTreeMap<String, Arc<dyn ChatDriver>>,
+    pub(crate) sessions: tokio::task::JoinSet<()>,
+    pub(crate) collector: crate::collection::Collector,
+    pub(crate) pending: crate::follow::Debounce,
+}
+
+impl<'a> Dispatcher<'a> {
+    pub(crate) fn new(runner: &'a Arc<SessionRunner>, routes: &'a Arc<RoutingTable>) -> Self {
+        Self {
+            runner,
+            routes,
+            identities: BTreeMap::new(),
+            drivers: BTreeMap::new(),
+            sessions: tokio::task::JoinSet::new(),
+            collector: crate::collection::Collector::new(&[], 4),
+            pending: crate::follow::Debounce::default(),
+        }
+    }
+
+    pub(crate) fn with_identities(
+        mut self,
+        identities: BTreeMap<String, TransportIdentity>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    pub(crate) fn with_drivers(mut self, drivers: BTreeMap<String, Arc<dyn ChatDriver>>) -> Self {
+        self.drivers = drivers;
+        self
+    }
+
+    pub(crate) fn with_collector(mut self, collector: crate::collection::Collector) -> Self {
+        self.collector = collector;
+        self
+    }
+
+    pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
+        crate::gateway::Gateway::new(
+            Arc::clone(self.runner),
+            Arc::clone(self.routes),
+            Arc::new(self.identities.clone()),
+            Arc::new(self.drivers.clone()),
+            Arc::new(stop_words.to_vec()),
+        )
+        .dispatch(
+            &mut self.sessions,
+            &mut self.collector,
+            &mut self.pending,
+            message,
+        );
+    }
+}
+
+pub(crate) const NO_STOP_WORDS: &[String] = &[];
+
+pub(crate) async fn idle_routing_loop(directory: &Path) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
+    idle_routing_loop_from(directory, document(directory)).await
+}
+
+pub(crate) const HALTED: &str = "Halted. Anything I already did was not undone.";
+
+pub(crate) async fn halting_routing_loop(
+    directory: &Path,
+) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
+    let mut document = document(directory);
+    document["transports"][0]["indicators"] = json!({ "templates": { "stopped": HALTED } });
+    idle_routing_loop_from(directory, document).await
+}
+
+pub(crate) async fn idle_routing_loop_from(
+    directory: &Path,
+    document: serde_json::Value,
+) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
+    let config = resolved(directory, &document).await;
+    let routes = Arc::new(
+        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
+    );
+    let (broker, _observed) = stub_broker(directory, Vec::new()).await;
+    (runner(broker, ModelScript::forbidden(), 4), routes)
+}
+
+pub(crate) fn expect_message(event: TransportEvent) -> InboundMessage {
+    let TransportEvent::Message(message) = event else {
+        panic!("expected a message event");
+    };
+    *message
+}
+
+pub(crate) async fn next_message(transport: &mut dyn ChatTransport) -> InboundMessage {
+    let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
+        .await
+        .expect("a message arrives before the test gives up")
+        .expect("a routable event");
+    expect_message(event)
+}

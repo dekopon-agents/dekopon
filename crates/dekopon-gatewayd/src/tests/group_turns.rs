@@ -1,0 +1,259 @@
+use super::*;
+
+#[test]
+fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(first, _, _) = admit(group_turn("u1", "b")) else {
+        panic!("running group turn");
+    };
+    let mut job = group_turn("u1", "a");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    let original = job.conversation.clone();
+    assert!(matches!(admit(job), crate::session::Admit::Queued));
+    assert_eq!(
+        first.next_or_release().unwrap().1.message.conversation,
+        original
+    );
+}
+
+#[test]
+fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
+    let gate = SessionGate::new(1);
+    let owner = route(model_config());
+    let mut other = owner.clone();
+    other.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(holder, _, _) = admit(&other, group_turn("u1", "same"))
+    else {
+        panic!("replacement is running");
+    };
+    let mut job = group_turn("u1", "same");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: owner.agent.clone(),
+    };
+    assert!(matches!(admit(&owner, job), crate::session::Admit::Queued));
+    assert!(
+        holder
+            .next_or_release_resolving(|_, _| Some(owner.clone()))
+            .is_some()
+    );
+}
+
+#[test]
+fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
+    let original = route(model_config());
+    let mut changed = original.clone();
+    changed.agent = "replacement".parse().unwrap();
+    for resolved in [Some(changed), None] {
+        let gate = SessionGate::new(1);
+        let admit = |message| {
+            gate.admit(
+                &original,
+                message,
+                crate::collection::Dispositions::new(Vec::new()),
+            )
+        };
+        let crate::session::Admit::Admitted(holder, _, _) = admit(group_turn("u1", "first")) else {
+            panic!("first turn admitted");
+        };
+        let mut job = group_turn("u2", "later");
+        job.message_id = MessageId::Job {
+            id: dekopon_process::JobId::new(1),
+            agent: original.agent.clone(),
+        };
+        assert!(matches!(admit(job), crate::session::Admit::Queued));
+        let mut wake = group_turn("u2", "another");
+        wake.message_id = MessageId::Wake {
+            id: dekopon_agent::wake::WakeId(1),
+            notice: String::new(),
+            origin: crate::wake::WakeOrigin::Scheduled,
+        };
+        assert!(matches!(admit(wake), crate::session::Admit::Queued));
+        assert!(
+            holder
+                .next_or_release_resolving(|_, _| resolved.clone())
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() {
+    let gate = SessionGate::new(2);
+    let old = route(model_config());
+    let mut new = route(model_config());
+    new.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(first, _, _) = admit(&old, group_turn("u1", "a")) else {
+        panic!("old agent running");
+    };
+    assert!(matches!(
+        admit(&new, group_turn("u2", "b")),
+        crate::session::Admit::Queued
+    ));
+    let target = group_turn("u1", "a");
+    let stop = crate::transport::CancelRequest {
+        transport: target.transport.clone(),
+        place: crate::transport::StopPlace::Conversation(target.conversation.clone()),
+        subject: target.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
+    let outcome = gate.cancel(&stop);
+    assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
+    assert!(outcome.dropped);
+    let (second, queued) = first.next_or_release().unwrap();
+    assert_eq!(queued.route.agent, new.agent);
+    assert_eq!(
+        queued.message.conversation,
+        group_turn("u2", "b").conversation
+    );
+    assert!(second.next_or_release().is_none());
+}
+
+#[test]
+fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(mut admission, _, _) = admit(group_turn("u1", "1")) else {
+        panic!("first turn admitted");
+    };
+    let arrivals = [("u1", "2"), ("u2", "3"), ("u2", "4"), ("u1", "5")];
+    for (user, ts) in arrivals {
+        assert!(matches!(
+            admit(group_turn(user, ts)),
+            crate::session::Admit::Queued
+        ));
+    }
+    let mut other_room = group_turn("u1", "1");
+    other_room.conversation.id = "other-room".into();
+    assert!(matches!(
+        admit(other_room),
+        crate::session::Admit::Admitted(..)
+    ));
+    let stopped = group_turn("u1", "cancelled");
+    let request = crate::transport::CancelRequest {
+        transport: stopped.transport.clone(),
+        place: crate::transport::StopPlace::Conversation(stopped.conversation.clone()),
+        subject: stopped.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(stopped), crate::session::Admit::Queued));
+    assert!(gate.cancel(&request).dropped);
+    let mut late = group_turn("u2", "3");
+    late.assets = vec![pending("late", "image/png", 16)];
+    late.text = "late attachment".into();
+    gate.enrich(Box::new(late)).unwrap();
+    for (user, ts) in arrivals {
+        let (next, queued) = admission.next_or_release().unwrap();
+        let expected = group_turn(user, ts);
+        assert_eq!(queued.message.subject, expected.subject);
+        assert_eq!(queued.message.message_id, expected.message_id);
+        if ts == "3" {
+            assert_eq!(queued.message.text, "3\nlate attachment");
+            assert_eq!(
+                queued.message.assets,
+                [expected.assets[0].clone(), pending("late", "image/png", 16)]
+            );
+        } else {
+            assert_eq!(queued.message.text, expected.text);
+            assert_eq!(queued.message.assets, expected.assets);
+        }
+        assert_eq!(queued.message.reply, expected.reply);
+        assert_eq!(queued.message.conversation, expected.conversation);
+        admission = next;
+    }
+    assert!(admission.next_or_release().is_none());
+}
+
+#[test]
+fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let first = gate.admit(
+        &route,
+        message("addressed"),
+        crate::collection::Dispositions::new(vec![]),
+    );
+    let crate::session::Admit::Admitted(admission, _, _) = first else {
+        panic!("first turn admitted")
+    };
+    let mut follow = message("ambient");
+    follow.message_id = MessageId::Follow("next".into(), 0);
+    assert!(matches!(
+        gate.admit(&route, follow, crate::collection::Dispositions::new(vec![])),
+        crate::session::Admit::Queued
+    ));
+    assert!(
+        gate.take_steers(&("dev".into(), "dev".into())).is_empty(),
+        "follow never joins the active turn's steer queue"
+    );
+    drop(admission);
+}
+
+#[test]
+fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_time_bounds() {
+    let mut pending = crate::follow::Debounce::default();
+    let first = tokio::time::Instant::now();
+    let mut earlier = message("first");
+    earlier.subject =
+        dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
+            .expect("one-form subject");
+    let later = message("newest");
+    assert!(pending.offer("key".into(), 0, earlier, first));
+    assert!(pending.offer(
+        "key".into(),
+        0,
+        later.clone(),
+        first + Duration::from_secs(20)
+    ));
+    assert!(pending.due(first + Duration::from_secs(49)).is_empty());
+    let [fired] = pending
+        .due(first + Duration::from_secs(50))
+        .try_into()
+        .unwrap();
+    assert_eq!(fired.subject, later.subject);
+    assert_eq!(
+        fired.text,
+        "[follow speaker 1]\nfirst\n\n[follow speaker 2]\nnewest"
+    );
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
+    for second in [29, 58, 87, 116] {
+        assert!(pending.offer(
+            "key".into(),
+            0,
+            later.clone(),
+            first + Duration::from_secs(second)
+        ));
+    }
+    assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
+    assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
+    pending.cancel("key", later.subject.name());
+    assert!(pending.deadline().is_none());
+    for index in 0..1024 {
+        assert!(pending.offer(index.to_string(), 0, later.clone(), first));
+    }
+    assert!(!pending.offer("overflow".into(), 0, later, first));
+}

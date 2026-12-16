@@ -1,0 +1,153 @@
+use crate::tests::*;
+
+pub(crate) fn liveness_settings(mode: LivenessMode) -> LivenessSettings {
+    LivenessSettings {
+        mode,
+        ..LivenessSettings::default()
+    }
+}
+
+pub(crate) fn fixture_liveness() -> BTreeMap<ConversationKind, Arc<ResolvedLiveness>> {
+    let liveness = Arc::new(ResolvedLiveness {
+        settings: LivenessSettings {
+            mode: LivenessMode::Native,
+            working: WorkingReaction::Auto,
+            seen: SeenReaction::On,
+            progress: ProgressSurface::Message,
+            stream: true,
+            cancel_button: true,
+            ..LivenessSettings::default()
+        },
+        keep_alive: KeepAlive {
+            at: vec![Duration::from_secs(3_600)],
+            every: Duration::from_secs(3_600),
+            max: 10,
+        },
+        ..ResolvedLiveness::default()
+    });
+    [
+        ConversationKind::DirectMessage,
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Channel,
+        ConversationKind::Thread,
+    ]
+    .into_iter()
+    .map(|kind| (kind, Arc::clone(&liveness)))
+    .collect()
+}
+
+pub(crate) fn runner(
+    broker: ResolvedBroker,
+    models: Arc<ModelScript>,
+    max_concurrent: usize,
+) -> Arc<SessionRunner> {
+    runner_with(
+        broker,
+        Arc::new(models) as Arc<dyn ModelFactory>,
+        max_concurrent,
+    )
+}
+
+pub(crate) fn runner_with(
+    broker: ResolvedBroker,
+    models: Arc<dyn ModelFactory>,
+    max_concurrent: usize,
+) -> Arc<SessionRunner> {
+    runner_tracking(broker, models, max_concurrent, 1024)
+}
+
+pub(crate) fn unmetered() -> Arc<dekopon_model_token_governor::Metering> {
+    Arc::new(dekopon_model_token_governor::Metering::new(
+        Vec::new(),
+        dekopon_model_token_governor::Metering::system_clock(),
+    ))
+}
+
+pub(crate) fn metered_runner(
+    broker: ResolvedBroker,
+    models: Arc<dyn ModelFactory>,
+    agent: &str,
+    limit: u64,
+) -> Arc<SessionRunner> {
+    let runner = runner_with(broker, models, 4);
+    let mut runner = Arc::into_inner(runner).expect("a fresh runner has one owner");
+    runner.metering = Arc::new(dekopon_model_token_governor::Metering::new(
+        vec![dekopon_model_token_governor::Budget::new(
+            agent.parse().expect("valid agent fixture"),
+            None,
+            &[dekopon_model_token_governor::MeterSpec::Rolling {
+                limit: dekopon_model_token_governor::Tokens(limit),
+                period: Duration::from_secs(5 * 3_600),
+            }],
+            dekopon_model_token_governor::UnixMillis::now(),
+        )],
+        dekopon_model_token_governor::Metering::system_clock(),
+    ));
+    Arc::new(runner)
+}
+
+pub(crate) fn serving_threads() -> dekopon_process::ShellThreads {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => dekopon_process::ShellThreads::new(16, runtime),
+        Err(_outside_runtime) => dekopon_test_support::shell_threads(),
+    }
+}
+
+pub(crate) fn runner_tracking(
+    broker: ResolvedBroker,
+    models: Arc<dyn ModelFactory>,
+    max_concurrent: usize,
+    max_conversations: usize,
+) -> Arc<SessionRunner> {
+    let thread_owner = crate::threads::Owner::new(16);
+    Arc::new(SessionRunner {
+        pending_notices: Default::default(),
+        sealed_conversations: Default::default(),
+        broker,
+        models: Arc::new(ModelCache::new(models)),
+        gate: SessionGate::new(max_concurrent),
+        reply_on_busy: true,
+        conversations: ConversationStore::new(max_conversations),
+        journal: None,
+        summaries: None,
+        follow: None,
+        assets: Arc::new(AssetStore::new(
+            max_conversations,
+            Duration::from_secs(60 * 60),
+        )),
+        asset_fetchers: HashMap::new(),
+        thread_ownership: HashMap::new(),
+        wakes: None,
+        durable: None,
+        jobs: Arc::new(crate::jobs::Jobs::new(
+            crate::config::DEFAULT_MAX_JOBS,
+            Arc::clone(&thread_owner),
+        )),
+        metering: unmetered(),
+        shell_threads: serving_threads(),
+        thread_owner,
+    })
+}
+
+pub(crate) async fn native_join<F: std::future::Future>(join: F) -> F::Output {
+    if !matches!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    ) {
+        return join.await;
+    }
+    let clock = tokio::time::Instant::now();
+    std::thread::yield_now();
+    if tokio::time::Instant::now() != clock {
+        return join.await;
+    }
+    tokio::pin!(join);
+    // A paused Tokio clock must not auto-advance while native threads are still registering timers.
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut join => return result,
+            () = tokio::task::yield_now() => {},
+        }
+    }
+}
