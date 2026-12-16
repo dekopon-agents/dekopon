@@ -110,7 +110,7 @@ spec:
             - --output=json
             - sync
 {{- with .Values.broker.providerSync.acceptAccessChange }}
-            - --accept-access-change={{ . }}
+            - {{ printf "--accept-access-change=%v" . | quote }}
 {{- end }}
           securityContext:
             {{- toYaml $runtimeSecurityContext | nindent 12 }}

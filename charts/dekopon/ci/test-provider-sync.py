@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Render the provider sync hook with and without an access-change approval."""
 import json
 import subprocess
 from pathlib import Path
@@ -35,9 +34,10 @@ def test_approval_follows_sync_only_when_set():
     assert unset[-1] == "sync"
     assert not any(arg.startswith("--accept-access-change") for arg in unset)
     assert sync_args("--set", "broker.providerSync.acceptAccessChange=") == unset
-    assert sync_args("--set", f"broker.providerSync.acceptAccessChange={APPROVAL}") == [
-        *unset, f"--accept-access-change={APPROVAL}",
-    ]
+    for value in (APPROVAL, "review # note", "review: note"):
+        assert sync_args("--set-string", f"broker.providerSync.acceptAccessChange={value}") == [
+            *unset, f"--accept-access-change={value}",
+        ], value
 
 
 if __name__ == "__main__":
