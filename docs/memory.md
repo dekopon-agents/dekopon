@@ -109,11 +109,11 @@ usable files.
 
 ## Durable memory
 
-For memory that outlives retention, the broker can host a storage provider on the three
-chat-memory routes. When Cedar grants all three to the sender, the gateway records each turn after
-the chat service accepted the answer, and the model may retrieve but never record turns. Stored
-turns never enter a prompt on their own. Recording does not deduplicate, and there is no deletion,
-export or encryption at rest.
+For memory that outlives retention, the broker hosts a storage provider on three chat-memory
+routes. When Cedar grants all three to the sender, the gateway records each turn the chat service
+accepted; the model never records. Stored turns never enter a prompt on their own. Recording does
+not deduplicate; nothing is exported or encrypted at rest. A fourth route, granted separately,
+removes the turns it is given from shared memory.
 
 Only agents in `enabledAgents` get durable memory.
 [`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective

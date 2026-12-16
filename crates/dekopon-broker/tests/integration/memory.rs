@@ -1327,6 +1327,14 @@ async fn every_declared_route_conflict_is_reported_at_startup() {
             "cli-probe.third".parse().expect("capability"),
             routed(CapabilityRoute::ChatMemorySearch, "elsewhere", None),
         ),
+        (
+            "cli-probe.forget".parse().expect("capability"),
+            routed(CapabilityRoute::ChatMemoryForget, "cli-probe", None),
+        ),
+        (
+            "cli-probe.forgotten".parse().expect("capability"),
+            routed(CapabilityRoute::ChatMemoryForget, "cli-probe", None),
+        ),
     ])
     .expect("catalog");
     let error = Broker::new(
@@ -1352,11 +1360,28 @@ async fn every_declared_route_conflict_is_reported_at_startup() {
                     "cli-probe.second".parse().expect("capability"),
                 ],
             },
+            RouteConflict::DuplicateRole {
+                route: CapabilityRoute::ChatMemoryForget,
+                capabilities: vec![
+                    "cli-probe.forget".parse().expect("capability"),
+                    "cli-probe.forgotten".parse().expect("capability"),
+                ],
+            },
             RouteConflict::SplitProvider {
                 providers: vec![
                     "cli-probe".parse().expect("provider"),
                     "elsewhere".parse().expect("provider"),
                 ],
+            },
+            RouteConflict::MissingChatStorage {
+                capability: "cli-probe.forget".parse().expect("capability"),
+                route: CapabilityRoute::ChatMemoryForget,
+                access: StorageAccess::ReadWrite,
+            },
+            RouteConflict::MissingChatStorage {
+                capability: "cli-probe.forgotten".parse().expect("capability"),
+                route: CapabilityRoute::ChatMemoryForget,
+                access: StorageAccess::ReadWrite,
             },
             RouteConflict::MissingChatStorage {
                 capability: "cli-probe.third".parse().expect("capability"),
@@ -1371,5 +1396,427 @@ async fn every_declared_route_conflict_is_reported_at_startup() {
             rendered.contains(fragment),
             "the message names {fragment}: {rendered}"
         );
+    }
+}
+
+const FORGET: &str = "memory.chat.forget";
+const RECORD_ID: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn forget_routes(forget: ConstraintSet) -> Vec<(&'static str, ConstraintSet)> {
+    let on_memory = |set: ConstraintSet| ConstraintSet {
+        provider: "memory".parse().expect("provider"),
+        ..set
+    };
+    vec![
+        (
+            "memory.chat.record",
+            on_memory(memory_constraint(
+                CapabilityRoute::ChatMemoryRecord,
+                EffectKind::LocalWrite,
+                RiskLevel::Medium,
+                StorageAccess::ReadWrite,
+            )),
+        ),
+        (
+            "memory.chat.recent",
+            on_memory(memory_constraint(
+                CapabilityRoute::ChatMemoryRecent,
+                EffectKind::ReadOnly,
+                RiskLevel::High,
+                StorageAccess::ReadOnly,
+            )),
+        ),
+        (
+            "memory.chat.search",
+            on_memory(memory_constraint(
+                CapabilityRoute::ChatMemorySearch,
+                EffectKind::ReadOnly,
+                RiskLevel::High,
+                StorageAccess::ReadOnly,
+            )),
+        ),
+        (FORGET, forget),
+    ]
+}
+
+fn routed_forget() -> ConstraintSet {
+    ConstraintSet {
+        provider: "memory".parse().expect("provider"),
+        ..memory_constraint(
+            CapabilityRoute::ChatMemoryForget,
+            EffectKind::LocalWrite,
+            RiskLevel::High,
+            StorageAccess::ReadWrite,
+        )
+    }
+}
+
+async fn forget_broker(
+    root: &std::path::Path,
+    forget: ConstraintSet,
+    granted: bool,
+) -> Result<Broker, BrokerBuildError> {
+    let storage = StorageHost::open(root, StorageLimits::default()).expect("storage");
+    let registry = BrokerProviderRegistry::load_with_storage(
+        [std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixture/memory-forget-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+        Some(storage),
+    )
+    .await
+    .expect("four-route fixture");
+    let world = PolicyWorld::new(
+        [
+            "gateway".parse().expect("gateway"),
+            "maintainer".parse().expect("maintainer"),
+        ],
+        registry
+            .capabilities()
+            .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
+    )
+    .expect("world");
+    let permit = |id: &str, action: &str| {
+        format!(
+            r#"@id("{id}") permit(principal == Dekopon::Principal::"maintainer",
+            action == Dekopon::Action::"{action}", resource == Dekopon::Provider::"memory")
+            when {{ context.via == "gateway" && context.agent == "reviewer" }};"#
+        )
+    };
+    let mut policy = r#"@id("prompt") permit(principal == Dekopon::Principal::"maintainer",
+        action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"reviewer")
+        when { context.via == "gateway" };"#
+        .to_owned();
+    for route in ["record", "recent", "search"] {
+        policy.push_str(&permit(route, &format!("memory.chat.{route}")));
+    }
+    if granted {
+        policy.push_str(&permit("forget", FORGET));
+    }
+    let constraints = ConstraintCatalog::new(
+        forget_routes(forget)
+            .into_iter()
+            .map(|(name, set)| (name.parse().expect("capability"), set)),
+    )
+    .expect("constraints");
+    Broker::new(
+        registry,
+        "broker".parse().expect("broker"),
+        PolicyEngine::new(&policy, &world).expect("policy"),
+        constraints,
+        IdentityDirectory::new([(
+            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+            "maintainer".parse().expect("principal"),
+        )])
+        .expect("directory"),
+        BrokerLimits::default(),
+    )?
+    .with_chat_memory(memory_config())
+}
+
+async fn propose_memory(broker: &Broker, argv: &[&str]) -> InvocationRequest {
+    let argv = argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let dekopon_broker_host::CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = broker
+        .run_command(
+            &gateway(),
+            Some(&attestor_grant()),
+            Some(&local_claim("local-dev", "real-session")),
+            "memory",
+            &argv,
+            false,
+        )
+        .await
+        .expect("the memory word runs")
+    else {
+        panic!("the memory word must propose for {argv:?}");
+    };
+    InvocationRequest {
+        id: format!("memory-{}", argv.join("-").len())
+            .parse()
+            .expect("id"),
+        capability,
+        input,
+        trace_parent: TRACE_PARENT.parse().expect("trace"),
+        secret_use: None,
+    }
+}
+
+async fn invoke_memory(
+    broker: &Broker,
+    label: &str,
+    mut request: InvocationRequest,
+) -> (dekopon_broker_protocol::InvocationResult, Vec<u8>) {
+    request.id = label.parse().expect("id");
+    let (streams, stdout) = stdout_assets();
+    let result = broker
+        .invoke(
+            &gateway(),
+            Some(&attestor_grant()),
+            Some(&local_claim("local-dev", "real-session").bound_to(request.id.clone())),
+            request,
+            streams,
+        )
+        .await
+        .expect("memory invocation accounted");
+    (result.result, stdout.join().expect("stdout"))
+}
+
+fn stored_lines(stdout: &[u8]) -> Vec<serde_json::Value> {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("one stored line"))
+        .collect()
+}
+
+fn lists_forget(broker: &Broker) -> bool {
+    let (listed, _, _, memory) = broker
+        .capability_surface(
+            &gateway(),
+            Some(&attestor_grant()),
+            Some(&local_claim("local-dev", "real-session")),
+        )
+        .expect("chat surface");
+    assert!(memory.is_some(), "the three granted routes keep memory");
+    listed
+        .iter()
+        .any(|entry| entry.capability.id.as_str() == FORGET)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_forget_writes_the_conversation_memory_that_search_reads() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("storage");
+    let broker = forget_broker(&root, routed_forget(), true)
+        .await
+        .expect("a fourth route on the memory provider builds");
+    record_marker(&broker, "the-topic-turn", 1).await;
+    assert!(lists_forget(&broker));
+
+    let request = propose_memory(&broker, &["forget", "the topic", RECORD_ID]).await;
+    assert_eq!(request.capability.as_str(), FORGET);
+    assert!(broker.proposal_granted(
+        &gateway(),
+        Some(&attestor_grant()),
+        Some(&local_claim("local-dev", "real-session")),
+        &request.capability,
+    ));
+    let (result, stdout) = invoke_memory(&broker, "forget-granted", request).await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+    let curated = json!({"operation": "forget", "about": "the topic", "ids": [RECORD_ID]});
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stdout).expect("echoed input"),
+        curated
+    );
+
+    let search = propose_memory(&broker, &["search", "topic"]).await;
+    let (result, stdout) = invoke_memory(&broker, "search-after-forget", search).await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+    let lines = stored_lines(&stdout);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["user"], "the-topic-turn");
+    assert_eq!(lines[1], json!({"forgotten": curated}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_its_own_grant_forget_is_refused_and_retrieval_still_works() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("storage");
+    let broker = forget_broker(&root, routed_forget(), false)
+        .await
+        .expect("an ungranted fourth route still builds");
+    record_marker(&broker, "kept-turn", 1).await;
+    assert!(!lists_forget(&broker));
+
+    let request = propose_memory(&broker, &["forget", "the topic", RECORD_ID]).await;
+    assert!(!broker.proposal_granted(
+        &gateway(),
+        Some(&attestor_grant()),
+        Some(&local_claim("local-dev", "real-session")),
+        &request.capability,
+    ));
+    let (result, stdout) = invoke_memory(&broker, "forget-ungranted", request).await;
+    assert_eq!(result.outcome, InvocationOutcome::Denied, "{result:?}");
+    assert!(stdout.is_empty(), "the plugin never ran");
+
+    for (label, argv) in [
+        ("recent-ungranted", &["recent"][..]),
+        ("search-ungranted", &["search", "topic"][..]),
+    ] {
+        let request = propose_memory(&broker, argv).await;
+        let (result, stdout) = invoke_memory(&broker, label, request).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let lines = stored_lines(&stdout);
+        assert_eq!(lines.len(), 1, "storage is untouched: {lines:?}");
+        assert_eq!(lines[0]["user"], "kept-turn");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_input_outside_its_contract_is_refused_before_the_plugin_runs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("storage");
+    let broker = forget_broker(&root, routed_forget(), true)
+        .await
+        .expect("broker");
+    let config = memory_config();
+    let long_about = "a".repeat(usize::try_from(config.max_query_bytes).expect("bytes") + 1);
+    let too_many = vec![RECORD_ID; usize::try_from(config.max_lookback_turns).expect("turns") + 1];
+    let upper = RECORD_ID.to_uppercase().replace("SHA256:", "sha256:");
+    for (name, input) in [
+        (
+            "an extra field",
+            json!({"about": "topic", "ids": [RECORD_ID], "extra": true}),
+        ),
+        (
+            "a caller-chosen operation",
+            json!({"about": "topic", "ids": [RECORD_ID], "operation": "forget"}),
+        ),
+        ("an empty about", json!({"about": "", "ids": [RECORD_ID]})),
+        (
+            "an about over maxQueryBytes",
+            json!({"about": long_about, "ids": [RECORD_ID]}),
+        ),
+        ("no ids", json!({"about": "topic", "ids": []})),
+        ("a missing ids field", json!({"about": "topic"})),
+        (
+            "more ids than maxLookbackTurns",
+            json!({"about": "topic", "ids": too_many}),
+        ),
+        ("uppercase hex", json!({"about": "topic", "ids": [upper]})),
+        (
+            "a short digest",
+            json!({"about": "topic", "ids": ["sha256:0123"]}),
+        ),
+        (
+            "another prefix",
+            json!({"about": "topic", "ids": [RECORD_ID.replace("sha256:", "sha512:")]}),
+        ),
+        ("a non-text id", json!({"about": "topic", "ids": [7]})),
+    ] {
+        let request = InvocationRequest {
+            id: "placeholder".parse().expect("id"),
+            capability: FORGET.parse().expect("capability"),
+            input,
+            trace_parent: TRACE_PARENT.parse().expect("trace"),
+            secret_use: None,
+        };
+        let label = format!("forget-{}", name.replace(' ', "-").to_lowercase());
+        let (result, stdout) = invoke_memory(&broker, &label, request).await;
+        assert_eq!(result.outcome, InvocationOutcome::Denied, "{name}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("invalid-memory-input"),
+            "{name}"
+        );
+        assert!(stdout.is_empty(), "{name}: the plugin never ran");
+    }
+    let search = propose_memory(&broker, &["search", "topic"]).await;
+    let (_, stdout) = invoke_memory(&broker, "search-after-refusals", search).await;
+    assert!(stored_lines(&stdout).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_misshapen_forget_route_refuses_to_build() {
+    #[derive(Debug)]
+    enum Expected {
+        Memory,
+        Constraints,
+        Conflict(RouteConflict),
+    }
+    let on_memory = |route, effect, risk, access| ConstraintSet {
+        provider: "memory".parse().expect("provider"),
+        ..memory_constraint(route, effect, risk, access)
+    };
+    let mut shared = routed_forget();
+    shared.constraints.storage.as_mut().expect("storage").scope = StorageScope::SharedConversation;
+    for (name, forget, expected) in [
+        (
+            "a fourth capability routed generically",
+            on_memory(
+                CapabilityRoute::Generic,
+                EffectKind::LocalWrite,
+                RiskLevel::High,
+                StorageAccess::ReadWrite,
+            ),
+            Expected::Memory,
+        ),
+        (
+            "forget on another provider",
+            ConstraintSet {
+                provider: "elsewhere".parse().expect("provider"),
+                ..routed_forget()
+            },
+            Expected::Conflict(RouteConflict::SplitProvider {
+                providers: vec![
+                    "elsewhere".parse().expect("provider"),
+                    "memory".parse().expect("provider"),
+                ],
+            }),
+        ),
+        (
+            "a read-only effect",
+            on_memory(
+                CapabilityRoute::ChatMemoryForget,
+                EffectKind::ReadOnly,
+                RiskLevel::High,
+                StorageAccess::ReadWrite,
+            ),
+            Expected::Constraints,
+        ),
+        (
+            "read-only storage",
+            on_memory(
+                CapabilityRoute::ChatMemoryForget,
+                EffectKind::LocalWrite,
+                RiskLevel::High,
+                StorageAccess::ReadOnly,
+            ),
+            Expected::Conflict(RouteConflict::MissingChatStorage {
+                capability: FORGET.parse().expect("capability"),
+                route: CapabilityRoute::ChatMemoryForget,
+                access: StorageAccess::ReadWrite,
+            }),
+        ),
+        (
+            "storage outside the private conversation",
+            shared,
+            Expected::Conflict(RouteConflict::MissingChatStorage {
+                capability: FORGET.parse().expect("capability"),
+                route: CapabilityRoute::ChatMemoryForget,
+                access: StorageAccess::ReadWrite,
+            }),
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp
+            .path()
+            .canonicalize()
+            .expect("canonical")
+            .join("storage");
+        let Err(error) = forget_broker(&root, forget, true).await else {
+            panic!("{name} must refuse to build");
+        };
+        match (error, expected) {
+            (BrokerBuildError::InvalidChatMemory, Expected::Memory)
+            | (BrokerBuildError::InvalidPolicyConstraints, Expected::Constraints) => {}
+            (BrokerBuildError::ConflictingRoutes { conflicts }, Expected::Conflict(conflict)) => {
+                assert_eq!(conflicts, vec![conflict], "{name}");
+            }
+            (error, expected) => panic!("{name}: {error:?}, expected {expected:?}"),
+        }
     }
 }

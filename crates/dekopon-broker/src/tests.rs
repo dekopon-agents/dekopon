@@ -4664,59 +4664,115 @@ async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_ri
             "inputSchema": {"type": "object"}
         })
     };
-    let manifest = serde_json::to_string(&serde_json::json!({
-        "apiVersion": "dekopon.dev/provider/v1alpha1",
-        "id": "memory",
-        "description": "Memory routes declaring a risk the broker does not accept",
-        "commandWords": ["memrisk"],
-        "capabilities": [
-            capability("memory.chat.record", EffectKind::LocalWrite, RiskLevel::Medium),
-            capability("memory.chat.recent", EffectKind::ReadOnly, RiskLevel::Low),
-            capability("memory.chat.search", EffectKind::ReadOnly, RiskLevel::High),
-        ]
-    }))
-    .unwrap();
-    let provider = inline_provider_declaring(&manifest, "i32.const 16");
-    let root = tempfile::tempdir().expect("tempdir");
-    let storage = dekopon_storage_host::StorageHost::open(
-        root.path().canonicalize().expect("root").join("storage"),
-        dekopon_storage_host::StorageLimits::default(),
-    )
-    .expect("storage");
-    let registry = dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
-        [provider.path()],
-        BrokerHostLimits::default(),
-        Some(storage),
-    )
-    .await
-    .expect("the component loads");
-    let world = PolicyWorld::new(
-        ["maintainer".parse().expect("principal")],
-        registry
-            .capabilities()
-            .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
-    )
-    .expect("world");
-    let mut routes = memory_route_sets();
-    let recent = routes
-        .iter_mut()
-        .find(|(capability, _)| capability.as_str() == "memory.chat.recent")
-        .expect("recent route");
-    recent.1.risk = RiskLevel::Low;
-    let broker = Broker::new(
-        registry,
-        "broker".parse().expect("principal"),
-        PolicyEngine::new("", &world).expect("policy"),
-        ConstraintCatalog::new(routes).expect("constraints"),
-        IdentityDirectory::empty(),
-        BrokerLimits::default(),
-    )
-    .expect("constraints that match the declared risk start");
+    let forget = (
+        "memory.chat.forget"
+            .parse::<CapabilityId>()
+            .expect("capability"),
+        ConstraintSet {
+            route: CapabilityRoute::ChatMemoryForget,
+            effect: EffectKind::LocalWrite,
+            risk: RiskLevel::Medium,
+            ..storage_set(
+                "memory",
+                StorageInterface::Jsonl,
+                StorageAccess::ReadWrite,
+                StorageScope::PrivateConversation,
+                Default::default(),
+                None,
+            )
+        },
+    );
+    for (name, declared, routes) in [
+        (
+            "recent at low risk",
+            vec![
+                capability(
+                    "memory.chat.record",
+                    EffectKind::LocalWrite,
+                    RiskLevel::Medium,
+                ),
+                capability("memory.chat.recent", EffectKind::ReadOnly, RiskLevel::Low),
+                capability("memory.chat.search", EffectKind::ReadOnly, RiskLevel::High),
+            ],
+            memory_route_sets()
+                .into_iter()
+                .map(|(capability, mut set)| {
+                    if capability.as_str() == "memory.chat.recent" {
+                        set.risk = RiskLevel::Low;
+                    }
+                    (capability, set)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "forget at medium risk",
+            vec![
+                capability(
+                    "memory.chat.record",
+                    EffectKind::LocalWrite,
+                    RiskLevel::Medium,
+                ),
+                capability("memory.chat.recent", EffectKind::ReadOnly, RiskLevel::High),
+                capability("memory.chat.search", EffectKind::ReadOnly, RiskLevel::High),
+                capability(
+                    "memory.chat.forget",
+                    EffectKind::LocalWrite,
+                    RiskLevel::Medium,
+                ),
+            ],
+            memory_route_sets()
+                .into_iter()
+                .chain([forget.clone()])
+                .collect(),
+        ),
+    ] {
+        let manifest = serde_json::to_string(&serde_json::json!({
+            "apiVersion": "dekopon.dev/provider/v1alpha1",
+            "id": "memory",
+            "description": "Memory routes declaring a risk the broker does not accept",
+            "commandWords": ["memrisk"],
+            "capabilities": declared,
+        }))
+        .unwrap();
+        let provider = inline_provider_declaring(&manifest, "i32.const 16");
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = dekopon_storage_host::StorageHost::open(
+            root.path().canonicalize().expect("root").join("storage"),
+            dekopon_storage_host::StorageLimits::default(),
+        )
+        .expect("storage");
+        let registry = dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
+            [provider.path()],
+            BrokerHostLimits::default(),
+            Some(storage),
+        )
+        .await
+        .expect("the component loads");
+        let world = PolicyWorld::new(
+            ["maintainer".parse().expect("principal")],
+            registry
+                .capabilities()
+                .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
+        )
+        .expect("world");
+        let broker = Broker::new(
+            registry,
+            "broker".parse().expect("principal"),
+            PolicyEngine::new("", &world).expect("policy"),
+            ConstraintCatalog::new(routes).expect("constraints"),
+            IdentityDirectory::empty(),
+            BrokerLimits::default(),
+        )
+        .expect("constraints that match the declared risk start");
 
-    assert!(matches!(
-        broker.with_chat_memory(valid_memory_config()),
-        Err(BrokerBuildError::InvalidChatMemory)
-    ));
+        assert!(
+            matches!(
+                broker.with_chat_memory(valid_memory_config()),
+                Err(BrokerBuildError::InvalidChatMemory)
+            ),
+            "{name}"
+        );
+    }
 }
 
 const MEMBER: &str = "drn:slack:user:t0123abc:u9xyz";
