@@ -434,6 +434,7 @@ pub enum CapabilityRoute {
     ChatMemoryRecord,
     ChatMemoryRecent,
     ChatMemorySearch,
+    ChatMemoryForget,
 }
 
 impl CapabilityRoute {
@@ -458,10 +459,14 @@ impl CapabilityRoute {
         matches!(self, Self::ChatMemoryRecent | Self::ChatMemorySearch)
     }
 
+    const fn is_chat_memory_proposal(self) -> bool {
+        self.is_chat_memory_retrieval() || matches!(self, Self::ChatMemoryForget)
+    }
+
     const fn chat_memory_access(self) -> Option<StorageAccess> {
         match self {
             Self::Generic => None,
-            Self::ChatMemoryRecord => Some(StorageAccess::ReadWrite),
+            Self::ChatMemoryRecord | Self::ChatMemoryForget => Some(StorageAccess::ReadWrite),
             Self::ChatMemoryRecent | Self::ChatMemorySearch => Some(StorageAccess::ReadOnly),
         }
     }
@@ -473,6 +478,7 @@ impl CapabilityRoute {
             Self::ChatMemoryRecord => "chatMemoryRecord",
             Self::ChatMemoryRecent => "chatMemoryRecent",
             Self::ChatMemorySearch => "chatMemorySearch",
+            Self::ChatMemoryForget => "chatMemoryForget",
         }
     }
 }
@@ -865,7 +871,10 @@ impl ConstraintCatalog {
 
     fn validate_routes(&self) -> Result<(), BrokerBuildError> {
         let mut conflicts = Vec::new();
-        for route in CapabilityRoute::CHAT_MEMORY {
+        for route in CapabilityRoute::CHAT_MEMORY
+            .into_iter()
+            .chain([CapabilityRoute::ChatMemoryForget])
+        {
             let claimants = self
                 .sets
                 .iter()
@@ -2122,9 +2131,19 @@ impl Broker {
         if !unrouted.is_empty() {
             return Err(BrokerBuildError::UnroutedChatMemory { roles: unrouted });
         }
+        let forget = self
+            .constraints
+            .routed(CapabilityRoute::ChatMemoryForget)
+            .map(|_| {
+                (
+                    CapabilityRoute::ChatMemoryForget,
+                    EffectKind::LocalWrite,
+                    RiskLevel::High,
+                )
+            });
         let minimum_fuel = config.minimum_provider_fuel()?;
         let mut routed = BTreeSet::new();
-        for (route, effect, risk) in expected {
+        for (route, effect, risk) in expected.into_iter().chain(forget) {
             let (capability, set) = self
                 .constraints
                 .routed(route)
@@ -2139,9 +2158,9 @@ impl Broker {
                 return Err(BrokerBuildError::InvalidChatMemory);
             }
         }
-        // The routed provider must own exactly these three capabilities and no more, since a fourth
-        // route on that same component would be reachable under the storage authority the memory
-        // surface grants it.
+        // The routed provider must own exactly its routed capabilities and no more, since an
+        // unrouted one on that same component would be reachable under the storage authority the
+        // memory surface grants it.
         let provider = self
             .constraints
             .chat_memory_provider()
@@ -2655,7 +2674,7 @@ impl Broker {
             &outcome,
             CommandRunOutcome::Proposed { capability, .. } if {
                 let route = self.route(capability);
-                if memory_word { !route.is_chat_memory_retrieval() } else { route.is_chat_memory() }
+                if memory_word { !route.is_chat_memory_proposal() } else { route.is_chat_memory() }
             }
         ) {
             return Err(BrokerHostError::UnknownCommandWord {
@@ -2813,14 +2832,7 @@ impl Broker {
         let (mut capabilities, mut words, mut help) = self.capability_view(&context);
         let memory = self.memory_surface(&context, &claim.agent);
         if memory.is_some() {
-            for route in [
-                CapabilityRoute::ChatMemoryRecent,
-                CapabilityRoute::ChatMemorySearch,
-            ] {
-                let (capability, _) = self
-                    .constraints
-                    .routed(route)
-                    .ok_or_else(|| unevaluated_refusal("memory-route-unavailable"))?;
+            for capability in self.memory_proposals(&context) {
                 capabilities.push(
                     self.available_capability(capability)
                         .ok_or_else(|| unevaluated_refusal("memory-route-unavailable"))?,
@@ -2855,16 +2867,37 @@ impl Broker {
         if self.capability_granted(&context, capability) {
             return true;
         }
+        self.constraints.get(capability).is_some_and(|set| {
+            set.route.is_chat_memory_proposal()
+                && self.memory_surface(&context, &claim.agent).is_some()
+                && self.memory_proposal_granted(&context, capability, set)
+        })
+    }
+
+    fn memory_proposals(&self, context: &AuthenticatedContext) -> Vec<&CapabilityId> {
         [
             CapabilityRoute::ChatMemoryRecent,
             CapabilityRoute::ChatMemorySearch,
+            CapabilityRoute::ChatMemoryForget,
         ]
         .into_iter()
-        .any(|route| {
-            self.constraints
-                .routed(route)
-                .is_some_and(|(routed, _)| routed == capability)
-        }) && self.memory_surface(&context, &claim.agent).is_some()
+        .filter_map(|route| self.constraints.routed(route))
+        .filter(|(capability, set)| self.memory_proposal_granted(context, capability, set))
+        .map(|(capability, _)| capability)
+        .collect()
+    }
+
+    // The memory surface already authorized recent and search; forget needs its own grant.
+    fn memory_proposal_granted(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+    ) -> bool {
+        set.route.is_chat_memory_retrieval()
+            || self
+                .authorize_capability(context, capability, set, None)
+                .allowed
     }
 
     fn capability_granted(
@@ -2891,11 +2924,7 @@ impl Broker {
         context.principal = context.space.as_ref()?.clone();
         let mut capabilities = self.capabilities(&context);
         if self.memory_surface(&context, &claim.agent).is_some() {
-            for route in [
-                CapabilityRoute::ChatMemoryRecent,
-                CapabilityRoute::ChatMemorySearch,
-            ] {
-                let (capability, _) = self.constraints.routed(route)?;
+            for capability in self.memory_proposals(&context) {
                 capabilities.push(self.available_capability(capability)?);
             }
         }
@@ -2949,7 +2978,8 @@ impl Broker {
                                 refusal = Some(unevaluated_refusal("record-operation-required"));
                             }
                             CapabilityRoute::ChatMemoryRecent
-                            | CapabilityRoute::ChatMemorySearch => {
+                            | CapabilityRoute::ChatMemorySearch
+                            | CapabilityRoute::ChatMemoryForget => {
                                 if self.memory_surface(&context, &claim.agent).is_none() {
                                     refusal = Some(unevaluated_refusal("memory-unavailable"));
                                 } else if let Err(reason) =
@@ -3693,6 +3723,30 @@ impl Broker {
                     "maxSearchResults": config.max_search_results,
                     "maxResultBytes": config.max_result_bytes,
                 })
+            }
+            CapabilityRoute::ChatMemoryForget => {
+                let object = request
+                    .input
+                    .as_object()
+                    .filter(|object| object.len() == 2)
+                    .ok_or("invalid-memory-input")?;
+                let about = object
+                    .get("about")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|about| {
+                        !about.is_empty() && about.len() as u64 <= config.max_query_bytes
+                    })
+                    .ok_or("invalid-memory-input")?;
+                let ids = object
+                    .get("ids")
+                    .and_then(serde_json::Value::as_array)
+                    .filter(|ids| {
+                        !ids.is_empty()
+                            && ids.len() as u64 <= u64::from(config.max_lookback_turns)
+                            && ids.iter().all(|id| id.as_str().is_some_and(is_record_id))
+                    })
+                    .ok_or("invalid-memory-input")?;
+                serde_json::json!({"operation": "forget", "about": about, "ids": ids})
             }
             CapabilityRoute::Generic | CapabilityRoute::ChatMemoryRecord => {
                 return Err("invalid-memory-input");
@@ -5943,6 +5997,15 @@ fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> String {
         hasher.update(part);
     }
     format!("sha256:{}", hex_bytes(&hasher.finalize()))
+}
+
+fn is_record_id(id: &str) -> bool {
+    id.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
