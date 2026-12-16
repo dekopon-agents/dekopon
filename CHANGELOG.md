@@ -7,6 +7,34 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.125.0] - 2026-12-16
+
+### Added
+
+- `broker.providerSync.acceptAccessChange` passes `--accept-access-change` to the provider sync hook, so a chart deployment can approve a provider update that adds host imports.
+- A memory plugin may declare an optional `chatMemoryForget` route; with its own Cedar grant, a `memory forget` proposal reaches the plugin with read-write conversation storage and broker-curated `about` and record `ids`.
+- A provider manifest can declare `aliases` (`const ALIASES` in the SDK), so a word like `ls` runs `fs ls` with the full command's grants, help, errors and traces.
+- Trace spans `broker.command_grant`, `broker.admit`, `broker.storage_grant`, `broker.decision_evidence`, `broker.storage_materialize` and `broker.credential` name the steps between a command's proposal and its plugin's invocation.
+
+### Changed
+
+- A plugin command checks only the capability it proposes, not every configured one, and a storage grant builds the authority surface only for private-conversation storage, which removes two per-call permission sweeps.
+
+### Fixed
+
+- Sending a message to a running Slack task no longer marks its plan list "Plan stopped" with a warning on the current step. The plan keeps going, and the agent's next step updates the same list.
+- Starting a direct message with someone who has never taught the agent a fact or procedure no longer records failed `turso.exec` calls for the missing `agent_fact` and `agent_skill` tables.
+
+## [dekopon-chart-0.99.14] - 2026-12-16
+
+### Added
+
+- `broker.providerSync.acceptAccessChange` passes `--accept-access-change` to the provider sync hook, so a chart deployment can approve a provider update that adds host imports.
+
+### Changed
+
+- Chart 0.99.14 targets core v0.125.0 and renders the `v0.125.0` image tag.
+
 ## [0.124.0] - 2026-12-15
 
 ### Added
