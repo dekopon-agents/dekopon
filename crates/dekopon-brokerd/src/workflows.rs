@@ -463,13 +463,7 @@ fn provider(
     ready
         .registry
         .loaded_provider_metadata()
-        .find(|loaded| {
-            loaded
-                .manifest
-                .command_words
-                .iter()
-                .any(|known| known == word)
-        })
+        .find(|loaded| loaded.manifest.command_target(word).is_some())
         .map(|loaded| ProviderIdentity {
             version: versions.get(&loaded.manifest.id).cloned(),
             id: loaded.manifest.id,

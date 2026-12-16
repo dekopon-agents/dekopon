@@ -42,18 +42,27 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    CapabilityId, CommandRunOutcome, ComponentFailure, EffectKind, ProviderApiVersion,
-    ProviderCapability, ProviderId, ProviderManifest, Reuse, RiskLevel, SecretUseProposal,
+    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, EffectKind,
+    ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, RiskLevel,
+    SecretUseProposal,
 };
 
 pub trait Provider: Sized + 'static {
     const ID: &'static str;
     const COMMAND_WORDS: &'static [&'static str];
+    const ALIASES: &'static [Alias] = &[];
     const DESCRIPTION: &'static str;
     type Args: clap::Parser;
     type Capabilities: Capabilities<Self>;
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Alias {
+    pub name: &'static str,
+    pub word: &'static str,
+    pub args: &'static [&'static str],
 }
 
 pub trait Capability: Sized + 'static {
@@ -469,6 +478,14 @@ pub fn manifest<P: Provider>() -> Result<ProviderManifest, ManifestError> {
         command_words: P::COMMAND_WORDS
             .iter()
             .map(|&word| word.to_owned())
+            .collect(),
+        aliases: P::ALIASES
+            .iter()
+            .map(|alias| CommandAlias {
+                name: alias.name.to_owned(),
+                word: alias.word.to_owned(),
+                args: alias.args.iter().map(|&arg| arg.to_owned()).collect(),
+            })
             .collect(),
     })
 }

@@ -3724,6 +3724,141 @@ async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_prov
     }
 }
 
+fn aliased_fs_provider() -> tempfile::NamedTempFile {
+    let manifest = serde_json::json!({
+        "apiVersion": "dekopon.dev/provider/v1alpha1",
+        "id": "fs",
+        "description": "Alias probe",
+        "commandWords": ["fs"],
+        "aliases": [{"name": "ls", "word": "fs", "args": ["ls"]}],
+        "capabilities": [{
+            "id": "fs.list",
+            "description": "Lists a directory",
+            "effect": dekopon_capability::EffectKind::ReadOnly,
+            "risk": dekopon_core::RiskLevel::Low,
+            "inputSchema": {"type": "object"}
+        }]
+    })
+    .to_string();
+    let proposed = r#"{"outcome":"proposed","capability":"fs.list","input":{}}"#;
+    let wat = format!(
+        r#"(component
+            (core module $m
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{manifest_at}")
+                (data (i32.const 8) "{proposed_at}")
+                (data (i32.const 64) "{manifest}")
+                (data (i32.const 2048) "{proposed}")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+                (func (export "describe") (result i32) i32.const 0)
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32) i32.const 16)
+                (func (export "command") (param i32 i32 i32) (result i32) i32.const 8))
+            (core instance $i (instantiate $m))
+            (func (export "describe") (result string)
+                (canon lift (core func $i "describe") (memory (core memory $i "memory"))))
+            (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+                (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+            (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+                (canon lift (core func $i "command") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#,
+        manifest_at = manifest_descriptor(64, manifest.len()),
+        proposed_at = manifest_descriptor(2048, proposed.len()),
+        manifest = hex(manifest.as_bytes()),
+        proposed = hex(proposed.as_bytes()),
+    );
+    let mut provider = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(
+        &mut provider,
+        &wat::parse_str(wat).expect("valid inline component"),
+    )
+    .unwrap();
+    provider
+}
+
+#[tokio::test]
+async fn an_alias_is_offered_and_run_exactly_where_its_command_is_granted() {
+    use dekopon_broker_host::{BrokerProviderRegistry, CommandRunOutcome};
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let provider = aliased_fs_provider();
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    let set = ConstraintSet {
+        provider: "fs".parse().unwrap(),
+        ..cli_probe_set(
+            dekopon_capability::EffectKind::ReadOnly,
+            dekopon_core::RiskLevel::Low,
+        )
+    };
+    for granted in [true, false] {
+        let registry = BrokerProviderRegistry::load([provider.path()], BrokerHostLimits::default())
+            .await
+            .expect("the aliased provider loads");
+        let world = PolicyWorld::new(
+            ["maintainer", "reader"].map(|id| id.parse().unwrap()),
+            registry
+                .capabilities()
+                .map(|(provider, cap)| (cap.id.clone(), provider.clone())),
+        )
+        .expect("world");
+        let policy = if granted {
+            capability_policy(&[("fs.list", "fs")])
+        } else {
+            String::new()
+        };
+        let broker = Broker::new(
+            registry,
+            "broker".parse().unwrap(),
+            PolicyEngine::new(&policy, &world).expect("policy"),
+            ConstraintCatalog::new([("fs.list".parse().unwrap(), set.clone())]).unwrap(),
+            IdentityDirectory::empty(),
+            BrokerLimits::default(),
+        )
+        .expect("broker");
+
+        let words = broker.command_words(&context);
+        let mut outcomes = Vec::new();
+        for (word, argv) in [("ls", vec!["-l"]), ("fs", vec!["ls", "-l"])] {
+            let argv = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            outcomes.push(
+                broker
+                    .run_command(&context, None, None, word, &argv, false)
+                    .await
+                    .expect("the word is known"),
+            );
+        }
+        assert_eq!(outcomes[0], outcomes[1], "granted: {granted}");
+        if granted {
+            assert_eq!(words, ["fs", "ls"]);
+            assert!(
+                broker.command_word_help(&context)["ls"].starts_with("`ls` runs `fs ls`."),
+                "{:?}",
+                broker.command_word_help(&context)
+            );
+            assert!(
+                matches!(&outcomes[0], CommandRunOutcome::Proposed { capability, .. } if capability.as_str() == "fs.list"),
+                "{:?}",
+                outcomes[0]
+            );
+        } else {
+            assert!(words.is_empty(), "{words:?}");
+            assert_eq!(
+                outcomes[0],
+                CommandRunOutcome::Rendered {
+                    stdout: String::new(),
+                    stderr: "dekopon-shell: fs: not granted in this conversation\n".to_owned(),
+                    status: 127,
+                }
+            );
+        }
+    }
+}
+
 const SESSION_MEMBER: &str = "drn:slack:user:t0123abc:u9xyz";
 
 fn session_broker(root: &std::path::Path) -> SurfaceBroker<'_> {

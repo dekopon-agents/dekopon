@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
-    Capability, Code, Failure, ManifestError, NativeExit, NativeStdio, Port, Proposal, Provider,
-    SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin, with_port,
+    Alias, Capability, Code, Failure, ManifestError, NativeExit, NativeStdio, Port, Proposal,
+    Provider, SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin,
+    with_port,
 };
 use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, EffectKind, Reuse, RiskLevel, SecretUseProposal,
@@ -57,6 +58,11 @@ enum Verb {
 impl Provider for Fixture {
     const ID: &'static str = "fixture";
     const COMMAND_WORDS: &'static [&'static str] = &["fixture"];
+    const ALIASES: &'static [Alias] = &[Alias {
+        name: "shout",
+        word: "fixture",
+        args: &["upper"],
+    }];
     const DESCRIPTION: &'static str = "Transforms text";
     type Args = Args;
     type Capabilities = (Upper, Count);
@@ -588,6 +594,39 @@ fn the_manifest_derives_capability_ids_from_the_provider_and_capability_names() 
     let declared = serde_json::to_value(&manifest).expect("the manifest serializes");
     assert_eq!(declared["capabilities"][0].get("reuse"), None);
     assert_eq!(declared["capabilities"][1]["reuse"], "derived");
+}
+
+#[test]
+fn a_declared_alias_reaches_the_manifest_and_a_provider_without_one_publishes_no_aliases_key() {
+    let aliased = manifest::<Fixture>().expect("the fixture identifiers are valid");
+    let declared = serde_json::to_value(&aliased).expect("the manifest serializes");
+    assert_eq!(
+        declared["aliases"],
+        json!([{"name": "shout", "word": "fixture", "args": ["upper"]}])
+    );
+    let target = aliased
+        .command_target("shout")
+        .expect("the alias names a command");
+    assert_eq!(target.word, "fixture");
+    let argv = target.argv(&["--text".to_owned(), "hi".to_owned()]);
+    assert_eq!(argv, ["upper", "--text", "hi"]);
+    assert_eq!(
+        command::<Fixture>(&argv, false),
+        command::<Fixture>(
+            &["upper".to_owned(), "--text".to_owned(), "hi".to_owned()],
+            false
+        )
+    );
+
+    let plain = manifest::<ClockFixture>().expect("the clock fixture identifiers are valid");
+    assert!(plain.aliases.is_empty());
+    let encoded = serde_json::to_value(&plain).expect("the manifest serializes");
+    assert_eq!(encoded.get("aliases"), None, "{encoded}");
+    assert_eq!(
+        serde_json::from_value::<dekopon_provider_sdk::ProviderManifest>(encoded)
+            .expect("an alias-free manifest decodes"),
+        plain
+    );
 }
 
 #[test]
