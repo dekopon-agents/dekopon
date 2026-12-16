@@ -2401,10 +2401,7 @@ impl RunHarness {
 
     async fn start_for(principal: &str, broker_principal: &str, memory_route: bool) -> Self {
         dekopon_broker_host::enable_test_component_memoization();
-        let uid = current_uid();
         let directory = private_directory();
-        let socket = directory.path().join("run.sock");
-        let listener = bind_fixture(&socket);
         let broker = if memory_route {
             let registry = BrokerProviderRegistry::load_with_storage(
                 [provider_fixture("cli-probe-provider.wasm")],
@@ -2443,6 +2440,18 @@ impl RunHarness {
         } else {
             broker(broker_principal).await
         };
+        Self::serve(principal, broker_principal, broker, directory)
+    }
+
+    fn serve(
+        principal: &str,
+        broker_principal: &str,
+        broker: Arc<Broker>,
+        directory: tempfile::TempDir,
+    ) -> Self {
+        let uid = current_uid();
+        let socket = directory.path().join("run.sock");
+        let listener = bind_fixture(&socket);
         let peers = BTreeMap::from([(
             uid,
             MappedPeer {
@@ -2596,6 +2605,276 @@ async fn an_ungranted_proposal_answers_not_granted() {
     assert_eq!(capability.as_str(), "cli-probe.count");
     assert!(output.is_empty());
     assert_eq!(audits, 0);
+}
+
+// Provider `fs` with `fs.read` and `fs.list`, and alias `ll` for `fs ls -l`. Its command proposes
+// `fs.list` for exactly `ls -l x`, answers `ls -l y` with output that is not a command outcome, and
+// answers anything else with usage.
+fn aliased_fs_component() -> tempfile::NamedTempFile {
+    use std::io::Write as _;
+
+    let capability = |id: &str| {
+        json!({
+            "id": id,
+            "description": "Alias fixture",
+            "effect": "read-only",
+            "risk": "Low",
+            "inputSchema": {"type": "object"}
+        })
+    };
+    let manifest = json!({
+        "apiVersion": "dekopon.dev/provider/v1alpha1",
+        "id": "fs",
+        "description": "Alias fixture",
+        "commandWords": ["fs"],
+        "aliases": [{"name": "ll", "word": "fs", "args": ["ls", "-l"]}],
+        "capabilities": [capability("fs.list"), capability("fs.read")]
+    })
+    .to_string();
+    let proposed = json!({"outcome": "proposed", "capability": "fs.list", "input": {}}).to_string();
+    let usage =
+        json!({"outcome": "rendered", "stdout": "", "stderr": "usage\n", "status": 2}).to_string();
+    let malformed = "{";
+    let bytes = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("\\{byte:02x}"))
+            .collect::<String>()
+    };
+    let descriptor = |offset: u32, length: usize| {
+        bytes(
+            &[
+                offset.to_le_bytes(),
+                u32::try_from(length).unwrap().to_le_bytes(),
+            ]
+            .concat(),
+        )
+    };
+    let wat = format!(
+        r#"(component
+            (core module $m
+                (memory (export "memory") 1)
+                (global $bump (mut i32) (i32.const 16384))
+                (data (i32.const 0) "{manifest_at}")
+                (data (i32.const 8) "{proposed_at}")
+                (data (i32.const 16) "{usage_at}")
+                (data (i32.const 24) "{malformed_at}")
+                (data (i32.const 48) "ls-lxy")
+                (data (i32.const 1024) "{manifest}")
+                (data (i32.const 4096) "{proposed}")
+                (data (i32.const 5120) "{usage}")
+                (data (i32.const 6144) "{malformed}")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) (local $at i32)
+                    global.get $bump local.get 2 i32.add i32.const 1 i32.sub
+                    i32.const 0 local.get 2 i32.sub i32.and
+                    local.tee $at local.get 3 i32.add global.set $bump
+                    local.get $at)
+                (func $is (param $argv i32) (param $index i32) (param $want i32) (param $len i32) (result i32)
+                    (local $entry i32) (local $at i32) (local $k i32)
+                    local.get $argv local.get $index i32.const 8 i32.mul i32.add local.set $entry
+                    local.get $entry i32.load offset=4 local.get $len i32.ne
+                    if i32.const 0 return end
+                    local.get $entry i32.load local.set $at
+                    block $done
+                        loop $next
+                            local.get $k local.get $len i32.ge_u br_if $done
+                            local.get $at local.get $k i32.add i32.load8_u
+                            local.get $want local.get $k i32.add i32.load8_u
+                            i32.ne if i32.const 0 return end
+                            local.get $k i32.const 1 i32.add local.set $k
+                            br $next
+                        end
+                    end
+                    i32.const 1)
+                (func (export "describe") (result i32) i32.const 0)
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32) unreachable)
+                (func (export "command") (param $argv i32) (param $count i32) (param i32) (result i32)
+                    local.get $count i32.const 3 i32.eq
+                    if
+                        local.get $argv i32.const 0 i32.const 48 i32.const 2 call $is
+                        local.get $argv i32.const 1 i32.const 50 i32.const 2 call $is
+                        i32.and
+                        if
+                            local.get $argv i32.const 2 i32.const 52 i32.const 1 call $is
+                            if i32.const 8 return end
+                            local.get $argv i32.const 2 i32.const 53 i32.const 1 call $is
+                            if i32.const 24 return end
+                        end
+                    end
+                    i32.const 16)
+            )
+            (core instance $i (instantiate $m))
+            (func (export "describe") (result string)
+                (canon lift (core func $i "describe") (memory (core memory $i "memory"))))
+            (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+                (canon lift (core func $i "invoke") (memory (core memory $i "memory"))
+                    (realloc (core func $i "realloc"))))
+            (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+                (canon lift (core func $i "command") (memory (core memory $i "memory"))
+                    (realloc (core func $i "realloc"))))
+        )"#,
+        manifest_at = descriptor(1024, manifest.len()),
+        proposed_at = descriptor(4096, proposed.len()),
+        usage_at = descriptor(5120, usage.len()),
+        malformed_at = descriptor(6144, malformed.len()),
+        manifest = bytes(manifest.as_bytes()),
+        proposed = bytes(proposed.as_bytes()),
+        usage = bytes(usage.as_bytes()),
+        malformed = bytes(malformed.as_bytes()),
+    );
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&wat::parse_str(wat).unwrap()).unwrap();
+    file
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
+    use dekopon_broker_protocol::{Arg, RunOutcome};
+
+    install_capture();
+    dekopon_broker_host::enable_test_component_memoization();
+    let component = aliased_fs_component();
+    let registry = BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
+        .await
+        .expect("the aliased provider loads");
+    let capability = |id: &str| id.parse::<CapabilityId>().unwrap();
+    let provider = "fs".parse::<ProviderId>().unwrap();
+    let world = PolicyWorld::new(
+        ["caller", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
+        ["fs.list", "fs.read"].map(|id| (capability(id), provider.clone())),
+    )
+    .unwrap();
+    let policy = r#"
+@id("chat-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"chat-agent")
+when { context.via == "caller" };
+
+@id("chat-agent-read")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"fs.read",
+       resource == Dekopon::Provider::"fs")
+when { context.via == "caller" && context.agent == "chat-agent" };
+"#;
+    let set = ConstraintSet {
+        provider: provider.clone(),
+        ..probe_constraint_set()
+    };
+    let broker = Broker::new(
+        registry,
+        "broker-aliased".parse().unwrap(),
+        PolicyEngine::new(policy, &world).unwrap(),
+        ConstraintCatalog::new(["fs.list", "fs.read"].map(|id| (capability(id), set.clone())))
+            .unwrap(),
+        identities(),
+        BrokerLimits::default(),
+    )
+    .unwrap();
+    let harness = RunHarness::serve(
+        "caller",
+        "broker-aliased",
+        Arc::new(broker),
+        private_directory(),
+    );
+
+    let mut outcomes = Vec::new();
+    for (id, word, argv) in [
+        ("alias-denied", "ll", &["x"][..]),
+        ("full-denied", "fs", &["ls", "-l", "x"][..]),
+        ("alias-malformed", "ll", &["y"][..]),
+        ("alias-unknown", "lx", &["x"][..]),
+    ] {
+        let (stdout, mut reader) = UnixStream::pair().unwrap();
+        let response = harness
+            .client
+            .run(
+                Some(session()),
+                dekopon_broker_protocol::RunRequest {
+                    invocation: id.parse().unwrap(),
+                    trace_parent: TRACE_PARENT.parse().unwrap(),
+                    word: word.to_owned(),
+                    argv: argv
+                        .iter()
+                        .map(|argument| Arg::Text((*argument).to_owned()))
+                        .collect(),
+                },
+                dekopon_broker_protocol::InvokeAssets {
+                    streams: Some(dekopon_broker_protocol::Streams {
+                        stdin: None,
+                        stdout: stdout.into_std().unwrap().into(),
+                    }),
+                    ..Default::default()
+                },
+                async |_| panic!("the fixture cannot upcall"),
+            )
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await.unwrap();
+        assert!(output.is_empty(), "{id}: {output:?}");
+        outcomes.push(response.outcome);
+    }
+    harness.stop().await;
+
+    assert_eq!(
+        outcomes[0],
+        RunOutcome::Rendered {
+            stdout: String::new(),
+            stderr: dekopon_broker_protocol::not_granted_stderr("fs", &capability("fs.list")),
+            status: 127,
+        },
+        "the alias is refused as `fs ls -l x`, which needs fs.list"
+    );
+    assert_eq!(
+        outcomes[1],
+        RunOutcome::NotGranted {
+            capability: capability("fs.list")
+        }
+    );
+    assert!(
+        matches!(&outcomes[2], RunOutcome::Refused { error } if error.code == "command-failed"),
+        "{:?}",
+        outcomes[2]
+    );
+    assert!(
+        matches!(outcomes[3], RunOutcome::NotFound),
+        "{:?}",
+        outcomes[3]
+    );
+
+    let capture = CAPTURE.get().unwrap();
+    let mut words = capture
+        .records()
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Span {
+                name: "broker.command_run",
+                fields,
+                ..
+            } => fields.get("word").map(str::to_owned),
+            Record::Span { .. } | Record::Event { .. } => None,
+        })
+        .filter(|word| ["fs", "ll", "lx"].contains(&word.as_str()))
+        .collect::<Vec<_>>();
+    words.sort();
+    assert_eq!(words, ["fs", "fs", "fs", "lx"], "{}", capture.spans_text());
+    let failed = |word: &str| {
+        capture
+            .events_where(
+                "dekopon_brokerd::audit",
+                &[
+                    ("audit.event", "command.resolve.failed"),
+                    ("command.word", word),
+                ],
+            )
+            .len()
+    };
+    assert_eq!(
+        [failed("fs"), failed("ll"), failed("lx")],
+        [1, 0, 1],
+        "{}",
+        capture.events_text()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

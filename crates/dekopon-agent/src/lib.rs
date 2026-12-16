@@ -1229,9 +1229,7 @@ impl BrokerLeg {
             RunOutcome::NotGranted { capability } => render_command(
                 streams,
                 "",
-                format!(
-                    "dekopon-shell: {word}: requires capability {capability}, which is not granted in this session\n"
-                ),
+                dekopon_broker_protocol::not_granted_stderr(word, &capability),
                 127,
             ),
             RunOutcome::Invoked {

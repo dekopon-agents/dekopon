@@ -30,7 +30,7 @@ mod stop;
 mod storage;
 
 pub use provider::{
-    Capability, Code, Failure, Needs, Proposal, Provider, SdkFailure, Stdin, Stdout, Usage,
+    Alias, Capability, Code, Failure, Needs, Proposal, Provider, SdkFailure, Stdin, Stdout, Usage,
     command, manifest, stdin,
 };
 
@@ -127,6 +127,56 @@ pub struct ProviderManifest {
     pub capabilities: Vec<ProviderCapability>,
     #[serde(default)]
     pub command_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<CommandAlias>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CommandAlias {
+    pub name: String,
+    pub word: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommandTarget<'a> {
+    pub word: &'a str,
+    pub args: &'a [String],
+}
+
+impl CommandTarget<'_> {
+    #[must_use]
+    pub fn argv<'rest>(&self, rest: &'rest [String]) -> std::borrow::Cow<'rest, [String]> {
+        if self.args.is_empty() {
+            std::borrow::Cow::Borrowed(rest)
+        } else {
+            std::borrow::Cow::Owned(self.args.iter().chain(rest).cloned().collect())
+        }
+    }
+}
+
+impl ProviderManifest {
+    #[must_use]
+    pub fn command_target(&self, name: &str) -> Option<CommandTarget<'_>> {
+        if let Some(word) = self.command_words.iter().find(|word| *word == name) {
+            return Some(CommandTarget { word, args: &[] });
+        }
+        self.aliases
+            .iter()
+            .find(|alias| alias.name == name)
+            .map(|alias| CommandTarget {
+                word: &alias.word,
+                args: &alias.args,
+            })
+    }
+
+    pub fn command_names(&self) -> impl Iterator<Item = &str> {
+        self.command_words
+            .iter()
+            .chain(self.aliases.iter().map(|alias| &alias.name))
+            .map(String::as_str)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

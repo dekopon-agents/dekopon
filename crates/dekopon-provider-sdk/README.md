@@ -10,7 +10,8 @@ exits with the capability's code and writes its message to stderr.
 A `Provider` declares its command words, a clap grammar and a tuple of `Capability` types. When a
 model's script runs one of those words, `propose` turns the arguments into one capability proposal.
 It runs before authorization, so it reaches no host import. Only a call the broker authorizes reaches
-`Capability::run`.
+`Capability::run`. `Alias { name: "ls", word: "fs", args: &["ls"] }` in `ALIASES` runs `ls -l` as
+`fs ls -l`.
 
 A capability whose stdout and one attached asset depend only on its input, its one input asset's
 bytes, its settings and the component declares `const REUSE: Reuse = Reuse::Derived`. The broker
@@ -18,10 +19,8 @@ still authorizes every call, but when the gateway still holds an earlier result 
 it replays that stdout and names the retained asset instead of running the capability.
 
 Each capability declares its `Needs`: handles the SDK constructs only inside an authorized call.
-They are `Http`, `Clock`, `Monotonic`, `Random`, `Settings<T>`, `Storage<Jsonl>`,
-`Storage<DurableFiles>`, `Storage<Workspace>`, `Assets`, and `Spawn`, which runs a child script
-through the gateway under the same person, agent and budget. The host links no WASI, so a provider
-has no filesystem, sockets or environment beyond these.
+`Spawn` runs a child script through the gateway under the same person, agent and budget. The host
+links no WASI: a provider has no filesystem, sockets or environment beyond its `Needs`.
 
 Never set an `Authorization` header. The broker's HTTP engine refuses one from the guest, holds each
 request to the operator's grant and a Cedar check, then adds the operator's credential for that
@@ -38,8 +37,8 @@ cargo build --release --target wasm32-unknown-unknown
 wasm-tools component new target/wasm32-unknown-unknown/release/my_provider.wasm -o my-provider.wasm
 ```
 
-`dekopon_provider_sdk::skills!("my-provider/SKILL.md")` embeds Agent Skills from the crate's
-`skills/` directory. They are model text and grant nothing.
+`dekopon_provider_sdk::skills!("my-provider/SKILL.md")` embeds Agent Skills from `skills/`.
+They are model text and grant nothing.
 
 ## Test
 
