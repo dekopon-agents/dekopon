@@ -64,49 +64,6 @@ async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_chat_driver_declares_its_attachments_per_reply() {
-    use crate::transport::HELD_REPLY;
-    use dekopon_agent::attachment::{AttachmentLimit, Holding};
-    let endpoint = "http://127.0.0.1:9";
-    let one_at_a_time = |count| AttachmentLimit::new(count, Holding::OneAtATime);
-    let cases: [(&str, Arc<dyn ChatDriver>, AttachmentLimit); 5] = [
-        ("slack", slack(endpoint).driver(), one_at_a_time(10)),
-        (
-            "discord",
-            discord(endpoint).driver(),
-            AttachmentLimit::new(10, HELD_REPLY),
-        ),
-        ("telegram", telegram(endpoint).driver(), one_at_a_time(4)),
-        (
-            "whatsapp",
-            whatsapp_transport(
-                "wa",
-                "127.0.0.1:0".parse().unwrap(),
-                endpoint,
-                "secret",
-                LivenessSettings::default(),
-            )
-            .driver(),
-            one_at_a_time(4),
-        ),
-        (
-            "local",
-            crate::transport::local::LocalTransport::new(
-                "dev".to_owned(),
-                temporary().path().join("dev.sock"),
-                [subject()].into(),
-                LivenessSettings::default(),
-            )
-            .driver(),
-            AttachmentLimit::new(10, HELD_REPLY),
-        ),
-    ];
-    for (name, driver, limit) in cases {
-        assert_eq!(driver.attachments_per_reply(), limit, "{name}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_slack_reply_whose_every_upload_fails_is_not_delivered_and_shares_nothing() {
     let api = spawn_http_mock(|path, _body| match path {
         "/api/files.getUploadURLExternal" => json!({"ok": false, "error": "internal_error"}),
@@ -255,4 +212,64 @@ fn slack_generated_upload_urls_are_origin_bounded() {
         "http://127.0.0.1:9001/upload",
         "http://127.0.0.1:9000"
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_uploads_are_routed_and_described_for_numbering() {
+    let upload = |ts: &str, text: &str, file: Value| {
+        let mut event = direct_message("u9xyz", ts, text);
+        event["subtype"] = json!("file_share");
+        event["files"] = json!([file]);
+        events_envelope(ts, event)
+    };
+    let socket = spawn_socket_mock(vec![
+        upload(
+            "1700000000.000001",
+            "Can you see my attached screenshot?",
+            json!({"id": "F0123", "name": "image.png", "mimetype": "image/png", "size": 2048,
+                "url_private_download": "https://files.slack.com/f/F0123/image.png"}),
+        ),
+        upload(
+            "1700000000.000002",
+            "",
+            json!({"id": "F0124", "name": "one.png", "mimetype": "image/png", "size": 10,
+                "url_private_download": "https://files.slack.com/f/F0124/one.png"}),
+        ),
+        upload(
+            "1700000000.000003",
+            "have a look",
+            json!({"file_access": "check_file_info"}),
+        ),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base);
+    transport.connect().await.expect("slack transport connects");
+
+    let described = next_message(&mut transport).await;
+    assert_eq!(described.text, "Can you see my attached screenshot?");
+    assert_eq!(
+        described.assets,
+        vec![PendingAsset {
+            name: "image.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: Some(2048),
+            source: Some(AssetSourceRef::Slack {
+                file_id: "F0123".to_owned(),
+                url: "https://files.slack.com/f/F0123/image.png".to_owned(),
+            }),
+        }]
+    );
+    let uncommented = next_message(&mut transport).await;
+    assert!(
+        uncommented.text.is_empty(),
+        "an upload with no comment is still a request"
+    );
+    assert_eq!(uncommented.assets.len(), 1);
+    let unseen = next_message(&mut transport).await;
+    assert_eq!(unseen.text, "have a look");
+    assert_eq!(unseen.assets.len(), 1);
+    assert!(
+        unseen.assets[0].source.is_none(),
+        "a file the app cannot see has no source"
+    );
 }

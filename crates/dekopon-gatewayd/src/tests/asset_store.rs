@@ -501,3 +501,70 @@ fn asset_retention_config_default_custom_zero_and_invalid_values() {
         serde_json::from_value::<config::SessionsConfig>(json!({"assetRetentionByte":12})).is_err()
     );
 }
+
+#[test]
+fn an_asset_note_numbers_what_the_model_cannot_fetch() {
+    let pdf = PendingAsset {
+        name: "spec.pdf".to_owned(),
+        mime: "application/pdf".to_owned(),
+        size: Some(5000),
+        source: Some(AssetSourceRef::Telegram {
+            file_id: "doc-1".to_owned(),
+        }),
+    };
+    for (case, assets, inputs, any_fetchable, present, absent) in [
+        (
+            "a document without the image modality",
+            vec![pdf, pending("shot.png", "image/png", 2048)],
+            asset::NativeInputs {
+                images: false,
+                documents: true,
+            },
+            true,
+            &[
+                "chat-asset:1 — spec.pdf",
+                "chat-asset:2",
+                "cannot be shown images",
+            ][..],
+            &[][..],
+        ),
+        (
+            "an unsupported media type",
+            vec![pending("clip.mp4", "video/mp4", 1024)],
+            asset::NativeInputs::ALL,
+            false,
+            &["video (video/mp4, 1 KB)", "chat-asset:"][..],
+            &["fetch_chat_asset"][..],
+        ),
+    ] {
+        let store = asset_store();
+        let registered = store.assets_for(
+            &private_conversation_key("dev", "c1", SUBJECT),
+            assets,
+            Instant::now(),
+        );
+        let note = asset::reference_note(
+            &registered,
+            inputs,
+            crate::asset::TextReader::AssetCat,
+            crate::transport::MAX_INBOUND_TEXT_BYTES,
+        )
+        .text;
+
+        assert_eq!(fetchable(&registered, inputs), any_fetchable, "{case}");
+        assert!(
+            !registered
+                .inventory
+                .last()
+                .expect("a registered asset")
+                .is_fetchable(inputs),
+            "{case}"
+        );
+        for text in present {
+            assert!(note.contains(text), "{case}: {note}");
+        }
+        for text in absent {
+            assert!(!note.contains(text), "{case}: {note}");
+        }
+    }
+}

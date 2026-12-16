@@ -256,21 +256,6 @@ async fn the_suggestion_tool_is_offered_on_every_route() {
     );
 }
 
-#[tokio::test]
-async fn a_leftover_improvement_suggestions_key_is_refused() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["routes"][0]["improvementSuggestions"] = json!(true);
-
-    let error = load(directory.path(), &document)
-        .await
-        .expect_err("the retired route key is now unknown");
-    assert!(
-        matches!(error, ConfigError::Decode { .. }),
-        "an unknown field is a decode refusal, not a later check: {error:?}"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_with_no_assets_keeps_the_fetch_tool_on_every_turn_and_refuses_the_call() {
     let directory = temporary();

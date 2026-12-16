@@ -118,15 +118,6 @@ async fn steering_defaults_to_abort_and_each_mode_survives_route_binding() {
 }
 
 #[tokio::test]
-async fn obsolete_progress_notes_points_to_cedar() {
-    let directory = temporary();
-    let mut doc = document(directory.path());
-    doc["routes"][0]["progressNotes"] = json!(true);
-    let error = load(directory.path(), &doc).await.unwrap_err();
-    assert!(dekopon_core::error_chain(&error).contains("grant gateway-actions.progress in Cedar"));
-}
-
-#[tokio::test]
 async fn persistent_memory_defaults_survive_route_binding() {
     let directory = temporary();
     for kinds in [json!(["directMessage"]), json!("any")] {
@@ -368,5 +359,26 @@ async fn a_memory_path_enables_stored_turns_and_resolves_relative_to_the_config(
             .map(|part| part.get())
             .collect::<Vec<_>>(),
         [200, 1024, 4096]
+    );
+}
+
+#[test]
+fn the_broker_socket_falls_back_to_the_documented_discovery_default() {
+    let mut document = serde_json::from_value::<crate::GatewaydConfig>(document(Path::new("/tmp")))
+        .expect("fixture decodes");
+    document.broker.socket_path = None;
+
+    let resolved = config::resolve(
+        document,
+        PathBuf::from("/tmp/dekopon-gatewayd.json"),
+        &BrokerSocketDiscovery::new(None, None, Some(PathBuf::from("/run/user/1000")), None),
+        501,
+        crate::config::LoadMode::Boot,
+    )
+    .expect("discovery resolves");
+
+    assert_eq!(
+        resolved.broker.socket_path,
+        PathBuf::from("/run/user/1000/dekopon/broker.sock")
     );
 }

@@ -145,6 +145,7 @@ mod partial_delivery_logs;
 mod participants;
 mod photo_burst;
 mod private_prompt;
+mod progress_delivery;
 mod prompt_cache_key;
 mod pull_request_links;
 mod reload_admission;

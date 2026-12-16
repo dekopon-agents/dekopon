@@ -891,3 +891,46 @@ async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer
         assert_eq!(dispatched(&capture, "false"), missing);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_chat_driver_declares_its_attachments_per_reply() {
+    use crate::transport::HELD_REPLY;
+    use dekopon_agent::attachment::{AttachmentLimit, Holding};
+    let endpoint = "http://127.0.0.1:9";
+    let one_at_a_time = |count| AttachmentLimit::new(count, Holding::OneAtATime);
+    let cases: [(&str, Arc<dyn ChatDriver>, AttachmentLimit); 5] = [
+        ("slack", slack(endpoint).driver(), one_at_a_time(10)),
+        (
+            "discord",
+            discord(endpoint).driver(),
+            AttachmentLimit::new(10, HELD_REPLY),
+        ),
+        ("telegram", telegram(endpoint).driver(), one_at_a_time(4)),
+        (
+            "whatsapp",
+            whatsapp_transport(
+                "wa",
+                "127.0.0.1:0".parse().unwrap(),
+                endpoint,
+                "secret",
+                LivenessSettings::default(),
+            )
+            .driver(),
+            one_at_a_time(4),
+        ),
+        (
+            "local",
+            crate::transport::local::LocalTransport::new(
+                "dev".to_owned(),
+                temporary().path().join("dev.sock"),
+                [subject()].into(),
+                LivenessSettings::default(),
+            )
+            .driver(),
+            AttachmentLimit::new(10, HELD_REPLY),
+        ),
+    ];
+    for (name, driver, limit) in cases {
+        assert_eq!(driver.attachments_per_reply(), limit, "{name}");
+    }
+}

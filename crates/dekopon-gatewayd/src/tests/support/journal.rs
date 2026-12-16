@@ -135,51 +135,6 @@ pub(crate) fn journaled_runner(
     })
 }
 
-pub(crate) async fn begin_parked_turn(
-    runner: &mut Arc<SessionRunner>,
-    route: crate::routes::BoundRoute,
-    inbound: InboundMessage,
-    driver: Arc<dyn ChatDriver>,
-) -> (
-    Arc<dekopon_test_support::ScriptedStreamModel>,
-    tokio::task::JoinHandle<()>,
-) {
-    begin_parked_turn_with_answer(runner, route, inbound, driver, answer("too late")).await
-}
-
-pub(crate) async fn begin_parked_turn_with_answer(
-    runner: &mut Arc<SessionRunner>,
-    route: crate::routes::BoundRoute,
-    inbound: InboundMessage,
-    driver: Arc<dyn ChatDriver>,
-    turn: AssistantTurn,
-) -> (
-    Arc<dekopon_test_support::ScriptedStreamModel>,
-    tokio::task::JoinHandle<()>,
-) {
-    let model = Arc::new(dekopon_test_support::ScriptedStreamModel::parked(
-        turn,
-        Duration::from_secs(30),
-    ));
-    Arc::get_mut(runner).expect("no active session").models =
-        Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
-    let session = tokio::spawn(run_session(Arc::clone(runner), route, inbound, driver));
-    model.wait_until_asked().await;
-    (model, session)
-}
-
-pub(crate) async fn finish_wall_clock_turn(
-    model: &dekopon_test_support::ScriptedStreamModel,
-    session: tokio::task::JoinHandle<()>,
-) {
-    tokio::time::advance(Duration::from_secs(31)).await;
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
-    model.release_next();
-    session.await.expect("the stopped turn unwinds");
-}
-
 pub(crate) fn journal_files(journal: &Path, route: &crate::routes::BoundRoute) -> Vec<String> {
     let mut files = fs::read_dir(journal.join(route.agent.as_str()))
         .unwrap()

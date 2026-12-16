@@ -622,27 +622,6 @@ async fn a_group_writable_configuration_is_refused() {
 }
 
 #[test]
-fn the_broker_socket_falls_back_to_the_documented_discovery_default() {
-    let mut document = serde_json::from_value::<crate::GatewaydConfig>(document(Path::new("/tmp")))
-        .expect("fixture decodes");
-    document.broker.socket_path = None;
-
-    let resolved = config::resolve(
-        document,
-        PathBuf::from("/tmp/dekopon-gatewayd.json"),
-        &BrokerSocketDiscovery::new(None, None, Some(PathBuf::from("/run/user/1000")), None),
-        501,
-        crate::config::LoadMode::Boot,
-    )
-    .expect("discovery resolves");
-
-    assert_eq!(
-        resolved.broker.socket_path,
-        PathBuf::from("/run/user/1000/dekopon/broker.sock")
-    );
-}
-
-#[test]
 fn an_exported_but_blank_credential_is_refused_by_name() {
     for blank in ["", " ", "\n\t "] {
         let error = credential_value("DEKOPON_GATEWAYD_WHATSAPP_APP_SECRET", blank.to_owned())
@@ -658,5 +637,29 @@ fn an_exported_but_blank_credential_is_refused_by_name() {
         credential_value("DEKOPON_GATEWAYD_WHATSAPP_APP_SECRET", " token ".to_owned())
             .expect("a credential with surrounding space is still a credential"),
         " token "
+    );
+}
+
+#[tokio::test]
+async fn obsolete_progress_notes_points_to_cedar() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["routes"][0]["progressNotes"] = json!(true);
+    let error = load(directory.path(), &doc).await.unwrap_err();
+    assert!(dekopon_core::error_chain(&error).contains("grant gateway-actions.progress in Cedar"));
+}
+
+#[tokio::test]
+async fn a_leftover_improvement_suggestions_key_is_refused() {
+    let directory = temporary();
+    let mut document = document(directory.path());
+    document["routes"][0]["improvementSuggestions"] = json!(true);
+
+    let error = load(directory.path(), &document)
+        .await
+        .expect_err("the retired route key is now unknown");
+    assert!(
+        matches!(error, ConfigError::Decode { .. }),
+        "an unknown field is a decode refusal, not a later check: {error:?}"
     );
 }

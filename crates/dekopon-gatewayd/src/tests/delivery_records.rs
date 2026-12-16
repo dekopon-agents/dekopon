@@ -354,3 +354,49 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
         );
     }
 }
+
+#[test]
+fn whatsapp_delivery_identity_is_typed_and_bound_to_its_attested_scope() {
+    let mut inbound = message("hello");
+    inbound.transport = "support-whatsapp".to_owned();
+    inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Whatsapp;
+    inbound.subject = dekopon_core::AttestedSubject::one(
+        Subject::whatsapp_number("16034700182").expect("subject"),
+    )
+    .expect("one-form subject");
+    inbound.conversation = Conversation {
+        kind: ConversationKind::DirectMessage,
+        container: Some("123:456".to_owned()),
+        id: "16034700182".to_owned(),
+        thread: None,
+    };
+    inbound.message_id = MessageId::Native("wamid.delivery".to_owned());
+    inbound.reply = ReplyTarget::WhatsApp {
+        recipient: "16034700182".to_owned(),
+    };
+    let claim = dekopon_broker_protocol::Attestation::for_chat(
+        inbound.subject.clone(),
+        "reviewer".parse().expect("agent"),
+        dekopon_broker_protocol::ChatScopeClaim {
+            level: None,
+            participant: None,
+            github: None,
+            transport: "support-whatsapp".parse().expect("transport"),
+            kind: dekopon_broker_protocol::ChatTransportKind::Whatsapp,
+            conversation: inbound.conversation.clone(),
+            delivery: None,
+            trigger: dekopon_broker_protocol::Trigger::Message,
+        },
+    );
+    let delivery = crate::session::delivery_identity(&inbound, "wamid.delivery", &claim)
+        .expect("WhatsApp replies can be recorded after transport acceptance");
+    assert_eq!(
+        delivery,
+        dekopon_broker_protocol::DeliveryIdentity::Whatsapp {
+            waba: "123".to_owned(),
+            phone_number: "456".to_owned(),
+            message: "wamid.delivery".to_owned(),
+        }
+    );
+    assert!(delivery.is_canonical_for(&claim.scope.expect("chat scope")));
+}
