@@ -743,6 +743,8 @@ jobs:
         run: python3 charts/dekopon/ci/test-live-sources.py
       - name: Render runtime thread flags
         run: python3 charts/dekopon/ci/test-runtime-sizing.py
+      - name: Render the provider sync approval
+        run: python3 charts/dekopon/ci/test-provider-sync.py
       - name: Render with default and realistic values
         shell: bash
         run: |

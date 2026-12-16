@@ -109,6 +109,9 @@ spec:
             - --store={{ $mount }}/store
             - --output=json
             - sync
+{{- with .Values.broker.providerSync.acceptAccessChange }}
+            - --accept-access-change={{ . }}
+{{- end }}
           securityContext:
             {{- toYaml $runtimeSecurityContext | nindent 12 }}
           resources:
