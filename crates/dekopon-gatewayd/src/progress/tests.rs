@@ -84,6 +84,7 @@ struct Recorder {
     refuse_status: AtomicU32,
     refuse_status_text: AtomicU32,
     refuse_finalize: AtomicU32,
+    lose_finalize: AtomicU32,
     stall_progress: AtomicU32,
     stall_finalize: AtomicU32,
     stall_status: AtomicU32,
@@ -317,6 +318,13 @@ impl ProgressMessage for Surfaces {
         self.recorder.stalled(&self.recorder.stall_finalize).await;
         if self.recorder.counted(&self.recorder.refuse_finalize) {
             return Err(TransportError::Response);
+        }
+        if self.recorder.counted(&self.recorder.lose_finalize) {
+            return Err(TransportError::Undelivered {
+                confirmed: 0,
+                fate: crate::transport::PostFate::Unconfirmed,
+                source: Box::new(TransportError::Response),
+            });
         }
         if !self.slack {
             self.recorder.push(Call::Finalize(reply.text.clone()));
@@ -2216,12 +2224,9 @@ async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_finalize_is_posted_again_but_one_that_missed_its_deadline_is_not() {
-    let reply = |text: &str| Call::Reply(text.to_owned());
-    for (refused, tail) in [
-        (true, vec![Call::Delete, reply("the answer")]),
-        (false, vec![reply("I may not have delivered my answer.")]),
-    ] {
+async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline_does_not() {
+    let reply = || Call::Reply("the answer".to_owned());
+    for (refused, tail) in [(true, vec![Call::Delete, reply()]), (false, vec![reply()])] {
         let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
         harness.sink.emit(started());
         harness.sink.emit(answered_with_tool(1));
@@ -2235,10 +2240,9 @@ async fn a_refused_finalize_is_posted_again_but_one_that_missed_its_deadline_is_
             .policy
             .terminal(Terminal::Answered(OutboundReply::text("the answer")))
             .await;
-        assert_eq!(
+        assert!(
             delivered.accepted(),
-            refused,
-            "refused: {refused}: a late edit may still land, so the answer is not posted again"
+            "refused: {refused}: the fallback is what delivered it"
         );
         let writes = harness.recorder.writes();
         assert!(
@@ -3737,25 +3741,25 @@ async fn an_image_answer_moves_below_a_steer_or_past_the_post_limit_as_before() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_one_is_not_posted_again()
-{
-    for refused in [true, false] {
+async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_or_lost_one_is_not_posted_again()
+ {
+    for case in ["refused", "late", "lost"] {
         let (mut policy, sink, recorder) = start_slack();
         sink.emit(started());
         sink.emit(answered_with_tool(1));
         settle().await;
-        if refused {
-            recorder.refuse_finalize.store(1, Ordering::Relaxed);
-        } else {
-            recorder.stall_finalize.store(1, Ordering::Relaxed);
+        match case {
+            "refused" => recorder.refuse_finalize.store(1, Ordering::Relaxed),
+            "late" => recorder.stall_finalize.store(1, Ordering::Relaxed),
+            _ => recorder.lose_finalize.store(1, Ordering::Relaxed),
         }
 
         let delivered = policy
             .terminal(Terminal::Answered(image_answer("done", 1)))
             .await;
 
-        assert_eq!(delivered.accepted(), refused, "refused: {refused}");
-        let tail = if refused {
+        assert_eq!(delivered.accepted(), case == "refused", "{case}");
+        let tail = if case == "refused" {
             vec![
                 Call::Delete,
                 Call::SlackReply(Sent {
@@ -3766,6 +3770,14 @@ async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_one_i
                 }),
             ]
         } else {
+            let crate::progress::Delivery::Undelivered { answer, .. } = &delivered else {
+                panic!("{case}: {delivered:?}");
+            };
+            assert_eq!(
+                answer.fate,
+                crate::transport::PostFate::Unconfirmed,
+                "{case}"
+            );
             vec![Call::SlackReply(Sent {
                 text: "I may not have delivered my answer.".to_owned(),
                 footer: None,
@@ -3775,8 +3787,30 @@ async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_one_i
         };
         let writes = recorder.writes();
         assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
-        assert_eq!(writes[1..], tail, "refused: {refused}");
+        assert_eq!(writes[1..], tail, "{case}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer() {
+    let (mut policy, _sink, recorder) = start_slack();
+    *recorder.refuse_reply.lock() = Some(TransportError::Undelivered {
+        confirmed: 0,
+        fate: crate::transport::PostFate::Refused,
+        source: Box::new(TransportError::Service {
+            code: "msg_too_long".into(),
+        }),
+    });
+    let delivered = policy
+        .terminal(Terminal::Failed("the failure line".to_owned()))
+        .await;
+    assert!(!delivered.accepted());
+    let writes = recorder.writes();
+    assert_eq!(
+        writes.len(),
+        1,
+        "one try of the line, no second line: {writes:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

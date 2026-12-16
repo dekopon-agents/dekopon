@@ -85,6 +85,15 @@ pub(crate) struct UndeliveredAnswer {
 }
 
 impl UndeliveredAnswer {
+    // Slack's code when it gave one, from the documented list or as its length, else the cause.
+    pub(crate) fn said(source: &crate::transport::TransportError) -> String {
+        if let crate::transport::TransportError::Service { code } = source {
+            format!("Slack said {}", code.logged())
+        } else {
+            source.category().to_owned()
+        }
+    }
+
     pub(crate) const fn line(&self) -> &'static str {
         match (self.fate, self.rest) {
             (PostFate::Refused, false) => "I couldn't deliver my answer.",

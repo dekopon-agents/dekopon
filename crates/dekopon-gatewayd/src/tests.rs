@@ -8463,15 +8463,35 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
             "[gateway: Your previous answer may not have been delivered (Slack said http-503). The person may have seen it.]",
         ),
         (
+            "internal",
+            "I may not have delivered my answer.",
+            "[gateway: Your previous answer may not have been delivered (Slack said internal_error). The person may have seen it.]",
+        ),
+        (
+            "no-ts",
+            "I may not have delivered my answer.",
+            "[gateway: Your previous answer may not have been delivered (response). The person may have seen it.]",
+        ),
+        (
             "unreachable",
             "I couldn't deliver my answer.",
             "[gateway: Your previous answer was not delivered (request). The person has not seen it.]",
+        ),
+        (
+            "stop-line-refused",
+            crate::session::EMPTY_ANSWER_REPLY,
+            "[gateway: the previous turn stopped before answering: the model returned an empty answer. Capability calls already made were not undone.]",
         ),
     ] {
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-        let models = ModelScript::new([answer(answer_text), answer("second answer")]);
+        let first_answer = if case == "stop-line-refused" {
+            ""
+        } else {
+            answer_text
+        };
+        let models = ModelScript::new([answer(first_answer), answer("second answer")]);
         let runner = runner(broker, Arc::clone(&models), 4);
         let route = persistent_route(model_config(), window());
         let posts = Arc::new(Mutex::new(Vec::new()));
@@ -8496,6 +8516,15 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
                                 (200, json!({"ok": false, "error": "msg_too_long"}))
                             }
                             ("lost", true, _) => (503, json!({"ok": false})),
+                            ("internal", true, _) => {
+                                (200, json!({"ok": false, "error": "internal_error"}))
+                            }
+                            ("no-ts", true, _) => {
+                                (200, json!({"ok": true, "channel": post["channel"]}))
+                            }
+                            ("stop-line-refused", _, _) => {
+                                (200, json!({"ok": false, "error": "msg_too_long"}))
+                            }
                             _ => (
                                 200,
                                 json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"}),
@@ -8552,9 +8581,12 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
                 assert_eq!(shown, [line], "{case}");
                 assert_eq!(posts.len(), 3, "{case}: formatted, plain, then the line");
             }
-            "lost" => {
+            "lost" | "internal" | "no-ts" => {
                 assert_eq!(shown, [line], "{case}");
                 assert_eq!(posts.len(), 2, "{case}: one try, then the line");
+            }
+            "stop-line-refused" => {
+                assert_eq!(shown, [line], "{case}: the stop line, and no second line");
             }
             _ => assert!(
                 posts.is_empty(),

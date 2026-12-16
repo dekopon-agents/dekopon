@@ -4664,8 +4664,10 @@ async fn session_turn(
         // mention. Revoke their claim before exposing an answer they can reply to.
         revoke_thread_ownership(runner, message).await;
     }
+    let answered = matches!(terminal, Terminal::Answered(_));
     let delivery = progress.terminal(terminal).await;
-    if let Delivery::Undelivered { answer, .. } = &delivery {
+    // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
+    if answered && let Delivery::Undelivered { answer, .. } = &delivery {
         runner
             .pending_notices
             .lock()
@@ -4676,7 +4678,7 @@ async fn session_turn(
         reply_delivered(completed_outcome);
     }
     let accepted = progress.accepted_text();
-    let interrupted = !delivered && text_answer;
+    let interrupted = only_confirmed_text(&delivery, answered, text_answer);
     let posts = progress.posted_text();
     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
     let captured = if interrupted {
@@ -4696,7 +4698,7 @@ async fn session_turn(
         })
     };
     let answer = match &outcome {
-        Ok(_) if text_answer || posts.is_some() => accepted.as_deref(),
+        Ok(_) if interrupted || text_answer || posts.is_some() => accepted.as_deref(),
         Ok(outcome) => Some(outcome.answer.as_str()),
         Err(_) => posts.as_deref(),
     };
@@ -4997,6 +4999,13 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
         .lock()
         .insert(key.clone(), PendingNotice::Stopped(cause));
     Terminal::Stopped(cause)
+}
+
+// Whether the conversation keeps only the answer text the transport confirmed: a text answer that
+// didn't all land, or an answer with images whose text didn't.
+fn only_confirmed_text(delivery: &Delivery, answered: bool, text_answer: bool) -> bool {
+    !delivery.accepted()
+        && (text_answer || (answered && matches!(delivery, Delivery::Undelivered { .. })))
 }
 
 fn stopped_record(
@@ -5663,6 +5672,36 @@ impl SessionError {
             Self::ModelCredential(_) => "model-credential",
             Self::Prompt(error) => error.telemetry_kind(),
         }
+    }
+}
+
+#[cfg(test)]
+mod answer_record_tests {
+    use super::only_confirmed_text;
+    use crate::{
+        progress::{Delivery, UndeliveredAnswer},
+        transport::PostFate,
+    };
+
+    #[test]
+    fn an_image_answer_whose_text_may_not_have_landed_keeps_only_confirmed_text() {
+        let lost = Delivery::Undelivered {
+            confirmed: 0,
+            cause: "deadline",
+            answer: UndeliveredAnswer {
+                fate: PostFate::Unconfirmed,
+                rest: false,
+                said: "deadline".to_owned(),
+            },
+        };
+        assert!(only_confirmed_text(&lost, true, false));
+        assert!(only_confirmed_text(&lost, true, true));
+        assert!(
+            !only_confirmed_text(&lost, false, false),
+            "a failure line is no answer"
+        );
+        assert!(!only_confirmed_text(&Delivery::Delivered, true, false));
+        assert!(!only_confirmed_text(&Delivery::Delivered, true, true));
     }
 }
 
