@@ -2623,7 +2623,8 @@ impl Broker {
             .ok_or_else(|| BrokerHostError::UnknownCommandWord {
                 word: word.to_owned(),
             })?;
-        let (word, argv) = (target.word, &target.argv(argv));
+        let argv = target.argv(argv);
+        let (word, argv) = (target.word, argv.as_ref());
         let sets = || {
             owner.capabilities.iter().filter_map(|capability| {
                 self.constraints
@@ -2662,6 +2663,15 @@ impl Broker {
             });
         }
         Ok(outcome)
+    }
+
+    /// The command word `name` runs: `name` itself, or the word it is an alias for.
+    #[must_use]
+    pub fn command_word(&self, name: &str) -> Option<&str> {
+        self.registry
+            .manifests()
+            .find_map(|manifest| manifest.command_target(name))
+            .map(|target| target.word)
     }
 
     #[must_use]

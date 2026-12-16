@@ -20,7 +20,7 @@ it replays that stdout and names the retained asset instead of running the capab
 
 Each capability declares its `Needs`: handles the SDK constructs only inside an authorized call.
 `Spawn` runs a child script through the gateway under the same person, agent and budget. The host
-links no WASI, so a provider has no filesystem, sockets or environment beyond these.
+links no WASI: a provider has no filesystem, sockets or environment beyond its `Needs`.
 
 Never set an `Authorization` header. The broker's HTTP engine refuses one from the guest, holds each
 request to the operator's grant and a Cedar check, then adds the operator's credential for that

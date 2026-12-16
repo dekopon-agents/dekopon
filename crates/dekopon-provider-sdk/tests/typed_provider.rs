@@ -608,8 +608,9 @@ fn a_declared_alias_reaches_the_manifest_and_a_provider_without_one_publishes_no
         .command_target("shout")
         .expect("the alias names a command");
     assert_eq!(target.word, "fixture");
-    let argv = target.argv(&["--text".to_owned(), "hi".to_owned()]);
-    assert_eq!(argv, ["upper", "--text", "hi"]);
+    let rest = ["--text".to_owned(), "hi".to_owned()];
+    let argv = target.argv(&rest);
+    assert_eq!(*argv, ["upper", "--text", "hi"]);
     assert_eq!(
         command::<Fixture>(&argv, false),
         command::<Fixture>(

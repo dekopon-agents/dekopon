@@ -1185,6 +1185,14 @@ pub enum RunOutcome {
     },
 }
 
+/// The shell's stderr when `word` proposes `capability` and the session lacks it.
+#[must_use]
+pub fn not_granted_stderr(word: &str, capability: &CapabilityId) -> String {
+    format!(
+        "dekopon-shell: {word}: requires capability {capability}, which is not granted in this session\n"
+    )
+}
+
 pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
 pub const MAX_ASSET_DESCRIPTORS: usize = 5;
 pub const MAX_DECODED_INPUT_BYTES: usize =

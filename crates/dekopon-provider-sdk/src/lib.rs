@@ -147,8 +147,12 @@ pub struct CommandTarget<'a> {
 
 impl CommandTarget<'_> {
     #[must_use]
-    pub fn argv(&self, rest: &[String]) -> Vec<String> {
-        self.args.iter().chain(rest).cloned().collect()
+    pub fn argv<'rest>(&self, rest: &'rest [String]) -> std::borrow::Cow<'rest, [String]> {
+        if self.args.is_empty() {
+            std::borrow::Cow::Borrowed(rest)
+        } else {
+            std::borrow::Cow::Owned(self.args.iter().chain(rest).cloned().collect())
+        }
     }
 }
 
