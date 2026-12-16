@@ -1220,26 +1220,45 @@ impl BrokerWasmProvider {
     }
 
     async fn render_command_word_help(&self) -> BTreeMap<String, String> {
+        let mut pages = BTreeMap::new();
         if self.manifest.command_words.is_empty() {
-            return BTreeMap::new();
+            return pages;
         }
-        let Some(page) = self.render_provider_help().await else {
-            return BTreeMap::new();
-        };
-        self.manifest
-            .command_words
-            .iter()
-            .cloned()
-            .map(|word| (word, page.clone()))
-            .collect()
+        if let Some(page) = self.render_provider_help(&[]).await {
+            pages.extend(
+                self.manifest
+                    .command_words
+                    .iter()
+                    .map(|word| (word.clone(), page.clone())),
+            );
+        }
+        for alias in &self.manifest.aliases {
+            let runs = [alias.word.as_str()]
+                .into_iter()
+                .chain(alias.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut page = format!("`{}` runs `{runs}`.\n", alias.name);
+            if let Some(help) = self.render_provider_help(&alias.args).await {
+                page.push('\n');
+                page.push_str(&help);
+            }
+            pages.insert(alias.name.clone(), bounded_command_word_help(page));
+        }
+        pages
     }
 
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    async fn render_provider_help(&self) -> Option<String> {
-        let json = match self.run_command(&["--help".to_owned()], false).await {
+    async fn render_provider_help(&self, args: &[String]) -> Option<String> {
+        let argv = args
+            .iter()
+            .cloned()
+            .chain(["--help".to_owned()])
+            .collect::<Vec<_>>();
+        let json = match self.run_command(&argv, false).await {
             Ok(json) => json,
             Err(error) => {
                 dekopon_core::warn_event!(
@@ -1926,18 +1945,13 @@ impl BrokerProviderRegistry {
         self.compiled_cache
     }
 
-    #[must_use]
-    pub fn command_words_by_provider(&self) -> Vec<(&ProviderId, &[String])> {
-        self.providers
-            .iter()
-            .filter(|provider| !provider.manifest.command_words.is_empty())
-            .map(|provider| {
-                (
-                    &provider.manifest.id,
-                    provider.manifest.command_words.as_slice(),
-                )
-            })
-            .collect()
+    pub fn command_names_by_provider(&self) -> impl Iterator<Item = (&ProviderId, &str)> {
+        self.providers.iter().flat_map(|provider| {
+            provider
+                .manifest
+                .command_names()
+                .map(|name| (&provider.manifest.id, name))
+        })
     }
 
     #[must_use]
@@ -1959,7 +1973,7 @@ impl BrokerProviderRegistry {
         let mut words = self
             .providers
             .iter()
-            .flat_map(|provider| provider.manifest.command_words.iter().cloned())
+            .flat_map(|provider| provider.manifest.command_names().map(str::to_owned))
             .collect::<Vec<_>>();
         words.sort();
         words.dedup();
@@ -1972,15 +1986,14 @@ impl BrokerProviderRegistry {
         argv: &[String],
         stdin_piped: bool,
     ) -> Result<CommandRunOutcome, BrokerHostError> {
-        let provider = self
+        let (provider, word, argv) = self
             .providers
             .iter()
-            .find(|provider| {
+            .find_map(|provider| {
                 provider
                     .manifest
-                    .command_words
-                    .iter()
-                    .any(|candidate| candidate == word)
+                    .command_target(word)
+                    .map(|target| (provider, target.word, target.argv(argv)))
             })
             .ok_or_else(|| BrokerHostError::UnknownCommandWord {
                 word: word.to_owned(),
@@ -2006,7 +2019,7 @@ impl BrokerProviderRegistry {
         );
         span.record("command.arguments.bytes", arguments.len());
         let json = provider
-            .run_command(argv, stdin_piped)
+            .run_command(&argv, stdin_piped)
             .instrument(span.clone())
             .await?;
         span.record("command.output", &*dekopon_core::bounded_attribute(&json));

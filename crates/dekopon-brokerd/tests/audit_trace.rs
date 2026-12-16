@@ -532,44 +532,64 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn command_parsing_stays_in_the_invocations_trace() {
+async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
     use dekopon_broker_protocol::{Arg, InvokeAssets, RunOutcome, RunRequest, Streams};
     let probe = install();
     let served = serve().await;
-    let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-    let captured = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
-        bytes
-    });
-    let response = served
-        .client
-        .run(
-            Some(session()),
-            RunRequest {
-                invocation: "run-traced".parse().unwrap(),
-                trace_parent: trace_parent(),
-                word: "probe".to_owned(),
-                argv: vec![Arg::Text("--help".to_owned())],
-            },
-            InvokeAssets {
-                streams: Some(Streams {
-                    stdin: None,
-                    stdout: host.into(),
-                }),
-                ..Default::default()
-            },
-            async |_| unreachable!(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        response.outcome,
-        RunOutcome::Rendered { status: 0, .. }
-    ));
-    captured.join().unwrap();
+    let mut outcomes = Vec::new();
+    for (invocation, argv) in [
+        ("run-traced", &["--help"][..]),
+        ("run-granted", &["upper", "--text", "hi"][..]),
+    ] {
+        let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let captured = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+            bytes
+        });
+        let response = served
+            .client
+            .run(
+                Some(session()),
+                RunRequest {
+                    invocation: invocation.parse().unwrap(),
+                    trace_parent: trace_parent(),
+                    word: "probe".to_owned(),
+                    argv: argv
+                        .iter()
+                        .map(|argument| Arg::Text((*argument).to_owned()))
+                        .collect(),
+                },
+                InvokeAssets {
+                    streams: Some(Streams {
+                        stdin: None,
+                        stdout: host.into(),
+                    }),
+                    ..Default::default()
+                },
+                async |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        captured.join().unwrap();
+        outcomes.push(response.outcome);
+    }
     served.stop().await;
-    for name in ["broker.command_run", "provider.run_command"] {
+    assert!(
+        matches!(outcomes[0], RunOutcome::Rendered { status: 0, .. }),
+        "{outcomes:?}"
+    );
+    assert!(
+        matches!(&outcomes[1], RunOutcome::Invoked { capability, .. }
+            if capability.as_str() == "cli-probe.upper"),
+        "{outcomes:?}"
+    );
+    for name in [
+        "broker.command_run",
+        "provider.run_command",
+        "broker.command_grant",
+        "broker.admit",
+    ] {
         let traces = probe.traces_entered(name);
         assert!(!traces.is_empty(), "{name} was never entered");
         assert!(traces.iter().all(|trace| trace == CLIENT_TRACE_HEX));
@@ -582,9 +602,19 @@ async fn command_parsing_stays_in_the_invocations_trace() {
         .unwrap()
         .clone();
     assert_eq!(invocation.parent_span_id, "00f067aa0ba902b7");
-    assert_eq!(probe.parents_ended("broker.command_run").len(), 1);
+    let parsed = probe.parents_ended("broker.command_run");
+    assert_eq!(parsed.len(), 2);
+    let granted = probe.parents_ended("broker.command_grant");
+    assert_eq!(granted.len(), 1, "only the proposal checks its grant");
+    assert_eq!(
+        granted[0], parsed[1],
+        "the grant check sits beside the parse under the invocation"
+    );
     assert_eq!(
         probe.statuses_ended("broker.command_run"),
-        [opentelemetry::trace::Status::Unset]
+        [
+            opentelemetry::trace::Status::Unset,
+            opentelemetry::trace::Status::Unset
+        ]
     );
 }

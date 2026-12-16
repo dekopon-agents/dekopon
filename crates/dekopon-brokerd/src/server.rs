@@ -622,7 +622,9 @@ async fn handle(
                 ),
             };
             adopt_trace_parent(&span, trace_parent);
-            let command_span = tracing::info_span!(parent: &span, "broker.command_run", word = %word, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty);
+            // An alias is recorded, refused and reported as the command it runs.
+            let resolved = broker.command_word(&word).unwrap_or(&word);
+            let command_span = tracing::info_span!(parent: &span, "broker.command_run", word = %resolved, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty);
             let argv = argv
                 .into_iter()
                 .map(|argument| match argument {
@@ -680,11 +682,11 @@ async fn handle(
                     return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
                 }
                 Err(error @ dekopon_broker_host::BrokerHostError::UnknownCommandWord { .. }) => {
-                    command_span.in_scope(|| report_command_run_failure(&word, &error));
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
                 }
                 Err(error) => {
-                    command_span.in_scope(|| report_command_run_failure(&word, &error));
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(
                         &mut stream,
                         limits,
@@ -698,16 +700,31 @@ async fn handle(
                     .await;
                 }
             };
-            let granted = broker
-                .capability_surface(context, peer.attestor.as_ref(), attestation.as_ref())
-                .is_some_and(|(capabilities, _, _, _)| {
-                    capabilities
-                        .iter()
-                        .any(|available| available.capability.id == capability)
-                });
+            let granted = tracing::info_span!(
+                parent: &span,
+                "broker.command_grant",
+                capability = %capability
+            )
+            .in_scope(|| {
+                broker.proposal_granted(
+                    context,
+                    peer.attestor.as_ref(),
+                    attestation.as_ref(),
+                    &capability,
+                )
+            });
             if !granted {
-                return answer_run(&mut stream, limits, RunOutcome::NotGranted { capability })
-                    .await;
+                let outcome = if resolved == word {
+                    RunOutcome::NotGranted { capability }
+                } else {
+                    // `NotGranted` carries no word and the shell names the one it sent.
+                    RunOutcome::Rendered {
+                        stdout: String::new(),
+                        stderr: dekopon_broker_protocol::not_granted_stderr(resolved, &capability),
+                        status: 127,
+                    }
+                };
+                return answer_run(&mut stream, limits, outcome).await;
             }
             span.record("capability", capability.as_str());
             let reported = (capability.clone(), input.clone(), secret_use.clone());

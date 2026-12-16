@@ -929,7 +929,6 @@ impl Live {
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::Steered { .. } => {
-                self.finish_plan().await;
                 self.clear_retry();
                 self.state.note = None;
                 self.render(Line::Status, false).await;
@@ -1780,8 +1779,6 @@ impl Live {
         while let Ok(queued) = events.try_recv() {
             if let ProgressEvent::Note { text, .. } = queued.event {
                 plan.advance(&text);
-            } else if matches!(queued.event, ProgressEvent::Steered { .. }) {
-                break;
             }
         }
     }

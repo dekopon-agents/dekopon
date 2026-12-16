@@ -22,7 +22,7 @@ use dekopon_capability::{
     StorageScope,
 };
 use dekopon_storage_host::{
-    Carried, ContinuityPolicy, EntryKind, Failure, FsConfig, OverrideMatch, Pool, PoolCarry,
+    Carried, EntryKind, Failure, FsConfig, GrantContinuity, OverrideMatch, Pool, PoolCarry,
     PoolIsolation, PoolLimits, PoolOverride, QuotaLimit, QuotaRefusal, RetentionPolicies,
     StageFrom, StorageConfigError, StorageGrantRequest, StorageHost, StorageHostError,
     StorageLimits, WorkspaceError, WorkspaceSession,
@@ -109,8 +109,7 @@ fn session(host: &StorageHost, at: At<'_>) -> WorkspaceSession {
         "scientist-slack",
         at.channel,
         "unused",
-        ContinuityPolicy::Relaxed,
-        Vec::new(),
+        GrantContinuity::Relaxed,
     )
     .with_workspace(at.level, at.isolation, at.thread.map(str::to_owned));
     host.begin_workspace(host.grant(request).unwrap()).unwrap()

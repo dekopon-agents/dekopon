@@ -127,6 +127,18 @@ pub fn validate_manifest(manifest: &ProviderManifest) -> Result<(), ManifestReje
             )));
         }
     }
+    let stray = manifest
+        .aliases
+        .iter()
+        .filter(|alias| !manifest.command_words.contains(&alias.word))
+        .map(|alias| format!("alias {} runs {}", alias.name, alias.word))
+        .collect::<Vec<_>>();
+    if !stray.is_empty() {
+        return Err(invalid(format!(
+            "{}, which is not one of this provider's command words",
+            stray.join("; ")
+        )));
+    }
 
     Ok(())
 }
@@ -237,8 +249,10 @@ impl ConflictScan {
         if !manifest.capabilities.is_empty() && manifest.command_words.is_empty() {
             self.wordless.insert(manifest.id.clone());
         }
-        self.declared_words
-            .push((manifest.id.to_string(), manifest.command_words.clone()));
+        self.declared_words.push((
+            manifest.id.to_string(),
+            manifest.command_names().map(str::to_owned).collect(),
+        ));
         for capability in &manifest.capabilities {
             if self
                 .routes
@@ -416,7 +430,10 @@ mod tests {
         bounded_signature, check_command_export, command_input_bytes, validate_limits,
         validate_manifest,
     };
-    use dekopon_provider_sdk::{ProviderApiVersion, ProviderCapability, ProviderManifest};
+    use dekopon_core::CommandWordConflictKind;
+    use dekopon_provider_sdk::{
+        CommandAlias, ProviderApiVersion, ProviderCapability, ProviderManifest,
+    };
 
     fn manifest(id: &str, capability: &str, effect: EffectKind) -> ProviderManifest {
         ProviderManifest {
@@ -424,6 +441,7 @@ mod tests {
             id: id.parse().expect("valid provider fixture"),
             description: "Fixture provider".to_owned(),
             command_words: Vec::new(),
+            aliases: Vec::new(),
             capabilities: vec![ProviderCapability {
                 id: capability.parse().expect("valid capability fixture"),
                 description: "Runs a fixture".to_owned(),
@@ -519,6 +537,91 @@ mod tests {
             );
         }
         assert!(rendered.contains("command word `jq`"), "{rendered}");
+    }
+
+    fn aliased(id: &str, word: &str, alias: &str) -> ProviderManifest {
+        let mut fixture = worded(id, &format!("{id}.run"), word);
+        fixture.aliases = vec![CommandAlias {
+            name: alias.to_owned(),
+            word: word.to_owned(),
+            args: vec!["ls".to_owned()],
+        }];
+        fixture
+    }
+
+    #[test]
+    fn an_alias_fails_the_load_wherever_a_command_word_of_that_name_would() {
+        for (manifests, word, kind, claimants) in [
+            (
+                vec![aliased("fs", "fs", "cat")],
+                "cat",
+                CommandWordConflictKind::Reserved,
+                &["fs"][..],
+            ),
+            (
+                vec![aliased("fs", "fs", "ls"), aliased("files", "files", "ls")],
+                "ls",
+                CommandWordConflictKind::Duplicate,
+                &["fs", "files"][..],
+            ),
+            (
+                vec![aliased("fs", "fs", "gh"), worded("gh", "gh.run", "gh")],
+                "gh",
+                CommandWordConflictKind::Duplicate,
+                &["fs", "gh"][..],
+            ),
+            (
+                vec![aliased("fs", "fs", "fs")],
+                "fs",
+                CommandWordConflictKind::Repeated,
+                &["fs"][..],
+            ),
+        ] {
+            let mut scan = ConflictScan::new();
+            for (index, manifest) in manifests.iter().enumerate() {
+                validate_manifest(manifest).expect("each manifest is valid alone");
+                scan.record(manifest, index);
+            }
+            let report = scan.finish().expect_err("the alias must fail the load");
+            assert_eq!(report.command_words.len(), 1, "{report:?}");
+            let conflict = &report.command_words[0];
+            assert_eq!(
+                (conflict.word.as_str(), conflict.kind),
+                (word, kind),
+                "{report:?}"
+            );
+            assert_eq!(conflict.claimants, claimants);
+            assert!(
+                report
+                    .to_string()
+                    .contains(&format!("command word `{word}`")),
+                "{report}"
+            );
+        }
+
+        let mut scan = ConflictScan::new();
+        scan.record(&aliased("fs", "fs", "ls"), 0);
+        scan.finish().expect("an alias no one else claims loads");
+    }
+
+    #[test]
+    fn an_alias_must_run_one_of_its_own_command_words() {
+        let mut fixture = aliased("fs", "fs", "ls");
+        fixture.aliases[0].word = "gh".to_owned();
+        fixture.aliases.push(CommandAlias {
+            name: "ll".to_owned(),
+            word: "git".to_owned(),
+            args: Vec::new(),
+        });
+
+        let error = validate_manifest(&fixture).expect_err("an alias cannot reach another word");
+
+        assert!(
+            error
+                .message
+                .contains("alias ls runs gh; alias ll runs git"),
+            "{error}"
+        );
     }
 
     #[test]

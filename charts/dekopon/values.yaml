@@ -254,6 +254,11 @@ broker:
     #   argocd.argoproj.io/sync-wave: "-2"
     #   argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
     annotations: {}
+    # The sha256:<hex> a refused sync printed for an update that adds host imports. When set, the
+    # hook runs `sync --accept-access-change <value>`. The hash covers the whole lock before and after
+    # the update, so it approves exactly that one update; while left set, a sync without an access
+    # change ignores it and a different change is refused with its own hash.
+    acceptAccessChange: ""
 
   # The map contains credential references. Prefer an existing Secret for sensitive inventory.
   # The projection is inside the broker's 0700 config directory.

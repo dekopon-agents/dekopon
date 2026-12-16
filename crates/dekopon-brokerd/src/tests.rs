@@ -3104,7 +3104,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     use dekopon_broker_protocol::GenerationOutcome;
     use dekopon_broker_protocol::{BrokerClient, FrameLimits};
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
-    use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest};
+    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest};
 
     let fixture = ResidentFixture::boot_with(|root, document| {
         write_owner_only(
@@ -3141,8 +3141,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
         "work",
         "c123",
         "c123:123.456",
-        ContinuityPolicy::Relaxed,
-        vec![],
+        GrantContinuity::Relaxed,
     );
     drop(host.grant(request).unwrap());
     let namespace = fixture.root.path().join("provider-storage/namespaces");

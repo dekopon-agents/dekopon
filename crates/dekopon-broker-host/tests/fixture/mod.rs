@@ -27,6 +27,7 @@ pub use dekopon_core::{
     Actor, AgentId, CapabilityId, IdentifierError, InvocationId, PrincipalId, ProviderId, Subject,
     SubjectError, TraceId,
 };
+use dekopon_storage_host::GrantContinuity;
 pub use dekopon_storage_host::{ContinuityPolicy, StorageHost, StorageHostError, StorageLimits};
 
 pub struct Stdout(std::thread::JoinHandle<Vec<u8>>);
@@ -324,8 +325,12 @@ impl FixtureHost {
                     self.transport.clone(),
                     self.channel.clone(),
                     self.conversation.clone(),
-                    self.continuity,
-                    b"testkit-authority".to_vec(),
+                    match self.continuity {
+                        ContinuityPolicy::Relaxed => GrantContinuity::Relaxed,
+                        ContinuityPolicy::Paranoid => GrantContinuity::Paranoid {
+                            surface: b"testkit-authority".to_vec(),
+                        },
+                    },
                 ))?)
             }
             _ => None,
