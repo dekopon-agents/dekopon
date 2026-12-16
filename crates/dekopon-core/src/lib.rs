@@ -648,9 +648,13 @@ impl CommandWordConflictKind {
     #[must_use]
     pub const fn remedy(self) -> &'static str {
         match self {
-            Self::Duplicate => "rename one command word, or drop a provider from the search path",
-            Self::Reserved => "rename the command word; this name is reserved",
-            Self::Repeated => "remove the repeated entry from that provider's command words",
+            Self::Duplicate => {
+                "rename one command word or alias, or drop a provider from the search path"
+            }
+            Self::Reserved => "rename the command word or alias; this name is reserved",
+            Self::Repeated => {
+                "remove the repeated entry from that provider's command words and aliases"
+            }
         }
     }
 }

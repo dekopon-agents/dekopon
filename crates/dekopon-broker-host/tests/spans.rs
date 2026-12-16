@@ -1179,3 +1179,209 @@ async fn a_request_the_deadline_abandons_is_marked_and_the_answered_one_is_not()
         "{requests:?}"
     );
 }
+
+fn aliased_component() -> tempfile::NamedTempFile {
+    use std::io::Write as _;
+
+    let manifest = json!({
+        "apiVersion": dekopon_provider_sdk::ProviderApiVersion::V1Alpha1,
+        "id": "fs",
+        "description": "Alias probe",
+        "commandWords": ["fs"],
+        "aliases": [{"name": "ls", "word": "fs", "args": ["ls"]}],
+        "capabilities": [{
+            "id": "fs.list",
+            "description": "Lists a directory",
+            "effect": dekopon_capability::EffectKind::ReadOnly,
+            "risk": dekopon_core::RiskLevel::Low,
+            "inputSchema": {"type": "object"}
+        }]
+    })
+    .to_string();
+    let responses = [
+        json!({"outcome": "proposed", "capability": "fs.list", "input": {"long": true}}),
+        json!({"outcome": "rendered", "stdout": "", "stderr": "fs: expected `ls -l x`\n", "status": 2}),
+        json!({"outcome": "rendered", "stdout": "Usage: fs <COMMAND>\n", "stderr": "", "status": 0}),
+        json!({"outcome": "rendered", "stdout": "Usage: fs ls [-l] <PATH>\n", "stderr": "", "status": 0}),
+    ]
+    .map(|response| response.to_string());
+    let bytes = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("\\{byte:02x}"))
+            .collect::<String>()
+    };
+    let descriptor = |offset: u32, length: usize| {
+        bytes(
+            &[
+                offset.to_le_bytes(),
+                u32::try_from(length).unwrap().to_le_bytes(),
+            ]
+            .concat(),
+        )
+    };
+    let [proposed, usage, help, ls_help] = &responses;
+    let wat = format!(
+        r#"(component
+            (core module $m
+                (memory (export "memory") 1)
+                (global $bump (mut i32) (i32.const 16384))
+                (data (i32.const 0) "{manifest_at}")
+                (data (i32.const 8) "{proposed_at}")
+                (data (i32.const 16) "{usage_at}")
+                (data (i32.const 24) "{help_at}")
+                (data (i32.const 32) "{ls_help_at}")
+                (data (i32.const 48) "ls-lx--help")
+                (data (i32.const 1024) "{manifest}")
+                (data (i32.const 4096) "{proposed}")
+                (data (i32.const 5120) "{usage}")
+                (data (i32.const 6144) "{help}")
+                (data (i32.const 7168) "{ls_help}")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) (local $at i32)
+                    global.get $bump local.get 2 i32.add i32.const 1 i32.sub
+                    i32.const 0 local.get 2 i32.sub i32.and
+                    local.tee $at local.get 3 i32.add global.set $bump
+                    local.get $at)
+                (func $is (param $argv i32) (param $index i32) (param $want i32) (param $len i32) (result i32)
+                    (local $entry i32) (local $at i32) (local $k i32)
+                    local.get $argv local.get $index i32.const 8 i32.mul i32.add local.set $entry
+                    local.get $entry i32.load offset=4 local.get $len i32.ne
+                    if i32.const 0 return end
+                    local.get $entry i32.load local.set $at
+                    block $done
+                        loop $next
+                            local.get $k local.get $len i32.ge_u br_if $done
+                            local.get $at local.get $k i32.add i32.load8_u
+                            local.get $want local.get $k i32.add i32.load8_u
+                            i32.ne if i32.const 0 return end
+                            local.get $k i32.const 1 i32.add local.set $k
+                            br $next
+                        end
+                    end
+                    i32.const 1)
+                (func (export "describe") (result i32) i32.const 0)
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32) i32.const 40)
+                (func (export "command") (param $argv i32) (param $count i32) (param i32) (result i32)
+                    local.get $count i32.const 1 i32.eq
+                    if
+                        local.get $argv i32.const 0 i32.const 53 i32.const 6 call $is
+                        if i32.const 24 return end
+                    end
+                    local.get $count i32.const 2 i32.eq
+                    if
+                        local.get $argv i32.const 0 i32.const 48 i32.const 2 call $is
+                        local.get $argv i32.const 1 i32.const 53 i32.const 6 call $is
+                        i32.and
+                        if i32.const 32 return end
+                    end
+                    local.get $count i32.const 3 i32.eq
+                    if
+                        local.get $argv i32.const 0 i32.const 48 i32.const 2 call $is
+                        local.get $argv i32.const 1 i32.const 50 i32.const 2 call $is
+                        i32.and
+                        local.get $argv i32.const 2 i32.const 52 i32.const 1 call $is
+                        i32.and
+                        if i32.const 8 return end
+                    end
+                    i32.const 16)
+            )
+            (core instance $i (instantiate $m))
+            (func (export "describe") (result string)
+                (canon lift (core func $i "describe") (memory (core memory $i "memory"))))
+            (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+                (canon lift (core func $i "invoke") (memory (core memory $i "memory"))
+                    (realloc (core func $i "realloc"))))
+            (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+                (canon lift (core func $i "command") (memory (core memory $i "memory"))
+                    (realloc (core func $i "realloc"))))
+        )"#,
+        manifest_at = descriptor(1024, manifest.len()),
+        proposed_at = descriptor(4096, proposed.len()),
+        usage_at = descriptor(5120, usage.len()),
+        help_at = descriptor(6144, help.len()),
+        ls_help_at = descriptor(7168, ls_help.len()),
+        manifest = bytes(manifest.as_bytes()),
+        proposed = bytes(proposed.as_bytes()),
+        usage = bytes(usage.as_bytes()),
+        help = bytes(help.as_bytes()),
+        ls_help = bytes(ls_help.as_bytes()),
+    );
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(wat.as_bytes()).unwrap();
+    file
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_runs_its_command_with_the_fixed_arguments_and_records_the_full_command() {
+    let _sequential = SEQUENTIAL.lock().await;
+    let capture = capture();
+    let component = aliased_component();
+    let registry = BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
+        .await
+        .expect("an aliased provider loads");
+    assert_eq!(registry.command_words(), ["fs", "ls"]);
+    let help = registry.command_word_help();
+    assert_eq!(help["fs"], "Usage: fs <COMMAND>\n");
+    assert_eq!(
+        help["ls"],
+        "`ls` runs `fs ls`.\n\nUsage: fs ls [-l] <PATH>\n"
+    );
+
+    let argv = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut runs = Vec::new();
+    for (word, arguments) in [("ls", argv(&["-l", "x"])), ("fs", argv(&["ls", "-l", "x"]))] {
+        capture.clear();
+        let outcome = registry
+            .run_command(word, &arguments, false)
+            .await
+            .expect("the command runs");
+        runs.push((outcome, recordings(&capture, "provider.run_command")));
+    }
+    let (aliased, aliased_spans) = &runs[0];
+    let (full, full_spans) = &runs[1];
+    assert!(
+        matches!(aliased, CommandRunOutcome::Proposed { capability, .. } if capability.as_str() == "fs.list"),
+        "the provider proposes only for exactly `ls -l x`: {aliased:?}"
+    );
+    assert_eq!(aliased, full);
+    assert!(!aliased_spans.is_empty());
+    assert_eq!(aliased_spans, full_spans);
+    assert!(
+        recorded_value(&capture, "provider.run_command", "word", "fs"),
+        "{}",
+        capture.spans_text()
+    );
+    assert!(
+        recorded_value(
+            &capture,
+            "provider.run_command",
+            "command.arguments",
+            r#"["ls","-l","x"]"#
+        ),
+        "{}",
+        capture.spans_text()
+    );
+
+    let unprefixed = registry
+        .run_command("fs", &argv(&["-l", "x"]), false)
+        .await
+        .expect("the word runs");
+    assert!(
+        matches!(unprefixed, CommandRunOutcome::Rendered { status: 2, .. }),
+        "{unprefixed:?}"
+    );
+    for near in ["l", "lsx", "LS"] {
+        let error = registry
+            .run_command(near, &argv(&["-l", "x"]), false)
+            .await
+            .expect_err("an alias matches only its whole name");
+        assert!(
+            matches!(&error, BrokerHostError::UnknownCommandWord { word } if word == near),
+            "{error:?}"
+        );
+    }
+}

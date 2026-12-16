@@ -2570,10 +2570,9 @@ impl Broker {
         let reachable = self.reachable_providers(context, authorized);
         let mut words = self
             .registry
-            .command_words_by_provider()
-            .into_iter()
+            .command_names_by_provider()
             .filter(|(provider, _)| reachable.contains(*provider))
-            .flat_map(|(_, words)| words.iter().cloned())
+            .map(|(_, name)| name.to_owned())
             .collect::<Vec<_>>();
         words.sort();
         words.dedup();
@@ -2613,18 +2612,19 @@ impl Broker {
             }
             None => None,
         };
-        let owner = self
+        let (owner, target) = self
             .registry
             .manifests()
-            .find(|manifest| {
+            .find_map(|manifest| {
                 manifest
-                    .command_words
-                    .iter()
-                    .any(|candidate| candidate == word)
+                    .command_target(word)
+                    .map(|target| (manifest, target))
             })
             .ok_or_else(|| BrokerHostError::UnknownCommandWord {
                 word: word.to_owned(),
             })?;
+        let argv = target.argv(argv);
+        let (word, argv) = (target.word, argv.as_ref());
         let sets = || {
             owner.capabilities.iter().filter_map(|capability| {
                 self.constraints
@@ -2663,6 +2663,15 @@ impl Broker {
             });
         }
         Ok(outcome)
+    }
+
+    /// The command word `name` runs: `name` itself, or the word it is an alias for.
+    #[must_use]
+    pub fn command_word(&self, name: &str) -> Option<&str> {
+        self.registry
+            .manifests()
+            .find_map(|manifest| manifest.command_target(name))
+            .map(|target| target.word)
     }
 
     #[must_use]
@@ -3328,10 +3337,9 @@ impl Broker {
             return Vec::new();
         };
         self.registry
-            .command_words_by_provider()
-            .into_iter()
+            .command_names_by_provider()
             .filter(|(candidate, _)| *candidate == provider)
-            .flat_map(|(_, words)| words.iter().cloned())
+            .map(|(_, name)| name.to_owned())
             .collect()
     }
 

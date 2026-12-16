@@ -4625,6 +4625,30 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_is_listed_with_the_command_it_runs() {
+        let help = BTreeMap::from([
+            ("fs".to_owned(), "Usage: fs <COMMAND>\n".to_owned()),
+            (
+                "ls".to_owned(),
+                "`ls` runs `fs ls`.\n\nUsage: fs ls [-l] <PATH>\n".to_owned(),
+            ),
+        ]);
+        let tool = script_tool(&["ls".to_owned(), "fs".to_owned()], &help);
+
+        assert!(
+            tool.description.contains("Command words: fs, ls."),
+            "{}",
+            tool.description
+        );
+        assert!(
+            tool.description
+                .contains("--help for `ls`:\n`ls` runs `fs ls`.\n\nUsage: fs ls"),
+            "{}",
+            tool.description
+        );
+    }
+
+    #[test]
     fn words_sharing_one_providers_page_get_it_once_with_every_word_named() {
         let page = "Usage: openobserve <COMMAND>".to_owned();
         let help = BTreeMap::from([
