@@ -2254,6 +2254,71 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
     assert_each_turn_starts_with_the_last(&requests[2..]);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Nothing,
+    Restart,
+    IdleEviction,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_to_a_file_starts_with_the_file_turns_request() {
+    for between in [Between::Nothing, Between::Restart, Between::IdleEviction] {
+        let directory = temporary();
+        let journal = temporary();
+        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+        let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+        let idle_timeout = match between {
+            Between::Nothing | Between::Restart => window().idle_timeout,
+            Between::IdleEviction => Duration::from_millis(1),
+        };
+        let route = persistent_route(
+            model_config(),
+            MemoryWindow {
+                idle_timeout,
+                ..window()
+            },
+        );
+        let driver = Arc::new(RecordingDriver::default());
+        let mut runner =
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path());
+        let mut file = message("what is this?");
+        file.assets = vec![pending("shot.png", "image/png", 10)];
+        for inbound in [message("SEED"), file, message("and now?")] {
+            match between {
+                Between::Nothing => {}
+                Between::Restart => {
+                    runner =
+                        journaled_runner(broker.clone(), automatic_router(&server), journal.path());
+                }
+                Between::IdleEviction => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let requests = wire_requests(server);
+        assert_eq!(requests.len(), 3, "{between:?}");
+        let newest = |turn: usize| requests[turn].messages.last().unwrap().get().to_owned();
+        let (with_file, follow_up) = (newest(1), newest(2));
+        assert!(
+            with_file.contains("shot.png") && with_file.contains("attached to this message"),
+            "{between:?}: {with_file}"
+        );
+        assert!(
+            follow_up.contains("files in this conversation")
+                && follow_up.contains("shot.png")
+                && !follow_up.contains("attached to this message"),
+            "{between:?}: {follow_up}"
+        );
+        assert_each_turn_starts_with_the_last(&requests[1..]);
+    }
+}
+
 fn before_the_message(request: &WireRequest) -> (usize, Value) {
     let at = request.messages.len() - 2;
     (
