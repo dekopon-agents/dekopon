@@ -12,8 +12,10 @@ use std::{num::NonZeroUsize, time::Duration};
 use tokio::sync::watch;
 mod threads;
 mod tree;
+mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
 pub use tree::{CallBudget, RetainedBytes, TreeContext};
+pub use usage::{UsageMeter, UsageTotal};
 
 pub const DEFAULT_MAX_STEPS: u64 = 100_000;
 pub const DEFAULT_MAX_RECURSION_DEPTH: u32 = 32;

@@ -50,7 +50,7 @@ env:
   STORAGE_WIT_PACKAGE: dekopon:storage@0.1.2
   CLOCK_WIT_PACKAGE: dekopon:clock@1.1.0
   RANDOM_WIT_PACKAGE: dekopon:random@0.1.0
-  SPAWN_WIT_PACKAGE: dekopon:spawn@0.1.0
+  SPAWN_WIT_PACKAGE: dekopon:spawn@0.2.0
 
 jobs:
   validate:
@@ -449,7 +449,11 @@ jobs:
               {"name": "none", "type": null}, {"name": "inherit", "type": null}, {"name": "reader", "type": 4}
             ]) and
             (.types[6].kind.enum.cases | map(.name) == ["busy"]) and
-            (.types[7].kind.record.fields == [{"name": "status", "type": "u8"}, {"name": "stderr", "type": "string"}]) and
+            (.types[7].kind.record.fields | map({name, type}) == [
+              {"name": "status", "type": "u8"}, {"name": "stderr", "type": "string"},
+              {"name": "wall-micros", "type": "u64"}, {"name": "fuel", "type": "u64"},
+              {"name": "peak-memory-bytes", "type": "u64"}, {"name": "calls", "type": "u32"}
+            ]) and
             (.types[8].kind == "resource") and
             (.types[9].kind == {"handle": {"own": 8}}) and
             (.types[10].kind.record.fields == [{"name": "stdout", "type": 4}, {"name": "status", "type": 9}]) and

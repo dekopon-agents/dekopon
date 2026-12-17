@@ -2,8 +2,8 @@ use std::{future::poll_fn, sync::Arc};
 
 use dekopon_agent::IdSequence;
 use dekopon_broker_protocol::{
-    Attestation, ClientError, Conversation, InvocationOutcome, InvocationRequest, InvokeAssets,
-    LeftWork as Declared, Streams, UpcallExit, WorkPhase, WorkSink,
+    Attestation, ChildUsage, ClientError, Conversation, InvocationOutcome, InvocationRequest,
+    InvokeAssets, LeftWork as Declared, Streams, UpcallExit, WorkPhase, WorkSink,
 };
 use dekopon_core::{AgentId, CapabilityId, InvocationId, Subject, TransportId};
 use futures_util::StreamExt as _;
@@ -371,6 +371,7 @@ async fn cancel(
         let reply = client.invoke(Some(claim), request, assets, async |_| UpcallExit {
             status: 1,
             stderr: "A stop cannot run scripts.".to_owned(),
+            usage: ChildUsage::default(),
         });
         let mut discard = tokio::io::sink();
         let (reply, read) = tokio::join!(reply, tokio::io::copy(&mut output, &mut discard));

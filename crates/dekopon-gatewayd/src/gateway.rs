@@ -8,9 +8,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
-    ConversationKind, GenerationOutcome, InvocationOutcome, InvocationRequest, InvokeAssets,
-    Trigger, UpcallExit,
+    Attestation, BrokerClient, ChatScopeClaim, ChatTransportKind, ChildUsage, ClientError,
+    Conversation, ConversationKind, GenerationOutcome, InvocationOutcome, InvocationRequest,
+    InvokeAssets, Trigger, UpcallExit,
 };
 use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain, offload};
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
@@ -1257,6 +1257,7 @@ impl Gateway {
                             async |_| UpcallExit {
                                 status: 1,
                                 stderr: "A native stop cannot run scripts.".to_owned(),
+                                usage: ChildUsage::default(),
                             },
                         )
                         .await?;

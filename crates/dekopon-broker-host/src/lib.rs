@@ -23,7 +23,7 @@ use dekopon_broker_protocol::DerivedAsset;
 use dekopon_capability::{
     AuthorizedInvocation, ChatSlotValues, ExecutionConstraints, StorageInterface,
 };
-use dekopon_core::{CapabilityId, ProviderId, offload};
+use dekopon_core::{CallUsage, CapabilityId, ProviderId, offload};
 use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
@@ -81,7 +81,7 @@ use metadata::identify_bytes;
 #[cfg(feature = "native-test")]
 pub use native_workspace::{TestWorkspace, TestWorkspaceSession};
 use settings::SettingsState;
-pub use spawn::{ScriptRequest, UpcallExit, UpcallRequest};
+pub use spawn::{ScriptRequest, UpcallRequest};
 pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
@@ -103,7 +103,8 @@ pub(crate) mod bindings {
             "dekopon:asset/asset.writer": crate::asset::WriterResource,
             "dekopon:stdio/streams.reader": crate::stdio::ReaderResource,
             "dekopon:stdio/streams.writer": crate::stdio::WriterResource,
-            "dekopon:spawn/run.status": crate::spawn::StatusResource,
+            "dekopon:spawn/run@0.1.0.status": crate::spawn::StatusResource,
+            "dekopon:spawn/run@0.2.0.status": crate::spawn::StatusResource,
         },
     });
 }
@@ -423,6 +424,7 @@ pub struct BrokerInvocationFailure {
     pub error: Box<BrokerHostError>,
     pub http_calls: Vec<HttpCallEvidence>,
     pub storage: Option<StorageEvidence>,
+    pub usage: Option<CallUsage>,
 }
 
 impl From<BrokerHostError> for BrokerInvocationFailure {
@@ -431,6 +433,7 @@ impl From<BrokerHostError> for BrokerInvocationFailure {
             error: Box::new(error),
             http_calls: Vec::new(),
             storage: None,
+            usage: None,
         }
     }
 }
@@ -458,6 +461,8 @@ pub struct BrokerInvocationOutput {
     pub http_calls: Vec<HttpCallEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CallUsage>,
 }
 
 struct StoreProfile<'a> {
@@ -1483,13 +1488,16 @@ impl BrokerWasmProvider {
         };
         let mut commit = executed.is_ok();
         let clock = store.data().stdio.clock.clone();
-        record_store_outcome(&mut store, initial_fuel);
+        let usage = record_store_outcome(&mut store, initial_fuel);
         let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
         if commit
             && let Some(hold) = hold
             && data.storage.holds_commits()
         {
-            match hold.wait(clock.remaining(operation_timeout, started)).await {
+            match hold
+                .wait(usage, clock.remaining(operation_timeout, started))
+                .await
+            {
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
                     commit = false;
@@ -1531,11 +1539,13 @@ impl BrokerWasmProvider {
                 assets: data.assets,
                 http_calls,
                 storage,
+                usage,
             }),
             Err(error) => Err(BrokerInvocationFailure {
                 error: Box::new(error),
                 http_calls,
                 storage,
+                usage,
             }),
         }
     }
@@ -2363,14 +2373,22 @@ fn record_stream_trace(stream: &stdio::StdioState) {
     }
 }
 
-fn record_store_outcome(store: &mut Store<StoreState>, supplied: Option<u64>) {
+fn record_store_outcome(store: &mut Store<StoreState>, supplied: Option<u64>) -> Option<CallUsage> {
     let span = tracing::Span::current();
     span.record("instantiations", store.data().instantiations);
     let remaining = store.get_fuel().ok();
-    if let Some((supplied, remaining)) = supplied.zip(remaining) {
-        span.record("fuel.consumed", supplied.saturating_sub(remaining));
+    let consumed = supplied
+        .zip(remaining)
+        .map(|(supplied, remaining)| supplied.saturating_sub(remaining));
+    if let Some(consumed) = consumed {
+        span.record("fuel.consumed", consumed);
     }
-    store.data_mut().limits.record_remaining_fuel(remaining);
+    let limits = &mut store.data_mut().limits;
+    limits.record_remaining_fuel(remaining);
+    consumed.map(|fuel| CallUsage {
+        fuel,
+        peak_memory_bytes: limits.peak_bytes(),
+    })
 }
 
 const fn command_export_name(export: &CommandExport) -> &'static str {

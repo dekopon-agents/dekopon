@@ -78,13 +78,14 @@ struct Relay;
 struct ReaderRelay;
 struct Waits;
 struct Elapsed;
+struct Accounts;
 
 impl Provider for Kit {
     const ID: &'static str = "spawn-kit";
     const COMMAND_WORDS: &'static [&'static str] = &["kit"];
     const DESCRIPTION: &'static str = "Runs child scripts";
     type Args = KitArgs;
-    type Capabilities = (Relay, ReaderRelay, Waits, Elapsed);
+    type Capabilities = (Relay, ReaderRelay, Waits, Elapsed, Accounts);
     fn propose(_: KitArgs, _: bool) -> Result<Proposal<Self>, Usage> {
         Ok(Proposal::to::<Relay>(Empty {}))
     }
@@ -154,6 +155,27 @@ impl Capability for Elapsed {
     }
 }
 
+impl Capability for Accounts {
+    type Provider = Kit;
+    const NAME: &'static str = "accounts";
+    const DESCRIPTION: &'static str = "Writes what a child cost";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = Empty;
+    type Needs = Spawn;
+    type Error = KitError;
+    fn run(_: Empty, spawn: Spawn, out: &mut Stdout) -> Result<(), KitError> {
+        let exit = started(&spawn, ChildStdin::None)?.wait();
+        for number in [exit.wall_micros, exit.fuel, exit.peak_memory_bytes] {
+            out.write_all(&number.to_le_bytes())
+                .map_err(|_closed| KitError::Output)?;
+        }
+        out.write_all(&exit.calls.to_le_bytes())
+            .map_err(|_closed| KitError::Output)?;
+        finished(exit)
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("\\{byte:02x}")).collect()
 }
@@ -173,7 +195,7 @@ fn documents() -> (String, String, String) {
         "id": "spawn-kit",
         "description": "Runs child scripts",
         "commandWords": ["kit"],
-        "capabilities": [capability("relay"), capability("reader"), capability("wait"), capability("elapsed")]
+        "capabilities": [capability("relay"), capability("reader"), capability("wait"), capability("elapsed"), capability("accounts")]
     })
     .to_string();
     let help = json!({"outcome": "rendered", "stdout": "Usage: kit\n", "stderr": "", "status": 0})
@@ -184,13 +206,20 @@ fn documents() -> (String, String, String) {
 }
 
 fn component() -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&wat::parse_str(component_text()).unwrap())
+        .unwrap();
+    file
+}
+
+fn component_text() -> String {
     let (manifest, help, usage) = documents();
     let descriptor = hex(&[
         6144_u32.to_le_bytes(),
         (manifest.len() as u32).to_le_bytes(),
     ]
     .concat());
-    let wat = format!(
+    format!(
         r#"(component
     (import "dekopon:stdio/streams@0.1.0" (instance $streams
         (export "reader" (type $reader (sub resource)))
@@ -206,9 +235,9 @@ fn component() -> tempfile::NamedTempFile {
     (import "dekopon:clock/monotonic@1.1.0" (instance $monotonic
         (export "now-nanos" (func (result u64)))
     ))
-    (import "dekopon:spawn/run@0.1.0" (instance $spawn
+    (import "dekopon:spawn/run@0.2.0" (instance $spawn
         (export "status" (type $status (sub resource)))
-        (type $exit-record (record (field "status" u8) (field "stderr" string)))
+        (type $exit-record (record (field "status" u8) (field "stderr" string) (field "wall-micros" u64) (field "fuel" u64) (field "peak-memory-bytes" u64) (field "calls" u32)))
         (export "exit" (type $exit (eq $exit-record)))
         (alias outer 1 $reader (type $outer-reader))
         (export "reader" (type $child-reader (eq $outer-reader)))
@@ -300,6 +329,13 @@ fn component() -> tempfile::NamedTempFile {
                 call $finish return
             end
             call $stdout local.set $out
+            local.get 1 i32.const 18 i32.eq
+            if
+                i32.const 0 i32.const 0 call $start
+                call $finish drop
+                local.get $out i32.const 2080 i32.const 28 i32.const 2128 call $write
+                i32.const 16 return
+            end
             i32.const 2112 call $now i64.store
             i32.const 0 i32.const 0 call $start call $finish drop
             i32.const 2120 call $now i32.const 2112 i64.load i64.sub i64.store
@@ -318,7 +354,6 @@ fn component() -> tempfile::NamedTempFile {
     (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
         (canon lift (core func $guest "invoke") (memory $memory) (realloc $realloc)))
 )"#,
-        descriptor = descriptor,
         script = hex(SCRIPT.as_bytes()),
         script_len = SCRIPT.len(),
         help = hex(help.as_bytes()),
@@ -326,10 +361,7 @@ fn component() -> tempfile::NamedTempFile {
         usage = hex(usage.as_bytes()),
         usage_len = usage.len(),
         manifest = hex(manifest.as_bytes()),
-    );
-    let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(&wat::parse_str(wat).unwrap()).unwrap();
-    file
+    )
 }
 
 fn bounded(
@@ -441,6 +473,34 @@ fn unexpected_child_script_typed_refusal() {
         native.downcast_ref::<String>().map(String::as_str),
         Some("invalid fixture: unexpected child script")
     );
+}
+
+#[test]
+fn a_childs_cost_reads_the_same_natively_and_from_the_component() {
+    let file = component();
+    let path = file.path().to_path_buf();
+    let costly = || ChildScript {
+        runs_for: Duration::from_micros(1_500),
+        fuel: 7_000,
+        peak_memory_bytes: 131_072,
+        calls: 2,
+        ..child(b"", 0)
+    };
+    let native = Native::<Kit>::new()
+        .child(costly())
+        .call("spawn-kit.accounts", "{}");
+    let component = bounded(move || {
+        Harness::<Kit>::get(path)
+            .child(costly())
+            .call("spawn-kit.accounts", json!({}))
+    })
+    .unwrap();
+    let mut expected = [1_500_u64, 7_000, 131_072].map(u64::to_le_bytes).concat();
+    expected.extend(2_u32.to_le_bytes());
+    assert_eq!(native.status, 0, "{}", native.stderr);
+    assert_eq!(component.status, 0, "{}", component.stderr);
+    assert_eq!(native.stdout, expected);
+    assert_eq!(component.stdout, expected);
 }
 
 #[test]
@@ -585,7 +645,7 @@ fn declared_spawn_import() {
     conformance::<Kit>(file.path()).unwrap();
     let error = conformance::<Undeclared>(file.path()).unwrap_err();
     assert!(
-        matches!(&error, ConformanceError::Imports { component, .. } if component.contains("dekopon:spawn/run@0.1.0")),
+        matches!(&error, ConformanceError::Imports { component, .. } if component.contains("dekopon:spawn/run@0.2.0")),
         "{error}"
     );
 }

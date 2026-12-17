@@ -16,7 +16,7 @@ use dekopon_capability::{
     ConversationLevel, ExecutionConstraints, ProposedInvocation, StorageAccess, StorageConstraints,
     StorageInterface, StorageIsolation, StorageScope, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, InvocationId, TraceId};
+use dekopon_core::{Actor, CallUsage, InvocationId, TraceId};
 use dekopon_storage_host::{
     GrantContinuity, StorageGrant, StorageGrantRequest, StorageHost, StorageLimits,
 };
@@ -165,7 +165,7 @@ fn written(text: &str) -> Option<String> {
 
 fn hold() -> (
     CommitHold,
-    oneshot::Receiver<()>,
+    oneshot::Receiver<Option<CallUsage>>,
     oneshot::Sender<HeldWrite>,
 ) {
     let (held, signal) = oneshot::channel();
@@ -185,12 +185,16 @@ async fn a_held_write_publishes_on_commit_and_not_before() {
     let host = Host::new().await;
     host.put("old", 30_000, None).await.unwrap();
     let (hold, signal, write) = hold();
-    let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
-        signal.await.unwrap();
+    let (put, held) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
+        let held = signal.await.unwrap();
         assert_eq!(host.read(), written("old"));
         write.send(HeldWrite::Commit).unwrap();
+        held
     });
-    assert_eq!(put.unwrap().storage.map(|evidence| evidence.syncs), Some(1));
+    let put = put.unwrap();
+    assert!(held.is_some_and(|usage| usage.fuel > 0 && usage.peak_memory_bytes > 0));
+    assert_eq!(put.usage, held);
+    assert_eq!(put.storage.map(|evidence| evidence.syncs), Some(1));
     assert_eq!(host.read(), written("new"));
 }
 
