@@ -211,6 +211,7 @@ impl FailureClass {
             | PromptError::InvalidMemory(_)
             | PromptError::InvalidWakeValue(_)
             | PromptError::MissingAssetId { .. }
+            | PromptError::InvalidListenRequest { .. }
             | PromptError::MissingSkillName { .. }
             | PromptError::UnexpectedSkillArguments { .. }
             | PromptError::InvalidSuggestion { .. }

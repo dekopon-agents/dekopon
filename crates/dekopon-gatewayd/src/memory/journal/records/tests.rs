@@ -67,6 +67,17 @@ fn body_spans_preserve_the_capture_encoding_and_item_numbers() {
                 text: Kept::new("failure", 1024),
             },
         }),
+        Item::Exchange(Exchange {
+            call: CapturedCall {
+                id: "listen".into(),
+                tool: Tool::ListenToChatAsset,
+                arguments: Kept::new("{\"id\":1}", 1024),
+            },
+            result: ToolResult {
+                outcome: Outcome::Exit(0),
+                text: Kept::new("a wren", 1024),
+            },
+        }),
     ]);
     journal
         .append_record("reviewer/record", &record, Vec::new())

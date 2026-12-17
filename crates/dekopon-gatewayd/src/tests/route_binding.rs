@@ -84,6 +84,25 @@ async fn only_agent_slack_dm_routes_bind_private_thread_models() {
 }
 
 #[tokio::test]
+async fn a_listening_model_is_bound_to_every_route_of_its_agent() {
+    let root = temporary();
+    let mut config = document(root.path());
+    let mut ears = config["models"][0].clone();
+    ears["name"] = json!("ears");
+    ears["classes"] = json!([]);
+    ears["modalities"] = json!([{"audio": ["ogg"]}]);
+    config["models"].as_array_mut().unwrap().push(ears);
+    config["listenModels"] = json!({"reviewer": "ears"});
+    let table = RoutingTable::bind(
+        &resolved(root.path(), &config).await,
+        &catalog(true, Some("reasoning")),
+    )
+    .unwrap();
+    assert_eq!(table.routes()[0].model.name(), "local-qwen");
+    assert_eq!(table.serving("ears"), ["dev:reviewer"]);
+}
+
+#[tokio::test]
 async fn every_bound_route_gets_its_own_prompt_cache_lane() {
     let directory = temporary();
     let mut document = document(directory.path());
