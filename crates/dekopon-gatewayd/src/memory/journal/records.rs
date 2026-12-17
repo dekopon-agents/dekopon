@@ -95,7 +95,6 @@ pub(crate) enum NamedTool {
     Bash,
     ReadSkill,
     FetchChatAsset,
-    ListenToChatAsset,
     ReadMemoryRecord,
     SetMemoryPin,
     ClearMemoryPin,
@@ -111,14 +110,13 @@ impl NamedTool {
             Self::Bash => "bash",
             Self::ReadSkill => "read_skill",
             Self::FetchChatAsset => "fetch_chat_asset",
-            Self::ListenToChatAsset => "listen_to_chat_asset",
             Self::ReadMemoryRecord => "read_memory_record",
             Self::SetMemoryPin => "set_memory_pin",
             Self::ClearMemoryPin => "clear_memory_pin",
             Self::InspectAgentConfig => "inspect_agent_config",
             Self::SuggestImprovement => "suggest_improvement",
             Self::Wake => "wake",
-            Self::Rejected => "rejected",
+            Self::Rejected => "other",
         }
     }
 }
@@ -427,7 +425,6 @@ impl<W: Write> BodyWriter<W> {
                     Tool::Bash => NamedTool::Bash,
                     Tool::ReadSkill => NamedTool::ReadSkill,
                     Tool::FetchChatAsset => NamedTool::FetchChatAsset,
-                    Tool::ListenToChatAsset => NamedTool::ListenToChatAsset,
                     Tool::ReadMemoryRecord => NamedTool::ReadMemoryRecord,
                     Tool::SetMemoryPin => NamedTool::SetMemoryPin,
                     Tool::ClearMemoryPin => NamedTool::ClearMemoryPin,
@@ -1358,7 +1355,6 @@ pub(crate) fn record_text(
                     named @ (NamedTool::Bash
                     | NamedTool::ReadSkill
                     | NamedTool::FetchChatAsset
-                    | NamedTool::ListenToChatAsset
                     | NamedTool::ReadMemoryRecord
                     | NamedTool::SetMemoryPin
                     | NamedTool::ClearMemoryPin

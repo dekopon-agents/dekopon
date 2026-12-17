@@ -1,6 +1,6 @@
 use crate::{
     improvement::IMPROVEMENT_TOOL_NAME,
-    prompt::{AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, LISTEN_TOOL_NAME, SCRIPT_TOOL_NAME},
+    prompt::{AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, SCRIPT_TOOL_NAME},
     skills::SKILL_TOOL_NAME,
     wake::WAKE_TOOL_NAME,
 };
@@ -70,12 +70,12 @@ pub struct Call {
     pub arguments: Kept,
 }
 
+// Journals store these variants, and a gateway that doesn't know one deletes the whole file as corrupt; a tool without a variant is stored by name in `Rejected`, which every gateway reads.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Tool {
     Bash,
     ReadSkill,
     FetchChatAsset,
-    ListenToChatAsset,
     ReadMemoryRecord,
     SetMemoryPin,
     ClearMemoryPin,
@@ -91,7 +91,6 @@ impl Tool {
             SCRIPT_TOOL_NAME => Self::Bash,
             SKILL_TOOL_NAME => Self::ReadSkill,
             ASSET_TOOL_NAME => Self::FetchChatAsset,
-            LISTEN_TOOL_NAME => Self::ListenToChatAsset,
             "read_memory_record" => Self::ReadMemoryRecord,
             "set_memory_pin" => Self::SetMemoryPin,
             "clear_memory_pin" => Self::ClearMemoryPin,
