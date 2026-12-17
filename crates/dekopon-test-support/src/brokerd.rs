@@ -5,13 +5,31 @@ use std::{
     sync::OnceLock,
 };
 
+/// The broker executable for integration fixtures.
+///
+/// A harness that ships prebuilt test executables without Cargo's build tree, such as
+/// `scripts/shard-tests.py`, supplies its verified broker in `DEKOPON_TEST_BROKERD`.
+/// Otherwise the first caller builds `dekopon-brokerd` into this test's target directory,
+/// so a plain `cargo test` exercises the broker and a broken broker build fails the test.
 #[must_use]
 pub fn brokerd_path() -> &'static Path {
     static BROKERD: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     BROKERD
-        .get_or_init(build)
+        .get_or_init(|| env::var_os("DEKOPON_TEST_BROKERD").map_or_else(build, supplied))
         .as_deref()
         .unwrap_or_else(|reason| panic!("{reason}"))
+}
+
+fn supplied(path: std::ffi::OsString) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "DEKOPON_TEST_BROKERD is not a file: {}",
+            path.display()
+        ))
+    }
 }
 
 fn build() -> Result<PathBuf, String> {
