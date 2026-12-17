@@ -1096,6 +1096,7 @@ async fn responses_content(
                     Err(error) => return Err(error.into()),
                 }
             }
+            ContentPart::Audio { .. } => return Err(RequestError::AudioUnsupported.into()),
             ContentPart::Text(_) => None,
         };
         content.push(match part {
@@ -1107,6 +1108,7 @@ async fn responses_content(
                 filename: name,
                 file_data: DataUrl::new(mime, bytes.unwrap_or_default()),
             },
+            ContentPart::Audio { .. } => return Err(RequestError::AudioUnsupported.into()),
         });
     }
     Ok(content)

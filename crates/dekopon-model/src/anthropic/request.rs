@@ -3,7 +3,7 @@ use serde_json::{Error, json, value::RawValue};
 use crate::{
     asset::Prepared,
     body::{Chunk, JsonBody},
-    error::{InferenceError, TransportFailure},
+    error::{InferenceError, RequestError, TransportFailure},
     inference::GenerateRequest,
     model::{ContentPart, DEFAULT_MAX_OUTPUT_TOKENS, MessageContent, ModelMessage, ToolCallId},
     replay::ReplayMessage,
@@ -117,6 +117,7 @@ impl Messages {
             }
             ContentPart::Image { mime, data } => ("image", mime, data),
             ContentPart::File { mime, data, .. } => ("document", mime, data),
+            ContentPart::Audio { .. } => return Err(RequestError::AudioUnsupported.into()),
         };
         match data.prepare().await? {
             Prepared::ReleaseNotice(text) => self
