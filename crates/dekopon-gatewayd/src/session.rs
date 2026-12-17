@@ -3344,6 +3344,11 @@ async fn session_turn(
         documents: remaining_models
             .clone()
             .all(|model| model.accepts_binary_documents()),
+        audio: remaining_models
+            .clone()
+            .fold(asset::AudioFormats::ALL, |heard, model| {
+                heard.intersection(model.audio_formats())
+            }),
     };
     let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
         ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
@@ -3434,7 +3439,8 @@ async fn session_turn(
             None => notice,
         });
     }
-    let as_sent = registered.inventory.is_empty()
+    let as_sent = (registered.inventory.is_empty()
+        || message.conversation.kind == ConversationKind::DirectMessage)
         && window.is_some()
         && runner.journal.is_some()
         && room_message

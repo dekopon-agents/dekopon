@@ -33,6 +33,78 @@ pub enum ContentPart {
         mime: String,
         data: crate::asset::BlobReference,
     },
+    Audio {
+        format: AudioFormat,
+        data: crate::asset::BlobReference,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioFormat {
+    Wav,
+    Mp3,
+    Ogg,
+    Flac,
+    Aac,
+    M4a,
+    Aiff,
+}
+
+impl AudioFormat {
+    pub const ALL: [Self; 7] = [
+        Self::Wav,
+        Self::Mp3,
+        Self::Ogg,
+        Self::Flac,
+        Self::Aac,
+        Self::M4a,
+        Self::Aiff,
+    ];
+
+    #[must_use]
+    pub fn of(mime: &str) -> Option<Self> {
+        let essence = mime.split(';').next().unwrap_or_default().trim();
+        [
+            ("audio/wav", Self::Wav),
+            ("audio/wave", Self::Wav),
+            ("audio/x-wav", Self::Wav),
+            ("audio/vnd.wave", Self::Wav),
+            ("audio/mpeg", Self::Mp3),
+            ("audio/mp3", Self::Mp3),
+            ("audio/ogg", Self::Ogg),
+            ("audio/opus", Self::Ogg),
+            ("audio/flac", Self::Flac),
+            ("audio/x-flac", Self::Flac),
+            ("audio/aac", Self::Aac),
+            ("audio/mp4", Self::M4a),
+            ("audio/m4a", Self::M4a),
+            ("audio/x-m4a", Self::M4a),
+            ("audio/aiff", Self::Aiff),
+            ("audio/x-aiff", Self::Aiff),
+        ]
+        .into_iter()
+        .find_map(|(known, format)| essence.eq_ignore_ascii_case(known).then_some(format))
+    }
+
+    #[must_use]
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+            Self::Ogg => "ogg",
+            Self::Flac => "flac",
+            Self::Aac => "aac",
+            Self::M4a => "m4a",
+            Self::Aiff => "aiff",
+        }
+    }
+}
+
+impl fmt::Display for AudioFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.wire())
+    }
 }
 
 impl fmt::Debug for ContentPart {
@@ -50,6 +122,11 @@ impl fmt::Debug for ContentPart {
                 .field("mime", mime)
                 .field("bytes", &data.len())
                 .finish(),
+            Self::Audio { format, data } => formatter
+                .debug_struct("Audio")
+                .field("format", format)
+                .field("bytes", &data.len())
+                .finish(),
         }
     }
 }
@@ -65,6 +142,9 @@ impl Serialize for ContentPart {
             },
             Self::File { name, mime, data } => {
                 serializer.serialize_str(&format!("[{name} ({mime}), {} bytes]", data.len()))
+            }
+            Self::Audio { format, data } => {
+                serializer.serialize_str(&format!("[{format} audio, {} bytes]", data.len()))
             }
         }
     }
@@ -131,6 +211,23 @@ impl Serialize for DataUrl<'_> {
     }
 }
 
+pub(crate) struct Base64(pub(crate) Vec<u8>);
+
+impl fmt::Debug for Base64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("Base64")
+            .field(&self.0.len())
+            .finish()
+    }
+}
+
+impl Serialize for Base64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(&self.0, &STANDARD))
+    }
+}
+
 pub const DEFAULT_MAX_OUTPUT_TOKENS: NonZeroU32 = NonZeroU32::new(32_768).unwrap();
 
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
@@ -182,7 +279,9 @@ impl ModelMessage {
                             metered.get_or_insert_with(|| parts.clone())[index] =
                                 ContentPart::Text(format!("[{mime}, {} bytes]", data.len()));
                         }
-                        ContentPart::Text(_) | ContentPart::File { .. } => {}
+                        ContentPart::Text(_)
+                        | ContentPart::File { .. }
+                        | ContentPart::Audio { .. } => {}
                     }
                 }
                 match metered {
@@ -208,9 +307,9 @@ impl ModelMessage {
                 let mut prepared = None;
                 for (index, part) in parts.iter().enumerate() {
                     let notice = match part {
-                        ContentPart::Image { data, .. } | ContentPart::File { data, .. } => {
-                            data.prepared_notice()
-                        }
+                        ContentPart::Image { data, .. }
+                        | ContentPart::File { data, .. }
+                        | ContentPart::Audio { data, .. } => data.prepared_notice(),
                         ContentPart::Text(_) => None,
                     };
                     if let Some(notice) = notice {

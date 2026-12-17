@@ -126,6 +126,8 @@ pub enum RequestError {
     EmptyModel,
     #[error("bearer tokens require HTTPS or a loopback HTTP endpoint")]
     InsecureBearer,
+    #[error("this model does not accept audio")]
+    AudioUnsupported,
 }
 
 #[derive(Debug, PartialEq)]
