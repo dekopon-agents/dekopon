@@ -5,10 +5,8 @@ page holds what CI and the code don't tell you.
 
 ## Validation
 
-Start with `git diff --check` and pass `--locked` to Cargo.
-The shell's IFS oracle uses the `dekopon-test-support` Bash 5.2 fixture.
-As root, two permission tests cannot set up their failure
-(`a_secret_file_that_cannot_be_opened_still_names_its_errno` and
+Start with `git diff --check` and pass `--locked` to Cargo. As root, two permission tests cannot set
+up their failure (`a_secret_file_that_cannot_be_opened_still_names_its_errno` and
 `a_rotated_credential_completes_the_turn_when_the_write_fails`); report them as unverified.
 
 ### Documentation gates

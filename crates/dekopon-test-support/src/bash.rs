@@ -2,16 +2,20 @@ use sha2::{Digest as _, Sha256};
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Read as _},
-    os::unix::ffi::OsStrExt as _,
+    io::{self, Read as _, Seek as _},
+    os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 const RELEASE: &str = "bash-5.2.37";
 const SOURCE_URL: &str = "https://deb.debian.org/debian/pool/main/b/bash/bash_5.2.37.orig.tar.xz";
 const SOURCE_SHA256: &str = "370704c9c859f4060b7df19055e43bb9b5fa09d887699cf6ba87885c5485d36a";
+// Every setup command has a deadline, so a stalled build releases the lock other test processes wait on.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+const STEP_LIMIT: Duration = Duration::from_secs(900);
 
 #[must_use]
 pub fn bash_52() -> &'static Path {
@@ -25,15 +29,17 @@ fn select_bash(
     mut bash: Command,
     build: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<PathBuf> {
-    let probe = bash
-        .args([
+    let probe = bounded(
+        bash.args([
             "--noprofile",
             "--norc",
             "-c",
             r#"printf '%s.%s\0%s' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}" "$BASH""#,
         ])
-        .env_remove("BASH_ENV")
-        .output();
+        .env_remove("BASH_ENV"),
+        "probe the Bash on PATH",
+        PROBE_LIMIT,
+    );
     if let Ok(output) = probe
         && output.status.success()
         && let Some(path) = output.stdout.strip_prefix(b"5.2\0")
@@ -146,8 +152,52 @@ fn fixture_io<T>(step: &str, result: io::Result<T>) -> io::Result<T> {
     result.map_err(|error| io::Error::new(error.kind(), format!("could not {step}: {error}")))
 }
 
+fn bounded(command: &mut Command, step: &str, limit: Duration) -> io::Result<Output> {
+    let mut stdout = fixture_io(step, tempfile::tempfile())?;
+    let mut stderr = fixture_io(step, tempfile::tempfile())?;
+    let mut child = fixture_io(
+        step,
+        command
+            .stdin(Stdio::null())
+            .stdout(fixture_io(step, stdout.try_clone())?)
+            .stderr(fixture_io(step, stderr.try_clone())?)
+            .process_group(0)
+            .spawn(),
+    )?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = fixture_io(step, child.try_wait())? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // The step's own children, such as make's compilers, share its process group.
+            let _group = Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{}", child.id())])
+                .status();
+            let _kill = child.kill();
+            let _reap = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("could not {step}: no exit within {}s", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let read = |file: &mut File| -> io::Result<Vec<u8>> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(Output {
+        status,
+        stdout: fixture_io(step, read(&mut stdout))?,
+        stderr: fixture_io(step, read(&mut stderr))?,
+    })
+}
+
 fn run(command: &mut Command, step: &str) -> io::Result<()> {
-    let output = fixture_io(step, command.output())?;
+    let output = bounded(command, step, STEP_LIMIT)?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "could not {step} ({}): {}",
