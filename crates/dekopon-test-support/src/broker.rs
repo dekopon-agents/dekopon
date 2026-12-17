@@ -110,6 +110,15 @@ pub fn next_broker_reply(
     use dekopon_broker_protocol::{
         BrokerRequest, BrokerResponse, CommandRunOutcome, ProtocolVersion, RunOutcome,
     };
+    if matches!(&request.request, BrokerRequest::SpoolOutput { .. }) {
+        return Some((
+            ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
+                "this conversation has no workspace",
+            ),
+            Vec::new(),
+        ));
+    }
     let (response, descriptors) = responses.pop_front()?;
     if !matches!(&request.request, BrokerRequest::Run { .. }) {
         return Some((response, descriptors));

@@ -18,7 +18,7 @@ use dekopon_model::model::{
 };
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
-use dekopon_shell::ScriptOutcome;
+use dekopon_shell::{Kept, ScriptOutcome, WholeOutput};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -82,6 +82,10 @@ pub trait ScriptRuntime {
     }
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome;
+
+    fn keep_output(&self, _whole: &WholeOutput, _call: &str) -> Kept {
+        Kept::Nowhere
+    }
 
     fn capability_calls_used(&self) -> u32;
 
@@ -1551,6 +1555,11 @@ where
                 };
                 check_cancelled(cancellation)?;
                 script_calls = script_calls.saturating_add(1);
+                let mut outcome = outcome;
+                if let Some(whole) = outcome.whole.take() {
+                    let kept = runtime.keep_output(&whole, call.id.as_str());
+                    outcome.output = whole.settle(kept, outcome.output);
+                }
                 let text = format_script_outcome(&outcome);
                 record.exchange(call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
                 messages.push(ModelMessage::tool(call.id.clone(), text));
@@ -2632,6 +2641,7 @@ mod tests {
                 truncated: false,
                 capability_calls,
                 steps: 1,
+                whole: None,
             }
         }
 
@@ -3296,6 +3306,7 @@ mod tests {
                     truncated: false,
                     capability_calls: 1,
                     steps: 1,
+                    whole: None,
                 })
                 .as_str()
             )
@@ -4022,6 +4033,7 @@ mod tests {
                     truncated: false,
                     capability_calls: 0,
                     steps: 1,
+                    whole: None,
                 }
             }
         }
@@ -6788,6 +6800,7 @@ mod tests {
             truncated: false,
             capability_calls: 0,
             steps: 1,
+            whole: None,
         };
 
         assert_eq!(format_script_outcome(&outcome), "[exit code: 127]");
@@ -6819,6 +6832,7 @@ mod tests {
                 truncated: false,
                 capability_calls: 1,
                 steps: 1,
+                whole: None,
             }
         }
     }

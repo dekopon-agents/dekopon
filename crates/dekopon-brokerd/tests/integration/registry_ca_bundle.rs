@@ -30,7 +30,7 @@ fn check_provider_set_refuses_an_unusable_registry_ca_bundle() {
 }
 
 #[path = "../../src/test_tls.rs"]
-mod test_tls;
+pub mod test_tls;
 
 #[test]
 fn materialized_relaxed_check_reports_skipped_stages_as_problems() {
@@ -119,17 +119,25 @@ fn materialized_relaxed_check_reports_skipped_stages_as_problems() {
 }
 
 fn registry_for_relaxed_checks(tls: &test_tls::TestTls) -> (test_tls::TokenApi, String) {
-    use std::fs;
+    let component = std::fs::read(dekopon_test_support::provider_fixture(
+        "cli-probe-provider.wasm",
+    ))
+    .expect("checked cli-probe component");
+    let (manifest, digest) = manifest_response(&component);
+    let size = component.len();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+        .into_bytes();
+    let registry =
+        test_tls::TokenApi::serving(tls, vec![manifest.clone(), head.clone(), manifest, head]);
+    (registry, digest)
+}
 
+pub fn manifest_response(component: &[u8]) -> (Vec<u8>, String) {
     use dekopon_brokerd::{PROVIDER_ARTIFACT_TYPE, PROVIDER_LAYER_MEDIA_TYPE};
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
     use test_tls::response;
 
-    let component = fs::read(dekopon_test_support::provider_fixture(
-        "cli-probe-provider.wasm",
-    ))
-    .expect("checked cli-probe component");
     let sha256 = |bytes: &[u8]| {
         use std::fmt::Write as _;
         let mut digest = String::from("sha256:");
@@ -138,7 +146,7 @@ fn registry_for_relaxed_checks(tls: &test_tls::TestTls) -> (test_tls::TokenApi, 
         }
         digest
     };
-    let digest = sha256(&component);
+    let digest = sha256(component);
     let size = component.len();
     let manifest_type = "application/vnd.oci.image.manifest.v1+json";
     let manifest = json!({
@@ -160,9 +168,5 @@ fn registry_for_relaxed_checks(tls: &test_tls::TestTls) -> (test_tls::TokenApi, 
             1,
         )
         .into_bytes();
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
-        .into_bytes();
-    let registry =
-        test_tls::TokenApi::serving(tls, vec![manifest.clone(), head.clone(), manifest, head]);
-    (registry, digest)
+    (manifest, digest)
 }

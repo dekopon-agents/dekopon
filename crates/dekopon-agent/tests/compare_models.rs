@@ -36,6 +36,7 @@ impl ScriptRuntime for SyntheticRuntime {
             truncated: false,
             capability_calls: 0,
             steps: 0,
+            whole: None,
         }
     }
 }

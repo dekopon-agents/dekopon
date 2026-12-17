@@ -561,7 +561,8 @@ pub(crate) mod tests {
                     | BrokerRequest::CommitGeneration { .. }
                     | BrokerRequest::AbortGeneration { .. }
                     | BrokerRequest::ObserveGeneration
-                    | BrokerRequest::CarryWorkspace { .. } => None,
+                    | BrokerRequest::CarryWorkspace { .. }
+                    | BrokerRequest::SpoolOutput { .. } => None,
                 })
                 .collect()
         }

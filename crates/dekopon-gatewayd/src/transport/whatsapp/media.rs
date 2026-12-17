@@ -17,6 +17,7 @@ pub(super) const MAX_CAPTION_CHARS: usize = 1024;
 const MAX_DOCUMENT_NAME_BYTES: usize = 128;
 const PNG: &str = "image/png";
 const JPEG: &str = "image/jpeg";
+const WEBP: &str = "image/webp";
 const PDF: &str = "application/pdf";
 const HEIC: &str = "image/heic";
 const HEIF: &str = "image/heif";
@@ -72,6 +73,7 @@ pub(super) fn declared_mime(media: &Value) -> &'static str {
     match mime_type(media).as_deref() {
         Some(PNG) => PNG,
         Some(JPEG) => JPEG,
+        Some(WEBP) => WEBP,
         Some(HEIC) => HEIC,
         Some(HEIF) => HEIF,
         Some("audio/ogg") => "audio/ogg",
@@ -86,18 +88,19 @@ pub(super) fn declared_mime(media: &Value) -> &'static str {
     }
 }
 
-fn photo(image: &Value) -> Result<PendingAsset, ReceiveRefusal> {
+fn picture(image: &Value, stem: &str) -> Result<PendingAsset, ReceiveRefusal> {
     let id = declared_media_id(image)?;
     let mime = mime_type(image).ok_or(ReceiveRefusal::UnsupportedMime)?;
     let extension = match mime.as_str() {
         PNG => "png",
         JPEG => "jpg",
+        WEBP => "webp",
         HEIC => "heic",
         HEIF => "heif",
         _ => return Err(ReceiveRefusal::UnsupportedMime),
     };
     Ok(PendingAsset {
-        name: format!("photo.{extension}"),
+        name: format!("{stem}.{extension}"),
         mime: mime.clone(),
         size: None,
         source: Some(AssetSourceRef::WhatsApp {
@@ -108,7 +111,11 @@ fn photo(image: &Value) -> Result<PendingAsset, ReceiveRefusal> {
 }
 
 pub(super) fn inbound_image(image: &Value) -> Admission<'_> {
-    captioned(image, photo(image))
+    captioned(image, picture(image, "photo"))
+}
+
+pub(super) fn inbound_sticker(sticker: &Value) -> Admission<'_> {
+    captioned(sticker, picture(sticker, "sticker"))
 }
 
 pub(super) fn inbound_document(document: &Value) -> Admission<'_> {
@@ -149,14 +156,11 @@ fn captioned(media: &Value, asset: Result<PendingAsset, ReceiveRefusal>) -> Admi
         None => "",
         Some(Value::String(caption)) => caption.as_str(),
         Some(_) => {
-            return Admission {
-                text: "",
-                asset: Err(ReceiveRefusal::InvalidCaption),
-            };
+            return Admission::refused(ReceiveRefusal::InvalidCaption);
         }
     };
     Admission {
-        text,
+        text: Cow::Borrowed(text),
         asset: asset.map(Some),
     }
 }
@@ -205,6 +209,7 @@ fn document_name(filename: Option<&str>, fallback: &str) -> String {
 enum Media {
     Png,
     Jpeg,
+    Webp,
     Heic,
     Document,
     Audio,
@@ -216,6 +221,7 @@ impl Media {
         match mime {
             PNG => Some(Self::Png),
             JPEG => Some(Self::Jpeg),
+            WEBP => Some(Self::Webp),
             HEIC | HEIF => Some(Self::Heic),
             mime if document_format(mime).is_some() => Some(Self::Document),
             other => {
@@ -234,7 +240,9 @@ impl Media {
 
     fn limit(self, max_bytes: u64) -> u64 {
         match self {
-            Self::Png | Self::Jpeg | Self::Heic => max_bytes.min(MAX_IMAGE_BYTES as u64),
+            Self::Png | Self::Jpeg | Self::Webp | Self::Heic => {
+                max_bytes.min(MAX_IMAGE_BYTES as u64)
+            }
             Self::Document => max_bytes,
             Self::Audio | Self::Video => {
                 max_bytes.min(dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
@@ -247,7 +255,7 @@ impl Media {
             return failure("media-size");
         }
         refused(match self {
-            Self::Png | Self::Jpeg | Self::Heic => "image-too-large",
+            Self::Png | Self::Jpeg | Self::Webp | Self::Heic => "image-too-large",
             Self::Document => "document-too-large",
             Self::Audio | Self::Video => "media-too-large",
         });
@@ -270,7 +278,13 @@ impl Media {
                 }
             }
             (
-                Self::Png | Self::Jpeg | Self::Heic | Self::Document | Self::Audio | Self::Video,
+                Self::Png
+                | Self::Jpeg
+                | Self::Webp
+                | Self::Heic
+                | Self::Document
+                | Self::Audio
+                | Self::Video,
                 failure,
             ) => failure.into_service(),
         }
@@ -280,13 +294,13 @@ impl Media {
         match self {
             Self::Audio | Self::Video => Ok(()),
             Self::Document if mime != PDF => Ok(()),
-            Self::Png | Self::Jpeg | Self::Document
+            Self::Png | Self::Jpeg | Self::Webp | Self::Document
                 if crate::asset::signature_mime(bytes) == Some(mime) =>
             {
                 Ok(())
             }
             Self::Heic if has_heic_brand(bytes) => Ok(()),
-            Self::Png | Self::Jpeg | Self::Heic => Err(failure("image-signature")),
+            Self::Png | Self::Jpeg | Self::Webp | Self::Heic => Err(failure("image-signature")),
             Self::Document => {
                 refused("document-signature");
                 Err(TransportError::AssetRefused {
