@@ -115,66 +115,161 @@ pub struct OutputBuffer {
     truncated: bool,
     pending: String,
     pending_truncated: bool,
+    whole: Option<Capture>,
+}
+
+// Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
+#[derive(Debug)]
+struct Capture {
+    over: NonZeroUsize,
     bytes: u64,
-    capture: Capture,
+    newlines: u64,
+    open_line: bool,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    copy: Spill,
 }
 
 // Held in memory until the output passes the spool size, so a short result never opens a file.
 #[derive(Debug)]
-enum Capture {
-    Off,
-    Held {
-        over: NonZeroUsize,
-        held: Vec<u8>,
-    },
-    Spilled(Spill),
-    Lost {
-        over: NonZeroUsize,
-        kind: io::ErrorKind,
-    },
+enum Spill {
+    Held,
+    Spilled(SpoolCopy),
+    Lost(io::ErrorKind),
 }
 
-#[derive(Debug)]
-struct Spill {
-    over: NonZeroUsize,
-    file: File,
-    kept: u64,
+const GAP: &str = "\n...\n";
+
+fn spool_ceiling() -> usize {
+    usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES).unwrap_or(usize::MAX)
 }
 
-impl Spill {
-    fn open(over: NonZeroUsize, held: &[u8]) -> io::Result<Self> {
-        let mut file = tempfile::tempfile()?;
-        file.write_all(held)?;
-        Ok(Self {
+impl Capture {
+    fn new(over: NonZeroUsize) -> Self {
+        Self {
             over,
-            file,
-            kept: held.len() as u64,
-        })
-    }
-
-    fn append(mut self, bytes: &[u8]) -> Capture {
-        let room = dekopon_core::MAX_SPOOLED_OUTPUT_BYTES.saturating_sub(self.kept);
-        let take = bytes.len().min(usize::try_from(room).unwrap_or(usize::MAX));
-        match self.file.write_all(&bytes[..take]) {
-            Ok(()) => {
-                self.kept = self.kept.saturating_add(take as u64);
-                Capture::Spilled(self)
-            }
-            Err(error) => lost(self.over, &error),
+            bytes: 0,
+            newlines: 0,
+            open_line: false,
+            head: Vec::new(),
+            tail: Vec::new(),
+            copy: Spill::Held,
         }
     }
+
+    fn half(&self) -> usize {
+        self.over.get().saturating_sub(GAP.len()) / 2
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let Some(&last) = bytes.last() else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+        self.newlines = self
+            .newlines
+            .saturating_add(bytes.iter().filter(|byte| **byte == b'\n').count() as u64);
+        self.open_line = last != b'\n';
+        let into_head = bytes
+            .len()
+            .min(self.over.get().saturating_sub(self.head.len()));
+        let (first, rest) = bytes.split_at(into_head);
+        self.head.extend_from_slice(first);
+        let keep = self.half().saturating_add(1);
+        if bytes.len() >= keep {
+            self.tail.clear();
+            self.tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+        } else {
+            self.tail.extend_from_slice(bytes);
+            if self.tail.len() > keep.saturating_mul(2) {
+                self.tail.drain(..self.tail.len() - keep);
+            }
+        }
+        self.copy = match std::mem::replace(&mut self.copy, Spill::Held) {
+            Spill::Held if rest.is_empty() => Spill::Held,
+            Spill::Held => match SpoolCopy::open(&self.head) {
+                Ok(copy) => copy.append(rest),
+                Err(error) => lost(&error),
+            },
+            Spill::Spilled(copy) => copy.append(rest),
+            lost @ Spill::Lost(_) => lost,
+        };
+    }
+
+    fn lines(&self) -> u64 {
+        self.newlines.saturating_add(u64::from(self.open_line))
+    }
+
+    // Each end keeps whole lines when one fits, else the bytes nearest that end of the stream.
+    fn preview(&self) -> String {
+        let half = self.half();
+        let window = &self.head[..self.head.len().min(half.saturating_add(1))];
+        let first = match window.iter().rposition(|byte| *byte == b'\n') {
+            Some(end) => &window[..end],
+            None => &window[..window.len().min(half)],
+        };
+        let first = match std::str::from_utf8(first) {
+            Err(error) if error.error_len().is_none() => &first[..error.valid_up_to()],
+            Ok(_) | Err(_) => first,
+        };
+        let tail = self.tail.strip_suffix(b"\n").unwrap_or(&self.tail);
+        let window = &tail[tail.len().saturating_sub(half.saturating_add(1))..];
+        let mut last = match window.iter().position(|byte| *byte == b'\n') {
+            Some(start) => &window[start + 1..],
+            None => &window[window.len().saturating_sub(half)..],
+        };
+        while let Some((byte, rest)) = last.split_first()
+            && byte & 0xC0 == 0x80
+        {
+            last = rest;
+        }
+        format!("{}{GAP}{}", fitted(first, half), fitted(last, half))
+    }
 }
 
-fn lost(over: NonZeroUsize, error: &io::Error) -> Capture {
+fn fitted(bytes: &[u8], budget: usize) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    text.truncate(text.floor_char_boundary(budget));
+    text
+}
+
+fn lost(error: &io::Error) -> Spill {
     dekopon_core::warn_event!(
         event: "shell_output_spool_lost",
         class: error.kind(),
         error: error,
         errno = error.raw_os_error()
     );
-    Capture::Lost {
-        over,
-        kind: error.kind(),
+    Spill::Lost(error.kind())
+}
+
+#[derive(Debug)]
+struct SpoolCopy {
+    file: File,
+    kept: u64,
+}
+
+impl SpoolCopy {
+    fn open(head: &[u8]) -> io::Result<Self> {
+        let mut file = tempfile::tempfile()?;
+        let held = &head[..head.len().min(spool_ceiling())];
+        file.write_all(held)?;
+        Ok(Self {
+            file,
+            kept: held.len() as u64,
+        })
+    }
+
+    fn append(mut self, bytes: &[u8]) -> Spill {
+        let room = dekopon_core::MAX_SPOOLED_OUTPUT_BYTES.saturating_sub(self.kept);
+        let take = bytes.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+        match self.file.write_all(&bytes[..take]) {
+            Ok(()) => {
+                self.kept = self.kept.saturating_add(take as u64);
+                Spill::Spilled(self)
+            }
+            Err(error) => lost(&error),
+        }
     }
 }
 
@@ -192,38 +287,35 @@ impl OutputBuffer {
             truncated: false,
             pending: String::new(),
             pending_truncated: false,
-            bytes: 0,
-            capture: Capture::Off,
+            whole: None,
         }
     }
 
     #[must_use]
     pub(crate) fn spooling(mut self, over: Option<NonZeroUsize>) -> Self {
-        self.capture = over.map_or(Capture::Off, |over| Capture::Held {
-            over,
-            held: Vec::new(),
-        });
+        self.whole = over.map(Capture::new);
         self
     }
 
-    fn capture(&mut self, bytes: &[u8]) {
-        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
-        self.capture = match std::mem::replace(&mut self.capture, Capture::Off) {
-            Capture::Off => Capture::Off,
-            Capture::Held { over, mut held } => {
-                if held.len().saturating_add(bytes.len()) <= over.get() {
-                    held.extend_from_slice(bytes);
-                    Capture::Held { over, held }
-                } else {
-                    match Spill::open(over, &held) {
-                        Ok(spill) => spill.append(bytes),
-                        Err(error) => lost(over, &error),
-                    }
-                }
-            }
-            Capture::Spilled(spill) => spill.append(bytes),
-            lost @ Capture::Lost { .. } => lost,
-        };
+    pub(crate) fn capture(&mut self, bytes: &[u8]) {
+        if let Some(whole) = &mut self.whole {
+            whole.push(bytes);
+        }
+    }
+
+    fn held(&self) -> Option<&[u8]> {
+        match &self.whole {
+            Some(Capture {
+                copy: Spill::Held,
+                head,
+                ..
+            }) => Some(head),
+            Some(Capture {
+                copy: Spill::Spilled(_) | Spill::Lost(_),
+                ..
+            })
+            | None => None,
+        }
     }
 
     fn tail_line_budget(&self) -> usize {
@@ -235,6 +327,10 @@ impl OutputBuffer {
     }
 
     pub(crate) fn remaining_bytes(&self) -> usize {
+        if let Some(whole) = &self.whole {
+            return usize::try_from(whole.bytes)
+                .map_or(0, |bytes| spool_ceiling().saturating_sub(bytes));
+        }
         self.max_bytes
             .saturating_sub(self.head_bytes)
             .saturating_sub(self.pending.len())
@@ -265,6 +361,10 @@ impl OutputBuffer {
 
     pub fn push_fragment(&mut self, fragment: &str) {
         self.capture(fragment.as_bytes());
+        self.show_fragment(fragment);
+    }
+
+    pub(crate) fn show_fragment(&mut self, fragment: &str) {
         for (index, part) in fragment.split('\n').enumerate() {
             if index != 0 {
                 self.flush_pending();
@@ -333,11 +433,14 @@ impl OutputBuffer {
 
     #[must_use]
     pub fn is_truncated(&self) -> bool {
-        self.truncated
+        self.truncated && self.held().is_none()
     }
 
     #[must_use]
     pub fn render(&self) -> String {
+        if let Some(held) = self.held() {
+            return String::from_utf8_lossy(held.strip_suffix(b"\n").unwrap_or(held)).into_owned();
+        }
         let mut lines = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         lines.extend(self.head.iter().cloned());
         if self.truncated {
@@ -357,62 +460,23 @@ impl OutputBuffer {
     }
 
     pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {
-        let (over, copy) = match std::mem::replace(&mut self.capture, Capture::Off) {
-            Capture::Off | Capture::Held { .. } => return None,
-            Capture::Spilled(Spill { over, file, kept }) => (over, Ok(SpoolCopy { file, kept })),
-            Capture::Lost { over, kind } => (over, Err(kind)),
+        let whole = self.whole.take()?;
+        let (bytes, lines, preview) = (whole.bytes, whole.lines(), whole.preview());
+        let copy = match whole.copy {
+            Spill::Held => {
+                self.whole = Some(whole);
+                return None;
+            }
+            Spill::Spilled(copy) => Ok(copy),
+            Spill::Lost(kind) => Err(kind),
         };
         Some(WholeOutput {
             copy,
-            bytes: self.bytes,
-            lines: self.total_lines as u64,
-            preview: self.preview(over),
+            bytes,
+            lines,
+            preview,
         })
     }
-
-    fn preview(&self, over: NonZeroUsize) -> String {
-        const GAP: &str = "...";
-        let half = (over.get().saturating_sub(GAP.len() + 2) / 2).max(1);
-        let lines = self
-            .head
-            .iter()
-            .chain(self.tail.iter())
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let (first, taken) = fit_lines(lines.iter().copied(), half);
-        let (mut last, _) = fit_lines(lines[taken..].iter().rev().copied(), half);
-        last.reverse();
-        first
-            .into_iter()
-            .chain(std::iter::once(GAP.to_owned()))
-            .chain(last)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-fn fit_lines<'a>(lines: impl Iterator<Item = &'a str>, budget: usize) -> (Vec<String>, usize) {
-    let mut kept = Vec::new();
-    let mut used = 0_usize;
-    for line in lines {
-        let cost = line.len().saturating_add(1);
-        if used.saturating_add(cost) > budget {
-            if kept.is_empty() {
-                kept.push(clamp_line(line, budget.saturating_sub(1)));
-            }
-            break;
-        }
-        used = used.saturating_add(cost);
-        kept.push(line.to_owned());
-    }
-    let taken = kept.len();
-    (kept, taken)
-}
-
-#[derive(Debug)]
-struct SpoolCopy {
-    file: File,
-    kept: u64,
 }
 
 #[derive(Debug)]
@@ -762,6 +826,39 @@ mod tests {
 
         assert_eq!(buffer.render(), printed);
         assert!(buffer.take_whole().is_none());
+    }
+
+    #[test]
+    fn output_within_the_spool_size_passes_through_whatever_its_line_count() {
+        let printed = "x\n".repeat(2_048);
+        let mut buffer = spooling();
+        buffer.push_fragment(&printed);
+        buffer.finish();
+
+        assert!(!buffer.is_truncated());
+        assert_eq!(Some(buffer.render().as_str()), printed.strip_suffix('\n'));
+        assert!(buffer.take_whole().is_none());
+    }
+
+    #[test]
+    fn the_preview_keeps_both_ends_of_the_stream_even_inside_one_line() {
+        let preview = |printed: &str| {
+            let mut buffer = spooling();
+            buffer.push_fragment(printed);
+            buffer.finish();
+            let preview = buffer.take_whole().expect("spooled").preview;
+            assert!(preview.len() <= SPOOL_OVER.get(), "{}", preview.len());
+            preview
+        };
+        let mut long_first = format!("START{}\n", "a".repeat(200_000));
+        long_first.extend((0..100).map(|index| format!("line {index}\n")));
+        let shown = preview(&long_first);
+        assert!(shown.starts_with("STARTaaa"), "{shown}");
+        assert!(shown.ends_with("\nline 98\nline 99"), "{shown}");
+
+        let shown = preview(&format!("FIRST{}LAST", "b".repeat(131_000)));
+        assert!(shown.starts_with("FIRSTbbb"), "{shown}");
+        assert!(shown.ends_with("bbbLAST"), "{shown}");
     }
 
     #[test]

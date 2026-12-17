@@ -121,10 +121,10 @@ turns share one. `relaxed` never rotates.
 
 ## Big script results
 
-A big script result replays as its first and last lines and the path of the `spool/` file in the
-conversation's shared workspace that holds it all. No grant writes it, and whatever reads the
-workspace reads it. A full pool drops the broker's own oldest spools, never another file; a restart
-forgets which those are.
+A big script result replays as its first and last lines and the path of a `spool/` file in the
+conversation's shared workspace holding what one `fs cat` can return; read it with
+`fs cat PATH --lines A:B` or `rg -n PATTERN PATH`. No grant writes it; whatever reads the workspace
+reads it. A full pool drops its oldest spools, never another file.
 
 ## Memory never grants authority
 

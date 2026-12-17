@@ -75,9 +75,9 @@ use dekopon_policy::{
 pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
     AttestedConversation, ContinuityPolicy, Failure, GrantContinuity, MemoryContinuity, PoolCarry,
-    PoolIdentity, PoolIsolation, QuotaRefusal, RetentionPolicies, Spooled, StorageEvidence,
-    StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
-    WorkspaceError,
+    PoolIdentity, PoolIsolation, QuotaLimit, QuotaRefusal, RetentionPolicies, Spooled,
+    StorageEvidence, StorageFailureClass, StorageGrantPreparation, StorageGrantRequest,
+    StorageScopeCommitment, WorkspaceError,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -3185,10 +3185,10 @@ impl Broker {
                 attestation.subjects.name(),
                 &attestation.agent,
             );
-            return Err(SpoolError::Refused("attestation refused"));
+            return Err(SpoolError::AttestationRefused);
         }
         let (Some(scope), Actor::Agent { agent }) = (context.chat_scope(), context.actor()) else {
-            return Err(SpoolError::Refused("not an agent's chat scope"));
+            return Err(SpoolError::NotAnAgentChat);
         };
         let Some(host) = self.registry.storage_host() else {
             return Err(SpoolError::Absent);
@@ -6212,21 +6212,38 @@ pub struct OutputSpool {
     pub bytes: u64,
 }
 
+fn quota_text(refusal: &QuotaRefusal) -> String {
+    let QuotaRefusal {
+        limit,
+        used,
+        cap,
+        requested,
+    } = *refusal;
+    let label = limit.label();
+    match limit {
+        QuotaLimit::FreeDisk => format!(
+            "the disk is nearly full: storage.fs.{label} leaves {used} bytes free, floor {cap}, needed {requested} more"
+        ),
+        QuotaLimit::PoolBytes
+        | QuotaLimit::PoolFiles
+        | QuotaLimit::FileBytes
+        | QuotaLimit::TotalBytes => format!(
+            "the workspace is full: storage.fs.{label} used {used} of {cap}, needed {requested} more"
+        ),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SpoolError {
-    #[error("the attestation does not admit this spool: {0}")]
-    Refused(&'static str),
+    #[error("the attestation does not admit this spool")]
+    AttestationRefused,
+    #[error("only an agent's chat conversation has a workspace to spool into")]
+    NotAnAgentChat,
     #[error("this conversation has no workspace")]
     Absent,
     #[error("the spool write did not complete: {}", .0.category())]
     Task(dekopon_core::TaskOutcome),
-    #[error(
-        "the workspace is full: storage.fs.{} used {} of {}, needed {} more",
-        .0.limit.label(),
-        .0.used,
-        .0.cap,
-        .0.requested
-    )]
+    #[error("{}", quota_text(.0))]
     Quota(QuotaRefusal),
     #[error("the spool write failed: {0}")]
     Failed(WorkspaceError),

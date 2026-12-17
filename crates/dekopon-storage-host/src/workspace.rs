@@ -3,7 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
-    io,
+    io::{self, Write as _},
     os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     sync::{
@@ -27,7 +27,7 @@ use crate::{
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
 const SPOOL_DIR: &str = "spool";
-const MAX_SPOOL_RECORDS: usize = 1_024;
+const SPOOL_RECORDS: &str = "spools";
 const SPOOL_COPY_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -622,11 +622,10 @@ pub struct Pool {
 }
 
 // A path alone could name a file an agent wrote over a spool, so eviction also matches the inode,
-// length and mtime the broker wrote.
+// length and mtime the broker wrote. The device is left out because a remount may renumber it.
 #[derive(Debug)]
 struct SpoolRecord {
     path: WsPath,
-    dev: u64,
     ino: u64,
     len: u64,
     mtime: (i64, i64),
@@ -636,7 +635,6 @@ impl SpoolRecord {
     fn of(path: WsPath, meta: &fs::Metadata) -> Self {
         Self {
             path,
-            dev: meta.dev(),
             ino: meta.ino(),
             len: meta.len(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
@@ -645,13 +643,74 @@ impl SpoolRecord {
 
     fn matches(&self, meta: &fs::Metadata) -> bool {
         meta.is_file()
-            && (
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
-                (meta.mtime(), meta.mtime_nsec()),
-            ) == (self.dev, self.ino, self.len, self.mtime)
+            && (meta.ino(), meta.len(), (meta.mtime(), meta.mtime_nsec()))
+                == (self.ino, self.len, self.mtime)
     }
+
+    fn live(&self, tree: &Path) -> bool {
+        match fs::symlink_metadata(tree.join(self.path.encoded())) {
+            Ok(meta) => self.matches(&meta),
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
+    fn line(&self) -> String {
+        let (seconds, nanos) = self.mtime;
+        format!(
+            "{} {} {seconds} {nanos} {}\n",
+            self.ino, self.len, self.path
+        )
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.splitn(5, ' ');
+        let ino = fields.next()?.parse().ok()?;
+        let len = fields.next()?.parse().ok()?;
+        let seconds = fields.next()?.parse().ok()?;
+        let nanos = fields.next()?.parse().ok()?;
+        let path = WsPath::parse(fields.next()?).ok()?;
+        Some(Self {
+            path,
+            ino,
+            len,
+            mtime: (seconds, nanos),
+        })
+    }
+}
+
+// Oldest first, so eviction order survives a restart; records whose file is gone are dropped.
+fn load_spools(dir: &Path, tree: &Path) -> VecDeque<SpoolRecord> {
+    let text = match fs::read_to_string(dir.join(SPOOL_RECORDS)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return VecDeque::new(),
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "storage_fs_spool_records_unread",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            );
+            return VecDeque::new();
+        }
+    };
+    let mut unparsed = 0_u64;
+    let records = text
+        .lines()
+        .filter_map(|line| {
+            let record = SpoolRecord::parse(line);
+            unparsed += u64::from(record.is_none());
+            record
+        })
+        .filter(|record| record.live(tree))
+        .collect();
+    if unparsed > 0 {
+        dekopon_core::warn_event!(
+            event: "storage_fs_spool_records_unparsed",
+            class: "malformed-record",
+            storage.fs.records = unparsed
+        );
+    }
+    records
 }
 
 const fn evictable(error: &WorkspaceError) -> bool {
@@ -687,15 +746,17 @@ impl Pool {
         entries: u64,
     ) -> Self {
         let limits = config.limits_for(identity.agent());
+        let tree = dir.join("tree");
+        let spools = load_spools(&dir, &tree);
         Self {
-            tree: dir.join("tree"),
+            tree,
             stage: dir.join("stage"),
             dir,
             identity,
             ledger: PoolLedger::new(limits, bytes, entries),
             locks: PathLocks::default(),
             shared: Arc::clone(shared),
-            spools: Mutex::new(VecDeque::new()),
+            spools: Mutex::new(spools),
         }
     }
 
@@ -706,7 +767,7 @@ impl Pool {
         len: u64,
     ) -> Result<String, WorkspaceError> {
         let raw = format!("{SPOOL_DIR}/{name}");
-        if name.contains('/') {
+        if name.contains(['/', '\n']) {
             return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
         }
         let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
@@ -734,29 +795,32 @@ impl Pool {
             return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
         }
         let mut spools = self.spools.lock();
-        if spools.len() >= MAX_SPOOL_RECORDS {
-            spools.pop_front();
-        }
+        spools.retain(|record| record.live(&self.tree));
         spools.push_back(SpoolRecord::of(path, &meta));
+        self.persist_spools(&spools);
         Ok(raw)
     }
 
+    // The record lock is held across eviction and the rewrite so the file keeps the queue's order.
     fn evict_spool(&self) -> Result<bool, WorkspaceError> {
-        loop {
-            let Some(record) = self.spools.lock().pop_front() else {
-                return Ok(false);
+        let mut spools = self.spools.lock();
+        let evicted = loop {
+            let Some(record) = spools.pop_front() else {
+                break Ok(false);
             };
             let _guard = self.locks.lock(&[&record.path], &self.shared.lock_stats);
             let host = self.host_path(&record.path);
             let meta = match fs::symlink_metadata(&host) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(WorkspaceError::io(&record.path, &error)),
+                Err(error) => break Err(WorkspaceError::io(&record.path, &error)),
             };
             if !record.matches(&meta) {
                 continue;
             }
-            fs::remove_file(&host).map_err(host_failure(&record.path))?;
+            if let Err(error) = fs::remove_file(&host) {
+                break Err(WorkspaceError::io(&record.path, &error));
+            }
             self.shared.ledger.release_bytes(&self.ledger, meta.len());
             BrokerLedger::release_entry(&self.ledger);
             tracing::info!(
@@ -764,7 +828,32 @@ impl Pool {
                 storage.fs.bytes = meta.len(),
                 "storage.fs.spool.evicted"
             );
-            return Ok(true);
+            break Ok(true);
+        };
+        self.persist_spools(&spools);
+        evicted
+    }
+
+    // A lost rewrite leaves spools on disk as ordinary files that eviction no longer knows.
+    fn persist_spools(&self, spools: &VecDeque<SpoolRecord>) {
+        let path = self.dir.join(SPOOL_RECORDS);
+        let next = self.dir.join("spools.next");
+        let text = spools.iter().map(SpoolRecord::line).collect::<String>();
+        let written = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&next)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .and_then(|()| fs::rename(&next, &path));
+        if let Err(error) = written {
+            dekopon_core::warn_event!(
+                event: "storage_fs_spool_records_unwritten",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            );
         }
     }
 
@@ -1192,7 +1281,7 @@ impl Staging {
                 break Ok(());
             }
             match source.read_at(&mut buffer[..want], offset) {
-                Ok(0) => break Ok(()),
+                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(read) => match self.file.write_all_at(&buffer[..read], offset) {
                     Ok(()) => offset = offset.saturating_add(read as u64),
                     Err(error) => break Err(error),

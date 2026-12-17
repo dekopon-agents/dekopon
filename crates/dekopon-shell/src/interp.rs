@@ -445,8 +445,8 @@ impl Stage<'_> {
 
 #[derive(Debug)]
 enum Diagnostic {
-    Line(String),
-    Fragment(String),
+    Line(Vec<u8>),
+    Fragment(Vec<u8>),
 }
 
 impl Diagnostic {
@@ -454,7 +454,7 @@ impl Diagnostic {
         if result.value.is_null() {
             return None;
         }
-        let text = display(&result.value);
+        let text = display(&result.value).into_bytes();
         Some(if result.suppress_newline {
             Self::Fragment(text)
         } else {
@@ -465,117 +465,124 @@ impl Diagnostic {
     fn followed_by(self, next: Self) -> Self {
         let mut text = match self {
             Self::Line(mut text) => {
-                text.push('\n');
+                text.push(b'\n');
                 text
             }
             Self::Fragment(text) => text,
         };
         match next {
             Self::Line(next) => {
-                text.push_str(&next);
+                text.extend_from_slice(&next);
                 Self::Line(text)
             }
             Self::Fragment(next) => {
-                text.push_str(&next);
+                text.extend_from_slice(&next);
                 Self::Fragment(text)
             }
         }
     }
 
     fn into_result(self) -> CommandResult {
+        let text = |bytes: Vec<u8>| {
+            Value::String(
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+            )
+        };
         match self {
-            Self::Line(text) => CommandResult::value(Value::String(text)),
-            Self::Fragment(text) => CommandResult::value(Value::String(text)).without_newline(),
+            Self::Line(bytes) => CommandResult::value(text(bytes)),
+            Self::Fragment(bytes) => CommandResult::value(text(bytes)).without_newline(),
         }
     }
 }
 
 #[derive(Debug)]
 struct StderrCapture {
-    lines: Vec<Diagnostic>,
-    pending: String,
-    bytes: usize,
-    max_lines: usize,
-    max_bytes: usize,
+    held: Vec<u8>,
+    lines: usize,
+    hold: Hold,
     truncated: bool,
 }
 
+// A spooling script holds diagnostics up to the spool ceiling, charged to the value budget, so the
+// whole copy is not cut before the output sees it.
+#[derive(Debug)]
+enum Hold {
+    Shown { max_lines: usize, max_bytes: usize },
+    Spooled(dekopon_process::RetainedBytes),
+}
+
 impl StderrCapture {
-    fn new(limits: &Limits) -> Self {
-        Self {
-            lines: Vec::new(),
-            pending: String::new(),
-            bytes: 0,
+    fn new(limits: &Limits, budget: &Budget) -> Self {
+        let shown = Hold::Shown {
             max_lines: limits.max_output_lines,
             max_bytes: limits.max_output_bytes,
+        };
+        let hold = match limits.spool_over_bytes {
+            Some(_) => budget.charge_value_bytes(0).map_or(shown, Hold::Spooled),
+            None => shown,
+        };
+        Self {
+            held: Vec::new(),
+            lines: 0,
+            hold,
             truncated: false,
         }
     }
 
     fn push(&mut self, line: &str) {
-        self.push_fragment(line);
-        self.push_fragment("\n");
-    }
-
-    fn push_fragment(&mut self, text: &str) {
-        for part in text.split_inclusive('\n') {
-            if self.lines.len() >= self.max_lines {
-                self.truncated = true;
-                return;
-            }
-            let line = part.strip_suffix('\n').unwrap_or(part);
-            let room = self.max_bytes.saturating_sub(self.bytes);
-            let mut end = line.len().min(room);
-            while !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.pending.push_str(&line[..end]);
-            self.bytes += end;
-            self.truncated |= end < line.len();
-            if part.ends_with('\n') {
-                self.lines
-                    .push(Diagnostic::Line(std::mem::take(&mut self.pending)));
-            }
-        }
-    }
-
-    fn flush_pending(&mut self) {
-        if !self.pending.is_empty() {
-            self.lines
-                .push(Diagnostic::Line(std::mem::take(&mut self.pending)));
-        }
+        self.push_bytes(line.as_bytes());
+        self.push_bytes(b"\n");
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        let room = self.max_bytes.saturating_sub(self.bytes);
-        if bytes.is_empty() {
-            return;
-        }
-        if room == 0 || self.lines.len() >= self.max_lines {
-            self.truncated = true;
-            return;
-        }
-        let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(room)]);
-        let mut end = prefix.len().min(room);
-        while !prefix.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.push_fragment(&prefix[..end]);
-        if bytes.len() > room || end < prefix.len() {
-            self.truncated = true;
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if self.truncated {
+                return;
+            }
+            let room = match &self.hold {
+                Hold::Shown { max_lines, .. } if self.lines >= *max_lines => 0,
+                Hold::Shown { max_bytes, .. } => max_bytes.saturating_sub(self.held.len()),
+                Hold::Spooled(_) => usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(self.held.len()),
+            };
+            let mut take = part.len().min(room);
+            while take > 0 && take < part.len() && part[take] & 0xC0 == 0x80 {
+                take -= 1;
+            }
+            if let Hold::Spooled(charge) = &mut self.hold
+                && let Err(limit) = charge.grow(take as u64)
+            {
+                tracing::debug!(event = "shell_diagnostics_unheld", error = ?limit);
+                take = 0;
+            }
+            self.held.extend_from_slice(&part[..take]);
+            if take < part.len() {
+                self.truncated = true;
+                return;
+            }
+            self.lines += usize::from(part.ends_with(b"\n"));
         }
     }
 
     fn finish(mut self) -> Vec<Diagnostic> {
         if self.truncated {
-            self.flush_pending();
-            self.lines.push(Diagnostic::Line(
-                "... redirected diagnostics truncated ...".to_owned(),
-            ));
-        } else if !self.pending.is_empty() {
-            self.lines.push(Diagnostic::Fragment(self.pending));
+            if !self.held.is_empty() && !self.held.ends_with(b"\n") {
+                self.held.push(b'\n');
+            }
+            self.held
+                .extend_from_slice(b"... redirected diagnostics truncated ...");
+            return vec![Diagnostic::Line(self.held)];
         }
-        self.lines
+        if self.held.ends_with(b"\n") {
+            self.held.pop();
+            return vec![Diagnostic::Line(self.held)];
+        }
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        vec![Diagnostic::Fragment(self.held)]
     }
 }
 
@@ -954,9 +961,12 @@ impl<'a> Evaluator<'a> {
 
     fn write_diagnostic(&mut self, diagnostic: Diagnostic) {
         match diagnostic {
-            Diagnostic::Line(text) => self.write_line(&text),
+            Diagnostic::Line(mut text) => {
+                text.push(b'\n');
+                push_diagnostic_bytes(&text, &mut self.stderr_capture, &mut self.output);
+            }
             Diagnostic::Fragment(text) => {
-                push_diagnostic_fragment(&text, &mut self.stderr_capture, &mut self.output)
+                push_diagnostic_bytes(&text, &mut self.stderr_capture, &mut self.output)
             }
         }
     }
@@ -1798,7 +1808,8 @@ impl<'a> Evaluator<'a> {
                 ));
             }
             if !producers.is_empty() {
-                self.stderr_capture.push(StderrCapture::new(&self.limits));
+                self.stderr_capture
+                    .push(StderrCapture::new(&self.limits, &self.budget));
             }
             let last_trace = telemetry::StageTrace::enter(
                 pipeline_id,
@@ -2074,7 +2085,7 @@ impl<'a> Evaluator<'a> {
             reader_gone: false,
             stdout_redirected: false,
             shared_charges: Vec::new(),
-            stderr_capture: vec![StderrCapture::new(&self.limits)],
+            stderr_capture: vec![StderrCapture::new(&self.limits, &self.budget)],
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
@@ -2209,7 +2220,8 @@ impl<'a> Evaluator<'a> {
 
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
-            self.stderr_capture.push(StderrCapture::new(&self.limits));
+            self.stderr_capture
+                .push(StderrCapture::new(&self.limits, &self.budget));
         }
         let piped = match input {
             StageInput::Piped(reader) => {
@@ -2393,7 +2405,8 @@ impl<'a> Evaluator<'a> {
 
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
-            self.stderr_capture.push(StderrCapture::new(&self.limits));
+            self.stderr_capture
+                .push(StderrCapture::new(&self.limits, &self.budget));
         }
         let stage_stdout = match stdout {
             Sink::Value => None,
@@ -3092,7 +3105,7 @@ impl<'a> Evaluator<'a> {
 
         // Resolve and open redirects once, at command start. Only the late diagnostics
         // arrive here, after the producers have joined and the broker has replied.
-        let mut capture = StderrCapture::new(&self.limits);
+        let mut capture = StderrCapture::new(&self.limits, &self.budget);
         if !upstream {
             capture.push(&format!(
                 "{capability}: write discarded: an earlier stage of the pipeline failed"
@@ -5309,15 +5322,8 @@ fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &
     }
 }
 
-fn push_diagnostic_fragment(text: &str, captures: &mut [StderrCapture], output: &mut OutputBuffer) {
-    if let Some(capture) = captures.last_mut() {
-        capture.push_fragment(text);
-    } else {
-        output.push_fragment(text);
-    }
-}
-
 fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
+    output.capture(bytes);
     let mut offset = 0;
     while offset < bytes.len() {
         let end = bytes.len().min(offset + 4096);
@@ -5327,7 +5333,7 @@ fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
         } else {
             complete
         };
-        output.push_fragment(&String::from_utf8_lossy(&bytes[offset..offset + length]));
+        output.show_fragment(&String::from_utf8_lossy(&bytes[offset..offset + length]));
         offset += length;
     }
 }

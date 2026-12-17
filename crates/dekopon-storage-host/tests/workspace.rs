@@ -1213,3 +1213,58 @@ fn a_file_an_agent_wrote_over_a_spool_is_not_evicted() {
     );
     assert_eq!(pool.stat("spool/0002-call_b.txt").unwrap(), None);
 }
+
+fn spool_names(pool: &Pool) -> Vec<String> {
+    pool.list("spool", None, MAX_LIST_ENTRIES)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
+}
+
+#[test]
+fn a_restarted_broker_still_evicts_its_oldest_spool_first() {
+    let fixture = Fixture::new();
+    let config = || small(10 * MIB, 40 * 1024, 40 * 1024, 100);
+    let host = fixture.open(config());
+    spool(&host, "0001-call_a.txt", &text(20 * 1024, 2)).unwrap();
+    spool(&host, "0002-call_b.txt", &text(20 * 1024, 3)).unwrap();
+    drop(host);
+
+    let host = fixture.open(config());
+    spool(&host, "0003-call_c.txt", &text(20 * 1024, 4)).unwrap();
+
+    assert_eq!(
+        spool_names(&pool_of(&host)),
+        ["0002-call_b.txt", "0003-call_c.txt"]
+    );
+}
+
+#[test]
+fn eviction_order_holds_past_a_thousand_spools() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(10 * MIB, MIB, MIB, 1_026));
+    for index in 1..=1_026 {
+        spool(&host, &format!("{index:04}.txt"), b"x").unwrap();
+    }
+
+    let pool = pool_of(&host);
+    assert_eq!(pool.stat("spool/0001.txt").unwrap(), None);
+    assert!(pool.stat("spool/0002.txt").unwrap().is_some());
+    assert!(pool.stat("spool/1026.txt").unwrap().is_some());
+}
+
+#[test]
+fn a_source_shorter_than_its_claim_publishes_nothing() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let identity = pool_of(&host).identity().clone();
+
+    let error = host
+        .spool_output(&identity, "0001-call_a.txt", &spool_source(b"abc"), 20_000)
+        .unwrap_err();
+
+    assert_eq!(error.failure, Failure::Io);
+    assert_eq!(pool_of(&host).stat("spool/0001-call_a.txt").unwrap(), None);
+}

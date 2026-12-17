@@ -1018,7 +1018,9 @@ async fn handle(
                 Ok(path) => ResponseEnvelope::spooled(path),
                 Err(error) => {
                     let code = match error {
-                        SpoolError::Refused(_) => ERROR_UNAUTHENTICATED,
+                        SpoolError::AttestationRefused | SpoolError::NotAnAgentChat => {
+                            ERROR_UNAUTHENTICATED
+                        }
                         SpoolError::Absent => ERROR_STORAGE_ABSENT,
                         SpoolError::Quota(_) => ERROR_STORAGE_QUOTA,
                         SpoolError::Task(_) | SpoolError::Failed(_) => ERROR_STORAGE_IO,

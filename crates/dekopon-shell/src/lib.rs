@@ -1563,6 +1563,60 @@ mod tests {
         assert!(child.whole.is_none());
     }
 
+    fn spooling_run(script: &str) -> crate::ScriptOutcome {
+        let invoker = ChildInputInvoker {
+            seen: Mutex::new(Vec::new()),
+            read: false,
+        };
+        let limits = Limits {
+            spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
+            ..Limits::default()
+        };
+        Interpreter::new(limits, crate::test_threads()).run(script, &invoker)
+    }
+
+    fn spooled_bytes(outcome: &crate::ScriptOutcome) -> Vec<u8> {
+        use std::os::unix::fs::FileExt as _;
+        let (file, len) = outcome
+            .whole
+            .as_ref()
+            .and_then(crate::WholeOutput::copy)
+            .expect("a spooled copy");
+        let mut bytes = vec![0; usize::try_from(len).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn diagnostics_redirected_around_a_pipe_are_copied_whole() {
+        let lines = "i=0; while [ $i -lt 3000 ]; do echo $((1000000000 + i)); i=$((i+1)); done";
+        let printed = (0..3000)
+            .map(|index| format!("{}\n", 1_000_000_000 + index))
+            .collect::<String>();
+        for script in [format!("{lines} | cat >&2"), format!("{lines} >&2 | cat")] {
+            let outcome = spooling_run(&script);
+            assert!(spooled_bytes(&outcome) == printed.as_bytes(), "{script}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_copied_and_counted_as_written() {
+        let outcome = spooling_run(
+            "x=////; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do x=$x$x; done; printf %s \"$x\" | base64 -d",
+        );
+        assert_eq!(spooled_bytes(&outcome), vec![0xff; 24_576]);
+        let text = outcome.whole.expect("spooled").settle(
+            crate::Kept::Spooled {
+                path: "spool/a.txt".to_owned(),
+            },
+            outcome.output,
+        );
+        assert!(
+            text.contains("[incomplete: 24,576 bytes, 1 lines; "),
+            "{text}"
+        );
+    }
+
     struct PanickingInputInvoker {
         stop: dekopon_process::CancelSignal,
     }
