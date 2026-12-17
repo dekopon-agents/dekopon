@@ -1104,7 +1104,7 @@ impl Gateway {
                         "collection-full" => "Still sorting through other messages. Try again in a moment.",
                         "incompatible-group" => "I'm still collecting another batch of files. Send this batch again on its own.",
                         "deadline-overflow" => "I can't take that right now: a setting on my side is broken. Not your fault.",
-                        "unsupported-message" => "Please resend as text, a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file, or a PNG, JPEG, HEIC or HEIF image.",
+                        "unsupported-message" => "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file.",
                         _ => "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece.",
                     };
                     session::answer_outside_session(&driver, &message, reply).await;

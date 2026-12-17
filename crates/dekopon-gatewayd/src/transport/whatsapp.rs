@@ -6,6 +6,7 @@ mod tests_redelivery;
 
 use parking_lot::Mutex;
 use std::{
+    borrow::Cow,
     collections::{HashSet, VecDeque},
     io,
     sync::Arc,
@@ -415,6 +416,8 @@ enum ReceiveRefusal {
     UnsupportedMime,
     InvalidMediaId,
     InvalidCaption,
+    InvalidLocation,
+    InvalidContacts,
 }
 
 impl ReceiveRefusal {
@@ -427,13 +430,86 @@ impl ReceiveRefusal {
             Self::UnsupportedMime => "unsupported-mime",
             Self::InvalidMediaId => "invalid-media-id",
             Self::InvalidCaption => "invalid-caption",
+            Self::InvalidLocation => "invalid-location",
+            Self::InvalidContacts => "invalid-contacts",
         }
     }
 }
 
 struct Admission<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     asset: Result<Option<PendingAsset>, ReceiveRefusal>,
+}
+
+impl Admission<'_> {
+    fn described(text: Result<String, ReceiveRefusal>) -> Self {
+        match text {
+            Ok(text) => Self {
+                text: Cow::Owned(text),
+                asset: Ok(None),
+            },
+            Err(refusal) => Self::refused(refusal),
+        }
+    }
+
+    fn refused(refusal: ReceiveRefusal) -> Self {
+        Self {
+            text: Cow::Borrowed(""),
+            asset: Err(refusal),
+        }
+    }
+}
+
+fn filled<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn location_text(location: &Value) -> Result<String, ReceiveRefusal> {
+    let coordinate = |field| {
+        location
+            .get(field)
+            .and_then(Value::as_number)
+            .ok_or(ReceiveRefusal::InvalidLocation)
+    };
+    let mut text = format!(
+        "Shared location: latitude {}, longitude {}",
+        coordinate("latitude")?,
+        coordinate("longitude")?
+    );
+    for (label, field) in [("Name", "name"), ("Address", "address")] {
+        if let Some(value) = filled(location, field) {
+            text.push_str(&format!("\n{label}: {value}"));
+        }
+    }
+    Ok(text)
+}
+
+fn contacts_text(contacts: &Value) -> Result<String, ReceiveRefusal> {
+    let contacts = contacts
+        .as_array()
+        .filter(|contacts| !contacts.is_empty())
+        .ok_or(ReceiveRefusal::InvalidContacts)?;
+    let lines: Vec<String> = contacts
+        .iter()
+        .map(|contact| {
+            let name = filled(&contact["name"], "formatted_name").unwrap_or("no name");
+            let phones: Vec<&str> = contact["phones"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|phone| filled(phone, "phone"))
+                .collect();
+            if phones.is_empty() {
+                format!("Shared contact: {name} (no phone number)")
+            } else {
+                format!("Shared contact: {name} (phone: {})", phones.join(", "))
+            }
+        })
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str, Admission<'_>)> {
@@ -447,7 +523,7 @@ fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str,
                 "text",
                 UNKNOWN,
                 Admission {
-                    text,
+                    text: Cow::Borrowed(text),
                     asset: Ok(None),
                 },
             )
@@ -484,14 +560,29 @@ fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str,
                 media::inbound_video(video),
             )
         }
+        "sticker" => {
+            let sticker = &message["sticker"];
+            (
+                "sticker",
+                media::declared_mime(sticker),
+                media::inbound_sticker(sticker),
+            )
+        }
+        "location" => (
+            "location",
+            UNKNOWN,
+            Admission::described(location_text(&message["location"])),
+        ),
+        "contacts" => (
+            "contacts",
+            UNKNOWN,
+            Admission::described(contacts_text(&message["contacts"])),
+        ),
         "reaction" | "system" => return None,
         _ => (
             UNKNOWN,
             UNKNOWN,
-            Admission {
-                text: "",
-                asset: Err(ReceiveRefusal::Message(InputRefusal::Unsupported)),
-            },
+            Admission::refused(ReceiveRefusal::Message(InputRefusal::Unsupported)),
         ),
     };
     Some(content)
@@ -613,7 +704,7 @@ fn parse_delivery(
                     subject,
                     conversation,
                     message_id: MessageId::Native(id.to_owned()),
-                    text: bound_inbound(admission.text),
+                    text: bound_inbound(&admission.text),
                     assets,
                     addressed: None,
                     thread_continuation: None,
