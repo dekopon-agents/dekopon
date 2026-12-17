@@ -3434,11 +3434,13 @@ async fn session_turn(
             None => notice,
         });
     }
-    let as_sent = window.is_some()
+    let as_sent = (registered.inventory.is_empty()
+        || message.conversation.kind == ConversationKind::DirectMessage)
+        && window.is_some()
         && runner.journal.is_some()
-        && room_message.as_ref().is_none_or(|(_, authored)| {
-            registered.inventory.is_empty() && message.text == *authored
-        });
+        && room_message
+            .as_ref()
+            .is_none_or(|(_, authored)| message.text == *authored);
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,

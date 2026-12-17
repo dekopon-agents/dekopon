@@ -2262,12 +2262,23 @@ enum Between {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_follow_up_to_a_file_starts_with_the_file_turns_request() {
-    for between in [Between::Nothing, Between::Restart, Between::IdleEviction] {
+async fn only_a_direct_message_follow_up_to_a_file_starts_with_the_file_turns_request() {
+    let cases = [ConversationKind::DirectMessage, ConversationKind::Channel]
+        .into_iter()
+        .flat_map(|kind| {
+            [Between::Nothing, Between::Restart, Between::IdleEviction]
+                .map(|between| (kind, between))
+        });
+    for (kind, between) in cases {
+        let at = |text: &str| {
+            let mut inbound = message(text);
+            inbound.conversation.kind = kind;
+            inbound
+        };
         let directory = temporary();
         let journal = temporary();
-        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
-        let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 4));
+        let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
         let idle_timeout = match between {
             Between::Nothing | Between::Restart => window().idle_timeout,
             Between::IdleEviction => Duration::from_millis(1),
@@ -2282,9 +2293,9 @@ async fn a_follow_up_to_a_file_starts_with_the_file_turns_request() {
         let driver = Arc::new(RecordingDriver::default());
         let mut runner =
             journaled_runner(broker.clone(), automatic_router(&server), journal.path());
-        let mut file = message("what is this?");
+        let mut file = at("what is this?");
         file.assets = vec![pending("shot.png", "image/png", 10)];
-        for inbound in [message("SEED"), file, message("and now?")] {
+        for inbound in [at("SEED"), file, at("and now?"), at("and later?")] {
             match between {
                 Between::Nothing => {}
                 Between::Restart => {
@@ -2302,20 +2313,34 @@ async fn a_follow_up_to_a_file_starts_with_the_file_turns_request() {
             .await;
         }
         let requests = wire_requests(server);
-        assert_eq!(requests.len(), 3, "{between:?}");
+        assert_eq!(requests.len(), 4, "{kind:?} {between:?}");
         let newest = |turn: usize| requests[turn].messages.last().unwrap().get().to_owned();
         let (with_file, follow_up) = (newest(1), newest(2));
         assert!(
             with_file.contains("shot.png") && with_file.contains("attached to this message"),
-            "{between:?}: {with_file}"
+            "{kind:?} {between:?}: {with_file}"
         );
         assert!(
             follow_up.contains("files in this conversation")
                 && follow_up.contains("shot.png")
                 && !follow_up.contains("attached to this message"),
-            "{between:?}: {follow_up}"
+            "{kind:?} {between:?}: {follow_up}"
         );
-        assert_each_turn_starts_with_the_last(&requests[1..]);
+        match kind {
+            ConversationKind::DirectMessage => {
+                assert_each_turn_starts_with_the_last(&requests[1..])
+            }
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Thread
+            | ConversationKind::Channel => {
+                let replayed = requests[2].messages[requests[1].messages.len() - 1].get();
+                assert_ne!(replayed, with_file, "{between:?}");
+                assert!(
+                    replayed.contains("what is this?"),
+                    "{between:?}: {replayed}"
+                );
+            }
+        }
     }
 }
 
