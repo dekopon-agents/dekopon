@@ -3439,7 +3439,8 @@ async fn session_turn(
             None => notice,
         });
     }
-    let as_sent = registered.inventory.is_empty()
+    let as_sent = (registered.inventory.is_empty()
+        || message.conversation.kind == ConversationKind::DirectMessage)
         && window.is_some()
         && runner.journal.is_some()
         && room_message
