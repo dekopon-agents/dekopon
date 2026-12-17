@@ -15,6 +15,11 @@ async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the
         "/api/files.completeUploadExternal" => {
             json!({"ok": true, "files": [{"id": "f-generated"}]})
         }
+        "/api/files.info?file=f-generated" => {
+            json!({"ok": true, "file": {"shares": {"private": {
+                "d0123abc": [{"ts": "1712345678.000101", "thread_ts": "1712345678.000100"}]
+            }}}})
+        }
         other => panic!("unexpected Slack image call: {other}"),
     });
     *base.lock() = api.base.clone();
@@ -35,7 +40,11 @@ async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the
         .expect("the file share is accepted");
 
     let calls = api.calls();
-    assert_eq!(calls.len(), 5, "two uploads, then one share");
+    assert_eq!(
+        calls.len(),
+        6,
+        "two uploads, then one share and the lookup of its ts"
+    );
     assert!(calls[0].1.contains("filename=asset-1.png"));
     assert!(calls[0].1.contains("length=20"));
     assert!(calls[1].1.contains("kitty pixels"));
@@ -54,7 +63,7 @@ async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the
         ])
     );
     let headers = api.headers();
-    assert_eq!(headers.len(), 5);
+    assert_eq!(headers.len(), 6);
     for upload in [&headers[1], &headers[3]] {
         assert!(
             !upload.to_ascii_lowercase().contains("authorization:"),

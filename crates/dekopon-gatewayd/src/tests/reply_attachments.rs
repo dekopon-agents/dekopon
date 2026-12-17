@@ -46,6 +46,13 @@ fn slack_inbound() -> InboundMessage {
     inbound
 }
 
+const SHARE_TS: &str = "1712345678.000200";
+
+fn permalink(path: &str) -> String {
+    let query = path.split_once('?').expect("a permalink lookup").1;
+    format!("https://example.slack.com/archives?{query}")
+}
+
 struct SlackStandIn {
     mock: HttpMock,
 }
@@ -62,7 +69,22 @@ impl SlackStandIn {
         let base = Arc::new(Mutex::new(String::new()));
         let response_base = Arc::clone(&base);
         let described = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let looked_up = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mock = spawn_http_mock(move |path, body| match path {
+            path if path.starts_with("/api/files.info") => {
+                // Slack lists a share only after it has confirmed the upload.
+                let shares = if looked_up.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    json!({})
+                } else {
+                    json!({"private": {"d0123abc": [{
+                        "ts": SHARE_TS, "thread_ts": "1712345678.000100"
+                    }]}})
+                };
+                json!({"ok": true, "file": {"shares": shares}})
+            }
+            path if path.starts_with("/api/chat.getPermalink") => {
+                json!({"ok": true, "permalink": permalink(path)})
+            }
             "/api/files.getUploadURLExternal" => {
                 let index = described.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if Some(index) == refused_upload {
@@ -498,9 +520,9 @@ fn post_listing() -> ResponseEnvelope {
     ResponseEnvelope::capabilities(
         vec![
             capability("cli-probe.upper"),
-            capability("gateway-actions.post"),
+            capability("chat.slack.message.post"),
         ],
-        vec!["probe".into(), "chat-progress".into()],
+        vec!["probe".into(), "chat".into()],
         BTreeMap::new(),
     )
 }
@@ -508,7 +530,7 @@ fn post_listing() -> ResponseEnvelope {
 fn post_proposal(text: &str) -> ResponseEnvelope {
     ResponseEnvelope::command_run(
         serde_json::from_value(json!({
-            "outcome": "proposed", "capability": "gateway-actions.post", "input": {"text": text}
+            "outcome": "proposed", "capability": "chat.slack.message.post", "input": {"text": text}
         }))
         .unwrap(),
     )
@@ -521,7 +543,7 @@ async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message(
         let mut responses = vec![post_listing()];
         let mut script = String::new();
         for text in ["one", "two", "three", "four"] {
-            script.push_str(&format!("chat-progress --post {text}\n"));
+            script.push_str(&format!("chat slack message post {text}\n"));
             responses.push(post_proposal(text));
             responses.push(ResponseEnvelope::invocation(
                 record_success(),
@@ -622,7 +644,7 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
         } else {
             ResponseEnvelope::capabilities(
                 vec![capability("gateway-actions.progress")],
-                vec!["chat-progress".into()],
+                vec!["chat".into(), "chat-progress".into()],
                 BTreeMap::new(),
             )
         };
@@ -636,7 +658,10 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
             ));
         }
         let (broker, mut requests) = stub_broker(directory.path(), responses).await;
-        let model = ModelScript::new([script_call("chat-progress --post private"), answer("done")]);
+        let model = ModelScript::new([
+            script_call("chat slack message post private"),
+            answer("done"),
+        ]);
         let service = SlackStandIn::start(None);
         run_session(
             runner(broker, Arc::clone(&model), 4),
@@ -650,7 +675,7 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
             model
                 .prompt(0)
                 .iter()
-                .any(|(_, text)| text.contains("chat-progress --post")),
+                .any(|(_, text)| text.contains("chat slack message post")),
             listed
         );
         let posts = service.calls_to("/api/chat.postMessage");
@@ -677,7 +702,7 @@ async fn an_unclear_slack_post_is_reported_once_and_never_replayed_as_delivered(
     )
     .await;
     let model = ModelScript::new([
-        script_call("chat-progress --post unconfirmed"),
+        script_call("chat slack message post unconfirmed"),
         answer("done"),
         answer("next"),
     ]);
@@ -732,7 +757,7 @@ async fn slack_confirms_each_batch_before_the_next_starts_and_stop_keeps_the_fir
             replies.push(plain_response(post_proposal(caption)));
             replies.push(queued_response_of(vec![]));
             script.push_str(&format!(
-                "probe upper --text send\nchat-progress --post {caption}"
+                "probe upper --text send\nchat slack message post {caption}"
             ));
             turns.push(script_call(&script));
         }
@@ -758,12 +783,25 @@ async fn slack_confirms_each_batch_before_the_next_starts_and_stop_keeps_the_fir
         assert_eq!(shares[0]["files"].as_array().unwrap().len() as u64, size);
         assert_eq!(shares[0]["channel_id"], "d0123abc");
         assert_eq!(shares[0]["thread_ts"], "1712345678.000100");
+        let confirmed = model
+            .prompt(1)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "tool").then_some(text))
+            .collect::<String>();
         assert!(
-            model
-                .prompt(1)
-                .iter()
-                .any(|(role, text)| role == "tool" && text.contains("Slack confirmed the post"))
+            confirmed.contains("Slack confirmed the post"),
+            "{confirmed}"
         );
+        let named = receipts(&confirmed);
+        let [receipt] = named.as_slice() else {
+            panic!("one share is one message: {confirmed}")
+        };
+        assert_eq!(receipt["ts"], SHARE_TS);
+        assert_eq!(
+            receipt["permalink"],
+            permalink(&format!("?channel=d0123abc&message_ts={SHARE_TS}"))
+        );
+        assert!(service.calls_to("/api/chat.postMessage").is_empty());
         if stop {
             assert_eq!(
                 runner
@@ -873,7 +911,7 @@ async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer
         let (broker, _) = stub_broker_assets(directory.path(), replies).await;
         let model = ModelScript::new([
             script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
-            script_call("probe upper --text send; chat-progress --post"),
+            script_call("probe upper --text send; chat slack message post"),
             answer("done"),
         ]);
         run_session(
@@ -933,4 +971,430 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
     for (name, driver, limit) in cases {
         assert_eq!(driver.attachments_per_reply(), limit, "{name}");
     }
+}
+
+fn receipts(tool: &str) -> Vec<Value> {
+    tool.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(Value::is_object)
+        .collect()
+}
+
+const MESSAGE_CAPABILITIES: [&str; 4] = [
+    "chat.slack.message.post",
+    "chat.slack.message.edit",
+    "chat.slack.message.delete",
+    "chat.slack.message.permalink",
+];
+
+fn message_proposal(verb: &str, input: &Value) -> ResponseEnvelope {
+    ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed",
+            "capability": format!("chat.slack.message.{verb}"),
+            "input": input
+        }))
+        .unwrap(),
+    )
+}
+
+async fn act(
+    driver: &Arc<dyn ChatDriver>,
+    inbound: InboundMessage,
+    calls: &[(&str, Value)],
+    outcome: InvocationOutcome,
+) -> String {
+    let directory = temporary();
+    let mut responses = vec![ResponseEnvelope::capabilities(
+        MESSAGE_CAPABILITIES.map(capability).to_vec(),
+        vec!["chat".into()],
+        BTreeMap::new(),
+    )];
+    let mut script = String::new();
+    for (verb, input) in calls {
+        script.push_str(&format!("chat slack message {verb}\n"));
+        responses.push(message_proposal(verb, input));
+        responses.push(ResponseEnvelope::invocation(
+            record_result(outcome, None),
+            vec![],
+            vec![],
+            vec![],
+        ));
+    }
+    let (broker, _) = stub_broker(directory.path(), responses).await;
+    let model = ModelScript::new([script_call(&script), answer("done")]);
+    run_session(
+        runner(broker, Arc::clone(&model), 8),
+        route(model_config()),
+        inbound,
+        Arc::clone(driver),
+    )
+    .await;
+    tool_message(&model, 1)
+}
+
+fn threaded(thread: &str) -> InboundMessage {
+    let mut inbound = owned_slack_message("fix it", false);
+    inbound.conversation.thread = Some(thread.to_owned());
+    inbound.reply = ReplyTarget::Slack {
+        channel: "c0123abc".into(),
+        thread_ts: Some(thread.to_owned()),
+    };
+    inbound
+}
+
+const THREAD: &str = "1700000000.000001";
+
+// Every posted message takes the next ts, so the first is 1700000001.000000.
+fn numbered_slack() -> HttpMock {
+    let count = AtomicUsize::new(0);
+    spawn_http_mock(move |path, body| {
+        let request = serde_json::from_str::<Value>(body).unwrap_or_default();
+        match path.split('?').next().unwrap_or_default() {
+            "/api/chat.postMessage" => {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                json!({"ok": true, "channel": "c0123abc", "ts": format!("1700000001.{n:06}")})
+            }
+            "/api/chat.update" | "/api/chat.delete" => {
+                json!({"ok": true, "channel": request["channel"], "ts": request["ts"]})
+            }
+            "/api/chat.getPermalink" => json!({"ok": true, "permalink": permalink(path)}),
+            other => panic!("unexpected Slack call: {other}"),
+        }
+    })
+}
+
+fn changes(mock: &HttpMock) -> Vec<(String, Value)> {
+    mock.calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.update" || path == "/api/chat.delete")
+        .map(|(path, body)| (path, serde_json::from_str(&body).unwrap()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_can_be_edited_linked_and_deleted_by_the_ts_it_returned() {
+    let http = numbered_slack();
+    let driver = slack(&http.base).driver();
+    let ts = "1700000001.000000";
+    let tool = act(
+        &driver,
+        threaded(THREAD),
+        &[
+            ("post", json!({"text": "teh report"})),
+            ("edit", json!({"ts": ts, "text": "the report"})),
+            ("permalink", json!({"ts": ts})),
+            ("delete", json!({"ts": ts})),
+            ("edit", json!({"ts": ts, "text": "gone"})),
+        ],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+
+    let link = permalink(&format!("?channel=c0123abc&message_ts={ts}"));
+    assert_eq!(
+        receipts(&tool),
+        [
+            json!({"ts": ts, "permalink": link}),
+            json!({"ok": true, "channel": "c0123abc", "ts": ts}),
+            json!({"ok": true, "channel": "c0123abc", "ts": ts, "permalink": link}),
+            json!({"ok": true, "channel": "c0123abc", "ts": ts}),
+        ],
+        "{tool}"
+    );
+    let posted: Value = serde_json::from_str(&http.calls()[0].1).unwrap();
+    assert_eq!(posted["text"], "teh report");
+    assert_eq!(posted["thread_ts"], THREAD);
+    let changes = changes(&http);
+    let [(update, edit), (delete, deleted)] = changes.as_slice() else {
+        panic!("one edit and one delete: {changes:?}")
+    };
+    assert_eq!(update, "/api/chat.update");
+    assert_eq!(edit["channel"], "c0123abc");
+    assert_eq!(edit["ts"], ts);
+    assert_eq!(edit["text"], "the report");
+    assert_eq!(edit["blocks"][0]["text"], "the report");
+    assert_eq!(delete, "/api/chat.delete");
+    assert_eq!(deleted, &json!({"channel": "c0123abc", "ts": ts}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_gateways_own_messages_in_this_conversation_can_be_changed() {
+    let http = numbered_slack();
+    let driver = slack(&http.base).driver();
+    let post = [("post", json!({"text": "elsewhere"}))];
+    let other = "1700000000.000900";
+    act(
+        &driver,
+        threaded(other),
+        &post,
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    let refused = ["1700000001.000000", "1700000000.000002", "not-a-ts", ""];
+    let calls = refused
+        .iter()
+        .flat_map(|ts| {
+            [
+                ("edit", json!({"ts": ts, "text": "mine now"})),
+                ("delete", json!({"ts": ts})),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let before = http.calls().len();
+    let tool = act(
+        &driver,
+        threaded(THREAD),
+        &calls,
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    assert_eq!(
+        tool.matches("only its own messages here").count(),
+        calls.len(),
+        "{tool}"
+    );
+    assert!(receipts(&tool).is_empty(), "{tool}");
+    assert_eq!(
+        http.calls().len(),
+        before + 1,
+        "only the answer reached Slack: {:?}",
+        http.calls()
+    );
+
+    act(
+        &driver,
+        threaded(other),
+        &[("delete", json!({"ts": "1700000001.000000"}))],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    assert_eq!(changes(&http).len(), 1, "its own conversation still can");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_answers_and_progress_messages_can_be_changed_in_a_thread_or_a_classic_dm() {
+    for reply_thread in [Some(THREAD), None] {
+        let http = numbered_slack();
+        let driver = slack(&http.base).driver();
+        let mut inbound = threaded(THREAD);
+        inbound.conversation.thread = reply_thread.map(str::to_owned);
+        inbound.reply = ReplyTarget::Slack {
+            channel: "c0123abc".into(),
+            thread_ts: reply_thread.map(str::to_owned),
+        };
+        let target = LivenessTarget::Slack {
+            channel_id: "c0123abc".into(),
+            thread_ts: THREAD.into(),
+            message_ts: "1700000000.000002".into(),
+            initiator_user_id: "u9xyz".into(),
+            conversation_id: inbound.conversation.key(),
+        };
+        let progress = driver
+            .progress()
+            .expect("Slack shows progress")
+            .post(
+                &target,
+                &crate::progress::ProgressText::for_test("Working"),
+                false,
+            )
+            .await
+            .expect("the progress message posts");
+        driver
+            .reply(&inbound.reply, OutboundReply::text("the answer"))
+            .await
+            .expect("the answer posts");
+        let answered = "1700000001.000001";
+        act(
+            &driver,
+            inbound,
+            &[
+                ("edit", json!({"ts": progress.id, "text": "Worked"})),
+                ("edit", json!({"ts": answered, "text": "a better answer"})),
+            ],
+            InvocationOutcome::Succeeded,
+        )
+        .await;
+        let edited = changes(&http)
+            .into_iter()
+            .map(|(_, body)| (body["ts"].clone(), body["text"].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            edited,
+            [
+                (json!("1700000001.000000"), json!("Worked")),
+                (json!(answered), json!("a better answer")),
+            ],
+            "{reply_thread:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_slack_shows_as_several_messages_returns_each_ts() {
+    // A table over Slack's row limit goes as plain text, which takes 4,000 characters a message.
+    let cell = "x".repeat(20);
+    let table = format!(
+        "| left | right |\n| --- | --- |\n{}",
+        format!("| {cell} | {cell} |\n").repeat(105)
+    );
+    let http = numbered_slack();
+    let driver = slack(&http.base).driver();
+    let tool = act(
+        &driver,
+        threaded(THREAD),
+        &[("post", json!({"text": table}))],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    let named = receipts(&tool)
+        .iter()
+        .map(|receipt| receipt["ts"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(named, ["1700000001.000000", "1700000001.000001"], "{tool}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_or_oversized_edit_is_refused_before_slack() {
+    let http = numbered_slack();
+    let driver = slack(&http.base).driver();
+    let ts = "1700000001.000000";
+    let tool = act(
+        &driver,
+        threaded(THREAD),
+        &[
+            ("post", json!({"text": "hello"})),
+            ("edit", json!({"ts": ts, "text": " "})),
+            ("edit", json!({"ts": ts, "text": "x".repeat(4_001)})),
+        ],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    assert!(tool.contains("an edit needs text"), "{tool}");
+    assert!(tool.contains("too long to edit"), "{tool}");
+    assert!(changes(&http).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_with_files_can_be_changed_by_its_shares_ts() {
+    let service = SlackStandIn::start(None);
+    let driver = slack(&service.mock.base).driver();
+    let inbound = slack_inbound();
+    driver
+        .reply(
+            &inbound.reply,
+            OutboundReply::with_images("a chart", vec![generated_image()]),
+        )
+        .await
+        .expect("the answer is shared");
+    act(
+        &driver,
+        inbound,
+        &[("delete", json!({"ts": SHARE_TS}))],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    let deleted = service.calls_to("/api/chat.delete");
+    let [deleted] = deleted.as_slice() else {
+        panic!("one delete: {deleted:?}")
+    };
+    assert!(deleted.contains(SHARE_TS), "{deleted}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_message_actions_wait_for_the_brokers_decision() {
+    let http = numbered_slack();
+    let driver = slack(&http.base).driver();
+    driver
+        .reply(&threaded(THREAD).reply, OutboundReply::text("the answer"))
+        .await
+        .expect("the answer posts");
+    let ts = "1700000001.000000";
+    let calls = [
+        ("post", json!({"text": "denied"})),
+        ("edit", json!({"ts": ts, "text": "denied"})),
+        ("delete", json!({"ts": ts})),
+        ("permalink", json!({"ts": ts})),
+    ];
+    for outcome in [InvocationOutcome::Denied, InvocationOutcome::Failed] {
+        let before = http.calls().len();
+        let tool = act(&driver, threaded(THREAD), &calls, outcome).await;
+        assert!(receipts(&tool).is_empty(), "{tool}");
+        let calls = http.calls();
+        assert_eq!(calls.len(), before + 1, "{calls:?}");
+        assert!(calls[before].1.contains("done"), "{calls:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slacks_own_refusal_is_reported_with_its_code() {
+    let http = spawn_http_mock(|path, _| match path.split('?').next().unwrap_or_default() {
+        "/api/chat.update" => json!({"ok": false, "error": "cant_update_message"}),
+        "/api/chat.delete" | "/api/chat.getPermalink" => {
+            json!({"ok": false, "error": "message_not_found"})
+        }
+        _ => json!({"ok": true, "channel": "c0123abc", "ts": "1700000001.000000"}),
+    });
+    let driver = slack(&http.base).driver();
+    let ts = "1700000001.000000";
+    let tool = act(
+        &driver,
+        threaded(THREAD),
+        &[
+            ("post", json!({"text": "hello"})),
+            ("edit", json!({"ts": ts, "text": "hi"})),
+            ("delete", json!({"ts": ts})),
+            ("permalink", json!({"ts": ts})),
+        ],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    assert_eq!(tool.matches("(cant_update_message)").count(), 1, "{tool}");
+    assert_eq!(tool.matches("(message_not_found)").count(), 2, "{tool}");
+    assert_eq!(
+        receipts(&tool),
+        [json!({"ts": ts, "permalink": null})],
+        "a post without a link still names its message: {tool}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permalink_stays_inside_this_conversation() {
+    let http = spawn_http_mock(|path, _| {
+        if !path.starts_with("/api/chat.getPermalink") {
+            return json!({"ok": true, "channel": "c0123abc", "ts": "1700000001.000000"});
+        }
+        let link = "https://example.slack.com/archives/c0123abc/p1";
+        let link = if path.contains("1700000000.000002") {
+            format!("{link}?thread_ts={THREAD}&cid=c0123abc")
+        } else if path.contains("1700000000.000901") {
+            format!("{link}?thread_ts=1700000000.000900&cid=c0123abc")
+        } else {
+            link.to_owned()
+        };
+        json!({"ok": true, "permalink": link})
+    });
+    let driver = slack(&http.base).driver();
+    let tool = act(
+        &driver,
+        threaded(THREAD),
+        &[
+            ("permalink", json!({"ts": THREAD})),
+            ("permalink", json!({"ts": "1700000000.000002"})),
+            ("permalink", json!({"ts": "1700000000.000900"})),
+            ("permalink", json!({"ts": "1700000000.000901"})),
+        ],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    let linked = receipts(&tool)
+        .iter()
+        .map(|receipt| receipt["ts"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(linked, [THREAD, "1700000000.000002"], "{tool}");
+    assert_eq!(
+        tool.matches("outside this conversation").count(),
+        2,
+        "{tool}"
+    );
 }

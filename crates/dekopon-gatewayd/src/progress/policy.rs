@@ -8,7 +8,7 @@ use std::{
 
 use dekopon_agent::{
     BudgetLimit, CancelSource, ProgressEvent,
-    attachment::{AttachmentReference, PostError, ReplyAttachments},
+    attachment::{AttachmentReference, PostError, PostReport, ReplyAttachments},
     progress::FOLLOW_ACTIVITY_DELAY,
 };
 use dekopon_model::ModelText;
@@ -32,7 +32,8 @@ use crate::{
     session::SessionCancellation,
     transport::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
-        Status, StreamedText, TextStream, TransportError, slack::plan::Plan,
+        Status, StreamedText, TextStream, TransportError,
+        slack::{Sent, plan::Plan},
     },
 };
 
@@ -376,23 +377,37 @@ impl ProgressPolicy {
         let coordination = Arc::clone(&self.coordination);
         let runtime = tokio::runtime::Handle::current();
         attachments.with_post(Box::new(move |text, images, tree| {
-            let slack = driver.slack().ok_or(PostError::Unavailable)?;
+            let Some(slack) = driver.slack() else {
+                return PostError::Unavailable.into();
+            };
             let files = images
                 .iter()
                 .enumerate()
                 .map(|(i, image)| image.attachment_reference(i))
                 .collect();
             let reply = OutboundReply::with_images(text.to_owned(), images);
-            let result = runtime.block_on(async {
+            let mut sent = Sent::default();
+            let outcome = runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    result = slack.post_now(&target, reply, &stop) => result,
+                    result = slack.post_now(&target, reply, &stop, &mut sent) => result,
                     () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
                     () = tokio::time::sleep(tree.remaining()) => Err(PostError::Unclear { cause: "deadline" }),
                 }
             });
-            coordination.record_post(text, files, &result);
-            result
+            coordination.record_post(text, files, &outcome);
+            // The post has landed by now, so running out of time here only leaves it unnamed.
+            let mut messages = Vec::new();
+            runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = slack.name_posts(&target, sent, &mut messages) => {}
+                    () = stop.cancelled() => {}
+                    () = tree.cancelled() => {}
+                    () = tokio::time::sleep(tree.remaining()) => {}
+                }
+            });
+            PostReport { messages, outcome }
         }))
     }
 
