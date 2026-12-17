@@ -1794,7 +1794,7 @@ pub(crate) struct LoadedMap {
     pub(crate) catalog: SecretCatalog,
     pub(crate) bytes: Vec<u8>,
     pub(crate) scheduled: ScheduledCatalog,
-    pub(crate) chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    pub(crate) chatgpt: Vec<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     pub(crate) minted_digest: [u8; 32],
     pub(crate) lints: Vec<String>,
 }
@@ -2467,13 +2467,13 @@ async fn validate_map(
 struct ValidatedMap {
     catalog: SecretCatalog,
     scheduled: ScheduledCatalog,
-    chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    chatgpt: Vec<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     minted_digest: [u8; 32],
 }
 
 struct MintedSources {
     sources: BTreeMap<SecretDrn, Arc<Minted>>,
-    chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    chatgpt: Vec<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     minted_digest: [u8; 32],
 }
 

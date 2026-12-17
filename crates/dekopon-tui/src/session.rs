@@ -25,14 +25,10 @@ use dekopon_broker_protocol::{
 use dekopon_config::Skill;
 use dekopon_core::{AgentId, AttestedSubject, Subject, offload};
 use dekopon_model::{
-    blocking::BlockingModel,
-    chatgpt::{self, ChatGptError},
-    codex::CodexClient,
-    error::InferenceError,
-    inference::ModelClient,
-    model::ChatModel,
-    openai::OpenAiClient,
+    blocking::BlockingModel, codex::CodexClient, error::InferenceError, inference::ModelClient,
+    model::ChatModel, openai::OpenAiClient,
 };
+use dekopon_model_auth::chatgpt::{self, ChatGptError};
 use dekopon_process::CancelHandle;
 use dekopon_process::{CallBudget, Limits as ShellLimits, ShellThreads};
 use dekopon_protocol::Agent;

@@ -6,7 +6,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_core::Redacted;
-use dekopon_model::chatgpt::{self, ChatGptCredentialExport, ChatGptError};
+use dekopon_model_auth::chatgpt::{self, ChatGptCredentialExport, ChatGptError};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -55,7 +55,9 @@ pub(crate) async fn execute(account: &AuthCommand) -> Result<CommandResult, Auth
 async fn execute_chatgpt(command: &ChatGptAuthCommand) -> Result<CommandResult, AuthError> {
     let status = match command {
         ChatGptAuthCommand::Login { auth_file } => {
-            chatgpt::login(auth_file.as_deref()).await?;
+            let client = dekopon_model::egress_client(chatgpt::LOGIN_REQUEST_TIMEOUT, &[])
+                .map_err(|source| ChatGptError::Configuration(source.to_string()))?;
+            chatgpt::login(auth_file.as_deref(), &client).await?;
             chatgpt::status(auth_file.as_deref())?
         }
         ChatGptAuthCommand::Status { auth_file } => chatgpt::status(auth_file.as_deref())?,

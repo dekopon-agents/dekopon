@@ -29,6 +29,7 @@ dekopon-broker-protocol = { workspace = true, features = ["jwks"] }
 dekopon-config.workspace = true
 dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
 dekopon-model.workspace = true
+dekopon-model-auth.workspace = true
 dekopon-model-proxy.workspace = true
 dekopon-model-token-governor.workspace = true
 # The cancel handle a native Stop fires into the broker leg's in-flight command run.

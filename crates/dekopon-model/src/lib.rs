@@ -14,7 +14,6 @@ pub mod asset;
 pub mod bedrock;
 pub mod blocking;
 pub mod body;
-pub mod chatgpt;
 pub mod codex;
 pub mod control;
 mod diagnostic;
@@ -36,4 +35,5 @@ mod trace_capture;
 pub mod transcript;
 pub mod wire;
 
+pub use http::egress_client;
 pub use stream::{ModelText, TranscriptDialect, TurnEvent, events_from_transcript};

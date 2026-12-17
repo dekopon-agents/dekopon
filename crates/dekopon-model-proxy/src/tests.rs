@@ -137,7 +137,7 @@ fn used(metering: &Metering) -> u64 {
 
 fn models(
     endpoint: &str,
-    codex: Option<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    codex: Option<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
 ) -> Vec<ProxyModel> {
     let mut models = vec![
         ProxyModel {
@@ -180,8 +180,10 @@ fn models(
             backend: "codex",
             reserve: Tokens(10),
             upstream: Upstream::Codex {
-                refresh: dekopon_model::chatgpt::RefreshClient::new(Duration::from_secs(2), &[])
-                    .unwrap(),
+                refresh: dekopon_model_auth::chatgpt::RefreshClient::new(
+                    dekopon_model::egress_client(Duration::from_secs(2), &[]).unwrap(),
+                    Duration::from_secs(2),
+                ),
                 endpoint: endpoint.to_owned(),
                 credential,
             },
@@ -200,7 +202,7 @@ struct Running {
 async fn proxy_with(
     endpoint: &str,
     limit: u64,
-    codex: Option<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    codex: Option<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     ping: Duration,
 ) -> Running {
     let granted = Granted::Listed(BTreeSet::from([
@@ -675,7 +677,7 @@ async fn a_codex_request_is_forced_unstored_and_must_stream() {
     let directory = tempfile::TempDir::new().unwrap();
     let path = directory.path().join("auth.json");
     std::fs::write(&path, r#"{"version":1,"access":"synthetic-access","refresh":"synthetic","expiresAt":18446744073709551615,"accountId":"acct-1"}"#).unwrap();
-    let credential = Arc::new(dekopon_model::chatgpt::CredentialFile::open(&path).unwrap());
+    let credential = Arc::new(dekopon_model_auth::chatgpt::CredentialFile::open(&path).unwrap());
     let mut steps = vec![Step::Write(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n".to_vec(),
     )];

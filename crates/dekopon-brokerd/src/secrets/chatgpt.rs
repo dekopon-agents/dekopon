@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use dekopon_broker::{PushedToken, SecretMaterial, TokenTarget};
 use dekopon_core::{FileTier, SecretDrn, error_chain, read_trusted_file};
-use dekopon_model::chatgpt::{
+use dekopon_model_auth::chatgpt::{
     ChatGptAuthStatus, ChatGptError, CredentialFile, RefreshClient, RefreshOutcome,
     ResolvedCredential,
 };
@@ -91,9 +91,10 @@ impl ChatGptSubscription {
                 error_chain(&source)
             )
         })?;
-        let refresh = RefreshClient::new(REFRESH_TIMEOUT, &[]).map_err(|source| {
+        let client = dekopon_model::egress_client(REFRESH_TIMEOUT, &[]).map_err(|source| {
             format!("{drn} could not build the ChatGPT refresh client: {source}")
         })?;
+        let refresh = RefreshClient::new(client, REFRESH_TIMEOUT);
         Ok(Self {
             drn: drn.clone(),
             credential: Arc::new(credential),

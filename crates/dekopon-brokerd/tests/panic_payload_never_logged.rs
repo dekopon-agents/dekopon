@@ -41,7 +41,7 @@ async fn a_broker_storage_task_error_chain_omits_the_panic_payload() {
 
 #[tokio::test]
 async fn a_chatgpt_refresh_error_chain_omits_the_panic_payload() {
-    let error = dekopon_model::chatgpt::ChatGptError::RefreshTask(std::io::Error::other(
+    let error = dekopon_model_auth::chatgpt::ChatGptError::RefreshTask(std::io::Error::other(
         dekopon_core::TaskOutcome::from_join_error(credential_quoting_panic().await),
     ));
     let rendered = dekopon_core::error_chain(&error);

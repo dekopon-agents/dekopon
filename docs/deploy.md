@@ -67,16 +67,16 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
   sync Job attaches components to an existing state claim before startup.
   In Argo CD use a `Sync` hook after its ConfigMap through `broker.providerSync.annotations`.
   A failed sync leaves the old pod serving.
-- **Seed the ChatGPT credential once.** Log in on a workstation, then export a Secret:
+- **Seed the ChatGPT credential once.** Log in on a workstation through
+  [`dekopon-model-auth`](../crates/dekopon-model-auth), then export a Secret:
 
   ```console
   dekopon-gatewayd auth chatgpt login
   dekopon-gatewayd auth chatgpt export --expose-credential --namespace dekopon | kubectl apply -f -
   ```
 
-  Set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`. The gateway rotates its
-  token on the state claim. Never restore the old Secret after rotation. For a deliberate re-login,
-  set `gateway.chatgpt.reseed: true` for one roll. The broker needs a separate login.
+  The gateway rotates its token on the state claim. Never restore the old Secret after rotation.
+  The broker needs a separate login.
 
 ## Mac
 

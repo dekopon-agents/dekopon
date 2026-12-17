@@ -284,7 +284,7 @@ impl OpenRouterClient {
                 }
                 SseEvent::Data(data) => {
                     let chunk: RouterChunk = serde_json::from_str(data)
-                        .map_err(|error| secrets.decode_failure(error))?;
+                        .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
                     let first_model = !verified && chunk.model.is_some();
                     if first_model {
                         let reported = chunk.model.as_deref().map(|model| secrets.sanitize(model));
@@ -730,7 +730,7 @@ impl RouterStream {
                 .ok_or_else(|| protocol("tool call must be an object", secrets))?;
             object.remove("index");
             if let Some(call) = WireToolCall::deserialize(&value)
-                .map_err(|error| secrets.decode_failure(error))?
+                .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?
                 .into_model(secrets)?
             {
                 calls.push(call);

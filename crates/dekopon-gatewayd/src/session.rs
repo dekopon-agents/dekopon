@@ -145,7 +145,7 @@ pub(crate) struct ConfiguredModels {
     bound_clients: Mutex<BoundClients>,
     active_auth_files: Mutex<BTreeSet<std::path::PathBuf>>,
     chatgpt_credentials:
-        Mutex<HashMap<std::path::PathBuf, Arc<dekopon_model::chatgpt::CredentialFile>>>,
+        Mutex<HashMap<std::path::PathBuf, Arc<dekopon_model_auth::chatgpt::CredentialFile>>>,
 }
 
 pub(crate) fn model_bearer_token(
@@ -211,7 +211,7 @@ impl ConfiguredModels {
             .iter()
             .filter_map(|model| match model {
                 ModelConfig::ChatgptSubscription { auth_file, .. } => {
-                    dekopon_model::chatgpt::resolve_auth_path(auth_file.as_deref()).ok()
+                    dekopon_model_auth::chatgpt::resolve_auth_path(auth_file.as_deref()).ok()
                 }
                 ModelConfig::OpenaiCompatible { .. }
                 | ModelConfig::Openrouter { .. }
@@ -236,8 +236,9 @@ impl ConfiguredModels {
     pub(crate) fn chatgpt_credential(
         &self,
         auth_file: Option<&std::path::Path>,
-    ) -> Result<Arc<dekopon_model::chatgpt::CredentialFile>, InferenceError> {
-        use dekopon_model::{chatgpt, error::AuthError};
+    ) -> Result<Arc<dekopon_model_auth::chatgpt::CredentialFile>, InferenceError> {
+        use dekopon_model::error::AuthError;
+        use dekopon_model_auth::chatgpt;
         let path = chatgpt::resolve_auth_path(auth_file).map_err(AuthError::Credential)?;
         let cached = self.chatgpt_credentials.lock().get(&path).cloned();
         if let Some(credential) = cached {
@@ -5936,23 +5937,27 @@ mod model_factory_tests {
             &factory.chatgpt_credential(Some(&path)).unwrap()
         ));
         std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"version":1,"access":"rotated-synthetic","refresh":"rotated-synthetic","expiresAt":u64::MAX,"accountId":"synthetic"})).unwrap()).unwrap();
+        let refresh_client = dekopon_model_auth::chatgpt::RefreshClient::new(
+            dekopon_model::egress_client(Duration::from_secs(2), &[]).unwrap(),
+            Duration::from_secs(2),
+        );
         let adopted = runtime
             .block_on(credential.force_refresh(
-                &dekopon_model::chatgpt::RefreshClient::new(Duration::from_secs(2), &[]).unwrap(),
+                &refresh_client,
                 &dekopon_core::Redacted::new("synthetic".to_owned()),
             ))
             .unwrap();
         assert_eq!(
             adopted.refresh,
-            Some(dekopon_model::chatgpt::RefreshOutcome::Adopted)
+            Some(dekopon_model_auth::chatgpt::RefreshOutcome::Adopted)
         );
         assert_eq!(
             runtime
                 .block_on(
-                    factory.chatgpt_credential(Some(&path)).unwrap().current(
-                        &dekopon_model::chatgpt::RefreshClient::new(Duration::from_secs(2), &[])
-                            .unwrap()
-                    )
+                    factory
+                        .chatgpt_credential(Some(&path))
+                        .unwrap()
+                        .current(&refresh_client)
                 )
                 .unwrap()
                 .refresh,

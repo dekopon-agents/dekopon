@@ -11,6 +11,7 @@ members = [
     "crates/dekopon-config",
     "crates/dekopon-core",
     "crates/dekopon-model",
+    "crates/dekopon-model-auth",
     "crates/dekopon-model-token-governor",
     "crates/dekopon-model-proxy",
     "crates/dekopon-http-host",
@@ -135,6 +136,7 @@ dekopon-config = { version = "=0.125.0", path = "crates/dekopon-config" }
 dekopon-core = { version = "=0.125.0", path = "crates/dekopon-core", default-features = false }
 dekopon-http-host = { version = "=0.125.0", path = "crates/dekopon-http-host" }
 dekopon-model = { version = "=0.125.0", path = "crates/dekopon-model" }
+dekopon-model-auth = { version = "=0.125.0", path = "crates/dekopon-model-auth" }
 dekopon-model-token-governor = { version = "=0.125.0", path = "crates/dekopon-model-token-governor" }
 dekopon-model-proxy = { version = "=0.125.0", path = "crates/dekopon-model-proxy" }
 dekopon-policy = { version = "=0.125.0", path = "crates/dekopon-policy" }

@@ -113,10 +113,10 @@ jobs:
           fi
       - name: Verify broker excludes unprivileged orchestration
         shell: bash
-        # dekopon-model is deliberately absent from this list: the broker's
+        # dekopon-model and dekopon-model-auth are deliberately absent from this list: the broker's
         # `kind: chatgptSubscription` credential resolves through
-        # `dekopon_model::chatgpt::CredentialFile`, and a second implementation of that
-        # refresh sequence is a second way to revoke a token family.
+        # `dekopon_model_auth::chatgpt::CredentialFile` over dekopon-model's egress client, and a
+        # second implementation of that refresh sequence is a second way to revoke a token family.
         run: |
           set -euo pipefail
           tree=$(cargo tree --locked -p dekopon-brokerd --edges normal --prefix none)

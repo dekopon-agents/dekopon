@@ -1,5 +1,6 @@
 # Public workspace crates in package-dependency order.
 dekopon-core
+dekopon-model-auth
 dekopon-telemetry
 dekopon-capability
 dekopon-storage-host

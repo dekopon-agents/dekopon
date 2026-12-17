@@ -1,5 +1,5 @@
 use dekopon_core::Redacted;
-use dekopon_model::chatgpt::ChatGptAuthStatus;
+use dekopon_model_auth::chatgpt::ChatGptAuthStatus;
 use serde::Serialize;
 #[derive(Clone, Debug)]
 pub(crate) enum CommandResult {

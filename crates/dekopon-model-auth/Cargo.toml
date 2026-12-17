@@ -1,0 +1,44 @@
+[package]
+name = "dekopon-model-auth"
+description = "ChatGPT and Claude subscription logins for Dekopon, refreshed in place"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/dekopon-model-auth"
+readme = "README.md"
+keywords = ["agents", "chatgpt", "claude", "oauth", "pkce"]
+categories = ["authentication"]
+include = ["src/**", "README.md", "Cargo.toml"]
+
+[features]
+test-support = []
+
+[dependencies]
+base64.workspace = true
+dekopon-core = { workspace = true, features = ["offload-tracing"] }
+getrandom = { workspace = true, features = ["std"] }
+httpdate.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# Cargo drops this path-only entry when it packages the crate.
+dekopon-model-auth = { path = ".", features = ["test-support"] }
+futures-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
