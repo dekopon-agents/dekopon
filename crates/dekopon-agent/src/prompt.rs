@@ -2290,9 +2290,10 @@ After waiting or a notice, `jobs --result N` reads JSON with output, exit, outco
 - Run provider commands like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
-`asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. Builtins never read \
-files. Name and type come from the list, contents only from a read that succeeded.
-- Sandbox: no processes, files, environment variables, network, `ls` or `cd`; \
+`asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
+Name and type come from the list, contents only from a read that succeeded. \
+Text commands read workspace paths: `head -n 40 PATH`.
+- Sandbox: no processes, host files, environment variables, network, `ls` or `cd`; \
 `case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; JSON values. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Use output as evidence. Never guess what a command returned, accepts, or whether it \

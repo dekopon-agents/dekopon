@@ -150,6 +150,38 @@ impl Builtin {
     pub(crate) const fn help(self) -> &'static str {
         BUILTINS[self as usize].2
     }
+    pub(crate) const fn operand_help(self) -> Option<&'static str> {
+        match self {
+            Self::Awk
+            | Self::Cat
+            | Self::Head
+            | Self::Tail
+            | Self::Grep
+            | Self::Sed
+            | Self::Cut
+            | Self::Uniq
+            | Self::Wc
+            | Self::Sort => Some(
+                "An input operand names a buffer from `> NAME` in this script, else a workspace \
+                 path, read through `fs cat PATH` under `fs.read`.",
+            ),
+            Self::Echo
+            | Self::Printf
+            | Self::Test
+            | Self::TestBracket
+            | Self::True
+            | Self::False
+            | Self::Progress
+            | Self::Sleep
+            | Self::Jobs
+            | Self::Wait
+            | Self::Kill
+            | Self::Cap
+            | Self::Jq
+            | Self::Base64
+            | Self::Xargs => None,
+        }
+    }
 }
 
 pub(crate) fn lookup(name: &str) -> Option<Builtin> {
@@ -208,9 +240,12 @@ pub(crate) fn parse_flags(
         })
 }
 
-pub(crate) fn help_result(name: &str, help: &str) -> CommandResult {
+pub(crate) fn help_result(name: &str, help: &str, operand: Option<&str>) -> CommandResult {
     let help = if help.is_empty() { "no flags" } else { help };
-    CommandResult::value(Value::String(format!("{name}: {help}")))
+    CommandResult::value(Value::String(match operand {
+        Some(operand) => format!("{name}: {help}\n{operand}"),
+        None => format!("{name}: {help}"),
+    }))
 }
 
 #[cfg(test)]
@@ -513,10 +548,13 @@ mod tests {
 
         assert_eq!(
             run("grep --help").output,
-            "grep: -v -i -c -n -E -q -A N -B N -C N"
+            "grep: -v -i -c -n -E -q -A N -B N -C N\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
         );
         assert_eq!(run("true --help").output, "true: no flags");
-        assert_eq!(run("cat --help").output, "cat: no flags");
+        assert_eq!(
+            run("cat --help").output,
+            "cat: no flags\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+        );
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
             run(&format!("{} --help", xargs::NAME)).output,
@@ -526,6 +564,22 @@ mod tests {
             run("[ --help").output,
             "[: ! -z -n = == != < > -eq -ne -lt -le -gt -ge"
         );
+    }
+
+    #[test]
+    fn every_command_that_reads_an_operand_says_a_workspace_path_will_do() {
+        for name in [
+            "awk", "cat", "cut", "grep", "head", "sed", "sort", "tail", "uniq", "wc",
+        ] {
+            let outcome = Interpreter::new(Limits::default(), crate::test_threads())
+                .run(&format!("{name} --help"), &NoCapabilities);
+            assert!(
+                outcome
+                    .output
+                    .contains("workspace path, read through `fs cat PATH`"),
+                "{name}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

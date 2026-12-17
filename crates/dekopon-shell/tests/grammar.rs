@@ -351,7 +351,12 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
     }
     let wc = run("printf a | wc -l /tmp/x");
     assert_eq!(wc.exit_code.get(), 1, "{wc:?}");
-    assert!(wc.output.contains("wc: /tmp/x: no such buffer"), "{wc:?}");
+    assert!(
+        wc.output.contains(
+            "wc: /tmp/x: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
+        ),
+        "{wc:?}"
+    );
     assert_eq!(output("printf 'a\\nb\\n' | grep -- -"), "");
     assert_eq!(output("echo -x | grep -- -x"), "-x");
     let result = run("grep --bogus; echo after");
@@ -1696,7 +1701,7 @@ fn redirection_writes_and_cat_reads_named_buffers() {
     assert_eq!(output("echo hi > buf"), "");
     let outcome = run("cat /etc/passwd");
     assert!(
-        outcome.output.contains("no such buffer"),
+        outcome.output.contains("cat: /etc/passwd: no such buffer, nor a readable workspace file: this agent has no `fs.read`"),
         "{}",
         outcome.output
     );
@@ -1727,7 +1732,7 @@ fn text_operands_read_exact_named_buffers_without_host_paths() {
     let missing = run("wc -l /tmp/epic.txt");
     assert_eq!(missing.exit_code.get(), 1, "{missing:?}");
     assert!(
-        missing.output.contains("wc: /tmp/epic.txt: no such buffer"),
+        missing.output.contains("wc: /tmp/epic.txt: no such buffer, nor a readable workspace file: this agent has no `fs.read`"),
         "{missing:?}"
     );
     for command in [
@@ -3160,7 +3165,7 @@ fn both_streams_can_land_in_one_buffer() {
 fn dev_null_discards_on_write_and_reads_empty() {
     assert_eq!(output("echo hi > /dev/null\necho after"), "after");
     assert_eq!(output("cat /dev/null"), "");
-    assert!(output("cat nosuchbuffer").contains("no such buffer"));
+    assert!(output("cat nosuchbuffer").contains("cat: nosuchbuffer: no such buffer, nor a readable workspace file: this agent has no `fs.read`"));
 }
 
 #[test]

@@ -34,10 +34,13 @@ impl Fixture {
         argv: &[String],
         _stdin_piped: bool,
     ) -> Option<Result<crate::CommandProposal, CommandRun>> {
+        let args = argv.iter().map(String::as_str).collect::<Vec<_>>();
+        if word == "fs" {
+            return Some(proposal("fs.read"));
+        }
         if word != "probe" {
             return None;
         }
-        let args = argv.iter().map(String::as_str).collect::<Vec<_>>();
         Some(match args.as_slice() {
             ["upper", "--text", text] => Ok(crate::CommandProposal {
                 capability: "cli-probe.upper".into(),
@@ -67,11 +70,12 @@ impl CapabilityInvoker for Fixture {
             "cli-probe.upper".into(),
             "provider.broken".into(),
             "policy.denied".into(),
+            "fs.read".into(),
         ]
     }
 
     fn command_words(&self) -> Vec<String> {
-        vec!["probe".into(), "save".into()]
+        vec!["probe".into(), "save".into(), "fs".into()]
     }
 
     fn run_holding_commit(
@@ -161,6 +165,14 @@ impl CapabilityInvoker for Fixture {
                     .expect("piped stdin");
                 }
                 streams.reply(&json!({ "text": text.to_uppercase() }))
+            }
+            "fs.read" => {
+                std::io::Write::write_all(
+                    &mut std::os::unix::net::UnixStream::from(streams.stdout),
+                    b"one\ntwo\n",
+                )
+                .expect("the reader is open");
+                CapabilityCallResult::Succeeded
             }
             "provider.broken" => CapabilityCallResult::Failed {
                 error: "provider trapped".into(),
@@ -346,6 +358,29 @@ fn pipeline_stage_spans_share_an_id_count_bytes_and_inherit_the_script_span() {
         assert!(span.field("shell.command.duration_ns").is_some());
         assert!(span.parents.iter().any(|parent| parent == SCRIPT_SPAN));
     }
+}
+
+#[test]
+fn a_file_operand_records_the_fs_command_inside_the_command_that_named_it() {
+    let telemetry = capture("head -n 1 notes.md");
+    assert_eq!(telemetry.outcome.output, "one", "{:?}", telemetry.outcome);
+    assert_eq!(
+        telemetry.commands(),
+        [("provider-command", "fs"), ("builtin", "head")]
+    );
+    let read = telemetry.command_spans("fs")[0];
+    assert_eq!(
+        read.field("shell.command.arguments"),
+        Some(r#"["cat","notes.md","--lines","1:1"]"#)
+    );
+    assert_eq!(read.field("shell.command.exit_code"), Some("0"));
+    assert_eq!(read.field("outcome"), Some("succeeded"));
+    let script = telemetry
+        .spans
+        .iter()
+        .find(|span| span.span.as_deref() == Some(SCRIPT_SPAN))
+        .expect("the script span");
+    assert_eq!(script.field("shell.script.capability_commands"), Some("1"));
 }
 
 #[test]

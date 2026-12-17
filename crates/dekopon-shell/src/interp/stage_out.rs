@@ -64,22 +64,6 @@ impl<'a> WriteTarget<'a> {
             },
         )
     }
-    pub(super) fn input<'b>(
-        &self,
-        stdin: &'b mut [PipeReader<StageObservation>],
-        command: &str,
-        operand: Option<&str>,
-        input: StageInput,
-    ) -> Result<builtins::awk::StageReader<'b>, CommandFailure> {
-        stage_input(
-            stdin,
-            self.storage.buffers,
-            self.budget,
-            command,
-            operand,
-            input,
-        )
-    }
 }
 
 impl StageOut {
@@ -343,16 +327,15 @@ impl StageOut {
         &mut self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
+        sink: &Sink,
     ) -> Result<bool, CommandFailure> {
         check_buffer_operand("cat", name)?;
         if name == DEV_NULL {
             return Ok(true);
         }
-        let bytes = evaluator.buffers.get(name).ok_or_else(|| {
-            CommandFailure::failed(format!(
-                "cat: {name}: no such buffer; buffers exist only after `> {name}` in this script"
-            ))
-        })?;
+        let Some(bytes) = evaluator.buffers.get(name) else {
+            return evaluator.cat_file(name, sink);
+        };
         match &self.destination {
             Destination::Discard => {}
             Destination::Buffer(destination) => evaluator.append_named_buffer(name, destination)?,
