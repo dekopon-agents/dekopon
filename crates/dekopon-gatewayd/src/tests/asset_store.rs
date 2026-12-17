@@ -520,6 +520,7 @@ fn an_asset_note_numbers_what_the_model_cannot_fetch() {
                 images: false,
                 documents: true,
                 audio: crate::asset::AudioFormats::NONE,
+                listener: crate::asset::AudioFormats::NONE,
             },
             true,
             &[

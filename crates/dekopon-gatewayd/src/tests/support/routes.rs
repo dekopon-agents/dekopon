@@ -29,6 +29,7 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         instructions: Some("Answer briefly.".to_owned()),
         private_prompt_overrides: false,
         thread_models: Arc::default(),
+        listen_model: None,
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
         failover: None,
