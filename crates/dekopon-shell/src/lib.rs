@@ -88,6 +88,7 @@ mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
 pub mod limits;
+pub use limits::{Kept, WholeOutput};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
@@ -516,13 +517,14 @@ impl From<&CapabilityCallResult> for ExitCode {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct ScriptOutcome {
     pub output: String,
     pub exit_code: ExitCode,
     pub truncated: bool,
     pub capability_calls: u32,
     pub steps: u64,
+    pub whole: Option<WholeOutput>,
 }
 
 impl ScriptOutcome {
@@ -535,6 +537,7 @@ impl ScriptOutcome {
             truncated: false,
             capability_calls: 0,
             steps: 0,
+            whole: None,
         }
     }
 }
@@ -606,7 +609,11 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ScriptOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        interp::run_with_tree(script, None, stdin, invoker, self.limits, tree)
+        let limits = Limits {
+            spool_over_bytes: None,
+            ..self.limits
+        };
+        interp::run_with_tree(script, None, stdin, invoker, limits, tree)
     }
 
     pub fn run_seed(
@@ -1528,6 +1535,32 @@ mod tests {
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
         assert!(start.elapsed() < std::time::Duration::from_millis(1500));
         assert_eq!(*invoker.seen.lock(), [true]);
+    }
+
+    #[test]
+    fn a_root_script_spools_its_output_and_a_child_script_never_does() {
+        let invoker = ChildInputInvoker {
+            seen: Mutex::new(Vec::new()),
+            read: false,
+        };
+        let limits = Limits {
+            spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
+            ..Limits::default()
+        };
+        let script = "x=0123456789abcdef; for _ in 1 2 3 4 5 6 7 8 9 10 11; do x=$x$x; done; printf %s \"$x\"";
+        let tree = || TreeContext::new(limits, CallBudget::new(16), crate::test_threads());
+        let interpreter = Interpreter::new(limits, crate::test_threads());
+
+        let root = interpreter.run_with_tree(script, &invoker, &tree());
+        let child = interpreter.run_child(script, None, &invoker, &tree());
+
+        assert_eq!(
+            root.whole
+                .and_then(|whole| whole.copy().map(|(_, len)| len)),
+            Some(32_768)
+        );
+        assert_eq!(child.output.len(), 32_768);
+        assert!(child.whole.is_none());
     }
 
     struct PanickingInputInvoker {

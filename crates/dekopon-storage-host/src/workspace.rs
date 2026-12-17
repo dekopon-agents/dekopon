@@ -1,10 +1,10 @@
 use parking_lot::Mutex;
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
     io,
-    os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _},
+    os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -26,6 +26,9 @@ use crate::{
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
+const SPOOL_DIR: &str = "spool";
+const MAX_SPOOL_RECORDS: usize = 1_024;
+const SPOOL_COPY_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
@@ -198,6 +201,12 @@ pub struct Carried {
     pub present: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Spooled {
+    Written { path: String },
+    NoPool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSweep {
     pub(crate) examined: u64,
@@ -359,6 +368,21 @@ impl Workspace {
             ),
         }
         result.map(|()| carried)
+    }
+
+    // A conversation that never opened its workspace gets no pool from a spool.
+    pub(crate) fn spool(
+        &self,
+        identity: &PoolIdentity,
+        name: &str,
+        source: &File,
+        len: u64,
+    ) -> Result<Spooled, WorkspaceError> {
+        let Some(pool) = self.pools.lock().get(identity).map(Arc::clone) else {
+            return Ok(Spooled::NoPool);
+        };
+        pool.spool(name, source, len)
+            .map(|path| Spooled::Written { path })
     }
 
     pub(crate) fn lock_stats(&self) -> LockSnapshot {
@@ -594,6 +618,59 @@ pub struct Pool {
     ledger: PoolLedger,
     locks: PathLocks,
     shared: Arc<Shared>,
+    spools: Mutex<VecDeque<SpoolRecord>>,
+}
+
+// A path alone could name a file an agent wrote over a spool, so eviction also matches the inode,
+// length and mtime the broker wrote.
+#[derive(Debug)]
+struct SpoolRecord {
+    path: WsPath,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl SpoolRecord {
+    fn of(path: WsPath, meta: &fs::Metadata) -> Self {
+        Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file()
+            && (
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                (meta.mtime(), meta.mtime_nsec()),
+            ) == (self.dev, self.ino, self.len, self.mtime)
+    }
+}
+
+const fn evictable(error: &WorkspaceError) -> bool {
+    match error.failure {
+        Failure::QuotaExceeded(refusal) => match refusal.limit {
+            QuotaLimit::PoolBytes | QuotaLimit::PoolFiles => true,
+            QuotaLimit::FileBytes | QuotaLimit::TotalBytes | QuotaLimit::FreeDisk => false,
+        },
+        Failure::NotFound
+        | Failure::AlreadyExists
+        | Failure::InvalidPath
+        | Failure::NameTooLong
+        | Failure::NotADirectory
+        | Failure::IsADirectory
+        | Failure::NotEmpty
+        | Failure::PermissionDenied
+        | Failure::Closed
+        | Failure::Io => false,
+    }
 }
 
 fn host_failure(path: &WsPath) -> impl Fn(io::Error) -> WorkspaceError + '_ {
@@ -618,6 +695,76 @@ impl Pool {
             ledger: PoolLedger::new(limits, bytes, entries),
             locks: PathLocks::default(),
             shared: Arc::clone(shared),
+            spools: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn spool(
+        self: &Arc<Self>,
+        name: &str,
+        source: &File,
+        len: u64,
+    ) -> Result<String, WorkspaceError> {
+        let raw = format!("{SPOOL_DIR}/{name}");
+        if name.contains('/') {
+            return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
+        }
+        let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
+        self.touch();
+        if !self.make_parents(&path)? {
+            return Err(WorkspaceError::new(&path, Failure::NotADirectory));
+        }
+        let staged = loop {
+            let attempt = self.stage(&raw, StageFrom::Empty).and_then(|mut staged| {
+                staged.staging.copy_range(source, len)?;
+                Ok(staged)
+            });
+            match attempt {
+                Ok(staged) => break staged,
+                Err(error) if evictable(&error) && self.evict_spool()? => {}
+                Err(error) => return Err(error),
+            }
+        };
+        let meta = staged
+            .staging
+            .file
+            .metadata()
+            .map_err(host_failure(&path))?;
+        if !staged.publish_absent()? {
+            return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
+        }
+        let mut spools = self.spools.lock();
+        if spools.len() >= MAX_SPOOL_RECORDS {
+            spools.pop_front();
+        }
+        spools.push_back(SpoolRecord::of(path, &meta));
+        Ok(raw)
+    }
+
+    fn evict_spool(&self) -> Result<bool, WorkspaceError> {
+        loop {
+            let Some(record) = self.spools.lock().pop_front() else {
+                return Ok(false);
+            };
+            let _guard = self.locks.lock(&[&record.path], &self.shared.lock_stats);
+            let host = self.host_path(&record.path);
+            let meta = match fs::symlink_metadata(&host) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(WorkspaceError::io(&record.path, &error)),
+            };
+            if !record.matches(&meta) {
+                continue;
+            }
+            fs::remove_file(&host).map_err(host_failure(&record.path))?;
+            self.shared.ledger.release_bytes(&self.ledger, meta.len());
+            BrokerLedger::release_entry(&self.ledger);
+            tracing::info!(
+                event = "storage_fs_spool_evicted",
+                storage.fs.bytes = meta.len(),
+                "storage.fs.spool.evicted"
+            );
+            return Ok(true);
         }
     }
 
@@ -1030,6 +1177,32 @@ impl Staging {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(WorkspaceError::io(&self.path, &error)),
         }
+    }
+
+    // Positional reads leave the sender's file offset alone, and the claimed length is reserved
+    // up front so a quota refusal comes before any byte is copied.
+    fn copy_range(&mut self, source: &File, len: u64) -> Result<(), WorkspaceError> {
+        let _hold = self.reserve_write(0, len)?;
+        let mut buffer = vec![0_u8; SPOOL_COPY_CHUNK];
+        let mut offset = 0_u64;
+        let copied = loop {
+            let want = usize::try_from(len.saturating_sub(offset))
+                .map_or(SPOOL_COPY_CHUNK, |left| left.min(SPOOL_COPY_CHUNK));
+            if want == 0 {
+                break Ok(());
+            }
+            match source.read_at(&mut buffer[..want], offset) {
+                Ok(0) => break Ok(()),
+                Ok(read) => match self.file.write_all_at(&buffer[..read], offset) {
+                    Ok(()) => offset = offset.saturating_add(read as u64),
+                    Err(error) => break Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        self.reconcile()?;
+        copied.map_err(host_failure(&self.path))
     }
 
     // Committed files are only ever replaced, never written in place, so the open handle's

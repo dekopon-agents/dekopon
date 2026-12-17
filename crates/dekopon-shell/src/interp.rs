@@ -635,6 +635,7 @@ pub(crate) fn run_with_tree(
                 truncated: false,
                 capability_calls: 0,
                 steps: 0,
+                whole: None,
             };
         }
     };
@@ -644,7 +645,7 @@ pub(crate) fn run_with_tree(
         budget: Budget::start_tree(limits, tree.clone()),
         nesting: nesting::Nesting::root(),
         limits,
-        output: OutputBuffer::new(&limits),
+        output: OutputBuffer::new(&limits).spooling(limits.spool_over_bytes),
         globals: Arc::new(
             prev.map(|prev| ("PREV".to_owned(), Value::String(prev.to_owned())))
                 .into_iter()
@@ -765,6 +766,7 @@ fn conclude(
     evaluator.output.finish();
     ScriptOutcome {
         output: evaluator.output.render(),
+        whole: evaluator.output.take_whole(),
         exit_code,
         truncated: evaluator.output.is_truncated(),
         capability_calls: evaluator

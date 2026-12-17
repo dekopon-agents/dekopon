@@ -36,7 +36,8 @@ use dekopon_process::{
 #[cfg(unix)]
 use dekopon_shell::CapabilityDescription;
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, ScriptOutcome,
+    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, Kept, ScriptOutcome,
+    WholeOutput,
 };
 use serde_json::Value;
 #[cfg(unix)]
@@ -89,6 +90,7 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
                 truncated: false,
                 capability_calls: 0,
                 steps: 0,
+                whole: None,
             };
         }
         let mut tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
@@ -572,6 +574,33 @@ impl BrokerLeg {
     #[must_use]
     pub const fn session_trace(&self) -> TraceId {
         self.identifiers.trace()
+    }
+
+    pub fn keep_output(&self, whole: &WholeOutput, name: String) -> Kept {
+        use std::os::fd::AsFd as _;
+        let (Some((file, bytes)), Some(attestation)) = (whole.copy(), self.attestation.clone())
+        else {
+            return Kept::Nowhere;
+        };
+        let spooled = self.runtime.block_on(self.client.spool_output(
+            attestation,
+            self.identifiers.trace_parent(),
+            name,
+            file.as_fd(),
+            bytes,
+        ));
+        match spooled {
+            Ok(path) => Kept::Spooled { path },
+            Err(ClientError::Remote { code, .. })
+                if code == dekopon_broker_protocol::ERROR_STORAGE_ABSENT =>
+            {
+                Kept::Nowhere
+            }
+            Err(ClientError::Remote { message, .. }) => Kept::Failed { reason: message },
+            Err(error) => Kept::Failed {
+                reason: error.to_string(),
+            },
+        }
     }
 }
 
@@ -2982,6 +3011,7 @@ mod tests {
                     other @ (BrokerRequest::Capabilities { .. }
                     | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::CarryWorkspace { .. }
+                    | BrokerRequest::SpoolOutput { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }

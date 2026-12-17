@@ -5999,3 +5999,114 @@ fn only_a_carry_failure_that_can_clear_may_pass() {
     assert!(passes.iter().all(super::CarryError::may_pass));
     assert!(!settles.iter().any(super::CarryError::may_pass));
 }
+
+#[tokio::test]
+async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_already_opened() {
+    use dekopon_broker_protocol::{Attestation, ChatTransportKind, ConversationKind, Trigger};
+    use std::io::Write as _;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut builder = SurfaceBroker::new(root.path(), &[("storage-probe.run", "storage-probe")])
+        .with_identities([(SESSION_MEMBER, "maintainer")])
+        .with_policy(&permit("maintainer", "agent.prompt", "Agent", "reviewer"));
+    builder
+        .constraints
+        .iter_mut()
+        .find(|(capability, _)| capability.as_str() == "storage-probe.run")
+        .expect("storage route")
+        .1
+        .constraints
+        .storage = Some(StorageConstraints {
+        isolation: Default::default(),
+        interface: StorageInterface::Workspace,
+        access: StorageAccess::ReadWrite,
+        scope: StorageScope::SharedConversation,
+        retention: Default::default(),
+        namespace: None,
+    });
+    let broker = builder.build().await;
+    let mut scope = chat_scope(
+        ChatTransportKind::Slack,
+        ConversationKind::Thread,
+        Trigger::Message,
+    );
+    scope.conversation.thread = Some("1712345678.000100".to_owned());
+    let claim = Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(SESSION_MEMBER.parse().expect("subject"))
+            .expect("subject"),
+        "reviewer".parse().expect("agent"),
+        scope.clone(),
+    );
+    let gateway = AuthenticatedContext::new(
+        "gateway".parse().expect("principal"),
+        Actor::Service {
+            principal: "gateway".parse().expect("principal"),
+        },
+    )
+    .expect("gateway");
+    let printed = (0..3000)
+        .map(|index| format!("{index:033}\n"))
+        .collect::<String>();
+    let spool = || {
+        let mut source = tempfile::tempfile().expect("source");
+        source.write_all(printed.as_bytes()).expect("written");
+        super::OutputSpool {
+            name: "20261216T101530.123Z-call_1.txt".to_owned(),
+            source,
+            bytes: printed.len() as u64,
+        }
+    };
+    let grant = Some(super::AttestorGrant { namespaces: None });
+
+    let absent = broker
+        .spool_output(&gateway, grant.as_ref(), &claim, spool())
+        .await;
+    let pools = root
+        .path()
+        .canonicalize()
+        .expect("root")
+        .join("storage/workspace/pools");
+    assert!(
+        matches!(absent, Err(super::SpoolError::Absent)),
+        "{absent:?}"
+    );
+    assert!(!pools.exists(), "a spool creates no pool");
+
+    let request = invocation_with_capability(
+        "invoke-storage-grant",
+        "storage-probe.run".parse().expect("capability"),
+    );
+    let set = broker
+        .constraints
+        .get(&request.capability)
+        .expect("constrained")
+        .clone();
+    let workspace = broker
+        .registry
+        .storage_host()
+        .expect("storage")
+        .begin_workspace(
+            broker
+                .prepare_storage_grant(
+                    &attested_agent_context(SESSION_MEMBER, scope),
+                    &request,
+                    &set,
+                )
+                .expect("prepared")
+                .expect("a workspace grant")
+                .materialize()
+                .expect("materialized"),
+        )
+        .expect("the workspace opens");
+    let path = broker
+        .spool_output(&gateway, grant.as_ref(), &claim, spool())
+        .await
+        .expect("spooled");
+
+    assert_eq!(path, "spool/20261216T101530.123Z-call_1.txt");
+    let file = workspace
+        .pool()
+        .open(&path)
+        .expect("the grant's pool holds it");
+    assert_eq!(file.read_at(0, 1 << 20).expect("read"), printed.as_bytes());
+}

@@ -74,9 +74,10 @@ use dekopon_policy::{
 };
 pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
-    ContinuityPolicy, Failure, GrantContinuity, MemoryContinuity, PoolCarry, PoolIsolation,
-    QuotaRefusal, RetentionPolicies, StorageEvidence, StorageFailureClass, StorageGrantPreparation,
-    StorageGrantRequest, StorageScopeCommitment,
+    AttestedConversation, ContinuityPolicy, Failure, GrantContinuity, MemoryContinuity, PoolCarry,
+    PoolIdentity, PoolIsolation, QuotaRefusal, RetentionPolicies, Spooled, StorageEvidence,
+    StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
+    WorkspaceError,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -3169,6 +3170,61 @@ impl Broker {
         })
     }
 
+    pub async fn spool_output(
+        &self,
+        peer: &AuthenticatedContext,
+        grant: Option<&AttestorGrant>,
+        attestation: &Attestation,
+        spool: OutputSpool,
+    ) -> Result<String, SpoolError> {
+        let (context, refusal) = self.resolve_context(peer, grant, attestation);
+        if let Some(refusal) = refusal {
+            report_inspection_refusal(
+                &refusal,
+                peer,
+                attestation.subjects.name(),
+                &attestation.agent,
+            );
+            return Err(SpoolError::Refused("attestation refused"));
+        }
+        let (Some(scope), Actor::Agent { agent }) = (context.chat_scope(), context.actor()) else {
+            return Err(SpoolError::Refused("not an agent's chat scope"));
+        };
+        let Some(host) = self.registry.storage_host() else {
+            return Err(SpoolError::Absent);
+        };
+        let identity = PoolIdentity::new(
+            agent.as_str(),
+            scope.level.unwrap_or_default(),
+            PoolIsolation::Shared,
+            &AttestedConversation {
+                transport_kind: scope.kind.to_string(),
+                transport: scope.transport.to_string(),
+                channel: scope.conversation.id.clone(),
+                thread: scope.conversation.thread.clone(),
+            },
+        );
+        let span = tracing::Span::current();
+        let OutputSpool {
+            name,
+            source,
+            bytes,
+        } = spool;
+        let spooled =
+            offload(move || span.in_scope(|| host.spool_output(&identity, &name, &source, bytes)))
+                .await
+                .map_err(|source| SpoolError::Task(dekopon_core::TaskOutcome::from(source)))?;
+        match spooled {
+            Ok(Spooled::Written { path }) => Ok(path),
+            Ok(Spooled::NoPool) => Err(SpoolError::Absent),
+            Err(WorkspaceError {
+                failure: Failure::QuotaExceeded(refusal),
+                ..
+            }) => Err(SpoolError::Quota(refusal)),
+            Err(error) => Err(SpoolError::Failed(error)),
+        }
+    }
+
     pub fn resolve_context(
         &self,
         peer: &AuthenticatedContext,
@@ -6148,6 +6204,32 @@ impl CarryError {
             Self::Refused(_) | Self::Quota(_) => false,
         }
     }
+}
+
+pub struct OutputSpool {
+    pub name: String,
+    pub source: std::fs::File,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    #[error("the attestation does not admit this spool: {0}")]
+    Refused(&'static str),
+    #[error("this conversation has no workspace")]
+    Absent,
+    #[error("the spool write did not complete: {}", .0.category())]
+    Task(dekopon_core::TaskOutcome),
+    #[error(
+        "the workspace is full: storage.fs.{} used {} of {}, needed {} more",
+        .0.limit.label(),
+        .0.used,
+        .0.cap,
+        .0.requested
+    )]
+    Quota(QuotaRefusal),
+    #[error("the spool write failed: {0}")]
+    Failed(WorkspaceError),
 }
 
 #[derive(Debug, Error)]

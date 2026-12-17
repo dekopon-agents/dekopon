@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, io,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -922,6 +922,8 @@ pub struct RouteLimits {
     pub script_timeout_ms: Option<u64>,
     #[serde(default)]
     pub background_job_max_runtime_ms: Option<u64>,
+    #[serde(default = "default_spool_over_bytes")]
+    pub spool_over_bytes: NonZeroUsize,
     #[serde(
         default,
         rename = "jobTimeoutMs",
@@ -938,6 +940,7 @@ impl Default for RouteLimits {
             max_duration_ms: None,
             script_timeout_ms: None,
             background_job_max_runtime_ms: None,
+            spool_over_bytes: default_spool_over_bytes(),
             _retired_job_timeout: (),
         }
     }
@@ -965,6 +968,10 @@ impl RouteLimits {
             None => DEFAULT_SCRIPT_TIMEOUT_MS,
         })
     }
+}
+
+const fn default_spool_over_bytes() -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(16 * 1024 - 1)
 }
 
 const fn default_max_steps() -> u32 {

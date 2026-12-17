@@ -8,14 +8,16 @@ use std::{
 };
 
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, WorkspaceCarry,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
+    WorkspaceCarry,
 };
 use dekopon_broker_host::{ScriptRequest, UpcallExit, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO,
-    ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError,
-    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT,
+    ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest,
+    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
+    write_frame,
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
@@ -336,6 +338,7 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
         ProtocolError::DescriptorsTruncated => "descriptors-truncated",
         ProtocolError::TooManyDescriptors => "too-many-descriptors",
         ProtocolError::MissingStreamDescriptors => "missing-stream-descriptors",
+        ProtocolError::SpoolTooLarge => "spool-too-large",
         ProtocolError::UnexpectedDescriptors => "unexpected-descriptors",
         ProtocolError::DescriptorIndex => "descriptor-index",
         ProtocolError::DescriptorFlags { .. } => "descriptor-flags",
@@ -982,6 +985,55 @@ async fn handle(
                 }
             }
         }
+        BrokerRequest::SpoolOutput {
+            attestation,
+            trace_parent,
+            name,
+            bytes,
+        } => {
+            if !claim_is_valid(Some(&attestation), None) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let Some(source) = descriptors.into_iter().next() else {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            };
+            let span = tracing::info_span!(
+                "broker.workspace.spool",
+                trace = %trace_parent.trace(),
+                subject = %attestation.subjects,
+                agent = %attestation.agent,
+                spool.bytes = bytes,
+            );
+            adopt_trace_parent(&span, trace_parent);
+            let spool = OutputSpool {
+                name,
+                source: std::fs::File::from(source),
+                bytes,
+            };
+            match broker
+                .spool_output(context, peer.attestor.as_ref(), &attestation, spool)
+                .instrument(span)
+                .await
+            {
+                Ok(path) => ResponseEnvelope::spooled(path),
+                Err(error) => {
+                    let code = match error {
+                        SpoolError::Refused(_) => ERROR_UNAUTHENTICATED,
+                        SpoolError::Absent => ERROR_STORAGE_ABSENT,
+                        SpoolError::Quota(_) => ERROR_STORAGE_QUOTA,
+                        SpoolError::Task(_) | SpoolError::Failed(_) => ERROR_STORAGE_IO,
+                    };
+                    if code != ERROR_STORAGE_ABSENT {
+                        dekopon_core::warn_event!(
+                            event: "broker_spool_refused",
+                            class: code,
+                            error: &error
+                        );
+                    }
+                    ResponseEnvelope::error(code, error.to_string())
+                }
+            }
+        }
     };
     use std::os::fd::AsFd as _;
     let descriptors = outputs
@@ -1188,6 +1240,7 @@ impl Upcaller<'_> {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
@@ -1349,6 +1402,12 @@ impl ReceivedRequest {
                     return Err(ProtocolError::UnexpectedDescriptors);
                 }
                 streams
+            }
+            BrokerRequest::SpoolOutput { .. } => {
+                if descriptors.len() > 1 {
+                    return Err(ProtocolError::UnexpectedDescriptors);
+                }
+                None
             }
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
