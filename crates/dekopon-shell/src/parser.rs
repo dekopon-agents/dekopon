@@ -1831,6 +1831,9 @@ mod tests {
         );
         assert_refusal("diff <(a) b", Refusal::ProcessSubstitution);
         assert_refusal("cat < file", Refusal::InputRedirect);
+        let advice = Refusal::InputRedirect.to_string();
+        assert!(advice.contains("`CMD PATH`"), "{advice}");
+        assert!(advice.contains("`fs cat PATH |`"), "{advice}");
         assert_refusal("select x in a; do echo $x; done", Refusal::Select);
         assert_refusal("function f { echo hi; }", Refusal::FunctionKeyword);
         assert_refusal("esac", Refusal::UnmatchedEsac);

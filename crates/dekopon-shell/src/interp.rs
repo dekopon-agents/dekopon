@@ -9,6 +9,7 @@ use array::Binding;
 mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
+mod file_operand;
 mod nesting;
 pub(crate) mod stage_out;
 use ifs::{Action, Boundary, Ifs, Kind};
@@ -122,8 +123,12 @@ impl ParsedStream<'_> {
                 return builtins::awk::run_stream(options, input, budget, emit)
                     .map_err(CommandFailure::from);
             }
-            Self::Cat(_) => unreachable!("named cat streams resolve each buffer separately"),
-            Self::Base64(_) | Self::Lines(_) | Self::Text(_) | Self::Extra(_) | Self::Jq(_) => {}
+            Self::Cat(_)
+            | Self::Base64(_)
+            | Self::Lines(_)
+            | Self::Text(_)
+            | Self::Extra(_)
+            | Self::Jq(_) => {}
         }
         let (mut reader, _charge) = input.open();
         match self {
@@ -144,38 +149,42 @@ impl ParsedStream<'_> {
                 builtins::encode::stream(arguments, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
             }
-            Self::Cat(_) | Self::Awk(_) => unreachable!("handled before opening inherited input"),
+            Self::Cat(_) => {
+                while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
+                    budget.charge_step()?;
+                    if !emit(&chunk)? {
+                        break;
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Self::Awk(_) => unreachable!("handled before opening inherited input"),
+        }
+    }
+
+    fn slice(&self) -> Vec<String> {
+        use builtins::text::lines::Selection;
+        match self {
+            Self::Lines(Selection::First(count)) => {
+                vec!["--lines".to_owned(), format!("1:{count}")]
+            }
+            Self::Lines(Selection::FirstBytes(count)) => {
+                vec!["--limit".to_owned(), count.to_string()]
+            }
+            Self::Lines(Selection::Last(_) | Selection::From(_))
+            | Self::Cat(_)
+            | Self::Base64(_)
+            | Self::Text(_)
+            | Self::Extra(_)
+            | Self::Jq(_)
+            | Self::Awk(_) => Vec::new(),
         }
     }
 }
 
-fn stage_input<'a>(
-    stdin: &'a mut [PipeReader<StageObservation>],
-    buffers: &BTreeMap<String, Vec<u8>>,
-    budget: &Budget,
-    command: &str,
-    operand: Option<&str>,
-    input: StageInput,
-) -> Result<builtins::awk::StageReader<'a>, CommandFailure> {
-    use builtins::awk::StageReader;
-    if let Some(name) = operand.filter(|name| *name != "-") {
-        check_buffer_operand(command, name)?;
-        if name == DEV_NULL {
-            return Ok(StageReader::Ready(PipeReader::default(), None));
-        }
-        let bytes = buffers.get(name).ok_or_else(|| CommandFailure::failed(format!(
-            "{command}: {name}: no such buffer; buffers exist only after `> {name}` in this script"
-        )))?;
-        let charge = budget.charge_value_bytes(bytes.len() as u64)?;
-        return Ok(StageReader::Ready(
-            PipeReader::from_bytes(bytes.clone(), None, telemetry::stage_read),
-            Some(charge),
-        ));
-    }
-    Ok(match input {
-        StageInput::Piped(reader) => StageReader::Ready(reader, None),
-        StageInput::Inherited => StageReader::Inherited(stdin.last_mut()),
-    })
+enum TextInput<'a> {
+    Stream(StageInput, Option<dekopon_process::RetainedBytes>),
+    File(&'a str),
 }
 
 impl Builtin {
@@ -192,6 +201,7 @@ impl Builtin {
                 return Ok(Executed::Result(builtins::help_result(
                     self.name(),
                     self.help(),
+                    self.operand_help(),
                 )));
             }
             BuiltinMode::Run => {}
@@ -2746,7 +2756,7 @@ impl<'a> Evaluator<'a> {
         let mut budget = self.budget.fork();
         let outcome = match parsed {
             ParsedStream::Cat(arguments) => {
-                builtins::misc::cat_stream(arguments, |name| output.named(self, name))
+                builtins::misc::cat_stream(arguments, |name| output.named(self, name, stdout_sink))
                     .map(|()| ExitCode::SUCCESS)
             }
             parsed @ (ParsedStream::Base64(_)
@@ -2754,20 +2764,50 @@ impl<'a> Evaluator<'a> {
             | ParsedStream::Text(_)
             | ParsedStream::Extra(_)
             | ParsedStream::Jq(_)
-            | ParsedStream::Awk(_)) => {
-                let (stdin, mut target) = WriteTarget::split(self);
-                match target.input(stdin, name, operand.as_deref(), input) {
-                    Ok(input) => parsed.run(input, &mut budget, &mut |bytes| {
+            | ParsedStream::Awk(_)) => match self.text_input(name, operand.as_deref(), input) {
+                Ok(TextInput::File(path)) => self.run_on_file(name, path, parsed, &mut output),
+                Ok(TextInput::Stream(input, charge)) => {
+                    use builtins::awk::StageReader;
+                    let (stdin, mut target) = WriteTarget::split(self);
+                    let input = match input {
+                        StageInput::Piped(reader) => StageReader::Ready(reader, charge),
+                        StageInput::Inherited => StageReader::Inherited(stdin.last_mut()),
+                    };
+                    parsed.run(input, &mut budget, &mut |bytes| {
                         output.write(&mut target, bytes)
-                    }),
-                    Err(failure) => Err(failure),
+                    })
                 }
-            }
+                Err(failure) => Err(failure),
+            },
         };
         output.flush_diagnostics(self);
         let status = outcome.or_else(|failure| self.absorb(failure))?;
         let outcome = output.finish(self, status);
         self.completed(outcome)
+    }
+
+    fn text_input<'n>(
+        &self,
+        command: &str,
+        name: Option<&'n str>,
+        input: StageInput,
+    ) -> Result<TextInput<'n>, CommandFailure> {
+        let Some(name) = name.filter(|name| *name != "-") else {
+            return Ok(TextInput::Stream(input, None));
+        };
+        check_buffer_operand(command, name)?;
+        if name == DEV_NULL {
+            return Ok(TextInput::Stream(
+                StageInput::Piped(PipeReader::default()),
+                None,
+            ));
+        }
+        let Some(bytes) = self.buffers.get(name) else {
+            return Ok(TextInput::File(name));
+        };
+        let charge = self.budget.charge_value_bytes(bytes.len() as u64)?;
+        let reader = PipeReader::from_bytes(bytes.clone(), None, telemetry::stage_read);
+        Ok(TextInput::Stream(StageInput::Piped(reader), Some(charge)))
     }
 
     fn failed(&mut self, failure: CommandFailure) -> Result<Executed, FatalError> {
@@ -2918,12 +2958,7 @@ impl<'a> Evaluator<'a> {
             StageInput::Piped(_) => true,
         };
         let (call_permit, feeder_permit) = self.call_permits(needs_feeder.then_some(()))?;
-        let unopened = |error: std::io::Error| {
-            crate::Streams::open_failed(&error);
-            CommandFailure::failed(format!(
-                "{capability}: failed: its standard streams could not be opened"
-            ))
-        };
+        let unopened = |error| unopened(&capability, &error);
         let (stdout, provider_stdout) = crate::Streams::socket_pair().map_err(unopened)?;
         let output = PipeReader::from_socket(stdout, None, crate::interp::telemetry::stage_read)
             .map_err(unopened)?;
@@ -3035,20 +3070,19 @@ impl<'a> Evaluator<'a> {
             }
             CapabilityCallResult::Denied { reason } => {
                 return Err(CommandFailure::Status {
-                    message: format!("{capability}: denied: {reason}"),
+                    message: denied(&capability, &reason),
                     status,
                 });
             }
             CapabilityCallResult::Failed { error, detail } => {
-                let message = match detail {
-                    Some(detail) => format!("{capability}: failed: {error}: {detail}"),
-                    None => format!("{capability}: failed: {error}"),
-                };
-                return Err(CommandFailure::Status { message, status });
+                return Err(CommandFailure::Status {
+                    message: call_failed(&capability, &error, detail.as_ref()),
+                    status,
+                });
             }
             CapabilityCallResult::NotFound => {
                 return Err(CommandFailure::Status {
-                    message: format!("{capability}: capability not found"),
+                    message: call_not_found(&capability),
                     status,
                 });
             }
@@ -3120,16 +3154,13 @@ impl<'a> Evaluator<'a> {
                 }
             }
             CapabilityCallResult::Denied { reason } => {
-                capture.push(&format!("{capability}: denied: {reason}"));
+                capture.push(&denied(&capability, &reason));
             }
             CapabilityCallResult::Failed { error, detail } => {
-                capture.push(&match detail {
-                    Some(detail) => format!("{capability}: failed: {error}: {detail}"),
-                    None => format!("{capability}: failed: {error}"),
-                });
+                capture.push(&call_failed(&capability, &error, detail.as_ref()));
             }
             CapabilityCallResult::NotFound => {
-                capture.push(&format!("{capability}: capability not found"));
+                capture.push(&call_not_found(&capability));
             }
         }
         let diagnostics = capture.finish();
@@ -5486,6 +5517,32 @@ fn json_value_bytes(text: &str) -> Option<u64> {
         }
     }
     Some(total)
+}
+
+fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {
+    crate::Streams::open_failed(error);
+    CommandFailure::failed(format!(
+        "{capability}: failed: its standard streams could not be opened"
+    ))
+}
+
+fn denied(capability: &str, reason: &str) -> String {
+    format!("{capability}: denied: {reason}")
+}
+
+fn call_failed(
+    capability: &str,
+    error: &str,
+    detail: Option<&crate::ProviderFailureDetail>,
+) -> String {
+    match detail {
+        Some(detail) => format!("{capability}: failed: {error}: {detail}"),
+        None => format!("{capability}: failed: {error}"),
+    }
+}
+
+fn call_not_found(capability: &str) -> String {
+    format!("{capability}: capability not found")
 }
 
 fn check_buffer_operand(command: &str, name: &str) -> Result<(), CommandFailure> {

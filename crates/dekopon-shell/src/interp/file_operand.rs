@@ -1,0 +1,162 @@
+use std::cell::LazyCell;
+
+use super::*;
+
+const WORD: &str = "fs";
+const READ: &str = "fs.read";
+const READER_GONE: u8 = 141;
+
+impl Evaluator<'_> {
+    pub(super) fn cat_file(&mut self, path: &str, sink: &Sink) -> Result<bool, CommandFailure> {
+        if path == "-" {
+            return Err(CommandFailure::failed(
+                "cat: -: no such buffer; buffers exist only after `> -` in this script",
+            ));
+        }
+        let mut output = StageOut::new(self, sink, OutputMode::Copy);
+        let read = self.run_on_file("cat", path, ParsedStream::Cat(&[]), &mut output);
+        let finished = output.finish(self, ExitCode::SUCCESS);
+        read?;
+        finished?;
+        Ok(!self.reader_gone)
+    }
+
+    pub(super) fn run_on_file(
+        &mut self,
+        command: &str,
+        path: &str,
+        operation: ParsedStream<'_>,
+        output: &mut StageOut,
+    ) -> Result<ExitCode, CommandFailure> {
+        if !self.invoker.has_command_word(WORD) || !self.invoker.is_granted(READ) {
+            return Err(CommandFailure::failed(format!(
+                "{command}: {path}: no such buffer, nor a readable workspace file: this agent has no `{READ}`"
+            )));
+        }
+        self.budget.check_deadline()?;
+        let mut arguments = vec!["cat".to_owned(), path.to_owned()];
+        arguments.extend(operation.slice());
+        let [permit] = self.budget.tree().shell_threads().reserve()?;
+        let (stdout, provider_stdout) =
+            crate::Streams::socket_pair().map_err(|error| unopened(WORD, &error))?;
+        let reader = PipeReader::from_socket(stdout, None, telemetry::stage_read)
+            .map_err(|error| unopened(WORD, &error))?;
+        let ended = reader.ended();
+        self.budget.charge_capability_call()?;
+
+        self.counters.charge(CommandKind::ProviderCommand);
+        let span = telemetry::command_span(
+            WORD,
+            CommandKind::ProviderCommand,
+            arguments.len(),
+            self.invoker.participant_handle(),
+        );
+        if !span.is_disabled() {
+            telemetry::record_arguments(&span, &arguments);
+        }
+        let call = crate::RunCall {
+            word: WORD.to_owned(),
+            argv: arguments.into_iter().map(crate::Arg::Text).collect(),
+        };
+        let streams = crate::Streams {
+            stdin: None,
+            stdout: OwnedFd::from(provider_stdout),
+        };
+        let invoker = self.invoker;
+        let tree = self.budget.tree().clone();
+        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: this call, which joins the call thread before returning; bound: its ShellThreads permit"
+        )]
+        let outcome = thread::scope(|scope| {
+            let call = match permit.spawn(scope, CALL_THREAD, || {
+                tracing::dispatcher::with_default(&dispatcher, || {
+                    span.in_scope(|| invoker.run(call, streams, &tree))
+                })
+            }) {
+                Ok(call) => call,
+                Err(error) => {
+                    self.budget.refund_capability_call();
+                    return Err(CommandFailure::failed(format!(
+                        "{command}: {WORD}: failed: its call thread could not start: {error}"
+                    )));
+                }
+            };
+            let result = LazyCell::new(|| {
+                call.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            let mut budget = self.budget.fork();
+            let (_, mut target) = WriteTarget::split(self);
+            let outcome = operation.run(
+                builtins::awk::StageReader::Ready(reader, None),
+                &mut budget,
+                &mut |bytes| {
+                    // Output computed at the end of input, such as a count, is wrong if the read failed.
+                    if ended.load(atomic::Ordering::Relaxed)
+                        && let Some(failure) = read_failure(command, path, &result)
+                    {
+                        return Err(failure);
+                    }
+                    output.write(&mut target, bytes)
+                },
+            );
+            let outcome = outcome.and_then(|status| match read_failure(command, path, &result) {
+                Some(failure) => Err(failure),
+                None => Ok(status),
+            });
+
+            let (_, returned) = called(&result);
+            let status = ExitCode::from(returned);
+            span.record("shell.command.exit_code", status.get());
+            span.record("outcome", telemetry::outcome_label(status));
+            self.counters.record_status(status);
+            if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
+                for line in stderr.lines() {
+                    self.write_line(line);
+                }
+            }
+            match &*result {
+                crate::RunResult::Returned(_) => self.budget.refund_capability_call(),
+                crate::RunResult::Invoked { .. } | crate::RunResult::Uncertain(_) => {}
+            }
+            outcome
+        });
+        self.budget.check_deadline()?;
+        outcome
+    }
+}
+
+fn called(result: &crate::RunResult) -> (&str, &CapabilityCallResult) {
+    match result {
+        crate::RunResult::Invoked {
+            capability, result, ..
+        } => (capability, result),
+        crate::RunResult::Uncertain(result) | crate::RunResult::Returned(result) => (WORD, result),
+    }
+}
+
+fn read_failure(command: &str, path: &str, result: &crate::RunResult) -> Option<CommandFailure> {
+    let (capability, result) = called(result);
+    let message = match result {
+        CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
+            return None;
+        }
+        // The command took what it needed and closed the pipe, as `head` does.
+        CapabilityCallResult::Exited { status, .. } if status.get() == READER_GONE => return None,
+        CapabilityCallResult::Exited { status, stderr } => match stderr.trim_end() {
+            "" => format!("{path}: `{WORD} cat` exited with status {status}"),
+            stderr => stderr.to_owned(),
+        },
+        CapabilityCallResult::Denied { reason } => denied(capability, reason),
+        CapabilityCallResult::Failed { error, detail } => {
+            call_failed(capability, error, detail.as_ref())
+        }
+        CapabilityCallResult::NotFound => call_not_found(capability),
+    };
+    Some(CommandFailure::Status {
+        message: format!("{command}: {message}"),
+        status: ExitCode::from(result),
+    })
+}

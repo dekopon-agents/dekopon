@@ -215,7 +215,7 @@ impl std::fmt::Display for Refusal {
             Self::Subshell => formatter.write_str("subshells `( ... )` are not supported: this shell forks no processes; use a function instead"),
             Self::MultipleHereDocuments => formatter.write_str("a command accepts at most one here-document"),
             Self::ProcessSubstitution => formatter.write_str("process substitution `<( ... )` is not supported: this shell forks no processes and has no file descriptors"),
-            Self::InputRedirect => formatter.write_str("input redirection `<` is not supported: there are no files; pipe a value or `cat` a named buffer instead"),
+            Self::InputRedirect => formatter.write_str("input redirection `<` is not supported: name the file or buffer, as in `CMD PATH`, or pipe the file with `fs cat PATH |`"),
             Self::ExpectedCommand { found } => write!(formatter, "expected a command, found {found}"),
             Self::ParameterPattern { character } => write!(formatter, "`${{NAME}}` patterns are literal: `{character}` is not supported; slice with `jq`"),
             Self::ArithmeticTokenLimit => write!(formatter, "an arithmetic expansion may hold at most {MAX_ARITHMETIC_TOKENS} tokens; split the calculation across assignments"),
