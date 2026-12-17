@@ -1,34 +1,30 @@
 # Memory
 
 An agent remembers a conversation by replaying its transcript into the next prompt. The gateway
-keeps replayed history stable so the provider's prompt cache keeps matching. The keys are in
-[`config/memory.rs`](../crates/dekopon-gatewayd/src/config/memory.rs) and the route's `memory:`
-block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
+keeps replayed history stable so the provider's prompt cache keeps matching.
 
 ## The journal and its summaries
 
-With storage configured, the gateway appends one record per persistent turn after the
-reply: the message as the model received it, with its gateway notices, time sample, memory notes and
-reply-mode instruction, then the answer, reasoning, and every tool call with its result. Outside a
-direct message, a message listing the conversation's files keeps only its text and arrival markers.
-A Slack room record keeps authored text, delivered replies, tool exchanges and room notices. It
-excludes unsent drafts and keeps the message as sent only without forwarded text.
+With storage configured, the gateway appends one record per persistent turn after the reply: the
+message as the model received it, then the answer, reasoning, and every tool call with its result.
+Outside a direct message, a message listing the conversation's files keeps only its text and
+arrival markers. A Slack room record keeps authored text, delivered replies, tool exchanges and
+room notices. It excludes unsent drafts and keeps the message as sent only without forwarded text.
 Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
 by age and per-agent size.
 
 Background summaries are off by default. Set `summaries: {}` on the route or agent to enable them.
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
-Each part adds detail, from a gist (`summary-1`) to the fullest account. No reply or turn waits on
-them, and a failed part stays failed, never faked.
+No reply or turn waits on them, and a failed part stays failed, never faked.
 Summary calls are metered but never admitted against the agent's token budget, which does not cap
 them.
 
 ## The ladder
 
 The newest records, the hot window, replay as originals. An older record replays at one rung.
-The ladder descends from the original through summaries of decreasing detail to a metadata line
-(number, time, size, and each tool call's outcome). Summary and metadata rungs are text in one
-leading `[gateway: earlier conversation]` message, never executable tool calls.
+The ladder descends from the original through summaries of decreasing detail to a metadata line.
+Summary and metadata rungs are text in one leading `[gateway: earlier conversation]` message, never
+executable tool calls.
 
 An older record starts at its pin, else the decider's choice, else its fullest summary, else the
 original. It changes rung only when:
@@ -74,10 +70,9 @@ down. Record reads enforce expiry and the same [audience](#who-the-history-repla
 ## The decider
 
 `selection: {decider: …}` adds a second opinion to the ladder. At most once per turn, the gateway
-asks a broker capability where the oldest undecided older record should start. It sees metadata only
-(whether bash ran, outcome, exit status, age, size, pin), never text, and may choose only that
-record's summaries or metadata. The broker authorizes the call like any other. The choice applies at
-the next repack; a refusal or invalid answer leaves the ladder in charge.
+asks a broker capability where the oldest undecided older record should start. It sees metadata
+only, never text, and may choose only that record's summaries or metadata. The choice applies at the
+next repack; a refusal or invalid answer leaves the ladder in charge.
 
 ## Attachment summaries
 
@@ -115,7 +110,6 @@ accepted; the model never records. Stored turns never enter a prompt on their ow
 not deduplicate; nothing is exported or encrypted at rest. A fourth route, granted separately,
 deletes given turns from the sender's durable memory.
 
-Only agents in `enabledAgents` get durable memory.
 [`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective
 authority changes, including GitHub facts or triggers a policy reads. Message and probe
 turns share one. `relaxed` never rotates.
@@ -124,6 +118,13 @@ turns share one. `relaxed` never rotates.
 |---|---|
 | capabilities, providers, storage access, HTTP authority, CA bytes | limits, timeouts, artifact digests, binding names, map revision |
 | applicable request policy, secret references, sinks | inapplicable policy, labels |
+
+## Big script results
+
+A big script result replays as its first and last lines and the path of a `spool/` file in the
+conversation's shared workspace holding what one `fs cat` can return; read it with
+`fs cat PATH --lines A:B` or `rg -n PATTERN PATH`. No grant writes it; whatever reads the workspace
+reads it. A full pool drops its oldest spools, never another file.
 
 ## Memory never grants authority
 

@@ -1789,6 +1789,7 @@ dependencies = [
  "regex-bites",
  "rustix",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

@@ -28,6 +28,7 @@ jaq-json.workspace = true
 jaq-std.workspace = true
 regex-bites.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

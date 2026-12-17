@@ -1,4 +1,10 @@
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{self, Write as _},
+    num::NonZeroUsize,
+    time::Duration,
+};
 
 use dekopon_process::{LimitExceeded, Limits, RetainedBytes, TreeContext};
 
@@ -109,6 +115,162 @@ pub struct OutputBuffer {
     truncated: bool,
     pending: String,
     pending_truncated: bool,
+    whole: Option<Capture>,
+}
+
+// Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
+#[derive(Debug)]
+struct Capture {
+    over: NonZeroUsize,
+    bytes: u64,
+    newlines: u64,
+    open_line: bool,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    copy: Spill,
+}
+
+// Held in memory until the output passes the spool size, so a short result never opens a file.
+#[derive(Debug)]
+enum Spill {
+    Held,
+    Spilled(SpoolCopy),
+    Lost(io::ErrorKind),
+}
+
+const GAP: &str = "\n...\n";
+
+fn spool_ceiling() -> usize {
+    usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES).unwrap_or(usize::MAX)
+}
+
+impl Capture {
+    fn new(over: NonZeroUsize) -> Self {
+        Self {
+            over,
+            bytes: 0,
+            newlines: 0,
+            open_line: false,
+            head: Vec::new(),
+            tail: Vec::new(),
+            copy: Spill::Held,
+        }
+    }
+
+    fn half(&self) -> usize {
+        self.over.get().saturating_sub(GAP.len()) / 2
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let Some(&last) = bytes.last() else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+        self.newlines = self
+            .newlines
+            .saturating_add(bytes.iter().filter(|byte| **byte == b'\n').count() as u64);
+        self.open_line = last != b'\n';
+        let into_head = bytes
+            .len()
+            .min(self.over.get().saturating_sub(self.head.len()));
+        let (first, rest) = bytes.split_at(into_head);
+        self.head.extend_from_slice(first);
+        let keep = self.half().saturating_add(1);
+        if bytes.len() >= keep {
+            self.tail.clear();
+            self.tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+        } else {
+            self.tail.extend_from_slice(bytes);
+            if self.tail.len() > keep.saturating_mul(2) {
+                self.tail.drain(..self.tail.len() - keep);
+            }
+        }
+        self.copy = match std::mem::replace(&mut self.copy, Spill::Held) {
+            Spill::Held if rest.is_empty() => Spill::Held,
+            Spill::Held => match SpoolCopy::open(&self.head) {
+                Ok(copy) => copy.append(rest),
+                Err(error) => lost(&error),
+            },
+            Spill::Spilled(copy) => copy.append(rest),
+            lost @ Spill::Lost(_) => lost,
+        };
+    }
+
+    fn lines(&self) -> u64 {
+        self.newlines.saturating_add(u64::from(self.open_line))
+    }
+
+    // Each end keeps whole lines when one fits, else the bytes nearest that end of the stream.
+    fn preview(&self) -> String {
+        let half = self.half();
+        let window = &self.head[..self.head.len().min(half.saturating_add(1))];
+        let first = match window.iter().rposition(|byte| *byte == b'\n') {
+            Some(end) => &window[..end],
+            None => &window[..window.len().min(half)],
+        };
+        let first = match std::str::from_utf8(first) {
+            Err(error) if error.error_len().is_none() => &first[..error.valid_up_to()],
+            Ok(_) | Err(_) => first,
+        };
+        let tail = self.tail.strip_suffix(b"\n").unwrap_or(&self.tail);
+        let window = &tail[tail.len().saturating_sub(half.saturating_add(1))..];
+        let mut last = match window.iter().position(|byte| *byte == b'\n') {
+            Some(start) => &window[start + 1..],
+            None => &window[window.len().saturating_sub(half)..],
+        };
+        while let Some((byte, rest)) = last.split_first()
+            && byte & 0xC0 == 0x80
+        {
+            last = rest;
+        }
+        format!("{}{GAP}{}", fitted(first, half), fitted(last, half))
+    }
+}
+
+fn fitted(bytes: &[u8], budget: usize) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    text.truncate(text.floor_char_boundary(budget));
+    text
+}
+
+fn lost(error: &io::Error) -> Spill {
+    dekopon_core::warn_event!(
+        event: "shell_output_spool_lost",
+        class: error.kind(),
+        error: error,
+        errno = error.raw_os_error()
+    );
+    Spill::Lost(error.kind())
+}
+
+#[derive(Debug)]
+struct SpoolCopy {
+    file: File,
+    kept: u64,
+}
+
+impl SpoolCopy {
+    fn open(head: &[u8]) -> io::Result<Self> {
+        let mut file = tempfile::tempfile()?;
+        let held = &head[..head.len().min(spool_ceiling())];
+        file.write_all(held)?;
+        Ok(Self {
+            file,
+            kept: held.len() as u64,
+        })
+    }
+
+    fn append(mut self, bytes: &[u8]) -> Spill {
+        let room = dekopon_core::MAX_SPOOLED_OUTPUT_BYTES.saturating_sub(self.kept);
+        let take = bytes.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+        match self.file.write_all(&bytes[..take]) {
+            Ok(()) => {
+                self.kept = self.kept.saturating_add(take as u64);
+                Spill::Spilled(self)
+            }
+            Err(error) => lost(&error),
+        }
+    }
 }
 
 impl OutputBuffer {
@@ -125,6 +287,34 @@ impl OutputBuffer {
             truncated: false,
             pending: String::new(),
             pending_truncated: false,
+            whole: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn spooling(mut self, over: Option<NonZeroUsize>) -> Self {
+        self.whole = over.map(Capture::new);
+        self
+    }
+
+    pub(crate) fn capture(&mut self, bytes: &[u8]) {
+        if let Some(whole) = &mut self.whole {
+            whole.push(bytes);
+        }
+    }
+
+    fn held(&self) -> Option<&[u8]> {
+        match &self.whole {
+            Some(Capture {
+                copy: Spill::Held,
+                head,
+                ..
+            }) => Some(head),
+            Some(Capture {
+                copy: Spill::Spilled(_) | Spill::Lost(_),
+                ..
+            })
+            | None => None,
         }
     }
 
@@ -137,6 +327,10 @@ impl OutputBuffer {
     }
 
     pub(crate) fn remaining_bytes(&self) -> usize {
+        if let Some(whole) = &self.whole {
+            return usize::try_from(whole.bytes)
+                .map_or(0, |bytes| spool_ceiling().saturating_sub(bytes));
+        }
         self.max_bytes
             .saturating_sub(self.head_bytes)
             .saturating_sub(self.pending.len())
@@ -166,6 +360,11 @@ impl OutputBuffer {
     }
 
     pub fn push_fragment(&mut self, fragment: &str) {
+        self.capture(fragment.as_bytes());
+        self.show_fragment(fragment);
+    }
+
+    pub(crate) fn show_fragment(&mut self, fragment: &str) {
         for (index, part) in fragment.split('\n').enumerate() {
             if index != 0 {
                 self.flush_pending();
@@ -186,6 +385,7 @@ impl OutputBuffer {
 
     pub fn push_block(&mut self, block: &str) {
         self.push_fragment(block);
+        self.capture(b"\n");
         self.flush_pending();
     }
 
@@ -233,11 +433,14 @@ impl OutputBuffer {
 
     #[must_use]
     pub fn is_truncated(&self) -> bool {
-        self.truncated
+        self.truncated && self.held().is_none()
     }
 
     #[must_use]
     pub fn render(&self) -> String {
+        if let Some(held) = self.held() {
+            return String::from_utf8_lossy(held.strip_suffix(b"\n").unwrap_or(held)).into_owned();
+        }
         let mut lines = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         lines.extend(self.head.iter().cloned());
         if self.truncated {
@@ -255,6 +458,92 @@ impl OutputBuffer {
         }
         lines.join("\n")
     }
+
+    pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {
+        let whole = self.whole.take()?;
+        let (bytes, lines, preview) = (whole.bytes, whole.lines(), whole.preview());
+        let copy = match whole.copy {
+            Spill::Held => {
+                self.whole = Some(whole);
+                return None;
+            }
+            Spill::Spilled(copy) => Ok(copy),
+            Spill::Lost(kind) => Err(kind),
+        };
+        Some(WholeOutput {
+            copy,
+            bytes,
+            lines,
+            preview,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct WholeOutput {
+    copy: Result<SpoolCopy, io::ErrorKind>,
+    bytes: u64,
+    lines: u64,
+    preview: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Kept {
+    Nowhere,
+    Spooled { path: String },
+    Failed { reason: String },
+}
+
+impl WholeOutput {
+    #[must_use]
+    pub fn copy(&self) -> Option<(&File, u64)> {
+        self.copy.as_ref().ok().map(|copy| (&copy.file, copy.kept))
+    }
+
+    #[must_use]
+    pub fn settle(self, kept: Kept, cut: String) -> String {
+        let copy = match self.copy {
+            Ok(copy) => copy,
+            Err(kind) => {
+                return format!(
+                    "{cut}\n[the whole output could not be kept: the shell's temporary copy failed ({kind})]"
+                );
+            }
+        };
+        let path = match kept {
+            Kept::Nowhere => return cut,
+            Kept::Failed { reason } => {
+                return format!("{cut}\n[the whole output could not be kept: {reason}]");
+            }
+            Kept::Spooled { path } => path,
+        };
+        let held = if copy.kept < self.bytes {
+            format!(
+                "the first {} bytes are in {path}; read them",
+                grouped(copy.kept)
+            )
+        } else {
+            format!("the whole output is in {path}; read it")
+        };
+        format!(
+            "{}\n[incomplete: {} bytes, {} lines; {held} with fs cat {path} --lines A:B or rg -n PATTERN {path}]",
+            self.preview,
+            grouped(self.bytes),
+            grouped(self.lines),
+        )
+    }
+}
+
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn clamp_line(line: &str, maximum: usize) -> String {
@@ -273,8 +562,31 @@ fn clamp_line(line: &str, maximum: usize) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{Budget, OutputBuffer};
+    use super::{Budget, Kept, OutputBuffer, WholeOutput};
     use dekopon_process::{LimitExceeded, Limits};
+    use std::{io::Read as _, num::NonZeroUsize};
+
+    const SPOOL_OVER: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16 * 1024 - 1);
+
+    fn spooling() -> OutputBuffer {
+        OutputBuffer::new(&Limits::default()).spooling(Some(SPOOL_OVER))
+    }
+
+    fn numbered(lines: usize, width: usize) -> String {
+        (0..lines)
+            .map(|index| format!("{index:0width$}\n"))
+            .collect()
+    }
+
+    fn copied(whole: &WholeOutput) -> Vec<u8> {
+        let (file, len) = whole.copy().expect("a copy");
+        let mut bytes = Vec::new();
+        let mut reader = file.try_clone().unwrap();
+        std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(0)).unwrap();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, len);
+        bytes
+    }
 
     #[test]
     fn step_budget_trips_at_the_configured_ceiling() {
@@ -472,6 +784,145 @@ mod tests {
         assert_eq!(
             rendered,
             "... Output truncated (1 total lines) ...\nhead zzzzzzz..."
+        );
+    }
+
+    #[test]
+    fn output_over_the_spool_size_is_copied_whole_and_previewed_in_the_spool_size() {
+        let printed = numbered(3_000, 33);
+        assert_eq!(printed.len(), 102_000);
+        let mut buffer = spooling();
+        buffer.push_fragment(&printed);
+        buffer.finish();
+        let cut = buffer.render();
+        let whole = buffer.take_whole().expect("spooled");
+
+        assert_eq!(copied(&whole), printed.as_bytes());
+        let text = whole.settle(
+            Kept::Spooled {
+                path: "spool/20261216T000000.000Z-call_1.txt".to_owned(),
+            },
+            cut,
+        );
+        let (preview, incomplete) = text.rsplit_once('\n').expect("an incomplete line");
+        assert!(preview.len() <= SPOOL_OVER.get(), "{}", preview.len());
+        assert!(preview.starts_with(&format!("{:033}\n", 0)), "{preview}");
+        assert!(preview.ends_with(&format!("{:033}", 2_999)), "{preview}");
+        assert_eq!(
+            incomplete,
+            "[incomplete: 102,000 bytes, 3,000 lines; the whole output is in \
+             spool/20261216T000000.000Z-call_1.txt; read it with fs cat \
+             spool/20261216T000000.000Z-call_1.txt --lines A:B or rg -n PATTERN \
+             spool/20261216T000000.000Z-call_1.txt]"
+        );
+    }
+
+    #[test]
+    fn output_within_the_spool_size_passes_through_and_opens_no_copy() {
+        let printed = "x".repeat(4 * 1024);
+        let mut buffer = spooling();
+        buffer.push_block(&printed);
+        buffer.finish();
+
+        assert_eq!(buffer.render(), printed);
+        assert!(buffer.take_whole().is_none());
+    }
+
+    #[test]
+    fn output_within_the_spool_size_passes_through_whatever_its_line_count() {
+        let printed = "x\n".repeat(2_048);
+        let mut buffer = spooling();
+        buffer.push_fragment(&printed);
+        buffer.finish();
+
+        assert!(!buffer.is_truncated());
+        assert_eq!(Some(buffer.render().as_str()), printed.strip_suffix('\n'));
+        assert!(buffer.take_whole().is_none());
+    }
+
+    #[test]
+    fn the_preview_keeps_both_ends_of_the_stream_even_inside_one_line() {
+        let preview = |printed: &str| {
+            let mut buffer = spooling();
+            buffer.push_fragment(printed);
+            buffer.finish();
+            let preview = buffer.take_whole().expect("spooled").preview;
+            assert!(preview.len() <= SPOOL_OVER.get(), "{}", preview.len());
+            preview
+        };
+        let mut long_first = format!("START{}\n", "a".repeat(200_000));
+        long_first.extend((0..100).map(|index| format!("line {index}\n")));
+        let shown = preview(&long_first);
+        assert!(shown.starts_with("STARTaaa"), "{shown}");
+        assert!(shown.ends_with("\nline 98\nline 99"), "{shown}");
+
+        let shown = preview(&format!("FIRST{}LAST", "b".repeat(131_000)));
+        assert!(shown.starts_with("FIRSTbbb"), "{shown}");
+        assert!(shown.ends_with("bbbLAST"), "{shown}");
+    }
+
+    #[test]
+    fn without_a_spool_size_nothing_is_copied() {
+        let mut buffer = OutputBuffer::new(&Limits::default());
+        buffer.push_fragment(&numbered(3_000, 33));
+        buffer.finish();
+
+        assert!(buffer.is_truncated());
+        assert!(buffer.take_whole().is_none());
+    }
+
+    #[test]
+    fn the_copy_stops_at_the_ceiling_and_the_note_says_how_much_it_holds() {
+        let ceiling = usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES).unwrap();
+        let line = format!("{}\n", "y".repeat(1023));
+        let mut buffer = spooling();
+        for _ in 0..(ceiling / line.len() + 2) {
+            buffer.push_fragment(&line);
+        }
+        buffer.push_fragment("the last line\n");
+        buffer.finish();
+        let cut = buffer.render();
+        let whole = buffer.take_whole().expect("spooled");
+
+        assert_eq!(whole.copy().expect("a copy").1, ceiling as u64);
+        let text = whole.settle(
+            Kept::Spooled {
+                path: "spool/a.txt".to_owned(),
+            },
+            cut,
+        );
+        assert!(text.contains("\nthe last line\n[incomplete: "), "{text}");
+        assert!(
+            text.ends_with(
+                "the first 16,777,216 bytes are in spool/a.txt; read them with fs cat spool/a.txt \
+                 --lines A:B or rg -n PATTERN spool/a.txt]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unkept_copy_leaves_todays_cut_and_a_failure_names_its_cause() {
+        let render = |kept| {
+            let mut buffer = spooling();
+            buffer.push_fragment(&numbered(3_000, 33));
+            buffer.finish();
+            let cut = buffer.render();
+            (
+                cut.clone(),
+                buffer.take_whole().expect("spooled").settle(kept, cut),
+            )
+        };
+
+        let (cut, nowhere) = render(Kept::Nowhere);
+        assert_eq!(nowhere, cut);
+        assert!(cut.contains("Output truncated"), "{cut}");
+        let (cut, failed) = render(Kept::Failed {
+            reason: "the workspace is full".to_owned(),
+        });
+        assert_eq!(
+            failed,
+            format!("{cut}\n[the whole output could not be kept: the workspace is full]")
         );
     }
 }

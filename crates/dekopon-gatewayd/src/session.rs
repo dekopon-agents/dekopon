@@ -3767,6 +3767,8 @@ async fn session_turn(
         leg
     };
     let leg = Arc::new(leg);
+    let spool_leg = Arc::clone(&leg);
+    let spool_over_bytes = route.spool_over_bytes;
     let notes = (message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
@@ -3903,11 +3905,15 @@ async fn session_turn(
                 tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
-                    limits: shell,
+                    limits: ShellLimits {
+                        spool_over_bytes: Some(spool_over_bytes),
+                        ..shell
+                    },
                     calls,
                     threads,
                 },
                 table: participant_table,
+                spool: spool_leg,
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;

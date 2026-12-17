@@ -88,6 +88,7 @@ mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
 pub mod limits;
+pub use limits::{Kept, WholeOutput};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
@@ -516,13 +517,14 @@ impl From<&CapabilityCallResult> for ExitCode {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct ScriptOutcome {
     pub output: String,
     pub exit_code: ExitCode,
     pub truncated: bool,
     pub capability_calls: u32,
     pub steps: u64,
+    pub whole: Option<WholeOutput>,
 }
 
 impl ScriptOutcome {
@@ -535,6 +537,7 @@ impl ScriptOutcome {
             truncated: false,
             capability_calls: 0,
             steps: 0,
+            whole: None,
         }
     }
 }
@@ -606,7 +609,11 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ScriptOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        interp::run_with_tree(script, None, stdin, invoker, self.limits, tree)
+        let limits = Limits {
+            spool_over_bytes: None,
+            ..self.limits
+        };
+        interp::run_with_tree(script, None, stdin, invoker, limits, tree)
     }
 
     pub fn run_seed(
@@ -1528,6 +1535,86 @@ mod tests {
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
         assert!(start.elapsed() < std::time::Duration::from_millis(1500));
         assert_eq!(*invoker.seen.lock(), [true]);
+    }
+
+    #[test]
+    fn a_root_script_spools_its_output_and_a_child_script_never_does() {
+        let invoker = ChildInputInvoker {
+            seen: Mutex::new(Vec::new()),
+            read: false,
+        };
+        let limits = Limits {
+            spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
+            ..Limits::default()
+        };
+        let script = "x=0123456789abcdef; for _ in 1 2 3 4 5 6 7 8 9 10 11; do x=$x$x; done; printf %s \"$x\"";
+        let tree = || TreeContext::new(limits, CallBudget::new(16), crate::test_threads());
+        let interpreter = Interpreter::new(limits, crate::test_threads());
+
+        let root = interpreter.run_with_tree(script, &invoker, &tree());
+        let child = interpreter.run_child(script, None, &invoker, &tree());
+
+        assert_eq!(
+            root.whole
+                .and_then(|whole| whole.copy().map(|(_, len)| len)),
+            Some(32_768)
+        );
+        assert_eq!(child.output.len(), 32_768);
+        assert!(child.whole.is_none());
+    }
+
+    fn spooling_run(script: &str) -> crate::ScriptOutcome {
+        let invoker = ChildInputInvoker {
+            seen: Mutex::new(Vec::new()),
+            read: false,
+        };
+        let limits = Limits {
+            spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
+            ..Limits::default()
+        };
+        Interpreter::new(limits, crate::test_threads()).run(script, &invoker)
+    }
+
+    fn spooled_bytes(outcome: &crate::ScriptOutcome) -> Vec<u8> {
+        use std::os::unix::fs::FileExt as _;
+        let (file, len) = outcome
+            .whole
+            .as_ref()
+            .and_then(crate::WholeOutput::copy)
+            .expect("a spooled copy");
+        let mut bytes = vec![0; usize::try_from(len).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn diagnostics_redirected_around_a_pipe_are_copied_whole() {
+        let lines = "i=0; while [ $i -lt 3000 ]; do echo $((1000000000 + i)); i=$((i+1)); done";
+        let printed = (0..3000)
+            .map(|index| format!("{}\n", 1_000_000_000 + index))
+            .collect::<String>();
+        for script in [format!("{lines} | cat >&2"), format!("{lines} >&2 | cat")] {
+            let outcome = spooling_run(&script);
+            assert!(spooled_bytes(&outcome) == printed.as_bytes(), "{script}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_copied_and_counted_as_written() {
+        let outcome = spooling_run(
+            "x=////; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do x=$x$x; done; printf %s \"$x\" | base64 -d",
+        );
+        assert_eq!(spooled_bytes(&outcome), vec![0xff; 24_576]);
+        let text = outcome.whole.expect("spooled").settle(
+            crate::Kept::Spooled {
+                path: "spool/a.txt".to_owned(),
+            },
+            outcome.output,
+        );
+        assert!(
+            text.contains("[incomplete: 24,576 bytes, 1 lines; "),
+            "{text}"
+        );
     }
 
     struct PanickingInputInvoker {

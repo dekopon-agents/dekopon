@@ -155,6 +155,7 @@ fn outcome(exit: u8, output: &str, truncated: bool) -> ScriptOutcome {
         truncated,
         capability_calls: 0,
         steps: 0,
+        whole: None,
     }
 }
 

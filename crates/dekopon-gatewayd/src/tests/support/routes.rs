@@ -38,6 +38,7 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         },
         max_duration: None,
         script_timeout: Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS),
+        spool_over_bytes: crate::config::RouteLimits::default().spool_over_bytes,
         background_job_max_runtime: Duration::from_secs(300),
         progress_detail: ProgressDetail::Plain,
         steering: crate::config::Steering::Abort,

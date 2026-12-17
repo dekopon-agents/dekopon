@@ -82,6 +82,7 @@ impl ScriptRuntime for FixedRuntime<'_> {
             truncated: false,
             capability_calls: 2,
             steps: 9,
+            whole: None,
         }
     }
 

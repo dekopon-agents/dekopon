@@ -8,7 +8,7 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 use tokio::sync::watch;
 mod threads;
 mod tree;
@@ -32,6 +32,7 @@ pub struct Limits {
     pub timeout: Duration,
     pub max_capability_calls: u32,
     pub max_value_bytes: u64,
+    pub spool_over_bytes: Option<NonZeroUsize>,
 }
 
 impl Default for Limits {
@@ -44,6 +45,7 @@ impl Default for Limits {
             timeout: DEFAULT_TIMEOUT,
             max_capability_calls: DEFAULT_MAX_CAPABILITY_CALLS,
             max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
+            spool_over_bytes: None,
         }
     }
 }

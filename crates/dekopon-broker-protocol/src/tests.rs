@@ -3723,3 +3723,24 @@ async fn a_refusing_broker_is_retried_until_the_connect_window_ends() {
     assert!(started.elapsed() >= window);
     assert!(matches!(error, ClientError::Connect { .. }), "{error:?}");
 }
+
+#[test]
+fn a_spool_over_the_spooled_output_ceiling_is_refused() {
+    let request = BrokerRequest::SpoolOutput {
+        attestation: Attestation::for_chat(
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+            agent(),
+            scope(),
+        ),
+        trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            .parse()
+            .expect("trace parent"),
+        name: "20261216T101530.123Z-call_1.txt".to_owned(),
+        bytes: 2 * dekopon_core::MAX_SPOOLED_OUTPUT_BYTES,
+    };
+
+    assert!(matches!(
+        request.validate(),
+        Err(ProtocolError::SpoolTooLarge)
+    ));
+}

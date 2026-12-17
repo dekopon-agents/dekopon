@@ -793,6 +793,7 @@ async fn wake_reason_returns_the_batch_the_claim_carries() {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }

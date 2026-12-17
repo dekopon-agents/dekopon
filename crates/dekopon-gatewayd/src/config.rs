@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, io,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -950,6 +950,8 @@ pub struct RouteLimits {
     pub script_timeout_ms: Option<u64>,
     #[serde(default)]
     pub background_job_max_runtime_ms: Option<u64>,
+    #[serde(default = "default_spool_over_bytes")]
+    pub spool_over_bytes: NonZeroUsize,
     #[serde(
         default,
         rename = "jobTimeoutMs",
@@ -966,6 +968,7 @@ impl Default for RouteLimits {
             max_duration_ms: None,
             script_timeout_ms: None,
             background_job_max_runtime_ms: None,
+            spool_over_bytes: default_spool_over_bytes(),
             _retired_job_timeout: (),
         }
     }
@@ -993,6 +996,10 @@ impl RouteLimits {
             None => DEFAULT_SCRIPT_TIMEOUT_MS,
         })
     }
+}
+
+const fn default_spool_over_bytes() -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(16 * 1024 - 1)
 }
 
 const fn default_max_steps() -> u32 {
@@ -3188,6 +3195,12 @@ fn resolve_with_service(
                 agent: route.agent.to_string(),
             });
         }
+        if route.limits.spool_over_bytes.get() as u64 > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES {
+            problems.push(ConfigProblem::SpoolOverCeiling {
+                agent: route.agent.to_string(),
+                spool_over_bytes: route.limits.spool_over_bytes,
+            });
+        }
         if route.limits.script_timeout_ms == Some(0) {
             problems.push(ConfigProblem::InvalidScriptTimeout {
                 agent: route.agent.to_string(),
@@ -4063,6 +4076,14 @@ pub enum ConfigProblem {
     FailoverStickyWithoutFailover { route: usize },
     #[error("route for agent {agent:?} must allow at least one step and one capability call")]
     InvalidRouteLimits { agent: String },
+    #[error(
+        "route for agent {agent:?} sets limits.spoolOverBytes to {spool_over_bytes}, above the {} bytes one spooled file can hold",
+        dekopon_core::MAX_SPOOLED_OUTPUT_BYTES
+    )]
+    SpoolOverCeiling {
+        agent: String,
+        spool_over_bytes: NonZeroUsize,
+    },
     #[error("session bounds must be greater than zero")]
     InvalidSessionLimits,
     #[error(
@@ -5967,6 +5988,29 @@ routes:
                 "both problems are reported at once; {expected:?} is missing from:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn a_spool_size_over_what_one_spooled_file_holds_is_refused() {
+        let error = resolved(
+            "transports:\n\
+             \x20 - name: dev\n\
+             \x20   kind: local\n\
+             \x20   socketPath: dev.sock\n\
+             routes:\n\
+             \x20 - transport: dev\n\
+             \x20   conversation: { kind: [directMessage] }\n\
+             \x20   agent: reviewer\n\
+             \x20   limits: { spoolOverBytes: 17825792 }\n",
+        )
+        .expect_err("a threshold no spooled file can reach");
+
+        assert!(
+            error
+                .to_string()
+                .contains("sets limits.spoolOverBytes to 17825792, above the 16777216 bytes"),
+            "{error}"
+        );
     }
 
     const FAILOVER_MODELS: &str = "\x20 - {name: sol, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
