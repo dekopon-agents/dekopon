@@ -331,9 +331,10 @@ async fn a_short_slack_image_answer_is_one_file_share_ending_with_its_footer() {
     let calls = http.calls();
     assert_eq!(
         calls.len(),
-        3,
-        "one upload and file share, with no separate answer post"
+        4,
+        "one upload, one file share and the lookup of its ts, with no separate answer post"
     );
+    assert_eq!(calls[3].0, "/api/files.info?file=f-generated");
     assert_eq!(
         calls
             .iter()

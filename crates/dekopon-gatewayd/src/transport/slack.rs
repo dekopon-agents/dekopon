@@ -1,7 +1,9 @@
+mod message;
 pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
 
+pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 
@@ -187,6 +189,7 @@ impl SlackTransport {
                 questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
                 answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
+                posted: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 progress_cooldown_until: Mutex::new(None),
             }),
             socket: None,
@@ -654,7 +657,7 @@ impl SlackTransport {
         }
         let message = match self
             .replier
-            .reaction_lookup("reactions.get", &[("channel", channel), ("timestamp", ts)])
+            .lookup("reactions.get", &[("channel", channel), ("timestamp", ts)])
             .await
         {
             Ok(body) => body,
@@ -1401,6 +1404,7 @@ pub(crate) struct SlackReplier {
     questions: Mutex<Tracked<question::State>>,
     added_reactions: Mutex<Tracked<()>>,
     answers: Mutex<Tracked<Answer>>,
+    posted: Mutex<Tracked<String>>,
     progress_cooldown_until: Mutex<Option<Instant>>,
 }
 
@@ -1447,6 +1451,15 @@ impl TextPosts<'_> {
         target: &ReplyTarget,
         stop: &CancelSignal,
     ) -> Result<(), TransportError> {
+        self.send_into(target, stop, &mut Sent::default()).await
+    }
+
+    async fn send_into(
+        self,
+        target: &ReplyTarget,
+        stop: &CancelSignal,
+        sent: &mut Sent,
+    ) -> Result<(), TransportError> {
         let text = &self.reply.text;
         let mut parts = self.parts();
         if parts.is_empty() {
@@ -1464,10 +1477,10 @@ impl TextPosts<'_> {
             } else {
                 None
             };
-            let sent = match part.form {
+            let posted = match part.form {
                 Form::Blocks => {
                     match self
-                        .post(target, &part.text, Formatting::Blocks(footer), stop)
+                        .post(target, &part.text, Formatting::Blocks(footer), stop, sent)
                         .await
                     {
                         Err(PostFailure::Lost(
@@ -1479,9 +1492,10 @@ impl TextPosts<'_> {
                                 class: "refused",
                                 slack.error = code.as_str()
                             );
-                            self.post_plain(target, part, stop, &mut confirmed).await
+                            self.post_plain(target, part, stop, &mut confirmed, sent)
+                                .await
                         }
-                        sent => sent,
+                        posted => posted,
                     }
                 }
                 Form::Plain => {
@@ -1489,10 +1503,11 @@ impl TextPosts<'_> {
                         event: "gateway_slack_answer_plain",
                         class: "table-limits"
                     );
-                    self.post_plain(target, part, stop, &mut confirmed).await
+                    self.post_plain(target, part, stop, &mut confirmed, sent)
+                        .await
                 }
             };
-            match sent {
+            match posted {
                 Ok(()) => confirmed = part.source.end,
                 Err(PostFailure::Stopped) => {
                     return Err(TransportError::AnswerStopped { confirmed });
@@ -1515,6 +1530,7 @@ impl TextPosts<'_> {
         part: &Part,
         stop: &CancelSignal,
         confirmed: &mut usize,
+        sent: &mut Sent,
     ) -> Result<(), PostFailure> {
         let content_end = part.text.trim_end().len();
         // The last post keeps room for the dropped-formatting line, so that line can't fail alone
@@ -1541,7 +1557,8 @@ impl TextPosts<'_> {
             last.push_str(FORMATTING_DROPPED);
         }
         for (text, shown) in posts {
-            self.post(target, &text, Formatting::Plain, stop).await?;
+            self.post(target, &text, Formatting::Plain, stop, sent)
+                .await?;
             *confirmed = shown;
         }
         Ok(())
@@ -1818,7 +1835,14 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        self.send_reply(target, reply, &CancelSignal::never()).await
+        let mut sent = Sent::default();
+        let result = self
+            .send_reply(target, reply, &CancelSignal::never(), &mut sent)
+            .await;
+        if let Some(file) = &sent.share {
+            self.find_share(target, file).await;
+        }
+        result
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
@@ -2192,6 +2216,7 @@ impl ProgressMessage for SlackReplier {
         if posted_channel != channel_id || !canonical_timestamp(timestamp) {
             return Err(TransportError::Response);
         }
+        self.remember_posted(channel_id, Some(thread_ts), timestamp);
         Ok(MessageRef {
             target: target.clone(),
             id: timestamp.to_owned(),
@@ -2264,7 +2289,7 @@ impl ProgressMessage for SlackReplier {
             "text": reply.text,
             "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_uuid)?,
         });
-        self.edit_answer(&body).await?;
+        self.change_message("chat.update", &body).await?;
         self.remember_answer(
             channel_id,
             &message.id,
@@ -2295,6 +2320,7 @@ impl TextPosts<'_> {
         text: &str,
         formatting: Formatting<'_>,
         stop: &CancelSignal,
+        sent: &mut Sent,
     ) -> Result<(), PostFailure> {
         let refused = |error| PostFailure::Lost(PostFate::Refused, error);
         let ReplyTarget::Slack { channel, thread_ts } = target else {
@@ -2323,7 +2349,7 @@ impl TextPosts<'_> {
             if stop.is_cancelled() {
                 return Err(PostFailure::Stopped);
             }
-            let sent = self
+            let answered = self
                 .driver
                 .http
                 .post(format!("{}/api/chat.postMessage", self.driver.endpoint))
@@ -2335,7 +2361,7 @@ impl TextPosts<'_> {
                 .body(encoded.clone())
                 .send()
                 .await;
-            let delay = match sent {
+            let delay = match answered {
                 Err(error) => match (send_fate(&error), connect_retries.next()) {
                     (PostFate::Refused, Some((retry, delay))) => {
                         dekopon_core::warn_event!(
@@ -2390,6 +2416,9 @@ impl TextPosts<'_> {
         }
         self.driver
             .remember_answer(channel, timestamp, text, self.reply.slack_turn.as_ref());
+        self.driver
+            .remember_posted(channel, thread_ts.as_deref(), timestamp);
+        sent.messages.push(timestamp.to_owned());
         Ok(())
     }
 }
@@ -2400,12 +2429,14 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: &CancelSignal,
+        sent: &mut Sent,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
         use dekopon_agent::attachment::PostError;
         if reply.text.len() > super::MAX_OUTBOUND_TEXT_BYTES {
             return Err(PostError::TooLong);
         }
-        self.send_reply(target, reply, stop).await.map_err(|error| {
+        let result = self.send_reply(target, reply, stop, sent).await;
+        result.map_err(|error| {
             let cause = if let TransportError::Undelivered {
                 confirmed: 0,
                 source,
@@ -2455,11 +2486,12 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: &CancelSignal,
+        sent: &mut Sent,
     ) -> Result<(), TransportError> {
         if let Some(parts) = self.text_posts(&reply) {
-            return parts.send(target, stop).await;
+            return parts.send_into(target, stop, sent).await;
         }
-        self.upload_attachments(target, reply, stop).await
+        self.upload_attachments(target, reply, stop, sent).await
     }
 
     async fn upload_attachments(
@@ -2467,6 +2499,7 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: &CancelSignal,
+        sent: &mut Sent,
     ) -> Result<(), TransportError> {
         let OutboundReply {
             text,
@@ -2549,6 +2582,7 @@ impl SlackReplier {
             }
             return Err(error);
         }
+        sent.share = uploaded.into_iter().next().map(|file| file.id);
         if missing.is_empty() {
             Ok(())
         } else {
@@ -2794,11 +2828,7 @@ impl SlackReplier {
         *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
     }
 
-    async fn reaction_lookup(
-        &self,
-        method: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Value, TransportError> {
+    async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {
         let request = self
             .http
             .get(format!("{}/api/{method}", self.endpoint))
@@ -2821,9 +2851,9 @@ impl SlackReplier {
         self.liveness_request(request).await
     }
 
-    // An answer's edit that may have reached Slack comes back as `Undelivered` and `Unconfirmed`,
-    // so it is never sent again.
-    async fn edit_answer(&self, body: &Value) -> Result<(), TransportError> {
+    // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
+    // answer's edit is never sent again.
+    async fn change_message(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
         let unconfirmed = |source| TransportError::Undelivered {
             confirmed: 0,
             fate: PostFate::Unconfirmed,
@@ -2842,7 +2872,7 @@ impl SlackReplier {
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
         let sent = self
             .http
-            .post(format!("{}/api/chat.update", self.endpoint))
+            .post(format!("{}/api/{method}", self.endpoint))
             .header("content-type", "application/json; charset=utf-8")
             .header(
                 "authorization",
@@ -2868,7 +2898,7 @@ impl SlackReplier {
             Ok(response) => response,
         };
         match judge_answer(response).await {
-            Ok(_) => Ok(()),
+            Ok(body) => Ok(body),
             Err((PostFate::Refused, error)) => Err(error),
             Err((PostFate::Unconfirmed, error)) => Err(unconfirmed(error)),
         }
@@ -4295,15 +4325,21 @@ const SLACK_ERRORS: &[&str] = &[
     "account_inactive",
     "already_reacted",
     "as_user_not_supported",
+    "block_mismatch",
     "cannot_reply_to_message",
+    "cant_broadcast_message",
+    "cant_delete_message",
     "cant_update_message",
     "channel_not_found",
     "deprecated_endpoint",
     "edit_window_closed",
     "ekm_access_denied",
     "enterprise_is_restricted",
+    "external_channel_migrating",
     "fatal_error",
     "feature_disabled",
+    "file_deleted",
+    "file_is_deleted",
     "file_not_found",
     "internal_error",
     "invalid_arg_name",
@@ -4316,6 +4352,7 @@ const SLACK_ERRORS: &[&str] = &[
     "invalid_form_data",
     "invalid_post_type",
     "is_archived",
+    "is_inactive",
     "message_limit_exceeded",
     "message_not_found",
     "method_deprecated",
@@ -4323,6 +4360,7 @@ const SLACK_ERRORS: &[&str] = &[
     "missing_scope",
     "msg_blocks_too_long",
     "msg_too_long",
+    "no_dual_broadcast_content_update",
     "no_permission",
     "no_reaction",
     "no_text",
@@ -4338,6 +4376,7 @@ const SLACK_ERRORS: &[&str] = &[
     "restricted_action_read_only_channel",
     "restricted_action_thread_only_channel",
     "service_unavailable",
+    "streaming_state_conflict",
     "team_access_not_granted",
     "team_added_to_org",
     "thread_not_found",
@@ -4347,6 +4386,7 @@ const SLACK_ERRORS: &[&str] = &[
     "too_many_reactions",
     "two_factor_setup_required",
     "unknown_method",
+    "update_failed",
     "user_not_found",
 ];
 
@@ -4450,6 +4490,7 @@ mod driver_tests {
             questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
             answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
+            posted: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             progress_cooldown_until: Mutex::new(None),
         }
     }
