@@ -662,12 +662,72 @@ impl Journal {
         (!replaced).then(then)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_pin(&self, stem: &str, line: PinLine) -> Result<bool, JournalError> {
         self.write_record_side(stem, line.record, None, None, &PinEnvelope { p: line })
     }
 
+    #[cfg(test)]
     pub(crate) fn write_choice(&self, stem: &str, line: ChoiceLine) -> Result<bool, JournalError> {
         self.write_record_side(stem, line.record, None, None, &ChoiceEnvelope { c: line })
+    }
+
+    pub(crate) fn write_pin_for(
+        &self,
+        stem: &str,
+        line: PinLine,
+        turn: TurnId,
+    ) -> Result<bool, JournalError> {
+        self.write_turn_side(stem, turn, |record| PinEnvelope {
+            p: PinLine { record, ..line },
+        })
+    }
+
+    pub(crate) fn write_choice_for(
+        &self,
+        stem: &str,
+        line: ChoiceLine,
+        turn: TurnId,
+    ) -> Result<bool, JournalError> {
+        self.write_turn_side(stem, turn, |record| ChoiceEnvelope {
+            c: ChoiceLine { record, ..line },
+        })
+    }
+
+    // A rewrite since the line was decided may have moved the record to another number.
+    fn write_turn_side<L: Serialize>(
+        &self,
+        stem: &str,
+        turn: TurnId,
+        line: impl FnOnce(RecordId) -> L,
+    ) -> Result<bool, JournalError> {
+        let _lock = self.lock.lock();
+        let Some(snapshot) = self.record_snapshot(stem, false)? else {
+            return Ok(false);
+        };
+        let Some(head) = snapshot
+            .records
+            .iter()
+            .find(|head| head.header.turn == turn)
+        else {
+            return Ok(false);
+        };
+        self.append_side(stem, &snapshot, &line(head.header.id))?;
+        Ok(true)
+    }
+
+    fn append_side(
+        &self,
+        stem: &str,
+        snapshot: &Snapshot,
+        line: &impl Serialize,
+    ) -> Result<(), JournalError> {
+        let mut bytes = serde_json::to_vec(line).map_err(corrupt)?;
+        bytes.push(b'\n');
+        let path = self.path(stem);
+        snapshot.tail.trim(&path)?;
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        append_to(&mut file, |file| Ok(file.write_all(&bytes)?))
     }
 
     fn write_record_side(
@@ -678,8 +738,6 @@ impl Journal {
         pending: Option<(Subject, NonZeroU8)>,
         line: &impl Serialize,
     ) -> Result<bool, JournalError> {
-        let mut bytes = serde_json::to_vec(line).map_err(corrupt)?;
-        bytes.push(b'\n');
         let _lock = self.lock.lock();
         let Some(snapshot) = self.record_lookup(stem, record)? else {
             return Ok(false);
@@ -697,10 +755,7 @@ impl Journal {
         }) {
             return Ok(false);
         }
-        let path = self.path(stem);
-        snapshot.tail.trim(&path)?;
-        let mut file = OpenOptions::new().append(true).open(path)?;
-        append_to(&mut file, |file| Ok(file.write_all(&bytes)?))?;
+        self.append_side(stem, &snapshot, line)?;
         Ok(true)
     }
 
@@ -1324,6 +1379,18 @@ pub(crate) fn record_text(
         range,
         selected: Vec::new(),
     };
+    visit_text(file, head, &mut |bytes| window.push(bytes))?;
+    Ok(RecordText {
+        total: window.total,
+        selected: window.selected,
+    })
+}
+
+pub(crate) fn visit_text(
+    file: &File,
+    head: &Head,
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<(), JournalError> {
     let mut buffer = vec![0; BUFFER];
     let mut first = true;
     let mut tool: Option<String> = None;
@@ -1349,12 +1416,12 @@ pub(crate) fn record_text(
             | Field::Assistant { .. }
             | Field::Plain { .. } => {
                 if !first {
-                    window.push(b"\n");
+                    sink(b"\n");
                 }
             }
             Field::Arguments { tool: named, .. } => {
                 if !first {
-                    window.push(b"\n");
+                    sink(b"\n");
                 }
                 let name = match named {
                     NamedTool::Rejected => tool.take().unwrap_or_default(),
@@ -1393,19 +1460,14 @@ pub(crate) fn record_text(
                     Some(Outcome::Refused) => "refused".to_owned(),
                     Some(Outcome::Failed) | None => "failed".to_owned(),
                 };
-                window.push(format!("[tool: {name}, outcome: {outcome}]\n[request] ").as_bytes());
+                sink(format!("[tool: {name}, outcome: {outcome}]\n[request] ").as_bytes());
             }
-            Field::Result { .. } => window.push(b"\n[result] "),
+            Field::Result { .. } => sink(b"\n[result] "),
         }
         first = false;
-        decode_escaped(file, offset, span.len, &mut buffer, &mut |bytes| {
-            window.push(bytes)
-        })?;
+        decode_escaped(file, offset, span.len, &mut buffer, sink)?;
     }
-    Ok(RecordText {
-        total: window.total,
-        selected: window.selected,
-    })
+    Ok(())
 }
 
 pub(crate) fn decode_escaped(

@@ -22,7 +22,7 @@ use super::{
         records::{Field, Head, NamedTool, Snapshot, Span, Unescaped, escaped_text},
         tools::envelope,
     },
-    record::{RecordId, Slot},
+    record::{RecordId, Slot, TurnId},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,6 +35,7 @@ pub(crate) struct PriorAsset {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PriorRecord {
     pub projection: JournalProjection,
+    pub turn: TurnId,
     pub record: RecordId,
     pub rung: Option<Rung>,
     pub pin: Option<Rung>,
@@ -573,7 +574,8 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         Some(first) if first.projection == input.projection => input.prior,
         Some(_) | None => &[],
     };
-    let prior_of = |record: RecordId| prior.iter().find(|prior| prior.record == record);
+    // A journal rewrite renumbers records between turns; only the turn still names the same one.
+    let prior_of = |turn: TurnId| prior.iter().find(|prior| prior.turn == turn);
     let fresh = |index: usize, head: &Head| {
         if index >= hot_from {
             Some(Rung::Native)
@@ -584,7 +586,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
     let mut rungs: Vec<_> = records
         .iter()
         .enumerate()
-        .map(|(index, head)| match prior_of(head.header.id) {
+        .map(|(index, head)| match prior_of(head.header.turn) {
             Some(prior) if prior.hot == (index >= hot_from) && prior.pin == head.header.pin => {
                 prior.rung.filter(|rung| ladder(head).contains(rung))
             }
@@ -595,7 +597,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         .iter()
         .enumerate()
         .map(|(index, head)| {
-            let prior = prior_of(head.header.id);
+            let prior = prior_of(head.header.turn);
             let stable = prior.is_some_and(|prior| prior.hot == (index >= hot_from));
             head.header
                 .arrived
@@ -729,6 +731,7 @@ fn assemble(
     for (i, ((head, rung), native)) in input.records.iter().zip(&rungs).zip(natives).enumerate() {
         prior.push(PriorRecord {
             projection: input.projection,
+            turn: head.header.turn,
             record: head.header.id,
             rung: *rung,
             pin: head.header.pin,

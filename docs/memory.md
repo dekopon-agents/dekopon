@@ -18,8 +18,7 @@ by age, per-agent size or [forgetting](#reading-back-and-pinning).
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
 Each part adds detail, from a gist (`summary-1`) to the fullest account. No reply or turn waits on
 them, and a failed part stays failed, never faked.
-Summary calls are metered but never admitted against the agent's token budget, which does not cap
-them.
+Summary calls are metered; the agent's token budget does not cap them.
 
 ## The ladder
 
@@ -39,7 +38,6 @@ A repack starts with the newest `maxTurns` records. If they exceed their shared 
 the gateway steps down attachments, then older records, aiming to leave a quarter free.
 Hot records can use the full budget. The gateway drops them oldest first until they fit.
 If the newest record alone is too large, it trims tool results before dropping that record.
-The model sees which records were omitted.
 
 **Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
 summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
@@ -53,9 +51,10 @@ models default to `explicitPrefix`), a turn whose record reached the journal as 
 steer, job notice or natively shown fetched file, replays its instruction, message and each tool
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
-step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. In shared Slack history, removing
-forwarded text or a file list drops the turn's reasoning. An unsent draft breaks the match at its step.
+step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit
+or [withheld](#reading-back-and-pinning), and that last request was not a retry without reasoning.
+In shared Slack history, removing forwarded text or a file list drops the turn's reasoning. An
+unsent draft breaks the match at its step.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
@@ -69,15 +68,17 @@ at. A pin survives restarts but forces nothing: a repack can still step a pinned
 enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
 
 `forgetting: on` in a route's `memory` block lets the model remove records it judges about a topic,
-with summaries and pins, for every thread sharing the journal. Slack, the trace, durable memory and
-replies quoting a record keep copies. Anyone the route answers, or injected text, can trigger it.
+with summaries and pins, for every thread sharing the journal. Records withhold search results, and
+reads from a turn that forgets. Slack, the trace, durable memory and replies quoting a record keep
+copies. Anyone the route answers, or injected text, can trigger it.
 
 ## The decider
 
 `selection: {decider: …}` adds a second opinion to the ladder. At most once per turn, the gateway
 asks a broker capability where the oldest undecided older record should start. It sees metadata only
 (whether bash ran, outcome, exit status, age, size, pin), never text, and may choose only that
-record's summaries or metadata. The choice applies at the next repack; a refusal or invalid answer leaves the ladder in charge.
+record's summaries or metadata. The choice applies at the next repack; a refusal or invalid answer
+leaves the ladder in charge.
 
 ## Attachment summaries
 

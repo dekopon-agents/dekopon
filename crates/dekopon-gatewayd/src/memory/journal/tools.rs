@@ -6,13 +6,13 @@ use std::{
 };
 
 use dekopon_agent::memory_tools::{
-    AttachmentTargets, Forgetting, MemoryRefusal, MemoryTools, Rung, Target,
+    AttachmentTargets, Forgetting, Forgotten, MemoryRefusal, MemoryTools, Rung, Target,
 };
 use parking_lot::Mutex;
 
 use super::{
     Journal, JournalError, millis,
-    records::{Audience, Head, record_text},
+    records::{Audience, Head, record_text, visit_text},
 };
 use crate::asset::MemoryAssets;
 use crate::memory::engine::Sender;
@@ -77,12 +77,8 @@ impl<'a> JournalMemoryTools<'a> {
         self
     }
 
-    pub(crate) fn into_pins(self) -> Vec<PinLine> {
-        self.queued
-            .into_inner()
-            .into_iter()
-            .map(|(_turn, pin)| pin)
-            .collect()
+    pub(crate) fn into_pins(self) -> Vec<(TurnId, PinLine)> {
+        self.queued.into_inner()
     }
 
     fn lookup(&self, target: Target) -> Result<Located, MemoryRefusal> {
@@ -159,40 +155,13 @@ impl<'a> JournalMemoryTools<'a> {
         )
     }
 
-    fn pinned(&self, record: RecordId, subject: Subject) -> Option<Option<Rung>> {
+    fn pinned(&self, turn: TurnId, subject: Subject) -> Option<Option<Rung>> {
         self.queued
             .lock()
             .iter()
             .rev()
-            .find(|(_, line)| line.record == record && line.subject == subject)
+            .find(|(queued, line)| *queued == turn && line.subject == subject)
             .map(|(_, line)| line.pin)
-    }
-
-    // A forget renumbers older records, so pins queued earlier in the turn follow their turn.
-    fn repin(&self, removed: &BTreeSet<TurnId>) -> Result<(), JournalError> {
-        let mut queued = self.queued.lock();
-        if queued.is_empty() {
-            return Ok(());
-        }
-        let ids: BTreeMap<TurnId, RecordId> = self
-            .journal
-            .record_snapshot(&self.stem, false)?
-            .map(|snapshot| {
-                snapshot
-                    .records
-                    .iter()
-                    .map(|head| (head.header.turn, head.header.id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        queued.retain_mut(|(turn, pin)| match ids.get(turn) {
-            Some(id) if !removed.contains(turn) => {
-                pin.record = *id;
-                true
-            }
-            Some(_) | None => false,
-        });
-        Ok(())
     }
 
     fn mentions(
@@ -202,7 +171,7 @@ impl<'a> JournalMemoryTools<'a> {
         terms: &[String],
     ) -> Result<bool, JournalError> {
         let matches = |text: &str| {
-            let text = text.to_lowercase();
+            let text = fold(text);
             terms.iter().any(|term| text.contains(term.as_str()))
         };
         let generated = |slot: &Slot| match slot {
@@ -220,8 +189,62 @@ impl<'a> JournalMemoryTools<'a> {
         {
             return Ok(true);
         }
-        let original = record_text(file, head, Some((0, u64::MAX)))?.selected;
-        Ok(matches(&String::from_utf8_lossy(&original)))
+        let mut search = Search::new(terms);
+        visit_text(file, head, &mut |bytes| search.push(bytes))?;
+        Ok(search.found)
+    }
+}
+
+// Chunks split words, so a character folds alone and the word-final sigma folds with the others.
+pub(super) fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| match character {
+            'ς' => 'σ',
+            other => other,
+        })
+        .collect()
+}
+
+pub(super) struct Search<'a> {
+    terms: &'a [String],
+    longest: usize,
+    partial: Vec<u8>,
+    window: String,
+    pub(super) found: bool,
+}
+
+impl<'a> Search<'a> {
+    pub(super) fn new(terms: &'a [String]) -> Self {
+        Self {
+            terms,
+            longest: terms.iter().map(String::len).max().unwrap_or(0),
+            partial: Vec::new(),
+            window: String::new(),
+            found: false,
+        }
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) {
+        if self.found {
+            return;
+        }
+        self.partial.extend_from_slice(bytes);
+        let whole = match std::str::from_utf8(&self.partial) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Ok(_) | Err(_) => self.partial.len(),
+        };
+        self.window
+            .push_str(&fold(&String::from_utf8_lossy(&self.partial[..whole])));
+        self.partial.drain(..whole);
+        self.found = self
+            .terms
+            .iter()
+            .any(|term| self.window.contains(term.as_str()));
+        let cut = self
+            .window
+            .floor_char_boundary(self.window.len().saturating_sub(self.longest));
+        self.window.drain(..cut);
     }
 }
 
@@ -522,7 +545,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
             };
             for head in snapshot.records.iter().filter(|head| self.admitted(head)) {
                 if self
-                    .pinned(head.header.id, Subject::Record)
+                    .pinned(head.header.turn, Subject::Record)
                     .unwrap_or(head.header.pin)
                     .is_some()
                 {
@@ -539,7 +562,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
                 for asset in head.header.arrived.iter().filter(|_| self.assets.is_some()) {
                     let subject = Subject::Asset(asset.number);
                     if self
-                        .pinned(head.header.id, subject)
+                        .pinned(head.header.turn, subject)
                         .unwrap_or(asset.join(&head.asset_lines).pin)
                         .is_some()
                     {
@@ -564,7 +587,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
     }
 
     fn find(&self, terms: &[String]) -> Result<String, MemoryRefusal> {
-        let terms: Vec<String> = terms.iter().map(|term| term.to_lowercase()).collect();
+        let terms: Vec<String> = terms.iter().map(|term| fold(term)).collect();
         let Some(snapshot) = self
             .journal
             .record_snapshot(&self.stem, false)
@@ -600,7 +623,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
         ))
     }
 
-    fn forget(&self, topic: &str, records: &[u64]) -> Result<String, MemoryRefusal> {
+    fn forget(&self, topic: &str, records: &[u64]) -> Result<Forgotten, MemoryRefusal> {
         let mut chosen = BTreeMap::new();
         let mut unlisted = BTreeSet::new();
         {
@@ -636,14 +659,6 @@ impl MemoryTools for JournalMemoryTools<'_> {
             summaries.overflow_all(overflowed);
         }
         self.found.lock().clear();
-        if let Err(error) = self.repin(&removed) {
-            dekopon_core::warn_event!(
-                event: "gateway_memory_repin_failed",
-                class: error.label(),
-                error: &error
-            );
-            self.queued.lock().clear();
-        }
         let (gone, kept): (Vec<_>, Vec<_>) = chosen
             .iter()
             .partition(|(_, found)| removed.contains(&found.turn));
@@ -694,7 +709,10 @@ impl MemoryTools for JournalMemoryTools<'_> {
             Durable::Present => text.push_str(" Durable memory was not changed."),
         }
         text.push_str(" Older record numbers have shifted; call find_memory_records again before another removal.");
-        Ok(text)
+        Ok(Forgotten {
+            text,
+            removed: gone.len(),
+        })
     }
 }
 

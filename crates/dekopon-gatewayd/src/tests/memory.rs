@@ -3331,8 +3331,8 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             .set_pin(Target::Asset(asset.number), "native")
             .unwrap();
     }
-    for line in tools.into_pins() {
-        assert!(world.journal.write_pin(&world.stem, line).unwrap());
+    for (id, pin) in tools.into_pins() {
+        assert!(world.journal.write_pin_for(&world.stem, pin, id).unwrap());
     }
     world.arrive(&["application/pdf"], Some(&vec![9; 6 * 1024 * 1024]), 1);
     let snapshot = world.snapshot();

@@ -58,8 +58,13 @@ fn pin(world: &World, header: &Header, index: usize, rung: &str) {
     tools
         .set_pin(Target::Asset(header.arrived[index].number), rung)
         .unwrap();
-    for line in tools.into_pins() {
-        assert!(world.journal.write_pin(&world.stem, line).unwrap());
+    for (turn, line) in tools.into_pins() {
+        assert!(
+            world
+                .journal
+                .write_pin_for(&world.stem, line, turn)
+                .unwrap()
+        );
     }
 }
 
@@ -298,8 +303,13 @@ async fn clearing_all_pins_covers_each_record_and_asset_subject() {
     tools.clear_pin(None).unwrap();
     let pins = tools.into_pins();
     assert_eq!(pins.len(), 6);
-    for line in pins {
-        assert!(world.journal.write_pin(&world.stem, line).unwrap());
+    for (turn, line) in pins {
+        assert!(
+            world
+                .journal
+                .write_pin_for(&world.stem, line, turn)
+                .unwrap()
+        );
     }
     let snapshot = world.snapshot();
     assert_eq!(snapshot.records[0].header.pin, None);

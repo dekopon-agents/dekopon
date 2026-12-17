@@ -110,11 +110,17 @@ pub enum Forgetting {
 }
 
 #[derive(Debug, Error)]
-enum ListError {
+enum Missing {
     #[error("terms must hold at least one non-empty term")]
-    NoTerms,
+    Terms,
     #[error("recordIds must name at least one record")]
-    NoRecords,
+    Records,
+    #[error("topic must say what the person asked to forget")]
+    Topic,
+    #[error(
+        "topic must say what the person asked to forget, and recordIds must name at least one record"
+    )]
+    TopicAndRecords,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -150,6 +156,11 @@ impl Target {
     }
 }
 
+pub struct Forgotten {
+    pub text: String,
+    pub removed: usize,
+}
+
 pub trait MemoryTools: Send + Sync {
     fn attachment_targets(&self) -> AttachmentTargets {
         AttachmentTargets::Off
@@ -166,7 +177,7 @@ pub trait MemoryTools: Send + Sync {
     fn set_pin(&self, target: Target, representation_id: &str) -> Result<String, MemoryRefusal>;
     fn clear_pin(&self, target: Option<Target>) -> Result<String, MemoryRefusal>;
     fn find(&self, terms: &[String]) -> Result<String, MemoryRefusal>;
-    fn forget(&self, topic: &str, records: &[u64]) -> Result<String, MemoryRefusal>;
+    fn forget(&self, topic: &str, records: &[u64]) -> Result<Forgotten, MemoryRefusal>;
 }
 pub fn tools(attachments: AttachmentTargets, forgetting: Forgetting) -> Vec<ModelTool> {
     let mut tools = Vec::from(match attachments {
@@ -279,6 +290,7 @@ struct ClearArguments {
 pub enum Dispatched {
     NotMemory,
     Served,
+    Removed,
     Refused,
 }
 
@@ -299,6 +311,7 @@ pub fn dispatch(
     call: &ModelToolCall,
 ) -> Result<Dispatched, PromptError> {
     let name = call.function.name.as_str();
+    let mut served = Dispatched::Served;
     let result =
         match name {
             "read_memory_record" | "set_memory_pin" => {
@@ -348,23 +361,37 @@ pub fn dispatch(
                             serde_json::from_str(&call.function.arguments).map_err(invalid)?;
                         args.terms.retain(|term| !term.trim().is_empty());
                         if args.terms.is_empty() {
-                            return Err(invalid(serde_json::Error::custom(ListError::NoTerms)));
+                            return Err(invalid(serde_json::Error::custom(Missing::Terms)));
                         }
                         memory.find(&args.terms)
                     } else {
                         let args: ForgetArguments =
                             serde_json::from_str(&call.function.arguments).map_err(invalid)?;
-                        if args.record_ids.is_empty() {
-                            return Err(invalid(serde_json::Error::custom(ListError::NoRecords)));
+                        let missing =
+                            match (args.topic.trim().is_empty(), args.record_ids.is_empty()) {
+                                (false, false) => None,
+                                (true, false) => Some(Missing::Topic),
+                                (false, true) => Some(Missing::Records),
+                                (true, true) => Some(Missing::TopicAndRecords),
+                            };
+                        if let Some(missing) = missing {
+                            return Err(invalid(serde_json::Error::custom(missing)));
                         }
-                        memory.forget(&args.topic, &args.record_ids)
+                        memory
+                            .forget(&args.topic, &args.record_ids)
+                            .map(|forgotten| {
+                                if forgotten.removed > 0 {
+                                    served = Dispatched::Removed;
+                                }
+                                forgotten.text
+                            })
                     }
                 }
             },
             _ => return Ok(Dispatched::NotMemory),
         };
     let (text, dispatched) = match result {
-        Ok(text) => (text, Dispatched::Served),
+        Ok(text) => (text, served),
         Err(refusal) => match refusal {
             MemoryRefusal::RecordNumberRequired
             | MemoryRefusal::UnknownRepresentation { .. }

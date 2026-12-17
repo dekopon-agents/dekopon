@@ -2432,8 +2432,14 @@ struct Turn {
     request: Option<String>,
     images: Vec<dekopon_agent::attachment::GeneratedImage>,
     commit: Option<Commit>,
-    pins: Vec<crate::memory::record::PinLine>,
-    choice: Option<crate::memory::record::ChoiceLine>,
+    pins: Vec<(
+        crate::memory::record::TurnId,
+        crate::memory::record::PinLine,
+    )>,
+    choice: Option<(
+        crate::memory::record::TurnId,
+        crate::memory::record::ChoiceLine,
+    )>,
     recalled: Option<journal::records::Snapshot>,
 }
 
@@ -3941,7 +3947,8 @@ async fn session_turn(
                             &crate::memory::project::decider_labels(record),
                             &crate::memory::decider::evidence(&snapshot.records, now_ms),
                             now_ms,
-                        );
+                        )
+                        .map(|choice| (record.header.turn, choice));
                     }
                     match crate::memory::project::project(
                         &crate::memory::project::ProjectionInput {

@@ -32,7 +32,7 @@ fn listed(result: &str) -> Vec<u64> {
         .collect()
 }
 
-// Ten records; #3 and #8 mention the deploy in their text, #5 only in a generated summary part.
+// Ten records; #3 and #8 mention the deploy in their text, #5 only in its second summary part.
 fn ten_records(journal: &Journal, stem: &str) {
     let now = SystemTime::now();
     for index in 1..=10_u64 {
@@ -48,12 +48,17 @@ fn ten_records(journal: &Journal, stem: &str) {
             &captured(&user, Some("ok")),
             Some(plan(2)),
         );
-        if index == 5 {
+        let parts = match index {
+            3 => ["short gist", "a longer account of the release"],
+            5 => [
+                "a decision about the end of the week was taken",
+                "decided to deploy on Friday",
+            ],
+            _ => continue,
+        };
+        for (part, text) in (1..).zip(parts) {
             journal
-                .write_slot(
-                    stem,
-                    slot(id, 1, Slot::Generated("decided to deploy on Friday".into())),
-                )
+                .write_slot(stem, slot(id, part, Slot::Generated(text.into())))
                 .unwrap();
         }
     }
@@ -87,7 +92,12 @@ fn a_search_lists_exactly_the_records_that_mention_a_term_in_text_or_summary() {
     let tools = forgetful(&journal, STEM);
     let result = tools.find(&["deploy".to_owned()]).unwrap();
     assert_eq!(listed(&result), [3, 5, 8], "{result}");
-    assert!(result.contains("decided to deploy on Friday"), "{result}");
+    for shortest in [
+        "summary 1/2] short gist\n",
+        "summary 2/2] decided to deploy on Friday\n",
+    ] {
+        assert!(result.contains(shortest), "{result}");
+    }
     assert_eq!(header_ids(&journal.path(STEM)).len(), 10);
 }
 
@@ -104,7 +114,10 @@ fn forgotten_records_leave_with_their_summaries_and_pins_and_stay_gone_after_a_r
         .unwrap();
     let tools = forgetful(&journal, STEM);
     listed(&tools.find(&["deploy".to_owned()]).unwrap());
-    let result = tools.forget("the Friday deploy decision", &[3, 5]).unwrap();
+    let result = tools
+        .forget("the Friday deploy decision", &[3, 5])
+        .unwrap()
+        .text;
     assert!(result.contains("#3") && result.contains("#5"), "{result}");
     assert!(
         result.contains("Slack and the trace keep their own copies"),
@@ -187,15 +200,154 @@ fn a_pin_set_earlier_in_the_turn_follows_its_record_across_the_renumbering() {
     tools.set_pin(Target::Record(2), "metadata").unwrap();
     tools.find(&["deploy".to_owned()]).unwrap();
     tools.forget("deploy", &[2]).unwrap();
-    let pins = tools.into_pins();
-    assert_eq!(pins.len(), 1);
-    assert_eq!(pins[0].record, RecordId(NonZeroU64::new(2).unwrap()));
-    assert!(
-        journal
-            .write_pin(STEM, pins.into_iter().next().unwrap())
-            .unwrap()
-    );
+    let written: Vec<bool> = tools
+        .into_pins()
+        .into_iter()
+        .map(|(turn, line)| journal.write_pin_for(STEM, line, turn).unwrap())
+        .collect();
+    assert_eq!(written, [true, false]);
     assert_eq!(recalled_pins(&journal), [Some(Rung::Metadata), None]);
+}
+
+#[test]
+fn a_choice_made_before_a_forget_lands_on_the_record_it_was_made_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    for user in ["keep me", "deploy", "newest"] {
+        append_user(&journal, STEM, now, user);
+    }
+    let heads = journal
+        .record_snapshot(STEM, false)
+        .unwrap()
+        .unwrap()
+        .records;
+    let choose = |head: &records::Head, choice| {
+        journal
+            .write_choice_for(
+                STEM,
+                ChoiceLine {
+                    at_ms: 1,
+                    record: head.header.id,
+                    choice,
+                },
+                head.header.turn,
+            )
+            .unwrap()
+    };
+    let tools = forgetful(&journal, STEM);
+    tools.find(&["deploy".to_owned()]).unwrap();
+    tools.forget("deploy", &[2]).unwrap();
+    assert!(choose(&heads[0], Rung::Metadata));
+    assert!(!choose(&heads[1], Rung::Native));
+    let choices: Vec<_> = journal
+        .record_snapshot(STEM, false)
+        .unwrap()
+        .unwrap()
+        .records
+        .iter()
+        .map(|head| head.header.choice)
+        .collect();
+    assert_eq!(choices, [Some(Rung::Metadata), None]);
+}
+
+#[test]
+fn a_warm_conversation_still_replays_the_record_that_takes_a_forgotten_ones_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "the deploy freeze starts Monday");
+    let summarized = append_turn(
+        &journal,
+        STEM,
+        now,
+        &captured("deploy on Friday", Some("ok")),
+        Some(plan(1)),
+    );
+    journal
+        .write_slot(
+            STEM,
+            slot(summarized, 1, Slot::Generated("Friday deploy".into())),
+        )
+        .unwrap();
+    append_user(&journal, STEM, now, "newest");
+    let model = ModelKey::new(Backend::OpenAiCompatible, "model");
+    let projected = |prior: &[crate::memory::project::PriorRecord]| {
+        let snapshot = journal.record_snapshot(STEM, false).unwrap().unwrap();
+        project(&ProjectionInput {
+            thread_reader: None,
+            projection: crate::config::memory::JournalProjection::Ladder,
+            file: &snapshot.file,
+            records: &snapshot.records,
+            prior,
+            hot_turns: 1,
+            max_turns: 8,
+            max_bytes: 64 * 1024,
+            model: &model,
+            assets: None,
+        })
+        .unwrap()
+    };
+    let rungs = |projected: &crate::memory::project::Projected| {
+        projected
+            .prior
+            .iter()
+            .map(|prior| prior.rung)
+            .collect::<Vec<_>>()
+    };
+    let warm = projected(&[]);
+    assert_eq!(
+        rungs(&warm),
+        [
+            Some(Rung::Native),
+            Some(Rung::Summary(NonZeroU8::MIN)),
+            Some(Rung::Native)
+        ]
+    );
+    let tools = forgetful(&journal, STEM);
+    tools.find(&["deploy".to_owned()]).unwrap();
+    tools.forget("the Friday deploy", &[2]).unwrap();
+    assert_eq!(
+        rungs(&projected(&warm.prior)),
+        [Some(Rung::Native), Some(Rung::Native)]
+    );
+}
+
+#[test]
+fn a_search_matches_a_term_split_across_reads_and_folds_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let filler = "é".repeat(64 * 1024);
+    for lead in 0..8 {
+        append_user(
+            &journal,
+            STEM,
+            now,
+            &format!("{}{filler}ÉCOLE ΟΔΌΣ", "x".repeat(lead)),
+        );
+    }
+    let tools = forgetful(&journal, STEM);
+    for term in ["école", "οδός", "ééÉcole Οδός"] {
+        let result = tools.find(&[term.to_owned()]).unwrap();
+        assert_eq!(listed(&result), (1..=8).collect::<Vec<_>>(), "{term}");
+    }
+    assert_eq!(
+        listed(&tools.find(&["école x".to_owned()]).unwrap()),
+        Vec::<u64>::new()
+    );
+}
+
+#[test]
+fn a_split_at_any_byte_does_not_hide_a_term() {
+    let text = "naïve ΟΔΌΣ deploy";
+    let terms = [tools::fold("ΐ"), tools::fold("οδός D")];
+    for at in 0..=text.len() {
+        let mut search = tools::Search::new(&terms);
+        search.push(&text.as_bytes()[..at]);
+        search.push(&text.as_bytes()[at..]);
+        assert!(search.found, "split at {at}");
+    }
 }
 
 #[test]
@@ -224,7 +376,10 @@ fn a_forget_traces_its_count_and_ids_but_no_text() {
     ten_records(&journal, STEM);
     let tools = with_durable(&journal, STEM, Durable::Present);
     tools.find(&["deploy".to_owned()]).unwrap();
-    let result = tools.forget("the Friday deploy decision", &[3, 8]).unwrap();
+    let result = tools
+        .forget("the Friday deploy decision", &[3, 8])
+        .unwrap()
+        .text;
     assert!(
         result.contains("Durable memory was not changed"),
         "{result}"
@@ -234,6 +389,7 @@ fn a_forget_traces_its_count_and_ids_but_no_text() {
         &[("event", "gateway_memory_forgotten")],
     );
     assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("memory.pool"), Some(STEM));
     assert_eq!(events[0].field("memory.records.forgotten"), Some("2"));
     assert_eq!(
         events[0].field("memory.forget.topic_bytes"),

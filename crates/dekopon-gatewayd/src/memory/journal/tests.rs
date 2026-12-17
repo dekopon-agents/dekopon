@@ -126,8 +126,8 @@ fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools
 }
 
 fn persist_pins(journal: &Journal, tools: JournalMemoryTools<'_>) {
-    for line in tools.into_pins() {
-        assert!(journal.write_pin(STEM, line).unwrap());
+    for (turn, line) in tools.into_pins() {
+        assert!(journal.write_pin_for(STEM, line, turn).unwrap());
     }
 }
 

@@ -69,8 +69,8 @@ help with a specific, useful contribution, reply. For thanks, side talk, or when
 `decline_chat_reply` before doing any capability work. After capability work, report what happened \
 instead of declining, even if you requested to leave the conversation.";
 
-const DECLINE_AFTER_WORK_RESULT: &str = "Not declined: a capability already ran, so reply with what \
-happened. None of this turn's tool calls ran.";
+const DECLINE_AFTER_WORK_RESULT: &str = "Not declined: a capability already ran or memory was \
+removed, so reply with what happened. None of this turn's tool calls ran.";
 
 const REQUIRED_REPLY_RESULT: &str = "This turn requires a reply. No tool calls from this step ran.";
 
@@ -998,6 +998,7 @@ where
     let session_started = Instant::now();
     let mut script_calls = 0_u32;
     let calls_before = runtime.capability_calls_used();
+    let mut removals = 0_u32;
     let mut tool_calls = 0_u32;
     let mut transcribed = Vec::new();
     let mut asset_bytes = AssetBytes {
@@ -1365,7 +1366,9 @@ where
                 continue;
             }
             let capability_invocations = runtime.capability_calls_used();
-            let ran = capability_invocations.saturating_sub(calls_before);
+            let ran = capability_invocations
+                .saturating_sub(calls_before)
+                .saturating_add(removals);
             if reply_mode.permits_decline(ran) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
@@ -1400,8 +1403,8 @@ where
                 });
             }
 
-            // Once a capability has run, the model cannot decline silently, since silence could
-            // conceal an effect that capability already had outside the conversation.
+            // Once a capability has run or memory was removed, the model cannot decline silently,
+            // since silence could conceal that effect.
             if model_turns == limits.max_steps && ran > 0 {
                 return Err(PromptError::UnreportedCapabilityWork);
             }
@@ -1558,6 +1561,11 @@ where
                     crate::memory_tools::dispatch(&mut messages, memory, call)
                 }) {
                     Ok(Dispatched::Served) => Ok(RecordedOutcome::Exit(0)),
+                    Ok(Dispatched::Removed) => {
+                        removals = removals.saturating_add(1);
+                        record.withhold_reads();
+                        Ok(RecordedOutcome::Exit(0))
+                    }
                     Ok(Dispatched::Refused) => Ok(RecordedOutcome::Refused),
                     Err(error) => Err(error.into()),
                     Ok(Dispatched::NotMemory) => Err(ToolRejection::new(
@@ -2446,7 +2454,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::memory::{Exchange, Kept, Outcome};
-    use crate::memory_tools::MemoryRefusal;
+    use crate::memory_tools::{FORGET_TOOL_NAME, MemoryRefusal};
     use crate::meta::{
         AgentConfigView, EffectiveCapabilityView, MemoryConfigView, SessionConfigView,
     };
@@ -7234,11 +7242,81 @@ mod tests {
         ) -> Result<String, MemoryRefusal> {
             Ok("cleared".into())
         }
+        fn forgetting(&self) -> crate::memory_tools::Forgetting {
+            crate::memory_tools::Forgetting::On
+        }
         fn find(&self, _: &[String]) -> Result<String, MemoryRefusal> {
             Ok("found".into())
         }
-        fn forget(&self, _: &str, _: &[u64]) -> Result<String, MemoryRefusal> {
-            Ok("forgotten".into())
+        fn forget(
+            &self,
+            _: &str,
+            records: &[u64],
+        ) -> Result<crate::memory_tools::Forgotten, MemoryRefusal> {
+            Ok(crate::memory_tools::Forgotten {
+                text: "forgotten".into(),
+                removed: records.iter().filter(|record| **record == 7).count(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_turn_that_removed_a_record_cannot_end_silently() {
+        for (record, disposition) in [(7, ReplyDisposition::Send), (8, ReplyDisposition::Suppress)]
+        {
+            let model = ScriptedModel::new([
+                tool_call(
+                    "forget",
+                    FORGET_TOOL_NAME,
+                    json!({"topic": "the deploy", "recordIds": [record]}),
+                ),
+                decline(json!({})),
+                answer("I forgot the deploy."),
+            ]);
+            let outcome = run_prompt_session(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("forget the deploy", limits(4, 4))
+                    .with_optional_reply()
+                    .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
+                &[],
+            )
+            .0
+            .expect("the turn ends");
+            assert_eq!(outcome.disposition, disposition, "record {record}");
+        }
+    }
+
+    #[test]
+    fn a_forget_without_a_topic_or_a_record_is_refused_before_it_runs() {
+        for (topic, records, named) in [
+            (" ", json!([7]), &["topic"][..]),
+            ("the deploy", json!([]), &["recordIds"]),
+            ("", json!([]), &["topic", "recordIds"]),
+        ] {
+            let model = ScriptedModel::new([
+                tool_call(
+                    "forget",
+                    FORGET_TOOL_NAME,
+                    json!({"topic": topic, "recordIds": records}),
+                ),
+                answer("done"),
+            ]);
+            run_prompt_session(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("forget the deploy", limits(2, 2))
+                    .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
+                &[],
+            )
+            .0
+            .expect("the refusal is fed back");
+            let results = last_tool_results(&model);
+            assert_ne!(results, ["forgotten"]);
+            assert!(
+                named.iter().all(|field| results[0].contains(field)),
+                "{results:?}"
+            );
         }
     }
 
