@@ -1306,7 +1306,9 @@ async fn a_larger_refill_cannot_sneak_duplicate_history_images_past_the_request_
         for part in &parts[5..] {
             match part {
                 ContentPart::Text(text) => assert!(text.contains("40 MiB decoded asset limit")),
-                ContentPart::Image { .. } | ContentPart::File { .. } => {
+                ContentPart::Image { .. }
+                | ContentPart::File { .. }
+                | ContentPart::Audio { .. } => {
                     panic!("the larger refill must not cross the byte budget")
                 }
             }
@@ -1390,7 +1392,7 @@ async fn resident_generated_history_bytes_are_pinned_before_an_earlier_inbound_r
         let parts = messages[0].parts().unwrap();
         match &parts[1] {
             ContentPart::Image { data, .. } => assert_eq!(data.read().unwrap(), b"bbb"),
-            ContentPart::Text(_) | ContentPart::File { .. } => {
+            ContentPart::Text(_) | ContentPart::File { .. } | ContentPart::Audio { .. } => {
                 panic!("resident generated image must survive")
             }
         }
@@ -1608,4 +1610,42 @@ fn every_image_type_keeps_the_image_ceiling_and_other_media_get_the_document_cei
     ] {
         assert_eq!(byte_limit(mime, None), document, "{mime}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heard_audio_from_any_transport_keeps_the_eight_mib_ceiling() {
+    const LIMIT: usize = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+    let store = store(1 << 30);
+    let access = access("slack-audio");
+    let id = store
+        .assets_for_access(
+            &access,
+            vec![PendingAsset {
+                name: "clip.ogg".into(),
+                mime: "audio/ogg".into(),
+                size: None,
+                source: Some(AssetSourceRef::Slack {
+                    file_id: "F0123".into(),
+                    url: "https://files.example.internal/clip.ogg".into(),
+                }),
+            }],
+            Instant::now(),
+        )
+        .arrived[0];
+    let gate = Gate::open(Box::leak(vec![b'O'; LIMIT + 1].into_boxed_slice()));
+    let mut session = session(&store, &access, &gate);
+    session.native_inputs.audio = [dekopon_model::model::AudioFormat::Ogg]
+        .into_iter()
+        .collect();
+    let refusal = tokio::task::spawn_blocking(move || session.fetch(id).unwrap_err())
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal,
+        format!(
+            "The gateway cannot read chat-asset:{id}. It is at least {} bytes, over the {LIMIT} byte limit. Ask for a smaller copy or an extract from the original.",
+            LIMIT + 1
+        )
+    );
+    assert_eq!(gate.fetches(), 1);
 }

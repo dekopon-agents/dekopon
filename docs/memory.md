@@ -7,9 +7,9 @@ keeps replayed history stable so the provider's prompt cache keeps matching.
 
 With storage configured, the gateway appends one record per persistent turn after the reply: the
 message as the model received it, then the answer, reasoning, and every tool call with its result.
-A message that lists the conversation's files keeps the person's text and arrival markers instead.
-A Slack room record keeps authored text, delivered replies, tool exchanges and room notices. It
-excludes unsent drafts and keeps the message as sent only without forwarded text or a file list.
+Outside a direct message, a message listing the conversation's files keeps only its text and
+arrival markers. A Slack room record keeps authored text, delivered replies, tool exchanges and
+room notices. It excludes unsent drafts and keeps the message as sent only without forwarded text.
 Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
 by age and per-agent size.
 
@@ -47,8 +47,8 @@ is the same on every turn. Notes about a turn's own memory sit just before its m
 with that turn when it was recorded as sent and replays natively on OpenRouter.
 
 On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
-models default to `explicitPrefix`), a turn whose record reached the journal, with no steer, job
-notice, file list or natively shown fetched file, replays its instruction, message and each tool
+models default to `explicitPrefix`), a turn whose record reached the journal as sent, with no
+steer, job notice or natively shown fetched file, replays its instruction, message and each tool
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,

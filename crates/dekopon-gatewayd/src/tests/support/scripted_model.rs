@@ -121,7 +121,8 @@ impl ChatModel for ScriptedModel {
                 .filter_map(|part| match part {
                     dekopon_model::model::ContentPart::Image { data, .. } => Some(data),
                     dekopon_model::model::ContentPart::Text(_)
-                    | dekopon_model::model::ContentPart::File { .. } => None,
+                    | dekopon_model::model::ContentPart::File { .. }
+                    | dekopon_model::model::ContentPart::Audio { .. } => None,
                 })
             {
                 self.0
@@ -288,7 +289,8 @@ pub(crate) fn model_files(models: &ModelScript, index: usize) -> Vec<(String, St
                 data.read().expect("file lease reads"),
             )),
             dekopon_model::model::ContentPart::Text(_)
-            | dekopon_model::model::ContentPart::Image { .. } => None,
+            | dekopon_model::model::ContentPart::Image { .. }
+            | dekopon_model::model::ContentPart::Audio { .. } => None,
         })
         .collect()
 }
