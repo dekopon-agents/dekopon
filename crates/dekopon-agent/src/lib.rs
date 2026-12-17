@@ -1003,7 +1003,6 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     }
 }
 
-// What the gateway does itself once the broker has allowed the proposal.
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum SlackAction {

@@ -44,11 +44,16 @@ impl SlackReplier {
         loop {
             let (cause, retry) = match self.lookup("files.info", &[("file", file)]).await {
                 Ok(body) => {
-                    if let Some(ts) = share_ts(&body["file"]["shares"], channel) {
-                        self.remember_posted(channel, thread_ts.as_deref(), ts);
-                        return Some(ts.to_owned());
+                    let mut shares =
+                        shares_in(&body["file"]["shares"], channel, thread_ts.as_deref());
+                    match (shares.next(), shares.next()) {
+                        (Some(ts), None) => {
+                            self.remember_posted(channel, thread_ts.as_deref(), ts);
+                            return Some(ts.to_owned());
+                        }
+                        (Some(_), Some(_)) => ("ambiguous".to_owned(), false),
+                        (None, _) => ("unlisted".to_owned(), body["file"].is_object()),
                     }
-                    ("unlisted".to_owned(), body["file"].is_object())
                 }
                 Err(TransportError::Service { code }) => {
                     (code.logged().into_owned(), may_pass(&code))
@@ -144,7 +149,9 @@ impl SlackReplier {
                     .change_message("chat.delete", &json!({"channel": channel, "ts": ts}))
                     .await
                     .map_err(failed)?;
-                self.posted.lock().take(&format!("{channel}:{ts}"));
+                let key = format!("{channel}:{ts}");
+                self.posted.lock().take(&key);
+                self.answers.lock().take(&key);
                 body
             }
             MessageAction::Permalink { ts } => {
@@ -163,13 +170,23 @@ impl SlackReplier {
     }
 }
 
-fn share_ts<'a>(shares: &'a Value, channel: &str) -> Option<&'a str> {
+// Anyone can share the same file again elsewhere, so only a share in the upload's own thread counts.
+fn shares_in<'a>(
+    shares: &'a Value,
+    channel: &str,
+    thread_ts: Option<&str>,
+) -> impl Iterator<Item = &'a str> {
     shares
-        .as_object()?
-        .values()
-        .filter_map(|audience| audience[channel].as_array())
+        .as_object()
+        .into_iter()
+        .flat_map(|audiences| audiences.values())
+        .filter_map(move |audience| audience[channel].as_array())
         .flatten()
-        .find_map(|share| share["ts"].as_str().filter(|ts| canonical_timestamp(ts)))
+        .filter_map(move |share| {
+            let ts = share["ts"].as_str().filter(|ts| canonical_timestamp(ts))?;
+            let parent = share["thread_ts"].as_str().filter(|parent| *parent != ts);
+            (parent == thread_ts).then_some(ts)
+        })
 }
 
 fn linked_thread(link: &str) -> Option<String> {

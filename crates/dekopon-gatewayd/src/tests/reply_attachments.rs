@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_process::CancelSignal;
 use dekopon_test_support::CaptureLayer;
 
 const IMAGES: u64 = 5;
@@ -66,6 +67,15 @@ impl SlackStandIn {
     }
 
     fn with_completion(refused_upload: Option<usize>, complete: fn(&Value) -> Value) -> Self {
+        let own = json!([{"ts": SHARE_TS, "thread_ts": "1712345678.000100"}]);
+        Self::listing(refused_upload, complete, own)
+    }
+
+    fn listing(
+        refused_upload: Option<usize>,
+        complete: fn(&Value) -> Value,
+        listed: Value,
+    ) -> Self {
         let base = Arc::new(Mutex::new(String::new()));
         let response_base = Arc::clone(&base);
         let described = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -76,9 +86,7 @@ impl SlackStandIn {
                 let shares = if looked_up.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     json!({})
                 } else {
-                    json!({"private": {"d0123abc": [{
-                        "ts": SHARE_TS, "thread_ts": "1712345678.000100"
-                    }]}})
+                    json!({"private": {"d0123abc": listed}})
                 };
                 json!({"ok": true, "file": {"shares": shares}})
             }
@@ -1299,6 +1307,94 @@ async fn an_answer_with_files_can_be_changed_by_its_shares_ts() {
         panic!("one delete: {deleted:?}")
     };
     assert!(deleted.contains(SHARE_TS), "{deleted}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_uploads_own_share_can_be_changed_when_the_file_is_shared_elsewhere_too() {
+    const THREADED: Option<&str> = Some("1712345678.000100");
+    const OTHER_TS: &str = "1712345678.000350";
+    let own = json!({"ts": SHARE_TS, "thread_ts": "1712345678.000100"});
+    let root = json!({"ts": SHARE_TS});
+    let root_with_replies = json!({"ts": SHARE_TS, "thread_ts": SHARE_TS});
+    let elsewhere = json!({"ts": OTHER_TS, "thread_ts": "1712345678.000300"});
+    let unthreaded = json!({"ts": OTHER_TS});
+    let same_thread = json!({"ts": OTHER_TS, "thread_ts": "1712345678.000100"});
+    let cases = [
+        (THREADED, json!([elsewhere, own]), true),
+        (THREADED, json!([own, elsewhere]), true),
+        (THREADED, json!([unthreaded, own]), true),
+        (THREADED, json!([elsewhere]), false),
+        (THREADED, json!([own, same_thread]), false),
+        (None, json!([elsewhere, root]), true),
+        (None, json!([root_with_replies, elsewhere]), true),
+        (None, json!([root, unthreaded]), false),
+    ];
+    for (thread, listed, owned) in cases {
+        for answered in [true, false] {
+            let label = format!("{thread:?} {listed} answered: {answered}");
+            let service = SlackStandIn::listing(
+                None,
+                |request| json!({"ok": true, "files": request["files"]}),
+                listed.clone(),
+            );
+            let driver = slack(&service.mock.base).driver();
+            let mut inbound = slack_inbound();
+            inbound.reply = ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: thread.map(str::to_owned),
+            };
+            let reply = OutboundReply::with_images("a chart", vec![generated_image()]);
+            if answered {
+                driver
+                    .reply(&inbound.reply, reply)
+                    .await
+                    .expect("the answer is shared");
+            } else {
+                let replier = driver.slack().expect("a Slack driver");
+                let mut sent = crate::transport::slack::Sent::default();
+                replier
+                    .post_now(&inbound.reply, reply, &CancelSignal::never(), &mut sent)
+                    .await
+                    .expect("the post is shared");
+                let mut posted = Vec::new();
+                replier.name_posts(&inbound.reply, sent, &mut posted).await;
+                let named = posted
+                    .iter()
+                    .map(|post| post.ts.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    named,
+                    if owned { vec![SHARE_TS] } else { vec![] },
+                    "{label}"
+                );
+            }
+            act(
+                &driver,
+                inbound,
+                &[
+                    ("edit", json!({"ts": OTHER_TS, "text": "mine now"})),
+                    ("delete", json!({"ts": OTHER_TS})),
+                    ("edit", json!({"ts": SHARE_TS, "text": "a better chart"})),
+                    ("delete", json!({"ts": SHARE_TS})),
+                ],
+                InvocationOutcome::Succeeded,
+            )
+            .await;
+            let changed = changes(&service.mock)
+                .into_iter()
+                .map(|(path, body)| (path, body["ts"].clone()))
+                .collect::<Vec<_>>();
+            let expected = [
+                ("/api/chat.update".to_owned(), json!(SHARE_TS)),
+                ("/api/chat.delete".to_owned(), json!(SHARE_TS)),
+            ];
+            assert_eq!(
+                changed,
+                if owned { expected.to_vec() } else { vec![] },
+                "{label}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
