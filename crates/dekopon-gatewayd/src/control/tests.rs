@@ -983,3 +983,6 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
     assert_eq!(refused, (429, "busy".to_owned()));
     assert_eq!(waiting, (502, "cancelled".to_owned()));
 }
+
+#[path = "subagents_e2e.rs"]
+mod subagents_e2e;

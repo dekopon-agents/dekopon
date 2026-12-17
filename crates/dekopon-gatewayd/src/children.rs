@@ -322,7 +322,7 @@ pub(crate) mod tests {
             self.stopped.load(Ordering::SeqCst)
         }
 
-        fn calls(&self) -> usize {
+        pub(crate) fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
     }
@@ -370,7 +370,14 @@ pub(crate) mod tests {
             let answered = messages
                 .iter()
                 .any(|message| matches!(message, ModelMessage::ToolResults { .. }));
-            if prompt.contains("[fail]") {
+            if prompt.contains("[local-spawn-e2e]") {
+                assert!(prompt.contains("fixture-input"));
+                Ok(AssistantTurn::new(
+                    Some("CHILD_OK".to_owned()),
+                    Vec::new(),
+                    usage,
+                ))
+            } else if prompt.contains("[fail]") {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
                 Ok(AssistantTurn::new(
@@ -532,11 +539,20 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn routes() -> Arc<RoutingTable> {
+        routes_with_child_model(None).await
+    }
+
+    pub(crate) async fn routes_with_child_model(child_model: Option<&str>) -> Arc<RoutingTable> {
         let directory = crate::tests::temporary();
         let mut document = crate::tests::document(directory.path());
         let mut model = document["models"][0].clone();
         model["name"] = json!("second-model");
         document["models"].as_array_mut().unwrap().push(model);
+        if let Some(name) = child_model {
+            let mut child = document["models"][0].clone();
+            child["name"] = json!(name);
+            document["models"].as_array_mut().unwrap().push(child);
+        }
         document["routes"][0]["conversation"]["ids"] = json!(["first"]);
         document["routes"].as_array_mut().unwrap().push(json!({
             "transport": "dev",

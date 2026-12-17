@@ -147,6 +147,7 @@ dependencies = [
  "dekopon-provider-sdk",
  "schemars",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
