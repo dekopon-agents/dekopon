@@ -4060,6 +4060,7 @@ impl Broker {
                 media_type: POLICY_EVIDENCE_MEDIA_TYPE.to_owned(),
                 uri: None,
             }],
+            usage: None,
         })
     }
 
@@ -4197,6 +4198,7 @@ impl Broker {
             error: Some(reason.to_owned()),
             detail,
             evidence: vec![policy_evidence],
+            usage: None,
         }
     }
 
@@ -4685,6 +4687,7 @@ impl Broker {
                         detail: (!output.stderr.is_empty())
                             .then(|| ProviderFailureDetail::new("provider-stderr", &output.stderr)),
                         evidence,
+                        usage: output.usage,
                     },
                     event,
                 )
@@ -4743,6 +4746,7 @@ impl Broker {
                         error: Some(error),
                         detail,
                         evidence,
+                        usage: failure.usage,
                     },
                     event,
                 )

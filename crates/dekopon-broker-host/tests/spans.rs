@@ -16,7 +16,7 @@ use dekopon_broker_host::{
 use dekopon_capability::{
     AuthorizedInvocation, ExecutionConstraints, ProposedInvocation, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
 use dekopon_test_support::{CaptureLayer, provider_fixture};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -957,6 +957,10 @@ async fn memory_store_reports_invocation_fuel_and_high_water_without_payloads() 
             )
             .await;
         assert_eq!(result.is_ok(), outcome == "succeeded", "{result:?}");
+        let usage = match &result {
+            Ok(output) => output.usage,
+            Err(failure) => failure.usage,
+        };
         let events = capture
             .events()
             .into_iter()
@@ -983,6 +987,14 @@ async fn memory_store_reports_invocation_fuel_and_high_water_without_payloads() 
         let consumed = recorded(&capture, "provider.invoke", "fuel.consumed");
         assert_eq!(consumed.len(), 1);
         assert!(consumed[0] > 0, "the synthetic invocation burns fuel");
+        assert_eq!(
+            usage,
+            Some(CallUsage {
+                fuel: consumed[0],
+                peak_memory_bytes: peak,
+            }),
+            "{outcome}"
+        );
         assert!(fields.contains("fuel.initial=100000"), "{fields}");
         assert!(
             fields.contains(&format!("fuel.consumed={}", consumed[0])),
@@ -1018,6 +1030,7 @@ async fn memory_and_fuel_summary_survives_timeout_and_caller_cancellation() {
     .unwrap();
     for cancel in [false, true] {
         capture.clear();
+        let mut usage = None;
         let invocation = registry.invoke(
             authorized(
                 "memory-probe",
@@ -1036,6 +1049,7 @@ async fn memory_and_fuel_summary_survives_timeout_and_caller_cancellation() {
         } else {
             let error = invocation.await.expect_err("guest spins past the deadline");
             assert!(matches!(*error.error, BrokerHostError::Timeout { .. }));
+            usage = error.usage;
         }
         let events = capture
             .events()
@@ -1064,6 +1078,13 @@ async fn memory_and_fuel_summary_survives_timeout_and_caller_cancellation() {
             let consumed = recorded(&capture, "provider.invoke", "fuel.consumed");
             assert_eq!(consumed.len(), 1);
             assert!(consumed[0] > 0);
+            assert_eq!(
+                usage,
+                Some(CallUsage {
+                    fuel: consumed[0],
+                    peak_memory_bytes: 131_072,
+                })
+            );
             assert!(
                 fields.contains(&format!("fuel.consumed={}", consumed[0])),
                 "{fields}"

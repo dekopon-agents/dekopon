@@ -23,12 +23,12 @@ use std::{
 use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChatMemorySurface, ClientError, ERROR_UNAUTHENTICATED,
+    Attestation, BrokerClient, ChatMemorySurface, ChildUsage, ClientError, ERROR_UNAUTHENTICATED,
     InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
     UpcallStreams,
 };
 #[cfg(unix)]
-use dekopon_core::{CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
 use dekopon_process::{
     CallBudget, CancelSignal, ExitCode, Limits as ShellLimits, ShellThreads, ThreadName,
     TreeContext,
@@ -1204,6 +1204,8 @@ impl BrokerLeg {
             ),
             Some(Err(error)) => (run_failure(error), None),
             Some(Ok(RunReply::Held(held))) => {
+                // Counted here, not at the settle: a pipeline can abandon the write unsettled.
+                record_usage(tree, held.usage);
                 drop(output);
                 let reported = RunResult::Invoked {
                     capability: held.capability.to_string(),
@@ -1270,6 +1272,7 @@ impl BrokerLeg {
                 removed,
                 sent,
             } => {
+                record_usage(tree, result.usage);
                 let result = self.receive_outcome(
                     dekopon_broker_protocol::AssetInvocationOutcome {
                         result,
@@ -1537,6 +1540,7 @@ impl BrokerLeg {
                 ),
             },
             Some(Ok((Ok(outcome), invocation))) => {
+                record_usage(tree, outcome.result.usage);
                 let receipt = match import {
                     Some((ref input, output)) => Some((input, output, tree)),
                     None => None,
@@ -1582,6 +1586,21 @@ impl BrokerLeg {
         dispatcher: &tracing::Dispatch,
     ) -> UpcallExit {
         self.work_started();
+        let started = Instant::now();
+        let meter = tree.usage().child();
+        let exited = |status, stderr: &str| {
+            let total = meter.total();
+            UpcallExit {
+                status,
+                stderr: stderr.to_owned(),
+                usage: ChildUsage {
+                    wall_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    fuel: total.fuel,
+                    peak_memory_bytes: total.peak_memory_bytes,
+                    calls: total.calls,
+                },
+            }
+        };
         let Upcall {
             parent,
             script,
@@ -1597,11 +1616,10 @@ impl BrokerLeg {
                     class: error.kind(),
                     error: &error
                 );
-                return UpcallExit {
-                    status: ExitCode::FAILURE.get(),
-                    stderr: "dekopon-shell: the child script's stdin could not be opened"
-                        .to_owned(),
-                };
+                return exited(
+                    ExitCode::FAILURE.get(),
+                    "dekopon-shell: the child script's stdin could not be opened",
+                );
             }
         };
         let span = tracing::info_span!("gateway.upcall", parent = %parent);
@@ -1623,10 +1641,18 @@ impl BrokerLeg {
         }
         let (finished, outcome) = tokio::sync::oneshot::channel();
         let dispatcher = dispatcher.clone();
-        let tree = tree.clone().with_parent_cancel(self.cancel.clone());
+        let tree = tree
+            .clone()
+            .with_parent_cancel(self.cancel.clone())
+            .with_usage(meter.clone());
         let [permit] = match tree.shell_threads().reserve() {
             Ok(permit) => permit,
-            Err(limit) => return deliver_child(stdout, ScriptOutcome::refused(limit)).await,
+            Err(limit) => {
+                let refused = ScriptOutcome::refused(limit);
+                let exit = exited(refused.exit_code.get(), "");
+                deliver_stdout(stdout, refused.output).await;
+                return exit;
+            }
         };
         let spawned = permit.spawn(scope, UPCALL_THREAD, move || {
             let outcome =
@@ -1651,10 +1677,10 @@ impl BrokerLeg {
                 error: &error,
                 parent = %parent
             );
-            return UpcallExit {
-                status: ExitCode::FAILURE.get(),
-                stderr: "dekopon-shell: the child script's thread could not start".to_owned(),
-            };
+            return exited(
+                ExitCode::FAILURE.get(),
+                "dekopon-shell: the child script's thread could not start",
+            );
         }
         let pumped = async {
             if let Some((source, sink)) = feed {
@@ -1672,12 +1698,11 @@ impl BrokerLeg {
                 class: "panicked",
                 parent = %parent
             );
-            return UpcallExit {
-                status: CHILD_PANICKED,
-                stderr: "dekopon-shell: the child script panicked".to_owned(),
-            };
+            return exited(CHILD_PANICKED, "dekopon-shell: the child script panicked");
         };
-        deliver_child(stdout, outcome).await
+        let exit = exited(outcome.exit_code.get(), "");
+        deliver_stdout(stdout, outcome.output).await;
+        exit
     }
 }
 
@@ -1696,8 +1721,7 @@ fn upcall_scope<'env, T>(
 }
 
 #[cfg(unix)]
-async fn deliver_child(stdout: OwnedFd, outcome: ScriptOutcome) -> UpcallExit {
-    let mut text = outcome.output;
+async fn deliver_stdout(stdout: OwnedFd, mut text: String) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -1708,9 +1732,12 @@ async fn deliver_child(stdout: OwnedFd, outcome: ScriptOutcome) -> UpcallExit {
             "gateway.child.stdout.unread"
         );
     }
-    UpcallExit {
-        status: outcome.exit_code.get(),
-        stderr: String::new(),
+}
+
+#[cfg(unix)]
+fn record_usage(tree: &TreeContext, usage: Option<CallUsage>) {
+    if let Some(usage) = usage {
+        tree.usage().record(usage);
     }
 }
 
@@ -2259,6 +2286,7 @@ mod tests {
                 error: error.map(str::to_owned),
                 detail: None,
                 evidence: Vec::new(),
+                usage: None,
             }
         }
 
@@ -2547,6 +2575,7 @@ mod tests {
                                     capability: CAPABILITY.parse().unwrap(),
                                     input: json!({}),
                                     secret_use: None,
+                                    usage: None,
                                 },
                             },
                         },
@@ -2798,10 +2827,10 @@ mod tests {
             };
 
             use dekopon_broker_protocol::{
-                BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-                Conversation, ConversationKind, DescriptorStream, FrameLimits, InvocationOutcome,
-                ProtocolVersion, RequestEnvelope, ResponseEnvelope, TraceParent, Trigger,
-                UpcallStdin,
+                BrokerClient, BrokerRequest, BrokerResponse, CallUsage, ChatScopeClaim,
+                ChatTransportKind, ChildUsage, Conversation, ConversationKind, DescriptorStream,
+                FrameLimits, InvocationOutcome, InvocationResult, ProtocolVersion, RequestEnvelope,
+                ResponseEnvelope, TraceParent, Trigger, UpcallStdin,
             };
             use dekopon_process::CancelSignal;
             use dekopon_process::ExitCode;
@@ -2887,7 +2916,15 @@ mod tests {
                     UnixStream::from_std(read).expect("child stdout")
                 }
 
-                async fn child_exit(&mut self, mut stdout: UnixStream) -> (String, u8) {
+                async fn child_exit(&mut self, stdout: UnixStream) -> (String, u8) {
+                    let (text, status, _) = self.child_exit_usage(stdout).await;
+                    (text, status)
+                }
+
+                async fn child_exit_usage(
+                    &mut self,
+                    mut stdout: UnixStream,
+                ) -> (String, u8, ChildUsage) {
                     let mut text = String::new();
                     stdout
                         .read_to_string(&mut text)
@@ -2898,10 +2935,10 @@ mod tests {
                         .read_frame::<RequestEnvelope>(FrameLimits::default())
                         .await
                         .expect("the gateway answers the upcall");
-                    let BrokerRequest::UpcallResult { status, .. } = request.request else {
+                    let BrokerRequest::UpcallResult { status, usage, .. } = request.request else {
                         panic!("expected an upcall result");
                     };
-                    (text, status)
+                    (text, status, usage)
                 }
 
                 async fn answer(self, outcome: InvocationOutcome, stdout: &str) {
@@ -2911,10 +2948,30 @@ mod tests {
                 }
 
                 async fn answer_capability(
-                    mut self,
+                    self,
                     capability: &str,
                     input: serde_json::Value,
                     outcome: InvocationOutcome,
+                    stdout: &str,
+                ) {
+                    self.answer_result(capability, input, result(outcome, None), stdout)
+                        .await;
+                }
+
+                async fn answer_costing(self, outcome: InvocationOutcome, usage: CallUsage) {
+                    let input = json!({"uri": self.uri});
+                    let result = InvocationResult {
+                        usage: Some(usage),
+                        ..result(outcome, None)
+                    };
+                    self.answer_result(CAPABILITY, input, result, "").await;
+                }
+
+                async fn answer_result(
+                    mut self,
+                    capability: &str,
+                    input: serde_json::Value,
+                    result: InvocationResult,
                     stdout: &str,
                 ) {
                     let mut out = std::os::unix::net::UnixStream::from(
@@ -2934,7 +2991,7 @@ mod tests {
                                             capability: capability.parse().unwrap(),
                                             input,
                                             secret_use: None,
-                                            result: result(outcome, None),
+                                            result,
                                             attached: Vec::new(),
                                             removed: Vec::new(),
                                             sent: Vec::new(),
@@ -2943,7 +3000,7 @@ mod tests {
                                 }
                             } else {
                                 ResponseEnvelope::invocation(
-                                    result(outcome, None),
+                                    result,
                                     Vec::new(),
                                     Vec::new(),
                                     Vec::new(),
@@ -3124,6 +3181,143 @@ mod tests {
                 assert_eq!(invoke_in(leg).await, CapabilityCallResult::Succeeded);
                 broker.await.unwrap();
                 assert_eq!(import.0.load(Ordering::Relaxed), 1);
+            }
+
+            const fn cost(fuel: u64, peak_memory_bytes: u64) -> CallUsage {
+                CallUsage {
+                    fuel,
+                    peak_memory_bytes,
+                }
+            }
+
+            fn plugins(usage: ChildUsage) -> (u32, u64, u64) {
+                (usage.calls, usage.fuel, usage.peak_memory_bytes)
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn each_child_reports_its_own_descendants_and_no_sibling_or_caller() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = tokio::spawn(async move {
+                    let mut parent = accept(&listener).await;
+                    let stdout = parent
+                        .upcall("probe --uri http://nest/; probe --uri http://b/", None)
+                        .await;
+                    let mut nest = accept(&listener).await;
+                    let inner = nest.upcall("probe --uri http://c/", None).await;
+                    accept(&listener)
+                        .await
+                        .answer_costing(InvocationOutcome::Succeeded, cost(7, 90))
+                        .await;
+                    let (_, _, grandchild) = nest.child_exit_usage(inner).await;
+                    nest.answer_costing(InvocationOutcome::Succeeded, cost(100, 20))
+                        .await;
+                    accept(&listener)
+                        .await
+                        .answer_costing(InvocationOutcome::Failed, cost(1_000, 30))
+                        .await;
+                    let (_, status, first) = parent.child_exit_usage(stdout).await;
+                    assert_ne!(status, 0, "the last call failed");
+
+                    let stdout = parent.upcall("sleep 0.05; printf x", None).await;
+                    let (_, _, second) = parent.child_exit_usage(stdout).await;
+                    parent
+                        .answer_costing(InvocationOutcome::Succeeded, cost(1 << 40, 1 << 40))
+                        .await;
+                    (grandchild, first, second)
+                });
+                let calls = CallBudget::new(64);
+                let shared = tree(&calls);
+                let turn = shared.usage().clone();
+                let outcome = tokio::task::spawn_blocking(move || call(&leg, &shared))
+                    .await
+                    .expect("blocking dispatch completes");
+                assert_eq!(outcome, CapabilityCallResult::Succeeded);
+                let (grandchild, first, second) = broker.await.expect("fake broker");
+                assert_eq!(plugins(grandchild), (1, 7, 90));
+                assert_eq!(plugins(first), (3, 1_107, 90));
+                assert_eq!(plugins(second), (0, 0, 0));
+                assert!(first.wall_micros >= grandchild.wall_micros);
+                assert!(second.wall_micros >= 50_000, "{second:?}");
+                assert_eq!(
+                    turn.total().calls,
+                    4,
+                    "the turn's own meter sees every call"
+                );
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_held_call_counts_once_settled_or_abandoned() {
+                use dekopon_broker_protocol::RunOutcome;
+                use dekopon_shell::{RunCall, Settle};
+
+                for settles in [true, false] {
+                    let directory = private_broker_directory();
+                    let (listener, socket) = listen(directory.path());
+                    let leg = probe_leg(&socket, None);
+                    let broker = tokio::spawn(async move {
+                        let mut call = accept(&listener).await;
+                        let held = ResponseEnvelope {
+                            api_version: ProtocolVersion::V1Alpha2,
+                            response: BrokerResponse::Ran {
+                                outcome: RunOutcome::Held {
+                                    capability: CAPABILITY.parse().unwrap(),
+                                    input: json!({}),
+                                    secret_use: None,
+                                    usage: Some(cost(11, 22)),
+                                },
+                            },
+                        };
+                        call.stream
+                            .write_frame(&held, &[], FrameLimits::default())
+                            .await
+                            .expect("fake broker holds the write");
+                        if settles {
+                            call.stream
+                                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                                .await
+                                .expect("the gateway settles");
+                            call.answer_costing(InvocationOutcome::Succeeded, cost(11, 22))
+                                .await;
+                        } else {
+                            assert!(call.hung_up().await);
+                        }
+                    });
+                    let shared = tree(&CallBudget::new(64));
+                    let turn = shared.usage().clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (stdout, _reader) =
+                            std::os::unix::net::UnixStream::pair().expect("stdout");
+                        let (_, held) = leg.run_holding_commit(
+                            RunCall {
+                                word: "probe".into(),
+                                argv: vec![],
+                            },
+                            dekopon_shell::Streams {
+                                stdin: None,
+                                stdout: OwnedFd::from(stdout),
+                            },
+                            &shared,
+                        );
+                        let held = held.expect("a provisional result");
+                        if settles {
+                            assert_eq!(
+                                held.settle(Settle::Commit),
+                                CapabilityCallResult::Succeeded
+                            );
+                        }
+                    })
+                    .await
+                    .expect("blocking dispatch completes");
+                    broker.await.expect("fake broker");
+                    let total = turn.total();
+                    assert_eq!(
+                        (total.calls, total.fuel, total.peak_memory_bytes),
+                        (1, 11, 22),
+                        "settles: {settles}"
+                    );
+                }
             }
 
             #[tokio::test(flavor = "multi_thread")]

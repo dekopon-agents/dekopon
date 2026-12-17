@@ -13,8 +13,9 @@ use std::{
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerProviderRegistry,
     HostCallRejection, LeftWork, ScriptRequest, TestImports, TestWorkspace, TestWorkspaceSession,
-    UpcallExit, UpcallRequest, UpcallStdin, WorkPhase,
+    UpcallRequest, UpcallStdin, WorkPhase,
 };
+use dekopon_broker_protocol::{ChildUsage, UpcallExit};
 use dekopon_capability::{
     AssetConstraints, ChatSlot, ChatSlotValues, ExecutionConstraints, HttpConstraints,
     ProposedInvocation, RequestTemplate, StorageAccess, broker::AuthorizationGate,
@@ -106,6 +107,15 @@ pub struct ChildScript {
     pub stdout: Vec<u8>,
     pub stderr: String,
     pub runs_for: Duration,
+    pub fuel: u64,
+    pub peak_memory_bytes: u64,
+    pub calls: u32,
+}
+
+impl ChildScript {
+    fn wall_micros(&self) -> u64 {
+        u64::try_from(self.runs_for.as_micros()).unwrap_or(u64::MAX)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -600,6 +610,12 @@ async fn answer_upcalls(
         drop(stdout);
         drop(reply.send(UpcallExit {
             status: expected.status,
+            usage: ChildUsage {
+                wall_micros: expected.wall_micros(),
+                fuel: expected.fuel,
+                peak_memory_bytes: expected.peak_memory_bytes,
+                calls: expected.calls,
+            },
             stderr: expected.stderr,
         }));
     }
@@ -1217,11 +1233,15 @@ impl Port for FakePort {
             .monotonic
             .saturating_add(u64::try_from(expected.runs_for.as_nanos()).unwrap_or(u64::MAX));
         NativeChild {
-            stdout: Box::new(std::io::Cursor::new(expected.stdout)),
             exit: Exit {
                 status: expected.status,
+                wall_micros: expected.wall_micros(),
+                fuel: expected.fuel,
+                peak_memory_bytes: expected.peak_memory_bytes,
+                calls: expected.calls,
                 stderr: expected.stderr,
             },
+            stdout: Box::new(std::io::Cursor::new(expected.stdout)),
         }
     }
     fn declare_work(&mut self, phase: WorkPhase, capability: &str, input_json: &str) {

@@ -24,7 +24,7 @@ use dekopon_broker::{
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-    ClientError, Conversation, ConversationKind, DeliveredAnswer, DeliveredTurnRequest,
+    ChildUsage, ClientError, Conversation, ConversationKind, DeliveredAnswer, DeliveredTurnRequest,
     DeliveryIdentity, DescriptorStream, ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST,
     ERROR_UNAUTHENTICATED, FrameLimits, ProtocolVersion, RequestEnvelope, ResponseEnvelope,
     Trigger, UpcallStdin, UpcallStreams, read_frame, write_frame,
@@ -54,6 +54,8 @@ use tokio::{
 };
 use tracing_subscriber::layer::SubscriberExt as _;
 
+#[path = "child_usage.rs"]
+mod child_usage;
 #[path = "../fixture/parked_component.rs"]
 mod parked_component;
 #[path = "../fixture/spawn_component.rs"]
@@ -1072,6 +1074,7 @@ async fn unsolicited_upcall_result_is_an_invalid_request() {
             request: BrokerRequest::UpcallResult {
                 status: 0,
                 stderr: String::new(),
+                usage: ChildUsage::default(),
             },
         },
         limits.frame,
@@ -1825,23 +1828,41 @@ impl SpawnBroker {
     }
 
     async fn start_for(broker_principal: &str, max_connections: usize, script: &str) -> Self {
-        dekopon_broker_host::enable_test_component_memoization();
         let component = if script == spawn_component::SCRIPT {
             spawn_component::component()
         } else {
             spawn_component::component_for(script)
         };
-        let registry =
-            BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
-                .await
-                .expect("spawn fixture loads");
+        Self::serve(
+            broker_principal,
+            max_connections,
+            component,
+            BrokerHostLimits::default(),
+            spawn_policy(),
+            spawn_catalog(),
+        )
+        .await
+    }
+
+    async fn serve(
+        broker_principal: &str,
+        max_connections: usize,
+        component: tempfile::NamedTempFile,
+        host_limits: BrokerHostLimits,
+        policy: PolicyEngine,
+        catalog: ConstraintCatalog,
+    ) -> Self {
+        dekopon_broker_host::enable_test_component_memoization();
+        let registry = BrokerProviderRegistry::load([component.path()], host_limits)
+            .await
+            .expect("spawn fixture loads");
         install_capture();
         let broker = Arc::new(
             Broker::new(
                 registry,
                 broker_principal.parse().unwrap(),
-                spawn_policy(),
-                spawn_catalog(),
+                policy,
+                catalog,
                 identities(),
                 BrokerLimits::default(),
             )
@@ -2150,6 +2171,12 @@ async fn answer_upcall(gateway: &mut DescriptorStream, status: u8, stderr: &str)
                 request: BrokerRequest::UpcallResult {
                     status,
                     stderr: stderr.to_owned(),
+                    usage: ChildUsage {
+                        wall_micros: 1,
+                        fuel: 2,
+                        peak_memory_bytes: 3,
+                        calls: 4,
+                    },
                 },
             },
             &[],
@@ -2283,6 +2310,7 @@ async fn malformed_upcall_result_cancels_parent_and_releases_child() {
                 request: BrokerRequest::UpcallResult {
                     status: 0,
                     stderr: String::new(),
+                    usage: ChildUsage::default(),
                 },
             },
             &[extra.as_fd()],
@@ -3099,15 +3127,14 @@ async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: Fra
             .unwrap();
         let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
         assert!(descriptors.is_empty());
-        assert!(
-            matches!(
-                reply.response,
-                BrokerResponse::Ran {
-                    outcome: RunOutcome::Held { .. }
-                }
-            ),
-            "{reply:?}"
-        );
+        let BrokerResponse::Ran {
+            outcome: RunOutcome::Held {
+                usage: Some(held), ..
+            },
+        } = reply.response
+        else {
+            panic!("expected a held write with its cost, received {reply:?}");
+        };
         if invalid_frame {
             stream
                 .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
@@ -3126,6 +3153,7 @@ async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: Fra
         };
         assert_eq!(result.outcome, InvocationOutcome::Failed);
         assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
+        assert_eq!(result.usage, Some(held));
     }
 }
 

@@ -35,10 +35,18 @@ impl fmt::Display for SpawnError {
 
 impl std::error::Error for SpawnError {}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Exit {
     pub status: u8,
     pub stderr: String,
+    /// Microseconds from the child's start to its exit: the whole child, the shell's own work included.
+    pub wall_micros: u64,
+    /// Fuel the child's plugin calls consumed, summed. The shell's own work burns none.
+    pub fuel: u64,
+    /// The most memory any one of the child's plugin calls reached, not the shell's own.
+    pub peak_memory_bytes: u64,
+    /// Plugin calls that ran in the child or its own children. A refused call is not counted.
+    pub calls: u32,
 }
 
 pub struct Child {
@@ -104,6 +112,10 @@ impl Child {
             Exit {
                 status: exit.status,
                 stderr: exit.stderr,
+                wall_micros: exit.wall_micros,
+                fuel: exit.fuel,
+                peak_memory_bytes: exit.peak_memory_bytes,
+                calls: exit.calls,
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -122,10 +134,7 @@ mod tests {
         let first = Child::native(
             crate::provider::NativeChild {
                 stdout: Box::new(std::io::empty()),
-                exit: Exit {
-                    status: 0,
-                    stderr: String::new(),
-                },
+                exit: Exit::default(),
             },
             Live::claim().expect("first child"),
         );
@@ -134,10 +143,7 @@ mod tests {
         let second = Child::native(
             crate::provider::NativeChild {
                 stdout: Box::new(std::io::empty()),
-                exit: Exit {
-                    status: 0,
-                    stderr: String::new(),
-                },
+                exit: Exit::default(),
             },
             Live::claim().expect("wait releases slot"),
         );
