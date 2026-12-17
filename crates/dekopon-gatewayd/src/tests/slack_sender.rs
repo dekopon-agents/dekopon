@@ -143,10 +143,11 @@ async fn start_broker(
                 "maxRequestBytes": 65536, "maxResponseBytes": 65536, "allowPlaintextLoopback": true
             }},
             "capabilities": {
-                (ALICE.capability): {"defaultSecretUse": {"drn": ALICE.secret(), "sink":"httpBearer"}},
-                (BOB.capability): {"defaultSecretUse": {"drn": BOB.secret(), "sink":"httpBearer"}}
+                (ALICE.capability): {},
+                (BOB.capability): {}
             }
-        }}
+        }},
+        "agents": {"reviewer": {"credentials": {"http-probe": {"default": [ALICE.secret(), BOB.secret()]}}}}
     });
     write_private(&config_path, &serde_json::to_vec(&config).unwrap());
 

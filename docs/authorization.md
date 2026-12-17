@@ -110,22 +110,21 @@ Replace broader permits with `:read-only`.
 
 ## `secret.use` and public DRNs
 
-The provider's `defaultSecretUse` selects `drn:secret:slack/team` for `reader`.
-`agents.archivist.secrets` swaps it for `drn:secret:slack/archive` on `archivist` alone.
+An agent holds only the credentials its config lists, so a broad Cedar permit can't lend it
+another's account. A call no default binds goes out without one.
 
-The broker's own `secret.use` permit applies when the command names no secret or names the
-effective default (same DRN, sink and Basic username). An owner `forbid` still wins.
+The broker's own `secret.use` permit covers listed defaults alone.
 
-As `reader`, append `--bearer drn:secret:slack/archive`. Non-default choices require an owner
-grant (here `reader-may-select-archive`) and a matching binding. Otherwise the broker denies
-the call without fallback.
+As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
+(`reader-may-select-archive`) and a binding, or the broker denies the call.
 Refusals conceal which names exist, but a public DRN can reveal its purpose.
-Only the broker injects credentials.
+
+`dekopon-brokerd check` prints who may hold each credential, even from a templated secret map.
 
 For two GitHub organizations, install the app in each. Create two `githubApp` entries with
-distinct installation IDs and DRNs. Bind both to the required GitHub capabilities. Default to
-one and grant `secret.use` for the other. Select the second DRN with `--secret` when targeting
-its repositories. The [GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
+distinct installation IDs and DRNs. Bind both to the required GitHub capabilities. List one
+as the default and the other under `pick`, and grant `secret.use` for the pick. Select it with
+`--secret`. The [GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
 covers `githubApp` and `--secret`.
 
 ## Give one agent's VMs a login

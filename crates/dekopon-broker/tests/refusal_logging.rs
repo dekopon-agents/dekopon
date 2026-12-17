@@ -63,7 +63,6 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             .expect("valid capability fixture"),
         ConstraintSet {
             egress_profile: None,
-            default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "cli-probe"
                 .parse::<ProviderId>()

@@ -700,6 +700,8 @@ struct CheckOutput {
     continuity: Option<ContinuityOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_changes: Option<AccessOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_access: Option<dekopon_broker::CredentialAccess>,
     ok: bool,
     problems: Vec<String>,
     warnings: Vec<String>,
@@ -860,7 +862,8 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::ReloadTask(_)
         | BrokerdError::CheckSkipped { .. }
         | BrokerdError::RelaxedVerificationSkipped { .. }
-        | BrokerdError::DefaultSecretsUnchecked
+        | BrokerdError::Credentials { .. }
+        | BrokerdError::CredentialAccess(_)
         | BrokerdError::CheckDirectory { .. }
         | BrokerdError::WorkflowFile(_)
         | BrokerdError::Workflow(_) => problem.to_string(),
@@ -944,6 +947,7 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
         access_changes: report
             .access
             .map(|access| AccessOutput::new(access, check.accept_access_change.as_deref())),
+        credential_access: report.credential_access,
         ok: report.problems.is_empty(),
         problems: report
             .problems
@@ -1014,6 +1018,7 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
                     )
                 }))
             }))
+            .chain(output.credential_access.as_ref().map(ToString::to_string))
             .chain(
                 output
                     .verification
@@ -1359,6 +1364,7 @@ mod tests {
                 identity_digest: None,
                 continuity: None,
                 access_changes: None,
+                credential_access: None,
                 ok: true,
                 problems: Vec::new(),
                 warnings: Vec::new(),

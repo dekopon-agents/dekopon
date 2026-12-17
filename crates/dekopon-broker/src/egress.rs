@@ -4,8 +4,7 @@ use dekopon_broker_host::{BoundCredential, EgressPushHeaders};
 use dekopon_broker_protocol::{Grant, Tally};
 use dekopon_capability::HttpPathRule;
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, ProviderId, Redacted, SecretBytes, SecretDrn,
-    SecretSinkKind,
+    CapabilityId, InvocationId, ProviderId, Redacted, SecretBytes, SecretDrn, SecretSinkKind,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
 use dekopon_policy::SecretSelection;
@@ -19,30 +18,6 @@ const MAX_EGRESS_HEADER_BYTES: usize = 16_384;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EgressProfile {
     pub drn: SecretDrn,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_agents"
-    )]
-    pub agents: Option<BTreeSet<AgentId>>,
-}
-
-// An explicit null must not read as an absent key, which pushes the login to every agent.
-fn deserialize_agents<'de, D>(deserializer: D) -> Result<Option<BTreeSet<AgentId>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    BTreeSet::deserialize(deserializer).map(Some)
-}
-
-impl EgressProfile {
-    pub(crate) fn covers(&self, actor: &Actor) -> bool {
-        match (&self.agents, actor) {
-            (None, _) => true,
-            (Some(agents), Actor::Agent { agent }) => agents.contains(agent),
-            (Some(_), Actor::Human { .. } | Actor::Service { .. }) => false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -270,15 +245,13 @@ impl crate::Broker {
         capability: &CapabilityId,
         set: &'a crate::ConstraintSet,
     ) -> Option<EgressDecision<'a>> {
-        let profile = self
-            .constraints
-            .effective_egress_profile(set, context.actor())?;
+        let profile = self.constraints.egress_profile(set, context.actor())?;
         let decision = self.authorize_secret_sink(
             context,
             capability,
             set,
             (profile, SecretSinkKind::VmEgressProfile),
-            SecretSelection::Default,
+            SecretSelection::Egress,
         );
         Some(EgressDecision {
             profile,

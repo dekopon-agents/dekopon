@@ -32,9 +32,12 @@ broker:
       principals:
         maintainer:
           subjects: [drn:slack:user:t0123abcd:u0123abcd]
+      agents:
+        pr-summarizer-linter:
+          credentials:
+            gh: ["drn:secret:github/pat"]
       capabilities:
         gh:
-          defaultSecretUse: { drn: "drn:secret:github/pat", sink: httpBearer }
           constraints:
             timeoutMs: 10000
             maxOutputBytes: 262144

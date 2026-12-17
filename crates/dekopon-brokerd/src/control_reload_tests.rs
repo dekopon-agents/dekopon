@@ -253,9 +253,9 @@ secrets:
                 "attestor": {}
             }],
             "principals": {"alice": {"subjects": [SUBJECT]}},
+            "agents": {"reviewer": {"credentials": {"gateway-control": [secret]}}},
             "capabilities": {
                 "gateway-control": {
-                    "defaultSecretUse": {"drn": secret, "sink": "httpBearer"},
                     "constraints": {
                         "timeoutMs": 15_000,
                         "http": {"allowedHosts": [authority], "allowedMethods": [method],

@@ -128,7 +128,6 @@ pub(crate) async fn http_probe_broker(authority: &str) -> Broker {
             "http-probe.fetch".parse().expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: "http-probe".parse().expect("provider"),
                 effect: EffectKind::ReadOnly,

@@ -12,10 +12,11 @@ permit(principal == Dekopon::Principal::"alice",
 when { context.via == "dekopon-gatewayd"
     && ["builder", "reviewer"].contains(context.agent) };
 
-// The broker permits a configured login by default. This keeps it to alice when others may
-// prompt builder; their builder commands are then refused, not run without it.
-@id("only-alice-uses-the-claude-login")
-forbid(principal,
+// A push needs its own permit; the broker's built-in one covers only a listed default. When others
+// may prompt builder, their builder commands are refused, not run without the login.
+@id("alice-pushes-the-claude-login")
+permit(principal == Dekopon::Principal::"alice",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:anthropic/claude")
-unless { principal == Dekopon::Principal::"alice" };
+when { context.via == "dekopon-gatewayd" && context.agent == "builder"
+    && context.selection == "egress" };

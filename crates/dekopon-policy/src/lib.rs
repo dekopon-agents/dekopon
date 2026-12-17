@@ -72,8 +72,10 @@ mod preview;
 pub use preview::ChatPartition;
 mod github;
 mod request;
+mod secret_use;
 pub use continuity::RequestOutcome;
 pub use request::{HttpRequestFacts, OpaqueBody, RequestBody};
+pub use secret_use::{SecretUseEffect, SecretUseFlag, SecretUsePolicy};
 
 pub const NAMESPACE: &str = "Dekopon";
 pub const AGENT_PROMPT_ACTION: &str = "agent.prompt";
@@ -425,6 +427,8 @@ pub enum PolicyTarget {
 pub enum SecretSelection {
     Default,
     Proposed,
+    Runner,
+    Egress,
 }
 
 impl SecretSelection {
@@ -433,6 +437,8 @@ impl SecretSelection {
         match self {
             Self::Default => "default",
             Self::Proposed => "proposed",
+            Self::Runner => "runner",
+            Self::Egress => "egress",
         }
     }
 }
@@ -538,6 +544,7 @@ pub struct PolicyEngine {
     authorizer: Authorizer,
     referenced_capabilities: BTreeSet<CapabilityId>,
     permit_reach: PermitReach,
+    secret_use: secret_use::SecretUseIndex,
     policy_count: usize,
     digest: String,
 }
@@ -664,6 +671,7 @@ impl PolicyEngine {
         // the schema before Cedar's strict validator runs.
         let (referenced_capabilities, unresolved) = classify_policies(&policies, world, handling)?;
         let permit_reach = permit_reach(&policies, world);
+        let secret_use = secret_use::SecretUseIndex::of(&policies)?;
         let effective = world.with_phantoms(&unresolved);
 
         let schema = Schema::from_json_value(effective.schema_json()).map_err(|source| {
@@ -695,6 +703,7 @@ impl PolicyEngine {
                 authorizer: Authorizer::new(),
                 referenced_capabilities,
                 permit_reach,
+                secret_use,
                 digest,
             },
             unresolved,

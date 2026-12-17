@@ -142,8 +142,10 @@ secrets:
     bindings:
 {bindings}""", encoding="utf-8")
     secret_map.chmod(0o600)
-    default = {"defaultSecretUse": {"drn": "drn:secret:fixture/pat", "sink": "httpBearer"}}
-    return [token, secret_map], {"secretMapPath": "secret-map.yaml"}, default
+    listed = {provider: ["drn:secret:fixture/pat"] for provider in ("jsonplaceholder", "gh")}
+    return [token, secret_map], {
+        "secretMapPath": "secret-map.yaml", "agents": {"smoke": {"credentials": listed}},
+    }, {}
 
 
 def configure(root, port, gateway, slack_endpoint, mode, drn):

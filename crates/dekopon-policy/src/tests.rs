@@ -2376,12 +2376,14 @@ fn the_broker_permit_admits_only_a_default_selection_and_an_owner_forbid_still_r
         [DEFAULT_SECRET_USE_POLICY_ID]
     );
     assert_eq!(empty.policy_count(), 0);
-    let proposed = empty.authorize(selected_secret_request(
-        "cpetersen",
+    for selection in [
         SecretSelection::Proposed,
-        session(),
-    ));
-    assert!(!proposed.allowed, "{proposed:?}");
+        SecretSelection::Runner,
+        SecretSelection::Egress,
+    ] {
+        let refused = empty.authorize(selected_secret_request("cpetersen", selection, session()));
+        assert!(!refused.allowed, "{selection:?}: {refused:?}");
+    }
 
     let narrowed = PolicyEngine::new(
         r#"@id("narrow-token")
@@ -2399,6 +2401,116 @@ fn the_broker_permit_admits_only_a_default_selection_and_an_owner_forbid_still_r
     ));
     assert!(!refused.allowed, "{refused:?}");
     assert_eq!(refused.determining_policy_ids, ["narrow-token"]);
+}
+
+#[test]
+fn a_fence_on_default_selections_admits_the_default_and_refuses_the_other_three() {
+    let fenced = PolicyEngine::new(
+        r#"@id("any-secret")
+           permit(principal, action == Dekopon::Action::"secret.use", resource);
+           @id("defaults-only")
+           forbid(principal, action == Dekopon::Action::"secret.use", resource)
+           unless { context.selection == "default" };"#,
+        &world_with_secret(),
+    )
+    .expect("the fence loads");
+    for (selection, admitted) in [
+        (SecretSelection::Default, true),
+        (SecretSelection::Proposed, false),
+        (SecretSelection::Runner, false),
+        (SecretSelection::Egress, false),
+    ] {
+        let decision = fenced.authorize(selected_secret_request("cpetersen", selection, session()));
+        assert_eq!(decision.allowed, admitted, "{selection:?}: {decision:?}");
+    }
+}
+
+#[test]
+fn the_policies_on_a_credential_carry_what_each_one_tests() {
+    use crate::{SecretUseEffect, SecretUseFlag, SecretUsePolicy};
+
+    let engine = PolicyEngine::new(
+        r#"@id("any-in-chat")
+           permit(principal, action == Dekopon::Action::"secret.use", resource)
+           when { context has transport && context.transport == "chat" };
+           @id("named")
+           permit(principal == Dekopon::Principal::"cpetersen",
+                  action == Dekopon::Action::"secret.use",
+                  resource == Dekopon::Secret::"drn:secret:api/token")
+           when { context.selection == "proposed" };
+           @id("elsewhere")
+           permit(principal == Dekopon::Principal::"cpetersen",
+                  action == Dekopon::Action::"secret.use",
+                  resource == Dekopon::Secret::"drn:secret:api/other");
+           @id("capabilities-only")
+           permit(principal == Dekopon::Principal::"cpetersen",
+                  action == Dekopon::Action::"cli-probe.upper", resource);
+           @id("fence")
+           forbid(principal, action == Dekopon::Action::"secret.use",
+                  resource == Dekopon::Secret::"drn:secret:api/token")
+           when { context.agent == "guest" };"#,
+        &world_with_secret().with_secrets(["drn:secret:api/other".parse().expect("DRN")]),
+    )
+    .expect("policies load");
+    let policy = |id: &str, effect, flags: &[SecretUseFlag]| SecretUsePolicy {
+        id: id.to_owned(),
+        effect,
+        flags: flags.iter().copied().collect(),
+    };
+    let permit = SecretUseEffect::Permit;
+    assert_eq!(
+        engine.secret_use_policies(&"drn:secret:api/token".parse().expect("DRN")),
+        [
+            policy(
+                "any-in-chat",
+                permit,
+                &[SecretUseFlag::AnySecret, SecretUseFlag::TestsTransport]
+            ),
+            policy(
+                DEFAULT_SECRET_USE_POLICY_ID,
+                permit,
+                &[SecretUseFlag::AnySecret, SecretUseFlag::TestsSelection]
+            ),
+            policy("fence", SecretUseEffect::Forbid, &[]),
+            policy(
+                "named",
+                permit,
+                &[SecretUseFlag::NamesPrincipal, SecretUseFlag::TestsSelection]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_is_named_by_its_entity_or_by_a_context_comparison() {
+    let engine = PolicyEngine::new(
+        r#"@id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt",
+               resource == Dekopon::Agent::"by-entity");
+           @id("equal") permit(principal, action, resource)
+           when { context.agent == "by-equality" };
+           @id("set") permit(principal, action, resource)
+           when { ["by-set"].contains(context.agent) };
+           @id("like") permit(principal, action, resource)
+           when { context.agent like "family-*" };
+           @id("transport") permit(principal, action, resource)
+           when { context has transport && context.transport == "not-an-agent" };"#,
+        &world(),
+    )
+    .expect("policies load");
+    for (agent, named) in [
+        ("by-entity", true),
+        ("by-equality", true),
+        ("by-set", true),
+        ("family-kitchen", true),
+        ("not-an-agent", false),
+        ("ghost", false),
+    ] {
+        assert_eq!(
+            engine.names_agent(&agent.parse().expect("agent")),
+            named,
+            "{agent}"
+        );
+    }
 }
 
 fn outcome(policies: &str, risk: RiskLevel, context: PolicyContext) -> RequestOutcome {

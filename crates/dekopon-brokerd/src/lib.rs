@@ -43,21 +43,22 @@ use std::{
 
 use config::{DiffSnapshot, LoadMode, Resident};
 use dekopon_broker::{
-    Broker, ConstraintCatalog, IdentityDirectory, Leniency, PolicyBuildError, PolicyEngine,
-    PolicyWorld,
+    Broker, BrokerBuildError, ConstraintCatalog, CredentialAccess, CredentialProblem,
+    CredentialWarning, IdentityDirectory, Leniency, PolicyBuildError, PolicyEngine, PolicyWorld,
+    ProviderCredentials,
 };
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::ResponseEnvelope;
 use dekopon_capability::EffectKind;
-use dekopon_core::{PrincipalId, SecretDrn, bounded_problems, error_chain, offload};
+use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain, offload};
 use thiserror::Error;
 
 pub use config::{
     AgentBindingConfig, AssetsConfig, BrokerChanges, BrokerdConfig, CONFIG_API_VERSION,
     ConfigApiVersion, ConfigError, HostLimitsConfig, ManagedProviderSetConfig, PeerIdentity,
-    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, ServerLimitsConfig, StorageConfig,
-    TelemetryConfig,
+    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredCredentialKey, ServerLimitsConfig,
+    StorageConfig, TelemetryConfig,
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
@@ -346,6 +347,7 @@ pub struct CheckReport {
     pub identity_digest: Option<String>,
     pub continuity: Option<dekopon_broker::ContinuityReport>,
     pub access: Option<AccessComparison>,
+    pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
     materialized: bool,
     pub peak_rss_bytes: Option<u64>,
@@ -1060,6 +1062,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         let policy = policy_world(
             &config.identities,
             &config.principals,
+            &config.agents,
             &runtime.secrets,
             None,
         )
@@ -1138,6 +1141,11 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     )
     .await;
     drop(scratch);
+    if let (Ok(ready), Residents::Check(CheckStorage::Scratch)) = (&prepared, residents) {
+        report
+            .credential_access
+            .clone_from(&ready.credential_access);
+    }
     match (&prepared, &essential) {
         (Ok(ready), Some(files)) => {
             let started = Instant::now();
@@ -1160,6 +1168,13 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         (Err(_), Some(_)) => report.skipped(Stage::Workflows),
         (Ok(_) | Err(_), None) => {}
     }
+    report.problems.extend(
+        report
+            .credential_access
+            .iter()
+            .flat_map(|access| access.warnings.iter().cloned())
+            .map(BrokerdError::CredentialAccess),
+    );
     match prepared {
         Ok(ready) if report.problems.is_empty() => {
             let digest = match digest {
@@ -1210,14 +1225,6 @@ impl CheckReport {
             self.problems.push(BrokerdError::CheckSkipped { stage });
         } else {
             self.warnings.push(StartupWarning::Skipped { stage });
-        }
-    }
-
-    fn default_secrets_unchecked(&mut self) {
-        if self.materialized {
-            self.problems.push(BrokerdError::DefaultSecretsUnchecked);
-        } else {
-            self.warnings.push(StartupWarning::DefaultSecretsUnchecked);
         }
     }
 }
@@ -1656,6 +1663,7 @@ struct Ready {
     chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
     identities: BTreeMap<u32, MappedPeer>,
     registry: BrokerProviderRegistry,
+    credential_access: Option<CredentialAccess>,
 }
 
 impl Ready {
@@ -1665,6 +1673,30 @@ impl Ready {
             { audit.event = "broker.policy.loaded", policy.digest = self.broker.policy_digest(), identity.digest = self.identity_digest.as_str() },
             "broker.policy.loaded"
         );
+        let Some(access) = &self.credential_access else {
+            return;
+        };
+        tracing::info!(
+            target: "dekopon_broker::audit",
+            { audit.event = "broker.credential.access", credential.count = access.credentials.len() },
+            "{}",
+            CredentialAccess::HEADING
+        );
+        let rows = access.credentials.iter().map(ToString::to_string);
+        for row in rows.chain(access.uncredentialed.iter().map(ToString::to_string)) {
+            tracing::info!(
+                target: "dekopon_broker::audit",
+                { audit.event = "broker.credential.access.row" },
+                "{row}"
+            );
+        }
+        for warning in &access.warnings {
+            dekopon_core::warn_event!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = warning.reason() },
+                "{warning}"
+            );
+        }
     }
 }
 
@@ -1792,6 +1824,7 @@ async fn prepare(
         policy_world(
             &config.identities,
             &config.principals,
+            &config.agents,
             &runtime.secrets,
             Some(&registry),
         )
@@ -1867,20 +1900,16 @@ async fn prepare(
     else {
         return Err(problems);
     };
-    if secret_catalog.is_none()
-        && constraint_sets
-            .values()
-            .any(|set| set.default_secret_use.is_some())
-    {
-        report.default_secrets_unchecked();
+    if secrets_unchecked && listed_secrets(&config.agents).next().is_some() {
+        report.warnings.push(StartupWarning::CredentialsUnchecked);
     }
     let constraints = ConstraintCatalog::new(constraint_sets)
         .map_err(|error| vec![BrokerdError::Broker(error)])?
-        .with_agent_secrets(
+        .with_agent_credentials(
             config
                 .agents
                 .into_iter()
-                .map(|(agent, binding)| (agent, binding.secrets))
+                .map(|(agent, binding)| (agent, binding.credentials))
                 .collect(),
         );
     let leniency = if config.strict {
@@ -1904,12 +1933,27 @@ async fn prepare(
     report
         .warnings
         .extend(broker_warnings.into_iter().map(StartupWarning::Broker));
-    let broker = match secret_catalog {
-        Some(catalog) => broker
-            .with_secret_catalog(catalog)
-            .map_err(|error| vec![BrokerdError::Broker(error)])?,
-        None => broker,
-    };
+    let broker = broker
+        .with_secret_catalog(secret_catalog.unwrap_or_else(dekopon_broker::SecretCatalog::empty))
+        .map_err(|error| {
+            vec![if let BrokerBuildError::Credentials { problems } = error {
+                BrokerdError::Credentials {
+                    problems: problems
+                        .into_iter()
+                        .map(|problem| LocatedCredentialProblem {
+                            file: config
+                                .credential_files
+                                .locate(&problem)
+                                .unwrap_or(&config.source)
+                                .to_path_buf(),
+                            problem,
+                        })
+                        .collect(),
+                }
+            } else {
+                BrokerdError::Broker(error)
+            }]
+        })?;
     let broker = match config.chat_memory {
         Some(memory) => broker
             .with_chat_memory(memory)
@@ -1939,6 +1983,7 @@ async fn prepare(
         .collect();
     validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
         .map_err(|error| vec![error])?;
+    let credential_access = (!secrets_unchecked).then(|| broker.credential_access());
     Ok(Ready {
         github_logins,
         identity_digest: identity_digest.expect("a ready policy has an identity world"),
@@ -1947,6 +1992,7 @@ async fn prepare(
         chatgpt: runtime.chatgpt,
         identities,
         registry: shared_registry,
+        credential_access,
     })
 }
 
@@ -1957,6 +2003,7 @@ fn keep<T>(problems: &mut Vec<BrokerdError>, result: Result<T, BrokerdError>) ->
 fn policy_world(
     identities: &[PeerIdentity],
     principals: &BTreeMap<PrincipalId, PrincipalConfig>,
+    agents: &BTreeMap<AgentId, config::AgentBindingConfig>,
     secrets: &Secrets,
     registry: Option<&BrokerProviderRegistry>,
 ) -> Result<PolicyWorld, PolicyBuildError> {
@@ -1988,13 +2035,24 @@ fn policy_world(
         capabilities()
             .filter(|(_, capability)| capability.effect == EffectKind::ReadOnly)
             .map(|(_, capability)| capability.id.clone()),
-    );
+    )
+    .with_secrets(listed_secrets(agents).cloned());
     Ok(match secrets {
         Secrets::Loaded(catalog, _) | Secrets::Shapes(catalog) => {
             world.with_secrets(catalog.drns().cloned())
         }
         Secrets::Unchecked => world,
     })
+}
+
+fn listed_secrets(
+    agents: &BTreeMap<AgentId, config::AgentBindingConfig>,
+) -> impl Iterator<Item = &SecretDrn> {
+    agents
+        .values()
+        .flat_map(|agent| agent.credentials.by_provider.values())
+        .flat_map(ProviderCredentials::entries)
+        .map(|(_, secret)| secret)
 }
 
 fn build_policy(
@@ -2039,8 +2097,6 @@ fn build_policy(
     }
 }
 
-const DEFAULT_SECRETS_UNCHECKED: &str = "the secret map is unreadable here, so no default secret was checked against its bindings; boot refuses a default without exactly one";
-
 #[derive(Debug, Error)]
 pub enum StartupWarning {
     #[error(
@@ -2055,8 +2111,10 @@ pub enum StartupWarning {
     UnloadedCapability(capabilities::CapabilityProblem),
     #[error("{0}")]
     Broker(dekopon_broker::StartupWarning),
-    #[error("{DEFAULT_SECRETS_UNCHECKED}")]
-    DefaultSecretsUnchecked,
+    #[error(
+        "the secret map is unreadable here, so no agent's credentials were checked against its bindings"
+    )]
+    CredentialsUnchecked,
     #[error("policy {policy} names secret {secret}; boot requires it in secretMapPath")]
     SecretRequired { policy: String, secret: String },
     #[error("{0}")]
@@ -2124,13 +2182,13 @@ impl StartupWarning {
                     "{self}"
                 )
             }
-            Self::DefaultSecretsUnchecked
-            | Self::SecretRequired { .. }
-            | Self::IdentitiesRequired => dekopon_core::warn_event!(
-                target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "unchecked-reference" },
-                "{self}"
-            ),
+            Self::CredentialsUnchecked | Self::SecretRequired { .. } | Self::IdentitiesRequired => {
+                dekopon_core::warn_event!(
+                    target: "dekopon_brokerd::audit",
+                    { audit.event = "config.startup.warning", reason = "unchecked-reference" },
+                    "{self}"
+                )
+            }
         }
     }
 }
@@ -2207,6 +2265,13 @@ fn validate_manifest_metadata(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Error)]
+#[error("{}: {problem}", file.display())]
+pub struct LocatedCredentialProblem {
+    pub file: PathBuf,
+    pub problem: CredentialProblem,
 }
 
 #[derive(Debug, Error)]
@@ -2295,8 +2360,12 @@ pub enum BrokerdError {
     CheckSkipped { stage: Stage },
     #[error("{stage} skipped under relaxed verification")]
     RelaxedVerificationSkipped { stage: Stage },
-    #[error("{DEFAULT_SECRETS_UNCHECKED}")]
-    DefaultSecretsUnchecked,
+    #[error("{}", .problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Credentials {
+        problems: Vec<LocatedCredentialProblem>,
+    },
+    #[error("{0}")]
+    CredentialAccess(CredentialWarning),
     #[error("check could not prepare its private directory {path}")]
     CheckDirectory {
         path: PathBuf,
@@ -2379,6 +2448,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
             .iter()
             .map(|item| format!("capability configuration is invalid: {item}"))
             .collect()
+    } else if let BrokerdError::Credentials { problems } = problem {
+        problems.iter().map(ToString::to_string).collect()
     } else if let BrokerdError::Policy { source, .. } = problem {
         vec![policy_cause(source)]
     } else if let BrokerdError::Config(error) = problem {
@@ -2400,6 +2471,8 @@ fn render_errors(problems: &[BrokerdError]) -> String {
 
 #[cfg(test)]
 mod control_reload_tests;
+#[cfg(test)]
+mod credential_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

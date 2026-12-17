@@ -689,7 +689,6 @@ async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
             "vm.exec".parse().unwrap(),
             ConstraintSet {
                 egress_profile: None,
-                default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: "vm".parse().unwrap(),
                 effect: EffectKind::ExternalWrite,
@@ -710,7 +709,11 @@ async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
                 },
             },
         )])
-        .unwrap();
+        .unwrap()
+        .with_agent_credentials(
+            serde_json::from_value(json!({"agent": {"vm": {"pick": [PERSONA, SECOND_PERSONA]}}}))
+                .unwrap(),
+        );
         let broker = Broker::new(
             registry,
             "broker-test".parse().unwrap(),

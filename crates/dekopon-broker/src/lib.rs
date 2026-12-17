@@ -32,6 +32,7 @@ mod access;
 pub use access::{SessionAccess, ToolAccess};
 pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
+mod credentials;
 mod egress;
 
 pub use continuity::{
@@ -40,6 +41,10 @@ pub use continuity::{
     OperationalOverrides, StorageOverrides,
 };
 use continuity::{ContinuityState, OperationalSnapshot};
+pub use credentials::{
+    AgentCredentials, BoundCapability, CredentialAccess, CredentialListing, CredentialProblem,
+    CredentialRole, CredentialRow, CredentialWarning, ProviderCredentials, UncredentialedRow,
+};
 pub use egress::{
     CookieEntry, CookieSet, EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial,
     EgressPush, EgressReturn, PushedToken, TokenTarget,
@@ -493,12 +498,6 @@ impl fmt::Display for CapabilityRoute {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ConstraintSet {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_default_secret_use"
-    )]
-    pub default_secret_use: Option<DefaultSecretUse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_profile: Option<EgressProfile>,
     #[serde(default, skip_serializing_if = "CapabilityRoute::is_generic")]
@@ -507,41 +506,6 @@ pub struct ConstraintSet {
     pub effect: EffectKind,
     pub risk: RiskLevel,
     pub constraints: ExecutionConstraints,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct DefaultSecretUse {
-    pub drn: SecretDrn,
-    pub sink: DefaultSecretSink,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DefaultSecretSink {
-    HttpBearer,
-    HttpBasic,
-    HttpBot,
-}
-
-impl DefaultSecretSink {
-    #[must_use]
-    pub const fn sink(self) -> SecretSinkKind {
-        match self {
-            Self::HttpBearer => SecretSinkKind::HttpBearer,
-            Self::HttpBasic => SecretSinkKind::HttpBasic,
-            Self::HttpBot => SecretSinkKind::HttpBot,
-        }
-    }
-}
-
-fn deserialize_default_secret_use<'de, D>(
-    deserializer: D,
-) -> Result<Option<DefaultSecretUse>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    DefaultSecretUse::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -602,7 +566,7 @@ impl fmt::Display for StartupWarning {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConstraintCatalog {
     sets: BTreeMap<CapabilityId, ConstraintSet>,
-    agent_secrets: BTreeMap<AgentId, BTreeMap<SecretDrn, SecretDrn>>,
+    agents: BTreeMap<AgentId, AgentCredentials>,
 }
 
 impl ConstraintCatalog {
@@ -622,64 +586,8 @@ impl ConstraintCatalog {
         }
         Ok(Self {
             sets,
-            agent_secrets: BTreeMap::new(),
+            agents: BTreeMap::new(),
         })
-    }
-
-    #[must_use]
-    pub fn with_agent_secrets(
-        mut self,
-        swaps: BTreeMap<AgentId, BTreeMap<SecretDrn, SecretDrn>>,
-    ) -> Self {
-        self.agent_secrets = swaps;
-        self
-    }
-
-    #[must_use]
-    pub fn effective_default<'a>(
-        &'a self,
-        set: &'a ConstraintSet,
-        actor: &Actor,
-    ) -> Option<(&'a SecretDrn, SecretSinkKind)> {
-        let default = set.default_secret_use.as_ref()?;
-        Some((self.swapped(&default.drn, actor), default.sink.sink()))
-    }
-
-    #[must_use]
-    pub fn effective_egress_profile<'a>(
-        &'a self,
-        set: &'a ConstraintSet,
-        actor: &Actor,
-    ) -> Option<&'a SecretDrn> {
-        let profile = set
-            .egress_profile
-            .as_ref()
-            .filter(|profile| profile.covers(actor))?;
-        Some(self.swapped(&profile.drn, actor))
-    }
-
-    fn swapped<'a>(&'a self, drn: &'a SecretDrn, actor: &Actor) -> &'a SecretDrn {
-        match actor {
-            Actor::Agent { agent } => self
-                .agent_secrets
-                .get(agent)
-                .and_then(|swaps| swaps.get(drn))
-                .unwrap_or(drn),
-            Actor::Human { .. } | Actor::Service { .. } => drn,
-        }
-    }
-
-    fn selectable_defaults<'a>(&'a self, set: &'a ConstraintSet) -> BTreeSet<&'a SecretDrn> {
-        let Some(default) = set.default_secret_use.as_ref() else {
-            return BTreeSet::new();
-        };
-        std::iter::once(&default.drn)
-            .chain(
-                self.agent_secrets
-                    .values()
-                    .filter_map(|swaps| swaps.get(&default.drn)),
-            )
-            .collect()
     }
 
     pub fn retain_routed(&mut self, registry: &BrokerProviderRegistry) -> Vec<CapabilityId> {
@@ -1250,44 +1158,7 @@ impl SecretCatalog {
                 }
             }
         }
-        for (capability, set) in constraints.iter() {
-            let Some(default) = &set.default_secret_use else {
-                continue;
-            };
-            for secret in constraints.selectable_defaults(set) {
-                let count = self
-                    .bindings
-                    .iter()
-                    .filter(|binding| {
-                        !self.reserved_runner_secrets.contains(secret)
-                            && binding.capabilities.contains(capability)
-                            && &binding.secret == secret
-                            && binding.sink == default.sink.sink()
-                    })
-                    .count();
-                if count != 1 {
-                    return Err(BrokerBuildError::DefaultSecretBindings {
-                        capability: capability.clone(),
-                        secret: secret.clone(),
-                        sink: default.sink.sink(),
-                        count,
-                    });
-                }
-            }
-        }
         Ok(())
-    }
-
-    fn default_binding(
-        &self,
-        capability: &CapabilityId,
-        secret: &SecretDrn,
-        sink: SecretSinkKind,
-    ) -> Option<&SecretUseBinding> {
-        if self.reserved_runner_secrets.contains(secret) {
-            return None;
-        }
-        self.binding_for_sink(capability, secret, sink)
     }
 
     fn binding_for_sink(
@@ -1301,6 +1172,20 @@ impl SecretCatalog {
                 && &binding.secret == secret
                 && binding.sink == sink
         })
+    }
+
+    fn spending(&self, binding: &SecretUseBinding) -> Vec<SecretUseProposal> {
+        if self.reserved_runner_secrets.contains(&binding.secret) {
+            self.jwt_runners
+                .iter()
+                .filter(|(_, runner)| **runner == binding.secret)
+                .map(|(persona, _)| SecretUseProposal::VmExecStdin {
+                    secret: persona.clone(),
+                })
+                .collect()
+        } else {
+            binding.proposal().into_iter().collect()
+        }
     }
 
     fn runner_binding(
@@ -1840,16 +1725,9 @@ pub enum BrokerBuildError {
         #[source]
         source: BrokerHostError,
     },
-    #[error(
-        "capability {capability} defaults to {secret} ({sink}), which needs exactly one binding \
-         for that capability and sink; the map has {count}"
-    )]
-    DefaultSecretBindings {
-        capability: CapabilityId,
-        secret: SecretDrn,
-        sink: SecretSinkKind,
-        count: usize,
-    },
+    #[error("agent credentials are invalid: {}",
+        problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Credentials { problems: Vec<CredentialProblem> },
     #[error("secret binding {binding} names no capability")]
     SecretBindingWithoutCapability { binding: String },
     #[error("configuration contains {count} secret bindings; broker maximum is {maximum}")]
@@ -2069,6 +1947,15 @@ impl Broker {
 
     pub fn with_secret_catalog(mut self, secrets: SecretCatalog) -> Result<Self, BrokerBuildError> {
         secrets.validate(&self.constraints)?;
+        let providers = self
+            .registry
+            .manifests()
+            .map(|manifest| manifest.id.clone())
+            .collect();
+        let problems = secrets.credential_problems(&self.constraints, &providers);
+        if !problems.is_empty() {
+            return Err(BrokerBuildError::Credentials { problems });
+        }
         self.secrets = secrets;
         Ok(self)
     }
@@ -2152,7 +2039,6 @@ impl Broker {
             routed.insert(capability.as_str());
             if set.effect != effect
                 || set.risk != risk
-                || set.default_secret_use.is_some()
                 || set.constraints.http.is_some()
                 || self.registry.host_limits().fuel_for_capability(capability) < minimum_fuel
             {
@@ -2241,51 +2127,14 @@ impl Broker {
         })
     }
 
+    #[must_use]
     pub fn secret_use_or_default(
         &self,
         actor: &Actor,
         capability: &CapabilityId,
         proposed: Option<SecretUseProposal>,
-    ) -> Result<Option<SecretUseProposal>, Refusal> {
-        if proposed.is_some() {
-            return Ok(proposed);
-        }
-        let Some(set) = self.constraints.get(capability) else {
-            return Ok(None);
-        };
-        let Some((secret, sink)) = self.constraints.effective_default(set, actor) else {
-            return Ok(None);
-        };
-        self.secrets
-            .default_binding(capability, secret, sink)
-            .and_then(SecretUseBinding::proposal)
-            .map(Some)
-            .ok_or_else(|| unevaluated_refusal("secret-denied"))
-    }
-
-    fn effective_default_proposal(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
     ) -> Option<SecretUseProposal> {
-        let set = self.constraints.get(capability)?;
-        let (secret, sink) = self.constraints.effective_default(set, actor)?;
-        self.secrets
-            .default_binding(capability, secret, sink)
-            .and_then(SecretUseBinding::proposal)
-    }
-
-    fn selection(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
-        proposal: &SecretUseProposal,
-    ) -> SecretSelection {
-        if self.effective_default_proposal(actor, capability).as_ref() == Some(proposal) {
-            SecretSelection::Default
-        } else {
-            SecretSelection::Proposed
-        }
+        proposed.or_else(|| self.default_binding(actor, capability)?.proposal())
     }
 
     pub fn bind_secret_use(
@@ -2299,30 +2148,18 @@ impl Broker {
             decision.set.constraints.secret_use = None;
             return Ok(());
         };
-        let Some(binding) = self.secrets.binding(capability, secret_use) else {
+        // An unlisted credential takes the unknown one's refusal, before the span names it, so the
+        // answer tells nobody which credentials exist or who lists them.
+        let Some(selected) = self.select_secret(context.actor(), capability, secret_use) else {
             return Err(determined_refusal(
                 "secret-denied",
                 decision.policy_ids.clone(),
             ));
         };
-        let selection = self.selection(context.actor(), capability, secret_use);
         let span = tracing::Span::current();
         span.record("secret", secret_use.secret().as_str());
-        span.record("secret.selection", selection.as_str());
-        let runner = match secret_use {
-            SecretUseProposal::VmExecStdin { secret } => self
-                .secrets
-                .runner_binding(capability, secret)
-                .and_then(SecretUseBinding::proposal),
-            SecretUseProposal::HttpBearer { .. }
-            | SecretUseProposal::HttpBasic { .. }
-            | SecretUseProposal::HttpBot { .. } => None,
-        };
-        for (proposal, selection) in std::iter::once((secret_use, selection)).chain(
-            runner
-                .as_ref()
-                .map(|proposal| (proposal, SecretSelection::Default)),
-        ) {
+        span.record("secret.selection", selected.selection.as_str());
+        for (proposal, selection) in selected.uses(secret_use) {
             let secret_decision =
                 self.authorize_secret_use(context, capability, &decision.set, proposal, selection);
             let secret_allowed = secret_decision.allowed;
@@ -2346,7 +2183,7 @@ impl Broker {
                 });
             }
         }
-        decision.set.constraints.secret_use = Some(self.secrets.grant(binding));
+        decision.set.constraints.secret_use = Some(self.secrets.grant(selected.binding));
         Ok(())
     }
 
@@ -3511,19 +3348,19 @@ impl Broker {
                     .map(move |capability| (binding, capability))
             })
             .filter(|(binding, capability)| {
-                let Some(proposal) = binding.proposal() else {
-                    return false;
-                };
                 effective_capabilities.contains(*capability)
                     && self.constraints.get(capability).is_some_and(|set| {
-                        self.authorize_secret_use(
-                            context,
-                            capability,
-                            set,
-                            &proposal,
-                            self.selection(context.actor(), capability, &proposal),
-                        )
-                        .allowed
+                        self.secrets.spending(binding).iter().any(|proposal| {
+                            self.select_secret(context.actor(), capability, proposal)
+                                .is_some_and(|selected| {
+                                    selected.uses(proposal).all(|(proposal, selection)| {
+                                        self.authorize_secret_use(
+                                            context, capability, set, proposal, selection,
+                                        )
+                                        .allowed
+                                    })
+                                })
+                        })
                     })
             })
             .collect()
@@ -3587,11 +3424,11 @@ impl Broker {
                 .ok_or(BrokerError::MemoryUnavailable)?;
             encode_capability_authority(
                 &mut encoded,
-                context.actor(),
                 capability,
                 set,
-                self.effective_default_proposal(context.actor(), capability)
+                self.secret_use_or_default(context.actor(), capability, None)
                     .as_ref(),
+                self.constraints.egress_profile(set, context.actor()),
                 digest,
             );
             let fuel = operational.host.fuel_for_capability(capability);
@@ -3853,19 +3690,11 @@ impl Broker {
                     .map(ControlFlow::Break);
             }
             // Before the decision: a denial still records the defaulted secret it refused.
-            match self.secret_use_or_default(
+            request.secret_use = self.secret_use_or_default(
                 context.actor(),
                 &request.capability,
                 request.secret_use.take(),
-            ) {
-                Ok(secret_use) => request.secret_use = secret_use,
-                Err(refusal) => {
-                    authorize.record("outcome", refusal.reason);
-                    return self
-                        .deny(context, &request, refusal)
-                        .map(ControlFlow::Break);
-                }
-            }
+            );
             let mut decision = match self.authorize_invocation(context, &request.capability) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
@@ -4857,10 +4686,10 @@ fn risk_tag(value: RiskLevel) -> u8 {
 
 fn encode_capability_authority(
     encoded: &mut AuthorityEncoder,
-    actor: &Actor,
     capability: &CapabilityId,
     set: &ConstraintSet,
     default_secret: Option<&SecretUseProposal>,
+    egress_profile: Option<&SecretDrn>,
     provider_artifact_sha256: &str,
 ) {
     encoded.text("capability", capability.as_str());
@@ -4872,12 +4701,8 @@ fn encode_capability_authority(
         encoded.text("defaultSecretSink", &default.sink().to_string());
         encoded.optional_text("defaultSecretBasicUsername", default.username());
     }
-    if let Some(profile) = set
-        .egress_profile
-        .as_ref()
-        .filter(|profile| profile.covers(actor))
-    {
-        encoded.text("egressProfileDrn", profile.drn.as_str());
+    if let Some(profile) = egress_profile {
+        encoded.text("egressProfileDrn", profile.as_str());
     }
     encode_execution_constraints(encoded, &set.constraints);
     encoded.text("providerArtifactSha256", provider_artifact_sha256);

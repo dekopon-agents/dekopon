@@ -167,17 +167,29 @@ impl LoopbackServer {
     #[must_use]
     pub fn sequence(responses: impl IntoIterator<Item = Vec<u8>>) -> Self {
         let responses = responses.into_iter().collect::<Vec<_>>();
+        let calls = responses.len();
+        let mut responses = responses.into_iter();
+        Self::answering(calls, move |_| {
+            responses.next().expect("one response a call")
+        })
+    }
+
+    #[must_use]
+    pub fn answering(
+        calls: usize,
+        mut answer: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static,
+    ) -> Self {
         Self::bind_with("127.0.0.1:0", move |listener, sender| {
-            for response in responses {
+            for _ in 0..calls {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
                 stream
                     .set_read_timeout(Some(FIXTURE_TIMEOUT))
                     .expect("set fixture timeout");
-                sender
-                    .send(read_request(&mut stream))
-                    .expect("record fixture request");
+                let request = read_request(&mut stream);
+                let response = answer(&request);
+                sender.send(request).expect("record fixture request");
                 stream.write_all(&response).expect("write fixture response");
                 stream.flush().expect("flush fixture response");
             }

@@ -8,9 +8,9 @@ use std::{
 use async_trait::async_trait;
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, DefaultSecretSink, DefaultSecretUse, IdentityDirectory,
-    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -399,7 +399,7 @@ async fn broker(
         let secret = secret.parse::<SecretDrn>().unwrap();
         bindings.push(SecretUseBinding {
             binding_id: method.to_ascii_lowercase(),
-            secret: secret.clone(),
+            secret,
             capabilities: [capability.clone()].into(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
@@ -414,10 +414,6 @@ async fn broker(
         constraints.push((
             capability,
             ConstraintSet {
-                default_secret_use: Some(DefaultSecretUse {
-                    drn: secret,
-                    sink: DefaultSecretSink::HttpBearer,
-                }),
                 provider: provider.clone(),
                 egress_profile: None,
                 route: CapabilityRoute::Generic,
@@ -490,7 +486,14 @@ async fn broker(
         registry,
         "broker".parse().unwrap(),
         PolicyEngine::new(&cedar, &world).unwrap(),
-        ConstraintCatalog::new(constraints).unwrap(),
+        ConstraintCatalog::new(constraints)
+            .unwrap()
+            .with_agent_credentials(
+                serde_json::from_value(json!({"reviewer": {
+                    "gateway-control": {"default": [READ_SECRET, PATCH_SECRET]}
+                }}))
+                .unwrap(),
+            ),
         IdentityDirectory::new([("drn:slack:user:t0123abc:u9xyz".parse().unwrap(), actor)])
             .unwrap(),
         BrokerLimits::default(),

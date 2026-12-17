@@ -5,9 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dekopon_broker::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerError,
-    BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, DefaultSecretSink,
-    DefaultSecretUse, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
-    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory,
+    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -233,14 +233,16 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
                 provider: "http-probe".parse::<ProviderId>().expect("provider"),
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
-                default_secret_use: Some(DefaultSecretUse {
-                    drn: SECRET_DRN.parse().expect("secret DRN"),
-                    sink: DefaultSecretSink::HttpBearer,
-                }),
                 constraints: loopback_constraints(&authority),
             },
         )])
-        .expect("one capability builds a catalog"),
+        .expect("one capability builds a catalog")
+        .with_agent_credentials(
+            serde_json::from_value(serde_json::json!({
+                "provider-test": { "http-probe": [SECRET_DRN] }
+            }))
+            .expect("credential lists"),
+        ),
         IdentityDirectory::new([(
             SUBJECT.parse::<Subject>().expect("canonical subject"),
             principal("caller"),

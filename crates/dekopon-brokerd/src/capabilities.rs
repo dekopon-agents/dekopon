@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use dekopon_broker::{CapabilityRoute, ConstraintSet, DefaultSecretUse, EgressProfile};
+use dekopon_broker::{CapabilityRoute, ConstraintSet, EgressProfile};
 use dekopon_capability::{
     AssetConstraints, EffectKind, ExecutionConstraints, HttpConstraints, RequestTemplate,
     SecretUseGrant, StorageConstraints,
@@ -12,8 +12,6 @@ use thiserror::Error;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProviderCapabilities {
-    #[serde(deserialize_with = "deserialize_default_secret_use")]
-    pub default_secret_use: Option<DefaultSecretUse>,
     pub constraints: Option<ConstraintsPatch>,
     pub capabilities: BTreeMap<CapabilityId, CapabilityConfig>,
 }
@@ -22,8 +20,6 @@ pub struct ProviderCapabilities {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CapabilityConfig {
     pub route: CapabilityRoute,
-    #[serde(deserialize_with = "deserialize_default_secret_use")]
-    pub default_secret_use: Option<DefaultSecretUse>,
     pub egress_profile: Option<EgressProfile>,
     pub constraints: ConstraintsPatch,
 }
@@ -50,15 +46,6 @@ pub struct HttpPatch {
     pub propagate_trace: Option<bool>,
     pub request_templates: Option<Vec<RequestTemplate>>,
     pub signed_download: Option<dekopon_capability::SignedDownload>,
-}
-
-fn deserialize_default_secret_use<'de, D>(
-    deserializer: D,
-) -> Result<Option<DefaultSecretUse>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    DefaultSecretUse::deserialize(deserializer).map(Some)
 }
 
 impl ConstraintsPatch {
@@ -214,10 +201,6 @@ pub fn constraint_sets<'a>(
                         capability.id.clone(),
                         ConstraintSet {
                             egress_profile: listed.egress_profile.clone(),
-                            default_secret_use: listed
-                                .default_secret_use
-                                .clone()
-                                .or_else(|| block.default_secret_use.clone()),
                             route: listed.route,
                             provider: provider.clone(),
                             effect: capability.effect,
@@ -235,61 +218,14 @@ pub fn constraint_sets<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use dekopon_capability::EffectKind;
     use dekopon_core::{CapabilityId, ProviderId, RiskLevel};
 
     use super::{
-        CapabilityConfig, CapabilityProblem, HttpPatch, ManifestCapability, ProviderCapabilities,
-        constraint_sets,
+        CapabilityProblem, HttpPatch, ManifestCapability, ProviderCapabilities, constraint_sets,
     };
-
-    #[test]
-    fn default_secret_use_requires_a_secret_drn_and_a_closed_sink_and_rejects_null() {
-        for sink in ["httpBearer", "httpBasic", "httpBot"] {
-            let valid = serde_json::json!({"defaultSecretUse":{"drn":"drn:secret:skylight/token", "sink":sink}});
-            assert!(
-                serde_json::from_value::<CapabilityConfig>(valid)
-                    .unwrap()
-                    .default_secret_use
-                    .is_some()
-            );
-        }
-        assert!(
-            serde_json::from_value::<CapabilityConfig>(serde_json::json!({}))
-                .unwrap()
-                .default_secret_use
-                .is_none()
-        );
-        for invalid in [
-            serde_json::json!({"defaultSecretUse":null}),
-            serde_json::json!({"defaultSecretUse":{"drn":"bad", "sink":"httpBearer"}}),
-            serde_json::json!({"defaultSecretUse":{"drn":"drn:com.xrl:secret:test:skylight/token", "sink":"httpBearer"}}),
-            serde_json::json!({"defaultSecretUse":{"drn":"drn:secret:skylight/token", "sink":"httpDigest"}}),
-        ] {
-            assert!(serde_json::from_value::<CapabilityConfig>(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn an_egress_profile_reaches_every_agent_only_when_the_agents_key_is_absent() {
-        let agents = |profile: &str| {
-            serde_yaml::from_str::<CapabilityConfig>(&format!(
-                "egressProfile:\n  drn: drn:secret:anthropic/claude\n{profile}"
-            ))
-            .map(|config| config.egress_profile.expect("a profile").agents)
-        };
-        assert_eq!(agents("").expect("every agent"), None);
-        assert_eq!(
-            agents("  agents: [builder]\n").expect("one agent"),
-            Some(["builder".parse().expect("agent")].into())
-        );
-        for blank in ["  agents:\n", "  agents: []\n"] {
-            assert_eq!(agents(blank).expect("no agent"), Some(BTreeSet::new()));
-        }
-        assert!(agents("  agents: null\n").is_err());
-    }
 
     fn id(value: &str) -> CapabilityId {
         value.parse().expect("capability")
@@ -324,7 +260,6 @@ mod tests {
 
     const DEFAULTS: &str = r#"
 gh:
-  defaultSecretUse: { drn: "drn:secret:github/pat", sink: httpBearer }
   constraints:
     timeoutMs: 10000
     http:
@@ -347,12 +282,6 @@ gh:
         assert!(problems.is_empty());
         let read = &sets[&id("gh.repo.read")];
         assert_eq!(read.effect, EffectKind::ReadOnly);
-        assert_eq!(
-            read.default_secret_use
-                .as_ref()
-                .map(|default| default.drn.as_str()),
-            Some("drn:secret:github/pat")
-        );
         let write = &sets[&id("gh.issue.comment")];
         let http = write.constraints.http.as_ref().expect("inherited http");
         assert_eq!(write.effect, EffectKind::ExternalWrite);
