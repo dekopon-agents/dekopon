@@ -2745,7 +2745,14 @@ async fn session_turn(
 
     let memory_surface = leg.chat_memory_surface().cloned();
     let chat_claim = chat_claim(route, message).ok();
-    let model_config = Arc::clone(&route.model);
+    let model_config = private_thread_model(
+        runner,
+        route,
+        message,
+        principal.as_ref(),
+        personalization.preferred_model(),
+    )
+    .await;
     let models = Arc::clone(&runner.models);
     let limits = route.limits;
     let assets_note = match &message.reply {
@@ -2777,7 +2784,7 @@ async fn session_turn(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    let images_supported = route.model.accepts_images();
+    let images_supported = model_config.accepts_images();
     *publication = runner.assets.publication(&asset_access);
     let store = Arc::clone(&runner.assets);
     let access = asset_access.clone();
@@ -4059,6 +4066,59 @@ async fn personal_settings(
                 "personal.settings.read.task.failed"
             );
             Overrides::default()
+        }
+    }
+}
+
+async fn private_thread_model(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+    preferred: Option<&str>,
+) -> Arc<ModelConfig> {
+    let default = Arc::clone(&route.model);
+    if route.selectable_models.is_empty()
+        || message.transport_kind != ChatTransportKind::Slack
+        || message.conversation.kind != ConversationKind::DirectMessage
+    {
+        return default;
+    }
+    let (Some(store), Some(principal), Some(thread), MessageId::Native(native), Ok(transport)) = (
+        &runner.durable,
+        principal,
+        message.conversation.thread.as_deref(),
+        &message.message_id,
+        message.transport.parse(),
+    ) else {
+        return default;
+    };
+    let candidate = preferred
+        .filter(|alias| native == thread && route.selectable_models.contains_key(*alias))
+        .unwrap_or(default.name())
+        .to_owned();
+    let conversation = crate::store::ConversationKey::of(&transport, &message.conversation);
+    let store = Arc::clone(store);
+    let principal = principal.clone();
+    let agent = route.agent.clone();
+    match offload(move || {
+        store.pin_private_thread_model(&principal, &agent, &conversation, &candidate)
+    })
+    .await
+    {
+        Ok(Ok(alias)) => route
+            .selectable_models
+            .get(&alias)
+            .cloned()
+            .unwrap_or(default),
+        Ok(Err(crate::store::StoreFailed)) => default,
+        Err(error) => {
+            tracing::warn!(
+                event = "private_thread_model_read_task_failed",
+                error = %error,
+                "private.thread.model.read.task.failed"
+            );
+            default
         }
     }
 }

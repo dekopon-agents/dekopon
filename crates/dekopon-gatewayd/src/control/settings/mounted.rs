@@ -134,15 +134,16 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
     let broker = broker(authority, origin, pin, signer).await;
     let authored = "Answer briefly and never claim authority.";
+    let default_model = "local-qwen";
     const PRIVATE: &str = "Use the saved private instructions.";
     for (ordinal, (patch, expected, reaches_gateway)) in [
-        (None, Some(("plain", authored)), true),
+        (None, Some(("plain", authored, default_model)), true),
         (
             Some(r#"{"set":{"progressDetail":"detailed"}}"#),
-            Some(("detailed", authored)),
+            Some(("detailed", authored, default_model)),
             true,
         ),
-        (None, Some(("detailed", authored)), true),
+        (None, Some(("detailed", authored, default_model)), true),
         (Some(r#"{"set":{"progressDetail":"off"}}"#), None, false),
         (
             Some(r#"{"set":{"progressDetail":"off"},"set":{}}"#),
@@ -150,22 +151,38 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
             false,
         ),
         (Some(r#"{"set":["off"]}"#), None, true),
-        (None, Some(("detailed", authored)), true),
+        (None, Some(("detailed", authored, default_model)), true),
         (
             Some(r#"{"set":{"promptInstructions":"Use the saved private instructions."}}"#),
-            Some(("detailed", PRIVATE)),
+            Some(("detailed", PRIVATE, default_model)),
             true,
         ),
-        (None, Some(("detailed", PRIVATE)), true),
+        (None, Some(("detailed", PRIVATE, default_model)), true),
         (
             Some(r#"{"set":{"promptInstructions":true,"progressDetail":"plain"}}"#),
             None,
             true,
         ),
-        (None, Some(("detailed", PRIVATE)), true),
+        (None, Some(("detailed", PRIVATE, default_model)), true),
         (
-            Some(r#"{"reset":["progressDetail","promptInstructions"]}"#),
-            Some(("plain", authored)),
+            Some(r#"{"set":{"preferredModel":"second-model"}}"#),
+            Some(("detailed", PRIVATE, "second-model")),
+            true,
+        ),
+        (
+            Some(r#"{"set":{"preferredModel":"not-registered","progressDetail":"plain"}}"#),
+            None,
+            true,
+        ),
+        (None, Some(("detailed", PRIVATE, "second-model")), true),
+        (
+            Some(r#"{"set":{"preferredModel":["second-model"]}}"#),
+            None,
+            true,
+        ),
+        (
+            Some(r#"{"reset":["progressDetail","promptInstructions","preferredModel"]}"#),
+            Some(("plain", authored, default_model)),
             true,
         ),
     ]
@@ -174,12 +191,14 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     {
         let before = count.load(Ordering::Relaxed);
         let (result, bytes) = invoke(&broker, patch, ordinal).await;
-        if let Some((progress_detail, prompt_instructions)) = expected {
+        if let Some((progress_detail, prompt_instructions, preferred_model)) = expected {
             assert_eq!(result.outcome, InvocationOutcome::Succeeded);
             let view: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(view["effective"]["progressDetail"], progress_detail);
             assert_eq!(view["effective"]["promptInstructions"], prompt_instructions);
             assert_eq!(view["defaults"]["promptInstructions"], authored);
+            assert_eq!(view["effective"]["preferredModel"], preferred_model);
+            assert_eq!(view["selectableModels"], json!(["second-model"]));
             assert!(view["schema"]["description"].is_string());
         } else {
             assert_eq!(result.outcome, InvocationOutcome::Failed);
@@ -207,6 +226,7 @@ async fn invoke(
 ) -> (InvocationResult, Vec<u8>) {
     let mut scope = scope("reviewer", "first");
     scope.conversation.container = Some("t0123abc".to_owned());
+    scope.conversation.thread = Some("1700000000.000001".to_owned());
     let principal: PrincipalId = "gateway".parse().unwrap();
     let peer = AuthenticatedContext::new(principal.clone(), Actor::Service { principal }).unwrap();
     let grant = AttestorGrant { namespaces: None };

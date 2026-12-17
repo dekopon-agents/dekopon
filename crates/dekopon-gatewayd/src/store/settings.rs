@@ -207,10 +207,14 @@ mod tests {
 
         let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
         let saved = acquired.store.settings(&owner, &agent).unwrap();
-        let view = json!(saved.view(Table {
-            progress_detail: ProgressDetail::Plain,
-            prompt_instructions: None,
-        }));
+        let view = json!(saved.view(
+            Table {
+                progress_detail: ProgressDetail::Plain,
+                prompt_instructions: None,
+                preferred_model: None,
+            },
+            Vec::new()
+        ));
         assert_eq!(view["effective"]["progressDetail"], "plain");
         assert_eq!(view["overrides"]["progressDetail"]["value"], "retired");
         assert_eq!(

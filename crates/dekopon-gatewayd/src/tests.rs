@@ -3889,6 +3889,7 @@ struct ModelScript {
     cache_keys: Mutex<Vec<Option<String>>>,
     requests: AtomicUsize,
     builds: AtomicUsize,
+    built_models: Mutex<Vec<String>>,
     capture_images: AtomicBool,
     image_bytes: Mutex<Vec<Vec<u8>>>,
     forbidden: bool,
@@ -3917,6 +3918,7 @@ impl ModelScript {
             cache_keys: Mutex::new(Vec::new()),
             requests: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
+            built_models: Mutex::new(Vec::new()),
             capture_images: AtomicBool::new(false),
             image_bytes: Mutex::new(Vec::new()),
             forbidden: false,
@@ -3931,6 +3933,7 @@ impl ModelScript {
             cache_keys: Mutex::new(Vec::new()),
             requests: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
+            built_models: Mutex::new(Vec::new()),
             capture_images: AtomicBool::new(false),
             image_bytes: Mutex::new(Vec::new()),
             forbidden: true,
@@ -3975,11 +3978,12 @@ impl ModelScript {
 impl ModelFactory for Arc<ModelScript> {
     fn build_bound(
         &self,
-        _model: &Arc<ModelConfig>,
+        model: &Arc<ModelConfig>,
         _runtime: tokio::runtime::Handle,
         _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<SharedModel, SessionError> {
         self.builds.fetch_add(1, Ordering::SeqCst);
+        self.built_models.lock().push(model.name().to_owned());
         Ok(Arc::new(ScriptedModel(Arc::clone(self))))
     }
 }
@@ -11158,6 +11162,131 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
             "runtime guidance missing from {content}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_model_preference_selects_new_roots_and_keeps_old_thread_models() {
+    let directory = temporary();
+    let options = crate::store::DurableSettings {
+        path: directory.path().join("model-pins.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    };
+    let start = || {
+        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
+            .unwrap()
+            .store
+    };
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let route = {
+        let mut route = route(model_config());
+        let mut alternate = model_config();
+        let ModelConfig::OpenaiCompatible { ref mut name, .. } = alternate else {
+            unreachable!()
+        };
+        *name = "registered-alt".to_owned();
+        route.selectable_models = Arc::new(BTreeMap::from([(
+            "registered-alt".into(),
+            Arc::new(alternate),
+        )]));
+        route
+    };
+    let models = ModelScript::new((0..7).map(|_| answer("Done.")));
+    let driver = Arc::new(RecordingDriver::default());
+    let store = start();
+
+    let alpha = "1700000000.000001";
+    let beta = "1700000000.000003";
+    let gamma = "1700000000.000005";
+    let first = [
+        (alpha, alpha),
+        (alpha, "1700000000.000002"),
+        (beta, beta),
+        (gamma, "1700000000.000006"),
+        (gamma, gamma),
+    ];
+    for (index, (thread, native)) in first.into_iter().enumerate() {
+        if index == 1 {
+            let patch = serde_json::from_value(json!({"set": {"preferredModel":"registered-alt"}}))
+                .unwrap();
+            store.patch_settings(&owner, &agent, patch).unwrap();
+        }
+        observe_thread_model(&store, &route, &models, &driver, thread, native).await;
+    }
+    drop(store);
+
+    let store = start();
+    observe_thread_model(&store, &route, &models, &driver, beta, "1700000000.000010").await;
+    let mut reloaded = route.clone();
+    reloaded.selectable_models = Arc::new(BTreeMap::from([(
+        "local-qwen".into(),
+        Arc::clone(&route.model),
+    )]));
+    observe_thread_model(
+        &store,
+        &reloaded,
+        &models,
+        &driver,
+        beta,
+        "1700000000.000011",
+    )
+    .await;
+    assert_eq!(
+        models.built_models.lock().as_slice(),
+        [
+            "local-qwen",
+            "local-qwen",
+            "registered-alt",
+            "local-qwen",
+            "local-qwen",
+            "registered-alt",
+            "local-qwen"
+        ]
+    );
+    let transport = "scientist-slack".parse().unwrap();
+    let conversation = preference_message(beta, beta).conversation;
+    let key = crate::store::ConversationKey::of(&transport, &conversation);
+    assert_eq!(
+        store
+            .pin_private_thread_model(&owner, &agent, &key, "local-qwen")
+            .unwrap(),
+        "registered-alt"
+    );
+}
+
+fn preference_message(thread: &str, native: &str) -> InboundMessage {
+    let mut message = owned_slack_message("Handle this.", false);
+    message.conversation.kind = ConversationKind::DirectMessage;
+    message.conversation.id = "d0123abc".to_owned();
+    message.conversation.thread = Some(thread.to_owned());
+    message.message_id = MessageId::Native(native.to_owned());
+    message.reply = ReplyTarget::Slack {
+        channel: message.conversation.id.clone(),
+        thread_ts: message.conversation.thread.clone(),
+    };
+    message.thread_continuation = None;
+    message
+}
+
+async fn observe_thread_model(
+    store: &Arc<crate::store::DurableStore>,
+    route: &crate::routes::BoundRoute,
+    models: &Arc<ModelScript>,
+    driver: &Arc<RecordingDriver>,
+    thread: &str,
+    native: &str,
+) {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), principal_listings(&["alice"])).await;
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(models), 4)).unwrap();
+    runner.durable = Some(Arc::clone(store));
+    run_session(
+        Arc::new(runner),
+        route.clone(),
+        preference_message(thread, native),
+        Arc::clone(driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
 }
 
 fn spawn_mute_socket_mock() -> String {

@@ -53,6 +53,9 @@ pub(super) async fn routes() -> CurrentGeneration {
         .unwrap();
     let base = crate::tests::catalog_text(true, Some("reasoning"));
     let second = base.replace("name: reviewer", "name: writer");
+    let base = format!(
+        "{base}  modelSwitching: {{enabled: true, access: {{mode: subset, aliases: [second-model]}}}}\n"
+    );
     let catalog =
         LocalCatalog::from_str(Path::new("catalog.yaml"), &format!("{base}\n---\n{second}"))
             .unwrap();

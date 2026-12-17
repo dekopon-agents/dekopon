@@ -29,6 +29,7 @@ struct Target {
     principal: PrincipalId,
     agent: dekopon_core::AgentId,
     defaults: Table,
+    selectable_models: Vec<String>,
 }
 
 fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
@@ -58,6 +59,12 @@ fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
         defaults: Table {
             progress_detail: route.progress_detail,
             prompt_instructions: route.instructions.clone(),
+            preferred_model: Some(route.model.name().to_owned()),
+        },
+        selectable_models: if scope.conversation.thread.is_some() {
+            route.selectable_models.keys().cloned().collect()
+        } else {
+            Vec::new()
         },
     })
 }
@@ -78,7 +85,9 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
         Err(status) => return status.into_response(),
     };
     match offload(move || target.store.settings(&target.principal, &target.agent)).await {
-        Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
+        Ok(Ok(overrides)) => {
+            Json(overrides.view(target.defaults, target.selectable_models)).into_response()
+        }
         Ok(Err(StoreFailed)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(error) => {
             tracing::warn!(event = "control_settings_read_task_failed", error = %error);
@@ -141,6 +150,14 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     let Ok(patch) = serde_json::from_value::<Patch>(serde_json::Value::Object(fields)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if patch.preferred_model().is_some_and(|alias| {
+        !target
+            .selectable_models
+            .iter()
+            .any(|selectable| selectable == alias)
+    }) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     match offload(move || {
         target
             .store
@@ -148,7 +165,9 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     })
     .await
     {
-        Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
+        Ok(Ok(overrides)) => {
+            Json(overrides.view(target.defaults, target.selectable_models)).into_response()
+        }
         Ok(Err(SettingsWriteError::Patch(PatchError::SetAndReset(_)))) => {
             StatusCode::BAD_REQUEST.into_response()
         }

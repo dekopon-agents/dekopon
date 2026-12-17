@@ -10,6 +10,7 @@ use crate::progress::ProgressDetail;
 
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
+const PREFERRED_MODEL: &str = "preferredModel";
 const MAX_PROMPT_CHARS: usize = 2_000;
 
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
@@ -17,6 +18,7 @@ const MAX_PROMPT_CHARS: usize = 2_000;
 pub(crate) struct Table {
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) prompt_instructions: Option<String>,
+    pub(crate) preferred_model: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -47,6 +49,20 @@ struct Values {
         description = "Replace the authored instructions for your private Slack turns. An empty string removes that portion of the prompt."
     )]
     prompt_instructions: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    #[schemars(
+        with = "String",
+        skip_serializing_if = "Option::is_none",
+        description = "Select a registered model for future private Slack threads from selectableModels."
+    )]
+    preferred_model: Option<String>,
+}
+
+fn present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 fn present_prompt_instructions<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -96,6 +112,7 @@ where
 enum Property {
     ProgressDetail,
     PromptInstructions,
+    PreferredModel,
 }
 
 impl<'de> Deserialize<'de> for Property {
@@ -104,9 +121,10 @@ impl<'de> Deserialize<'de> for Property {
         match value.as_str() {
             PROGRESS_DETAIL => Ok(Self::ProgressDetail),
             PROMPT_INSTRUCTIONS => Ok(Self::PromptInstructions),
+            PREFERRED_MODEL => Ok(Self::PreferredModel),
             _ => Err(D::Error::unknown_variant(
                 &value,
-                &[PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
+                &[PROGRESS_DETAIL, PROMPT_INSTRUCTIONS, PREFERRED_MODEL],
             )),
         }
     }
@@ -121,6 +139,10 @@ pub(crate) enum PatchError {
 }
 
 impl Patch {
+    pub(crate) fn preferred_model(&self) -> Option<&str> {
+        self.set.preferred_model.as_deref()
+    }
+
     pub(crate) fn validate(self) -> Result<ValidatedPatch, PatchError> {
         let reset: Vec<_> = self.reset.into_iter().map(Property::key).collect();
         let mut set = Map::new();
@@ -129,6 +151,9 @@ impl Patch {
         }
         if let Some(value) = self.set.prompt_instructions {
             set.insert(PROMPT_INSTRUCTIONS.to_owned(), Value::String(value));
+        }
+        if let Some(value) = self.set.preferred_model {
+            set.insert(PREFERRED_MODEL.to_owned(), Value::String(value));
         }
         if let Some(name) = reset.iter().find(|name| set.contains_key(**name)) {
             return Err(PatchError::SetAndReset(name));
@@ -142,6 +167,7 @@ impl Property {
         match self {
             Self::ProgressDetail => PROGRESS_DETAIL,
             Self::PromptInstructions => PROMPT_INSTRUCTIONS,
+            Self::PreferredModel => PREFERRED_MODEL,
         }
     }
 }
@@ -195,16 +221,27 @@ impl Overrides {
             .filter(|text| valid_prompt_instructions(text))
     }
 
-    pub(crate) fn view(self, defaults: Table) -> View {
+    pub(crate) fn preferred_model(&self) -> Option<&str> {
+        self.0.get(PREFERRED_MODEL)?.as_str()
+    }
+
+    pub(crate) fn view(self, defaults: Table, selectable_models: Vec<String>) -> View {
         let progress = self.progress_detail();
         let prompt = self.prompt_instructions();
+        let model = self
+            .preferred_model()
+            .filter(|alias| selectable_models.iter().any(|choice| choice == alias));
         let effective = Table {
             progress_detail: progress.unwrap_or(defaults.progress_detail),
             prompt_instructions: prompt
                 .map(str::to_owned)
                 .or_else(|| defaults.prompt_instructions.clone()),
+            preferred_model: model
+                .map(str::to_owned)
+                .or_else(|| defaults.preferred_model.clone()),
         };
         let prompt_active = prompt.is_some();
+        let model_active = model.is_some();
         let overrides = self
             .0
             .into_iter()
@@ -212,6 +249,7 @@ impl Overrides {
                 let active = match name.as_str() {
                     PROGRESS_DETAIL => Some(progress.is_some()),
                     PROMPT_INSTRUCTIONS => Some(prompt_active),
+                    PREFERRED_MODEL => Some(model_active),
                     _ => None,
                 };
                 let status = match active {
@@ -227,6 +265,7 @@ impl Overrides {
             defaults,
             effective,
             overrides,
+            selectable_models,
         }
     }
 }
@@ -239,6 +278,7 @@ pub(crate) struct View {
     defaults: Table,
     effective: Table,
     overrides: std::collections::BTreeMap<String, StoredOverride>,
+    selectable_models: Vec<String>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
@@ -283,6 +323,7 @@ mod tests {
         let defaults = Table {
             progress_detail: ProgressDetail::Plain,
             prompt_instructions: None,
+            preferred_model: None,
         };
         let mut overrides = Overrides::default();
         let set: Patch =
@@ -300,7 +341,7 @@ mod tests {
         let reset: Patch = serde_json::from_value(json!({"reset": ["progressDetail"]})).unwrap();
         overrides.apply(reset.validate().unwrap());
         assert!(overrides.as_value().is_empty());
-        let view = serde_json::to_value(overrides.view(defaults)).unwrap();
+        let view = serde_json::to_value(overrides.view(defaults, Vec::new())).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "plain");
         assert!(view["schema"]["description"].is_string());
         assert!(view["schema"]["properties"]["progressDetail"]["description"].is_string());
@@ -311,8 +352,9 @@ mod tests {
         let authored = Table {
             progress_detail: ProgressDetail::Plain,
             prompt_instructions: Some("The authored default.".into()),
+            preferred_model: None,
         };
-        let view = json!(Overrides::default().view(authored));
+        let view = json!(Overrides::default().view(authored, Vec::new()));
         let schema = &view["schema"]["properties"]["promptInstructions"];
         assert_eq!(schema["type"], "string");
         assert_eq!(schema["maxLength"], MAX_PROMPT_CHARS);
@@ -356,8 +398,9 @@ mod tests {
         let defaults = Table {
             progress_detail: ProgressDetail::Off,
             prompt_instructions: None,
+            preferred_model: None,
         };
-        let view = serde_json::to_value(overrides.view(defaults)).unwrap();
+        let view = serde_json::to_value(overrides.view(defaults, Vec::new())).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "off");
         assert_eq!(
             view["overrides"]["progressDetail"]["value"],
