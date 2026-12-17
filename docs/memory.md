@@ -10,9 +10,9 @@ block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
 With storage configured, the gateway appends one record per persistent turn after the
 reply: the message as the model received it, with its gateway notices, time sample, memory notes and
 reply-mode instruction, then the answer, reasoning, and every tool call with its result. Each message
-keeps the file list it was sent with. A Slack
-room record keeps authored text, delivered replies, tool exchanges and room notices. It excludes
-unsent drafts and keeps the message as sent only without forwarded text or a file list.
+keeps the file list it was sent with. A Slack room record keeps authored text, delivered replies,
+tool exchanges and room notices. It excludes unsent drafts and keeps the message as sent only
+without forwarded text or a file list.
 Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
 by age and per-agent size.
 
