@@ -97,7 +97,7 @@ impl ChatModel for Script {
                                 bytes: data.read().unwrap(),
                             })
                         }
-                        ContentPart::Text(_) => {}
+                        ContentPart::Text(_) | ContentPart::Audio { .. } => {}
                     }
                 }
             }

@@ -464,6 +464,14 @@ enum WirePart<'a> {
     ImageUrl { image_url: WireUrl<'a> },
     #[serde(rename = "file")]
     File { file: WireFile<'a> },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: WireAudio },
+}
+
+#[derive(Debug, Serialize)]
+struct WireAudio {
+    data: crate::model::Base64,
+    format: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -534,7 +542,9 @@ impl<'a> WireMessage<'a> {
                         text,
                         cache_control,
                     } => (!text.is_empty()).then_some(cache_control),
-                    WirePart::ImageUrl { .. } | WirePart::File { .. } => None,
+                    WirePart::ImageUrl { .. }
+                    | WirePart::File { .. }
+                    | WirePart::InputAudio { .. } => None,
                 })
                 .map(|slot| *slot = marker)
                 .is_some(),
@@ -547,18 +557,18 @@ impl<'a> WireMessage<'a> {
             let mut wire = Vec::with_capacity(parts.len());
             for part in parts {
                 let bytes = match part {
-                    ContentPart::Image { data, .. } | ContentPart::File { data, .. } => {
-                        match data.prepare().await? {
-                            crate::asset::Prepared::Original(bytes) => Some(bytes),
-                            crate::asset::Prepared::ReleaseNotice(text) => {
-                                wire.push(WirePart::Text {
-                                    text: text.into(),
-                                    cache_control: None,
-                                });
-                                continue;
-                            }
+                    ContentPart::Image { data, .. }
+                    | ContentPart::File { data, .. }
+                    | ContentPart::Audio { data, .. } => match data.prepare().await? {
+                        crate::asset::Prepared::Original(bytes) => Some(bytes),
+                        crate::asset::Prepared::ReleaseNotice(text) => {
+                            wire.push(WirePart::Text {
+                                text: text.into(),
+                                cache_control: None,
+                            });
+                            continue;
                         }
-                    }
+                    },
                     ContentPart::Text(_) => None,
                 };
                 wire.push(match part {
@@ -575,6 +585,12 @@ impl<'a> WireMessage<'a> {
                         file: WireFile {
                             filename: name,
                             file_data: DataUrl::new(mime, bytes.unwrap_or_default()),
+                        },
+                    },
+                    ContentPart::Audio { format, .. } => WirePart::InputAudio {
+                        input_audio: WireAudio {
+                            data: crate::model::Base64(bytes.unwrap_or_default()),
+                            format: format.wire(),
                         },
                     },
                 });
@@ -2738,6 +2754,12 @@ mod tests {
                     .expect("spool")
                     .into(),
             },
+            ContentPart::Audio {
+                format: crate::model::AudioFormat::Ogg,
+                data: crate::asset::DiskBlob::from_bytes(b"OGG")
+                    .expect("spool")
+                    .into(),
+            },
         ]);
 
         let clone = message.clone();
@@ -2754,6 +2776,7 @@ mod tests {
                             "filename": "spec.pdf",
                             "file_data": "data:application/pdf;base64,UERG"
                         }},
+                        {"type": "input_audio", "input_audio": {"data": "T0dH", "format": "ogg"}},
                     ],
                 })
             );

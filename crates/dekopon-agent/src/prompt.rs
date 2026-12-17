@@ -2095,7 +2095,9 @@ fn fetch_asset_into(
         .filter_map(ModelMessage::parts)
         .flatten()
         .filter_map(|part| match part {
-            ContentPart::Image { data, .. } | ContentPart::File { data, .. } => data.pin().ok(),
+            ContentPart::Image { data, .. }
+            | ContentPart::File { data, .. }
+            | ContentPart::Audio { data, .. } => data.pin().ok(),
             ContentPart::Text(_) => None,
         })
         .collect();
@@ -2166,6 +2168,11 @@ fn fetch_asset_into(
     let part = if asset.mime.starts_with("image/") {
         ContentPart::Image {
             mime: asset.mime,
+            data: asset.data,
+        }
+    } else if let Some(format) = dekopon_model::model::AudioFormat::of(&asset.mime) {
+        ContentPart::Audio {
+            format,
             data: asset.data,
         }
     } else {
@@ -5739,7 +5746,8 @@ mod tests {
             .filter_map(|part| match part {
                 dekopon_model::model::ContentPart::Image { data, .. } => Some(data.read().unwrap()),
                 dekopon_model::model::ContentPart::Text(_)
-                | dekopon_model::model::ContentPart::File { .. } => None,
+                | dekopon_model::model::ContentPart::File { .. }
+                | dekopon_model::model::ContentPart::Audio { .. } => None,
             })
             .collect();
         assert_eq!(images, (1..=8).map(|id| vec![id; 32]).collect::<Vec<_>>());
@@ -5811,7 +5819,8 @@ mod tests {
             .filter_map(|part| match part {
                 dekopon_model::model::ContentPart::Image { data, .. } => Some(data),
                 dekopon_model::model::ContentPart::Text(_)
-                | dekopon_model::model::ContentPart::File { .. } => None,
+                | dekopon_model::model::ContentPart::File { .. }
+                | dekopon_model::model::ContentPart::Audio { .. } => None,
             })
             .collect();
         assert_eq!(images.len(), 8);

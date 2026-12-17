@@ -753,7 +753,7 @@ pub enum ModelConfig {
         #[serde(default)]
         classes: Vec<String>,
         #[serde(default)]
-        modalities: Vec<Modality>,
+        modalities: Vec<ImageModality>,
     },
     Anthropic {
         #[serde(skip)]
@@ -783,9 +783,16 @@ const fn default_model_stream() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Modality {
+    Image,
+    Audio(Vec<dekopon_model::model::AudioFormat>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageModality {
     Image,
 }
 
@@ -849,11 +856,32 @@ impl ModelConfig {
     #[must_use]
     pub fn accepts_images(&self) -> bool {
         match self {
-            Self::OpenaiCompatible { modalities, .. }
-            | Self::ChatgptSubscription { modalities, .. }
-            | Self::Openrouter { modalities, .. } => modalities.contains(&Modality::Image),
+            Self::OpenaiCompatible { modalities, .. } | Self::Openrouter { modalities, .. } => {
+                modalities.contains(&Modality::Image)
+            }
+            Self::ChatgptSubscription { modalities, .. } => {
+                modalities.contains(&ImageModality::Image)
+            }
             Self::Anthropic { .. } => true,
             Self::Bedrock { .. } => false,
+        }
+    }
+
+    pub(crate) fn audio_formats(&self) -> crate::asset::AudioFormats {
+        match self {
+            Self::OpenaiCompatible { modalities, .. } | Self::Openrouter { modalities, .. } => {
+                modalities
+                    .iter()
+                    .flat_map(|modality| match modality {
+                        Modality::Audio(formats) => formats.as_slice(),
+                        Modality::Image => &[],
+                    })
+                    .copied()
+                    .collect()
+            }
+            Self::ChatgptSubscription { .. } | Self::Anthropic { .. } | Self::Bedrock { .. } => {
+                crate::asset::AudioFormats::NONE
+            }
         }
     }
 
@@ -5562,6 +5590,37 @@ routes:
                 ConfigProblem::EmptyModelId { .. },
                 ConfigProblem::InvalidEnvironmentName,
             ]
+        ));
+    }
+
+    #[test]
+    fn audio_formats_sit_beside_image_and_only_on_routes_that_send_audio() {
+        use dekopon_model::model::AudioFormat;
+        for kind in ["openrouter", "openaiCompatible"] {
+            let mut document =
+                router_document(kind, "    modalities: [image, audio: [ogg, mp3]]\n");
+            if kind == "openaiCompatible" {
+                document = document.replace(
+                    "apiKeyEnv: OPENROUTER_API_KEY",
+                    "endpoint: https://example.internal/v1",
+                );
+            }
+            let heard = super::decode(document.as_bytes()).unwrap();
+            assert!(heard.models[0].accepts_images(), "{kind}");
+            assert_eq!(
+                heard.models[0].audio_formats(),
+                [AudioFormat::Ogg, AudioFormat::Mp3].into_iter().collect(),
+                "{kind}"
+            );
+        }
+        let subscription = |modalities: &str| {
+            router_document("chatgptSubscription", modalities)
+                .replace("    apiKeyEnv: OPENROUTER_API_KEY\n", "")
+        };
+        assert!(super::decode(subscription("    modalities: [image]\n").as_bytes()).is_ok());
+        assert!(matches!(
+            super::decode(subscription("    modalities: [audio: [ogg]]\n").as_bytes()),
+            Err(ConfigError::Decode { .. })
         ));
     }
 

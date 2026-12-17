@@ -575,7 +575,7 @@ fn images(messages: &[ModelMessage]) -> usize {
         .flatten()
         .filter(|part| match part {
             ContentPart::Image { .. } => true,
-            ContentPart::Text(_) | ContentPart::File { .. } => false,
+            ContentPart::Text(_) | ContentPart::File { .. } | ContentPart::Audio { .. } => false,
         })
         .count()
 }

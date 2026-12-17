@@ -99,6 +99,7 @@ async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
                 asset::NativeInputs {
                     images: false,
                     documents: true,
+                    audio: crate::asset::AudioFormats::NONE,
                 },
             );
             let input = assets
