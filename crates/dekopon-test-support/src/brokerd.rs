@@ -1,6 +1,6 @@
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
@@ -30,22 +30,13 @@ fn supplied(path: OsString) -> Result<PathBuf, String> {
 }
 
 fn build() -> Result<PathBuf, String> {
+    let targets = rustc_targets()?;
     let executable = env::current_exe().expect("locate the test executable");
-    let above_profile = executable
-        .parent()
-        .filter(|dir| dir.ends_with("deps"))
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .expect("Cargo test executable is in the target directory's profile/deps");
-    // Cargo writes CACHEDIR.TAG only at the target root; under --target the profile sits in a triple directory.
-    let (target_dir, triple) = if above_profile.join("CACHEDIR.TAG").is_file() {
-        (above_profile, None)
-    } else {
-        let root = above_profile
-            .parent()
-            .expect("a target triple directory sits in the target root");
-        (root, above_profile.file_name())
-    };
+    let (target_dir, triple) = layout(&executable, |name| {
+        name.to_str()
+            .is_some_and(|name| targets.iter().any(|target| target == name))
+    })
+    .expect("Cargo test executable is in the target directory's [triple/]profile/deps");
     let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
 
     // Cargo releases the build lock before running test executables.
@@ -91,6 +82,40 @@ fn build() -> Result<PathBuf, String> {
     Ok(binary)
 }
 
+fn rustc_targets() -> Result<Vec<String>, String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(&rustc)
+        .current_dir(super::workspace_root())
+        .args(["--print", "target-list"])
+        .output()
+        .map_err(|error| format!("could not start {rustc:?} to list targets: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{rustc:?} --print target-list failed ({})",
+            output.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn layout(
+    executable: &Path,
+    is_target: impl Fn(&OsStr) -> bool,
+) -> Option<(&Path, Option<&OsStr>)> {
+    let above_profile = executable
+        .parent()
+        .filter(|dir| dir.ends_with("deps"))?
+        .parent()?
+        .parent()?;
+    match above_profile.file_name().filter(|name| is_target(name)) {
+        Some(triple) => Some((above_profile.parent()?, Some(triple))),
+        None => Some((above_profile, None)),
+    }
+}
+
 fn tail(log: &Path) -> String {
     const TAIL_BYTES: u64 = 4096;
     let mut bytes = Vec::new();
@@ -102,5 +127,44 @@ fn tail(log: &Path) -> String {
     match read {
         Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) => format!("could not read {}: {error}", log.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsStr, path::Path};
+
+    use super::layout;
+
+    const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+    fn is_triple(name: &OsStr) -> bool {
+        name == TRIPLE
+    }
+
+    #[test]
+    fn a_host_build_uses_the_directory_above_the_profile_as_the_target_root() {
+        let executable = Path::new("/work/target/debug/deps/broker-0123");
+        assert_eq!(
+            layout(executable, is_triple),
+            Some((Path::new("/work/target"), None))
+        );
+    }
+
+    #[test]
+    fn a_configured_target_build_passes_its_triple_and_the_root_above_it() {
+        let executable = Path::new("/work/target/x86_64-unknown-linux-gnu/debug/deps/broker-0123");
+        assert_eq!(
+            layout(executable, is_triple),
+            Some((Path::new("/work/target"), Some(OsStr::new(TRIPLE))))
+        );
+    }
+
+    #[test]
+    fn an_executable_outside_profile_deps_has_no_layout() {
+        assert_eq!(
+            layout(Path::new("/work/target/debug/broker"), is_triple),
+            None
+        );
     }
 }
