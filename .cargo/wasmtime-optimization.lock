@@ -1692,6 +1692,7 @@ dependencies = [
  "dekopon-capability",
  "dekopon-core",
  "miette",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2 0.11.3",

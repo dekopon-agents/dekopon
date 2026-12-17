@@ -366,6 +366,258 @@ fn a_body_condition_admits_the_pinned_value_denies_others_and_denies_an_opaque_b
     assert_eq!(unread.opaque_body, Some(OpaqueBody::MediaType));
 }
 
+fn github_request(method: &str, host: &str, path: &str, body: RequestBody) -> HttpRequestFacts {
+    HttpRequestFacts {
+        method: method.into(),
+        host: host.into(),
+        path: path.into(),
+        body,
+        ..facts(None)
+    }
+}
+
+fn github_target(method: &str, host: &str, path: &str) -> Option<serde_json::Value> {
+    let body = RequestBody::Buffered(Vec::new());
+    request_json(github_request(method, host, path, body))
+        .get("github")
+        .cloned()
+}
+
+fn graphql_target(body: &serde_json::Value) -> Option<serde_json::Value> {
+    let body = RequestBody::Buffered(body.to_string().into_bytes());
+    request_json(github_request("POST", "api.github.com", "/graphql", body))
+        .get("github")
+        .cloned()
+}
+
+#[test]
+fn a_github_path_names_its_owner_and_repo_in_lowercase() {
+    let both = json!({"owner": "acme-hq", "repo": "widgets"});
+    let owner = json!({"owner": "acme-hq"});
+    for (method, host, path, expected) in [
+        (
+            "GET",
+            "api.github.com",
+            "/repos/Acme-HQ/Widgets/pulls/3",
+            &both,
+        ),
+        ("GET", "api.github.com", "/repos/ACME-hq/widgets", &both),
+        ("GET", "api.github.com", "/repos/Acme%2DHQ/Widgets", &both),
+        ("GET", "api.github.com", "/repos/%41cme-HQ/Widget%73", &both),
+        (
+            "GET",
+            "api.github.com",
+            "/repos/Acme-HQ/Widgets/contents//x",
+            &both,
+        ),
+        ("GET", "api.github.com", "/orgs/Acme-HQ/repos", &owner),
+        ("GET", "api.github.com", "/users/Acme-HQ", &owner),
+        ("GET", "github.com", "/Acme-HQ/Widgets.git/info/refs", &both),
+        (
+            "POST",
+            "github.com",
+            "/Acme-HQ/Widgets.git/git-upload-pack",
+            &both,
+        ),
+        (
+            "GET",
+            "github.com",
+            "/Acme-HQ/Widgets%2Egit/info/refs",
+            &both,
+        ),
+        ("GET", "github.com", "/Acme-HQ/Widgets/info/refs", &both),
+        ("GET", "github.com", "/Acme-HQ/Widgets//info/refs", &both),
+        ("GET", "github.com", "/orgs/Acme-HQ/repositories", &owner),
+        ("GET", "github.com", "/%6Frgs/Acme-HQ/people", &owner),
+        ("GET", "github.com", "/Acme-HQ", &owner),
+        ("GET", "github.com", "/Acme-HQ/", &owner),
+    ] {
+        assert_eq!(
+            github_target(method, host, path).as_ref(),
+            Some(expected),
+            "{host}{path}"
+        );
+    }
+    let mut clone = github_request(
+        "GET",
+        "github.com",
+        "/Acme-HQ/Widgets.git/info/refs",
+        RequestBody::Buffered(Vec::new()),
+    );
+    clone.query = "service=git-upload-pack".into();
+    let request = request_json(clone);
+    assert_eq!(request["github"], both);
+    assert_eq!(request["url"]["path"], "/Acme-HQ/Widgets.git/info/refs");
+}
+
+#[test]
+fn only_one_git_suffix_is_stripped_and_only_from_a_github_com_repo() {
+    for (host, path, repo) in [
+        ("github.com", "/acme/Widgets.git.git", "widgets.git"),
+        ("api.github.com", "/repos/acme/Widgets.git", "widgets.git"),
+    ] {
+        assert_eq!(
+            github_target("GET", host, path),
+            Some(json!({"owner": "acme", "repo": repo})),
+            "{host}{path}"
+        );
+    }
+    assert_eq!(github_target("GET", "github.com", "/acme/.git"), None);
+}
+
+#[test]
+fn a_request_that_names_no_valid_github_owner_has_no_github_field() {
+    for (host, path) in [
+        ("api.github.com", "/"),
+        ("api.github.com", "/repositories/123/pulls"),
+        ("api.github.com", "/search/code"),
+        ("api.github.com", "/user/repos"),
+        ("api.github.com", "/installation/repositories"),
+        ("api.github.com", "/repos/Acme-HQ"),
+        ("api.github.com", "/repos/Acme-HQ/"),
+        ("api.github.com", "/repos//Acme-HQ/x"),
+        ("api.github.com", "/repos/Acme-HQ//x"),
+        ("api.github.com", "/repos/Acm\u{e9}/x"),
+        ("api.github.com", "/repos/Acm%C3%A9/x"),
+        ("api.github.com", "/repos/Acme%FF/x"),
+        ("api.github.com", "/repos/Acme%252DHQ/x"),
+        ("api.github.com", "/repos/Acme%2FWidgets/x"),
+        ("api.github.com", "/repos/Acme%zz/x"),
+        ("api.github.com", "/repos/Acme_HQ/x"),
+        ("api.github.com", "/repos/Acme-HQ/wid%20gets"),
+        ("api.github.com", "/orgs//Acme-HQ"),
+        ("github.com", "/"),
+        ("github.com", "//Acme-HQ/Widgets"),
+        ("github.com", "/Acme-HQ//Widgets"),
+        ("example.com", "/repos/Acme-HQ/Widgets"),
+        ("uploads.github.com", "/repos/Acme-HQ/Widgets"),
+    ] {
+        assert_eq!(github_target("GET", host, path), None, "{host}{path}");
+    }
+}
+
+#[test]
+fn a_github_name_over_its_length_limit_gives_no_field() {
+    let (owner, repo) = ("O".repeat(39), "R".repeat(100));
+    assert_eq!(
+        github_target("GET", "github.com", &format!("/{owner}/{repo}.git")),
+        Some(json!({"owner": "o".repeat(39), "repo": "r".repeat(100)}))
+    );
+    for path in [format!("/{owner}O/{repo}"), format!("/{owner}/{repo}R")] {
+        assert_eq!(github_target("GET", "github.com", &path), None, "{path}");
+    }
+}
+
+#[test]
+fn graphql_variables_name_the_owner_and_repo_or_give_no_field() {
+    let both = json!({"owner": "acme-hq", "repo": "widgets"});
+    for (variables, expected) in [
+        (
+            json!({"owner": "Acme-HQ", "name": "Widgets", "after": null}),
+            Some(&both),
+        ),
+        (json!({"owner": "Acme-HQ", "repo": "Widgets"}), Some(&both)),
+        (
+            json!({"owner": "Acme-HQ", "repo": "Widgets", "name": "WIDGETS"}),
+            Some(&both),
+        ),
+        (
+            json!({"owner": "Acme-HQ"}),
+            Some(&json!({"owner": "acme-hq"})),
+        ),
+        (
+            json!({"owner": "Acme-HQ", "repo": "Widgets", "name": "Gears"}),
+            None,
+        ),
+        (json!({"owner": "Acme-HQ", "repo": 7}), None),
+        (
+            json!({"owner": "Acme-HQ", "repo": "Widgets", "name": 7}),
+            None,
+        ),
+        (json!({"owner": "Acme%2DHQ", "name": "Widgets"}), None),
+        (json!({"owner": ["Acme-HQ"], "name": "Widgets"}), None),
+        (json!({"name": "Widgets"}), None),
+        (json!("Acme-HQ"), None),
+    ] {
+        let body = json!({"query": "query { viewer { login } }", "variables": variables});
+        assert_eq!(graphql_target(&body).as_ref(), expected, "{body}");
+    }
+    assert_eq!(graphql_target(&json!({"query": "{ viewer }"})), None);
+}
+
+#[test]
+fn a_graphql_request_policy_cannot_read_has_no_github_field_and_stays_opaque() {
+    let body = br#"{"query":"q","variables":{"owner":"Acme-HQ","name":"Widgets"}}"#;
+    let readable = github_request(
+        "POST",
+        "api.github.com",
+        "/graphql",
+        RequestBody::Buffered(body.to_vec()),
+    );
+    assert!(request_json(readable.clone()).get("github").is_some());
+
+    let mut streamed = readable.clone();
+    streamed.body = RequestBody::Streamed;
+    let mut text = readable.clone();
+    text.content_type = Some("text/plain".into());
+    for (input, kind) in [
+        (streamed, OpaqueBody::Streamed),
+        (text, OpaqueBody::MediaType),
+    ] {
+        assert_eq!(opacity(input.clone()), Some(kind));
+        assert!(request_json(input).get("github").is_none(), "{kind:?}");
+    }
+
+    let mut get = readable;
+    get.method = "GET".into();
+    assert!(request_json(get).get("github").is_none());
+}
+
+#[test]
+fn a_github_fence_holds_however_the_request_spells_the_name() {
+    let decide = |fence: &str, host: &str, path: &str| {
+        let policy = format!(
+            r#"
+            @id("allow") permit(principal, action, resource);
+            @id("fence") forbid(principal, action, resource)
+            when {{ context has request }}
+            {fence};
+        "#
+        );
+        let decision = PolicyEngine::new(&policy, &world())
+            .expect("guarded GitHub fence loads")
+            .authorize_http(
+                capability_request("cpetersen", "cli-probe.upper", session()),
+                github_request("GET", host, path, RequestBody::Buffered(Vec::new())),
+            );
+        assert!(!decision.errors_present, "{host}{path}: {decision:?}");
+        decision.allowed
+    };
+
+    let named =
+        r#"when { context.request has github && context.request.github.owner == "acme-hq" }"#;
+    assert!(!decide(named, "api.github.com", "/repos/ACME-HQ/Widgets"));
+    assert!(!decide(named, "api.github.com", "/repos/Acme%2DHQ/Widgets"));
+    assert!(!decide(
+        named,
+        "github.com",
+        "/Acme-HQ/Widgets.git/info/refs"
+    ));
+    assert!(decide(named, "api.github.com", "/repos/other/x"));
+    assert!(decide(named, "api.github.com", "/repositories/123"));
+
+    let unnamed =
+        r#"when { context.request.url.host == "api.github.com" && !(context.request has github) }"#;
+    assert!(!decide(unnamed, "api.github.com", "/repositories/123"));
+    assert!(decide(unnamed, "api.github.com", "/repos/other/x"));
+
+    let only =
+        r#"unless { context.request has github && context.request.github.owner == "acme-hq" }"#;
+    assert!(decide(only, "api.github.com", "/repos/Acme-HQ/Widgets"));
+    assert!(!decide(only, "api.github.com", "/repos/other/x"));
+    assert!(!decide(only, "api.github.com", "/repositories/123"));
+}
+
 #[test]
 fn guarded_forbid_is_inert_without_request_but_sees_request_facts() {
     let engine = PolicyEngine::new(
