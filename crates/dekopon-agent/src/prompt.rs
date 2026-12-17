@@ -975,7 +975,10 @@ where
         model_tools.push(wake::wake_tool());
     }
     if let Some(memory) = memory_tools {
-        model_tools.extend(crate::memory_tools::tools(memory.attachment_targets()));
+        model_tools.extend(crate::memory_tools::tools(
+            memory.attachment_targets(),
+            memory.forgetting(),
+        ));
     }
     let request_assets = assets;
     let assets = assets.filter(|source| source.offers_fetch());
@@ -7222,6 +7225,12 @@ mod tests {
         ) -> Result<String, MemoryRefusal> {
             Ok("cleared".into())
         }
+        fn find(&self, _: &[String]) -> Result<String, MemoryRefusal> {
+            Ok("found".into())
+        }
+        fn forget(&self, _: &str, _: &[u64]) -> Result<String, MemoryRefusal> {
+            Ok("forgotten".into())
+        }
     }
 
     #[test]
@@ -7268,7 +7277,10 @@ mod tests {
         .expect("read");
         assert_eq!(last_tool_results(&model), vec!["text"]);
         let offered = model.observed_tools.lock();
-        for expected in crate::memory_tools::tools(crate::memory_tools::AttachmentTargets::Off) {
+        for expected in crate::memory_tools::tools(
+            crate::memory_tools::AttachmentTargets::Off,
+            crate::memory_tools::Forgetting::Off,
+        ) {
             assert_eq!(
                 offered[0].iter().find(|tool| tool.name == expected.name),
                 Some(&expected)

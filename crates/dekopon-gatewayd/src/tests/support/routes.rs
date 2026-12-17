@@ -76,6 +76,7 @@ pub(crate) fn knobs(window: MemoryWindow) -> crate::config::MemoryKnobs {
         summaries: None,
         capture_max_item_bytes: std::num::NonZeroU32::new(256 * 1024).expect("positive cap"),
         selection: crate::config::memory::Selection::Ladder,
+        forgetting: dekopon_agent::memory_tools::Forgetting::Off,
     }
 }
 

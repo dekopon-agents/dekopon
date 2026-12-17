@@ -1,9 +1,7 @@
 # Memory
 
 An agent remembers a conversation by replaying its transcript into the next prompt. The gateway
-keeps replayed history stable so the provider's prompt cache keeps matching. The keys are in
-[`config/memory.rs`](../crates/dekopon-gatewayd/src/config/memory.rs) and the route's `memory:`
-block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
+keeps replayed history stable so the provider's prompt cache keeps matching.
 
 ## The journal and its summaries
 
@@ -13,10 +11,10 @@ reply-mode instruction, then the answer, reasoning, and every tool call with its
 that lists the conversation's files keeps the person's text and arrival markers instead. A Slack
 room record keeps authored text, delivered replies, tool exchanges and room notices. It excludes
 unsent drafts and keeps the message as sent only without forwarded text or a file list.
-Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
-by age and per-agent size.
+Records are plaintext files under the gateway's UID, with no encryption at rest, removed whole
+by age, per-agent size or [forgetting](#reading-back-and-pinning).
 
-Background summaries are off by default. Set `summaries: {}` on the route or agent to enable them.
+`summaries: {}` on the route or agent enables background summaries.
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
 Each part adds detail, from a gist (`summary-1`) to the fullest account. No reply or turn waits on
 them, and a failed part stays failed, never faked.
@@ -26,9 +24,9 @@ them.
 ## The ladder
 
 The newest records, the hot window, replay as originals. An older record replays at one rung.
-The ladder descends from the original through summaries of decreasing detail to a metadata line
-(number, time, size, and each tool call's outcome). Summary and metadata rungs are text in one
-leading `[gateway: earlier conversation]` message, never executable tool calls.
+The ladder descends from the original through summaries of decreasing detail to a metadata line.
+Summary and metadata rungs are text in one leading `[gateway: earlier conversation]` message, never
+executable tool calls.
 
 An older record starts at its pin, else the decider's choice, else its fullest summary, else the
 original. It changes rung only when:
@@ -66,18 +64,20 @@ thread send one key.
 
 ## Reading back and pinning
 
-`read_memory_record` returns any rung of a retained record, the original included, in bounded byte
-ranges. `set_memory_pin` fixes the rung a record or attachment replays at; `clear_memory_pin`
-removes it. A pin survives restarts but forces nothing: a repack can still step a pinned record
-down. Record reads enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
+The model can read any rung of a retained record and pin the rung a record or attachment replays
+at. A pin survives restarts but forces nothing: a repack can still step a pinned record down. Reads
+enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
+
+`forgetting: on` in a route's `memory` block lets the model remove records it judges about a topic,
+with summaries and pins, for every thread sharing the journal. Slack, the trace, durable memory and
+replies quoting a record keep copies. Anyone the route answers, or injected text, can trigger it.
 
 ## The decider
 
 `selection: {decider: …}` adds a second opinion to the ladder. At most once per turn, the gateway
 asks a broker capability where the oldest undecided older record should start. It sees metadata only
 (whether bash ran, outcome, exit status, age, size, pin), never text, and may choose only that
-record's summaries or metadata. The broker authorizes the call like any other. The choice applies at
-the next repack; a refusal or invalid answer leaves the ladder in charge.
+record's summaries or metadata. The choice applies at the next repack; a refusal or invalid answer leaves the ladder in charge.
 
 ## Attachment summaries
 
@@ -115,7 +115,6 @@ accepted; the model never records. Stored turns never enter a prompt on their ow
 not deduplicate; nothing is exported or encrypted at rest. A fourth route, granted separately,
 deletes given turns from the sender's durable memory.
 
-Only agents in `enabledAgents` get durable memory.
 [`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective
 authority changes, including GitHub facts or triggers a policy reads. Message and probe
 turns share one. `relaxed` never rotates.

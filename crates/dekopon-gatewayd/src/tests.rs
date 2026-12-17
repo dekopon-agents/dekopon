@@ -134,6 +134,7 @@ mod lost_task;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;
+mod memory_forget;
 #[path = "tests/memory_notice.rs"]
 mod memory_notice;
 mod message_status;

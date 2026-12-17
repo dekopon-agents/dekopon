@@ -28,6 +28,9 @@ impl fmt::Display for Rung {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnknownRung;
 
+pub const FIND_TOOL_NAME: &str = "find_memory_records";
+pub const FORGET_TOOL_NAME: &str = "forget_memory_records";
+
 impl FromStr for Rung {
     type Err = UnknownRung;
 
@@ -49,6 +52,14 @@ fn ids(available: &[Rung]) -> String {
     available
         .iter()
         .map(Rung::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn numbers(records: &[u64]) -> String {
+    records
+        .iter()
+        .map(u64::to_string)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -77,12 +88,33 @@ pub enum MemoryRefusal {
     RepresentationUnavailable { available: Vec<Rung> },
     #[error("range unavailable: select at most 16384 UTF-8 bytes (0..{len})")]
     Range { len: u64 },
+    #[error(
+        "nothing was removed: find_memory_records did not list record {} in this turn",
+        numbers(records)
+    )]
+    NotListed { records: Vec<u64> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttachmentTargets {
     Off,
     On,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Forgetting {
+    #[default]
+    Off,
+    On,
+}
+
+#[derive(Debug, Error)]
+enum ListError {
+    #[error("terms must hold at least one non-empty term")]
+    NoTerms,
+    #[error("recordIds must name at least one record")]
+    NoRecords,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -122,6 +154,9 @@ pub trait MemoryTools: Send + Sync {
     fn attachment_targets(&self) -> AttachmentTargets {
         AttachmentTargets::Off
     }
+    fn forgetting(&self) -> Forgetting {
+        Forgetting::Off
+    }
     fn read(
         &self,
         target: Target,
@@ -130,12 +165,35 @@ pub trait MemoryTools: Send + Sync {
     ) -> Result<String, MemoryRefusal>;
     fn set_pin(&self, target: Target, representation_id: &str) -> Result<String, MemoryRefusal>;
     fn clear_pin(&self, target: Option<Target>) -> Result<String, MemoryRefusal>;
+    fn find(&self, terms: &[String]) -> Result<String, MemoryRefusal>;
+    fn forget(&self, topic: &str, records: &[u64]) -> Result<String, MemoryRefusal>;
 }
-pub fn tools(attachments: AttachmentTargets) -> [ModelTool; 3] {
-    match attachments {
-        AttachmentTargets::Off => return record_tools(),
-        AttachmentTargets::On => {}
+pub fn tools(attachments: AttachmentTargets, forgetting: Forgetting) -> Vec<ModelTool> {
+    let mut tools = Vec::from(match attachments {
+        AttachmentTargets::Off => record_tools(),
+        AttachmentTargets::On => attachment_tools(),
+    });
+    match forgetting {
+        Forgetting::Off => {}
+        Forgetting::On => tools.extend(forgetting_tools()),
     }
+    tools
+}
+fn forgetting_tools() -> [ModelTool; 2] {
+    [
+        ModelTool {
+            name: FIND_TOOL_NAME.into(),
+            description: "List every record in this conversation's memory whose original text or any summary part contains one of the terms, ignoring case: its recordId, time and shortest summary or metadata line. Removes nothing.".into(),
+            parameters: json!({"type":"object","properties":{"terms":{"type":"array","items":{"type":"string","minLength":1},"minItems":1}},"required":["terms"],"additionalProperties":false}),
+        },
+        ModelTool {
+            name: FORGET_TOOL_NAME.into(),
+            description: "Only when the person asks you to forget something: remove whole records (original, summaries and pin) from this conversation's memory, for every thread that shares it. topic is what they asked you to forget, in their words. recordIds are records find_memory_records listed in this turn that you judge to be about it. Slack and the trace keep their own copies; say so.".into(),
+            parameters: json!({"type":"object","properties":{"topic":{"type":"string","minLength":1},"recordIds":{"type":"array","items":{"type":"integer"},"minItems":1}},"required":["topic","recordIds"],"additionalProperties":false}),
+        },
+    ]
+}
+fn attachment_tools() -> [ModelTool; 3] {
     [
         ModelTool {
             name: "read_memory_record".into(),
@@ -198,6 +256,17 @@ struct RecordArguments {
     representation_id: String,
     #[serde(default)]
     range: Option<(u64, u64)>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindArguments {
+    terms: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ForgetArguments {
+    topic: String,
+    record_ids: Vec<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -267,6 +336,31 @@ pub fn dispatch(
                     })?;
                 memory.clear_pin(target)
             }
+            FIND_TOOL_NAME | FORGET_TOOL_NAME => match memory.forgetting() {
+                Forgetting::Off => return Ok(Dispatched::NotMemory),
+                Forgetting::On => {
+                    let invalid = |source| PromptError::InvalidArguments {
+                        tool: name.to_owned(),
+                        source,
+                    };
+                    if name == FIND_TOOL_NAME {
+                        let mut args: FindArguments =
+                            serde_json::from_str(&call.function.arguments).map_err(invalid)?;
+                        args.terms.retain(|term| !term.trim().is_empty());
+                        if args.terms.is_empty() {
+                            return Err(invalid(serde_json::Error::custom(ListError::NoTerms)));
+                        }
+                        memory.find(&args.terms)
+                    } else {
+                        let args: ForgetArguments =
+                            serde_json::from_str(&call.function.arguments).map_err(invalid)?;
+                        if args.record_ids.is_empty() {
+                            return Err(invalid(serde_json::Error::custom(ListError::NoRecords)));
+                        }
+                        memory.forget(&args.topic, &args.record_ids)
+                    }
+                }
+            },
             _ => return Ok(Dispatched::NotMemory),
         };
     let (text, dispatched) = match result {
@@ -278,9 +372,8 @@ pub fn dispatch(
             MemoryRefusal::RecordUnknown
             | MemoryRefusal::RecordIneligible
             | MemoryRefusal::Storage { .. }
-            | MemoryRefusal::RepresentationUnavailable { .. } => {
-                (refusal.to_string(), Dispatched::Refused)
-            }
+            | MemoryRefusal::RepresentationUnavailable { .. }
+            | MemoryRefusal::NotListed { .. } => (refusal.to_string(), Dispatched::Refused),
         },
     };
     messages.push(ModelMessage::tool(call.id.clone(), text));
@@ -298,7 +391,9 @@ mod tests {
             r#"{"name":"set_memory_pin","description":"Pin a record to `native`, `summary-<n>` or `metadata` for future included history; a pin does not force inclusion.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"}},"required":["recordId","representationId"],"additionalProperties":false}}"#,
             r#"{"name":"clear_memory_pin","description":"Clear one record's pin, or omit recordId to clear all pins in this conversation.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"}},"additionalProperties":false}}"#,
         ];
-        for (tool, expected) in tools(AttachmentTargets::Off).iter().zip(expected) {
+        let tools = tools(AttachmentTargets::Off, Forgetting::Off);
+        assert_eq!(tools.len(), expected.len());
+        for (tool, expected) in tools.iter().zip(expected) {
             // Workspace policy enables preserve_order; the base fixture must use the active map order.
             let base: serde_json::Value = serde_json::from_str(expected).unwrap();
             let expected = format!(

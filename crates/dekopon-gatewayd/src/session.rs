@@ -3835,6 +3835,16 @@ async fn session_turn(
         .as_ref()
         .filter(|_| runner.journal.is_some())
         .map(|knobs| knobs.capture_max_item_bytes.get() as usize);
+    let forgetting = knobs
+        .as_ref()
+        .map_or(dekopon_agent::memory_tools::Forgetting::Off, |knobs| {
+            knobs.forgetting
+        });
+    let forget_summaries = runner.summaries.clone();
+    let durable = match &memory_surface {
+        Some(_) => crate::memory::journal::tools::Durable::Present,
+        None => crate::memory::journal::tools::Durable::Absent,
+    };
     let memory_journal = runner
         .journal
         .as_ref()
@@ -4147,6 +4157,15 @@ async fn session_turn(
                         sealed_at_ms: memory_seal.map(journal::millis),
                     },
                 );
+                let tools = match forgetting {
+                    dekopon_agent::memory_tools::Forgetting::Off => tools,
+                    dekopon_agent::memory_tools::Forgetting::On => {
+                        tools.with_forgetting(crate::memory::journal::tools::ForgetGrant {
+                            summaries: forget_summaries.as_ref(),
+                            durable,
+                        })
+                    }
+                };
                 match attachment_targets {
                     dekopon_agent::memory_tools::AttachmentTargets::Off => tools,
                     dekopon_agent::memory_tools::AttachmentTargets::On => {

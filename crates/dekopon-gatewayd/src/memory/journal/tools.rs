@@ -1,6 +1,13 @@
-use std::{io, num::NonZeroU64, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    num::NonZeroU64,
+    time::SystemTime,
+};
 
-use dekopon_agent::memory_tools::{AttachmentTargets, MemoryRefusal, MemoryTools, Rung, Target};
+use dekopon_agent::memory_tools::{
+    AttachmentTargets, Forgetting, MemoryRefusal, MemoryTools, Rung, Target,
+};
 use parking_lot::Mutex;
 
 use super::{
@@ -8,7 +15,8 @@ use super::{
     records::{Audience, Head, record_text},
 };
 use crate::asset::MemoryAssets;
-use crate::memory::record::{PinLine, RecordId, Slot, Subject};
+use crate::memory::engine::Sender;
+use crate::memory::record::{PinLine, RecordId, Slot, Subject, TurnId};
 
 const MAX_READ_BYTES: u64 = 16 * 1024;
 
@@ -19,12 +27,31 @@ pub(crate) struct Admission {
     pub sealed_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Durable {
+    Absent,
+    Present,
+}
+
+pub(crate) struct ForgetGrant<'a> {
+    pub summaries: Option<&'a Sender>,
+    pub durable: Durable,
+}
+
+#[derive(Clone, Copy)]
+struct Found {
+    turn: TurnId,
+    at_ms: u64,
+}
+
 pub(crate) struct JournalMemoryTools<'a> {
     journal: &'a Journal,
     stem: String,
     admission: Admission,
-    queued: Mutex<Vec<PinLine>>,
+    queued: Mutex<Vec<(TurnId, PinLine)>>,
     assets: Option<MemoryAssets<'a>>,
+    forget: Option<ForgetGrant<'a>>,
+    found: Mutex<BTreeMap<RecordId, Found>>,
 }
 
 impl<'a> JournalMemoryTools<'a> {
@@ -35,6 +62,8 @@ impl<'a> JournalMemoryTools<'a> {
             admission,
             queued: Mutex::new(Vec::new()),
             assets: None,
+            forget: None,
+            found: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -43,8 +72,17 @@ impl<'a> JournalMemoryTools<'a> {
         self
     }
 
+    pub(crate) fn with_forgetting(mut self, grant: ForgetGrant<'a>) -> Self {
+        self.forget = Some(grant);
+        self
+    }
+
     pub(crate) fn into_pins(self) -> Vec<PinLine> {
-        self.queued.into_inner()
+        self.queued
+            .into_inner()
+            .into_iter()
+            .map(|(_turn, pin)| pin)
+            .collect()
     }
 
     fn lookup(&self, target: Target) -> Result<Located, MemoryRefusal> {
@@ -126,9 +164,93 @@ impl<'a> JournalMemoryTools<'a> {
             .lock()
             .iter()
             .rev()
-            .find(|line| line.record == record && line.subject == subject)
-            .map(|line| line.pin)
+            .find(|(_, line)| line.record == record && line.subject == subject)
+            .map(|(_, line)| line.pin)
     }
+
+    // A forget renumbers older records, so pins queued earlier in the turn follow their turn.
+    fn repin(&self, removed: &BTreeSet<TurnId>) -> Result<(), JournalError> {
+        let mut queued = self.queued.lock();
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let ids: BTreeMap<TurnId, RecordId> = self
+            .journal
+            .record_snapshot(&self.stem, false)?
+            .map(|snapshot| {
+                snapshot
+                    .records
+                    .iter()
+                    .map(|head| (head.header.turn, head.header.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        queued.retain_mut(|(turn, pin)| match ids.get(turn) {
+            Some(id) if !removed.contains(turn) => {
+                pin.record = *id;
+                true
+            }
+            Some(_) | None => false,
+        });
+        Ok(())
+    }
+
+    fn mentions(
+        &self,
+        file: &std::fs::File,
+        head: &Head,
+        terms: &[String],
+    ) -> Result<bool, JournalError> {
+        let matches = |text: &str| {
+            let text = text.to_lowercase();
+            terms.iter().any(|term| text.contains(term.as_str()))
+        };
+        let generated = |slot: &Slot| match slot {
+            Slot::Generated(text) => matches(text),
+            Slot::Queued | Slot::Running | Slot::Error(_) => false,
+        };
+        if head.header.summaries.iter().any(generated)
+            || head.header.arrived.iter().any(|asset| {
+                asset
+                    .join(&head.asset_lines)
+                    .summaries
+                    .iter()
+                    .any(generated)
+            })
+        {
+            return Ok(true);
+        }
+        let original = record_text(file, head, Some((0, u64::MAX)))?.selected;
+        Ok(matches(&String::from_utf8_lossy(&original)))
+    }
+}
+
+fn shortest(head: &Head) -> String {
+    let summary = head
+        .header
+        .summaries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| match slot {
+            Slot::Generated(text) => Some((index, text)),
+            Slot::Queued | Slot::Running | Slot::Error(_) => None,
+        })
+        .min_by_key(|(_, text)| text.len());
+    match summary.and_then(|(index, text)| {
+        u8::try_from(index + 1)
+            .ok()
+            .and_then(std::num::NonZeroU8::new)
+            .map(|part| (part, text))
+    }) {
+        Some((part, text)) => format!("{} {text}", envelope(head, Rung::Summary(part))),
+        None => envelope(head, Rung::Metadata),
+    }
+}
+
+fn timestamp(at_ms: u64) -> humantime::Rfc3339Timestamp {
+    humantime::format_rfc3339_seconds(
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(at_ms),
+    )
 }
 
 pub(crate) fn available(head: &Head) -> Vec<Rung> {
@@ -151,8 +273,7 @@ pub(crate) fn available(head: &Head) -> Vec<Rung> {
 }
 
 pub(crate) fn envelope(head: &Head, rung: Rung) -> String {
-    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(head.header.at_ms);
-    let time = humantime::format_rfc3339_seconds(at);
+    let time = timestamp(head.header.at_ms);
     let detail = match rung {
         Rung::Summary(part) => format!("summary {part}/{}", head.header.summaries.len()),
         Rung::Native | Rung::Metadata => {
@@ -319,6 +440,12 @@ impl MemoryTools for JournalMemoryTools<'_> {
             None => AttachmentTargets::Off,
         }
     }
+    fn forgetting(&self) -> Forgetting {
+        match self.forget {
+            Some(_) => Forgetting::On,
+            None => Forgetting::Off,
+        }
+    }
     fn read(
         &self,
         target: Target,
@@ -356,12 +483,15 @@ impl MemoryTools for JournalMemoryTools<'_> {
     fn set_pin(&self, target: Target, representation_id: &str) -> Result<String, MemoryRefusal> {
         let located = self.lookup(target)?;
         let rung = self.rung(&located, representation_id, Purpose::Pin)?.rung();
-        self.queued.lock().push(PinLine {
-            at_ms: millis(SystemTime::now()),
-            record: located.head.header.id,
-            subject: located.subject,
-            pin: Some(rung),
-        });
+        self.queued.lock().push((
+            located.head.header.turn,
+            PinLine {
+                at_ms: millis(SystemTime::now()),
+                record: located.head.header.id,
+                subject: located.subject,
+                pin: Some(rung),
+            },
+        ));
         Ok(match target {
             Target::Record(id) => format!("pinned record {id} to {rung}"),
             Target::Asset(number) => format!("pinned asset {} to {rung}", number.get()),
@@ -373,12 +503,15 @@ impl MemoryTools for JournalMemoryTools<'_> {
         let mut pins = Vec::new();
         if let Some(target) = target {
             let located = self.lookup(target)?;
-            pins.push(PinLine {
-                at_ms: now,
-                record: located.head.header.id,
-                subject: located.subject,
-                pin: None,
-            });
+            pins.push((
+                located.head.header.turn,
+                PinLine {
+                    at_ms: now,
+                    record: located.head.header.id,
+                    subject: located.subject,
+                    pin: None,
+                },
+            ));
         } else {
             let Some(snapshot) = self
                 .journal
@@ -393,12 +526,15 @@ impl MemoryTools for JournalMemoryTools<'_> {
                     .unwrap_or(head.header.pin)
                     .is_some()
                 {
-                    pins.push(PinLine {
-                        at_ms: now,
-                        record: head.header.id,
-                        subject: Subject::Record,
-                        pin: None,
-                    });
+                    pins.push((
+                        head.header.turn,
+                        PinLine {
+                            at_ms: now,
+                            record: head.header.id,
+                            subject: Subject::Record,
+                            pin: None,
+                        },
+                    ));
                 }
                 for asset in head.header.arrived.iter().filter(|_| self.assets.is_some()) {
                     let subject = Subject::Asset(asset.number);
@@ -407,12 +543,15 @@ impl MemoryTools for JournalMemoryTools<'_> {
                         .unwrap_or(asset.join(&head.asset_lines).pin)
                         .is_some()
                     {
-                        pins.push(PinLine {
-                            at_ms: now,
-                            record: head.header.id,
-                            subject,
-                            pin: None,
-                        });
+                        pins.push((
+                            head.header.turn,
+                            PinLine {
+                                at_ms: now,
+                                record: head.header.id,
+                                subject,
+                                pin: None,
+                            },
+                        ));
                     }
                 }
             }
@@ -423,4 +562,140 @@ impl MemoryTools for JournalMemoryTools<'_> {
         self.queued.lock().extend(pins);
         Ok("pin cleared".into())
     }
+
+    fn find(&self, terms: &[String]) -> Result<String, MemoryRefusal> {
+        let terms: Vec<String> = terms.iter().map(|term| term.to_lowercase()).collect();
+        let Some(snapshot) = self
+            .journal
+            .record_snapshot(&self.stem, false)
+            .map_err(storage)?
+        else {
+            return Ok(NOTHING_FOUND.into());
+        };
+        let mut found = Vec::new();
+        let mut lines = Vec::new();
+        for head in snapshot.records.iter().filter(|head| self.admitted(head)) {
+            if self
+                .mentions(&snapshot.file, head, &terms)
+                .map_err(storage)?
+            {
+                found.push((
+                    head.header.id,
+                    Found {
+                        turn: head.header.turn,
+                        at_ms: head.header.at_ms,
+                    },
+                ));
+                lines.push(shortest(head));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(NOTHING_FOUND.into());
+        }
+        self.found.lock().extend(found);
+        Ok(format!(
+            "{} records mention a term. Pass forget_memory_records only the recordIds that are about what the person asked to forget.\n{}",
+            lines.len(),
+            lines.join("\n")
+        ))
+    }
+
+    fn forget(&self, topic: &str, records: &[u64]) -> Result<String, MemoryRefusal> {
+        let mut chosen = BTreeMap::new();
+        let mut unlisted = BTreeSet::new();
+        {
+            let found = self.found.lock();
+            for &record in records {
+                match NonZeroU64::new(record).and_then(|id| found.get(&RecordId(id))) {
+                    Some(found) => {
+                        chosen.insert(record, *found);
+                    }
+                    None => {
+                        unlisted.insert(record);
+                    }
+                }
+            }
+        }
+        if !unlisted.is_empty() {
+            return Err(MemoryRefusal::NotListed {
+                records: unlisted.into_iter().collect(),
+            });
+        }
+        let turns = chosen.values().map(|found| found.turn).collect();
+        let summaries = self.forget.as_ref().and_then(|grant| grant.summaries);
+        let mut overflowed = Vec::new();
+        let removed = self
+            .journal
+            .forget(&self.stem, &turns, &mut |replacement| {
+                if let Some(summaries) = summaries {
+                    summaries.replace(replacement, &mut overflowed);
+                }
+            })
+            .map_err(storage)?;
+        if let Some(summaries) = summaries {
+            summaries.overflow_all(overflowed);
+        }
+        self.found.lock().clear();
+        if let Err(error) = self.repin(&removed) {
+            dekopon_core::warn_event!(
+                event: "gateway_memory_repin_failed",
+                class: error.label(),
+                error: &error
+            );
+            self.queued.lock().clear();
+        }
+        let (gone, kept): (Vec<_>, Vec<_>) = chosen
+            .iter()
+            .partition(|(_, found)| removed.contains(&found.turn));
+        let ids: Vec<String> = gone.iter().map(|(record, _)| record.to_string()).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        dekopon_telemetry::with_event_string_array("memory.record.ids", &ids, || {
+            tracing::info!(
+                target: "dekopon_gatewayd::audit",
+                {
+                    audit.event = "gateway.memory.forgotten",
+                    event = "gateway_memory_forgotten",
+                    memory.pool = self.stem.as_str(),
+                    memory.records.forgotten = gone.len(),
+                    memory.records.already_gone = kept.len(),
+                    memory.forget.topic_bytes = topic.len(),
+                },
+                "gateway.memory.forgotten"
+            );
+        });
+        let mut text = if gone.is_empty() {
+            "Removed nothing from this conversation's memory.".to_owned()
+        } else {
+            format!(
+                "Removed {} records from this conversation's memory, with their summaries and pins: {}. None of them replays from the next turn on, here or in any thread that shares this memory.",
+                gone.len(),
+                gone.iter()
+                    .map(|(record, found)| format!("#{record} ({})", timestamp(found.at_ms)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        if !kept.is_empty() {
+            text.push_str(&format!(
+                " Already gone before this request: {}.",
+                kept.iter()
+                    .map(|(record, _)| format!("#{record}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        text.push_str(" Slack and the trace keep their own copies of these messages.");
+        match self
+            .forget
+            .as_ref()
+            .map_or(Durable::Absent, |grant| grant.durable)
+        {
+            Durable::Absent => {}
+            Durable::Present => text.push_str(" Durable memory was not changed."),
+        }
+        text.push_str(" Older record numbers have shifted; call find_memory_records again before another removal.");
+        Ok(text)
+    }
 }
+
+const NOTHING_FOUND: &str = "no record in this conversation's memory mentions any of the terms";

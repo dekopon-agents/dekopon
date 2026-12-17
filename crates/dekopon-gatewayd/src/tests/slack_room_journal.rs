@@ -5568,3 +5568,69 @@ fn check_interrupted_posts(
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread() {
+    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    const DECISION: &str = "the Friday deploy is approved";
+    const SIBLING: &str = "1700000000.000009";
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = ModelScript::new([
+        answer("noted"),
+        answer("noted"),
+        tool_call("find", FIND_TOOL_NAME, json!({"terms": ["deploy"]})),
+        tool_call(
+            "forget",
+            FORGET_TOOL_NAME,
+            json!({"topic": "the Friday deploy decision", "recordIds": [1]}),
+        ),
+        answer("forgotten"),
+        answer("hello"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut route = level_route(MemoryLevel::Channel);
+    if let Some(knobs) = route.memory_knobs.as_mut() {
+        knobs.forgetting = Forgetting::On;
+    }
+    let driver = Arc::new(RoomDriver::default());
+    for message in [
+        said("u1", ROOT, ROOT, DECISION),
+        said("u1", SIBLING, SIBLING, "lunch is at noon"),
+        said(
+            "u1",
+            "1700000000.000010",
+            ROOT,
+            "forget the Friday deploy decision",
+        ),
+        said("u1", "1700000000.000011", SIBLING, "what is new?"),
+    ] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let removal = models.prompt(4);
+    assert!(
+        removal.last().unwrap().1.contains("Removed 1 records"),
+        "{removal:?}"
+    );
+    let sibling = models.prompt(5);
+    assert!(
+        sibling
+            .iter()
+            .any(|(_, text)| text.contains("lunch is at noon"))
+    );
+    assert!(
+        sibling.iter().all(|(_, text)| !text.contains(DECISION)),
+        "{sibling:?}"
+    );
+}

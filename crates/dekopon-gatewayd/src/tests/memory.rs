@@ -788,21 +788,6 @@ fn journal_path(journal: &Path, stem: &str) -> PathBuf {
     journal.join(format!("{stem}.jsonl"))
 }
 
-fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: id.into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: name.to_owned(),
-                arguments: arguments.to_string(),
-            },
-        }],
-        None,
-    )
-}
-
 fn body_kinds(body: &Value) -> Vec<String> {
     body.as_array()
         .expect("a body array")

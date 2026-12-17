@@ -358,6 +358,10 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::ForgetAfterWithoutStorage { .. }),
         ),
         (
+            json!({"/routes/0/memory": {"mode": "persistent", "forgetting": "on"}}),
+            |problem| matches!(problem, ConfigProblem::ForgettingWithoutStorage { .. }),
+        ),
+        (
             json!({"/sessions": {"memory": {"path": "journal"}, "assets": {"path": "assets"}},
             "/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 0}}),
             |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),

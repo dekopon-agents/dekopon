@@ -1,5 +1,6 @@
 use crate::{
     improvement::IMPROVEMENT_TOOL_NAME,
+    memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME},
     prompt::{AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, SCRIPT_TOOL_NAME},
     skills::SKILL_TOOL_NAME,
     wake::WAKE_TOOL_NAME,
@@ -78,11 +79,16 @@ pub enum Tool {
     ReadMemoryRecord,
     SetMemoryPin,
     ClearMemoryPin,
+    FindMemoryRecords,
+    ForgetMemoryRecords,
     InspectAgentConfig,
     SuggestImprovement,
     Wake,
     Rejected(Kept),
 }
+
+// A search result copies record text into this turn's record, where it would outlive a forget.
+const FIND_RESULT_NOT_KEPT: &str = "[find_memory_records results are not kept in memory]";
 
 impl Tool {
     fn named(name: &str, cap: usize) -> Self {
@@ -93,10 +99,29 @@ impl Tool {
             "read_memory_record" => Self::ReadMemoryRecord,
             "set_memory_pin" => Self::SetMemoryPin,
             "clear_memory_pin" => Self::ClearMemoryPin,
+            FIND_TOOL_NAME => Self::FindMemoryRecords,
+            FORGET_TOOL_NAME => Self::ForgetMemoryRecords,
             AGENT_CONFIG_TOOL_NAME => Self::InspectAgentConfig,
             IMPROVEMENT_TOOL_NAME => Self::SuggestImprovement,
             WAKE_TOOL_NAME => Self::Wake,
             _ => Self::Rejected(Kept::new(name, cap)),
+        }
+    }
+
+    fn kept_result<'a>(&self, text: &'a str) -> &'a str {
+        match self {
+            Self::FindMemoryRecords => FIND_RESULT_NOT_KEPT,
+            Self::Bash
+            | Self::ReadSkill
+            | Self::FetchChatAsset
+            | Self::ReadMemoryRecord
+            | Self::SetMemoryPin
+            | Self::ClearMemoryPin
+            | Self::ForgetMemoryRecords
+            | Self::InspectAgentConfig
+            | Self::SuggestImprovement
+            | Self::Wake
+            | Self::Rejected(_) => text,
         }
     }
 }
@@ -184,16 +209,15 @@ impl RecordBuilder {
     }
 
     pub(crate) fn exchange(&mut self, call: &ModelToolCall, text: &str, outcome: Outcome) {
+        let tool = Tool::named(&call.function.name, self.cap);
+        let text = Kept::new(tool.kept_result(text), self.cap);
         self.original.push(Item::Exchange(Exchange {
             call: Call {
                 id: call.id.clone(),
-                tool: Tool::named(&call.function.name, self.cap),
+                tool,
                 arguments: Kept::new(&call.function.arguments, usize::MAX),
             },
-            result: ToolResult {
-                outcome,
-                text: Kept::new(text, self.cap),
-            },
+            result: ToolResult { outcome, text },
         }));
     }
 
@@ -281,6 +305,32 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(exchange.call.arguments.text()).is_ok());
         assert_eq!(exchange.result.text.text().len(), cap);
         assert_eq!(exchange.result.text.original_bytes(), (cap * 2) as u64);
+    }
+
+    #[test]
+    fn a_memory_search_result_is_not_captured() {
+        let mut builder =
+            RecordBuilder::new(None, "user", ModelKey::new(Backend::Codex, "model"), 1024);
+        let call = ModelToolCall {
+            id: "find".into(),
+            kind: "function".into(),
+            function: ModelFunctionCall {
+                name: FIND_TOOL_NAME.into(),
+                arguments: r#"{"terms":["deploy"]}"#.into(),
+            },
+        };
+        builder.exchange(
+            &call,
+            "[memory #3] the Friday deploy plan",
+            Outcome::Exit(0),
+        );
+        let record = builder.finish();
+        let Item::Exchange(exchange) = &record.original[1] else {
+            panic!("expected exchange");
+        };
+        assert_eq!(exchange.call.tool, Tool::FindMemoryRecords);
+        assert_eq!(exchange.call.arguments.text(), r#"{"terms":["deploy"]}"#);
+        assert_eq!(exchange.result.text.text(), FIND_RESULT_NOT_KEPT);
     }
 
     #[test]

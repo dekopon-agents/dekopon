@@ -1459,3 +1459,5 @@ fn a_lone_surrogate_argument_replays_as_a_cut_after_reopen() {
     assert!(matches!(&arguments[0], Text::Owned(cut) if cut == r#"{"cut":12}"#));
     assert!(matches!(&arguments[1], Text::File { .. }));
 }
+
+mod forget;

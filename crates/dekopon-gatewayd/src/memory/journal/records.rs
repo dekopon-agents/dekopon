@@ -98,6 +98,8 @@ pub(crate) enum NamedTool {
     ReadMemoryRecord,
     SetMemoryPin,
     ClearMemoryPin,
+    FindMemoryRecords,
+    ForgetMemoryRecords,
     InspectAgentConfig,
     SuggestImprovement,
     Wake,
@@ -113,6 +115,8 @@ impl NamedTool {
             Self::ReadMemoryRecord => "read_memory_record",
             Self::SetMemoryPin => "set_memory_pin",
             Self::ClearMemoryPin => "clear_memory_pin",
+            Self::FindMemoryRecords => "find_memory_records",
+            Self::ForgetMemoryRecords => "forget_memory_records",
             Self::InspectAgentConfig => "inspect_agent_config",
             Self::SuggestImprovement => "suggest_improvement",
             Self::Wake => "wake",
@@ -428,6 +432,8 @@ impl<W: Write> BodyWriter<W> {
                     Tool::ReadMemoryRecord => NamedTool::ReadMemoryRecord,
                     Tool::SetMemoryPin => NamedTool::SetMemoryPin,
                     Tool::ClearMemoryPin => NamedTool::ClearMemoryPin,
+                    Tool::FindMemoryRecords => NamedTool::FindMemoryRecords,
+                    Tool::ForgetMemoryRecords => NamedTool::ForgetMemoryRecords,
                     Tool::InspectAgentConfig => NamedTool::InspectAgentConfig,
                     Tool::SuggestImprovement => NamedTool::SuggestImprovement,
                     Tool::Wake => NamedTool::Wake,
@@ -1358,6 +1364,8 @@ pub(crate) fn record_text(
                     | NamedTool::ReadMemoryRecord
                     | NamedTool::SetMemoryPin
                     | NamedTool::ClearMemoryPin
+                    | NamedTool::FindMemoryRecords
+                    | NamedTool::ForgetMemoryRecords
                     | NamedTool::InspectAgentConfig
                     | NamedTool::SuggestImprovement
                     | NamedTool::Wake) => named.name().to_owned(),
