@@ -6,7 +6,7 @@ use crate::{
     },
     session::SessionCancellation,
 };
-use dekopon_agent::{CancelSource, ProgressEvent, ProgressSink};
+use dekopon_agent::{CancelSource, FailureClass, ProgressEvent, ProgressSink};
 use tokio::sync::Notify;
 
 const ROOT: &str = "1700000000.000001";
@@ -150,6 +150,85 @@ async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
 }
 
 #[tokio::test]
+async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() {
+    let message = inbound();
+    let question = Terminal::Question(Box::new(crate::transport::slack::question::Pending {
+        question: dekopon_agent::prompt::Question {
+            question: ANSWER.into(),
+            choices: vec!["Text".into(), "JSON".into()],
+            snippet: None,
+            diff_url: None,
+        },
+        request: message.text.clone(),
+        agent: "reviewer".parse().unwrap(),
+        received: std::time::Instant::now(),
+        conversation: message.conversation.clone(),
+        subject: message.subject.name().clone(),
+        room: false,
+        private_follow: false,
+    }));
+    for ending in [Terminal::Answered(OutboundReply::text(ANSWER)), question] {
+        let Fixture {
+            http,
+            mut policy,
+            sink,
+            signal,
+            ..
+        } = Fixture::start(SlackExperience::Classic);
+        for note in [START, "plan: 2"] {
+            sink.emit(note_event(note, None).await);
+            shown(&signal).await;
+        }
+        sink.emit(note_event("plan: done", None).await);
+        assert!(policy.terminal(ending).await.accepted());
+        let calls = chat_calls(&http);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
+        assert_eq!(calls[2].0, "/api/chat.update");
+        assert_eq!(calls[2].1["ts"], POST);
+        assert_eq!(calls[2].1["blocks"][0]["title"], "Plan complete");
+        assert_plan(&calls[2].1, ["complete"; 3]);
+        assert_eq!(calls[3].0, "/api/chat.postMessage");
+        assert!(calls[3].1["text"].as_str().unwrap().contains(ANSWER));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_done_or_after_a_failure_stops_the_slack_plan() {
+    let failed = ProgressEvent::Failed {
+        class: FailureClass::StepBudget,
+    };
+    for last in [None, Some(failed)] {
+        let Fixture {
+            http,
+            mut policy,
+            sink,
+            signal,
+            ..
+        } = Fixture::start(SlackExperience::Classic);
+        for note in [START, "plan: 2"] {
+            sink.emit(note_event(note, None).await);
+            shown(&signal).await;
+        }
+        if let Some(failed) = last {
+            sink.emit(note_event("plan: done", None).await);
+            sink.emit(failed);
+        }
+        assert!(
+            policy
+                .terminal(Terminal::Answered(OutboundReply::text(ANSWER)))
+                .await
+                .accepted()
+        );
+        let calls = chat_calls(&http);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls[2].1["blocks"][0]["title"], "Plan stopped");
+        assert_plan(&calls[2].1, ["complete", "error", "error"]);
+        assert_eq!(calls[3].1["text"], ANSWER);
+    }
+}
+
+#[tokio::test]
 async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
     for ending in [
         None,
@@ -182,7 +261,7 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
         assert_eq!(calls[1].0, "/api/chat.update");
         assert_eq!(calls[1].1["ts"], POST);
         assert_eq!(calls[1].1["blocks"][0]["title"], "Plan stopped");
-        assert_plan(&calls[1].1, ["complete", "error", "pending"]);
+        assert_plan(&calls[1].1, ["complete", "error", "error"]);
         assert_eq!(calls[2].0, "/api/chat.postMessage");
     }
 }
@@ -260,7 +339,7 @@ async fn a_real_stop_after_a_steer_still_stops_the_slack_plan() {
         assert_eq!(calls[1].0, "/api/chat.update");
         assert_eq!(calls[1].1["ts"], POST);
         assert_eq!(calls[1].1["blocks"][0]["title"], "Plan stopped");
-        assert_plan(&calls[1].1, ["complete", "error", "pending"]);
+        assert_plan(&calls[1].1, ["complete", "error", "error"]);
         assert_eq!(calls[2].0, "/api/chat.postMessage");
     }
 }
@@ -345,7 +424,7 @@ async fn abandoning_a_slack_plan_stops_it_without_posting_an_answer() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].0, "/api/chat.update");
     assert_eq!(calls[1].1["ts"], POST);
-    assert_plan(&calls[1].1, ["error", "pending", "pending"]);
+    assert_plan(&calls[1].1, ["error"; 3]);
     assert_eq!(calls[1].1["blocks"].as_array().unwrap().len(), 1);
 }
 

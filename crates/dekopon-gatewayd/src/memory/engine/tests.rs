@@ -97,7 +97,7 @@ impl ChatModel for Script {
                                 bytes: data.read().unwrap(),
                             })
                         }
-                        ContentPart::Text(_) => {}
+                        ContentPart::Text(_) | ContentPart::Audio { .. } => {}
                     }
                 }
             }
@@ -1136,6 +1136,7 @@ struct FaultingFactory {
     path: std::path::PathBuf,
     script: Arc<Script>,
     faulted: std::sync::atomic::AtomicBool,
+    replaced: Arc<tokio::sync::Notify>,
 }
 impl ModelFactory for FaultingFactory {
     fn build_bound(
@@ -1162,6 +1163,7 @@ impl ModelFactory for FaultingFactory {
                 .unwrap();
             std::fs::rename(temporary, &self.path).unwrap();
             displaced.set_len(0).unwrap();
+            self.replaced.notify_one();
         }
         Ok(Arc::<Script>::clone(&self.script))
     }
@@ -1176,10 +1178,12 @@ async fn an_io_error_is_typed() {
         [Action::Text("second"), Action::Text("third")],
         true,
     );
+    let replaced = Arc::new(tokio::sync::Notify::new());
     resources.models = Arc::new(ModelCache::new(Arc::new(FaultingFactory {
         path: dir.path().join(format!("{STEM}.jsonl")),
         script: Arc::clone(&script),
         faulted: std::sync::atomic::AtomicBool::new(false),
+        replaced: Arc::clone(&replaced),
     })));
     let mut owned = JoinSet::new();
     let sender = spawn(
@@ -1189,6 +1193,10 @@ async fn an_io_error_is_typed() {
         &mut owned,
     );
     sender.enqueue(task()).await;
+    // A snapshot opened before the replacement can still read the truncated inode.
+    tokio::time::timeout(Duration::from_secs(10), replaced.notified())
+        .await
+        .expect("faulting factory replaced the journal");
     wait_for(&journal, |slots| matches!(&slots[2], Slot::Generated(_))).await;
     let slots = slots(&journal);
     assert!(failed(

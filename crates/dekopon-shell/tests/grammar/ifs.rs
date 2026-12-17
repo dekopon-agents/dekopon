@@ -3,7 +3,7 @@
 // - ANSI-C quoting, indirect expansion, associative arrays and unsupported parameter operators: outside the accepted language.
 // - printf -v, mapfile, unsupported read flags and unrelated OS commands: absent builtins/options; fixtures use the supported subset.
 // - Input NUL and non-UTF-8 bytes: shell values are UTF-8 text; malformed Bash output remains covered by explicit refusal assertions.
-// - Locales other than C.UTF-8: the oracle fixes this locale to compare UTF-8 delimiter behavior deterministically.
+// - Locales other than the fixed UTF-8 locale used by the oracle.
 // - Filesystem pathname expansion: this interpreter has no filesystem globbing.
 
 use super::*;
@@ -14,6 +14,11 @@ use std::{
 };
 
 const IFS_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("sh-ifs-test");
+const ORACLE_LOCALE: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
 
 fn bash(script: &str) -> Vec<Vec<Vec<u8>>> {
     let prefix = r#"[[ ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} == 5.2 ]] || exit 98
@@ -21,13 +26,14 @@ shopt -s lastpipe
 set +m
 probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "$@"; do printf '%s\0' "$arg"; done; }
 "#;
-    let mut child = Command::new("bash")
+    let mut child = Command::new(dekopon_test_support::bash_52())
         .args(["--noprofile", "--norc", "-c", &format!("{prefix}{script}")])
-        .env("LC_ALL", "C.UTF-8")
+        .env_remove("BASH_ENV")
+        .env("LC_ALL", ORACLE_LOCALE)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("real Bash 5.2 must be available on PATH");
+        .expect("start the Bash 5.2 oracle");
     let deadline = Instant::now() + Duration::from_secs(10);
     let stdout = child.stdout.take().expect("Bash stdout");
     let stderr = child.stderr.take().expect("Bash stderr");
@@ -90,11 +96,8 @@ pub(super) fn compare(script: &str) {
     compare_pair(script, script, "named regression");
 }
 
-pub(super) fn compare_pair(script: &str, reference: &str, context: &str) -> bool {
-    let expected = bash(reference);
-    let fixture = Fixture::default();
-    let result = Interpreter::new(Limits::default(), super::shell_threads()).run(script, &fixture);
-    let actual: Vec<Vec<Vec<u8>>> = fixture
+fn argv_calls(fixture: &Fixture) -> Vec<Vec<Vec<u8>>> {
+    fixture
         .calls
         .lock()
         .iter()
@@ -106,7 +109,14 @@ pub(super) fn compare_pair(script: &str, reference: &str, context: &str) -> bool
                 .map(|arg| arg.as_str().expect("text").as_bytes().to_vec())
                 .collect()
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn compare_pair(script: &str, reference: &str, context: &str) -> bool {
+    let expected = bash(reference);
+    let fixture = Fixture::default();
+    let result = Interpreter::new(Limits::default(), super::shell_threads()).run(script, &fixture);
+    let actual = argv_calls(&fixture);
     if let Some(first_invalid) = expected
         .iter()
         .position(|call| call.iter().any(|bytes| std::str::from_utf8(bytes).is_err()))
@@ -356,6 +366,7 @@ fn adjacent_empty_ifs_fields_spend_the_step_budget() {
 fn continued_reads_obey_the_shared_value_budget() {
     use std::io::Write as _;
 
+    // The writer must fit its payload into macOS's 8,192-byte socket buffer before reading starts.
     for (lines, expected) in [(3, ExitCode::SUCCESS), (200, ExitCode::SYNTAX)] {
         let limits = Limits {
             max_value_bytes: 1024,
@@ -363,6 +374,7 @@ fn continued_reads_obey_the_shared_value_budget() {
         };
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("script stdin");
         let stdin = dekopon_shell::ChildStdin::adopt(reader).expect("adopt script stdin");
+        writer.set_nonblocking(true).expect("bound stdin write");
         writer
             .write_all(b"12345678\\\n".repeat(lines).as_slice())
             .expect("continued input lines");
@@ -468,10 +480,141 @@ fn deferred_word_fragments_are_charged_before_splitting() {
     }
 }
 
+/// Bash 5.2 splits on IFS bytes, so when a value's multibyte character shares a byte with IFS, its
+/// fields depend on the C library and on the signedness of `char`: for `IFS=' éĠ' v='a à'`, x86_64
+/// glibc gives `a` and an empty field, aarch64 glibc `a` and a lone 0xA0 byte, macOS only `a`. The
+/// interpreter follows x86_64 glibc, so those rows are pinned here and compared with Bash on that
+/// platform only. `None` is the UTF-8 refusal.
+const SHARED_BYTE_RESULTS: &[(usize, Option<&[&str]>)] = &[
+    (0, None),
+    (1, Some(&["a à"])),
+    (2, None),
+    (3, None),
+    (4, None),
+    (5, Some(&["a", ""])),
+    (6, Some(&["a é"])),
+    (7, Some(&["a", ""])),
+    (8, Some(&["a", "", ""])),
+    (9, Some(&["a", "", "", ""])),
+    (20, None),
+    (21, Some(&["a à b"])),
+    (22, None),
+    (23, None),
+    (24, None),
+    (25, Some(&["a", ""])),
+    (26, Some(&["a à"])),
+    (27, Some(&["a", ""])),
+    (28, Some(&["a", "", ""])),
+    (29, Some(&["a", "", "", ""])),
+    (30, Some(&["a", ""])),
+    (31, Some(&["a é"])),
+    (32, Some(&["a", ""])),
+    (33, Some(&["a", "", ""])),
+    (34, Some(&["a", "", "", ""])),
+    (40, Some(&["a", "💠"])),
+    (41, Some(&["a 💠"])),
+    (42, Some(&["a", "💠"])),
+    (43, Some(&["a", "💠", ""])),
+    (44, Some(&["a", "💠", "", ""])),
+    (45, Some(&["a", "", "b"])),
+    (46, Some(&["a à b"])),
+    (47, None),
+    (48, Some(&["a", "", "b"])),
+    (49, Some(&["a", "", "b", ""])),
+    (50, Some(&["a", "à"])),
+    (51, Some(&["a à"])),
+    (52, Some(&["a", "à"])),
+    (53, Some(&["a", "à", ""])),
+    (54, Some(&["a", "à", "", ""])),
+    (60, None),
+    (61, Some(&["a 💡"])),
+    (62, None),
+    (63, None),
+    (64, None),
+    (65, Some(&["a", "", "", ""])),
+    (66, Some(&["a 💠"])),
+    (67, None),
+    (68, None),
+    (69, Some(&["a", "", "", ""])),
+    (70, Some(&["a", "à", "b"])),
+    (71, Some(&["a à b"])),
+    (72, Some(&["a", "à b"])),
+    (73, Some(&["a", "à", "b"])),
+    (74, Some(&["a", "à", "b", ""])),
+    (75, Some(&["a", ""])),
+    (76, Some(&["a à"])),
+    (77, Some(&["a", ""])),
+    (78, Some(&["a", "", ""])),
+    (79, Some(&["a", "", "", ""])),
+    (80, Some(&["a", ""])),
+    (81, Some(&["a é"])),
+    (82, Some(&["a", ""])),
+    (83, Some(&["a", "", ""])),
+    (84, Some(&["a", "", "", ""])),
+    (85, None),
+    (86, Some(&["a 💡"])),
+    (87, None),
+    (88, None),
+    (89, None),
+    (90, Some(&["a", "", "", ""])),
+    (91, Some(&["a 💠"])),
+    (92, None),
+    (93, None),
+    (94, Some(&["a", "", "", ""])),
+    (95, Some(&["a", "", "b"])),
+    (96, Some(&["a à b"])),
+    (97, None),
+    (98, Some(&["a", "", "b"])),
+    (99, Some(&["a", "", "b", ""])),
+];
+
+fn shares_ifs_bytes(ifs: &str, value: &str) -> bool {
+    value
+        .chars()
+        .filter(|character| !character.is_ascii())
+        .any(|character| {
+            let mut encoded = [0; 4];
+            character
+                .encode_utf8(&mut encoded)
+                .bytes()
+                .any(|byte| ifs.as_bytes().contains(&byte))
+        })
+}
+
+fn assert_pinned(script: &str, expected: Option<&[&str]>, context: &str) {
+    let fixture = Fixture::default();
+    let result = Interpreter::new(Limits::default(), super::shell_threads()).run(script, &fixture);
+    let actual = argv_calls(&fixture);
+    if let Some(args) = expected {
+        assert_eq!(
+            result.exit_code,
+            ExitCode::SUCCESS,
+            "{context}: {script}: {result:?}"
+        );
+        let args: Vec<Vec<u8>> = args.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+        assert_eq!(actual, vec![args], "{context}: pinned fields: {script}");
+    } else {
+        assert!(
+            actual.is_empty(),
+            "{context}: refuse before invoking: {script}"
+        );
+        assert_eq!(
+            result.exit_code,
+            ExitCode::SYNTAX,
+            "{context}: {script}: {result:?}"
+        );
+        assert_eq!(
+            result.output, "dekopon-shell: IFS: Bash would produce a field that is not valid UTF-8",
+            "{context}: {script}"
+        );
+    }
+}
+
 #[test]
 fn generated_ifs_review_edges_match_real_bash() {
     let mut cases = 0;
     let mut refused = 0;
+    let mut pinned = SHARED_BYTE_RESULTS.iter().copied();
     for ifs in [" é", " éĠ", " 💠", " é💠"] {
         for value in ["a à", "a é", "a 💡", "a 💠", " a à b "] {
             for names in 0..=4 {
@@ -488,15 +631,24 @@ fn generated_ifs_review_edges_match_real_bash() {
                     format!("printf '%s' \"$v\" | {{ read {names}; probe args {args}; }}")
                 };
                 let script = format!("{prefix}{body}");
-                refused += usize::from(compare_pair(
-                    &script,
-                    &script,
-                    &format!("UTF-8 review case={cases}"),
-                ));
+                let context = format!("UTF-8 review case={cases}");
+                if shares_ifs_bytes(ifs, value) {
+                    let (case, expected) =
+                        pinned.next().expect("a pinned result per shared-byte row");
+                    assert_eq!(case, cases, "pinned rows follow the matrix order");
+                    assert_pinned(&script, expected, &context);
+                    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                        compare_pair(&script, &script, &context);
+                    }
+                    refused += usize::from(expected.is_none());
+                } else {
+                    refused += usize::from(compare_pair(&script, &script, &context));
+                }
                 cases += 1;
             }
         }
     }
+    assert_eq!(pinned.next(), None, "every pinned row has a matrix case");
     for initial in [None, Some(""), Some(",")] {
         for final_ifs in [",", ":", "é", " "] {
             for form in 0..14 {

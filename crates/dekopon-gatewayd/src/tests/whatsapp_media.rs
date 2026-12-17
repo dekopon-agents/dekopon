@@ -99,6 +99,8 @@ async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
                 asset::NativeInputs {
                     images: false,
                     documents: true,
+                    audio: crate::asset::AudioFormats::NONE,
+                    listener: crate::asset::AudioFormats::NONE,
                 },
             );
             let input = assets
@@ -124,6 +126,107 @@ async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
             }
             peer.finish().await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whatsapp_sticker_or_webp_photo_is_fetched_only_when_the_model_opens_it() {
+    use crate::transport::whatsapp::tests_media::{
+        MediaPeer, admitted, bytes_reply, message_webhook, metadata, photo_webhook,
+    };
+    const STILL: &[u8] = include_bytes!("../../tests/fixtures/media/cat-siamese-still.webp");
+    const ANIMATED: &[u8] = include_bytes!("../../tests/fixtures/media/cat-gallop-animated.webp");
+    for (webhook, name, text, bytes) in [
+        (
+            message_webhook(
+                "sticker",
+                json!({"id":"789", "mime_type":"image/webp", "sha256":"ignored", "animated":true}),
+            ),
+            "sticker.webp",
+            "",
+            ANIMATED,
+        ),
+        (
+            photo_webhook("image/webp", Some("What breed?")),
+            "photo.webp",
+            "What breed?",
+            STILL,
+        ),
+    ] {
+        let peer = MediaPeer::new(move |origin, index| match index {
+            0 => metadata(origin, "image/webp", bytes),
+            1 => bytes_reply(bytes),
+            _ => panic!("one metadata and one download request"),
+        })
+        .await;
+        let (transport, upload) = admitted(&peer.origin, &webhook).await;
+        assert_eq!(upload.input_refusal, None, "{name}");
+        assert_eq!(upload.text, text, "{name}");
+        let [asset] = upload.assets.as_slice() else {
+            panic!("{name}: one asset");
+        };
+        assert_eq!(
+            (asset.name.as_str(), asset.mime.as_str()),
+            (name, "image/webp")
+        );
+        assert!(peer.requests.lock().is_empty(), "admission must be lazy");
+
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([
+            answer("Received."),
+            fetch_asset_call(1),
+            answer("It is a cat."),
+        ]);
+        models.capture_images.store(true, Ordering::SeqCst);
+        let mut runner = runner(broker, Arc::clone(&models), 4);
+        Arc::get_mut(&mut runner)
+            .expect("unique runner")
+            .asset_fetchers
+            .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+        let mut model = model_config();
+        if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+            *modalities = vec![crate::config::Modality::Image];
+        }
+        let mut route = persistent_route(model, window());
+        route.transport = "wa".to_owned();
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            upload,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert!(
+            models
+                .prompt(0)
+                .iter()
+                .any(|(role, text)| role == "user" && text.contains(name)),
+            "{name}"
+        );
+        assert!(peer.requests.lock().is_empty(), "{name}: nobody opened it");
+
+        let (_, question) = admitted(
+            &peer.origin,
+            &message_webhook("text", json!({"body":"What is in it?"})),
+        )
+        .await;
+        run_session(
+            runner,
+            route,
+            question,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(*models.image_bytes.lock(), [bytes], "{name}");
+        assert_eq!(
+            driver.replies().last().map(String::as_str),
+            Some("It is a cat.")
+        );
+        assert_eq!(peer.requests.lock().len(), 2, "{name}");
+        peer.finish().await;
     }
 }
 
@@ -340,20 +443,12 @@ async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
             json!({"id":"789", "mime_type":"text/html", "filename":"invoice.doc", "caption":"read"}),
         ),
         (
-            "sticker",
-            json!({"id":"789", "mime_type":"image/webp", "animated":false}),
-        ),
-        (
-            "location",
-            json!({"latitude":1.5, "longitude":2.5, "name":"somewhere"}),
-        ),
-        (
-            "contacts",
-            json!([{"name":{"formatted_name":"A Person"}, "phones":[{"phone":"+15550000002"}]}]),
+            "interactive",
+            json!({"type":"button_reply", "button_reply":{"id":"yes", "title":"Yes"}}),
         ),
         (
             "image",
-            json!({"id":"789", "mime_type":"image/webp", "caption":"edit"}),
+            json!({"id":"789", "mime_type":"image/svg+xml", "caption":"edit"}),
         ),
         (
             "image",
@@ -393,7 +488,7 @@ async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
                 driver.replies(),
                 if routed {
                     vec![
-                        "Please resend as text, a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file, or a PNG, JPEG, HEIC or HEIF image."
+                        "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file."
                             .to_owned(),
                     ]
                 } else {

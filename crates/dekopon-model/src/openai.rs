@@ -133,7 +133,7 @@ impl OpenAiClient {
                     model: &self.model,
                     messages: &messages,
                     tools: &tools,
-                    tool_choice: "auto",
+                    tool_choice: tool_choice(&tools),
                     output_limit: self.output_limit,
                     prompt_cache_key: request.options.prompt_cache_key(),
                     stream: self.stream.then_some(true),
@@ -360,12 +360,17 @@ fn turn_from_response(
     ))
 }
 
+// Some servers refuse an empty tools array, and a tool_choice without tools.
+pub(crate) fn tool_choice(tools: &[OpenAiTool<'_>]) -> Option<&'static str> {
+    (!tools.is_empty()).then_some("auto")
+}
+
 #[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: &'a [WireMessage<'a>],
     tools: &'a [OpenAiTool<'a>],
-    tool_choice: &'static str,
+    tool_choice: Option<&'static str>,
     #[serde(flatten)]
     output_limit: Option<OutputLimit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,10 +395,12 @@ impl ChatRequest<'_> {
             message.chunks(&mut body)?;
         }
         body.raw(b"]");
-        body.raw(b",\"tools\":");
-        body.value(self.tools)?;
-        body.raw(b",\"tool_choice\":");
-        body.value(self.tool_choice)?;
+        if let Some(tool_choice) = self.tool_choice {
+            body.raw(b",\"tools\":");
+            body.value(self.tools)?;
+            body.raw(b",\"tool_choice\":");
+            body.value(tool_choice)?;
+        }
         if let Some(output_limit) = self.output_limit {
             let (field, limit) = match output_limit {
                 OutputLimit::MaxTokens(limit) => (b",\"max_tokens\":".as_slice(), limit),
@@ -464,6 +471,14 @@ enum WirePart<'a> {
     ImageUrl { image_url: WireUrl<'a> },
     #[serde(rename = "file")]
     File { file: WireFile<'a> },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: WireAudio },
+}
+
+#[derive(Debug, Serialize)]
+struct WireAudio {
+    data: crate::model::Base64,
+    format: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -534,7 +549,9 @@ impl<'a> WireMessage<'a> {
                         text,
                         cache_control,
                     } => (!text.is_empty()).then_some(cache_control),
-                    WirePart::ImageUrl { .. } | WirePart::File { .. } => None,
+                    WirePart::ImageUrl { .. }
+                    | WirePart::File { .. }
+                    | WirePart::InputAudio { .. } => None,
                 })
                 .map(|slot| *slot = marker)
                 .is_some(),
@@ -547,18 +564,18 @@ impl<'a> WireMessage<'a> {
             let mut wire = Vec::with_capacity(parts.len());
             for part in parts {
                 let bytes = match part {
-                    ContentPart::Image { data, .. } | ContentPart::File { data, .. } => {
-                        match data.prepare().await? {
-                            crate::asset::Prepared::Original(bytes) => Some(bytes),
-                            crate::asset::Prepared::ReleaseNotice(text) => {
-                                wire.push(WirePart::Text {
-                                    text: text.into(),
-                                    cache_control: None,
-                                });
-                                continue;
-                            }
+                    ContentPart::Image { data, .. }
+                    | ContentPart::File { data, .. }
+                    | ContentPart::Audio { data, .. } => match data.prepare().await? {
+                        crate::asset::Prepared::Original(bytes) => Some(bytes),
+                        crate::asset::Prepared::ReleaseNotice(text) => {
+                            wire.push(WirePart::Text {
+                                text: text.into(),
+                                cache_control: None,
+                            });
+                            continue;
                         }
-                    }
+                    },
                     ContentPart::Text(_) => None,
                 };
                 wire.push(match part {
@@ -575,6 +592,12 @@ impl<'a> WireMessage<'a> {
                         file: WireFile {
                             filename: name,
                             file_data: DataUrl::new(mime, bytes.unwrap_or_default()),
+                        },
+                    },
+                    ContentPart::Audio { format, .. } => WirePart::InputAudio {
+                        input_audio: WireAudio {
+                            data: crate::model::Base64(bytes.unwrap_or_default()),
+                            format: format.wire(),
                         },
                     },
                 });
@@ -1039,7 +1062,7 @@ pub(crate) async fn request_body_json(messages: &[ModelMessage]) -> serde_json::
         model: "gpt-test",
         messages: &prepared,
         tools: &[],
-        tool_choice: "auto",
+        tool_choice: Some("auto"),
         output_limit: None,
         prompt_cache_key: None,
         stream: None,
@@ -2298,7 +2321,7 @@ mod tests {
                     model: "test-model",
                     messages: &wire_messages(&messages).await,
                     tools: &tools,
-                    tool_choice: "auto",
+                    tool_choice: Some("auto"),
                     output_limit: None,
                     prompt_cache_key: None,
                     stream: Some(true),
@@ -2369,7 +2392,7 @@ mod tests {
                 model: "test-model",
                 messages: &wire,
                 tools: &tools,
-                tool_choice: "auto",
+                tool_choice: Some("auto"),
                 output_limit: None,
                 prompt_cache_key,
                 stream: Some(true),
@@ -2738,6 +2761,12 @@ mod tests {
                     .expect("spool")
                     .into(),
             },
+            ContentPart::Audio {
+                format: crate::model::AudioFormat::Ogg,
+                data: crate::asset::DiskBlob::from_bytes(b"OGG")
+                    .expect("spool")
+                    .into(),
+            },
         ]);
 
         let clone = message.clone();
@@ -2754,6 +2783,7 @@ mod tests {
                             "filename": "spec.pdf",
                             "file_data": "data:application/pdf;base64,UERG"
                         }},
+                        {"type": "input_audio", "input_audio": {"data": "T0dH", "format": "ogg"}},
                     ],
                 })
             );

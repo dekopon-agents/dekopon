@@ -94,6 +94,7 @@ impl ScriptRuntime for SteeringTool {
             truncated: false,
             capability_calls: 0,
             steps: 1,
+            whole: None,
         }
     }
 

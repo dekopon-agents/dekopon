@@ -180,6 +180,7 @@ mod slack_sender;
 mod slack_socket;
 mod slack_threads;
 mod slack_uploads;
+mod spooled_output;
 #[path = "tests/steering.rs"]
 mod steering;
 #[path = "tests/steering_e2e.rs"]
@@ -198,6 +199,7 @@ mod thread_claims;
 mod transport_config;
 mod transport_startup;
 mod transport_supervision;
+mod voice_notes;
 mod wake_reason;
 #[path = "tests/wakes.rs"]
 mod wakes;

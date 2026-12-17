@@ -177,8 +177,8 @@ impl OpenRouterClient {
         let body = RouterRequest {
             model: &self.model,
             messages,
+            tool_choice: crate::openai::tool_choice(&tools),
             tools,
-            tool_choice: "auto",
             settings: &self.settings,
             session_id: request.options.prompt_cache_key(),
         };
@@ -373,7 +373,7 @@ struct RouterRequest<'a> {
     model: &'a str,
     messages: Vec<RouterMessage<'a>>,
     tools: Vec<OpenAiTool<'a>>,
-    tool_choice: &'static str,
+    tool_choice: Option<&'static str>,
     settings: &'a Settings,
     session_id: Option<&'a str>,
 }
@@ -419,10 +419,13 @@ impl RouterRequest<'_> {
                 }
             }
         }
-        body.raw(b"],\"tools\":");
-        body.value(&self.tools)?;
-        body.raw(b",\"tool_choice\":");
-        body.value(self.tool_choice)?;
+        body.raw(b"]");
+        if let Some(tool_choice) = self.tool_choice {
+            body.raw(b",\"tools\":");
+            body.value(&self.tools)?;
+            body.raw(b",\"tool_choice\":");
+            body.value(tool_choice)?;
+        }
         body.raw(b",\"stream\":true");
         for (field, raw) in self.settings.request_fields()? {
             body.raw(b",\"");

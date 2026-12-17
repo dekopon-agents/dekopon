@@ -1009,10 +1009,15 @@ impl Live {
                 self.state.note = None;
                 self.render(Line::Status, false).await;
             }
+            // A failure can still reach the person as an answer, which must not complete the plan.
+            ProgressEvent::Failed { .. } => {
+                if let Some(plan) = &mut self.plan {
+                    plan.stop();
+                }
+            }
             ProgressEvent::TextDelta { .. }
             | ProgressEvent::KeepAlive { .. }
             | ProgressEvent::Cancelled { .. }
-            | ProgressEvent::Failed { .. }
             | ProgressEvent::Finished { .. } => {}
         }
     }
@@ -1454,10 +1459,15 @@ impl Live {
         };
         match &terminal {
             Terminal::Silent => {}
-            Terminal::Answered(_)
-            | Terminal::Question(_)
-            | Terminal::Failed(_)
-            | Terminal::Stopped(_) => self.tracking.set(crate::message_status::Stage::Answering),
+            Terminal::Answered(_) | Terminal::Question(_) => {
+                if let Some(plan) = &mut self.plan {
+                    plan.answered();
+                }
+                self.tracking.set(crate::message_status::Stage::Answering);
+            }
+            Terminal::Failed(_) | Terminal::Stopped(_) => {
+                self.tracking.set(crate::message_status::Stage::Answering);
+            }
         }
         self.coordination.seal();
         self.finish_plan().await;
@@ -1940,6 +1950,8 @@ impl Live {
         while let Ok(queued) = events.try_recv() {
             if let ProgressEvent::Note { text, .. } = queued.event {
                 plan.advance(&text);
+            } else if let ProgressEvent::Failed { .. } = queued.event {
+                plan.stop();
             }
         }
     }

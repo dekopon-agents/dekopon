@@ -29,6 +29,7 @@ impl BlockedRuntime {
             truncated: false,
             capability_calls: 1,
             steps: 1,
+            whole: None,
         })
     }
 
@@ -88,7 +89,11 @@ impl ScriptRuntime for BlockedRuntime {
             )]
             let _ = receiver.recv_timeout(PARK_CEILING);
         }
-        self.outcome.clone()
+        ScriptOutcome {
+            output: self.outcome.output.clone(),
+            whole: None,
+            ..self.outcome
+        }
     }
 
     fn command_words(&self) -> Vec<String> {

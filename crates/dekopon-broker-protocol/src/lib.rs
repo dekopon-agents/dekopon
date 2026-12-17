@@ -20,7 +20,7 @@ use std::{
 pub use dekopon_capability::{
     ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult,
 };
-pub use dekopon_core::ProviderFailureDetail;
+pub use dekopon_core::{CallUsage, ProviderFailureDetail};
 
 mod conversation;
 #[cfg(unix)]
@@ -101,6 +101,7 @@ pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
 pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
 pub const ERROR_STORAGE_CORRUPT: &str = "storage-corrupt";
 pub const ERROR_STORAGE_IO: &str = "storage-io";
+pub const ERROR_STORAGE_ABSENT: &str = "storage-absent";
 // Covers every root the gateway's bounded scan of a moved group DM can list.
 pub const MAX_CARRIED_THREADS: usize = 8_000;
 
@@ -866,6 +867,7 @@ impl RequestEnvelope {
             request: BrokerRequest::UpcallResult {
                 status: exit.status,
                 stderr: exit.stderr,
+                usage: exit.usage,
             },
         }
     }
@@ -940,9 +942,18 @@ pub enum BrokerRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         threads: Vec<String>,
     },
+    // The frame carries one descriptor: the file whose first `bytes` bytes are kept.
+    SpoolOutput {
+        attestation: Attestation,
+        #[serde(rename = "traceParent")]
+        trace_parent: TraceParent,
+        name: String,
+        bytes: u64,
+    },
     UpcallResult {
         status: u8,
         stderr: String,
+        usage: ChildUsage,
     },
     Settle {
         write: HeldWrite,
@@ -994,6 +1005,9 @@ impl BrokerRequest {
             Self::Invoke { assets, .. } if assets.len() > MAX_ASSET_ROWS => {
                 Err(ProtocolError::TooManyAssetRows)
             }
+            Self::SpoolOutput { bytes, .. } if *bytes > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES => {
+                Err(ProtocolError::SpoolTooLarge)
+            }
             Self::PrepareGeneration { digest }
             | Self::CommitGeneration { digest }
             | Self::AbortGeneration { digest }
@@ -1005,6 +1019,7 @@ impl BrokerRequest {
             | Self::Capabilities { .. }
             | Self::RecordDeliveredTurn { .. }
             | Self::CarryWorkspace { .. }
+            | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
             | Self::Settle { .. }
             | Self::PrepareGeneration { .. }
@@ -1053,6 +1068,7 @@ pub struct HeldRun {
     pub capability: CapabilityId,
     pub input: Value,
     pub secret_use: Option<SecretUseProposal>,
+    pub usage: Option<CallUsage>,
     stream: DescriptorStream,
     limits: FrameLimits,
 }
@@ -1182,6 +1198,8 @@ pub enum RunOutcome {
         input: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_use: Option<SecretUseProposal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<CallUsage>,
     },
 }
 
@@ -1281,6 +1299,16 @@ pub struct Upcall {
 pub struct UpcallExit {
     pub status: u8,
     pub stderr: String,
+    pub usage: ChildUsage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildUsage {
+    pub wall_micros: u64,
+    pub fuel: u64,
+    pub peak_memory_bytes: u64,
+    pub calls: u32,
 }
 
 #[cfg(unix)]
@@ -1533,7 +1561,8 @@ impl ResponseEnvelope {
         }
     }
 
-    // A carry answers with an existing variant so exhaustive response matches stay as they are.
+    // A carry and a spool answer with an existing variant so exhaustive response matches stay as
+    // they are.
     #[must_use]
     pub const fn carried() -> Self {
         Self {
@@ -1541,6 +1570,20 @@ impl ResponseEnvelope {
             response: BrokerResponse::Ran {
                 outcome: RunOutcome::Rendered {
                     stdout: String::new(),
+                    stderr: String::new(),
+                    status: 0,
+                },
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn spooled(path: String) -> Self {
+        Self {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Ran {
+                outcome: RunOutcome::Rendered {
+                    stdout: path,
                     stderr: String::new(),
                     status: 0,
                 },
@@ -1906,6 +1949,8 @@ pub enum ProtocolError {
     UnexpectedDescriptors,
     #[error("broker frame is missing its stream descriptors")]
     MissingStreamDescriptors,
+    #[error("a spool request is over the spooled output ceiling")]
+    SpoolTooLarge,
     #[error("broker frame has invalid descriptor indexes")]
     DescriptorIndex,
     #[error("broker generation digest must be lowercase SHA-256")]
@@ -2193,11 +2238,13 @@ impl BrokerClient {
                         capability,
                         input,
                         secret_use,
+                        usage,
                     },
             } if hold_commit => Ok(RunReply::Held(HeldRun {
                 capability,
                 input,
                 secret_use,
+                usage,
                 stream,
                 limits: self.limits,
             })),
@@ -2385,6 +2432,53 @@ impl BrokerClient {
         }
     }
 
+    pub async fn spool_output(
+        &self,
+        attestation: Attestation,
+        trace_parent: TraceParent,
+        name: String,
+        source: BorrowedFd<'_>,
+        bytes: u64,
+    ) -> Result<String, ClientError> {
+        let mut stream = self
+            .open(
+                RequestEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    request: BrokerRequest::SpoolOutput {
+                        attestation,
+                        trace_parent,
+                        name,
+                        bytes,
+                    },
+                },
+                &[source],
+                None,
+            )
+            .await?;
+        let (response, descriptors) = stream
+            .read_frame::<ResponseEnvelope>(self.limits)
+            .await
+            .map_err(response_failure)?;
+        validate_response_descriptors(&response.response, descriptors.len())
+            .map_err(response_failure)?;
+        match response.response {
+            BrokerResponse::Ran {
+                outcome:
+                    RunOutcome::Rendered {
+                        stdout, status: 0, ..
+                    },
+            } => Ok(stdout),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn prepare_generation(
         &self,
         expected_active: String,
@@ -2450,6 +2544,7 @@ impl BrokerClient {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }

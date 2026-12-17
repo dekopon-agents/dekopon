@@ -14,7 +14,7 @@ use dekopon_agent::{
         SessionConfigView, SkillView, WakeReasonView, WebhookSource,
     },
     prompt::{
-        CancellationProbe, ConversationTurn, Handoff, History, MemoryFact, MemoryNotice,
+        CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact, MemoryNotice,
         OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress, Seal,
         SessionInputs, Steer, SteerSource, ThreadReader, ThreadRoot, run_prompt_session,
     },
@@ -3345,6 +3345,15 @@ async fn session_turn(
         documents: remaining_models
             .clone()
             .all(|model| model.accepts_binary_documents()),
+        audio: remaining_models
+            .clone()
+            .fold(asset::AudioFormats::ALL, |heard, model| {
+                heard.intersection(model.audio_formats())
+            }),
+        listener: route
+            .listen_model
+            .as_ref()
+            .map_or(asset::AudioFormats::NONE, |model| model.audio_formats()),
     };
     let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
         ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
@@ -3435,7 +3444,8 @@ async fn session_turn(
             None => notice,
         });
     }
-    let as_sent = registered.inventory.is_empty()
+    let as_sent = (registered.inventory.is_empty()
+        || message.conversation.kind == ConversationKind::DirectMessage)
         && window.is_some()
         && runner.journal.is_some()
         && room_message
@@ -3772,6 +3782,8 @@ async fn session_turn(
         leg
     };
     let leg = Arc::new(leg);
+    let spool_leg = Arc::clone(&leg);
+    let spool_over_bytes = route.spool_over_bytes;
     let notes = (message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
@@ -3869,6 +3881,13 @@ async fn session_turn(
     let model_runtime = tokio::runtime::Handle::current();
     let threads = runner.shell_threads.clone();
     let model_cancel = cancellation.model_watch();
+    let listen_model = route.listen_model.clone();
+    let listen_options = CompletionOptions::default().with_session(
+        route.agent.clone(),
+        session_conversation(&message.conversation),
+    );
+    // Steering interrupts the model watch; like a script, a listening call ends only on a stop.
+    let listen_cancel = cancellation.signal().watch();
     let adapter = Arc::clone(&sink);
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
     let runner_asset_counts = runner
@@ -3908,11 +3927,15 @@ async fn session_turn(
                 tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
-                    limits: shell,
+                    limits: ShellLimits {
+                        spool_over_bytes: Some(spool_over_bytes),
+                        ..shell
+                    },
                     calls,
                     threads,
                 },
                 table: participant_table,
+                spool: spool_leg,
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;
@@ -4167,6 +4190,27 @@ async fn session_turn(
             });
             if let Some(tools) = memory_tools.as_ref() {
                 inputs = inputs.with_memory_tools(tools);
+            }
+            let listener = listen_model.as_ref().and_then(|config| {
+                models
+                    .client_bound(config, model_runtime.clone(), listen_cancel)
+                    .map(|model| {
+                        ChatProviderGovernor::wrap(model, &metering, &agent_id, config, None)
+                    })
+                    .inspect_err(|error| {
+                        dekopon_core::error_event!(
+                            event: "gateway_listen_model_bind_failed",
+                            class: error.category(),
+                            error: error
+                        );
+                    })
+                    .ok()
+            });
+            if let Some(model) = listener.as_deref() {
+                inputs = inputs.with_listener(Listener {
+                    model,
+                    options: &listen_options,
+                });
             }
             if let Some(cap) = capture_cap {
                 inputs = inputs.with_capture_cap(cap);
@@ -4632,6 +4676,7 @@ async fn session_turn(
                     | PromptError::InvalidMemory(_)
                     | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
+                    | PromptError::InvalidListenRequest { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }

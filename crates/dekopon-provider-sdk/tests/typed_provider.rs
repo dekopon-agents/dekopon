@@ -1113,7 +1113,7 @@ impl Capability for SpawnCall {
             .run("gh pr list | rg x", ChildStdin::Inherit)
             .map_err(|SpawnError::Busy| Gone)?;
         io::copy(&mut child.stdout, out)?;
-        let Exit { status, stderr } = child.wait();
+        let Exit { status, stderr, .. } = child.wait();
         writeln!(out, "{status} {stderr}")?;
         Ok(())
     }

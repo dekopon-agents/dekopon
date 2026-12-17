@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::{
     config::{
         GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig, ResolvedLiveness,
-        Steering, render_problems,
+        ResolvedRoute, Steering, render_problems,
     },
     progress::ProgressDetail,
     transport::InboundMessage,
@@ -35,10 +35,12 @@ pub(crate) struct BoundRoute {
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
     pub thread_models: Arc<BTreeMap<String, Arc<ModelConfig>>>,
+    pub listen_model: Option<Arc<ModelConfig>>,
     pub failover: Option<Arc<crate::session::Failover>>,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
     pub script_timeout: Duration,
+    pub spool_over_bytes: std::num::NonZeroUsize,
     pub background_job_max_runtime: Duration,
     pub progress_detail: ProgressDetail,
     pub steering: Steering,
@@ -70,7 +72,10 @@ impl BoundRoute {
     }
 
     fn bound_models(&self) -> impl Iterator<Item = &Arc<ModelConfig>> {
-        self.models().iter().chain(self.thread_models.values())
+        self.models()
+            .iter()
+            .chain(self.thread_models.values())
+            .chain(&self.listen_model)
     }
 
     pub(crate) fn claim_level(&self) -> Option<dekopon_broker_protocol::ConversationLevel> {
@@ -229,21 +234,16 @@ impl RoutingTable {
                     }
                 }
             }
-            let thread_models = route
-                .thread_models
-                .iter()
-                .map(|name| {
-                    by_name
-                        .get(name)
-                        .map(|model| (name.clone(), Arc::clone(model)))
-                })
-                .collect::<Option<BTreeMap<_, _>>>();
-            let Some(thread_models) = thread_models else {
-                problems.push(RouteProblem::UnknownModel { route: route_index });
-                continue;
+            let (thread_models, listen_model) = match side_models(route_index, route, &by_name) {
+                Ok(models) => models,
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
             };
             routes.push(BoundRoute {
                 thread_models: Arc::new(thread_models),
+                listen_model,
                 route_index,
                 transport: route.transport.clone(),
                 conversation: route.conversation.clone(),
@@ -267,6 +267,7 @@ impl RoutingTable {
                 },
                 max_duration: Some(route.limits.max_duration()),
                 script_timeout: route.limits.script_timeout(),
+                spool_over_bytes: route.limits.spool_over_bytes,
                 background_job_max_runtime: route.limits.background_job_max_runtime(),
                 progress_detail: route.progress_detail,
                 steering: route.steering,
@@ -390,6 +391,28 @@ impl RoutingTable {
     pub fn len(&self) -> usize {
         self.routes.len()
     }
+}
+
+type NamedModels = BTreeMap<String, Arc<ModelConfig>>;
+
+fn side_models(
+    route_index: usize,
+    route: &ResolvedRoute,
+    by_name: &NamedModels,
+) -> Result<(NamedModels, Option<Arc<ModelConfig>>), RouteProblem> {
+    let named = |name: &String| {
+        by_name
+            .get(name)
+            .cloned()
+            .ok_or(RouteProblem::UnknownModel { route: route_index })
+    };
+    let thread_models = route
+        .thread_models
+        .iter()
+        .map(|name| named(name).map(|model| (name.clone(), model)))
+        .collect::<Result<_, _>>()?;
+    let listen_model = route.listen_model.as_ref().map(named).transpose()?;
+    Ok((thread_models, listen_model))
 }
 
 #[derive(Debug, Error)]

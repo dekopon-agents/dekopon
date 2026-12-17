@@ -2947,6 +2947,7 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
                 truncated: false,
                 capability_calls: 0,
                 steps: 1,
+                whole: None,
             }
         }
 

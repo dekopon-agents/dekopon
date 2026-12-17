@@ -195,6 +195,8 @@ async fn a_native_pin_steps_down_when_the_reply_model_cannot_see_images() {
         NativeInputs {
             images: false,
             documents: true,
+            audio: crate::asset::AudioFormats::NONE,
+            listener: crate::asset::AudioFormats::NONE,
         },
     );
     assert_eq!(down.assets.rungs.summary, 1);
@@ -232,6 +234,8 @@ async fn a_pin_on_an_image_without_image_modality_is_unavailable() {
         NativeInputs {
             images: false,
             documents: true,
+            audio: crate::asset::AudioFormats::NONE,
+            listener: crate::asset::AudioFormats::NONE,
         },
     );
     for asset in &header.arrived {
@@ -450,6 +454,8 @@ async fn a_text_only_route_cannot_pin_or_replay_a_native_pdf() {
     let text_only = NativeInputs {
         images: false,
         documents: false,
+        audio: crate::asset::AudioFormats::NONE,
+        listener: crate::asset::AudioFormats::NONE,
     };
     let tools = memory_tools(&world, text_only);
     let target = Target::Asset(header.arrived[0].number);

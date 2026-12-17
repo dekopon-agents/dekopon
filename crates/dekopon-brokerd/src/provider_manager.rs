@@ -175,6 +175,21 @@ pub struct ProviderSyncReport {
     pub removed_files: u64,
     pub removed_bytes: u64,
     pub removal_failures: u64,
+    #[serde(skip)]
+    pub access: AccessComparison,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccessComparison {
+    NoPreviousLock,
+    Failed {
+        cause: String,
+    },
+    Unchanged,
+    Changed {
+        changes: Vec<String>,
+        approval: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -354,25 +369,26 @@ impl ProviderManager {
         }
         let (lock, _) = validated?;
         let lock_changed = old_lock.as_ref() != Some(&lock);
+        let mut access = AccessComparison::Unchanged;
         if lock_changed {
             let encoded = encode_lock(&lock)?;
-            match (target, old_lock) {
-                (SyncTarget::Check, _) | (SyncTarget::Installation { .. }, None) => {}
-                (SyncTarget::Installation { accepted }, Some(previous)) => {
-                    let before = encode_lock(&previous)?;
-                    let changes = access_changes(previous, &lock, &store).await?;
-                    if !changes.is_empty() {
-                        let digest = Sha256::new()
-                            .chain_update(Sha256::digest(before))
-                            .chain_update(&encoded)
-                            .finalize();
-                        let approval = format!("sha256:{}", hex_digest(&digest));
-                        if accepted != Some(&approval) {
-                            return Err(ProviderManagerError::AccessChanged { changes, approval });
-                        }
-                    }
+            let compared = match old_lock {
+                Some(previous) => compare_access(previous, &lock, &encoded, &store).await,
+                None => Ok(AccessComparison::NoPreviousLock),
+            };
+            access = match (target, compared) {
+                (
+                    SyncTarget::Installation { accepted },
+                    Ok(AccessComparison::Changed { changes, approval }),
+                ) if accepted != Some(&approval) => {
+                    return Err(ProviderManagerError::AccessChanged { changes, approval });
                 }
-            }
+                (SyncTarget::Installation { .. }, Err(error)) => return Err(error),
+                (SyncTarget::Check, Err(error)) => AccessComparison::Failed {
+                    cause: dekopon_core::error_chain(&error),
+                },
+                (SyncTarget::Check | SyncTarget::Installation { .. }, Ok(access)) => access,
+            };
             atomic_write(&self.paths.lock_file, &encoded, uid)?;
         }
         let mut report = ProviderSyncReport {
@@ -383,6 +399,7 @@ impl ProviderManager {
             removed_files: 0,
             removed_bytes: 0,
             removal_failures: 0,
+            access,
         };
         store.remove_unreferenced(&lock, &mut report);
         Ok(report)
@@ -417,6 +434,7 @@ impl ProviderManager {
             removed_files: 0,
             removed_bytes: 0,
             removal_failures: 0,
+            access: AccessComparison::Unchanged,
         };
         store.remove_unreferenced(&lock, &mut report);
         Ok(report)
@@ -808,6 +826,27 @@ async fn validate_candidates(
     };
     validate_lock_shape(&lock)?;
     Ok((lock, registry.compiled_cache_counts()))
+}
+
+async fn compare_access(
+    previous: ProviderLock,
+    next: &ProviderLock,
+    encoded: &[u8],
+    store: &ProviderStore,
+) -> Result<AccessComparison, ProviderManagerError> {
+    let before = encode_lock(&previous)?;
+    let changes = access_changes(previous, next, store).await?;
+    if changes.is_empty() {
+        return Ok(AccessComparison::Unchanged);
+    }
+    let digest = Sha256::new()
+        .chain_update(Sha256::digest(before))
+        .chain_update(encoded)
+        .finalize();
+    Ok(AccessComparison::Changed {
+        changes,
+        approval: format!("sha256:{}", hex_digest(&digest)),
+    })
 }
 
 async fn access_changes(
@@ -5104,11 +5143,12 @@ providers:
         let check = tempfile::tempdir().unwrap();
         let installed = tempfile::tempdir().unwrap();
         let original = TestRegistry::start(cli_probe_component()).await;
-        update_manager(check.path(), &original, 1)
+        let first = update_manager(check.path(), &original, 1)
             .await
             .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
             .await
             .unwrap();
+        assert_eq!(first.access, AccessComparison::NoPreviousLock);
         update_manager(installed.path(), &original, 1)
             .await
             .sync()
@@ -5126,15 +5166,87 @@ providers:
         assert!(checked.lock_changed);
         candidate.precompile().await.unwrap();
         let refusal = update.sync().await.unwrap_err();
-        let ProviderManagerError::AccessChanged { approval, .. } = refusal else {
+        let ProviderManagerError::AccessChanged { changes, approval } = refusal else {
             panic!("{refusal:?}");
         };
+        assert_eq!(
+            changes,
+            ["cli-probe adds host import dekopon:spawn/run@0.1.0"]
+        );
+        assert_eq!(
+            checked.access,
+            AccessComparison::Changed {
+                changes,
+                approval: approval.clone(),
+            }
+        );
         update.sync_accepting(&approval).await.unwrap();
         assert_eq!(
             fs::read(&candidate.paths.lock_file).unwrap(),
             fs::read(&update.paths.lock_file).unwrap()
         );
         spawn.stop().await;
+
+        let bump = TestRegistry::start(
+            fs::read(spawn_component::component_for("printf updated")).unwrap(),
+        )
+        .await;
+        let checked = update_manager(check.path(), &bump, 3)
+            .await
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap();
+        assert!(checked.lock_changed);
+        assert_eq!(checked.access, AccessComparison::Unchanged);
+        bump.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_reports_a_relabel_and_survives_a_baseline_it_cannot_read() {
+        for baseline_present in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let writes = spawn_component::component_with_effects(
+                spawn_component::SCRIPT,
+                EffectKind::ReadOnly,
+                EffectKind::ExternalWrite,
+            );
+            local_locked_fixture(
+                directory.path(),
+                &[("cli-probe", fs::read(writes).unwrap())],
+            )
+            .await;
+            let reads = spawn_component::component_with_effects(
+                spawn_component::SCRIPT,
+                EffectKind::ReadOnly,
+                EffectKind::ReadOnly,
+            );
+            let registry = TestRegistry::start(fs::read(reads).unwrap()).await;
+            let update = update_manager(directory.path(), &registry, 2).await;
+            if !baseline_present {
+                fs::remove_file(update.list().await.unwrap().remove(0).path).unwrap();
+            }
+            let checked = update
+                .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+                .await
+                .unwrap();
+            assert!(checked.lock_changed);
+            if baseline_present {
+                assert!(
+                    matches!(
+                        &checked.access,
+                        AccessComparison::Changed { changes, .. }
+                            if changes == &["cli-probe changes cli-probe.write from external-write to read-only"]
+                    ),
+                    "{checked:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&checked.access, AccessComparison::Failed { .. }),
+                    "{checked:?}"
+                );
+            }
+            registry.stop().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

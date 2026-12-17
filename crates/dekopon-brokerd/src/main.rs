@@ -133,6 +133,10 @@ struct CheckArgs {
     /// and policy.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     workflows: Option<PathBuf>,
+    /// Report whether this hash approves the provider access changes the check finds. It changes
+    /// no result and approves nothing.
+    #[arg(long, value_name = "SHA256", requires = "provider_set")]
+    accept_access_change: Option<String>,
     #[arg(
         long,
         value_name = "PREVIOUS",
@@ -694,6 +698,8 @@ struct CheckOutput {
     identity_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuity: Option<ContinuityOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_changes: Option<AccessOutput>,
     ok: bool,
     problems: Vec<String>,
     warnings: Vec<String>,
@@ -703,6 +709,37 @@ struct CheckOutput {
     timings: Option<dekopon_brokerd::CheckTimings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verification: Option<&'static str>,
+}
+
+#[cfg(unix)]
+#[derive(Serialize)]
+struct AccessOutput {
+    compared: bool,
+    changes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<String>,
+    accepted: bool,
+}
+
+#[cfg(unix)]
+impl AccessOutput {
+    fn new(access: dekopon_brokerd::AccessComparison, accept: Option<&str>) -> Self {
+        use dekopon_brokerd::AccessComparison;
+
+        let (compared, changes, approval) = match access {
+            AccessComparison::NoPreviousLock | AccessComparison::Failed { .. } => {
+                (false, Vec::new(), None)
+            }
+            AccessComparison::Unchanged => (true, Vec::new(), None),
+            AccessComparison::Changed { changes, approval } => (true, changes, Some(approval)),
+        };
+        Self {
+            compared,
+            changes,
+            accepted: approval.is_some() && approval.as_deref() == accept,
+            approval,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -904,6 +941,9 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
         policy_digest: report.policy_digest,
         identity_digest: report.identity_digest,
         continuity: report.continuity.map(ContinuityOutput::from),
+        access_changes: report
+            .access
+            .map(|access| AccessOutput::new(access, check.accept_access_change.as_deref())),
         ok: report.problems.is_empty(),
         problems: report
             .problems
@@ -926,6 +966,20 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
                     .iter()
                     .map(|warning| format!("warning\t{warning}")),
             )
+            .chain(output.access_changes.iter().flat_map(|access| {
+                access
+                    .changes
+                    .iter()
+                    .map(|change| format!("access\t{change}"))
+                    .chain(access.approval.iter().map(|approval| {
+                        let accepted = if access.accepted {
+                            "accepted"
+                        } else {
+                            "not accepted"
+                        };
+                        format!("access\tapproval {approval} ({accepted})")
+                    }))
+            }))
             .chain(
                 output
                     .policy_digest
@@ -1304,6 +1358,7 @@ mod tests {
                 policy_digest: None,
                 identity_digest: None,
                 continuity: None,
+                access_changes: None,
                 ok: true,
                 problems: Vec::new(),
                 warnings: Vec::new(),
@@ -1486,6 +1541,32 @@ mod tests {
             clap::error::ErrorKind::MissingRequiredArgument
         );
         assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn check_access_approval_requires_a_provider_set() {
+        let approval = format!("sha256:{}", "a".repeat(64));
+        let flag = format!("--accept-access-change={approval}");
+        let cli = Cli::try_parse_from([
+            "dekopon-brokerd",
+            "check",
+            "broker.d",
+            "--provider-set=providers.yaml",
+            "--store=cache",
+            &flag,
+        ])
+        .unwrap();
+        let Some(Command::Check(check)) = cli.command else {
+            panic!("check command");
+        };
+        assert_eq!(check.accept_access_change, Some(approval));
+
+        let error =
+            Cli::try_parse_from(["dekopon-brokerd", "check", "broker.d", &flag]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

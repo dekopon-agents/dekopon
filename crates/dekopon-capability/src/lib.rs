@@ -46,8 +46,8 @@ mod template;
 use std::{collections::BTreeSet, fmt, num::NonZeroU8};
 
 use dekopon_core::{
-    Actor, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId, SecretDrn,
-    SecretSinkKind, SecretUseProposal, TraceId,
+    Actor, CallUsage, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
+    SecretDrn, SecretSinkKind, SecretUseProposal, TraceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -850,6 +850,8 @@ pub struct InvocationResult {
     pub detail: Option<ProviderFailureDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CallUsage>,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]

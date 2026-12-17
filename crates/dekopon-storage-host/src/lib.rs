@@ -78,8 +78,8 @@ pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsola
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 pub use workspace::{
-    Carried, DirEntry, EntryKind, EntryStat, Failure, Listing, MAX_LIST_ENTRIES, Pool, StageFrom,
-    StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
+    Carried, DirEntry, EntryKind, EntryStat, Failure, Listing, MAX_LIST_ENTRIES, Pool, Spooled,
+    StageFrom, StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
 };
 
 use key::{
@@ -837,6 +837,16 @@ impl StorageHost {
 
     pub fn carry_pools(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
         self.inner.workspace.carry(carry)
+    }
+
+    pub fn spool_output(
+        &self,
+        identity: &PoolIdentity,
+        name: &str,
+        source: &std::fs::File,
+        len: u64,
+    ) -> Result<Spooled, WorkspaceError> {
+        self.inner.workspace.spool(identity, name, source, len)
     }
 
     #[must_use]

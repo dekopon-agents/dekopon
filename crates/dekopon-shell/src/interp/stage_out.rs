@@ -223,8 +223,8 @@ impl StageOut {
         {
             self.pending.extend_from_slice(bytes);
             let complete = lossy_complete_prefix(&self.pending);
-            push_diagnostic_fragment(
-                &String::from_utf8_lossy(&self.pending[..complete]),
+            push_diagnostic_bytes(
+                &self.pending[..complete],
                 evaluator.stderr_capture,
                 evaluator.output,
             );
@@ -248,13 +248,20 @@ impl StageOut {
             }
             Destination::Diagnostics if !self.deferred => {
                 if self.mode == OutputMode::Copy {
-                    let room = evaluator
-                        .limits
-                        .max_output_bytes
-                        .saturating_sub(self.pending.len());
-                    self.truncated |= bytes.len() > room;
-                    self.pending
-                        .extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    let room =
+                        held_diagnostic_bytes(evaluator.limits).saturating_sub(self.pending.len());
+                    let mut take = bytes.len().min(room);
+                    if evaluator.limits.spool_over_bytes.is_some() {
+                        match evaluator.budget.charge_value_bytes(take as u64) {
+                            Ok(charge) => self.charges.push(charge),
+                            Err(limit) => {
+                                tracing::debug!(event = "shell_diagnostics_unheld", error = ?limit);
+                                take = 0;
+                            }
+                        }
+                    }
+                    self.truncated |= bytes.len() > take;
+                    self.pending.extend_from_slice(&bytes[..take]);
                 } else {
                     push_diagnostic_bytes(bytes, evaluator.stderr_capture, evaluator.output);
                 }
@@ -318,9 +325,7 @@ impl StageOut {
                 capture.push(result);
             }
         } else if !captured {
-            evaluator
-                .output
-                .push_fragment(&String::from_utf8_lossy(&self.pending[..complete]));
+            push_lossy_bytes(evaluator.output, &self.pending[..complete]);
         }
         self.pending.drain(..complete);
         Ok(true)
@@ -330,8 +335,8 @@ impl StageOut {
         if self.mode == OutputMode::Awk
             && let Destination::Diagnostics = self.destination
         {
-            push_diagnostic_fragment(
-                &String::from_utf8_lossy(&self.pending),
+            push_diagnostic_bytes(
+                &self.pending,
                 &mut evaluator.stderr_capture,
                 &mut evaluator.output,
             );
@@ -418,9 +423,7 @@ impl StageOut {
         {
             match self.destination {
                 Destination::Capture => return Err(invalid_utf8()),
-                Destination::Terminal => evaluator
-                    .output
-                    .push_fragment(&String::from_utf8_lossy(&self.pending)),
+                Destination::Terminal => push_lossy_bytes(&mut evaluator.output, &self.pending),
                 Destination::Discard
                 | Destination::Diagnostics
                 | Destination::Buffer(_)
@@ -466,6 +469,14 @@ impl StageOut {
                 Ok(CommandResult::status(status))
             }
         }
+    }
+}
+
+// A spooling script holds redirected diagnostics up to the spool ceiling so its copy is whole.
+fn held_diagnostic_bytes(limits: &Limits) -> usize {
+    match limits.spool_over_bytes {
+        Some(_) => usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES).unwrap_or(usize::MAX),
+        None => limits.max_output_bytes,
     }
 }
 

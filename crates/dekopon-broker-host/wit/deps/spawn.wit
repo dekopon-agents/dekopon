@@ -1,4 +1,4 @@
-package dekopon:spawn@0.1.0;
+package dekopon:spawn@0.2.0;
 
 /// A child shell script, run by the gateway running the caller, under the caller's person,
 /// agent, conversation and budget. Its stdout is a stream; its status arrives when it exits.
@@ -19,10 +19,20 @@ interface run {
         busy,
     }
 
-    /// Status and the bounded stderr the gateway kept, as for any provider.
+    /// Status, the bounded stderr the gateway kept, as for any provider, and what the child cost.
+    /// Fuel, memory and calls cover the child's plugin calls, those of its own children included,
+    /// and never the shell's own work or the caller's.
     record exit {
         status: u8,
         stderr: string,
+        /// The whole child, from its start to its exit, in microseconds.
+        wall-micros: u64,
+        /// Fuel every plugin call consumed, summed. Failed and timed-out calls count.
+        fuel: u64,
+        /// The most linear memory any one plugin call reached, in bytes.
+        peak-memory-bytes: u64,
+        /// Plugin calls that ran. A refused call ran nothing and is not counted.
+        calls: u32,
     }
 
     /// The child's exit, awaited once. Unread stdout is discarded first, as a closed pipe would.

@@ -19,13 +19,17 @@ use tracing::{Instrument, instrument::WithSubscriber};
 use dekopon_agent::attachment::GeneratedImage;
 use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
-    prompt::{AssetSource, FetchedAsset, model_asset_limit_note},
+    prompt::{
+        ASSET_TOOL_NAME, AssetSource, AudioAsset, FetchedAsset, LISTEN_TOOL_NAME,
+        model_asset_limit_note,
+    },
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
 use dekopon_core::OffloadTrace;
 use dekopon_core::asset::AssetKind;
 use dekopon_core::offload;
 use dekopon_model::asset::{BlobError, BlobReference, BlobSource, DiskBlob};
+use dekopon_model::model::AudioFormat;
 use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,
@@ -703,16 +707,68 @@ fn cat_reads(content_type: &str) -> bool {
             && parsed.suffix() == Some(mime::XML))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AudioFormats(u8);
+
+impl AudioFormats {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const ALL: Self = Self(u8::MAX);
+
+    const fn bit(format: AudioFormat) -> u8 {
+        1 << format as u8
+    }
+
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    fn contains(self, format: AudioFormat) -> bool {
+        self.0 & Self::bit(format) != 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = AudioFormat> {
+        AudioFormat::ALL
+            .into_iter()
+            .filter(move |format| self.contains(*format))
+    }
+}
+
+impl FromIterator<AudioFormat> for AudioFormats {
+    fn from_iter<I: IntoIterator<Item = AudioFormat>>(formats: I) -> Self {
+        Self(
+            formats
+                .into_iter()
+                .fold(0, |bits, format| bits | Self::bit(format)),
+        )
+    }
+}
+
+impl std::fmt::Display for AudioFormats {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, format) in self.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{format}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct NativeInputs {
     pub images: bool,
     pub documents: bool,
+    pub audio: AudioFormats,
+    pub listener: AudioFormats,
 }
 
 impl NativeInputs {
     pub(crate) const ALL: Self = Self {
         images: true,
         documents: true,
+        audio: AudioFormats::NONE,
+        listener: AudioFormats::NONE,
     };
 
     pub(crate) fn accepts(self, kind: AssetKind) -> bool {
@@ -724,9 +780,23 @@ impl NativeInputs {
             AssetKind::Image if !self.images => Err(Unreadable::ImagesOff),
             AssetKind::BinaryDocument if !self.documents => Err(Unreadable::DocumentsOff),
             AssetKind::Image | AssetKind::BinaryDocument => Ok(()),
+            // Audio is shown only on fetch, so the memory ladder never replays it.
             AssetKind::TextDocument | AssetKind::Audio | AssetKind::Video | AssetKind::Other => {
                 Err(Unreadable::Unsupported)
             }
+        }
+    }
+
+    fn hear(self, mime: &str) -> Result<(), Unreadable> {
+        let sent = AudioFormat::of(mime);
+        match sent {
+            Some(format) if self.audio.contains(format) => Ok(()),
+            Some(format) if self.listener.contains(format) => Err(Unreadable::Listen),
+            Some(_) | None if self.audio == AudioFormats::NONE => Err(Unreadable::Unsupported),
+            Some(_) | None => Err(Unreadable::AudioFormat {
+                sent,
+                accepted: self.audio,
+            }),
         }
     }
 }
@@ -741,6 +811,20 @@ enum Unreadable {
     ImagesOff,
     #[error("this agent's model cannot be shown documents")]
     DocumentsOff,
+    #[error("this agent's model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
+    AudioFormat {
+        sent: Option<AudioFormat>,
+        accepted: AudioFormats,
+    },
+    #[error("hear it with {}", LISTEN_TOOL_NAME)]
+    Listen,
+    #[error("the listening model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
+    ListenerFormat {
+        sent: Option<AudioFormat>,
+        accepted: AudioFormats,
+    },
+    #[error("it is not audio; open it with {}", ASSET_TOOL_NAME)]
+    NotAudio,
 }
 
 pub(crate) fn attached_marker(id: u64, name: &str) -> String {
@@ -814,7 +898,14 @@ impl NoteLine {
             Self::Cat => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — read with `asset cat chat-asset:{id}`{arrived}"
             ),
-            Self::Refused(reason @ (Unreadable::ImagesOff | Unreadable::DocumentsOff)) => {
+            Self::Refused(
+                reason @ (Unreadable::ImagesOff
+                | Unreadable::DocumentsOff
+                | Unreadable::AudioFormat { .. }
+                | Unreadable::Listen
+                | Unreadable::ListenerFormat { .. }
+                | Unreadable::NotAudio),
+            ) => {
                 format!("\n  chat-asset:{id} — {name} ({mime}, {size}) — {reason}{arrived}")
             }
             Self::Refused(Unreadable::Unsupported) => {
@@ -852,6 +943,8 @@ impl NoteLine {
 const NOTE_HEADER: &str = "[gateway: files in this conversation";
 const NOTE_FOOTER: &str =
     "\n  Call fetch_chat_asset with the number to look at an image or document.";
+const NOTE_FOOTER_AUDIO: &str =
+    "\n  Call fetch_chat_asset with the number to look at an image or document, or to hear audio.";
 
 pub(crate) fn reference_note(
     registered: &Registered,
@@ -859,6 +952,11 @@ pub(crate) fn reference_note(
     reader: TextReader,
     budget: usize,
 ) -> InventoryNote {
+    let footer = if native_inputs.audio == AudioFormats::NONE {
+        NOTE_FOOTER
+    } else {
+        NOTE_FOOTER_AUDIO
+    };
     let mut inventory = registered.inventory.iter().collect::<Vec<_>>();
     inventory.sort_unstable_by_key(|asset| std::cmp::Reverse(asset.id));
     let omission = |listed: usize| match (inventory.last(), inventory.get(listed)) {
@@ -881,7 +979,7 @@ pub(crate) fn reference_note(
         let kind = NoteLine::for_asset(asset, native_inputs, reader);
         let line = kind.render(asset, registered.arrived.contains(&asset.id));
         full_shown |= kind.is_shown();
-        if full.len() + line.len() + 1 + if full_shown { NOTE_FOOTER.len() } else { 0 } > budget {
+        if full.len() + line.len() + 1 + if full_shown { footer.len() } else { 0 } > budget {
             complete = false;
             break;
         }
@@ -890,7 +988,7 @@ pub(crate) fn reference_note(
     if complete {
         if !inventory.is_empty() {
             if full_shown {
-                full.push_str(NOTE_FOOTER);
+                full.push_str(footer);
             }
             full.push(']');
         }
@@ -918,13 +1016,13 @@ pub(crate) fn reference_note(
             let kind = NoteLine::for_asset(asset, native_inputs, reader);
             let line = kind.render(asset, arrived);
             let next_shown = shown || kind.is_shown();
-            let footer = if framed && next_shown {
-                NOTE_FOOTER.len()
+            let footer_len = if framed && next_shown {
+                footer.len()
             } else {
                 0
             };
             let close = usize::from(framed);
-            if text.len() + line.len() + omission(listed + 1).len() + footer + close > budget {
+            if text.len() + line.len() + omission(listed + 1).len() + footer_len + close > budget {
                 break;
             }
             text.push_str(&line);
@@ -936,11 +1034,7 @@ pub(crate) fn reference_note(
         if text.len()
             + omitted_line.len()
             + usize::from(framed)
-            + if framed && shown {
-                NOTE_FOOTER.len()
-            } else {
-                0
-            }
+            + if framed && shown { footer.len() } else { 0 }
             > budget
         {
             text.clear();
@@ -949,7 +1043,7 @@ pub(crate) fn reference_note(
             text.push_str(&omitted_line);
             if framed {
                 if shown {
-                    text.push_str(NOTE_FOOTER);
+                    text.push_str(footer);
                 }
                 text.push(']');
             }
@@ -999,10 +1093,30 @@ impl AssetRef {
             return Err(Unreadable::Invisible);
         }
         let kind = AssetKind::of(&self.mime);
-        if kind == AssetKind::TextDocument {
-            return Ok(());
+        match kind {
+            AssetKind::TextDocument => Ok(()),
+            AssetKind::Audio => inputs.hear(&self.mime),
+            AssetKind::Image | AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => {
+                inputs.check(kind)
+            }
         }
-        inputs.check(kind)
+    }
+
+    fn check_listen(&self, accepted: AudioFormats) -> Result<AudioFormat, Unreadable> {
+        if self.source.is_none() {
+            return Err(Unreadable::Invisible);
+        }
+        match AssetKind::of(&self.mime) {
+            AssetKind::Audio => match AudioFormat::of(&self.mime) {
+                Some(format) if accepted.contains(format) => Ok(format),
+                sent => Err(Unreadable::ListenerFormat { sent, accepted }),
+            },
+            AssetKind::Image
+            | AssetKind::TextDocument
+            | AssetKind::BinaryDocument
+            | AssetKind::Video
+            | AssetKind::Other => Err(Unreadable::NotAudio),
+        }
     }
 
     fn row(&self, bytes: Option<u64>) -> AssetRow {
@@ -1237,7 +1351,9 @@ impl AssetSource for SessionAssets {
             .filter_map(dekopon_model::model::ModelMessage::parts)
             .flatten()
             .filter_map(|part| match part {
-                ContentPart::Image { data, .. } | ContentPart::File { data, .. } => Some(data),
+                ContentPart::Image { data, .. }
+                | ContentPart::File { data, .. }
+                | ContentPart::Audio { data, .. } => Some(data),
                 ContentPart::Text(_) => None,
             })
         {
@@ -1264,7 +1380,9 @@ impl AssetSource for SessionAssets {
             };
             for part in parts {
                 let data = match part {
-                    ContentPart::Image { data, .. } | ContentPart::File { data, .. } => data,
+                    ContentPart::Image { data, .. }
+                    | ContentPart::File { data, .. }
+                    | ContentPart::Audio { data, .. } => data,
                     ContentPart::Text(_) => continue,
                 };
                 if data.len() > remaining {
@@ -1352,19 +1470,24 @@ impl AssetSource for SessionAssets {
             }
             return Err(refusal);
         }
-        let data = self
-            .runtime
-            .block_on(self.resolve(&asset, Recency::Keep))
-            .map_err(|failure| failure.for_model(id))?;
-        let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
-            .decoded_len()
-            .map_err(|error| AssetFailure::Storage(error).for_model(id))?;
-        let reference = self.reference(id, decoded);
+        let data = self.open(&asset).map_err(|failure| failure.for_model(id))?;
         Ok(FetchedAsset {
             name: asset.name,
             mime: asset.mime,
-            data: reference,
+            data,
         })
+    }
+
+    fn listen(&self, id: u64) -> Result<AudioAsset, String> {
+        self.asset(id)
+            .and_then(|asset| {
+                let format = asset
+                    .check_listen(self.native_inputs.listener)
+                    .map_err(|reason| AssetFailure::Unreadable { reason })?;
+                let data = self.open(&asset)?;
+                Ok(AudioAsset { format, data })
+            })
+            .map_err(|failure| failure.for_model(id))
     }
 }
 
@@ -1477,6 +1600,21 @@ enum Recency {
 }
 
 impl SessionAssets {
+    fn open(&self, asset: &AssetRef) -> Result<BlobReference, AssetFailure> {
+        let data = self.runtime.block_on(self.resolve(asset, Recency::Keep))?;
+        let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
+            .decoded_len()
+            .map_err(AssetFailure::Storage)?;
+        let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+        if AssetKind::of(&asset.mime) == AssetKind::Audio && decoded > limit {
+            return Err(AssetFailure::TooLarge {
+                size: decoded as u64,
+                limit: limit as u64,
+            });
+        }
+        Ok(self.reference(asset.id, decoded))
+    }
+
     fn reference(&self, id: u64, decoded: usize) -> BlobReference {
         BlobReference::new(Arc::new(self.scoped(id)), decoded, id)
     }
@@ -2764,7 +2902,7 @@ pub(crate) mod retention_tests {
                     .filter(|part| match part {
                         ContentPart::Image { mime: shown, .. }
                         | ContentPart::File { mime: shown, .. } => shown == mime,
-                        ContentPart::Text(_) => false,
+                        ContentPart::Text(_) | ContentPart::Audio { .. } => false,
                     })
                     .count();
                 assert_eq!(
@@ -3609,7 +3747,9 @@ pub(crate) mod retention_tests {
                         ContentPart::Image { data, .. } => {
                             Some(data.read().expect("previous image remains resident"))
                         }
-                        ContentPart::Text(_) | ContentPart::File { .. } => None,
+                        ContentPart::Text(_)
+                        | ContentPart::File { .. }
+                        | ContentPart::Audio { .. } => None,
                     })
                     .collect();
                 assert_eq!(images.len(), 8);
