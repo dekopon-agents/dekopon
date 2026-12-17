@@ -1,16 +1,13 @@
 use std::{
     env,
+    ffi::OsString,
+    fs::File,
+    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::OnceLock,
 };
 
-/// The broker executable for integration fixtures.
-///
-/// A harness that ships prebuilt test executables without Cargo's build tree, such as
-/// `scripts/shard-tests.py`, supplies its verified broker in `DEKOPON_TEST_BROKERD`.
-/// Otherwise the first caller builds `dekopon-brokerd` into this test's target directory,
-/// so a plain `cargo test` exercises the broker and a broken broker build fails the test.
 #[must_use]
 pub fn brokerd_path() -> &'static Path {
     static BROKERD: OnceLock<Result<PathBuf, String>> = OnceLock::new();
@@ -20,7 +17,7 @@ pub fn brokerd_path() -> &'static Path {
         .unwrap_or_else(|reason| panic!("{reason}"))
 }
 
-fn supplied(path: std::ffi::OsString) -> Result<PathBuf, String> {
+fn supplied(path: OsString) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);
     if path.is_file() {
         Ok(path)
@@ -34,12 +31,21 @@ fn supplied(path: std::ffi::OsString) -> Result<PathBuf, String> {
 
 fn build() -> Result<PathBuf, String> {
     let executable = env::current_exe().expect("locate the test executable");
-    let target_dir = executable
+    let above_profile = executable
         .parent()
         .filter(|dir| dir.ends_with("deps"))
         .and_then(Path::parent)
         .and_then(Path::parent)
         .expect("Cargo test executable is in the target directory's profile/deps");
+    // Cargo writes CACHEDIR.TAG only at the target root; under --target the profile sits in a triple directory.
+    let (target_dir, triple) = if above_profile.join("CACHEDIR.TAG").is_file() {
+        (above_profile, None)
+    } else {
+        let root = above_profile
+            .parent()
+            .expect("a target triple directory sits in the target root");
+        (root, above_profile.file_name())
+    };
     let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
 
     // Cargo releases the build lock before running test executables.
@@ -51,22 +57,32 @@ fn build() -> Result<PathBuf, String> {
             command.env_remove(key);
         }
     }
-    let output = command
+    command
         .current_dir(super::workspace_root())
         .args(["build", "-p", "dekopon-brokerd", "--locked", "--target-dir"])
-        .arg(target_dir)
-        .output()
+        .arg(target_dir);
+    if let Some(triple) = triple {
+        command.arg("--target").arg(triple);
+    }
+    let log_path = target_dir.join(format!("dekopon-brokerd-build-{}.log", std::process::id()));
+    let log = File::create(&log_path)
+        .map_err(|error| format!("could not create {}: {error}", log_path.display()))?;
+    let status = log
+        .try_clone()
+        .map(Stdio::from)
+        .and_then(|stdout| command.stdout(stdout).stderr(log).status())
         .map_err(|error| format!("could not start {cargo:?} to build dekopon-brokerd: {error}"))?;
-    if !output.status.success() {
+    if !status.success() {
         return Err(format!(
-            "cargo build -p dekopon-brokerd --locked failed ({}):\n{}\n{}",
-            output.status,
-            tail(&String::from_utf8_lossy(&output.stdout)),
-            tail(&String::from_utf8_lossy(&output.stderr)),
+            "cargo build -p dekopon-brokerd --locked failed ({status}):\n{}",
+            tail(&log_path)
         ));
     }
+    std::fs::remove_file(&log_path)
+        .map_err(|error| format!("could not remove {}: {error}", log_path.display()))?;
 
     let binary = target_dir
+        .join(triple.map_or_else(PathBuf::new, PathBuf::from))
         .join("debug")
         .join(format!("dekopon-brokerd{}", env::consts::EXE_SUFFIX));
     if !binary.is_file() {
@@ -75,7 +91,16 @@ fn build() -> Result<PathBuf, String> {
     Ok(binary)
 }
 
-fn tail(output: &str) -> &str {
-    const TAIL_BYTES: usize = 4096;
-    &output[output.ceil_char_boundary(output.len().saturating_sub(TAIL_BYTES))..]
+fn tail(log: &Path) -> String {
+    const TAIL_BYTES: u64 = 4096;
+    let mut bytes = Vec::new();
+    let read = File::open(log).and_then(|mut file| {
+        let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        file.take(TAIL_BYTES).read_to_end(&mut bytes)
+    });
+    match read {
+        Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => format!("could not read {}: {error}", log.display()),
+    }
 }
