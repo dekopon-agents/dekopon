@@ -104,7 +104,7 @@ pub(crate) struct ControlIssuer {
     key: Arc<ControlKey>,
     publication: Publication,
     cached: parking_lot::Mutex<Option<ConfirmedKey>>,
-    operations: Arc<BTreeMap<String, Arc<str>>>,
+    pub(crate) operations: Arc<BTreeMap<String, Arc<str>>>,
 }
 
 impl ControlIssuer {
