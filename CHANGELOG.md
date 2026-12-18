@@ -7,6 +7,53 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.126.0] - 2026-12-18
+
+### Added
+
+- Agents can edit, delete and link to their own Slack messages with `chat slack message edit`, `delete` and `permalink`, each under its own `chat.slack.message.*` grant.
+- `cat`, `head`, `tail`, `grep`, `sed`, `cut`, `wc`, `sort`, `uniq` and `awk` read a workspace file by its path, through one `fs cat` call under `fs.read`.
+- Cedar request fences can match `context.request.github.owner` and `.repo`, the lowercase names a request to `github.com` or `api.github.com` supplies.
+- `dekopon:spawn@0.2.0` gives a plugin its child script's wall time, plugin fuel, peak plugin memory and plugin call count; `@0.1.0` plugins keep working unchanged.
+- `listenModels` names a model that hears audio for an agent whose own model can't. The agent gets a `listen_to_chat_asset` tool that returns a transcript of a voice note or audio file, or an answer about it, charged to the agent's token budget.
+- A WhatsApp direct message can carry a sticker, a WebP photo, a location or contact cards. The agent opens the picture on demand and reads the coordinates, place, names and phone numbers as text.
+- `dekopon-brokerd check` over a kept provider store reports each new host import and each capability that becomes read-only, with the approval hash `provider sync` asks for, as `accessChanges`; `--accept-access-change` shows whether a hash matches and changes no result.
+- A script result over `limits.spoolOverBytes` (default 16 KiB) is kept whole, up to 16 MiB, as a file under `spool/` in the conversation's shared workspace; the model and later replays see its first and last lines and a note naming the file and how to read it with `fs cat --lines` or `rg`.
+- When a workspace pool is full, the broker evicts its own oldest spool files first, across restarts, and never another file.
+- OpenAI-compatible and OpenRouter models can list audio formats in `modalities` (`audio: [ogg, mp3]`). When every model on the route hears a voice note's or audio file's format, `fetch_chat_asset` sends the audio to the model.
+
+### Changed
+
+- A `signedJwt` control binding (no `runnerSecret`) accepts any operation of `[a-z0-9._-]` on one exact GET or PATCH, or one segment-prefix POST, so other services than the gateway can verify these assertions.
+- A separate Slack post is now `chat slack message post`, granted as `chat.slack.message.post`, and returns the message's `ts` and permalink.
+- the broker returns each plugin call's fuel and peak memory to the gateway, so deploy the gateway and the broker from the same release.
+- the provider SDK's `spawn::Exit` has four new public fields, so code that builds or fully destructures it must name them or use `..`.
+- chat-completions requests without tools no longer send an empty `tools` array or `tool_choice`.
+- The WhatsApp reply to an unsupported message lists every accepted input, including audio and video.
+- In a direct message, a message is now remembered with the file list it was sent with, so the next message after a file reuses the provider's prompt cache instead of re-sending everything since the file at the uncached price.
+- audio sent to a model is capped at 8 MiB on every transport, not just WhatsApp and Telegram.
+- Slack answers are split so each post's tables stay within the table block's limits (10,000 characters of cell text, 100 rows, 20 columns per table), and a table over them is sent as plain text.
+- When an answer isn't delivered, the model's next turn is told whether it was refused or may not have arrived, and why.
+
+### Removed
+
+- Breaking: `gateway-actions.post` and `chat-progress --post` are gone, so existing `gateway-actions.post` grants stop working. Pin the chat provider release that carries the `chat slack message` commands and move grants to `chat.slack.message.*`.
+
+### Fixed
+
+- A Slack plan whose agent sends `plan: done` before the last step ends "Plan complete" when the turn answers or asks a question, instead of "Plan stopped".
+- A stopped Slack plan no longer leaves unstarted steps pending, which could show as a spinner; they are marked as errors, like the step that was interrupted.
+- The memory engine's I/O fault test no longer races its own journal swap.
+- A Slack answer that Slack refuses for its formatting (`invalid_blocks`, `invalid_blocks_format`, `msg_blocks_too_long`) is sent again as plain text with a line saying the formatting was dropped, instead of being lost.
+- A Slack answer post whose connection fails before the request is sent is tried up to twice more. A Slack answer post or edit whose response is lost is never sent again; the person is told the answer may not have been delivered.
+- The facts and saved procedures added to a direct message are now one line per saved item, without the turso plugin's SQL, JSON and storage counts, and someone who has taught nothing no longer triggers failed reads against the real plugin.
+
+## [dekopon-chart-0.99.15] - 2026-12-18
+
+### Changed
+
+- Chart 0.99.15 targets core v0.126.0 and renders the `v0.126.0` image tag.
+
 ## [0.125.0] - 2026-12-16
 
 ### Added
