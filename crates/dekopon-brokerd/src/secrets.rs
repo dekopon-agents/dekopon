@@ -16,9 +16,6 @@ use dekopon_broker::{
     BrokerBuildError, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial, SecretResolutionError,
     SecretResolver, SecretUseBinding,
 };
-use dekopon_broker_protocol::gateway_control::{
-    INSPECT_OPERATION, SETTINGS_PATCH_OPERATION, SETTINGS_READ_OPERATION, SPAWN_OPERATION,
-};
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_core::OffloadTrace;
 use dekopon_core::{
@@ -2055,26 +2052,25 @@ fn entry_bindings(
     let mut bindings = Vec::with_capacity(entry.bindings.len());
     for (position, binding) in entry.bindings.into_iter().enumerate() {
         if let Some(config) = &mut control {
-            let method = match binding.operation.as_deref() {
-                Some(INSPECT_OPERATION | SETTINGS_READ_OPERATION) => Some("GET"),
-                Some(SETTINGS_PATCH_OPERATION) => Some("PATCH"),
-                Some(SPAWN_OPERATION) => Some("POST"),
-                _ => None,
-            };
+            let operation = binding.operation.filter(|operation| {
+                !operation.is_empty()
+                    && operation
+                        .bytes()
+                        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            });
             if binding.sink != SecretSinkKind::HttpBearer
                 || dekopon_http_host::attested_scope(
                     &binding.allowed_methods,
                     &binding.allowed_paths,
                 )
                 .is_none()
-                || method.is_none()
-                || method != binding.allowed_methods.first().map(String::as_str)
+                || operation.is_none()
                 || binding.max_injections != 1
                 || binding.allow_query
             {
-                problems.push(format!("{} binding #{} requires a signedJwt control operation matching one exact GET or PATCH, or one segment-prefix POST, with one httpBearer injection and no query", entry.drn, position + 1));
+                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with one httpBearer injection and no query", entry.drn, position + 1));
             }
-            if let Some(operation) = binding.operation {
+            if let Some(operation) = operation {
                 config
                     .operations
                     .insert(binding.id.clone(), operation.into());
