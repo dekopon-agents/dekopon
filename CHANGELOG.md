@@ -43,7 +43,6 @@ All notable changes to Dekopon are documented here. The format is based on
 
 - A Slack plan whose agent sends `plan: done` before the last step ends "Plan complete" when the turn answers or asks a question, instead of "Plan stopped".
 - A stopped Slack plan no longer leaves unstarted steps pending, which could show as a spinner; they are marked as errors, like the step that was interrupted.
-- The memory engine's I/O fault test no longer races its own journal swap.
 - A Slack answer that Slack refuses for its formatting (`invalid_blocks`, `invalid_blocks_format`, `msg_blocks_too_long`) is sent again as plain text with a line saying the formatting was dropped, instead of being lost.
 - A Slack answer post whose connection fails before the request is sent is tried up to twice more. A Slack answer post or edit whose response is lost is never sent again; the person is told the answer may not have been delivered.
 - The facts and saved procedures added to a direct message are now one line per saved item, without the turso plugin's SQL, JSON and storage counts, and someone who has taught nothing no longer triggers failed reads against the real plugin.
