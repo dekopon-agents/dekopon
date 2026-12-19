@@ -445,6 +445,38 @@ fn a_component_over_255_encoded_bytes_is_name_too_long() {
 }
 
 #[test]
+fn directory_renames_keep_descendants_readable_across_restart() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    pool.create_directory("d").unwrap();
+    put(&pool, "d/f", b"data").unwrap();
+    let mut top = String::from("d");
+    let mut file = String::from("d/f");
+    for step in 0..30 {
+        let parent = format!("n{step:0199}");
+        pool.create_directory(&parent).unwrap();
+        let dest = format!("{parent}/{top}");
+        if let Err(error) = pool.rename(&top, &dest) {
+            assert!(step > 0, "the first move fits");
+            assert_eq!(error.failure, Failure::NameTooLong);
+            assert_eq!(pool.stat(&top).unwrap().unwrap().kind, EntryKind::Directory);
+            assert_eq!(pool.stat(&dest).unwrap(), None);
+            assert_eq!(read_all(&pool, &file).unwrap(), b"data");
+            drop(pool);
+            drop(host);
+            let reopened = fixture.open(FsConfig::default());
+            assert_eq!(read_all(&pool_of(&reopened), &file).unwrap(), b"data");
+            return;
+        }
+        file = format!("{parent}/{file}");
+        assert_eq!(read_all(&pool, &file).unwrap(), b"data");
+        top = parent;
+    }
+    panic!("no rename refused an overlong descendant");
+}
+
+#[test]
 fn byte_entry_and_rename_quotas_refuse_with_their_names_and_reads_keep_serving() {
     let fixture = Fixture::new();
     let host = fixture.open(small(64 * MIB, 4 * MIB, 2 * MIB, 4));

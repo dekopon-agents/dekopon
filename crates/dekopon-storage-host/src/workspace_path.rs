@@ -4,6 +4,10 @@ use crate::workspace::Failure;
 
 const MAX_ENCODED_COMPONENT: usize = 255;
 const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_HOST_PATH_BYTES: usize = libc::PATH_MAX as usize - 1;
+
+// Encoding never shortens a path, so fitting the full host path also proves the workspace bound.
+const _: () = assert!(MAX_HOST_PATH_BYTES <= MAX_PATH_BYTES);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct WsPath {
