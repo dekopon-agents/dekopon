@@ -1,3 +1,3 @@
 # dekopon-shell
 
-The sandboxed bash-flavored interpreter a model writes its plan in: its commands are builtins and provider command words, never operating-system programs.
+The sandboxed bash-flavored interpreter for model scripts: it runs no operating-system programs, and reads a workspace path only through `fs cat`.

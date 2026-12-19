@@ -4,6 +4,7 @@ use dekopon_broker_protocol::{
 use dekopon_core::base64::{DecoderReader, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::{fmt, future::Future, io::Read, os::fd::OwnedFd, pin::Pin, sync::Arc};
 use thiserror::Error;
 
@@ -303,7 +304,59 @@ pub enum PostError {
     Partial { failed: Vec<usize> },
 }
 
-type Post = dyn Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> Result<(), PostError>
+#[derive(Debug, Serialize)]
+pub struct PostedMessage {
+    pub ts: String,
+    pub permalink: Option<String>,
+}
+
+pub struct PostReport {
+    pub messages: Vec<PostedMessage>,
+    pub outcome: Result<(), PostError>,
+}
+impl From<PostError> for PostReport {
+    fn from(error: PostError) -> Self {
+        Self {
+            messages: Vec::new(),
+            outcome: Err(error),
+        }
+    }
+}
+
+pub enum MessageAction<'a> {
+    Edit { ts: &'a str, text: &'a str },
+    Delete { ts: &'a str },
+    Permalink { ts: &'a str },
+}
+
+#[derive(Debug, Error)]
+pub enum MessageError {
+    #[error("Slack messages are unavailable in this conversation")]
+    Unavailable,
+    #[error("stopped before asking Slack")]
+    Stopped,
+    #[error(
+        "the gateway has no record of posting that message in this conversation since it last started, and it edits and deletes only its own messages here"
+    )]
+    NotOurs,
+    #[error("that message is outside this conversation")]
+    Elsewhere,
+    #[error("an edit needs text")]
+    Empty,
+    #[error("the text is too long to edit into one message")]
+    TooLong,
+    #[error("Slack refused it ({code})")]
+    Refused { code: String },
+    #[error("Slack gave no usable answer ({cause}). Nothing was changed.")]
+    Unanswered { cause: &'static str },
+    #[error("Slack gave no clear answer ({cause}). A change may have been made.")]
+    Unclear { cause: &'static str },
+}
+
+type Post =
+    dyn Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport + Send + Sync;
+
+type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Result<serde_json::Value, MessageError>
     + Send
     + Sync;
 
@@ -323,6 +376,7 @@ pub struct ReplyAttachments {
     transport: String,
     preflight: Option<AttachmentPreflight>,
     post: Option<Box<Post>>,
+    messages: Option<Box<Messages>>,
 }
 impl ReplyAttachments {
     pub fn new(
@@ -336,6 +390,7 @@ impl ReplyAttachments {
             transport,
             preflight: None,
             post: None,
+            messages: None,
             queued: Mutex::default(),
         }
     }
@@ -343,18 +398,28 @@ impl ReplyAttachments {
         self.post = Some(post);
         self
     }
-    pub(crate) fn post(
+    pub fn with_messages(mut self, messages: Box<Messages>) -> Self {
+        self.messages = Some(messages);
+        self
+    }
+    pub(crate) fn message(
         &self,
-        text: &str,
+        action: MessageAction<'_>,
         tree: &dekopon_process::TreeContext,
-    ) -> Result<(), PostError> {
-        let post = self.post.as_ref().ok_or(PostError::Unavailable)?;
+    ) -> Result<serde_json::Value, MessageError> {
+        let messages = self.messages.as_ref().ok_or(MessageError::Unavailable)?;
+        messages(action, tree)
+    }
+    pub(crate) fn post(&self, text: &str, tree: &dekopon_process::TreeContext) -> PostReport {
+        let Some(post) = &self.post else {
+            return PostError::Unavailable.into();
+        };
         let batch = std::mem::take(&mut *self.queued.lock());
         if batch.images.is_empty() && text.trim().is_empty() {
-            return Err(PostError::Empty);
+            return PostError::Empty.into();
         }
-        let result = post(text, batch.images, tree);
-        let disposition = match &result {
+        let report = post(text, batch.images, tree);
+        let disposition = match &report.outcome {
             Ok(()) => AssetDeliveryDisposition::Delivered,
             Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
                 failed: failed.clone(),
@@ -369,7 +434,7 @@ impl ReplyAttachments {
             ) => AssetDeliveryDisposition::Failed,
         };
         self.record(&batch.ids, disposition);
-        result
+        report
     }
     pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
         self.preflight = preflight;
@@ -461,7 +526,7 @@ impl ReplyAttachments {
         for id in sent {
             match self.admit(id) {
                 Ok(SendOutcome::Queued(position)) if self.post.is_some() => note.push_str(&format!(
-                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next --post or final answer]\n",
+                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next `chat slack message post` or final answer]\n",
                     self.limit.count
                 )),
                 Ok(SendOutcome::Queued(position)) => note.push_str(&format!(

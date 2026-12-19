@@ -71,6 +71,7 @@ pub struct Call {
     pub arguments: Kept,
 }
 
+// Journals store these variants, and a gateway that doesn't know one deletes the whole file as corrupt; a tool without a variant is stored by name in `Rejected`, which every gateway reads.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Tool {
     Bash,

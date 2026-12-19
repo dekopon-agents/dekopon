@@ -915,7 +915,8 @@ impl JobContext {
                 self.limits,
                 seed.tree().calls().clone(),
                 seed.tree().shell_threads().clone(),
-            ),
+            )
+            .with_usage(seed.tree().usage().clone()),
             Origin::Tree(_) => seed.tree().clone(),
         }
     }

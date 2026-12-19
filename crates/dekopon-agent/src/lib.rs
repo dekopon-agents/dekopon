@@ -23,12 +23,12 @@ use std::{
 use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChatMemorySurface, ClientError, ERROR_UNAUTHENTICATED,
+    Attestation, BrokerClient, ChatMemorySurface, ChildUsage, ClientError, ERROR_UNAUTHENTICATED,
     InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
     UpcallStreams,
 };
 #[cfg(unix)]
-use dekopon_core::{CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
 use dekopon_process::{
     CallBudget, CancelSignal, ExitCode, Limits as ShellLimits, ShellThreads, ThreadName,
     TreeContext,
@@ -631,6 +631,25 @@ fn call_outcome(result: &CapabilityCallResult) -> ToolOutcome {
 }
 
 #[cfg(unix)]
+fn message_field<'a>(input: &'a Value, name: &str) -> &'a str {
+    input.get(name).and_then(Value::as_str).unwrap_or_default()
+}
+
+// Slack has already acted, so a reader that closed early does not turn the call into a failure.
+#[cfg(unix)]
+fn write_receipt(streams: dekopon_shell::Streams, text: &str) {
+    use std::io::Write as _;
+    let mut stdout = std::os::unix::net::UnixStream::from(streams.stdout);
+    if let Err(error) = stdout.write_all(text.as_bytes()) {
+        tracing::debug!(
+            event = "agent_slack_receipt_unread",
+            cause = %error.kind(),
+            "agent.slack.receipt.unread"
+        );
+    }
+}
+
+#[cfg(unix)]
 fn snapshot(
     capabilities: Vec<dekopon_broker_protocol::AvailableCapability>,
 ) -> Result<
@@ -810,7 +829,7 @@ impl BrokerLeg {
         } = &mut outcome
             && held.is_none()
         {
-            self.gateway_action(capability, input, tree, result);
+            self.progress_note(capability, input, result);
         }
         let Some((word, started)) = reported else {
             return (outcome, held);
@@ -886,12 +905,11 @@ impl BrokerLeg {
                 ToolOutcome::Cancelled,
             )
         } else {
-            let action = (matches!(capability, "gateway-actions.progress" | Self::POST)
-                && secret_use.is_none())
-            .then(|| input.clone());
-            let mut result = self.submit(capability, input, secret_use, streams, tree);
-            if let Some(input) = action {
-                self.gateway_action(capability, &input, tree, &mut result);
+            let note =
+                (capability == Self::PROGRESS && secret_use.is_none()).then(|| input.clone());
+            let result = self.submit(capability, input, secret_use, streams, tree);
+            if let Some(input) = note {
+                self.progress_note(capability, &input, &result);
             }
             let outcome = call_outcome(&result);
             (result, outcome)
@@ -912,48 +930,21 @@ impl BrokerLeg {
 
 #[cfg(unix)]
 impl BrokerLeg {
-    pub const POST: &'static str = "gateway-actions.post";
+    const PROGRESS: &'static str = "gateway-actions.progress";
 
-    fn gateway_action(
-        &self,
-        capability: &str,
-        input: &Value,
-        tree: &TreeContext,
-        result: &mut CapabilityCallResult,
-    ) {
-        if !matches!(
-            result,
-            CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
-        ) {
+    fn progress_note(&self, capability: &str, input: &Value, result: &CapabilityCallResult) {
+        if capability != Self::PROGRESS
+            || !matches!(
+                result,
+                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+            )
+        {
             return;
         }
-        if capability == Self::POST {
-            let text = input.get("text").and_then(Value::as_str);
-            let posted = match (text, &self.attachments) {
-                _ if self.cancel.is_cancelled()
-                    || tree.is_cancelled()
-                    || tree.remaining().is_zero() =>
-                {
-                    Err(attachment::PostError::Stopped)
-                }
-                (Some(text), Some(slot)) => slot.post(text, tree),
-                _ => Err(attachment::PostError::Unavailable),
-            };
-            *result = match posted {
-                Ok(()) => CapabilityCallResult::SucceededWithStderr(
-                    "[gateway: Slack confirmed the post]".to_owned(),
-                ),
-                Err(error) => CapabilityCallResult::Exited {
-                    status: std::num::NonZeroU8::MIN,
-                    stderr: error.to_string(),
-                },
-            };
-        } else if capability == "gateway-actions.progress"
-            && let Some(text) = input.get("text").and_then(serde_json::Value::as_str)
-        {
+        if let Some(text) = input.get("text").and_then(Value::as_str) {
             let eta = input
                 .get("eta")
-                .and_then(serde_json::Value::as_u64)
+                .and_then(Value::as_u64)
                 .filter(|seconds| (1..=3600).contains(seconds))
                 .map(Duration::from_secs);
             self.emit_note(text, eta);
@@ -1013,8 +1004,33 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+enum SlackAction {
+    ImportAsset,
+    Post,
+    Edit,
+    Delete,
+    Permalink,
+}
+
+#[cfg(unix)]
+impl SlackAction {
+    fn of(capability: &str) -> Option<Self> {
+        match capability {
+            BrokerLeg::THREAD_ASSET_IMPORT => Some(Self::ImportAsset),
+            BrokerLeg::MESSAGE_POST => Some(Self::Post),
+            "chat.slack.message.edit" => Some(Self::Edit),
+            "chat.slack.message.delete" => Some(Self::Delete),
+            "chat.slack.message.permalink" => Some(Self::Permalink),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl BrokerLeg {
     const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
+    pub const MESSAGE_POST: &'static str = "chat.slack.message.post";
 
     fn watch_call(&self, invocation: &InvocationId, tree: &TreeContext) -> Option<Box<dyn Send>> {
         self.watch.as_ref().map(|watch| {
@@ -1046,6 +1062,69 @@ impl BrokerLeg {
             },
             |import| import.import(input, streams, tree, &self.cancel),
         )
+    }
+
+    fn post_message(
+        &self,
+        input: &Value,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+    ) -> CapabilityCallResult {
+        let text = message_field(input, "text");
+        let report = match &self.attachments {
+            _ if self.script_stopped(tree) => attachment::PostError::Stopped.into(),
+            Some(slot) => slot.post(text, tree),
+            None => attachment::PostError::Unavailable.into(),
+        };
+        let stderr = match &report.outcome {
+            Ok(()) if report.messages.is_empty() => {
+                "[gateway: Slack confirmed the post, but has not given its ts. Do not repeat the post.]"
+                    .to_owned()
+            }
+            Ok(()) => "[gateway: Slack confirmed the post]".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        // A delivered message keeps its ts here even when the rest of the post failed.
+        let lines: String = report
+            .messages
+            .iter()
+            .map(|message| format!("{}\n", serde_json::json!(message)))
+            .collect();
+        write_receipt(streams, &lines);
+        match report.outcome {
+            Ok(()) => CapabilityCallResult::SucceededWithStderr(stderr),
+            Err(_reported) => CapabilityCallResult::Exited {
+                status: std::num::NonZeroU8::MIN,
+                stderr,
+            },
+        }
+    }
+
+    fn act_on_message(
+        &self,
+        action: attachment::MessageAction<'_>,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+    ) -> CapabilityCallResult {
+        let answer = match &self.attachments {
+            _ if self.script_stopped(tree) => Err(attachment::MessageError::Stopped),
+            Some(slot) => slot.message(action, tree),
+            None => Err(attachment::MessageError::Unavailable),
+        };
+        match answer {
+            Ok(answer) => {
+                write_receipt(streams, &format!("{answer}\n"));
+                CapabilityCallResult::Succeeded
+            }
+            Err(error) => CapabilityCallResult::Exited {
+                status: std::num::NonZeroU8::MIN,
+                stderr: error.to_string(),
+            },
+        }
+    }
+
+    fn script_stopped(&self, tree: &TreeContext) -> bool {
+        self.cancel.is_cancelled() || tree.is_cancelled() || tree.remaining().is_zero()
     }
 
     async fn prepare_run_assets(
@@ -1204,6 +1283,8 @@ impl BrokerLeg {
             ),
             Some(Err(error)) => (run_failure(error), None),
             Some(Ok(RunReply::Held(held))) => {
+                // Counted here, not at the settle: a pipeline can abandon the write unsettled.
+                record_usage(tree, held.usage);
                 drop(output);
                 let reported = RunResult::Invoked {
                     capability: held.capability.to_string(),
@@ -1270,6 +1351,7 @@ impl BrokerLeg {
                 removed,
                 sent,
             } => {
+                record_usage(tree, result.usage);
                 let result = self.receive_outcome(
                     dekopon_broker_protocol::AssetInvocationOutcome {
                         result,
@@ -1436,11 +1518,42 @@ impl BrokerLeg {
                 },
             },
         };
-        match receipt {
-            Some((input, streams, tree)) if capability == Self::THREAD_ASSET_IMPORT => {
-                self.import_thread_asset(input, streams, tree, result)
-            }
-            _ => result,
+        let (Some(action), Some((input, streams, tree))) = (SlackAction::of(capability), receipt)
+        else {
+            return result;
+        };
+        match (&result, action) {
+            (_, SlackAction::ImportAsset) => self.import_thread_asset(input, streams, tree, result),
+            (
+                CapabilityCallResult::Denied { .. }
+                | CapabilityCallResult::Exited { .. }
+                | CapabilityCallResult::Failed { .. }
+                | CapabilityCallResult::NotFound,
+                _,
+            ) => result,
+            (_, SlackAction::Post) => self.post_message(input, streams, tree),
+            (_, SlackAction::Edit) => self.act_on_message(
+                attachment::MessageAction::Edit {
+                    ts: message_field(input, "ts"),
+                    text: message_field(input, "text"),
+                },
+                streams,
+                tree,
+            ),
+            (_, SlackAction::Delete) => self.act_on_message(
+                attachment::MessageAction::Delete {
+                    ts: message_field(input, "ts"),
+                },
+                streams,
+                tree,
+            ),
+            (_, SlackAction::Permalink) => self.act_on_message(
+                attachment::MessageAction::Permalink {
+                    ts: message_field(input, "ts"),
+                },
+                streams,
+                tree,
+            ),
         }
     }
 
@@ -1462,7 +1575,7 @@ impl BrokerLeg {
             return CapabilityCallResult::NotFound;
         }
         self.work_started();
-        let import = if capability == Self::THREAD_ASSET_IMPORT {
+        let receipt = if SlackAction::of(capability).is_some() {
             match streams.stdout.try_clone() {
                 Ok(stdout) => Some((
                     input.clone(),
@@ -1471,9 +1584,9 @@ impl BrokerLeg {
                         stdout,
                     },
                 )),
-                Err(_) => {
+                Err(error) => {
                     return CapabilityCallResult::Failed {
-                        error: "could not open import output".to_owned(),
+                        error: format!("could not open the command's output ({})", error.kind()),
                         detail: None,
                     };
                 }
@@ -1537,7 +1650,8 @@ impl BrokerLeg {
                 ),
             },
             Some(Ok((Ok(outcome), invocation))) => {
-                let receipt = match import {
+                record_usage(tree, outcome.result.usage);
+                let receipt = match receipt {
                     Some((ref input, output)) => Some((input, output, tree)),
                     None => None,
                 };
@@ -1582,6 +1696,21 @@ impl BrokerLeg {
         dispatcher: &tracing::Dispatch,
     ) -> UpcallExit {
         self.work_started();
+        let started = Instant::now();
+        let meter = tree.usage().child();
+        let exited = |status, stderr: &str| {
+            let total = meter.total();
+            UpcallExit {
+                status,
+                stderr: stderr.to_owned(),
+                usage: ChildUsage {
+                    wall_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    fuel: total.fuel,
+                    peak_memory_bytes: total.peak_memory_bytes,
+                    calls: total.calls,
+                },
+            }
+        };
         let Upcall {
             parent,
             script,
@@ -1597,11 +1726,10 @@ impl BrokerLeg {
                     class: error.kind(),
                     error: &error
                 );
-                return UpcallExit {
-                    status: ExitCode::FAILURE.get(),
-                    stderr: "dekopon-shell: the child script's stdin could not be opened"
-                        .to_owned(),
-                };
+                return exited(
+                    ExitCode::FAILURE.get(),
+                    "dekopon-shell: the child script's stdin could not be opened",
+                );
             }
         };
         let span = tracing::info_span!("gateway.upcall", parent = %parent);
@@ -1623,10 +1751,18 @@ impl BrokerLeg {
         }
         let (finished, outcome) = tokio::sync::oneshot::channel();
         let dispatcher = dispatcher.clone();
-        let tree = tree.clone().with_parent_cancel(self.cancel.clone());
+        let tree = tree
+            .clone()
+            .with_parent_cancel(self.cancel.clone())
+            .with_usage(meter.clone());
         let [permit] = match tree.shell_threads().reserve() {
             Ok(permit) => permit,
-            Err(limit) => return deliver_child(stdout, ScriptOutcome::refused(limit)).await,
+            Err(limit) => {
+                let refused = ScriptOutcome::refused(limit);
+                let exit = exited(refused.exit_code.get(), "");
+                deliver_stdout(stdout, refused.output).await;
+                return exit;
+            }
         };
         let spawned = permit.spawn(scope, UPCALL_THREAD, move || {
             let outcome =
@@ -1651,10 +1787,10 @@ impl BrokerLeg {
                 error: &error,
                 parent = %parent
             );
-            return UpcallExit {
-                status: ExitCode::FAILURE.get(),
-                stderr: "dekopon-shell: the child script's thread could not start".to_owned(),
-            };
+            return exited(
+                ExitCode::FAILURE.get(),
+                "dekopon-shell: the child script's thread could not start",
+            );
         }
         let pumped = async {
             if let Some((source, sink)) = feed {
@@ -1672,12 +1808,11 @@ impl BrokerLeg {
                 class: "panicked",
                 parent = %parent
             );
-            return UpcallExit {
-                status: CHILD_PANICKED,
-                stderr: "dekopon-shell: the child script panicked".to_owned(),
-            };
+            return exited(CHILD_PANICKED, "dekopon-shell: the child script panicked");
         };
-        deliver_child(stdout, outcome).await
+        let exit = exited(outcome.exit_code.get(), "");
+        deliver_stdout(stdout, outcome.output).await;
+        exit
     }
 }
 
@@ -1696,8 +1831,7 @@ fn upcall_scope<'env, T>(
 }
 
 #[cfg(unix)]
-async fn deliver_child(stdout: OwnedFd, outcome: ScriptOutcome) -> UpcallExit {
-    let mut text = outcome.output;
+async fn deliver_stdout(stdout: OwnedFd, mut text: String) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -1708,9 +1842,12 @@ async fn deliver_child(stdout: OwnedFd, outcome: ScriptOutcome) -> UpcallExit {
             "gateway.child.stdout.unread"
         );
     }
-    UpcallExit {
-        status: outcome.exit_code.get(),
-        stderr: String::new(),
+}
+
+#[cfg(unix)]
+fn record_usage(tree: &TreeContext, usage: Option<CallUsage>) {
+    if let Some(usage) = usage {
+        tree.usage().record(usage);
     }
 }
 
@@ -2259,6 +2396,7 @@ mod tests {
                 error: error.map(str::to_owned),
                 detail: None,
                 evidence: Vec::new(),
+                usage: None,
             }
         }
 
@@ -2547,6 +2685,7 @@ mod tests {
                                     capability: CAPABILITY.parse().unwrap(),
                                     input: json!({}),
                                     secret_use: None,
+                                    usage: None,
                                 },
                             },
                         },
@@ -2751,6 +2890,99 @@ mod tests {
             }
         }
 
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_stop_or_a_spent_budget_refuses_every_slack_message_action() {
+            use crate::attachment::{
+                AttachmentLimit, GeneratedAssetStore, GeneratedImage, MessageError, PostError,
+                ReplyAttachments,
+            };
+            use std::{os::fd::OwnedFd, sync::atomic::Ordering};
+            struct NoAssets;
+            impl GeneratedAssetStore for NoAssets {
+                fn register(
+                    &self,
+                    _: OwnedFd,
+                    _: &dekopon_broker_protocol::NewAsset,
+                    _: &str,
+                    _: &str,
+                ) -> Result<u64, dekopon_model::asset::BlobError> {
+                    unreachable!("nothing is attached")
+                }
+                fn remove(&self, _: u64) -> Result<(), dekopon_model::asset::BlobError> {
+                    unreachable!("nothing is removed")
+                }
+                fn send(
+                    &self,
+                    _: u64,
+                ) -> Result<Option<GeneratedImage>, dekopon_model::asset::BlobError>
+                {
+                    unreachable!("nothing is sent")
+                }
+                fn delivery_failed(&self) {}
+            }
+            let acted = Arc::new(AtomicU32::new(0));
+            let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));
+            let slot = Arc::new(
+                ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(NoAssets), "slack".into())
+                    .with_post(Box::new(move |_, _, _| {
+                        posts.fetch_add(1, Ordering::Relaxed);
+                        PostError::Unavailable.into()
+                    }))
+                    .with_messages(Box::new(move |_, _| {
+                        messages.fetch_add(1, Ordering::Relaxed);
+                        Err(MessageError::Unavailable)
+                    })),
+            );
+            let directory = private_broker_directory();
+            let socket = directory.path().join("absent.sock");
+            let (handle, stopped) = CancelSignal::pair();
+            handle.cancel();
+            let limits = dekopon_process::Limits::default();
+            let spent = dekopon_process::Limits {
+                timeout: Duration::ZERO,
+                ..limits
+            };
+            for (signal, limits, reaches) in [
+                (CancelSignal::never(), limits, true),
+                (stopped, limits, false),
+                (CancelSignal::never(), spent, false),
+            ] {
+                let leg = leg_for(&socket)
+                    .with_cancel_signal(signal)
+                    .with_provider_attachments(Arc::clone(&slot));
+                let tree = dekopon_process::TreeContext::new(
+                    limits,
+                    dekopon_process::CallBudget::new(1),
+                    dekopon_test_support::shell_threads(),
+                );
+                for verb in ["post", "edit", "delete", "permalink"] {
+                    let before = acted.load(Ordering::Relaxed);
+                    let answered = leg.receive_outcome(
+                        dekopon_broker_protocol::AssetInvocationOutcome {
+                            result: result(InvocationOutcome::Succeeded, None),
+                            attached: Vec::new(),
+                            removed: Vec::new(),
+                            sent: Vec::new(),
+                            descriptors: Vec::new(),
+                        },
+                        &format!("chat.slack.message.{verb}"),
+                        "invoke-stub",
+                        Some((&json!({"ts": "1", "text": "hi"}), streams().0, &tree)),
+                    );
+                    assert!(
+                        matches!(&answered, CapabilityCallResult::Exited { stderr, .. }
+                            if stderr.contains("stopped") != reaches),
+                        "{verb}: {answered:?}"
+                    );
+                    assert_eq!(
+                        acted.load(Ordering::Relaxed) - before,
+                        u32::from(reaches),
+                        "{verb}"
+                    );
+                }
+            }
+        }
+
         async fn invoke_with_stdout(
             leg: BrokerLeg,
             capability: &'static str,
@@ -2798,10 +3030,10 @@ mod tests {
             };
 
             use dekopon_broker_protocol::{
-                BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-                Conversation, ConversationKind, DescriptorStream, FrameLimits, InvocationOutcome,
-                ProtocolVersion, RequestEnvelope, ResponseEnvelope, TraceParent, Trigger,
-                UpcallStdin,
+                BrokerClient, BrokerRequest, BrokerResponse, CallUsage, ChatScopeClaim,
+                ChatTransportKind, ChildUsage, Conversation, ConversationKind, DescriptorStream,
+                FrameLimits, InvocationOutcome, InvocationResult, ProtocolVersion, RequestEnvelope,
+                ResponseEnvelope, TraceParent, Trigger, UpcallStdin,
             };
             use dekopon_process::CancelSignal;
             use dekopon_process::ExitCode;
@@ -2887,7 +3119,15 @@ mod tests {
                     UnixStream::from_std(read).expect("child stdout")
                 }
 
-                async fn child_exit(&mut self, mut stdout: UnixStream) -> (String, u8) {
+                async fn child_exit(&mut self, stdout: UnixStream) -> (String, u8) {
+                    let (text, status, _) = self.child_exit_usage(stdout).await;
+                    (text, status)
+                }
+
+                async fn child_exit_usage(
+                    &mut self,
+                    mut stdout: UnixStream,
+                ) -> (String, u8, ChildUsage) {
                     let mut text = String::new();
                     stdout
                         .read_to_string(&mut text)
@@ -2898,10 +3138,10 @@ mod tests {
                         .read_frame::<RequestEnvelope>(FrameLimits::default())
                         .await
                         .expect("the gateway answers the upcall");
-                    let BrokerRequest::UpcallResult { status, .. } = request.request else {
+                    let BrokerRequest::UpcallResult { status, usage, .. } = request.request else {
                         panic!("expected an upcall result");
                     };
-                    (text, status)
+                    (text, status, usage)
                 }
 
                 async fn answer(self, outcome: InvocationOutcome, stdout: &str) {
@@ -2911,10 +3151,30 @@ mod tests {
                 }
 
                 async fn answer_capability(
-                    mut self,
+                    self,
                     capability: &str,
                     input: serde_json::Value,
                     outcome: InvocationOutcome,
+                    stdout: &str,
+                ) {
+                    self.answer_result(capability, input, result(outcome, None), stdout)
+                        .await;
+                }
+
+                async fn answer_costing(self, outcome: InvocationOutcome, usage: CallUsage) {
+                    let input = json!({"uri": self.uri});
+                    let result = InvocationResult {
+                        usage: Some(usage),
+                        ..result(outcome, None)
+                    };
+                    self.answer_result(CAPABILITY, input, result, "").await;
+                }
+
+                async fn answer_result(
+                    mut self,
+                    capability: &str,
+                    input: serde_json::Value,
+                    result: InvocationResult,
                     stdout: &str,
                 ) {
                     let mut out = std::os::unix::net::UnixStream::from(
@@ -2934,7 +3194,7 @@ mod tests {
                                             capability: capability.parse().unwrap(),
                                             input,
                                             secret_use: None,
-                                            result: result(outcome, None),
+                                            result,
                                             attached: Vec::new(),
                                             removed: Vec::new(),
                                             sent: Vec::new(),
@@ -2943,7 +3203,7 @@ mod tests {
                                 }
                             } else {
                                 ResponseEnvelope::invocation(
-                                    result(outcome, None),
+                                    result,
                                     Vec::new(),
                                     Vec::new(),
                                     Vec::new(),
@@ -3124,6 +3384,143 @@ mod tests {
                 assert_eq!(invoke_in(leg).await, CapabilityCallResult::Succeeded);
                 broker.await.unwrap();
                 assert_eq!(import.0.load(Ordering::Relaxed), 1);
+            }
+
+            const fn cost(fuel: u64, peak_memory_bytes: u64) -> CallUsage {
+                CallUsage {
+                    fuel,
+                    peak_memory_bytes,
+                }
+            }
+
+            fn plugins(usage: ChildUsage) -> (u32, u64, u64) {
+                (usage.calls, usage.fuel, usage.peak_memory_bytes)
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn each_child_reports_its_own_descendants_and_no_sibling_or_caller() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = tokio::spawn(async move {
+                    let mut parent = accept(&listener).await;
+                    let stdout = parent
+                        .upcall("probe --uri http://nest/; probe --uri http://b/", None)
+                        .await;
+                    let mut nest = accept(&listener).await;
+                    let inner = nest.upcall("probe --uri http://c/", None).await;
+                    accept(&listener)
+                        .await
+                        .answer_costing(InvocationOutcome::Succeeded, cost(7, 90))
+                        .await;
+                    let (_, _, grandchild) = nest.child_exit_usage(inner).await;
+                    nest.answer_costing(InvocationOutcome::Succeeded, cost(100, 20))
+                        .await;
+                    accept(&listener)
+                        .await
+                        .answer_costing(InvocationOutcome::Failed, cost(1_000, 30))
+                        .await;
+                    let (_, status, first) = parent.child_exit_usage(stdout).await;
+                    assert_ne!(status, 0, "the last call failed");
+
+                    let stdout = parent.upcall("sleep 0.05; printf x", None).await;
+                    let (_, _, second) = parent.child_exit_usage(stdout).await;
+                    parent
+                        .answer_costing(InvocationOutcome::Succeeded, cost(1 << 40, 1 << 40))
+                        .await;
+                    (grandchild, first, second)
+                });
+                let calls = CallBudget::new(64);
+                let shared = tree(&calls);
+                let turn = shared.usage().clone();
+                let outcome = tokio::task::spawn_blocking(move || call(&leg, &shared))
+                    .await
+                    .expect("blocking dispatch completes");
+                assert_eq!(outcome, CapabilityCallResult::Succeeded);
+                let (grandchild, first, second) = broker.await.expect("fake broker");
+                assert_eq!(plugins(grandchild), (1, 7, 90));
+                assert_eq!(plugins(first), (3, 1_107, 90));
+                assert_eq!(plugins(second), (0, 0, 0));
+                assert!(first.wall_micros >= grandchild.wall_micros);
+                assert!(second.wall_micros >= 50_000, "{second:?}");
+                assert_eq!(
+                    turn.total().calls,
+                    4,
+                    "the turn's own meter sees every call"
+                );
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_held_call_counts_once_settled_or_abandoned() {
+                use dekopon_broker_protocol::RunOutcome;
+                use dekopon_shell::{RunCall, Settle};
+
+                for settles in [true, false] {
+                    let directory = private_broker_directory();
+                    let (listener, socket) = listen(directory.path());
+                    let leg = probe_leg(&socket, None);
+                    let broker = tokio::spawn(async move {
+                        let mut call = accept(&listener).await;
+                        let held = ResponseEnvelope {
+                            api_version: ProtocolVersion::V1Alpha2,
+                            response: BrokerResponse::Ran {
+                                outcome: RunOutcome::Held {
+                                    capability: CAPABILITY.parse().unwrap(),
+                                    input: json!({}),
+                                    secret_use: None,
+                                    usage: Some(cost(11, 22)),
+                                },
+                            },
+                        };
+                        call.stream
+                            .write_frame(&held, &[], FrameLimits::default())
+                            .await
+                            .expect("fake broker holds the write");
+                        if settles {
+                            call.stream
+                                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                                .await
+                                .expect("the gateway settles");
+                            call.answer_costing(InvocationOutcome::Succeeded, cost(11, 22))
+                                .await;
+                        } else {
+                            assert!(call.hung_up().await);
+                        }
+                    });
+                    let shared = tree(&CallBudget::new(64));
+                    let turn = shared.usage().clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (stdout, _reader) =
+                            std::os::unix::net::UnixStream::pair().expect("stdout");
+                        let (_, held) = leg.run_holding_commit(
+                            RunCall {
+                                word: "probe".into(),
+                                argv: vec![],
+                            },
+                            dekopon_shell::Streams {
+                                stdin: None,
+                                stdout: OwnedFd::from(stdout),
+                            },
+                            &shared,
+                        );
+                        let held = held.expect("a provisional result");
+                        if settles {
+                            assert_eq!(
+                                held.settle(Settle::Commit),
+                                CapabilityCallResult::Succeeded
+                            );
+                        }
+                    })
+                    .await
+                    .expect("blocking dispatch completes");
+                    broker.await.expect("fake broker");
+                    let total = turn.total();
+                    assert_eq!(
+                        (total.calls, total.fuel, total.peak_memory_bytes),
+                        (1, 11, 22),
+                        "settles: {settles}"
+                    );
+                }
             }
 
             #[tokio::test(flavor = "multi_thread")]

@@ -20,7 +20,7 @@ use std::{
 pub use dekopon_capability::{
     ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult,
 };
-pub use dekopon_core::ProviderFailureDetail;
+pub use dekopon_core::{CallUsage, ProviderFailureDetail};
 
 mod conversation;
 #[cfg(unix)]
@@ -867,6 +867,7 @@ impl RequestEnvelope {
             request: BrokerRequest::UpcallResult {
                 status: exit.status,
                 stderr: exit.stderr,
+                usage: exit.usage,
             },
         }
     }
@@ -952,6 +953,7 @@ pub enum BrokerRequest {
     UpcallResult {
         status: u8,
         stderr: String,
+        usage: ChildUsage,
     },
     Settle {
         write: HeldWrite,
@@ -1066,6 +1068,7 @@ pub struct HeldRun {
     pub capability: CapabilityId,
     pub input: Value,
     pub secret_use: Option<SecretUseProposal>,
+    pub usage: Option<CallUsage>,
     stream: DescriptorStream,
     limits: FrameLimits,
 }
@@ -1195,6 +1198,8 @@ pub enum RunOutcome {
         input: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_use: Option<SecretUseProposal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<CallUsage>,
     },
 }
 
@@ -1294,6 +1299,16 @@ pub struct Upcall {
 pub struct UpcallExit {
     pub status: u8,
     pub stderr: String,
+    pub usage: ChildUsage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildUsage {
+    pub wall_micros: u64,
+    pub fuel: u64,
+    pub peak_memory_bytes: u64,
+    pub calls: u32,
 }
 
 #[cfg(unix)]
@@ -2223,11 +2238,13 @@ impl BrokerClient {
                         capability,
                         input,
                         secret_use,
+                        usage,
                     },
             } if hold_commit => Ok(RunReply::Held(HeldRun {
                 capability,
                 input,
                 secret_use,
+                usage,
                 stream,
                 limits: self.limits,
             })),

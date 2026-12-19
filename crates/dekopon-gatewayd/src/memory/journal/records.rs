@@ -120,7 +120,7 @@ impl NamedTool {
             Self::InspectAgentConfig => "inspect_agent_config",
             Self::SuggestImprovement => "suggest_improvement",
             Self::Wake => "wake",
-            Self::Rejected => "rejected",
+            Self::Rejected => "other",
         }
     }
 }

@@ -902,7 +902,10 @@ mod tests {
         text::Text,
     };
 
-    use super::{FileSlices, file_slices};
+    use dekopon_agent::memory::{Call, Exchange, Item, Kept, Outcome, Tool, ToolResult};
+
+    use super::{FileSlices, file_slices, tool_lines};
+    use crate::memory::journal::records::tests::{fixture, journal};
 
     fn file(len: u64) -> Arc<std::fs::File> {
         let mut file = tempfile::tempfile().unwrap();
@@ -916,6 +919,31 @@ mod tests {
             model: ModelKey::new(Backend::OpenRouter, "alias"),
             value,
         }
+    }
+
+    #[test]
+    fn a_shortened_record_never_calls_a_tool_that_ran_rejected() {
+        let (_dir, journal) = journal();
+        let mut record = fixture();
+        record.original.push(Item::Exchange(Exchange {
+            call: Call {
+                id: "call".into(),
+                tool: Tool::Rejected(Kept::new("listen_to_chat_asset", 1024)),
+                arguments: Kept::new("{\"id\":1}", 1024),
+            },
+            result: ToolResult {
+                outcome: Outcome::Exit(0),
+                text: Kept::new("a wren", 1024),
+            },
+        }));
+        journal
+            .append_record("reviewer/record", &record, Vec::new())
+            .unwrap();
+        let snapshot = journal
+            .record_snapshot("reviewer/record", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tool_lines(&snapshot.records[0]), "\n[tool: other, exit 0]");
     }
 
     #[test]

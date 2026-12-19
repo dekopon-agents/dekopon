@@ -85,6 +85,15 @@ impl SlackReplier {
                 .insert(format!("{channel}:{ts}"), answer);
         }
     }
+
+    pub(super) fn reword_answer(&self, channel: &str, ts: &str, text: &str) {
+        let key = format!("{channel}:{ts}");
+        let mut answers = self.answers.lock();
+        if let Some(answer) = answers.take(&key) {
+            let text = Arc::from(text);
+            answers.insert(key, Answer { text, ..answer });
+        }
+    }
 }
 
 pub(super) fn receipt_key(team: &str, payload: &Value) -> Option<String> {
@@ -146,11 +155,7 @@ impl<'a> Reaction<'a> {
 
 impl SlackTransport {
     pub(super) async fn human_reactor(&self, user: &str) -> bool {
-        let reactor = match self
-            .replier
-            .reaction_lookup("users.info", &[("user", user)])
-            .await
-        {
+        let reactor = match self.replier.lookup("users.info", &[("user", user)]).await {
             Ok(body) => body,
             Err(error) => {
                 tracing::debug!(event = "gateway_slack_reaction_ignored", cause = "user-unresolved", %error, "gateway.slack.reaction.ignored");

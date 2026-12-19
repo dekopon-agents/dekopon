@@ -158,6 +158,10 @@ impl MemoryLimiter {
         self.report.remaining_fuel = remaining;
     }
 
+    pub(super) fn peak_bytes(&self) -> u64 {
+        u64::try_from(self.charge.peak).unwrap_or(u64::MAX)
+    }
+
     pub(super) fn finish(&mut self, outcome: &'static str) {
         self.report.outcome = Some(outcome);
     }

@@ -14,7 +14,7 @@ use dekopon_agent::{
         SessionConfigView, SkillView, WakeReasonView, WebhookSource,
     },
     prompt::{
-        CancellationProbe, ConversationTurn, Handoff, History, MemoryFact, MemoryNotice,
+        CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact, MemoryNotice,
         OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress, Seal,
         SessionInputs, Steer, SteerSource, ThreadReader, ThreadRoot, run_prompt_session,
     },
@@ -82,6 +82,7 @@ pub(crate) use failover::Failover;
 mod learned;
 mod participants;
 mod slack_history;
+mod slack_messages;
 pub(crate) mod thread_assets;
 
 pub(crate) const DEFAULT_STRANGER_REPLY: &str =
@@ -3355,6 +3356,10 @@ async fn session_turn(
             .fold(asset::AudioFormats::ALL, |heard, model| {
                 heard.intersection(model.audio_formats())
             }),
+        listener: route
+            .listen_model
+            .as_ref()
+            .map_or(asset::AudioFormats::NONE, |model| model.audio_formats()),
     };
     let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
         ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
@@ -3567,12 +3572,12 @@ async fn session_turn(
         instructions.push_str("\n\n");
         instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
     }
-    let can_post = !is_digest
+    let slack_turn = !is_digest
         && driver.slack().is_some()
-        && matches!(message.reply, ReplyTarget::Slack { .. })
-        && leg.is_granted(BrokerLeg::POST);
-    if can_post && leg.has_command_word("chat-progress") {
-        instructions.push_str("\n\nUse `chat-progress --post 'text'` to send a separate message now to this Slack conversation. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
+        && matches!(message.reply, ReplyTarget::Slack { .. });
+    let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
+    if can_post && leg.has_command_word("chat") {
+        instructions.push_str("\n\nUse `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
     }
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
@@ -3602,6 +3607,16 @@ async fn session_turn(
         message.transport.to_string(),
     )
     .with_preflight(driver.attachment_preflight());
+    let attachments = if slack_turn {
+        slack_messages::offer(
+            attachments,
+            driver,
+            message.reply.clone(),
+            cancellation.signal(),
+        )
+    } else {
+        attachments
+    };
     let attachments = Arc::new(if can_post {
         progress.with_posts(
             attachments,
@@ -3882,6 +3897,13 @@ async fn session_turn(
     let model_runtime = tokio::runtime::Handle::current();
     let threads = runner.shell_threads.clone();
     let model_cancel = cancellation.model_watch();
+    let listen_model = route.listen_model.clone();
+    let listen_options = CompletionOptions::default().with_session(
+        route.agent.clone(),
+        session_conversation(&message.conversation),
+    );
+    // Steering interrupts the model watch; like a script, a listening call ends only on a stop.
+    let listen_cancel = cancellation.signal().watch();
     let adapter = Arc::clone(&sink);
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
     let runner_asset_counts = runner
@@ -4194,6 +4216,27 @@ async fn session_turn(
             });
             if let Some(tools) = memory_tools.as_ref() {
                 inputs = inputs.with_memory_tools(tools);
+            }
+            let listener = listen_model.as_ref().and_then(|config| {
+                models
+                    .client_bound(config, model_runtime.clone(), listen_cancel)
+                    .map(|model| {
+                        ChatProviderGovernor::wrap(model, &metering, &agent_id, config, None)
+                    })
+                    .inspect_err(|error| {
+                        dekopon_core::error_event!(
+                            event: "gateway_listen_model_bind_failed",
+                            class: error.category(),
+                            error: error
+                        );
+                    })
+                    .ok()
+            });
+            if let Some(model) = listener.as_deref() {
+                inputs = inputs.with_listener(Listener {
+                    model,
+                    options: &listen_options,
+                });
             }
             if let Some(cap) = capture_cap {
                 inputs = inputs.with_capture_cap(cap);
@@ -4659,6 +4702,7 @@ async fn session_turn(
                     | PromptError::InvalidMemory(_)
                     | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
+                    | PromptError::InvalidListenRequest { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }

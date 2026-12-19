@@ -4,6 +4,8 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, error::Category, json};
 use std::{collections::BTreeMap, fmt};
 
+mod github;
+
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const OPAQUE: &str = "opaque";
 
@@ -48,6 +50,20 @@ impl OpaqueBody {
 
 impl HttpRequestFacts {
     pub(super) fn context(self) -> Result<(Context, Option<OpaqueBody>), super::RequestError> {
+        let body = match self.body {
+            RequestBody::Buffered(body) if body.is_empty() => None,
+            RequestBody::Buffered(body) => Some(json_record(&body, self.content_type.as_deref())),
+            RequestBody::Streamed => Some(Err(OpaqueBody::Streamed)),
+        };
+        let github = github::GithubTarget::named_by(
+            &self.method,
+            &self.host,
+            &self.path,
+            match &body {
+                Some(Ok((value, _))) => Some(value),
+                Some(Err(_)) | None => None,
+            },
+        );
         let mut url = vec![
             (
                 "host".to_owned(),
@@ -71,6 +87,9 @@ impl HttpRequestFacts {
             ),
             ("url".to_owned(), record(url)?),
         ];
+        if let Some(github) = github {
+            request.push(("github".to_owned(), record(github.into_fields())?));
+        }
         let mut headers = BTreeMap::new();
         let mut valid = true;
         for (name, value) in self.headers {
@@ -85,14 +104,9 @@ impl HttpRequestFacts {
         if valid {
             request.push(("headers".to_owned(), record(headers)?));
         }
-        let body = match self.body {
-            RequestBody::Buffered(body) if body.is_empty() => None,
-            RequestBody::Buffered(body) => Some(json_record(&body, self.content_type.as_deref())),
-            RequestBody::Streamed => Some(Err(OpaqueBody::Streamed)),
-        };
         let opaque = match body {
             None => None,
-            Some(Ok(body)) => {
+            Some(Ok((_, body))) => {
                 request.push(("body".to_owned(), body));
                 None
             }
@@ -116,7 +130,10 @@ impl HttpRequestFacts {
     }
 }
 
-fn json_record(body: &[u8], media: Option<&str>) -> Result<RestrictedExpression, OpaqueBody> {
+fn json_record(
+    body: &[u8],
+    media: Option<&str>,
+) -> Result<(Value, RestrictedExpression), OpaqueBody> {
     if !media
         .and_then(|media| media.split(';').next())
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
@@ -139,7 +156,7 @@ fn json_record(body: &[u8], media: Option<&str>) -> Result<RestrictedExpression,
     Context::from_json_value(json!({ "body": value }), None)
         .ok()
         .and_then(|context| context.into_iter().next())
-        .map(|(_, body)| body)
+        .map(|(_, body)| (value, body))
         .ok_or(OpaqueBody::Unrepresentable)
 }
 

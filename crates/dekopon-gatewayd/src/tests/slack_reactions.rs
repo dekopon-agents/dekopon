@@ -35,7 +35,7 @@ fn slack_api(socket: &SocketMock) -> HttpMock {
             "/api/chat.update" if request["text"] == "failed" => {
                 json!({"ok":false,"error":"cant_update_message"})
             }
-            "/api/chat.update" => json!({"ok":true}),
+            "/api/chat.update" | "/api/chat.delete" => json!({"ok":true}),
             "/api/users.info?user=umissing" => json!({"ok":false,"error":"user_not_found"}),
             _ => standard(path, body),
         }
@@ -239,6 +239,42 @@ async fn only_finalized_answers_take_fire_and_thumbs_up_defaults_off() {
         ratings[0].field("turn.trace_id"),
         Some(trace.to_string().as_str())
     );
+}
+
+#[tokio::test]
+async fn a_thumbs_up_on_a_deleted_answer_starts_no_turn() {
+    let directory = temporary();
+    let routes = enabled_routes(directory.path()).await;
+    let socket = spawn_socket_mock(vec![
+        reaction("thumbsup", EARLY, REACTOR),
+        reaction("thumbsup", LATE, REACTOR),
+    ]);
+    let http = slack_api(&socket);
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let mut transport = slack(&http.base).with_generation(generation);
+    transport.connect().await.unwrap();
+    let original = owned_slack_message("request", false);
+    let driver = transport.driver();
+    for text in ["taken back", "kept"] {
+        let mut reply = OutboundReply::text(text);
+        reply.slack_turn = Some(Arc::new(AnswerTurn::new(
+            &original,
+            &routes.routes()[0].agent,
+            dekopon_core::TraceId::new([3; 16]).unwrap(),
+        )));
+        driver.reply(&original.reply, reply).await.unwrap();
+    }
+    driver
+        .slack()
+        .unwrap()
+        .act_on_message(
+            &original.reply,
+            dekopon_agent::attachment::MessageAction::Delete { ts: EARLY },
+        )
+        .await
+        .unwrap();
+    let wake = next_message(&mut transport).await;
+    assert!(wake.text.contains("kept"), "{}", wake.text);
 }
 
 #[tokio::test]

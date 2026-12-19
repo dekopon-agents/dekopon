@@ -3,6 +3,7 @@ use std::{
     io::Read,
     os::unix::net::UnixStream,
     sync::{
+        Arc,
         atomic::{self, AtomicBool},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
@@ -90,7 +91,7 @@ enum Source {
 pub struct PipeReader<C = ()> {
     source: Source,
     pending: VecDeque<u8>,
-    ended: bool,
+    ended: Arc<AtomicBool>,
     context: C,
     observe: fn(usize, &C),
 }
@@ -111,7 +112,7 @@ impl<C> PipeReader<C> {
         Ok(Self {
             source: Source::Socket(socket),
             pending: VecDeque::new(),
-            ended: false,
+            ended: Arc::default(),
             context,
             observe,
         })
@@ -121,10 +122,14 @@ impl<C> PipeReader<C> {
         Self {
             source: Source::Fixed,
             pending: bytes.into(),
-            ended: true,
+            ended: Arc::new(AtomicBool::new(true)),
             context,
             observe,
         }
+    }
+
+    pub fn ended(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ended)
     }
 
     pub fn read(&mut self, budget: &TreeContext) -> Result<ReadOutcome, LimitExceeded> {
@@ -165,7 +170,7 @@ impl<C> PipeReader<C> {
         stopped: &AtomicBool,
     ) -> Result<ReadOutcome, LimitExceeded> {
         loop {
-            if self.ended {
+            if self.ended.load(atomic::Ordering::Relaxed) {
                 return Ok(ReadOutcome::End);
             }
             if stopped.load(atomic::Ordering::Relaxed) {
@@ -182,7 +187,7 @@ impl<C> PipeReader<C> {
                         Ok(bytes) => bytes,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => {
-                            self.ended = true;
+                            self.ended.store(true, atomic::Ordering::Relaxed);
                             continue;
                         }
                     }
@@ -191,7 +196,7 @@ impl<C> PipeReader<C> {
                     let mut bytes = vec![0; CHUNK_BYTES];
                     match socket.read(&mut bytes) {
                         Ok(0) => {
-                            self.ended = true;
+                            self.ended.store(true, atomic::Ordering::Relaxed);
                             continue;
                         }
                         Ok(count) => {
@@ -209,7 +214,7 @@ impl<C> PipeReader<C> {
                             continue;
                         }
                         Err(_) => {
-                            self.ended = true;
+                            self.ended.store(true, atomic::Ordering::Relaxed);
                             continue;
                         }
                     }
@@ -262,7 +267,7 @@ pub fn pipe<R, W>(
         PipeReader {
             source: Source::Channel(receiver),
             pending: VecDeque::new(),
-            ended: false,
+            ended: Arc::default(),
             context: reader_context,
             observe: read,
         },
@@ -271,7 +276,7 @@ pub fn pipe<R, W>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::{CallBudget, Limits};

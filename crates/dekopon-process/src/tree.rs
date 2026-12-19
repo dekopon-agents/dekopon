@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{CancelSignal, LimitExceeded, Limits, ShellThreads};
+use crate::{CancelSignal, LimitExceeded, Limits, ShellThreads, UsageMeter};
 use tokio::time::Sleep;
 
 #[derive(Clone, Debug)]
@@ -62,6 +62,7 @@ pub struct TreeContext {
     retained: Arc<AtomicU64>,
     limits: Limits,
     threads: ShellThreads,
+    usage: UsageMeter,
 }
 
 #[derive(Debug)]
@@ -115,7 +116,18 @@ impl TreeContext {
             retained: Arc::new(AtomicU64::new(0)),
             limits,
             threads,
+            usage: UsageMeter::default(),
         }
+    }
+
+    pub fn with_usage(mut self, usage: UsageMeter) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    #[must_use]
+    pub const fn usage(&self) -> &UsageMeter {
+        &self.usage
     }
 
     pub fn with_cancel(mut self, cancel: Vec<CancelSignal>) -> Self {

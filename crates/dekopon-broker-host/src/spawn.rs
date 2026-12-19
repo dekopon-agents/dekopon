@@ -1,13 +1,16 @@
 use std::os::fd::{AsFd as _, OwnedFd};
 
-use dekopon_broker_protocol::{LeftWork, UpcallStdin, UpcallStreams};
+use dekopon_broker_protocol::{LeftWork, UpcallExit, UpcallStdin, UpcallStreams};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::Resource;
 
 use crate::stdio::{ReaderResource, StdioTrap};
-use crate::{StoreState, bindings::dekopon::spawn::run as wit};
+use crate::{
+    StoreState,
+    bindings::dekopon::{spawn0_1_0::run as v0_1, spawn0_2_0::run as wit},
+};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -38,12 +41,6 @@ pub struct ScriptRequest {
     pub stdin: UpcallStdin,
     pub streams: UpcallStreams,
     pub reply: oneshot::Sender<UpcallExit>,
-}
-
-#[derive(Debug)]
-pub struct UpcallExit {
-    pub status: u8,
-    pub stderr: String,
 }
 
 pub struct StatusResource;
@@ -239,8 +236,11 @@ impl wit::Host for StoreState {
     }
 }
 
-impl wit::HostStatus for StoreState {
-    async fn wait(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<wit::Exit> {
+impl StoreState {
+    async fn child_exit(
+        &mut self,
+        status: Resource<StatusResource>,
+    ) -> wasmtime::Result<UpcallExit> {
         self.table.delete(status)?;
         self.stdio.release();
         let mut child = self
@@ -257,18 +257,69 @@ impl wit::HostStatus for StoreState {
         }
         let exit = (&mut child.exit).await;
         drop(parked);
-        let exit = exit.map_err(|_closed| SpawnTrap::ConversationClosed)?;
-        Ok(wit::Exit {
-            status: exit.status,
-            stderr: exit.stderr,
-        })
+        Ok(exit.map_err(|_closed| SpawnTrap::ConversationClosed)?)
     }
 
-    async fn drop(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<()> {
+    fn abandon_child(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<()> {
         self.table.delete(status)?;
         self.stdio.release();
         self.spawn.child = None;
         Ok(())
+    }
+}
+
+impl wit::HostStatus for StoreState {
+    async fn wait(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<wit::Exit> {
+        let UpcallExit {
+            status,
+            stderr,
+            usage,
+        } = self.child_exit(status).await?;
+        Ok(wit::Exit {
+            status,
+            stderr,
+            wall_micros: usage.wall_micros,
+            fuel: usage.fuel,
+            peak_memory_bytes: usage.peak_memory_bytes,
+            calls: usage.calls,
+        })
+    }
+
+    async fn drop(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<()> {
+        self.abandon_child(status)
+    }
+}
+
+impl v0_1::Host for StoreState {
+    async fn run(
+        &mut self,
+        script: String,
+        stdin: v0_1::Stdin,
+    ) -> wasmtime::Result<Result<v0_1::Child, v0_1::SpawnError>> {
+        let stdin = match stdin {
+            v0_1::Stdin::None => wit::Stdin::None,
+            v0_1::Stdin::Inherit => wit::Stdin::Inherit,
+            v0_1::Stdin::Reader(reader) => wit::Stdin::Reader(reader),
+        };
+        Ok(match wit::Host::run(self, script, stdin).await? {
+            Ok(wit::Child { stdout, status }) => Ok(v0_1::Child { stdout, status }),
+            Err(wit::SpawnError::Busy) => Err(v0_1::SpawnError::Busy),
+        })
+    }
+}
+
+impl v0_1::HostStatus for StoreState {
+    async fn wait(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<v0_1::Exit> {
+        let UpcallExit {
+            status,
+            stderr,
+            usage: _,
+        } = self.child_exit(status).await?;
+        Ok(v0_1::Exit { status, stderr })
+    }
+
+    async fn drop(&mut self, status: Resource<StatusResource>) -> wasmtime::Result<()> {
+        self.abandon_child(status)
     }
 }
 

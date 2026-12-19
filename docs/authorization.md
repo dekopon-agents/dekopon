@@ -140,24 +140,27 @@ but anyone allowed to run `builder`'s VM commands can spend it.
 A capability decision says nothing about what the provider will send, so every HTTP request passes,
 in order, the constraint set's method, host, count and byte limits; a second Cedar decision on the
 same principal, action and context plus `context.request`; and then credential injection
-(`crates/dekopon-http-host/src/lib.rs`). `context.request` holds the method, host, path, query and
-the provider's headers, plus the parsed body when it's a small buffered JSON object
-(`crates/dekopon-policy/src/request.rs`). Each request decision is its own audit record.
+(`crates/dekopon-http-host/src/lib.rs`).
 
-Only a `forbid` whose first condition is `when { context has request }` may read `context.request`;
-any other policy that reads it refuses to load. The request layer can therefore only narrow what the
-capability decision allowed. A body Cedar can't read, because it's streamed, not JSON, too large or
-not representable, enters as an opaque string, so a forbid that tests a body field errors and
-denies. Write body fences as allowlists with `unless`: a JSON `null` member is dropped and `==`
-across types is false, so a `when … !=` fence lets both through.
+Only a `forbid` whose first condition is `when { context has request }` may read `context.request`
+(`crates/dekopon-policy/src/request.rs`), so this layer only narrows what the capability decision
+allowed. A body Cedar can't read enters as an opaque string, so a forbid that tests a body field
+errors and denies. Write body fences as allowlists with `unless`: a JSON `null` member is dropped and
+`==` across types is false, so a `when … !=` fence lets both through.
+
+For `github.com` and `api.github.com`, `context.request.github.owner` and `.repo` are lowercase names
+supplied in the request; `context.github` is the incoming webhook. `context.request.github` is absent
+when the request names no valid owner, as in `/repositories/<id>`. GraphQL names come from
+`variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
+effect, so deny `/graphql` where the owner must hold.
 
 The check sees what the provider sends, not what the API does with it. The token's own scope
 upstream stays the final boundary.
 
 ## Example
 
-Alice may drive `reviewer`, which reads pull requests and comments on them, and its comments land
-only in `dekopon-agents` repositories:
+Alice may drive `reviewer`, which reads pull requests and comments on them, and its comment
+requests must name `dekopon-agents` as owner:
 
 ```cedar
 @id("alice-may-prompt-reviewer")
@@ -176,9 +179,7 @@ when { context.via == "dekopon-gatewayd" && context.agent == "reviewer" };
 @id("comments-stay-in-dekopon-agents")
 forbid(principal, action == Dekopon::Action::"gh.pull-request.comment", resource)
 when { context has request }
-unless { context.request.url.path like "/repos/dekopon-agents/*" };
+unless { context.request has github && context.request.github.owner == "dekopon-agents" };
 ```
 
-Nothing here can widen the hosts and methods the comment's constraint set allows; the third
-statement only narrows each request. A direct peer, another gateway or another agent matches neither
-permit.
+A direct peer, another gateway or another agent matches neither permit.

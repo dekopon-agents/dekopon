@@ -594,7 +594,10 @@ fn lazy_begin_and_refusals_preserve_the_groups_input() {
         "printf 'hi\\n' | { awk '{getline}' 2>/dev/null; status=$?; cat; echo $status; }",
         "hi\n2\n",
     );
-    stdout("awk --help", "awk: -F SEP -v NAME=VALUE\n");
+    stdout(
+        "awk --help",
+        "awk: -F SEP -v NAME=VALUE\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\n",
+    );
 }
 
 #[test]
