@@ -16,14 +16,22 @@ principals:
   alice:
     subjects: [drn:slack:user:t0123abc:u0123abc]
 
+agents:
+  # vm/runner is the broker's own login to vm-runner. The egress push rides on it.
+  builder:
+    credentials:
+      vm:
+        default: ["drn:secret:vm/runner"]
+        egress: ["drn:secret:anthropic/claude"]
+  reviewer:
+    credentials:
+      vm: ["drn:secret:vm/runner"]
+
 capabilities:
   vm:
-    # The broker's own login to vm-runner. The egress push rides on it.
-    defaultSecretUse: { drn: "drn:secret:vm/runner", sink: httpBearer }
     capabilities:
       vm.exec:
-        # Without `agents`, every agent's VMs get the login.
-        egressProfile: { drn: "drn:secret:anthropic/claude", agents: [builder] }
+        egressProfile: { drn: "drn:secret:anthropic/claude" }
         constraints:
           timeoutMs: 30000
           http:

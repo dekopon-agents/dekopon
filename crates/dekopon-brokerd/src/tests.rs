@@ -1588,7 +1588,6 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         capability,
         ConstraintSet {
             egress_profile: None,
-            default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "cli-probe".parse().expect("valid provider fixture"),
             effect: EffectKind::ReadOnly,
@@ -3914,6 +3913,8 @@ async fn check_distinguishes_an_unreadable_secret_map_from_an_unset_key() {
 async fn check_and_boot_have_equal_digests_for_private_map_names_absent_from_policy() {
     let fixture = ResidentFixture::boot_with(|root, document| {
         document["secretMapPath"] = json!("bindings.yaml");
+        document["agents"]["chat-agent"]["credentials"]["cli-probe"] =
+            json!(["drn:secret:api/token"]);
         document["capabilities"]["cli-probe"]["constraints"]["http"] = json!({
             "allowedHosts": ["api.example.test"], "allowedMethods": ["GET"],
             "maxRequests": 1, "maxRequestBytes": 1024, "maxResponseBytes": 1024
@@ -3998,6 +3999,9 @@ async fn materialized_check_reports_each_failed_secret_without_exposing_material
         }),
     );
     fixture.document["secretMapPath"] = json!(map);
+    fixture.document["agents"]["chat-agent"]["credentials"]["cli-probe"] = json!({
+        "pick": ["drn:secret:api/missing", "drn:secret:api/projected", "drn:secret:github/app"]
+    });
     write_config(&fixture.path, &fixture.document);
 
     let flagless = super::check(&fixture.path, None, None).await;
@@ -4030,7 +4034,7 @@ async fn materialized_check_reports_each_failed_secret_without_exposing_material
 }
 
 #[tokio::test]
-async fn check_reads_binding_shapes_and_refuses_a_swap_target_without_one_binding() {
+async fn check_refuses_a_malformed_secret_map_and_passes_one_that_binds_the_listed_default() {
     use super::{BrokerdError, Mode};
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -4073,30 +4077,12 @@ async fn check_reads_binding_shapes_and_refuses_a_swap_target_without_one_bindin
         .as_bytes(),
     );
     document["secretMapPath"] = json!("valid-secrets.yaml");
-    document["capabilities"]["cli-probe"]["defaultSecretUse"] =
-        json!({"drn": "drn:secret:present", "sink": "httpBearer"});
     document["capabilities"]["cli-probe"]["constraints"]["http"] = json!({
         "allowedHosts": ["api.example.com"], "allowedMethods": ["GET"],
         "maxRequests": 1, "maxRequestBytes": 1024, "maxResponseBytes": 1024
     });
     document["agents"] =
-        json!({"chat-agent": {"secrets": {"drn:secret:present": "drn:secret:absent"}}});
-    write_config(&path, &document);
-    let unbound = |problems: &[BrokerdError]| {
-        problems.iter().any(|problem| {
-            matches!(problem,
-                BrokerdError::Broker(dekopon_broker::BrokerBuildError::DefaultSecretBindings {
-                    secret, count: 0, ..
-                }) if secret.as_str() == "drn:secret:absent")
-        })
-    };
-    let checked = super::check(&path, None, None).await;
-    assert!(unbound(&checked.problems), "{checked:?}");
-    let (rejected, report) = candidate_or_refusal(&path, Mode::Reload(&active)).await;
-    assert!(rejected.is_none());
-    assert!(unbound(&report.problems), "{report:?}");
-
-    document.as_object_mut().unwrap().remove("agents");
+        json!({"chat-agent": {"credentials": {"cli-probe": ["drn:secret:present"]}}});
     write_config(&path, &document);
     let checked = super::check(&path, None, None).await;
     assert!(checked.problems.is_empty(), "{checked:?}");
@@ -4320,7 +4306,7 @@ async fn check_passes_the_conditional_write_example_in_place() {
         report
             .warnings
             .iter()
-            .any(|warning| matches!(warning, super::StartupWarning::DefaultSecretsUnchecked)),
+            .any(|warning| matches!(warning, super::StartupWarning::CredentialsUnchecked)),
         "the copied secret map is not in the checkout: {report:?}"
     );
     assert!(report.identity_digest.is_some());
@@ -4501,7 +4487,7 @@ async fn check_binds_no_socket_and_reports_the_digests_boot_serves() {
         unread
             .warnings
             .iter()
-            .any(|warning| matches!(warning, StartupWarning::DefaultSecretsUnchecked))
+            .any(|warning| matches!(warning, StartupWarning::CredentialsUnchecked))
     );
     let materialized = super::check(super::CheckConfig::Materialized(&path), None, None).await;
     assert!(matches!(
@@ -4515,7 +4501,7 @@ async fn check_binds_no_socket_and_reports_the_digests_boot_serves() {
         !materialized
             .warnings
             .iter()
-            .any(|warning| matches!(warning, StartupWarning::DefaultSecretsUnchecked))
+            .any(|warning| matches!(warning, StartupWarning::CredentialsUnchecked))
     );
 
     write_owner_only(
@@ -4536,7 +4522,7 @@ async fn check_binds_no_socket_and_reports_the_digests_boot_serves() {
         !report
             .warnings
             .iter()
-            .any(|warning| matches!(warning, StartupWarning::DefaultSecretsUnchecked)),
+            .any(|warning| matches!(warning, StartupWarning::CredentialsUnchecked)),
         "{:?}",
         report.warnings
     );

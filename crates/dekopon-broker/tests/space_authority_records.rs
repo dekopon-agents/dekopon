@@ -69,7 +69,6 @@ async fn broker_fixture(broker: &str) -> Broker {
             "cli-probe.reverse".parse().expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: "cli-probe".parse().expect("provider"),
                 effect: EffectKind::ReadOnly,

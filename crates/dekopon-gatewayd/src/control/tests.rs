@@ -7,9 +7,9 @@ use std::{
 use async_trait::async_trait;
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, DefaultSecretSink, DefaultSecretUse, IdentityDirectory,
-    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -681,10 +681,6 @@ async fn mounted_broker(
     let constraints = ConstraintCatalog::new([(
         capability.clone(),
         ConstraintSet {
-            default_secret_use: Some(DefaultSecretUse {
-                drn: secret.clone(),
-                sink: DefaultSecretSink::HttpBearer,
-            }),
             egress_profile: None,
             route: CapabilityRoute::Generic,
             provider,
@@ -709,7 +705,14 @@ async fn mounted_broker(
             },
         },
     )])
-    .unwrap();
+    .unwrap()
+    .with_agent_credentials(
+        serde_json::from_value(json!({
+            "reviewer": {"gateway-control": [&secret]},
+            "writer": {"gateway-control": [&secret]}
+        }))
+        .unwrap(),
+    );
     Broker::new(
         registry,
         "broker".parse().unwrap(),

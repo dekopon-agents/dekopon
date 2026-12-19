@@ -209,7 +209,6 @@ fn farm_component(authority: &str) -> Vec<u8> {
 fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: provider.clone(),
         effect,

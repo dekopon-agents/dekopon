@@ -17,9 +17,9 @@ use std::{
 use dekopon_agent::BrokerLeg;
 use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerBuildError, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, DefaultSecretSink, DefaultSecretUse, IdentityDirectory,
-    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
@@ -122,7 +122,6 @@ when { context.via == "caller" && context.agent == "chat-agent" };
 fn probe_constraint_set() -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "cli-probe"
             .parse::<ProviderId>()
@@ -566,6 +565,9 @@ when { context.capability == "http-probe.fetch"
             "attestor": {}
         }],
         "principals": {"cpetersen": {"subjects": [SLACK_SUBJECT]}},
+        "agents": {
+            "chat-agent": {"credentials": {"http-probe": {"pick": ["drn:secret:api/token"]}}}
+        },
         "capabilities": {
             "http-probe": {
                 "constraints": {
@@ -749,10 +751,6 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
     let listener = bind_fixture(&socket_path);
     let secret: SecretDrn = "drn:secret:probe/token".parse().unwrap();
     let mut set = probe_constraint_set();
-    set.default_secret_use = Some(DefaultSecretUse {
-        drn: secret.clone(),
-        sink: DefaultSecretSink::HttpBearer,
-    });
     set.constraints.http = Some(HttpConstraints {
         allowed_hosts: vec!["127.0.0.1:9".to_owned()],
         allowed_methods: vec!["GET".to_owned()],
@@ -774,7 +772,11 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
         registry,
         "broker-panicking-connection".parse().unwrap(),
         probe_engine(POLICY, ["caller", "cpetersen"]),
-        ConstraintCatalog::new([("cli-probe.upper".parse().unwrap(), set)]).unwrap(),
+        ConstraintCatalog::new([("cli-probe.upper".parse().unwrap(), set)])
+            .unwrap()
+            .with_agent_credentials(
+                serde_json::from_value(json!({"chat-agent": {"cli-probe": [&secret]}})).unwrap(),
+            ),
         identities(),
         BrokerLimits::default(),
     )
@@ -1566,7 +1568,6 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         capability.clone(),
         ConstraintSet {
             egress_profile: None,
-            default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider,
             effect: EffectKind::ExternalWrite,
@@ -3219,7 +3220,6 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
     .unwrap();
     let set = ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: PROVIDER.parse().unwrap(),
         effect: EffectKind::LocalWrite,

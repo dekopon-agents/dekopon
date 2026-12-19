@@ -42,7 +42,7 @@ impl VmLogin {
             .expect("private directory");
         let mut broker: Value = serde_yaml::from_str(
             &example("broker.yaml")
-                .replace("\n  vm:\n", "\n  http-probe:\n")
+                .replace(" vm:", " http-probe:")
                 .replace("runner.example.internal", runner),
         )
         .expect("the example decodes");
@@ -261,8 +261,8 @@ async fn cedar_still_decides_whether_the_agent_gets_its_login() {
     let login = VmLogin::new(&authority);
     login.edit(
         "policies.cedar",
-        r#"unless { principal == Dekopon::Principal::"alice" };"#,
-        ";",
+        r#"context.selection == "egress""#,
+        r#"context.selection == "default""#,
     );
     let broker = login.boot().await;
 
@@ -284,13 +284,13 @@ async fn an_agent_that_names_the_vm_login_itself_is_refused() {
     let login = VmLogin::new(&authority);
     login.edit(
         "policies.cedar",
-        r#"@id("only-alice-uses-the-claude-login")"#,
+        r#"@id("alice-pushes-the-claude-login")"#,
         r#"@id("alice-may-name-any-secret")
 permit(principal == Dekopon::Principal::"alice",
        action == Dekopon::Action::"secret.use",
        resource);
 
-@id("only-alice-uses-the-claude-login")"#,
+@id("alice-pushes-the-claude-login")"#,
     );
     let broker = login.boot().await;
     let secret: SecretDrn = CLAUDE.parse().expect("DRN");

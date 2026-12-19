@@ -24,10 +24,10 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ConstraintCatalog, ConstraintSet, CookieSet, DefaultSecretSink,
-    DefaultSecretUse, EgressError, EgressProfile, EgressProfileMaterial, EgressPush, EgressReturn,
-    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, PushedToken, SecretCatalog,
-    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, TokenTarget,
+    CapabilityRoute, ConstraintCatalog, ConstraintSet, CookieSet, EgressError, EgressProfile,
+    EgressProfileMaterial, EgressPush, EgressReturn, IdentityDirectory, InvocationRequest,
+    PolicyEngine, PolicyWorld, PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError,
+    SecretResolver, SecretUseBinding, TokenTarget,
 };
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
@@ -49,7 +49,6 @@ const AGENT: &str = "provider-test";
 const CAPABILITY: &str = "http-probe.fetch";
 const RUNNER: &str = "drn:secret:vm/runner";
 const PROFILE: &str = "drn:secret:vm/egress-default";
-const AGENT_PROFILE: &str = "drn:secret:vm/egress-agent";
 const RETURN_HEADER: &str = "x-dekopon-egress-return";
 const PUSH_HEADER: &str = "x-dekopon-egress-push";
 
@@ -132,6 +131,9 @@ fn policy(forbidden_profiles: &[&str]) -> String {
             action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"{AGENT}");
         @id("runner") permit(principal,
             action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{RUNNER}");
+        @id("egress") permit(principal,
+            action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PROFILE}")
+            when {{ context.selection == "egress" }};
         "#
     );
     for (index, profile) in forbidden_profiles.iter().enumerate() {
@@ -147,13 +149,8 @@ fn policy(forbidden_profiles: &[&str]) -> String {
 
 fn vm_set(authority: &str) -> ConstraintSet {
     ConstraintSet {
-        default_secret_use: Some(DefaultSecretUse {
-            drn: RUNNER.parse().expect("runner DRN"),
-            sink: DefaultSecretSink::HttpBearer,
-        }),
         egress_profile: Some(EgressProfile {
             drn: PROFILE.parse().expect("profile DRN"),
-            agents: None,
         }),
         route: CapabilityRoute::Generic,
         provider: "http-probe".parse().expect("provider"),
@@ -196,20 +193,19 @@ fn runner_binding(authority: &str) -> SecretUseBinding {
     }
 }
 
-async fn vm_broker(
-    authority: &str,
-    resolver: Arc<ProfileResolver>,
-    forbidden_profiles: &[&str],
-    swaps: BTreeMap<AgentId, BTreeMap<SecretDrn, SecretDrn>>,
-) -> Broker {
-    audited_vm_broker(authority, resolver, &policy(forbidden_profiles), swaps).await
+async fn vm_broker(authority: &str, resolver: Arc<ProfileResolver>) -> Broker {
+    audited_vm_broker(authority, resolver, &policy(&[]), listed()).await
+}
+
+fn listed() -> Value {
+    json!({ AGENT: { "http-probe": { "default": [RUNNER], "egress": [PROFILE] } } })
 }
 
 async fn audited_vm_broker(
     authority: &str,
     resolver: Arc<ProfileResolver>,
     policy: &str,
-    swaps: BTreeMap<AgentId, BTreeMap<SecretDrn, SecretDrn>>,
+    credentials: Value,
 ) -> Broker {
     let _memoization = dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
@@ -223,14 +219,14 @@ async fn audited_vm_broker(
         [(capability(), "http-probe".parse().expect("provider"))],
     )
     .expect("world")
-    .with_secrets([RUNNER, PROFILE, AGENT_PROFILE].map(|drn| drn.parse().expect("secret DRN")));
+    .with_secrets([RUNNER, PROFILE].map(|drn| drn.parse().expect("secret DRN")));
     Broker::new(
         registry,
         principal("broker-test"),
         PolicyEngine::new(policy, &world).expect("policy"),
         ConstraintCatalog::new([(capability(), vm_set(authority))])
             .expect("catalog")
-            .with_agent_secrets(swaps),
+            .with_agent_credentials(serde_json::from_value(credentials).expect("credentials")),
         IdentityDirectory::new([
             (SUBJECT.parse().expect("subject"), principal("caller")),
             (
@@ -346,7 +342,7 @@ async fn a_vm_exec_push_leaves_in_the_host_owned_header_and_never_in_provider_me
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, token.clone())]);
     let runner_token = resolver.runner.clone();
-    let broker = vm_broker(&authority, resolver, &[], BTreeMap::new()).await;
+    let broker = vm_broker(&authority, resolver).await;
 
     let (result, stdout) = invoke(
         &broker,
@@ -396,7 +392,7 @@ async fn every_vm_call_under_an_egress_profile_carries_the_push() {
     let runner = LoopbackServer::serving(&response(""), calls.len());
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, token.clone())]);
-    let broker = vm_broker(&authority, Arc::clone(&resolver), &[], BTreeMap::new()).await;
+    let broker = vm_broker(&authority, Arc::clone(&resolver)).await;
 
     for (index, (method, path)) in calls.into_iter().enumerate() {
         let (result, _) = invoke(
@@ -436,7 +432,7 @@ async fn an_oversized_push_is_refused_naming_the_profile() {
     let runner = LoopbackServer::stalled();
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, generated_token("oversized").repeat(600))]);
-    let broker = vm_broker(&authority, resolver, &[], BTreeMap::new()).await;
+    let broker = vm_broker(&authority, resolver).await;
     let (result, _) = invoke(
         &broker,
         "vm-oversized",
@@ -462,40 +458,10 @@ async fn an_oversized_push_is_refused_naming_the_profile() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cedar_secret_use_chooses_the_pushed_set() {
-    let default_token = generated_token("default-access");
-    let agent_token = generated_token("agent-access");
-    let swaps = BTreeMap::from([(
-        AGENT.parse::<AgentId>().expect("agent"),
-        BTreeMap::from([(
-            PROFILE.parse().expect("profile DRN"),
-            AGENT_PROFILE.parse().expect("agent profile DRN"),
-        )]),
-    )]);
-
-    let runner = LoopbackServer::once(&response(""));
-    let authority = runner.authority().to_owned();
-    let resolver = ProfileResolver::new([
-        (PROFILE, default_token.clone()),
-        (AGENT_PROFILE, agent_token.clone()),
-    ]);
-    let broker = vm_broker(&authority, resolver, &[PROFILE], swaps.clone()).await;
-    let (result, _) = invoke(
-        &broker,
-        "vm-agent",
-        json!({ "uri": format!("http://{authority}/v1/sessions"), "method": "POST" }),
-    )
-    .await;
-    assert_eq!(result.result.outcome, InvocationOutcome::Succeeded);
-    let request = runner.request_text();
-    assert_eq!(pushed(&request)["profile"], AGENT_PROFILE);
-    assert_eq!(pushed(&request)["tokens"][0]["token"], agent_token.as_str());
-    assert!(!request.contains(&default_token));
-    runner.join();
-
+async fn cedar_can_refuse_a_listed_egress_push() {
     let runner = LoopbackServer::stalled();
     let authority = runner.authority().to_owned();
-    let resolver = ProfileResolver::new([(PROFILE, default_token), (AGENT_PROFILE, agent_token)]);
+    let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
     let captured = CaptureLayer::workspace();
     let _subscriber = tracing_subscriber::registry()
         .with(captured.clone())
@@ -503,8 +469,8 @@ async fn cedar_secret_use_chooses_the_pushed_set() {
     let broker = audited_vm_broker(
         &authority,
         Arc::clone(&resolver),
-        &policy(&[AGENT_PROFILE]),
-        swaps,
+        &policy(&[PROFILE]),
+        listed(),
     )
     .await;
     let (result, _) = invoke(
@@ -521,7 +487,7 @@ async fn cedar_secret_use_chooses_the_pushed_set() {
         .as_ref()
         .expect("the denial names its profile");
     assert_eq!(detail.code, "egress-denied");
-    assert!(detail.message.contains(AGENT_PROFILE), "{detail}");
+    assert!(detail.message.contains(PROFILE), "{detail}");
     assert_eq!(resolver.pushes.load(Ordering::SeqCst), 0);
     assert!(
         runner.recorded().is_empty(),
@@ -537,7 +503,7 @@ async fn cedar_secret_use_chooses_the_pushed_set() {
     assert_eq!(egress.field("audit.event"), Some("broker.decision"));
     assert_eq!(egress.field("decision.allowed"), Some("false"));
     assert_eq!(egress.field("decision.point"), Some("egress-profile"));
-    assert_eq!(egress.field("secret"), Some(AGENT_PROFILE));
+    assert_eq!(egress.field("secret"), Some(PROFILE));
     assert_eq!(
         egress.field("secret.sink"),
         Some(SecretSinkKind::VmEgressProfile.to_string().as_str())
@@ -545,6 +511,77 @@ async fn cedar_secret_use_chooses_the_pushed_set() {
     assert_eq!(egress.field("policy.ids"), Some("profile-0"));
     assert_eq!(failure.field("audit.event"), Some("broker.execution"));
     assert_eq!(failure.field("policy.ids"), Some("profile-0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_does_not_list_the_profile_for_egress_gets_no_push() {
+    let runner = LoopbackServer::once(&response(""));
+    let authority = runner.authority().to_owned();
+    let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
+    let broker = audited_vm_broker(
+        &authority,
+        Arc::clone(&resolver),
+        &policy(&[]),
+        json!({
+            AGENT: { "http-probe": { "default": [RUNNER], "pick": [PROFILE] } },
+            "archivist": { "http-probe": { "egress": [PROFILE] } },
+        }),
+    )
+    .await;
+
+    let (result, _) = invoke(
+        &broker,
+        "vm-unlisted-egress",
+        json!({ "uri": format!("http://{authority}/v1/sessions"), "method": "POST" }),
+    )
+    .await;
+
+    assert_eq!(result.result.outcome, InvocationOutcome::Succeeded);
+    assert!(!runner.request_text().contains(PUSH_HEADER));
+    assert_eq!(resolver.pushes.load(Ordering::SeqCst), 0);
+    runner.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permit_for_default_selections_admits_the_bearer_and_refuses_the_push() {
+    let written = policy(&[]);
+    let default_only = written.replace(
+        r#"context.selection == "egress""#,
+        r#"context.selection == "default""#,
+    );
+    let built_in_only = &written[..written.find(r#"@id("runner")"#).expect("runner permit")];
+    for (id, policy) in [
+        ("vm-default-only", default_only.as_str()),
+        ("vm-built-in-only", built_in_only),
+    ] {
+        let runner = LoopbackServer::stalled();
+        let authority = runner.authority().to_owned();
+        let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
+        let captured = CaptureLayer::workspace();
+        let _subscriber = tracing_subscriber::registry()
+            .with(captured.clone())
+            .set_default();
+        let broker = audited_vm_broker(&authority, Arc::clone(&resolver), policy, listed()).await;
+
+        let (result, _) = invoke(
+            &broker,
+            id,
+            json!({ "uri": format!("http://{authority}/v1/sessions"), "method": "POST" }),
+        )
+        .await;
+
+        assert_eq!(result.result.error.as_deref(), Some("egress-denied"));
+        assert_eq!(resolver.pushes.load(Ordering::SeqCst), 0);
+        assert!(
+            runner.recorded().is_empty(),
+            "no request reached the runner"
+        );
+        let records = audit_records(&captured, id);
+        assert_eq!(records[0].field("decision.point"), Some("invocation"));
+        assert_eq!(records[0].field("decision.allowed"), Some("true"));
+        assert_eq!(records[1].field("decision.point"), Some("egress-profile"));
+        assert_eq!(records[1].field("decision.allowed"), Some("false"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -567,7 +604,7 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
         &authority,
         Arc::clone(&resolver),
         &(policy(&[]) + &space_forbid),
-        BTreeMap::new(),
+        listed(),
     )
     .await;
     let scope = dekopon_broker_protocol::ChatScopeClaim {
@@ -630,7 +667,7 @@ async fn only_the_exec_push_carries_the_grant() {
     let runner = LoopbackServer::stalled();
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
-    let broker = vm_broker(&authority, resolver, &[], BTreeMap::new()).await;
+    let broker = vm_broker(&authority, resolver).await;
     let grant = Grant {
         id: GrantId::new(NonZeroU64::MIN),
         amount: NonZeroU64::new(4_096).expect("nonzero amount"),

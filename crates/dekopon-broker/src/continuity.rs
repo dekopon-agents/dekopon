@@ -417,7 +417,7 @@ impl Broker {
         encoded.number("capabilityCount", effective.len() as u128);
         for (capability, set) in &effective {
             encode_capability_identity(&mut encoded, capability, set);
-            match self.effective_default_proposal(context.actor(), capability) {
+            match self.secret_use_or_default(context.actor(), capability, None) {
                 Some(default) => {
                     encoded.byte("defaultSecret.present", 1);
                     encoded.text("defaultSecretDrn", default.secret().as_str());

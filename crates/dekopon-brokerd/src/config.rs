@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use dekopon_broker::{AttestorGrant, AuthenticatedContext, BrokerLimits, ChatMemory, ContextError};
+use dekopon_broker::{
+    AgentCredentials, AttestorGrant, AuthenticatedContext, BrokerLimits, ChatMemory, ContextError,
+    CredentialProblem,
+};
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, DEFAULT_MAX_TOTAL_MEMORY_BYTES, LockedProviderSource,
     NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts,
@@ -17,7 +20,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
-    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, SecretDrn, Subject,
+    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
     fragments::{self, FragmentError, MergeRules, Selection},
     offload,
     projection::{Projection, ProjectionError},
@@ -180,7 +183,98 @@ impl PeerIdentity {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct AgentBindingConfig {
-    pub secrets: BTreeMap<SecretDrn, SecretDrn>,
+    pub credentials: AgentCredentials,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetiredCredentialKey {
+    pub file: PathBuf,
+    pub key: String,
+}
+
+impl std::fmt::Display for RetiredCredentialKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}: {} is retired; move it to `agents.<id>.credentials`",
+            self.file.display(),
+            self.key
+        )
+    }
+}
+
+fn retired_credential_keys(file: &Path, config: &serde_yaml::Mapping) -> Vec<RetiredCredentialKey> {
+    let entries = |value: Option<&serde_yaml::Value>| {
+        value
+            .and_then(serde_yaml::Value::as_mapping)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.as_str()?.to_owned(), value.clone())))
+            .collect::<Vec<_>>()
+    };
+    let mut keys = Vec::new();
+    for (agent, block) in entries(config.get("agents")) {
+        if block.get("secrets").is_some() {
+            keys.push(format!("agents.{agent}.secrets"));
+        }
+    }
+    for (provider, block) in entries(config.get("capabilities")) {
+        if block.get("defaultSecretUse").is_some() {
+            keys.push(format!("capabilities.{provider}.defaultSecretUse"));
+        }
+        for (capability, block) in entries(block.get("capabilities")) {
+            let at = format!("capabilities.{provider}.capabilities.{capability}");
+            if block.get("defaultSecretUse").is_some() {
+                keys.push(format!("{at}.defaultSecretUse"));
+            }
+            if block
+                .get("egressProfile")
+                .is_some_and(|profile| profile.get("agents").is_some())
+            {
+                keys.push(format!("{at}.egressProfile.agents"));
+            }
+        }
+    }
+    keys.into_iter()
+        .map(|key| RetiredCredentialKey {
+            file: file.to_path_buf(),
+            key,
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CredentialFiles(BTreeMap<(&'static str, String), PathBuf>);
+
+impl CredentialFiles {
+    fn record(&mut self, file: &Path, config: &serde_yaml::Mapping) {
+        for section in ["agents", "capabilities"] {
+            for name in config
+                .get(section)
+                .and_then(serde_yaml::Value::as_mapping)
+                .into_iter()
+                .flat_map(serde_yaml::Mapping::keys)
+                .filter_map(serde_yaml::Value::as_str)
+            {
+                self.0
+                    .insert((section, name.to_owned()), file.to_path_buf());
+            }
+        }
+    }
+
+    pub(crate) fn locate(&self, problem: &CredentialProblem) -> Option<&Path> {
+        let key = match problem {
+            CredentialProblem::UnknownProvider { agent, .. }
+            | CredentialProblem::OverlappingDefaults { agent, .. }
+            | CredentialProblem::AmbiguousCredential { agent, .. } => {
+                ("agents", agent.as_str().to_owned())
+            }
+            CredentialProblem::UnlistedEgressProfile { provider, .. } => {
+                ("capabilities", provider.as_str().to_owned())
+            }
+        };
+        self.0.get(&key).map(PathBuf::as_path)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -595,6 +689,7 @@ pub struct ResolvedConfig {
     pub identities: Vec<PeerIdentity>,
     pub principals: BTreeMap<PrincipalId, PrincipalConfig>,
     pub agents: BTreeMap<AgentId, AgentBindingConfig>,
+    pub(crate) credential_files: CredentialFiles,
     pub policies_path: Option<PathBuf>,
     pub policies: String,
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
@@ -719,13 +814,28 @@ pub async fn load_in(
         return load_directory(path, projection, expected_uid, mode).await;
     }
     let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-    let config = yaml::from_slice::<BrokerdConfig>(&bytes)
-        .map_err(|error| ConfigError::yaml(&path, error))?;
+    let config = match yaml::from_slice::<BrokerdConfig>(&bytes) {
+        Ok(config) => config,
+        Err(error) => {
+            let keys = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
+                .map_or_else(|_| Vec::new(), |raw| retired_credential_keys(&path, &raw));
+            return Err(if keys.is_empty() {
+                ConfigError::yaml(&path, error)
+            } else {
+                ConfigError::RetiredCredentialKeys { keys }
+            });
+        }
+    };
     if !config.capabilities.is_empty() && config.policies_path.is_none() {
         return Err(ConfigError::MissingPoliciesPath);
     }
+    let file = path.clone();
     let snapshot = ConfigSnapshot::from_bytes(&path, &bytes)?;
     let mut resolved = resolve(config, path, expected_uid, mode).await?;
+    resolved.credential_files.record(
+        &file,
+        &yaml::from_slice(&bytes).map_err(|error| ConfigError::yaml(&file, error))?,
+    );
     resolved.snapshot = snapshot;
     if let Some(policies_path) = resolved.policies_path.clone() {
         let bytes = read_config_source(&policies_path, expected_uid, HARD_MAX_POLICY_BYTES).await?;
@@ -796,8 +906,12 @@ async fn load_directory(
         .first()
         .and_then(|path| path.file_name())
         .map(|name| directory.join(name))
-        .ok_or(ConfigError::EmptyConfigDirectory { path: directory })?;
+        .ok_or_else(|| ConfigError::EmptyConfigDirectory {
+            path: directory.clone(),
+        })?;
     let mut parsed = Vec::with_capacity(fragments.len());
+    let mut credential_files = CredentialFiles::default();
+    let mut retired = Vec::new();
     for path in fragments {
         let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
         let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
@@ -813,7 +927,15 @@ async fn load_directory(
                 });
             }
         };
+        let file = path
+            .file_name()
+            .map_or_else(|| path.clone(), |name| directory.join(name));
+        credential_files.record(&file, &mapping);
+        retired.extend(retired_credential_keys(&file, &mapping));
         parsed.push((path, mapping));
+    }
+    if !retired.is_empty() {
+        return Err(ConfigError::RetiredCredentialKeys { keys: retired });
     }
     let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
     let refusal = match (refusal, mode) {
@@ -837,6 +959,7 @@ async fn load_directory(
         Ok(resolved) => resolved,
         Err(error) => return Err(later(error, refusal)),
     };
+    resolved.credential_files = credential_files;
     resolved.snapshot = snapshot;
     let mut policies = String::new();
     for path in policy_files {
@@ -1505,6 +1628,7 @@ async fn resolve(
         identities: config.identities,
         principals: config.principals,
         agents: config.agents,
+        credential_files: CredentialFiles::default(),
         policies_path,
         policies: String::new(),
         capabilities: config.capabilities,
@@ -1603,6 +1727,8 @@ pub enum ConfigError {
         "broker configuration {path} has YAML aliases that expand past the {budget}-byte decode budget"
     )]
     Expansion { path: PathBuf, budget: usize },
+    #[error("{}", keys.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    RetiredCredentialKeys { keys: Vec<RetiredCredentialKey> },
     #[error("configured path has no parent")]
     MissingParent,
     #[error("configured socket path has no file name")]

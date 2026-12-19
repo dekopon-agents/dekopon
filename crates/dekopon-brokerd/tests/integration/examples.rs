@@ -287,13 +287,6 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
             !http.allow_plaintext_loopback,
             "{id} talks to the upstream API only"
         );
-        assert_eq!(
-            set.default_secret_use
-                .as_ref()
-                .map(|default| default.drn.as_str()),
-            Some(SECRET_DRN),
-            "{id} defaults to the broker-held token; the upstream needs it even to read"
-        );
         let (methods, requests) = if capability.effect == EffectKind::ExternalWrite {
             (vec!["GET".to_owned(), "POST".to_owned()], 2)
         } else {
@@ -302,6 +295,19 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
         assert_eq!(http.allowed_methods, methods, "{id}");
         assert_eq!(http.max_requests, requests, "{id}");
     }
+
+    let listed = &config.agents[&AGENT.parse().expect("agent")]
+        .credentials
+        .by_provider[&"http-probe".parse().expect("provider")];
+    assert_eq!(
+        listed
+            .default
+            .iter()
+            .map(|secret| secret.as_str())
+            .collect::<Vec<_>>(),
+        [SECRET_DRN],
+        "the upstream needs the broker-held token even to read"
+    );
 }
 
 const SECRET_DRN: &str = "drn:secret:example/api-token";

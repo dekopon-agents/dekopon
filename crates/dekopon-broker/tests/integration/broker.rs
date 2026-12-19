@@ -4,10 +4,11 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker,
-    BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
-    IdentityDirectory, InvocationRequest, Leniency, PolicyEngine, PolicyWorld, SecretCatalog,
-    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, StartupWarning,
+    AgentCredentials, AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext,
+    Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, PolicyEngine, PolicyWorld,
+    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -26,7 +27,7 @@ const SLACK_SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
 const GATEWAY: &str = "gateway";
 
-fn principal(name: &str) -> PrincipalId {
+pub(super) fn principal(name: &str) -> PrincipalId {
     name.parse::<PrincipalId>()
         .expect("valid principal fixture")
 }
@@ -48,7 +49,7 @@ fn caller_subject(name: &str) -> Subject {
     ))
 }
 
-fn callers<'a>(names: impl IntoIterator<Item = &'a str>) -> IdentityDirectory {
+pub(super) fn callers<'a>(names: impl IntoIterator<Item = &'a str>) -> IdentityDirectory {
     IdentityDirectory::new(
         names
             .into_iter()
@@ -69,7 +70,7 @@ fn session(name: &str, agent_name: &str) -> AuthenticatedContext {
     .expect("attested context is valid")
 }
 
-fn direct_peer(name: &str, agent_name: &str) -> AuthenticatedContext {
+pub(super) fn direct_peer(name: &str, agent_name: &str) -> AuthenticatedContext {
     AuthenticatedContext::new(
         principal(name),
         Actor::Agent {
@@ -85,6 +86,17 @@ async fn invoke_as(
     agent_name: &str,
     request: InvocationRequest,
 ) -> Result<AssetInvocationResult, BrokerError> {
+    invoke_printing(broker, name, agent_name, request)
+        .await
+        .map(|(result, _)| result)
+}
+
+pub(super) async fn invoke_printing(
+    broker: &Broker,
+    name: &str,
+    agent_name: &str,
+    request: InvocationRequest,
+) -> Result<(AssetInvocationResult, String), BrokerError> {
     let attestation = Attestation::for_subject(
         dekopon_core::AttestedSubject::one(caller_subject(name)).expect("one-form subject"),
         agent(agent_name),
@@ -111,11 +123,16 @@ async fn invoke_as(
             },
         )
         .await;
-    let _stdout = capture.join().expect("stdout capture thread");
-    result
+    let stdout = capture.join().expect("stdout capture thread");
+    result.map(|result| {
+        (
+            result,
+            String::from_utf8(stdout).expect("provider stdout is UTF-8"),
+        )
+    })
 }
 
-fn service_context(name: &str) -> AuthenticatedContext {
+pub(super) fn service_context(name: &str) -> AuthenticatedContext {
     AuthenticatedContext::new(
         principal(name),
         Actor::Service {
@@ -125,7 +142,7 @@ fn service_context(name: &str) -> AuthenticatedContext {
     .expect("trusted service context is valid")
 }
 
-fn request(id: &str, capability: &str, input: serde_json::Value) -> InvocationRequest {
+pub(super) fn request(id: &str, capability: &str, input: serde_json::Value) -> InvocationRequest {
     InvocationRequest {
         id: id
             .parse::<InvocationId>()
@@ -139,11 +156,11 @@ fn request(id: &str, capability: &str, input: serde_json::Value) -> InvocationRe
     }
 }
 
-fn set(provider: &str, constraints: ExecutionConstraints) -> ConstraintSet {
+pub(super) fn set(provider: &str, constraints: ExecutionConstraints) -> ConstraintSet {
     set_with_metadata(provider, EffectKind::ReadOnly, RiskLevel::Low, constraints)
 }
 
-fn set_with_metadata(
+pub(super) fn set_with_metadata(
     provider: &str,
     effect: EffectKind,
     risk: RiskLevel,
@@ -151,7 +168,6 @@ fn set_with_metadata(
 ) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: provider
             .parse::<ProviderId>()
@@ -162,7 +178,9 @@ fn set_with_metadata(
     }
 }
 
-fn catalog<'a>(entries: impl IntoIterator<Item = (&'a str, ConstraintSet)>) -> ConstraintCatalog {
+pub(super) fn catalog<'a>(
+    entries: impl IntoIterator<Item = (&'a str, ConstraintSet)>,
+) -> ConstraintCatalog {
     ConstraintCatalog::new(entries.into_iter().map(|(capability, set)| {
         (
             capability
@@ -172,6 +190,16 @@ fn catalog<'a>(entries: impl IntoIterator<Item = (&'a str, ConstraintSet)>) -> C
         )
     }))
     .expect("distinct capability fixtures build a catalog")
+}
+
+pub(super) fn credentials(lists: serde_json::Value) -> BTreeMap<AgentId, AgentCredentials> {
+    serde_json::from_value(lists).expect("valid credential lists")
+}
+
+fn picks_secret(constraints: ConstraintCatalog) -> ConstraintCatalog {
+    constraints.with_agent_credentials(credentials(json!({
+        "provider-test": { "http-probe": { "pick": [secret_drn()] } }
+    })))
 }
 
 fn engine<'a>(
@@ -232,7 +260,7 @@ fn http_probe_secret_engine(policies: &str) -> PolicyEngine {
 }
 
 #[derive(Debug)]
-struct StaticSecretResolver(&'static [u8]);
+pub(super) struct StaticSecretResolver(pub(super) &'static [u8]);
 
 #[async_trait]
 impl SecretResolver for StaticSecretResolver {
@@ -253,7 +281,12 @@ impl SecretResolver for MissingSecretResolver {
     }
 }
 
-fn provider_policy(name: &str, agent_name: &str, provider: &str, capability: &str) -> String {
+pub(super) fn provider_policy(
+    name: &str,
+    agent_name: &str,
+    provider: &str,
+    capability: &str,
+) -> String {
     format!(
         r#"@id("{name}-{capability}-via-{agent_name}")
            permit(principal == Dekopon::Principal::"{name}",
@@ -269,7 +302,7 @@ fn http_policy(name: &str, agent_name: &str, capability: &str) -> String {
     provider_policy(name, agent_name, "http-probe", capability)
 }
 
-fn loopback_constraints(authority: &str) -> ExecutionConstraints {
+pub(super) fn loopback_constraints(authority: &str) -> ExecutionConstraints {
     ExecutionConstraints {
         asset: None,
         timeout_ms: 5_000,
@@ -1651,7 +1684,12 @@ impl SecretResolver for ChatgptSecretResolver {
 
 const CHATGPT_ACCESS: &str = "refreshed-access-token-audit-must-never-see";
 
-fn secret_binding(id: &str, secret: &str, authority: &str, path: &str) -> SecretUseBinding {
+pub(super) fn secret_binding(
+    id: &str,
+    secret: &str,
+    authority: &str,
+    path: &str,
+) -> SecretUseBinding {
     SecretUseBinding {
         binding_id: id.to_owned(),
         secret: secret.parse().expect("secret DRN"),
@@ -1668,15 +1706,14 @@ fn secret_binding(id: &str, secret: &str, authority: &str, path: &str) -> Secret
     }
 }
 
-fn defaulted(authority: &str, secret: &str) -> ConstraintSet {
-    ConstraintSet {
-        egress_profile: None,
-        default_secret_use: Some(dekopon_broker::DefaultSecretUse {
-            drn: secret.parse().expect("secret DRN"),
-            sink: dekopon_broker::DefaultSecretSink::HttpBearer,
-        }),
-        ..set("http-probe", loopback_constraints(authority))
-    }
+fn defaulted(authority: &str, secret: &str) -> ConstraintCatalog {
+    catalog([(
+        "http-probe.fetch",
+        set("http-probe", loopback_constraints(authority)),
+    )])
+    .with_agent_credentials(credentials(json!({
+        "provider-test": { "http-probe": [secret] }
+    })))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1698,10 +1735,7 @@ async fn a_chatgpt_default_carries_its_account_header_once_per_invocation_outsid
         "broker-chatgpt-default",
         registry,
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
-        catalog([(
-            "http-probe.fetch",
-            defaulted(&authority, "drn:secret:chatgpt/gpt-image"),
-        )]),
+        defaulted(&authority, "drn:secret:chatgpt/gpt-image"),
     )
     .build()
     .expect("broker")
@@ -1778,10 +1812,6 @@ async fn an_http_bot_default_injects_a_bot_authorization_header() {
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
     );
     let authority = server.authority().to_owned();
-    let mut set = defaulted(&authority, DISCORD);
-    if let Some(default) = set.default_secret_use.as_mut() {
-        default.sink = dekopon_broker::DefaultSecretSink::HttpBot;
-    }
     let broker = TestBroker::new(
         "broker-http-bot-default",
         BrokerProviderRegistry::load(
@@ -1791,7 +1821,7 @@ async fn an_http_bot_default_injects_a_bot_authorization_header() {
         .await
         .expect("HTTP provider fixture loads"),
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
-        catalog([("http-probe.fetch", set)]),
+        defaulted(&authority, DISCORD),
     )
     .build()
     .expect("broker")
@@ -1833,10 +1863,10 @@ async fn an_http_bot_default_injects_a_bot_authorization_header() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
+async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
     dekopon_broker_host::enable_test_component_memoization();
-    const APP_VILLE: &str = "drn:secret:github/app-ville";
-    const PAT_CHAT: &str = "drn:secret:github/pat-chat-is-this-real";
+    const APP_A: &str = "drn:secret:example/app-a";
+    const APP_B: &str = "drn:secret:example/app-b";
     let server = LoopbackServer::serving(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
         4,
@@ -1853,29 +1883,31 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
         .expect("HTTP provider fixture loads"),
         http_probe_engine(&format!(
             "{}\n{}",
-            http_policy("caller", "ville-github", "http-probe.fetch"),
-            http_policy("caller", "lange-family", "http-probe.fetch"),
+            http_policy("caller", "reader", "http-probe.fetch"),
+            http_policy("caller", "archivist", "http-probe.fetch"),
         )),
-        catalog([("http-probe.fetch", defaulted(&authority, APP_VILLE))]).with_agent_secrets(
-            std::collections::BTreeMap::from([(
-                agent("lange-family"),
-                std::collections::BTreeMap::from([(drn(APP_VILLE), drn(PAT_CHAT))]),
-            )]),
-        ),
+        catalog([(
+            "http-probe.fetch",
+            set("http-probe", loopback_constraints(&authority)),
+        )])
+        .with_agent_credentials(credentials(json!({
+            "reader": { "http-probe": [APP_A] },
+            "archivist": { "http-probe": [APP_B] },
+        }))),
     )
     .build()
     .expect("broker")
     .with_secret_catalog(
         SecretCatalog::new(
             vec![
-                secret_binding("app-ville", APP_VILLE, &authority, "/api/v1/thing"),
-                secret_binding("pat-chat", PAT_CHAT, &authority, "/api/v1/thing"),
+                secret_binding("app-a", APP_A, &authority, "/api/v1/thing"),
+                secret_binding("app-b", APP_B, &authority, "/api/v1/thing"),
             ],
             Arc::new(StaticSecretResolver(b"default-private-sentinel")),
         )
         .expect("catalog"),
     )
-    .expect("the default and the swap target each have one binding");
+    .expect("each default has one binding");
     let fetch = |id: &str, secret: Option<&str>| {
         let mut proposal = request(
             id,
@@ -1890,7 +1922,7 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
     let outcome = |result: AssetInvocationResult| result.result.outcome;
     use dekopon_capability::InvocationOutcome::{Denied, Succeeded};
 
-    for (agent_name, named) in [("ville-github", PAT_CHAT), ("lange-family", APP_VILLE)] {
+    for (agent_name, named) in [("reader", APP_B), ("archivist", APP_A)] {
         let refused = invoke_as(
             &broker,
             "caller",
@@ -1901,7 +1933,7 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
         .expect("a refusal is a result");
         assert_eq!(outcome(refused), Denied, "{agent_name} naming {named}");
     }
-    for (agent_name, default) in [("ville-github", APP_VILLE), ("lange-family", PAT_CHAT)] {
+    for (agent_name, default) in [("reader", APP_A), ("archivist", APP_B)] {
         for (suffix, secret) in [("omits", None), ("names", Some(default))] {
             let served = invoke_as(
                 &broker,
@@ -1910,7 +1942,7 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
                 fetch(&format!("invoke-{agent_name}-{suffix}-default"), secret),
             )
             .await
-            .expect("the effective default needs no grant");
+            .expect("a listed default needs no grant");
             assert_eq!(
                 outcome(served),
                 Succeeded,
@@ -1927,82 +1959,8 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_default_or_swap_target_without_exactly_one_binding_refuses_the_catalog() {
-    dekopon_broker_host::enable_test_component_memoization();
-    const APP_VILLE: &str = "drn:secret:github/app-ville";
-    const PAT_CHAT: &str = "drn:secret:github/pat-chat-is-this-real";
-    let authority = "127.0.0.1:1";
-    let drn = |value: &str| value.parse::<SecretDrn>().expect("secret DRN");
-    let basic = |id: &str, username: &str| SecretUseBinding {
-        sink: SecretSinkKind::HttpBasic,
-        basic_username: Some(username.to_owned()),
-        ..secret_binding(id, APP_VILLE, authority, "/api/v1/thing")
-    };
-    for (name, sink, swap, bindings) in [
-        (
-            "a default with no binding",
-            dekopon_broker::DefaultSecretSink::HttpBearer,
-            false,
-            vec![],
-        ),
-        (
-            "a Basic default with two usernames",
-            dekopon_broker::DefaultSecretSink::HttpBasic,
-            false,
-            vec![basic("user-a", "user-a"), basic("user-b", "user-b")],
-        ),
-        (
-            "a swap target with no binding",
-            dekopon_broker::DefaultSecretSink::HttpBearer,
-            true,
-            vec![secret_binding(
-                "app-ville",
-                APP_VILLE,
-                authority,
-                "/api/v1/thing",
-            )],
-        ),
-    ] {
-        let mut set = defaulted(authority, APP_VILLE);
-        if let Some(default) = set.default_secret_use.as_mut() {
-            default.sink = sink;
-        }
-        let mut constraints = catalog([("http-probe.fetch", set)]);
-        if swap {
-            constraints = constraints.with_agent_secrets(std::collections::BTreeMap::from([(
-                agent("lange-family"),
-                std::collections::BTreeMap::from([(drn(APP_VILLE), drn(PAT_CHAT))]),
-            )]));
-        }
-        let error = TestBroker::new(
-            "broker-default-binding-count",
-            BrokerProviderRegistry::load(
-                [provider_fixture("http-probe-provider.wasm")],
-                BrokerHostLimits::default(),
-            )
-            .await
-            .expect("HTTP provider fixture loads"),
-            http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
-            constraints,
-        )
-        .build()
-        .expect("broker")
-        .with_secret_catalog(
-            SecretCatalog::new(bindings, Arc::new(StaticSecretResolver(b"unused")))
-                .expect("catalog"),
-        )
-        .expect_err(name);
-        assert!(
-            matches!(error, BrokerBuildError::DefaultSecretBindings { .. }),
-            "{name}: {error}"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_capability() {
     dekopon_broker_host::enable_test_component_memoization();
-    use dekopon_broker::{DefaultSecretSink, DefaultSecretUse};
     use dekopon_test_support::CaptureLayer;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -2040,18 +1998,19 @@ async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_
         } else {
             agent_prompt_policy("caller", "provider-test", GATEWAY)
         };
-        let mut set = set("http-probe", loopback_constraints(&authority));
-        if default_present {
-            set.default_secret_use = Some(DefaultSecretUse {
-                drn: secret_drn(),
-                sink: DefaultSecretSink::HttpBearer,
-            });
-        }
+        let constraints = if default_present {
+            defaulted(&authority, secret_drn().as_str())
+        } else {
+            catalog([(
+                "http-probe.fetch",
+                set("http-probe", loopback_constraints(&authority)),
+            )])
+        };
         let broker = TestBroker::new(
             "broker-default-proposal",
             registry,
             http_probe_secret_engine(&format!("{capability_policy}\n{secret_policy}")),
-            catalog([("http-probe.fetch", set)]),
+            constraints,
         )
         .build()
         .unwrap()
@@ -2166,10 +2125,10 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
         "broker-model-selected-drn",
         registry,
         http_probe_secret_engine(&policy),
-        catalog([(
+        picks_secret(catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints(&authority)),
-        )]),
+        )])),
     )
     .build()
     .expect("broker")
@@ -2278,10 +2237,10 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
                 "{}\n{policy}",
                 http_policy("caller", "provider-test", "http-probe.fetch")
             )),
-            catalog([(
+            picks_secret(catalog([(
                 "http-probe.fetch",
                 set("http-probe", loopback_constraints("127.0.0.1:9")),
-            )]),
+            )])),
         )
         .build()
         .expect("broker")
@@ -2375,10 +2334,10 @@ fn basic_secret_broker(
         broker,
         registry,
         http_probe_secret_engine(&policy),
-        catalog([(
+        picks_secret(catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints(authority)),
-        )]),
+        )])),
     )
     .build()
     .expect("broker")

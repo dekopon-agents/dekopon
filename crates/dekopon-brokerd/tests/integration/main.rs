@@ -4,6 +4,7 @@
 )]
 mod audit_stdout;
 mod check_access;
+mod credentials;
 mod env_file;
 mod examples;
 mod ipc_process;

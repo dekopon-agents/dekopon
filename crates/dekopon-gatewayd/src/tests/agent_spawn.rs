@@ -300,9 +300,9 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "providerSettings": {"gateway-control": {"origin": audience}},
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
         "principals": {"alice": {"subjects": [SUBJECT]}},
+        "agents": {"writer": {"credentials": {"gateway-control": [SECRET]}}},
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
         "capabilities": {"gateway-control": {
-            "defaultSecretUse": {"drn": SECRET, "sink": "httpBearer"},
             "constraints": {"timeoutMs": 30000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
                 "maxRequestBytes": 4096, "maxResponseBytes": 4096, "propagateTrace": true,

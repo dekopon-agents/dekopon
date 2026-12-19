@@ -18,7 +18,6 @@ principals:
 
 capabilities:
   http-probe:
-    defaultSecretUse: { drn: "drn:secret:slack/team", sink: httpBearer }
     capabilities:
       http-probe.fetch:
         constraints:
@@ -37,6 +36,11 @@ capabilities:
                   allowed: [limit, cursor]
 
 agents:
+  reader:
+    credentials:
+      http-probe:
+        default: ["drn:secret:slack/team"]
+        pick: ["drn:secret:slack/archive"]
   archivist:
-    secrets:
-      "drn:secret:slack/team": "drn:secret:slack/archive"
+    credentials:
+      http-probe: ["drn:secret:slack/archive"]

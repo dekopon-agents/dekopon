@@ -8,7 +8,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, MAX_FAILURE_MESSAGE_BYTES, PrincipalId,
-    ProviderFailureDetail, ProviderId, SecretDrn, SecretSinkKind, SecretUseProposal,
+    ProviderFailureDetail, ProviderId, SecretUseProposal,
 };
 
 use super::{
@@ -72,7 +72,6 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     let policy = PolicyEngine::new("", &world).expect("policy");
     let set = ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: pin.provider_id().clone(),
         effect: EffectKind::ReadOnly,
@@ -531,7 +530,6 @@ fn capability_authority_commits_exactly_these_fields() {
 
     let set = ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "cli-probe".parse().expect("valid provider fixture"),
         effect: dekopon_capability::EffectKind::ReadOnly,
@@ -541,9 +539,6 @@ fn capability_authority_commits_exactly_these_fields() {
     let mut encoded = AuthorityEncoder::new();
     encode_capability_authority(
         &mut encoded,
-        &Actor::Agent {
-            agent: "reviewer".parse().expect("agent"),
-        },
         &"cli-probe.upper"
             .parse::<CapabilityId>()
             .expect("valid fixture"),
@@ -551,6 +546,7 @@ fn capability_authority_commits_exactly_these_fields() {
         Some(&SecretUseProposal::HttpBearer {
             secret: "drn:secret:probe/token".parse().expect("secret DRN"),
         }),
+        Some(&"drn:secret:vm/login".parse().expect("egress DRN")),
         "sha256:artifact",
     );
 
@@ -564,6 +560,7 @@ fn capability_authority_commits_exactly_these_fields() {
             "defaultSecretDrn",
             "defaultSecretSink",
             "defaultSecretBasicUsername.present",
+            "egressProfileDrn",
             "execution.timeoutMs",
             "execution.http.present",
             "execution.storage.present",
@@ -585,13 +582,11 @@ fn capability_authority_commits_exactly_these_fields() {
     let mut encoded = AuthorityEncoder::new();
     encode_capability_authority(
         &mut encoded,
-        &Actor::Agent {
-            agent: "reviewer".parse().expect("agent"),
-        },
         &"cli-probe.upper"
             .parse::<CapabilityId>()
             .expect("valid fixture"),
         &shared,
+        None,
         None,
         "sha256:artifact",
     );
@@ -880,7 +875,6 @@ fn policy_http_scope_values_are_bounded() {
     fn constrain(http: dekopon_capability::HttpConstraints) -> ConstraintSet {
         ConstraintSet {
             egress_profile: None,
-            default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "cli-probe".parse().expect("provider"),
             effect: dekopon_capability::EffectKind::ReadOnly,
@@ -967,82 +961,45 @@ fn policy_http_scope_values_are_bounded() {
 }
 
 #[test]
-fn an_agent_swaps_only_the_default_its_set_already_names() {
-    let document = r#"{
-        "defaultSecretUse": { "drn": "drn:secret:github/app-ville", "sink": "httpBearer" },
-        "provider": "gh",
-        "effect": "external-write",
-        "risk": "Medium",
-        "constraints": { "timeoutMs": 1000 }
-    }"#;
-    let named =
-        serde_json::from_str::<super::ConstraintSet>(document).expect("authored set decodes");
-    let unnamed = super::ConstraintSet {
-        egress_profile: None,
-        default_secret_use: None,
-        ..named.clone()
-    };
-    let agent = |name: &str| name.parse::<AgentId>().expect("valid agent");
-    let drn = |value: &str| value.parse::<SecretDrn>().expect("secret DRN");
-    let catalog = super::ConstraintCatalog::new([(
-        "gh.pull-request.merge"
-            .parse::<CapabilityId>()
-            .expect("valid capability"),
-        named.clone(),
-    )])
-    .expect("one set builds a catalog")
-    .with_agent_secrets(BTreeMap::from([(
-        agent("lange-family"),
-        BTreeMap::from([(
-            drn("drn:secret:github/app-ville"),
-            drn("drn:secret:github/pat-chat-is-this-real"),
-        )]),
-    )]));
-    let actor = |name: &str| Actor::Agent { agent: agent(name) };
-    let effective = |set: &ConstraintSet, actor: &Actor| -> Option<(String, SecretSinkKind)> {
-        catalog
-            .effective_default(set, actor)
-            .map(|(secret, sink)| (secret.as_str().to_owned(), sink))
-    };
+fn the_short_list_is_one_default_and_then_picks() {
+    let decode =
+        |value: serde_json::Value| serde_json::from_value::<super::ProviderCredentials>(value);
+    let long = decode(serde_json::json!({
+        "default": ["drn:secret:example/app-a"],
+        "pick": ["drn:secret:example/app-b", "drn:secret:example/app-c"],
+    }))
+    .expect("the long form decodes");
+    assert_eq!(
+        decode(serde_json::json!([
+            "drn:secret:example/app-a",
+            "drn:secret:example/app-b",
+            "drn:secret:example/app-c",
+        ]))
+        .expect("the short form decodes"),
+        long
+    );
+    assert_eq!(
+        decode(serde_json::json!([])).expect("an empty list decodes"),
+        super::ProviderCredentials::default()
+    );
+    decode(serde_json::json!({ "defaults": [] })).expect_err("an unknown role is refused");
+}
 
-    assert_eq!(
-        effective(&named, &actor("lange-family")),
-        Some((
-            "drn:secret:github/pat-chat-is-this-real".to_owned(),
-            SecretSinkKind::HttpBearer
-        ))
-    );
-    assert_eq!(
-        effective(&named, &actor("ville-github")),
-        Some((
-            "drn:secret:github/app-ville".to_owned(),
-            SecretSinkKind::HttpBearer
-        ))
-    );
-    assert_eq!(
-        effective(
-            &named,
-            &Actor::Service {
-                principal: "local-user"
-                    .parse::<PrincipalId>()
-                    .expect("valid principal"),
-            }
+#[test]
+fn a_constraint_set_naming_a_credential_does_not_decode() {
+    let set = serde_json::to_value(http_probe_set()).expect("constraint set serializes");
+    serde_json::from_value::<ConstraintSet>(set.clone()).expect("a plain set decodes");
+    for (key, value) in [
+        ("credential", serde_json::json!("example")),
+        (
+            "defaultSecretUse",
+            serde_json::json!({"drn": "drn:secret:example/app-a", "sink": "httpBearer"}),
         ),
-        Some((
-            "drn:secret:github/app-ville".to_owned(),
-            SecretSinkKind::HttpBearer
-        ))
-    );
-    assert_eq!(effective(&unnamed, &actor("lange-family")), None);
-
-    assert!(
-        serde_json::from_str::<super::ConstraintSet>(&document.replace(
-            r#""provider": "gh","#,
-            r#""provider": "gh", "credential": "github-pat","#,
-        ))
-        .is_err(),
-        "the retired credential key must not decode"
-    );
+    ] {
+        let mut named = set.clone();
+        named[key] = value;
+        serde_json::from_value::<ConstraintSet>(named).expect_err(key);
+    }
 }
 
 #[test]
@@ -1237,7 +1194,6 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
             capability.clone(),
             ConstraintSet {
                 egress_profile: None,
-                default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: provider_id,
                 effect: EffectKind::ReadOnly,
@@ -1336,7 +1292,6 @@ fn asset_grants_preserve_effect_classes_and_admit_http_beside_storage() {
     };
     let mut set = ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "probe".parse().unwrap(),
         effect: EffectKind::LocalWrite,
@@ -1394,7 +1349,6 @@ fn storage_retention_policy_rejects_conflicts_for_one_resource_family() {
     use dekopon_capability::{EffectKind, StorageRetention};
     let make = |retention| ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "storage-probe".parse().unwrap(),
         effect: EffectKind::ReadOnly,
@@ -1545,7 +1499,6 @@ fn storage_set(
 ) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: provider.parse().unwrap(),
         effect: match access {
@@ -1842,7 +1795,6 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
     .unwrap();
     let set = ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "gh".parse().unwrap(),
         effect: EffectKind::ReadOnly,
@@ -2059,38 +2011,6 @@ fn capability_routes_have_distinct_stable_names() {
     assert_eq!(names.len(), 4);
     assert!(!names.contains(""));
     assert!(!names.contains("xyzzy"));
-}
-
-#[test]
-fn a_default_secret_use_field_deserializes_to_some() {
-    let set = |extra: serde_json::Value| {
-        let mut value = serde_json::to_value(storage_set(
-            "storage-probe",
-            StorageInterface::DurableFiles,
-            StorageAccess::ReadOnly,
-            StorageScope::Agent,
-            dekopon_capability::StorageRetention::Keep,
-            None,
-        ))
-        .expect("constraint set serializes");
-        value
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        serde_json::from_value::<ConstraintSet>(value).expect("constraint set")
-    };
-    assert_eq!(set(serde_json::json!({})).default_secret_use, None);
-    let secret = set(serde_json::json!({
-        "defaultSecretUse": {"drn": "drn:secret:api/token", "sink": "httpBearer"}
-    }));
-    assert_eq!(
-        secret
-            .default_secret_use
-            .expect("a present field decodes")
-            .drn
-            .as_str(),
-        "drn:secret:api/token"
-    );
 }
 
 fn two_probe_sets() -> ConstraintCatalog {
@@ -2510,7 +2430,6 @@ fn memory_route_sets() -> Vec<(CapabilityId, ConstraintSet)> {
 fn http_probe_set() -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "http-probe".parse().expect("provider"),
         effect: dekopon_capability::EffectKind::ReadOnly,
@@ -2538,7 +2457,6 @@ fn cli_probe_set(
 ) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "cli-probe".parse().expect("provider"),
         effect,
@@ -2576,6 +2494,7 @@ struct SurfaceBroker<'a> {
     memory_config: ChatMemoryConfig,
     binding: super::SecretUseBinding,
     groups: Vec<(&'a str, &'a str)>,
+    credentials: serde_json::Value,
 }
 
 impl<'a> SurfaceBroker<'a> {
@@ -2626,7 +2545,13 @@ impl<'a> SurfaceBroker<'a> {
             memory_config: valid_memory_config(),
             binding: http_probe_binding(),
             groups: Vec::new(),
+            credentials: serde_json::json!({}),
         }
+    }
+
+    fn with_credentials(mut self, credentials: serde_json::Value) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     fn with_group_members(mut self, members: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
@@ -2671,7 +2596,9 @@ impl<'a> SurfaceBroker<'a> {
                 .push_str(&permit("maintainer", "secret.use", "Secret", SECRET_DRN));
         }
         self.secret_binding = Some(revision);
-        self
+        self.with_credentials(serde_json::json!({
+            "reviewer": { "http-probe": { "pick": [SECRET_DRN] } }
+        }))
     }
 
     async fn build(self) -> Broker {
@@ -2723,7 +2650,11 @@ impl<'a> SurfaceBroker<'a> {
             registry,
             "broker".parse().expect("principal"),
             PolicyEngine::new(&self.policy, &world).expect("policy"),
-            ConstraintCatalog::new(self.constraints).expect("constraints"),
+            ConstraintCatalog::new(self.constraints)
+                .expect("constraints")
+                .with_agent_credentials(
+                    serde_json::from_value(self.credentials).expect("credentials"),
+                ),
             IdentityDirectory::new(self.identities.iter().map(|(subject, principal)| {
                 (
                     subject.parse().expect("subject"),
@@ -2773,28 +2704,135 @@ fn surface(broker: &Broker, memory_route: bool) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn an_egress_profile_for_one_agent_leaves_another_agents_authority_generation_alone() {
-    let dirs = [(); 4].map(|()| tempfile::tempdir().expect("tempdir"));
+async fn an_egress_profile_another_agent_lists_leaves_the_callers_authority_generation_alone() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
     let mut surfaces = Vec::new();
-    for (dir, agents) in dirs.iter().zip([
-        None,
-        Some(Some("builder")),
-        Some(Some("reviewer")),
-        Some(None),
-    ]) {
-        let mut broker = SurfaceBroker::new(dir.path(), &[("cli-probe.upper", "cli-probe")]);
-        broker.constraints[0].1.egress_profile = agents.map(|agent| super::EgressProfile {
-            drn: SECRET_DRN.parse().expect("secret"),
-            agents: agent.map(|agent| [agent.parse().expect("agent")].into()),
-        });
+    for (dir, agent) in dirs.iter().zip([None, Some("builder"), Some("reviewer")]) {
+        let mut broker = SurfaceBroker::new(dir.path(), &[("cli-probe.upper", "cli-probe")])
+            .with_policy(EGRESS_PERMIT);
+        if let Some(agent) = agent {
+            broker.constraints[0].1.egress_profile = Some(super::EgressProfile {
+                drn: SECRET_DRN.parse().expect("secret"),
+            });
+            broker = broker.with_credentials(serde_json::json!({
+                agent: { "cli-probe": { "egress": [SECRET_DRN] } }
+            }));
+        }
         surfaces.push(surface(&broker.build().await, false));
     }
-    let [bare, others, own, every] = &surfaces[..] else {
-        panic!("four surfaces");
+    let [bare, others, own] = &surfaces[..] else {
+        panic!("three surfaces");
     };
     assert_eq!(others, bare, "the caller is reviewer, not builder");
     assert_ne!(own, bare);
-    assert_eq!(own, every);
+}
+
+const EGRESS_PERMIT: &str = r#"@id("egress")
+    permit(principal, action == Dekopon::Action::"secret.use", resource)
+    when { context.selection == "egress" };"#;
+
+#[tokio::test]
+async fn the_authority_shows_an_egress_binding_only_for_a_push_the_agent_lists_and_cedar_allows() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    let effective = ["http-probe.fetch".parse().expect("capability")].into();
+    let listed = serde_json::json!({ "reviewer": { "http-probe": { "egress": [SECRET_DRN] } } });
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
+    let mut surfaces = Vec::new();
+    for (dir, (credentials, policy, shown)) in dirs.iter().zip([
+        (listed.clone(), EGRESS_PERMIT, 1),
+        (listed, "", 0),
+        (
+            serde_json::json!({ "builder": { "http-probe": { "egress": [SECRET_DRN] } } }),
+            EGRESS_PERMIT,
+            0,
+        ),
+    ]) {
+        let mut broker = SurfaceBroker::new(dir.path(), &[("http-probe.fetch", "http-probe")])
+            .with_policy(policy)
+            .with_binding(super::SecretUseBinding {
+                binding_id: "http-probe-login".to_owned(),
+                sink: dekopon_core::SecretSinkKind::VmEgressProfile,
+                ..http_probe_binding()
+            })
+            .with_credentials(credentials.clone());
+        broker.secret_binding = Some(None);
+        for (capability, set) in &mut broker.constraints {
+            if capability.as_str() == "http-probe.fetch" {
+                set.egress_profile = Some(super::EgressProfile {
+                    drn: SECRET_DRN.parse().expect("secret"),
+                });
+            }
+        }
+        let broker = broker.build().await;
+        let bindings = broker.authorized_bindings(&context, &effective);
+        assert_eq!(bindings.len(), shown, "{credentials} {policy}");
+        assert!(
+            bindings
+                .iter()
+                .all(|(binding, _)| binding.binding_id == "http-probe-login")
+        );
+        surfaces.push(surface(&broker, false));
+    }
+    let [allowed, denied, unlisted] = &surfaces[..] else {
+        panic!("three surfaces");
+    };
+    assert_eq!(denied, unlisted, "a push Cedar refuses is no authority");
+    assert_ne!(allowed, unlisted);
+}
+
+#[tokio::test]
+async fn an_any_secret_permit_shows_an_agent_only_the_bindings_it_lists() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    let effective = ["http-probe.fetch".parse().expect("capability")].into();
+    let dirs = [(); 4].map(|()| tempfile::tempdir().expect("tempdir"));
+    for (dir, (credentials, shown)) in dirs.iter().zip([
+        (serde_json::json!({}), 0),
+        (
+            serde_json::json!({ "archivist": { "http-probe": [SECRET_DRN] } }),
+            0,
+        ),
+        (
+            serde_json::json!({ "reviewer": { "http-probe": { "egress": [SECRET_DRN] } } }),
+            0,
+        ),
+        (
+            serde_json::json!({ "reviewer": { "http-probe": { "pick": [SECRET_DRN] } } }),
+            1,
+        ),
+    ]) {
+        let broker = SurfaceBroker::new(dir.path(), &[("http-probe.fetch", "http-probe")])
+            .with_policy(
+                r#"@id("any-secret")
+                   permit(principal, action == Dekopon::Action::"secret.use", resource);"#,
+            )
+            .with_secret(false, None)
+            .with_credentials(credentials.clone())
+            .build()
+            .await;
+        assert_eq!(
+            broker.authorized_bindings(&context, &effective).len(),
+            shown,
+            "{credentials}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4615,7 +4653,6 @@ async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::In
             capability.clone(),
             ConstraintSet {
                 egress_profile: None,
-                default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: provider_id,
                 effect: EffectKind::ReadOnly,
@@ -5857,7 +5894,6 @@ fn workspace_retention_is_keyed_by_pool_isolation() {
     use dekopon_storage_host::PoolIsolation;
     let make = |provider: &str, isolation, retention| ConstraintSet {
         egress_profile: None,
-        default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: provider.parse().expect("provider"),
         effect: dekopon_capability::EffectKind::ReadOnly,

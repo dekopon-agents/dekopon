@@ -17,7 +17,7 @@ socketPath: /home/you/.local/run/dekopon/broker.sock
 
 
 # Relative to this file's directory. Copy secret-map.yaml.example and `chmod 600` it. Startup fails
-# closed if it is missing, group-readable, or binds the default below other than once per capability.
+# closed if it is missing, group-readable, or binds a listed credential twice for one capability.
 secretMapPath: secret-map.yaml
 policiesPath: policies.cedar
 
@@ -61,16 +61,20 @@ principals:
     githubLogin: alice-dev
     subjects: [drn:slack:user:t0123abcd:u0123abcd]
 
+agents:
+  # The credentials this agent may hold, per provider; an agent with no entry calls without one. The
+  # secret map binds each to hosts, methods and paths; it is injected inside the native HTTP engine,
+  # and the model, the shell session and the guest component never observe it.
+  conditional-writer:
+    credentials:
+      http-probe: ["drn:secret:example/api-token"]
+
 capabilities:
   # One block per provider. Only the capabilities listed under it run: an unlisted one, including
   # one a provider upgrade adds, is denied `unconstrained-capability` before Cedar is consulted, and
   # a policy naming one refuses startup when `strict` is set. Each listed capability inherits the
-  # provider's default secret and constraints; a field it sets replaces the inherited one whole.
-  #
-  # The secret map binds the default to hosts, methods and paths; it is injected inside the native
-  # HTTP engine, and the model, the shell session and the guest component never observe it.
+  # provider's constraints; a field it sets replaces the inherited one whole.
   http-probe:
-    defaultSecretUse: { drn: "drn:secret:example/api-token", sink: httpBearer }
     constraints:
       http:
         allowedHosts: [api.example.com]

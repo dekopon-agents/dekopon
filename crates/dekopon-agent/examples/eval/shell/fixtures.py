@@ -142,6 +142,7 @@ def configure(root, cache, port):
     (root / "dummy").write_text("only-for-the-local-benchmark")
     secrets = []
     capabilities = {}
+    credentials = {}
 
     def grant(provider, names, **limits):
         capabilities[provider] = {
@@ -159,7 +160,7 @@ def configure(root, cache, port):
             "maxRequestBytes": 65536, "maxResponseBytes": 4194304,
         })
         drn = f"drn:secret:bench/{provider}"
-        capabilities[provider]["defaultSecretUse"] = {"drn": drn, "sink": "httpBearer"}
+        credentials[provider] = [drn]
         secrets.append({
             "drn": drn, "destinations": [host],
             "source": {"kind": "secureFile", "path": str(root / "dummy")},
@@ -200,6 +201,7 @@ when {{ context.agent == "bench" && context has transport && context.transport =
                         "actor": {"type": "service", "principal": "bench-gateway"},
                         "attestor": {"namespaces": ["drn:slack:*:t0bench:*"]}}],
         "principals": {"bench": {"subjects": ["drn:slack:user:t0bench:u0bench"]}},
+        "agents": {"bench": {"credentials": credentials}},
         "capabilities": capabilities,
         "storage": {"rootPath": str(root / "storage"), "maxRootBytes": 536870912, "maxNamespaces": 500,
                     "maxNamespaceBytes": 67108864, "maxFilesPerNamespace": 64, "maxFileBytes": 16777216,
