@@ -552,6 +552,10 @@ mod tests {
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(
+            run("tail --help").output,
+            "tail: -n N --lines N -N -n +N -c N -c +N --bytes N\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+        );
+        assert_eq!(
             run("cat --help").output,
             "cat: -n --number\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
         );

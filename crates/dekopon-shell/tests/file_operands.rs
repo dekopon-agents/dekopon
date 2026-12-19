@@ -44,10 +44,12 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
     ("grep -m 2 -n a", b"a\nb\na\na\n", b"1:a\n3:a\n", 0),
     ("grep -n -m 1 -A 3 a", b"a\nb\na\nc\nd\n", b"1:a\n2-b\n3-a\n4-c\n", 0),
     ("grep -m 2 -B 1 a", b"x\na\ny\na\nz\na\n", b"x\na\ny\na\n", 0),
-    ("grep -m 0 a", b"a\n", b"", 1),
+    ("grep -F a", b"a", b"a\n", 0),
+    ("grep -m 1 -A 1 a", b"a\nb", b"a\nb\n", 0),
     ("grep -v -m 2 a", b"a\nb\nc\nd\n", b"b\nc\n", 0),
     ("grep -o -n foo", b"xx foo bar foo\nnone\nfoo\n", b"1:foo\n1:foo\n3:foo\n", 0),
     ("grep -o -i foo", b"FooBAR foo\n", b"Foo\nfoo\n", 0),
+    ("grep -oiF ΣΟΣ", "ΣΟΣ\n".as_bytes(), "ΣΟΣ\n".as_bytes(), 0),
     ("grep -n -o -C 1 a", b"x\na\nb\nc\nd\na\ne\n", b"2:a\n--\n6:a\n", 0),
     ("grep -o -c a", b"aa\nb\n", b"1\n", 0),
     ("grep -o -E '[0-9]+'", b"a1b22\nc333", b"1\n22\n333\n", 0),
@@ -66,6 +68,8 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
     ("jq '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"\"done\"\n", 0),
     ("jq -r '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"done\n", 0),
     ("jq -c '.n'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"[1,2]\n", 0),
+    ("jq -s 'length'", b"1\n2\n", b"2\n", 0),
+    ("jq -n '.'", b"1\n2\n", b"null\n", 0),
 ];
 
 fn shell_threads() -> dekopon_process::ShellThreads {
@@ -126,7 +130,7 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
         "empty.txt" => String::new(),
         "huge.txt" => "0123456789abcde\n".repeat(READ_LIMIT / 16 + 1),
         "cut-off.txt" => "one\ntwo\n".to_owned(),
-        "job.json" => r#"{"output":"done","n":[1,2]}"#.to_owned(),
+        "big.json" => r#"{"a":2}"#.to_owned(),
         "denied.txt" => {
             return Err(CapabilityCallResult::Denied {
                 reason: "policy refused this path".to_owned(),
@@ -498,20 +502,32 @@ fn sipping_commands_print_what_gnu_prints_over_a_buffer_and_a_file() {
 }
 
 #[test]
+fn grep_zero_limit_skips_the_operand_even_in_count_mode() {
+    for flags in ["-m 0", "-m 0 -c"] {
+        for setup in ["", "printf hit > big.txt; "] {
+            let (outcome, proposals) = run(&format!("{setup}grep {flags} hit big.txt"));
+            assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+            assert_eq!(outcome.output, "", "{flags}");
+            assert!(proposals.is_empty(), "{proposals:?}");
+        }
+    }
+}
+
+#[test]
 fn jq_reads_a_workspace_file_with_one_call_and_fails_like_the_others_without_the_grant() {
-    let (outcome, proposals) = run("jq '.n[1]' job.json");
+    let (outcome, proposals) = run("jq '.a' big.json");
     assert_eq!(outcome.output, "2", "{outcome:?}");
     assert_eq!(outcome.capability_calls, 1, "{outcome:?}");
-    assert_eq!(proposals, [json!({"path": "job.json"})]);
+    assert_eq!(proposals, [json!({"path": "big.json"})]);
 
     let workspace = Workspace {
         granted: false,
         ..Workspace::default()
     };
-    let outcome = run_in(&workspace, "jq '.n[1]' job.json");
+    let outcome = run_in(&workspace, "jq '.a' big.json");
     assert_eq!(
         outcome.output,
-        "jq: job.json: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
+        "jq: big.json: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
     );
     assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
     assert_eq!(outcome.capability_calls, 0, "{outcome:?}");

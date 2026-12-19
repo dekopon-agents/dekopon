@@ -249,12 +249,12 @@ fn last_bytes(
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
         let keep = &chunk[chunk.len().saturating_sub(count)..];
-        let grown = (window.len() + keep.len()).min(count) - window.len();
+        let grown = keep.len().min(count - window.len());
         if grown > 0 {
             charge = Some(budget.charge_entry::<()>(charge.take(), grown as u64)?);
         }
+        window.drain(..keep.len() - grown);
         window.extend(keep);
-        window.drain(..window.len().saturating_sub(count));
     }
     let (front, back) = window.as_slices();
     for part in front.chunks(CHUNK_BYTES).chain(back.chunks(CHUNK_BYTES)) {

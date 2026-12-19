@@ -1091,8 +1091,10 @@ fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
 }
 
 #[test]
-fn grep_and_sed_stream_fragmented_lines_without_adding_newlines() {
+fn grep_terminates_a_fragmented_last_line_and_sed_preserves_it() {
     assert_eq!(output("printf 'abc\\ndef' | grep -n -E '^d'"), "2:def");
+    assert_eq!(output("printf 'abc\\ndef' | grep -m1 def | wc -c"), "4");
+    assert_eq!(output("printf 'abc\\ndef' | sed -n '2p' | wc -c"), "3");
     assert_eq!(
         output("printf 'abc\\ndef' | sed -E 's/([a-z]+)/x/g'"),
         "x\nx"
@@ -1107,6 +1109,10 @@ fn grep_and_sed_stream_fragmented_lines_without_adding_newlines() {
 
 #[test]
 fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
+    assert_eq!(
+        output("printf 'unread\\n' | { grep -m 0 -c hit; cat; }"),
+        "unread"
+    );
     assert_eq!(
         output("printf 'a\\nb\\n' | grep -qc b; echo ${PIPESTATUS[@]}"),
         "0 0"

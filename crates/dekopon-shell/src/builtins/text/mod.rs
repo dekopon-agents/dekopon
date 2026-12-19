@@ -147,7 +147,7 @@ impl Pattern {
         let needle = literal_pattern(command, needle)?;
         Ok(Self::Literal {
             needle: if ignore_case {
-                needle.to_lowercase()
+                folded_chars(&needle).collect()
             } else {
                 needle
             },
@@ -160,7 +160,7 @@ impl Pattern {
     pub(crate) fn fixed(needle: &str, ignore_case: bool) -> Self {
         Self::Literal {
             needle: if ignore_case {
-                needle.to_lowercase()
+                folded_chars(needle).collect()
             } else {
                 needle.to_owned()
             },
@@ -230,15 +230,12 @@ impl Pattern {
             } => (needle, *anchored_start, *anchored_end, *ignore_case),
         };
         let folded_len = if ignore_case {
-            line.chars()
-                .flat_map(char::to_lowercase)
-                .map(char::len_utf8)
-                .sum::<usize>()
+            folded_chars(line).map(char::len_utf8).sum::<usize>()
         } else {
             0
         };
         let _charge = budget.charge_value_bytes(folded_len as u64)?;
-        let folded = ignore_case.then(|| line.to_lowercase());
+        let folded = ignore_case.then(|| folded_chars(line).collect::<String>());
         let candidate = folded.as_deref().unwrap_or(line);
         Ok(match (anchored_start, anchored_end) {
             (true, true) => candidate == needle,
@@ -256,6 +253,10 @@ impl Pattern {
         )
         .expect("test pattern fits the default retention budget")
     }
+}
+
+fn folded_chars(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase)
 }
 
 fn folded_match_end(line: &str, start: usize, needle: &str) -> Option<usize> {

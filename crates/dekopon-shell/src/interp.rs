@@ -2746,6 +2746,9 @@ impl<'a> Evaluator<'a> {
             Err(failure) => return self.failed(failure),
         };
         let mode = match &parsed {
+            ParsedStream::Text(operation) if operation.skips_input() => {
+                return Ok(Executed::Result(CommandResult::status(ExitCode::FAILURE)));
+            }
             ParsedStream::Cat([]) => {
                 if self.stdout.is_none()
                     && self.captures.is_empty()
