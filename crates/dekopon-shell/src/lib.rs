@@ -1634,6 +1634,48 @@ mod tests {
                 }
             ));
         }
+        for lines in [4200, 4000] {
+            let source =
+                format!(r#"awk 'BEGIN {{ for (i=0; i<{lines}; i++) printf "%04095d\n", i }}'"#);
+            for script in [
+                format!("{{ {source} >&2; }} 2>&1 | cat"),
+                format!("{{ {source} | cat >&2; }} 2>&1 | cat"),
+                format!("{{ {source} >&2; }} 2>buf; cat buf | cat"),
+                format!(r#"printf '%s\n' "$({{ {source} >&2; }} 2>&1)""#),
+                format!(r#"{{ {source} >&2; }} 2>buf; printf '%s\n' "$(cat buf)""#),
+                format!("{{ {source} >&2; }} 2>buf; grep 0 buf"),
+            ] {
+                let outcome = spooling_run(&script);
+                if lines == 4200 {
+                    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{script}");
+                    assert_eq!(
+                        outcome.output,
+                        "dekopon-shell: incomplete input: capture cut short by 425984 bytes",
+                        "{script}"
+                    );
+                    assert!(outcome.whole.is_none(), "{script}");
+                } else {
+                    assert_eq!(
+                        outcome.exit_code,
+                        ExitCode::SUCCESS,
+                        "{script}: {}",
+                        outcome.output
+                    );
+                    assert!(
+                        spooled_bytes(&outcome) == expected.as_bytes()[..16_384_000],
+                        "{script}"
+                    );
+                    let (_, receipt) = outcome.whole.unwrap().settle(
+                        crate::Kept::Spooled {
+                            id: "output".into(),
+                        },
+                        outcome.output,
+                    );
+                    assert_eq!((receipt.bytes, receipt.lines), (16_384_000, 4000));
+                    assert!(matches!(receipt.copy, CopyStatus::Whole { .. }));
+                }
+            }
+        }
     }
 
     #[test]

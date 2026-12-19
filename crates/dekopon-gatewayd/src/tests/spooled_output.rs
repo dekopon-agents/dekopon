@@ -330,6 +330,7 @@ fn producer(lines: usize) -> String {
 async fn check_copy(script: &str, expected: &str, receipt: &str) {
     let (tool, spools) = one_turn(Workspace::Writes, script).await;
     assert_eq!(spools.len(), 1, "{script}: {tool}");
+    assert!(tool.ends_with("[exit code: 0]"), "{script}: {tool}");
     let spool = &spools[0];
     let len = expected.len().min(16_777_216);
     assert_eq!(spool.bytes.len(), len, "{script}");
@@ -358,9 +359,29 @@ async fn receipts_match_the_descriptor_prefix_across_redirected_pipelines() {
             format!("{source} | cat >&2"),
             format!("{source} | cat | cat >&2"),
             format!("{{ {source} | cat >&2; }} 2>&1"),
-            source,
+            source.clone(),
         ] {
             check_copy(&script, &expected, receipt).await;
+        }
+        for script in [
+            format!("{{ {source} >&2; }} 2>&1 | cat"),
+            format!("{{ {source} | cat >&2; }} 2>&1 | cat"),
+            format!("{{ {source} >&2; }} 2>buf; cat buf | cat"),
+            format!(r#"printf '%s\n' "$({{ {source} >&2; }} 2>&1)""#),
+            format!(r#"{{ {source} >&2; }} 2>buf; printf '%s\n' "$(cat buf)""#),
+            format!("{{ {source} >&2; }} 2>buf; grep 0 buf"),
+        ] {
+            if lines == 4000 {
+                check_copy(&script, &expected, receipt).await;
+            } else {
+                let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+                assert!(spools.is_empty(), "{script}");
+                assert_eq!(
+                    tool,
+                    "dekopon-shell: incomplete input: capture cut short by 425984 bytes\n[exit code: 1]",
+                    "{script}"
+                );
+            }
         }
     }
 }

@@ -191,7 +191,9 @@ impl From<CommandFailure> for RunError {
             CommandFailure::Fatal(FatalError::Limit(limit)) => Self::Awk(AwkError::Limit(limit)),
             other @ (CommandFailure::Status { .. }
             | CommandFailure::Fatal(
-                FatalError::Unsupported(_) | FatalError::Assertion(_),
+                FatalError::Unsupported(_)
+                | FatalError::Assertion(_)
+                | FatalError::IncompleteCapture { .. },
             )) => Self::Output(other),
         }
     }

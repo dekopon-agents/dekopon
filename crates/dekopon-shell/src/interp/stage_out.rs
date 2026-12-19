@@ -171,7 +171,7 @@ impl StageOut {
         &self,
         evaluator: &mut Evaluator<'_>,
         result: CommandResult,
-    ) -> Result<(), LimitExceeded> {
+    ) -> Result<(), FatalError> {
         match &self.destination {
             Destination::Discard => {}
             Destination::Diagnostics | Destination::Buffer(_) => {
@@ -224,11 +224,22 @@ impl StageOut {
         Ok(())
     }
 
+    fn check_input(&self, bytes: &CapturedBytes) -> Result<(), FatalError> {
+        match self.destination {
+            Destination::Pipe | Destination::Capture => bytes.require_complete(),
+            Destination::Discard
+            | Destination::Diagnostics
+            | Destination::Buffer(_)
+            | Destination::Terminal => Ok(()),
+        }
+    }
+
     pub(super) fn merged(
         &self,
         evaluator: &mut Evaluator<'_>,
         bytes: CapturedBytes,
-    ) -> Result<(), LimitExceeded> {
+    ) -> Result<(), FatalError> {
+        self.check_input(&bytes)?;
         match &self.destination {
             Destination::Discard => {}
             Destination::Diagnostics => {
@@ -398,6 +409,7 @@ impl StageOut {
         let Some(buffer) = evaluator.buffers.get(name) else {
             return evaluator.cat_file(name, sink);
         };
+        self.check_input(buffer).map_err(CommandFailure::Fatal)?;
         let bytes = &buffer.prefix;
         match &self.destination {
             Destination::Discard => {}

@@ -96,6 +96,7 @@ pub(crate) enum FatalError {
     Limit(LimitExceeded),
     Unsupported(String),
     Assertion(String),
+    IncompleteCapture { omitted: u64 },
 }
 
 pub(crate) struct BuiltinContext<'a> {

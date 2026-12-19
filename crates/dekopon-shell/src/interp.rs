@@ -191,7 +191,7 @@ impl Builtin {
     fn run(
         self,
         evaluator: &mut Evaluator<'_>,
-        arguments: &[String],
+        arguments: &mut [String],
         input: StageInput,
         mode: BuiltinMode,
         stdout_sink: &Sink,
@@ -211,7 +211,13 @@ impl Builtin {
                 return evaluator.run_simple_builtin(builtins::misc::echo, arguments, input);
             }
             Self::Printf => {
-                return evaluator.run_simple_builtin(builtins::misc::printf, arguments, input);
+                drop(input);
+                let result = builtins::misc::printf(
+                    &mut evaluator.budget,
+                    arguments,
+                    &mut evaluator.expansion_charges,
+                );
+                return evaluator.completed(result);
             }
             Self::Test => {
                 return evaluator.run_simple_builtin(builtins::misc::test, arguments, input);
@@ -493,6 +499,13 @@ impl Omitted {
 }
 
 impl CapturedBytes {
+    fn require_complete(&self) -> Result<(), FatalError> {
+        match self.omitted.bytes {
+            0 => Ok(()),
+            omitted => Err(FatalError::IncompleteCapture { omitted }),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.prefix.is_empty() && self.omitted.bytes == 0
     }
@@ -961,6 +974,9 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
             "dekopon-shell: all {maximum} shell threads this process allows are busy; run fewer pipeline stages or provider calls at once, or retry later"
         ),
         FatalError::Limit(LimitExceeded::Cancelled) => "dekopon-shell: script cancelled".to_owned(),
+        FatalError::IncompleteCapture { omitted } => {
+            format!("dekopon-shell: incomplete input: capture cut short by {omitted} bytes")
+        }
         FatalError::Unsupported(reason) | FatalError::Assertion(reason) => {
             format!("dekopon-shell: {reason}")
         }
@@ -998,11 +1014,11 @@ impl<'a> Evaluator<'a> {
             .is_some_and(|depth| self.captures.len() <= depth)
     }
 
-    fn emit(&mut self, result: CommandResult) -> Result<(), LimitExceeded> {
+    fn emit(&mut self, result: CommandResult) -> Result<(), FatalError> {
         self.emit_to(result, &Sink::Value)
     }
 
-    fn emit_to(&mut self, mut result: CommandResult, sink: &Sink) -> Result<(), LimitExceeded> {
+    fn emit_to(&mut self, mut result: CommandResult, sink: &Sink) -> Result<(), FatalError> {
         if result.value.is_null() && result.merged.is_empty() {
             return Ok(());
         }
@@ -2343,7 +2359,7 @@ impl<'a> Evaluator<'a> {
         self.budget.charge_step()?;
 
         self.last_substitution_status = ExitCode::SUCCESS;
-        let argv = match self.expand_command_argv(&command.words) {
+        let mut argv = match self.expand_command_argv(&command.words) {
             Ok(argv) => argv,
             Err(failure) => {
                 return self.failed(failure);
@@ -2434,7 +2450,7 @@ impl<'a> Evaluator<'a> {
         if let Sink::Buffer { name, .. } = &stdout {
             self.active_buffer = Some((name.clone(), self.captures.len()));
         }
-        let executed = self.run_argv(&argv, input, literal_help, &stdout);
+        let executed = self.run_argv(&mut argv, input, literal_help, &stdout);
         if let TailHold::Held(held) = &mut self.tail {
             held.stderr = stderr.clone();
         }
@@ -2630,21 +2646,36 @@ impl<'a> Evaluator<'a> {
 
     fn run_argv(
         &mut self,
-        argv: &[crate::Arg],
+        argv: &mut [crate::Arg],
         input: StageInput,
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        let typed_arguments = &argv[1..];
-        let argv = argv.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let command = argv[0].as_str();
-        let arguments = &argv[1..];
+        let command = argv[0].to_string();
+        let command = command.as_str();
+        let typed_arguments = &mut argv[1..];
 
         let (kind, resolution) = if ControlWord::lookup(command).is_some() {
             (CommandKind::Control, None)
         } else {
             let resolution = builtins::resolve(command, &self.function_names, self.invoker);
             (CommandKind::of(&resolution), Some(resolution))
+        };
+        let mut arguments: Vec<_> = match resolution {
+            Some(Resolution::Builtin(_)) => typed_arguments
+                .iter_mut()
+                .map(|arg| match arg {
+                    crate::Arg::Text(text) => std::mem::take(text),
+                    crate::Arg::Asset(number) => number.to_string(),
+                })
+                .collect(),
+            None
+            | Some(
+                Resolution::ProviderCommand
+                | Resolution::NotFound
+                | Resolution::Function
+                | Resolution::Rejected(_),
+            ) => typed_arguments.iter().map(ToString::to_string).collect(),
         };
         self.counters.charge(kind);
         let span = telemetry::command_span(
@@ -2656,12 +2687,12 @@ impl<'a> Evaluator<'a> {
         let _entered = span.enter();
         let traced = !span.is_disabled();
         if traced {
-            telemetry::record_arguments(&span, arguments);
+            telemetry::record_arguments(&span, &arguments);
         }
 
         let executed = self.dispatch_command(
             command,
-            arguments,
+            &mut arguments,
             resolution,
             typed_arguments,
             input,
@@ -2788,6 +2819,7 @@ impl<'a> Evaluator<'a> {
         let Some(bytes) = self.buffers.get(name) else {
             return Ok(TextInput::File(name));
         };
+        bytes.require_complete().map_err(CommandFailure::Fatal)?;
         let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
         let reader = PipeReader::from_bytes(bytes.prefix.clone(), None, telemetry::stage_read);
         Ok(TextInput::Stream(StageInput::Piped(reader), Some(charge)))
@@ -2872,7 +2904,7 @@ impl<'a> Evaluator<'a> {
     fn dispatch_command(
         &mut self,
         command: &str,
-        arguments: &[String],
+        arguments: &mut [String],
         resolution: Option<Resolution>,
         typed_arguments: &[crate::Arg],
         input: StageInput,
@@ -3410,6 +3442,7 @@ impl<'a> Evaluator<'a> {
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
+        let _template_charges = std::mem::take(&mut self.expansion_charges);
         let template = match xargs::parse(arguments) {
             Ok(template) => template,
             Err(failure) => {
@@ -3454,7 +3487,7 @@ impl<'a> Evaluator<'a> {
             let invocation = template.expand(&text);
             {
                 match self.run_argv(
-                    &invocation
+                    &mut invocation
                         .into_iter()
                         .map(crate::Arg::Text)
                         .collect::<Vec<_>>(),
@@ -5291,11 +5324,18 @@ fn retain_value(
     value: &Value,
     charges: &mut Vec<dekopon_process::RetainedBytes>,
 ) -> Result<(), LimitExceeded> {
+    retain_bytes(budget, value_bytes(value), charges)
+}
+
+pub(crate) fn retain_bytes(
+    budget: &Budget,
+    needed: u64,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+) -> Result<(), LimitExceeded> {
     let charged: u64 = charges
         .iter()
         .map(dekopon_process::RetainedBytes::bytes)
         .sum();
-    let needed = value_bytes(value);
     if needed > charged {
         charges.push(budget.charge_value_bytes(needed - charged)?);
     } else {
