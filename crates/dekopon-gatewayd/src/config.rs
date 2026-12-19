@@ -1058,6 +1058,8 @@ pub enum MemoryConfig {
         capture: Option<CaptureConfig>,
         #[serde(default)]
         selection: Option<SelectionConfig>,
+        #[serde(default)]
+        forgetting: dekopon_agent::memory_tools::Forgetting,
     },
 }
 
@@ -1081,6 +1083,7 @@ impl Default for MemoryConfig {
             summaries: None,
             capture: None,
             selection: None,
+            forgetting: dekopon_agent::memory_tools::Forgetting::Off,
         }
     }
 }
@@ -3284,6 +3287,7 @@ fn resolve_with_service(
                 summaries,
                 capture,
                 selection,
+                forgetting,
             } => {
                 let max_bytes = max_bytes.unwrap_or(if stored {
                     memory::STORED_MEMORY_MAX_BYTES
@@ -3298,6 +3302,7 @@ fn resolve_with_service(
                             summaries,
                             capture,
                             selection,
+                            forgetting,
                         },
                         agent: agent_memory,
                         max_turns,
@@ -3341,6 +3346,13 @@ fn resolve_with_service(
                 }
                 if !stored && forget_after_ms.is_some() {
                     problems.push(ConfigProblem::ForgetAfterWithoutStorage { route: index });
+                }
+                match forgetting {
+                    dekopon_agent::memory_tools::Forgetting::On if !stored => {
+                        problems.push(ConfigProblem::ForgettingWithoutStorage { route: index });
+                    }
+                    dekopon_agent::memory_tools::Forgetting::On
+                    | dekopon_agent::memory_tools::Forgetting::Off => {}
                 }
                 MemoryPolicy::Persistent(MemoryWindow {
                     level,
@@ -4189,6 +4201,8 @@ pub enum ConfigProblem {
     RetiredRecall { route: usize },
     #[error("routes[{route}].memory.forgetAfterMs requires sessions.memory.path")]
     ForgetAfterWithoutStorage { route: usize },
+    #[error("routes[{route}].memory.forgetting requires sessions.memory.path")]
+    ForgettingWithoutStorage { route: usize },
     #[error(
         "an environment variable name is not valid; transports and models name variables, never secrets"
     )]

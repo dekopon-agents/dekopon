@@ -242,6 +242,7 @@ pub struct KnobOverrides {
     pub summaries: Option<SummariesConfig>,
     pub capture: Option<CaptureConfig>,
     pub selection: Option<SelectionConfig>,
+    pub forgetting: dekopon_agent::memory_tools::Forgetting,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -302,6 +303,7 @@ pub struct MemoryKnobs {
     pub summaries: Option<ResolvedSummaries>,
     pub capture_max_item_bytes: NonZeroU32,
     pub selection: Selection,
+    pub forgetting: dekopon_agent::memory_tools::Forgetting,
 }
 
 pub const DEFAULT_HOT_TURNS: usize = 10;
@@ -478,6 +480,7 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
         summaries,
         capture_max_item_bytes,
         selection,
+        forgetting: inputs.route.forgetting,
     })
 }
 

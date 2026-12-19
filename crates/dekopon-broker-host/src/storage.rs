@@ -1422,7 +1422,7 @@ mod workspace_tests {
         commit(&mut succeeded, "f", b"new").await;
         assert_eq!(fixture.read("f").await.as_deref(), Some(&b"old"[..]));
         let evidence = succeeded.storage.finish(true).await.expect("finish");
-        assert_eq!(evidence.map(|evidence| evidence.syncs), Some(1));
+        assert_eq!(evidence.map(|evidence| evidence.syncs), Some(0));
         assert_eq!(fixture.read("f").await.as_deref(), Some(&b"new"[..]));
     }
 

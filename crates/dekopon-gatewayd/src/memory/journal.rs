@@ -797,6 +797,40 @@ impl Journal {
         }
     }
 
+    // Records are matched by turn, which a rewrite never changes, not by their renumbered ids.
+    pub(crate) fn forget(
+        &self,
+        stem: &str,
+        turns: &BTreeSet<TurnId>,
+        requeue: &mut dyn FnMut(Replacement),
+    ) -> Result<BTreeSet<TurnId>, JournalError> {
+        let _lock = self.lock.lock();
+        let _assets = AssetSync(self);
+        let path = self.path(stem);
+        match records::scan_path(&path) {
+            Ok(snapshot) => {
+                snapshot.tail.trim(&path)?;
+            }
+            Err(JournalError::Io {
+                kind: io::ErrorKind::NotFound,
+            }) => return Ok(BTreeSet::new()),
+            Err(error) => return Err(error),
+        }
+        let mut removed = BTreeSet::new();
+        let rewritten = records::rewrite_path(&path, |header| {
+            let forgotten = turns.contains(&header.turn);
+            if forgotten {
+                removed.insert(header.turn);
+            }
+            !forgotten
+        })?;
+        if rewritten.survivors == 0 {
+            remove(&path);
+        }
+        requeue(rewritten.replacement(stem));
+        Ok(removed)
+    }
+
     fn enforce_caps(&self) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);

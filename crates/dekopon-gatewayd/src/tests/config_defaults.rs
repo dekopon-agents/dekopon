@@ -209,6 +209,10 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
         [100, 400]
     );
     assert_eq!(knobs.selection, crate::config::memory::Selection::Ladder);
+    assert_eq!(
+        knobs.forgetting,
+        dekopon_agent::memory_tools::Forgetting::Off
+    );
     match config.routes[0].memory {
         MemoryPolicy::Persistent(window) => {
             assert_eq!(window.limits.max_bytes, 512 * 1024);
@@ -216,7 +220,7 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
         MemoryPolicy::OneShot => panic!("persistent route"),
     }
     input["routes"][0]["memory"] = json!({"mode": "persistent", "hotTurns": 2, "summaries": "off",
-        "selection": {"decider": {"capability": "decide.choose", "backend": "openrouter-luna",
+        "forgetting": "on", "selection": {"decider": {"capability": "decide.choose", "backend": "openrouter-luna",
             "model": "openai/gpt-6-luna-decisions", "requireProbabilities": false}}});
     let config = load(directory.path(), &input)
         .await
@@ -224,6 +228,10 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
     let knobs = config.routes[0].memory_knobs.clone().expect("knobs");
     assert_eq!(knobs.hot_turns.get(), 2);
     assert!(knobs.summaries.is_none());
+    assert_eq!(
+        knobs.forgetting,
+        dekopon_agent::memory_tools::Forgetting::On
+    );
     assert!(matches!(
         knobs.selection,
         crate::config::memory::Selection::Decider(_)

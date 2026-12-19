@@ -788,21 +788,6 @@ fn journal_path(journal: &Path, stem: &str) -> PathBuf {
     journal.join(format!("{stem}.jsonl"))
 }
 
-fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: id.into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: name.to_owned(),
-                arguments: arguments.to_string(),
-            },
-        }],
-        None,
-    )
-}
-
 fn body_kinds(body: &Value) -> Vec<String> {
     body.as_array()
         .expect("a body array")
@@ -3346,8 +3331,8 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             .set_pin(Target::Asset(asset.number), "native")
             .unwrap();
     }
-    for line in tools.into_pins() {
-        assert!(world.journal.write_pin(&world.stem, line).unwrap());
+    for (id, pin) in tools.into_pins() {
+        assert!(world.journal.write_pin_for(&world.stem, pin, id).unwrap());
     }
     world.arrive(&["application/pdf"], Some(&vec![9; 6 * 1024 * 1024]), 1);
     let snapshot = world.snapshot();

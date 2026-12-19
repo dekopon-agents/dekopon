@@ -194,7 +194,7 @@ async fn a_held_write_publishes_on_commit_and_not_before() {
     let put = put.unwrap();
     assert!(held.is_some_and(|usage| usage.fuel > 0 && usage.peak_memory_bytes > 0));
     assert_eq!(put.usage, held);
-    assert_eq!(put.storage.map(|evidence| evidence.syncs), Some(1));
+    assert_eq!(put.storage.map(|evidence| evidence.syncs), Some(0));
     assert_eq!(host.read(), written("new"));
 }
 

@@ -82,6 +82,7 @@ pub(crate) use failover::Failover;
 mod learned;
 mod participants;
 mod slack_history;
+mod slack_messages;
 pub(crate) mod thread_assets;
 
 pub(crate) const DEFAULT_STRANGER_REPLY: &str =
@@ -2432,8 +2433,14 @@ struct Turn {
     request: Option<String>,
     images: Vec<dekopon_agent::attachment::GeneratedImage>,
     commit: Option<Commit>,
-    pins: Vec<crate::memory::record::PinLine>,
-    choice: Option<crate::memory::record::ChoiceLine>,
+    pins: Vec<(
+        crate::memory::record::TurnId,
+        crate::memory::record::PinLine,
+    )>,
+    choice: Option<(
+        crate::memory::record::TurnId,
+        crate::memory::record::ChoiceLine,
+    )>,
     recalled: Option<journal::records::Snapshot>,
 }
 
@@ -3565,12 +3572,12 @@ async fn session_turn(
         instructions.push_str("\n\n");
         instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
     }
-    let can_post = !is_digest
+    let slack_turn = !is_digest
         && driver.slack().is_some()
-        && matches!(message.reply, ReplyTarget::Slack { .. })
-        && leg.is_granted(BrokerLeg::POST);
-    if can_post && leg.has_command_word("chat-progress") {
-        instructions.push_str("\n\nUse `chat-progress --post 'text'` to send a separate message now to this Slack conversation. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
+        && matches!(message.reply, ReplyTarget::Slack { .. });
+    let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
+    if can_post && leg.has_command_word("chat") {
+        instructions.push_str("\n\nUse `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
     }
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
@@ -3600,6 +3607,16 @@ async fn session_turn(
         message.transport.to_string(),
     )
     .with_preflight(driver.attachment_preflight());
+    let attachments = if slack_turn {
+        slack_messages::offer(
+            attachments,
+            driver,
+            message.reply.clone(),
+            cancellation.signal(),
+        )
+    } else {
+        attachments
+    };
     let attachments = Arc::new(if can_post {
         progress.with_posts(
             attachments,
@@ -3847,6 +3864,16 @@ async fn session_turn(
         .as_ref()
         .filter(|_| runner.journal.is_some())
         .map(|knobs| knobs.capture_max_item_bytes.get() as usize);
+    let forgetting = knobs
+        .as_ref()
+        .map_or(dekopon_agent::memory_tools::Forgetting::Off, |knobs| {
+            knobs.forgetting
+        });
+    let forget_summaries = runner.summaries.clone();
+    let durable = match &memory_surface {
+        Some(_) => crate::memory::journal::tools::Durable::Present,
+        None => crate::memory::journal::tools::Durable::Absent,
+    };
     let memory_journal = runner
         .journal
         .as_ref()
@@ -3948,7 +3975,8 @@ async fn session_turn(
                             &crate::memory::project::decider_labels(record),
                             &crate::memory::decider::evidence(&snapshot.records, now_ms),
                             now_ms,
-                        );
+                        )
+                        .map(|choice| (record.header.turn, choice));
                     }
                     match crate::memory::project::project(
                         &crate::memory::project::ProjectionInput {
@@ -4170,6 +4198,15 @@ async fn session_turn(
                         sealed_at_ms: memory_seal.map(journal::millis),
                     },
                 );
+                let tools = match forgetting {
+                    dekopon_agent::memory_tools::Forgetting::Off => tools,
+                    dekopon_agent::memory_tools::Forgetting::On => {
+                        tools.with_forgetting(crate::memory::journal::tools::ForgetGrant {
+                            summaries: forget_summaries.as_ref(),
+                            durable,
+                        })
+                    }
+                };
                 match attachment_targets {
                     dekopon_agent::memory_tools::AttachmentTargets::Off => tools,
                     dekopon_agent::memory_tools::AttachmentTargets::On => {

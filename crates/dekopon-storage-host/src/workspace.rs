@@ -457,7 +457,7 @@ impl Workspace {
         summary
     }
 
-    // Publishes already flushed their data, so this reaches only the renames.
+    // Publishes never sync, so this flushes workspace file data as well as the renames.
     pub(crate) fn flush(&self) {
         if !self.pools_root.is_dir() {
             return;
@@ -1346,10 +1346,6 @@ impl Swap {
 fn publish_all(pool: &Pool, mut writes: Vec<Staging>) -> Result<(), WorkspaceError> {
     for staging in &mut writes {
         staging.reconcile()?;
-        staging
-            .file
-            .sync_data()
-            .map_err(host_failure(&staging.path))?;
     }
     let paths = writes
         .iter()
@@ -1472,10 +1468,6 @@ impl StagedFile {
     fn publish_absent(self) -> Result<bool, WorkspaceError> {
         let mut staging = self.staging;
         staging.reconcile()?;
-        staging
-            .file
-            .sync_data()
-            .map_err(host_failure(&staging.path))?;
         let pool = Arc::clone(&staging.pool);
         let _guard = pool.locks.lock(&[&staging.path], &pool.shared.lock_stats);
         let dest = pool.host_path(&staging.path);
@@ -1622,11 +1614,7 @@ impl WorkspaceSession {
         fields.extend(counters.iter().map(<[u8; 8]>::as_slice));
         let evidence = StorageEvidence {
             operations: self.operations,
-            syncs: if matches!(published, Some(Ok(()))) {
-                committed
-            } else {
-                0
-            },
+            syncs: 0,
             quota_denials: self.quota_denials,
             read_bytes: self.read_bytes,
             write_bytes: self.write_bytes,

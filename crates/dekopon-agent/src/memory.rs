@@ -1,5 +1,6 @@
 use crate::{
     improvement::IMPROVEMENT_TOOL_NAME,
+    memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME},
     prompt::{AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, SCRIPT_TOOL_NAME},
     skills::SKILL_TOOL_NAME,
     wake::WAKE_TOOL_NAME,
@@ -79,11 +80,18 @@ pub enum Tool {
     ReadMemoryRecord,
     SetMemoryPin,
     ClearMemoryPin,
+    FindMemoryRecords,
+    ForgetMemoryRecords,
     InspectAgentConfig,
     SuggestImprovement,
     Wake,
     Rejected(Kept),
 }
+
+// A search result copies record text into this turn's record, where it would outlive a forget.
+const FIND_RESULT_NOT_KEPT: &str = "[find_memory_records results are not kept in memory]";
+const READ_RESULT_NOT_KEPT: &str =
+    "[read_memory_record results are not kept in memory when the same turn forgets a record]";
 
 impl Tool {
     fn named(name: &str, cap: usize) -> Self {
@@ -94,10 +102,29 @@ impl Tool {
             "read_memory_record" => Self::ReadMemoryRecord,
             "set_memory_pin" => Self::SetMemoryPin,
             "clear_memory_pin" => Self::ClearMemoryPin,
+            FIND_TOOL_NAME => Self::FindMemoryRecords,
+            FORGET_TOOL_NAME => Self::ForgetMemoryRecords,
             AGENT_CONFIG_TOOL_NAME => Self::InspectAgentConfig,
             IMPROVEMENT_TOOL_NAME => Self::SuggestImprovement,
             WAKE_TOOL_NAME => Self::Wake,
             _ => Self::Rejected(Kept::new(name, cap)),
+        }
+    }
+
+    fn kept_result<'a>(&self, text: &'a str) -> &'a str {
+        match self {
+            Self::FindMemoryRecords => FIND_RESULT_NOT_KEPT,
+            Self::Bash
+            | Self::ReadSkill
+            | Self::FetchChatAsset
+            | Self::ReadMemoryRecord
+            | Self::SetMemoryPin
+            | Self::ClearMemoryPin
+            | Self::ForgetMemoryRecords
+            | Self::InspectAgentConfig
+            | Self::SuggestImprovement
+            | Self::Wake
+            | Self::Rejected(_) => text,
         }
     }
 }
@@ -126,6 +153,12 @@ pub(crate) struct RecordBuilder {
     original: Vec<Item>,
     model: ModelKey,
     cap: usize,
+    reads: Reads,
+}
+
+enum Reads {
+    Kept,
+    Withheld,
 }
 
 impl RecordBuilder {
@@ -138,7 +171,14 @@ impl RecordBuilder {
                 .collect(),
             model,
             cap,
+            reads: Reads::Kept,
         }
+    }
+
+    // Record numbers move when a forget rewrites the journal, so every read in the turn is
+    // withheld rather than matched to the removed records; surviving records keep their own text.
+    pub(crate) fn withhold_reads(&mut self) {
+        self.reads = Reads::Withheld;
     }
 
     pub(crate) fn steer(&mut self, recorded: &str) {
@@ -185,16 +225,15 @@ impl RecordBuilder {
     }
 
     pub(crate) fn exchange(&mut self, call: &ModelToolCall, text: &str, outcome: Outcome) {
+        let tool = Tool::named(&call.function.name, self.cap);
+        let text = Kept::new(tool.kept_result(text), self.cap);
         self.original.push(Item::Exchange(Exchange {
             call: Call {
                 id: call.id.clone(),
-                tool: Tool::named(&call.function.name, self.cap),
+                tool,
                 arguments: Kept::new(&call.function.arguments, usize::MAX),
             },
-            result: ToolResult {
-                outcome,
-                text: Kept::new(text, self.cap),
-            },
+            result: ToolResult { outcome, text },
         }));
     }
 
@@ -219,7 +258,19 @@ impl RecordBuilder {
         }
     }
 
-    pub(crate) fn finish(self) -> CapturedTurn {
+    pub(crate) fn finish(mut self) -> CapturedTurn {
+        match self.reads {
+            Reads::Kept => {}
+            Reads::Withheld => {
+                for item in &mut self.original {
+                    if let Item::Exchange(exchange) = item
+                        && exchange.call.tool == Tool::ReadMemoryRecord
+                    {
+                        exchange.result.text = Kept::new(READ_RESULT_NOT_KEPT, self.cap);
+                    }
+                }
+            }
+        }
         CapturedTurn {
             original: self.original,
             model: self.model,
@@ -282,6 +333,75 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(exchange.call.arguments.text()).is_ok());
         assert_eq!(exchange.result.text.text().len(), cap);
         assert_eq!(exchange.result.text.original_bytes(), (cap * 2) as u64);
+    }
+
+    #[test]
+    fn a_memory_search_result_is_not_captured() {
+        let mut builder =
+            RecordBuilder::new(None, "user", ModelKey::new(Backend::Codex, "model"), 1024);
+        let call = ModelToolCall {
+            id: "find".into(),
+            kind: "function".into(),
+            function: ModelFunctionCall {
+                name: FIND_TOOL_NAME.into(),
+                arguments: r#"{"terms":["deploy"]}"#.into(),
+            },
+        };
+        builder.exchange(
+            &call,
+            "[memory #3] the Friday deploy plan",
+            Outcome::Exit(0),
+        );
+        let record = builder.finish();
+        let Item::Exchange(exchange) = &record.original[1] else {
+            panic!("expected exchange");
+        };
+        assert_eq!(exchange.call.tool, Tool::FindMemoryRecords);
+        assert_eq!(exchange.call.arguments.text(), r#"{"terms":["deploy"]}"#);
+        assert_eq!(exchange.result.text.text(), FIND_RESULT_NOT_KEPT);
+    }
+
+    #[test]
+    fn a_turn_that_forgets_keeps_no_record_text_it_read() {
+        let captured = |forgets: bool| {
+            let mut builder =
+                RecordBuilder::new(None, "user", ModelKey::new(Backend::Codex, "model"), 1024);
+            for arguments in [
+                r#"{"recordId":3,"representationId":"native"}"#,
+                r#"{"recordId":3,"representationId":"summary-1"}"#,
+                r#"{"recordId":3,"representationId":"native","range":[0,8]}"#,
+            ] {
+                let call = ModelToolCall {
+                    id: "read".into(),
+                    kind: "function".into(),
+                    function: ModelFunctionCall {
+                        name: "read_memory_record".into(),
+                        arguments: arguments.into(),
+                    },
+                };
+                builder.exchange(&call, "the Friday plan", Outcome::Exit(0));
+            }
+            if forgets {
+                builder.withhold_reads();
+            }
+            builder
+                .finish()
+                .original
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::Exchange(exchange) => Some(exchange.result.text.text().to_owned()),
+                    Item::Instruction(_)
+                    | Item::User(_)
+                    | Item::Steer(_)
+                    | Item::Assistant(_)
+                    | Item::Reasoning(_)
+                    | Item::Asset(_)
+                    | Item::Step => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(captured(true), [READ_RESULT_NOT_KEPT; 3]);
+        assert_eq!(captured(false), ["the Friday plan"; 3]);
     }
 
     #[test]
