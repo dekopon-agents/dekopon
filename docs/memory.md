@@ -5,19 +5,18 @@ keeps replayed history stable so the provider's prompt cache keeps matching.
 
 ## The journal and its summaries
 
-With storage configured, the gateway appends one record per persistent turn after the reply: the
-message as the model received it, then the answer, reasoning, and every tool call with its result.
-Outside a direct message, a message listing the conversation's files keeps only its text and
-arrival markers. A Slack room record keeps authored text, delivered replies, tool exchanges and
-room notices. It excludes unsent drafts and keeps the message as sent only without forwarded text.
-Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
-by age and per-agent size.
+With storage configured, the gateway appends one record per persistent turn after replying.
+It keeps the message as received by the model, answer, reasoning, tool calls and results.
+Outside direct messages, messages listing conversation files retain only text and arrival markers.
+Slack room records keep authored text, delivered replies, tool exchanges and room notices.
+They exclude unsent drafts and keep messages as sent only without forwarded text.
+Records are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
+[forgetting](#reading-back-and-pinning).
 
-Background summaries are off by default. Set `summaries: {}` on the route or agent to enable them.
+`summaries: {}` on the route or agent enables background summaries.
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
-No reply or turn waits on them, and a failed part stays failed, never faked.
-Summary calls are metered but never admitted against the agent's token budget, which does not cap
-them.
+Neither replies nor turns wait. Failed parts stay failed, never faked.
+Summary calls are metered outside the agent's token budget.
 
 ## The ladder
 
@@ -37,7 +36,6 @@ A repack starts with the newest `maxTurns` records. If they exceed their shared 
 the gateway steps down attachments, then older records, aiming to leave a quarter free.
 Hot records can use the full budget. The gateway drops them oldest first until they fit.
 If the newest record alone is too large, it trims tool results before dropping that record.
-The model sees which records were omitted.
 
 **Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
 summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
@@ -51,9 +49,10 @@ models default to `explicitPrefix`), a turn whose record reached the journal as 
 steer, job notice or natively shown fetched file, replays its instruction, message and each tool
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
-step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. In shared Slack history, removing
-forwarded text or a file list drops the turn's reasoning. An unsent draft breaks the match at its step.
+step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit
+or [withheld](#reading-back-and-pinning), and that last request was not a retry without reasoning.
+In shared Slack history, removing forwarded text or a file list drops the turn's reasoning. An
+unsent draft breaks the match at its step.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
@@ -62,10 +61,14 @@ thread send one key.
 
 ## Reading back and pinning
 
-`read_memory_record` returns any rung of a retained record, the original included, in bounded byte
-ranges. `set_memory_pin` fixes the rung a record or attachment replays at; `clear_memory_pin`
-removes it. A pin survives restarts but forces nothing: a repack can still step a pinned record
-down. Record reads enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
+The model can read any rung of a retained record and pin the rung a record or attachment replays
+at. A pin survives restarts but forces nothing: a repack can still step a pinned record down. Reads
+enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
+
+`forgetting: on` in a route's `memory` block lets the model remove records it judges about a topic,
+with summaries and pins, for every thread sharing the journal. Records withhold search results, and
+reads from a turn that forgets. Slack, the trace, durable memory and replies quoting a record keep
+copies. Anyone the route answers, or injected text, can trigger it.
 
 ## The decider
 

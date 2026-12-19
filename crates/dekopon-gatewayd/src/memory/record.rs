@@ -13,7 +13,7 @@ use std::{
 #[serde(transparent)]
 pub(crate) struct RecordId(pub NonZeroU64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct TurnId(pub u64);
 

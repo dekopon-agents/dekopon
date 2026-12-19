@@ -35,8 +35,8 @@ pub(crate) struct PostReply {
 pub(crate) struct Deferred {
     pub corrupt: Option<CorruptStem>,
     pub follows: Vec<PendingFollow>,
-    pub pins: Vec<PinLine>,
-    pub choice: Option<ChoiceLine>,
+    pub pins: Vec<(TurnId, PinLine)>,
+    pub choice: Option<(TurnId, ChoiceLine)>,
     pub record: Option<PostReply>,
 }
 
@@ -138,7 +138,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         record,
     } = deferred;
     if record.is_none() {
-        for pin in &pins {
+        for (_, pin) in &pins {
             pin_dropped(pin.record, pin.subject, "turn-not-persisted");
         }
     }
@@ -206,17 +206,19 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                     None
                 }
             };
-            for pin in pins {
+            for (turn, pin) in pins {
                 let record = pin.record;
                 let subject = pin.subject;
-                if appended.is_none() || !matches!(journal.write_pin(&stem, pin), Ok(true)) {
+                if appended.is_none()
+                    || !matches!(journal.write_pin_for(&stem, pin, turn), Ok(true))
+                {
                     pin_dropped(record, subject, "record-gone");
                 }
             }
-            if let Some(choice) = choice
+            if let Some((turn, choice)) = choice
                 && appended.is_some()
             {
-                let _written = journal.write_choice(&stem, choice);
+                let _written = journal.write_choice_for(&stem, choice, turn);
             }
             let record = appended
                 .as_ref()

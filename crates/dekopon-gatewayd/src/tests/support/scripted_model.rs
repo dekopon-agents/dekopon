@@ -152,6 +152,21 @@ pub(crate) fn answer(text: &str) -> AssistantTurn {
     AssistantTurn::new(Some(text.to_owned()), Vec::new(), None)
 }
 
+pub(crate) fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantTurn {
+    AssistantTurn::new(
+        None,
+        vec![ModelToolCall {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: name.to_owned(),
+                arguments: arguments.to_string(),
+            },
+        }],
+        None,
+    )
+}
+
 pub(crate) fn script_call(script: &str) -> AssistantTurn {
     AssistantTurn::new(
         None,
