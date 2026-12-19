@@ -2139,6 +2139,57 @@ async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_canno
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() {
+    let directory = temporary();
+    let routes = job_routes(directory.path(), None).await;
+    let listings = (0..7)
+        .map(|_| {
+            ResponseEnvelope::capabilities(
+                vec![capability("fs.read")],
+                vec!["fs".into()],
+                BTreeMap::new(),
+            )
+        })
+        .collect();
+    let (broker, mut observed) = host_stub_broker(directory.path(), listings).await;
+    let script = r#"big() { awk 'BEGIN { for (i=0; i<20; i++) printf "%01023d\n", i }'; }
+        { big & wait $!; big; } & wait $!; exit 1"#;
+    let models = ModelScript::new([watch(script), answer("watching")]);
+    let store = super::wakes::wake_store(directory.path());
+    let runner = watching(broker, &models, &store);
+    let inbound = super::wakes::slack_message("watch it");
+    let owner = JobOwner::of(&inbound);
+    let route = routes.route(&inbound).cloned().expect("routed");
+    let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    let check = |first| {
+        for (id, bytes, lines) in [(first, 20484, 21), (first + 1, 20480, 20)] {
+            let result = runner
+                .jobs
+                .result(&owner, JobId::new(id), None)
+                .expect(&receipt);
+            let output = &result.output;
+            assert_eq!((output.receipt.bytes, output.receipt.lines), (bytes, lines));
+            assert!(output.truncated && output.text.ends_with("19"));
+            assert_eq!(
+                output.receipt.copy,
+                dekopon_core::spool::CopyStatus::NotKept {
+                    reason: "watch probes are read-only".into(),
+                }
+            );
+        }
+    };
+    check(1);
+    tick_once(&runner, &routes, &store).await;
+    check(3);
+    while let Ok(request) = observed.try_recv() {
+        assert!(!matches!(
+            request.request,
+            BrokerRequest::SpoolOutput { .. }
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_watch_without_a_probe_job_grant_starts_no_job_in_baseline_or_tick() {
     let directory = temporary();
     let routes = job_routes(directory.path(), None).await;

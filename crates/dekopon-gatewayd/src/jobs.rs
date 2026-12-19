@@ -987,10 +987,16 @@ impl JobContext {
         let outcome =
             Interpreter::new(self.limits, tree.shell_threads().clone()).run_seed(seed, &leg, &tree);
         let expired = tree.expired();
-        let live = crate::spools::Live::default();
         Ended {
             exit: outcome.exit_code,
-            output: outcome.output.settle_job(|whole| live.keep(&leg, whole)),
+            output: outcome.output.settle_job(|whole| match self.trigger() {
+                Trigger::Probe => dekopon_shell::Kept::Failed {
+                    reason: "watch probes are read-only".into(),
+                },
+                Trigger::Message | Trigger::Wake | Trigger::Job => {
+                    crate::spools::Live::default().keep(&leg, whole)
+                }
+            }),
             assets: attachments.and_then(|(assets, slot)| {
                 let ids = slot.take_job_assets();
                 (!ids.is_empty()).then(|| (Arc::new(assets.access().clone()), ids))
