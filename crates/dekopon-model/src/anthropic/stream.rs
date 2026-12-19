@@ -199,7 +199,7 @@ impl Answer {
                         arguments.push_str("{}");
                     }
                     let input: &serde_json::value::RawValue = serde_json::from_str(arguments)
-                        .map_err(|error| secrets.decode_failure(error))?;
+                        .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
                     if !input.get().starts_with('{') {
                         return Err(ProtocolFailure::InvalidToolArguments {
                             name: secrets.sanitize(&call.function.name),
@@ -282,8 +282,8 @@ pub(super) async fn read(
             let SseEvent::Data(data) = event else {
                 return Err(ProtocolFailure::MissingTerminal.into());
             };
-            let event =
-                serde_json::from_str(data).map_err(|error| secrets.decode_failure(error))?;
+            let event = serde_json::from_str(data)
+                .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
             let event = match answer.apply(event, progress, secrets)? {
                 ControlFlow::Break(finished) => {
                     turn = Some(finished);

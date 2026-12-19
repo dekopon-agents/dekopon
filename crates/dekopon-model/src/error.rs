@@ -1,6 +1,8 @@
 use thiserror::Error;
 
-use crate::{asset::BlobError, chatgpt::ChatGptError, model::sanitize_diagnostic};
+use dekopon_model_auth::chatgpt::ChatGptError;
+
+use crate::{asset::BlobError, model::sanitize_diagnostic};
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]

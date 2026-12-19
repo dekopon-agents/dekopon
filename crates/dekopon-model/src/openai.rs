@@ -176,7 +176,7 @@ impl OpenAiClient {
             return response
                 .buffered(control, |bytes| {
                     let response: ChatResponse = serde_json::from_slice(bytes)
-                        .map_err(|error| secrets.decode_failure(error))?;
+                        .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
                     let reported = response
                         .model
                         .as_deref()
@@ -197,7 +197,7 @@ impl OpenAiClient {
                 }
                 SseEvent::Data(data) => {
                     let chunk = serde_json::from_str(data)
-                        .map_err(|error| secrets.decode_failure(error))?;
+                        .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
                     if state
                         .apply(
                             chunk,
@@ -696,7 +696,7 @@ impl WireToolCall {
             .function
             .ok_or_else(|| InferenceError::from(ProtocolFailure::IncompleteToolCall))?;
         let function = WireFunctionCall::deserialize(function)
-            .map_err(|error| secrets.decode_failure(error))?;
+            .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
         let arguments = match function.arguments {
             Value::String(arguments) if arguments.is_empty() => "{}".to_owned(),
             Value::String(arguments) => arguments,
@@ -714,8 +714,8 @@ impl WireToolCall {
         if call.id.is_empty() || function.name.is_empty() {
             return Err(ProtocolFailure::IncompleteToolCall.into());
         }
-        let parsed: Value =
-            serde_json::from_str(&arguments).map_err(|error| secrets.decode_failure(error))?;
+        let parsed: Value = serde_json::from_str(&arguments)
+            .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
         if !parsed.is_object() {
             return Err(ProtocolFailure::InvalidToolArguments {
                 name: secrets.sanitize(&function.name),
@@ -745,8 +745,8 @@ pub(crate) fn replay_transcript(
             Ok(ControlFlow::Break(()))
         }
         SseEvent::Data(data) => {
-            let chunk =
-                serde_json::from_str(data).map_err(|error| secrets.decode_failure(error))?;
+            let chunk = serde_json::from_str(data)
+                .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
             if state
                 .apply(chunk, &mut |event| event.deliver(on_event), secrets)?
                 .is_break()
@@ -937,7 +937,7 @@ impl ChatStream {
                 .function
                 .map(ChunkFunction::deserialize)
                 .transpose()
-                .map_err(|error| secrets.decode_failure(error))?
+                .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?
                 .unwrap_or_default()
         } else {
             ChunkFunction::default()

@@ -1,5 +1,4 @@
 use crate::{
-    chatgpt::{ChatGptError, CredentialFile, RefreshClient, ResolvedCredential, resolve_auth_path},
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{
@@ -16,6 +15,9 @@ use crate::{
     stream::{ModelText, TurnEvent},
 };
 use dekopon_core::offload;
+use dekopon_model_auth::chatgpt::{
+    ChatGptError, CredentialFile, RefreshClient, ResolvedCredential, resolve_auth_path,
+};
 use dekopon_model_token_governor::ModelUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -95,14 +97,14 @@ impl CodexClient {
         endpoint: String,
         extra_ca_bundles: &[dekopon_core::Redacted<String>],
     ) -> Result<Self, InferenceError> {
-        let refresh = RefreshClient::new(timeout, extra_ca_bundles)?;
+        let http = InferenceHttp::new(timeout, extra_ca_bundles)?;
         Ok(Self {
             name: model.clone(),
             identity: parking_lot::RwLock::new(ModelKey::new(crate::model::Backend::Codex, &model)),
             model,
             credential,
-            http: refresh.http.clone(),
-            refresh,
+            refresh: RefreshClient::new(http.client(), timeout),
+            http,
             endpoint,
             loopback: false,
         })
@@ -129,20 +131,20 @@ impl CodexClient {
         model: impl Into<String>,
         auth_path: Option<&Path>,
         timeout: Duration,
-        endpoints: crate::chatgpt::ChatGptEndpoints,
+        endpoints: dekopon_model_auth::chatgpt::ChatGptEndpoints,
+        responses: String,
         extra_ca_bundles: &[dekopon_core::Redacted<String>],
     ) -> Result<Self, InferenceError> {
         let model = model.into();
         Self::validate(&model, timeout)?;
         let path = resolve_auth_path(auth_path).map_err(AuthError::Credential)?;
-        let endpoint = endpoints.responses.clone();
         let credential =
             CredentialFile::with_endpoints(&path, endpoints).map_err(AuthError::Credential)?;
         Self::configured(
             model,
             Arc::new(credential),
             timeout,
-            endpoint,
+            responses,
             extra_ca_bundles,
         )
     }
@@ -511,8 +513,8 @@ impl CodexReducer<'_> {
         data: &str,
         observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
     ) -> Result<ControlFlow<()>, InferenceError> {
-        let event: Value =
-            serde_json::from_str(data).map_err(|error| self.secrets.decode_failure(error))?;
+        let event: Value = serde_json::from_str(data)
+            .map_err(|error| crate::diagnostic::decode_failure(self.secrets, error))?;
         let kind = event
             .get("type")
             .and_then(|kind| EventKind::deserialize(kind).ok());
@@ -547,8 +549,8 @@ impl CodexReducer<'_> {
         if kind.is_none() && !failed {
             return Ok(ControlFlow::Continue(()));
         }
-        let mut event =
-            WireEvent::deserialize(event).map_err(|error| self.secrets.decode_failure(error))?;
+        let mut event = WireEvent::deserialize(event)
+            .map_err(|error| crate::diagnostic::decode_failure(self.secrets, error))?;
         if let Some(usage) = event
             .response
             .as_mut()
@@ -741,7 +743,7 @@ impl CodexReducer<'_> {
         }
         WireItem::deserialize(value)
             .map(Some)
-            .map_err(|error| self.secrets.decode_failure(error).into())
+            .map_err(|error| crate::diagnostic::decode_failure(self.secrets, error).into())
     }
 
     fn finish_item(&mut self, mut value: Value) -> Result<(), InferenceError> {
@@ -845,7 +847,7 @@ impl CodexReducer<'_> {
                 return Err(invalid_event("incomplete function call"));
             }
             let arguments: Value = serde_json::from_str(&call.arguments)
-                .map_err(|error| self.secrets.decode_failure(error))?;
+                .map_err(|error| crate::diagnostic::decode_failure(self.secrets, error))?;
             if !arguments.is_object() {
                 return Err(ProtocolFailure::InvalidToolArguments {
                     name: self.secrets.sanitize(&call.name),
@@ -1231,15 +1233,18 @@ pub(crate) async fn request_body_json(
 }
 
 #[cfg(test)]
+mod subscription_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chatgpt::ChatGptEndpoints;
     use crate::{
         blocking::BlockingModel,
         inference::{InferenceModel, ModelClient},
         mock::{MockResponse, MockServer},
         model::ChatModel,
     };
+    use dekopon_model_auth::chatgpt::ChatGptEndpoints;
     use tempfile::TempDir;
     use tokio::sync::watch;
 
@@ -1252,6 +1257,7 @@ mod tests {
             Some(&directory.path().join("auth.json")),
             Duration::from_secs(2),
             ChatGptEndpoints::local(&server.base_url()),
+            format!("{}/responses", server.base_url()),
             &[],
         )
         .unwrap();
@@ -1532,6 +1538,7 @@ mod tests {
                 Some(&directory.path().join("auth.json")),
                 Duration::from_secs(2),
                 ChatGptEndpoints::local(&base),
+                format!("{base}/responses"),
                 &[],
             )
             .unwrap()
@@ -1783,6 +1790,7 @@ mod tests {
                     Some(&directory.path().join("auth.json")),
                     Duration::from_secs(10),
                     ChatGptEndpoints::local(&server.base_url()),
+                    format!("{}/responses", server.base_url()),
                     &[],
                 )
                 .unwrap();
@@ -2016,6 +2024,11 @@ mod tests {
         for stale_disk in [false, true] {
             let directory = TempDir::new().unwrap();
             write_credential(&directory, "initial", u64::MAX - 1);
+            let read_login = || {
+                let bytes = std::fs::read(directory.path().join("auth.json")).unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            };
+            let initial = read_login();
             let token = format!("header.{}.signature", URL_SAFE_NO_PAD.encode(
             br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account"}}"#
         ));
@@ -2032,14 +2045,13 @@ mod tests {
                 MockResponse::sse(include_str!("fixtures/codex-answer.sse")),
                 MockResponse::sse(include_str!("fixtures/codex-answer.sse")),
             ]);
-            let mut endpoints = ChatGptEndpoints::local(&oauth.base_url());
-            endpoints.responses = server.base_url();
             let client = Arc::new(ModelClient::Codex(
                 CodexClient::with_endpoints(
                     "gpt-test",
                     Some(&directory.path().join("auth.json")),
                     Duration::from_secs(2),
-                    endpoints,
+                    ChatGptEndpoints::local(&oauth.base_url()),
+                    server.base_url(),
                     &[],
                 )
                 .unwrap(),
@@ -2081,8 +2093,12 @@ mod tests {
             for request in &requests[..2] {
                 assert!(request.contains("Bearer synthetic-access-initial"));
             }
-            for request in &requests[2..] {
-                assert!(request.contains(&format!("Bearer {token}")));
+            assert!(requests[2].contains(&format!("Bearer {token}")));
+            if stale_disk {
+                assert!(requests[3].contains("Bearer synthetic-access-initial"));
+                assert_eq!(read_login(), initial);
+            } else {
+                assert!(requests[3].contains(&format!("Bearer {token}")));
             }
             assert_eq!(oauth.requests().len(), 1);
             assert!(oauth.requests()[0].contains("synthetic-refresh-initial"));

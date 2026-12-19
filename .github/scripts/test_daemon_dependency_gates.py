@@ -14,8 +14,9 @@ GATES = {
     "Verify gateway excludes privileged broker machinery": (
         "dekopon-gatewayd", ("broker", "broker-host", "brokerd", "http-host", "storage-host", "policy", "console", "tui")
     ),
-    # dekopon-model is deliberately not forbidden here: the broker's refreshing credential
-    # kind resolves through `dekopon_model::chatgpt::CredentialFile`.
+    # dekopon-model and dekopon-model-auth are deliberately not forbidden here: the broker's
+    # refreshing credential kind resolves through `dekopon_model_auth::chatgpt::CredentialFile`
+    # over dekopon-model's egress client.
     "Verify broker excludes unprivileged orchestration": (
         "dekopon-brokerd", ("agent", "shell", "process", "config", "console", "tui")
     ),

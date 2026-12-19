@@ -9,6 +9,8 @@ use crate::{
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, SseFramer, read_async_stream},
 };
+pub(crate) use dekopon_model_auth::http::MAX_BUFFERED_BYTES;
+use dekopon_model_auth::http::retry_after;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use std::{
     future::Future,
@@ -17,25 +19,44 @@ use std::{
 };
 use tracing::Instrument as _;
 
-pub(crate) const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
-
-pub(crate) fn retry_after(response: &reqwest::Response) -> Option<Duration> {
-    let value = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?;
-    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
-    }
-    httpdate::parse_http_date(value)
-        .ok()?
-        .duration_since(std::time::SystemTime::now())
-        .ok()
-}
-
 pub(crate) fn record_phase(phase: FailurePhase) {
     tracing::Span::current().record("error.phase", phase.as_str());
+}
+
+pub fn egress_client(
+    timeout: Duration,
+    extra_ca_bundles: &[dekopon_core::Redacted<String>],
+) -> Result<reqwest::Client, InferenceError> {
+    egress_client_from(reqwest::Client::builder(), timeout, extra_ca_bundles)
+}
+
+fn egress_client_from(
+    builder: reqwest::ClientBuilder,
+    timeout: Duration,
+    extra_ca_bundles: &[dekopon_core::Redacted<String>],
+) -> Result<reqwest::Client, InferenceError> {
+    if timeout.is_zero() {
+        return Err(RequestError::ZeroTimeout.into());
+    }
+    let mut builder = client_builder(
+        builder.use_rustls_tls(),
+        Timeout::Connect(timeout.min(Duration::from_secs(10))),
+        concat!("dekopon-model/", env!("CARGO_PKG_VERSION")),
+        [],
+    );
+    for pem in extra_ca_bundles {
+        let certificates = reqwest::Certificate::from_pem_bundle(pem.expose().as_bytes())
+            .map_err(|_error| RequestError::InvalidCaBundle)?;
+        if certificates.is_empty() {
+            return Err(RequestError::InvalidCaBundle.into());
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    builder
+        .build()
+        .map_err(|source| http_failure(FailurePhase::BeforeSend, None, source))
 }
 
 #[derive(Clone)]
@@ -48,37 +69,11 @@ impl InferenceHttp {
         timeout: Duration,
         extra_ca_bundles: &[dekopon_core::Redacted<String>],
     ) -> Result<Self, InferenceError> {
-        Self::from_builder(reqwest::Client::builder(), timeout, extra_ca_bundles)
+        egress_client(timeout, extra_ca_bundles).map(|client| Self { client })
     }
 
-    fn from_builder(
-        builder: reqwest::ClientBuilder,
-        timeout: Duration,
-        extra_ca_bundles: &[dekopon_core::Redacted<String>],
-    ) -> Result<Self, InferenceError> {
-        if timeout.is_zero() {
-            return Err(RequestError::ZeroTimeout.into());
-        }
-        let mut builder = client_builder(
-            builder.use_rustls_tls(),
-            Timeout::Connect(timeout.min(Duration::from_secs(10))),
-            concat!("dekopon-model/", env!("CARGO_PKG_VERSION")),
-            [],
-        );
-        for pem in extra_ca_bundles {
-            let certificates = reqwest::Certificate::from_pem_bundle(pem.expose().as_bytes())
-                .map_err(|_error| RequestError::InvalidCaBundle)?;
-            if certificates.is_empty() {
-                return Err(RequestError::InvalidCaBundle.into());
-            }
-            for certificate in certificates {
-                builder = builder.add_root_certificate(certificate);
-            }
-        }
-        let client = builder
-            .build()
-            .map_err(|source| http_failure(FailurePhase::BeforeSend, None, source))?;
-        Ok(Self { client })
+    pub(crate) fn client(&self) -> reqwest::Client {
+        self.client.clone()
     }
 
     pub(crate) fn post(&self, endpoint: &str) -> reqwest::RequestBuilder {
@@ -634,7 +629,7 @@ mod tests {
     #[tokio::test]
     async fn the_shared_client_ignores_ambient_proxy_configuration() {
         let server = MockServer::start(vec![MockResponse::json(serde_json::json!({}))]);
-        let http = InferenceHttp::from_builder(
+        let client = egress_client_from(
             reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap()),
             Duration::from_secs(2),
             &[],
@@ -642,7 +637,8 @@ mod tests {
         .unwrap();
         let endpoint = format!("{}/prefix/proxy", server.base_url());
         assert_eq!(
-            http.post(&endpoint)
+            client
+                .post(&endpoint)
                 .timeout(Duration::from_secs(2))
                 .send()
                 .await
@@ -673,6 +669,35 @@ mod tests {
             br#"{"redirect":true}"#
         );
         assert_eq!(server.request_uris(), [endpoint]);
+    }
+
+    #[tokio::test]
+    async fn an_egress_client_trusts_the_roots_it_was_given_and_no_other() {
+        let (root, config) = crate::mock::generated_refresh_issuer();
+        let (other, _) = crate::mock::generated_refresh_issuer();
+        let answer = || MockResponse::json(serde_json::json!({}));
+        let server = MockServer::start_tls(
+            [(); 3]
+                .map(|()| (answer(), std::sync::Arc::clone(&config)))
+                .into(),
+        );
+        let mut reached = Vec::new();
+        for roots in [vec![], vec![other.clone()], vec![other, root]] {
+            let client = egress_client(Duration::from_secs(2), &roots).unwrap();
+            reached.push(
+                client
+                    .post(server.base_url())
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                    .is_ok(),
+            );
+        }
+        assert_eq!(reached, [false, false, true]);
+        assert!(matches!(
+            egress_client(Duration::ZERO, &[]),
+            Err(InferenceError::InvalidRequest(RequestError::ZeroTimeout))
+        ));
     }
 
     async fn refusal_with_body(bytes: usize) -> ProviderFailure {

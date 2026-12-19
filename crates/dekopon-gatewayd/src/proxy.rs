@@ -347,14 +347,15 @@ fn build_with(
                 ..
             } => Upstream::Codex {
                 endpoint: CODEX_ENDPOINT.to_owned(),
-                refresh: dekopon_model::chatgpt::RefreshClient::new(
-                    std::time::Duration::from_millis(*timeout_ms),
-                    model.ca_bundles(),
-                )
-                .map_err(|source| ProxyStartError::Codex {
-                    model: name.clone(),
-                    source: Box::new(source),
-                })?,
+                refresh: {
+                    let timeout = std::time::Duration::from_millis(*timeout_ms);
+                    let client = dekopon_model::egress_client(timeout, model.ca_bundles())
+                        .map_err(|source| ProxyStartError::Codex {
+                            model: name.clone(),
+                            source: Box::new(source),
+                        })?;
+                    dekopon_model_auth::chatgpt::RefreshClient::new(client, timeout)
+                },
                 credential: credentials
                     .chatgpt_credential(auth_file.as_deref())
                     .map_err(|source| ProxyStartError::Codex {

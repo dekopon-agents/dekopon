@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use dekopon_broker_protocol::FrameLimits;
-use dekopon_model::chatgpt;
+use dekopon_model_auth::chatgpt;
 use dekopon_shell::CapabilityInvoker as _;
 use serde_json::json;
 

@@ -31,10 +31,8 @@ use axum::{
 };
 use bytes::Bytes;
 use dekopon_core::{AgentId, Redacted, VM_SESSION_HEADER, VmSession};
-use dekopon_model::{
-    chatgpt::{CredentialFile, RefreshClient},
-    wire::{Field, PeekError, RequestPeek},
-};
+use dekopon_model::wire::{Field, PeekError, RequestPeek};
+use dekopon_model_auth::chatgpt::{CredentialFile, RefreshClient};
 use dekopon_model_token_governor::{
     Call, Estimate, Metering, ModelUsage, Outcome, Sizes, Tokens, Via,
 };
@@ -509,7 +507,7 @@ async fn call(
 #[derive(Debug, thiserror::Error)]
 enum SendError {
     #[error("Codex credential is unavailable")]
-    Credential(#[source] dekopon_model::chatgpt::ChatGptError),
+    Credential(#[source] dekopon_model_auth::chatgpt::ChatGptError),
     #[error("upstream request failed")]
     Request(#[source] reqwest::Error),
 }
@@ -593,7 +591,7 @@ async fn codex_credential(
     credential: &Arc<CredentialFile>,
     refresh: &RefreshClient,
     rejected: Option<Redacted<String>>,
-) -> Result<dekopon_model::chatgpt::ResolvedCredential, SendError> {
+) -> Result<dekopon_model_auth::chatgpt::ResolvedCredential, SendError> {
     match rejected {
         Some(rejected) => credential.force_refresh(refresh, &rejected).await,
         None => credential.current(refresh).await,

@@ -594,7 +594,7 @@ struct GenerationState {
     discarded_record_markers: secrets::DiscardedRecordMarkers,
     reported: Option<RawCandidate>,
     rejected: Option<RawCandidate>,
-    retired_credentials: Vec<std::sync::Weak<dekopon_model::chatgpt::CredentialFile>>,
+    retired_credentials: Vec<std::sync::Weak<dekopon_model_auth::chatgpt::CredentialFile>>,
 }
 
 impl GenerationState {
@@ -1455,7 +1455,7 @@ async fn private_inputs(
 }
 
 struct PrivateInputs {
-    chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    chatgpt: Vec<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     secrets: dekopon_broker::SecretCatalog,
     scheduled: secrets::ScheduledCatalog,
     fingerprint: PrivateFingerprint,
@@ -1646,7 +1646,7 @@ enum Secrets {
 }
 
 struct Runtime {
-    chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    chatgpt: Vec<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     secrets: Secrets,
     fingerprint: Option<PrivateFingerprint>,
     storage: Option<dekopon_storage_host::StorageHost>,
@@ -1660,7 +1660,7 @@ struct Ready {
     identity_digest: String,
     broker: Arc<Broker>,
     scheduled: secrets::ScheduledCatalog,
-    chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
+    chatgpt: Vec<Arc<dekopon_model_auth::chatgpt::CredentialFile>>,
     identities: BTreeMap<u32, MappedPeer>,
     registry: BrokerProviderRegistry,
     credential_access: Option<CredentialAccess>,

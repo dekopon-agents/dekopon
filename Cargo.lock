@@ -1286,6 +1286,7 @@ dependencies = [
  "dekopon-config",
  "dekopon-core",
  "dekopon-model",
+ "dekopon-model-auth",
  "dekopon-model-token-governor",
  "dekopon-process",
  "dekopon-shell",
@@ -1409,6 +1410,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-model",
+ "dekopon-model-auth",
  "dekopon-policy",
  "dekopon-process",
  "dekopon-shell",
@@ -1532,6 +1534,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-model",
+ "dekopon-model-auth",
  "dekopon-model-proxy",
  "dekopon-model-token-governor",
  "dekopon-process",
@@ -1627,6 +1630,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "dekopon-core",
+ "dekopon-model-auth",
  "dekopon-model-token-governor",
  "dekopon-telemetry",
  "futures-util",
@@ -1653,6 +1657,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "dekopon-model-auth"
+version = "0.126.0"
+dependencies = [
+ "base64 0.23.1",
+ "dekopon-core",
+ "dekopon-model-auth",
+ "futures-util",
+ "getrandom 0.4.3",
+ "httpdate",
+ "parking_lot 0.13.0",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "dekopon-model-proxy"
 version = "0.126.0"
 dependencies = [
@@ -1661,6 +1689,7 @@ dependencies = [
  "bytes",
  "dekopon-core",
  "dekopon-model",
+ "dekopon-model-auth",
  "dekopon-model-token-governor",
  "dekopon-telemetry",
  "dekopon-test-support",
@@ -1872,6 +1901,7 @@ dependencies = [
  "dekopon-config",
  "dekopon-core",
  "dekopon-model",
+ "dekopon-model-auth",
  "dekopon-model-token-governor",
  "dekopon-process",
  "dekopon-protocol",

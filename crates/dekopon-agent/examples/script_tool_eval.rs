@@ -15,7 +15,6 @@ use dekopon_core::offload;
 use dekopon_model::{
     TurnEvent,
     blocking::BlockingModel,
-    chatgpt::CredentialFile,
     codex::CodexClient,
     error::{AuthError, InferenceError},
     inference::ModelClient,
@@ -27,6 +26,7 @@ use dekopon_model::{
         settings::{Routing, Settings},
     },
 };
+use dekopon_model_auth::chatgpt::CredentialFile;
 use dekopon_process::{CallBudget, Limits, ShellThreads, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, CommandRun, ScriptOutcome, Streams,

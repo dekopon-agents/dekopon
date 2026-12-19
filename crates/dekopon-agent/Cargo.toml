@@ -36,6 +36,7 @@ url.workspace = true
 
 [dev-dependencies]
 time = { workspace = true, features = ["parsing"] }
+dekopon-model-auth.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
 base64.workspace = true
 dekopon-capability.workspace = true

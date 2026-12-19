@@ -1,0 +1,757 @@
+use std::{
+    collections::BTreeMap, fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc,
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use dekopon_core::Redacted;
+use parking_lot::Mutex;
+use reqwest::Url;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+use tracing::instrument::WithSubscriber as _;
+
+use super::{
+    Claude, ClaudeCredentials, ClaudeEndpoints, ClaudeError, ClaudeLogin, CredentialFile,
+    RefreshClient, RefreshOutcome, export_credentials, login, login_with_endpoints, logout,
+};
+use crate::{
+    credential,
+    mock::{MockResponse, MockServer, client_trusting},
+};
+
+const CODE: &str = "code-sentinel-41aa";
+const ACCESS: &str = "access-sentinel-9b02";
+const REFRESH: &str = "refresh-sentinel-77fe";
+const NEW_ACCESS: &str = "access-sentinel-new-c3d4";
+const NEW_REFRESH: &str = "refresh-sentinel-new-e5f6";
+
+fn stored(expires_in: u64) -> ClaudeCredentials {
+    ClaudeCredentials {
+        version: 1,
+        access: Redacted::new(ACCESS.to_owned()),
+        refresh: Redacted::new(REFRESH.to_owned()),
+        expires_at: credential::unix_time().unwrap() + expires_in,
+        scopes: vec!["user:profile".to_owned()],
+    }
+}
+
+fn load(path: &Path) -> ClaudeCredentials {
+    credential::load::<Claude>(path).unwrap()
+}
+
+fn opened(path: &Path, server: &MockServer, expires_in: u64) -> Arc<CredentialFile> {
+    credential::save::<Claude>(path, &stored(expires_in)).unwrap();
+    Arc::new(
+        CredentialFile::with_endpoints(path, ClaudeEndpoints::local(&server.base_url())).unwrap(),
+    )
+}
+
+fn refresh_client() -> RefreshClient {
+    RefreshClient::new(client_trusting(&[]), Duration::from_secs(2))
+}
+
+fn answer() -> Value {
+    json!({
+        "token_type": "Bearer",
+        "access_token": NEW_ACCESS,
+        "refresh_token": NEW_REFRESH,
+        "expires_in": 28_800,
+        "scope": "user:profile",
+    })
+}
+
+fn without(mut answer: Value, field: &str) -> MockResponse {
+    answer.as_object_mut().unwrap().remove(field).unwrap();
+    MockResponse::json(answer)
+}
+
+fn parameters(login: &ClaudeLogin) -> BTreeMap<String, String> {
+    Url::parse(login.authorize_url())
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
+fn pasted(login: &ClaudeLogin) -> Redacted<String> {
+    Redacted::new(format!(" {CODE}#{}\n", parameters(login)["state"]))
+}
+
+fn local_login(server: &MockServer) -> ClaudeLogin {
+    login_with_endpoints(
+        &["user:profile"],
+        ClaudeEndpoints::local(&server.base_url()),
+    )
+    .unwrap()
+}
+
+fn request_body(request: &str) -> Value {
+    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn the_authorize_address_asks_claude_for_exactly_the_callers_scopes_under_s256() {
+    let login = login(&["user:profile", "user:inference"]).unwrap();
+
+    let address = login.authorize_url();
+    assert!(
+        address.starts_with("https://claude.com/cai/oauth/authorize?code=true&client_id="),
+        "{address}"
+    );
+    assert!(address.contains("&scope=user%3Aprofile+user%3Ainference&"));
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(login.verifier.expose()));
+    let expected = [
+        ("client_id", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+        ("code", "true"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        (
+            "redirect_uri",
+            "https://platform.claude.com/oauth/code/callback",
+        ),
+        ("response_type", "code"),
+        ("scope", "user:profile user:inference"),
+        ("state", login.state.expose().as_str()),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(parameters(&login), BTreeMap::from(expected));
+    assert_eq!(Url::parse(address).unwrap().query_pairs().count(), 8);
+}
+
+#[test]
+fn every_login_draws_its_own_verifier_and_state() {
+    let [first, second] = [(), ()].map(|()| login(&["user:profile"]).unwrap());
+
+    assert_eq!(first.verifier.expose().len(), 43);
+    assert_ne!(first.verifier.expose(), second.verifier.expose());
+    assert_ne!(first.state.expose(), second.state.expose());
+    assert_ne!(first.verifier.expose(), first.state.expose());
+}
+
+#[tokio::test]
+async fn a_paste_from_another_login_or_cut_short_is_refused_before_any_request() {
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let login = local_login(&server);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let state = parameters(&login)["state"].clone();
+    let finish = async |text: String| {
+        login
+            .finish(&client_trusting(&[]), &Redacted::new(text), &path)
+            .await
+            .unwrap_err()
+    };
+
+    for text in [format!("{CODE}#{state}x"), format!("{CODE}#other")] {
+        assert!(matches!(finish(text).await, ClaudeError::StateMismatch));
+    }
+    for text in [CODE.to_owned(), format!("{CODE}#"), format!("#{state}")] {
+        assert!(matches!(finish(text).await, ClaudeError::IncompleteCode));
+    }
+    assert_eq!(server.connections(), 0);
+    assert!(!path.exists());
+
+    login
+        .finish(&client_trusting(&[]), &pasted(&login), &path)
+        .await
+        .expect("a second paste of the right code still completes the login");
+}
+
+#[tokio::test]
+async fn a_pasted_code_is_exchanged_for_a_private_credential_with_the_granted_scopes() {
+    let mut granted = answer();
+    granted["scope"] = json!("user:profile user:inference");
+    let server = MockServer::start(vec![MockResponse::json(granted)]);
+    let login = login_with_endpoints(
+        &["user:profile"],
+        ClaudeEndpoints::local(&format!("{}/prefix/", server.base_url())),
+    )
+    .unwrap();
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("accounts/claude.json");
+
+    let resolved = login
+        .finish(&client_trusting(&[]), &pasted(&login), &path)
+        .await
+        .unwrap();
+
+    assert_eq!(resolved.access.expose(), NEW_ACCESS);
+    assert_eq!(resolved.scopes, ["user:profile", "user:inference"]);
+    assert_eq!(resolved.refresh, None);
+    assert_eq!(
+        server.request_uris(),
+        [format!("{}/prefix/token", server.base_url())]
+    );
+    let request = server.requests().remove(0);
+    assert!(request.contains("content-type: application/json\r\n"));
+    assert_eq!(
+        request_body(&request),
+        json!({
+            "grant_type": "authorization_code",
+            "code": CODE,
+            "redirect_uri": "https://platform.claude.com/oauth/code/callback",
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "code_verifier": login.verifier.expose(),
+            "state": login.state.expose(),
+        })
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = load(&path);
+    assert_eq!(saved.access.expose(), NEW_ACCESS);
+    assert_eq!(saved.refresh.expose(), NEW_REFRESH);
+    assert_eq!(saved.scopes, resolved.scopes);
+}
+
+#[tokio::test]
+async fn an_answer_without_scopes_or_a_refresh_token_fails_the_login_and_writes_nothing() {
+    let mut blank = answer();
+    blank["scope"] = json!(" ");
+    let server = MockServer::start(vec![
+        without(answer(), "scope"),
+        MockResponse::json(blank),
+        without(answer(), "refresh_token"),
+    ]);
+    let login = local_login(&server);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let finish = async || {
+        login
+            .finish(&client_trusting(&[]), &pasted(&login), &path)
+            .await
+            .unwrap_err()
+    };
+
+    assert!(matches!(finish().await, ClaudeError::NoGrantedScopes));
+    assert!(matches!(finish().await, ClaudeError::NoGrantedScopes));
+    assert!(matches!(finish().await, ClaudeError::Protocol(_)));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_credential_is_refreshed_and_rewritten_inside_five_minutes_of_expiry() {
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let temp = TempDir::new().unwrap();
+    let fresh = opened(&temp.path().join("fresh.json"), &server, 360);
+    let path = temp.path().join("claude.json");
+    let due = opened(&path, &server, 240);
+
+    let untouched = fresh.current(&refresh_client()).await.unwrap();
+    assert_eq!(untouched.refresh, None);
+    assert_eq!(untouched.access.expose(), ACCESS);
+    assert_eq!(server.connections(), 0);
+
+    let rotated = due.current(&refresh_client()).await.unwrap();
+    assert_eq!(rotated.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(rotated.access.expose(), NEW_ACCESS);
+    assert_eq!(rotated.scopes, ["user:profile"]);
+    let saved = load(&path);
+    assert_eq!(saved.access.expose(), NEW_ACCESS);
+    assert_eq!(saved.refresh.expose(), NEW_REFRESH);
+    assert_eq!(
+        request_body(&server.requests()[0]),
+        json!({
+            "grant_type": "refresh_token",
+            "refresh_token": REFRESH,
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+        })
+    );
+    assert!(!due.status().unwrap().expired);
+}
+
+#[tokio::test]
+async fn two_holders_of_one_path_refreshing_at_once_send_one_refresh() {
+    let (response, accepted, release) = MockResponse::json(answer()).held_before_headers();
+    let server = MockServer::start(vec![response]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let first = opened(&path, &server, 0);
+    let second = opened(&path, &server, 0);
+    let first = tokio::spawn(async move { first.current(&refresh_client()).await });
+    accepted.await.unwrap();
+    let client = refresh_client();
+    let mut second = Box::pin(second.current(&client));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    release.send(()).unwrap();
+
+    let first = first.await.unwrap().unwrap();
+    let second = second.await.unwrap();
+
+    assert_eq!(first.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(second.refresh, Some(RefreshOutcome::Adopted));
+    assert_eq!(second.access.expose(), NEW_ACCESS);
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn a_refresh_answer_keeps_what_it_omits() {
+    let mut sparse = answer();
+    sparse.as_object_mut().unwrap().remove("scope");
+    let server = MockServer::start(vec![without(sparse, "refresh_token")]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+
+    let rotated = opened(&path, &server, 0)
+        .current(&refresh_client())
+        .await
+        .unwrap();
+
+    assert_eq!(rotated.scopes, ["user:profile"]);
+    let saved = load(&path);
+    assert_eq!(saved.access.expose(), NEW_ACCESS);
+    assert_eq!(saved.refresh.expose(), REFRESH);
+    assert_eq!(saved.scopes, ["user:profile"]);
+}
+
+#[tokio::test]
+async fn a_revoked_grant_is_its_own_refusal_after_one_request() {
+    let server = MockServer::start(vec![
+        MockResponse::failure(400, json!({"error": "invalid_grant"})),
+        MockResponse::failure(401, json!({"error": "invalid_client"})),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let credential = opened(&path, &server, 0);
+
+    let refused = credential.current(&refresh_client()).await.unwrap_err();
+
+    assert!(
+        matches!(&refused, ClaudeError::InvalidGrant { status: 400, .. }),
+        "{refused:?}"
+    );
+    assert_eq!(server.connections(), 1);
+    assert_eq!(load(&path).refresh.expose(), REFRESH);
+
+    let refused = credential.current(&refresh_client()).await.unwrap_err();
+    assert!(
+        matches!(&refused, ClaudeError::TokenRefused { status: 401, code: Some(code), .. } if code == "invalid_client"),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_carries_either_form_of_retry_after() {
+    let later = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(600));
+    let server = MockServer::start(vec![
+        MockResponse::failure(429, json!({})).header("retry-after", "60"),
+        MockResponse::failure(429, json!({})).header("retry-after", &later),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let credential = opened(&temp.path().join("claude.json"), &server, 0);
+    let mut waits = Vec::new();
+    for _ in 0..2 {
+        let refused = credential.current(&refresh_client()).await.unwrap_err();
+        let ClaudeError::TokenRefused {
+            retry_after: Some(wait),
+            ..
+        } = refused
+        else {
+            panic!("{refused:?}");
+        };
+        waits.push(wait.as_secs());
+    }
+
+    assert_eq!(waits[0], 60);
+    assert!((500..=600).contains(&waits[1]), "{waits:?}");
+}
+
+#[test]
+fn an_exported_document_reopens_as_the_same_credential() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    credential::save::<Claude>(&path, &stored(3_600)).unwrap();
+
+    let export = export_credentials(&path).unwrap();
+    let seeded = CredentialFile::from_document(
+        &temp.path().join("elsewhere.json"),
+        export.expose_document().as_bytes(),
+    )
+    .unwrap();
+
+    assert_eq!(export.path(), path);
+    assert_eq!(
+        serde_json::to_value(seeded.snapshot()).unwrap(),
+        serde_json::to_value(load(&path)).unwrap()
+    );
+    assert!(seeded.status().unwrap().signed_in);
+}
+
+#[test]
+fn a_document_without_scopes_is_refused_and_a_logged_out_path_is_not_signed_in() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let mut document = serde_json::to_value(stored(3_600)).unwrap();
+    document["scopes"] = json!([]);
+    assert!(matches!(
+        CredentialFile::from_document(&path, document.to_string().as_bytes()),
+        Err(ClaudeError::Configuration(_))
+    ));
+
+    credential::save::<Claude>(&path, &stored(3_600)).unwrap();
+    logout(&path).unwrap();
+    logout(&path).expect("a second logout finds nothing to remove");
+    assert!(matches!(
+        CredentialFile::open(&path),
+        Err(ClaudeError::NotLoggedIn { .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_error_answer_without_an_oauth_code_shows_none_of_its_body() {
+    let server = MockServer::start(vec![
+        MockResponse::failure(502, answer()),
+        MockResponse::failure(502, answer()),
+    ]);
+    let login = local_login(&server);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+
+    let refusals = [
+        login
+            .finish(&client_trusting(&[]), &pasted(&login), &path)
+            .await
+            .unwrap_err(),
+        opened(&temp.path().join("due.json"), &server, 0)
+            .current(&refresh_client())
+            .await
+            .unwrap_err(),
+    ];
+
+    for refused in refusals {
+        let ClaudeError::TokenRefused {
+            status: 502,
+            code: None,
+            detail,
+            ..
+        } = &refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(detail.as_str(), crate::http::UNRECOGNIZED_ERROR);
+        let shown = format!(
+            "{refused} {refused:?} {}",
+            dekopon_core::error_chain(&refused)
+        );
+        for secret in [NEW_ACCESS, NEW_REFRESH] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
+    assert!(!path.exists());
+}
+
+const LOGIN_ACCESS: &str = "access-sentinel-login-0a1b";
+
+async fn refresh_held(
+    path: &Path,
+) -> (
+    MockServer,
+    tokio::task::JoinHandle<Result<super::ResolvedCredential, ClaudeError>>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (rotation, accepted, release) = MockResponse::json(answer()).held_before_headers();
+    let server = MockServer::start(vec![rotation]);
+    let credential = opened(path, &server, 0);
+    let refresh = tokio::spawn(async move { credential.current(&refresh_client()).await });
+    accepted.await.unwrap();
+    (server, refresh, release)
+}
+
+async fn still_waiting<T>(task: &mut tokio::task::JoinHandle<T>) -> bool {
+    tokio::time::timeout(Duration::from_millis(200), task)
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn a_login_waits_for_a_refresh_in_flight_and_its_grant_is_the_one_kept() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (_refresh_server, refresh, release) = refresh_held(&path).await;
+    let mut granted = answer();
+    granted["access_token"] = json!(LOGIN_ACCESS);
+    let login_server = MockServer::start(vec![MockResponse::json(granted)]);
+    let pending = local_login(&login_server);
+    let code = pasted(&pending);
+    let mut login = tokio::spawn({
+        let path = path.clone();
+        async move {
+            pending
+                .finish(&client_trusting(&[]), &code, &path)
+                .await
+                .map(|resolved| resolved.access)
+        }
+    });
+
+    assert!(still_waiting(&mut login).await, "published under a refresh");
+    release.send(()).unwrap();
+
+    let refreshed = refresh.await.unwrap().unwrap();
+    assert_eq!(refreshed.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(login.await.unwrap().unwrap().expose(), LOGIN_ACCESS);
+    assert_eq!(load(&path).access.expose(), LOGIN_ACCESS);
+}
+
+#[tokio::test]
+async fn a_logout_waits_for_a_refresh_in_flight_and_the_credential_stays_gone() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (_server, refresh, release) = refresh_held(&path).await;
+    let mut removal = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || logout(&path)
+    });
+
+    assert!(still_waiting(&mut removal).await, "removed under a refresh");
+    release.send(()).unwrap();
+
+    refresh.await.unwrap().unwrap();
+    removal.await.unwrap().unwrap();
+    assert!(!path.exists());
+    logout(&temp.path().join("never/seeded.json")).expect("nothing to remove is no failure");
+}
+
+#[test]
+fn saving_and_logging_out_leave_other_files_named_like_old_temporaries() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let neighbour = temp.path().join("claude.tmp-42");
+    let abandoned = temp.path().join("claude.json.tmp-private-abc123");
+    for (file, text) in [(&neighbour, "untouched"), (&abandoned, "abandoned")] {
+        fs::write(file, text).unwrap();
+    }
+
+    credential::save::<Claude>(&path, &stored(3_600)).unwrap();
+    assert!(!abandoned.exists(), "a Claude temporary survived a save");
+    fs::write(&abandoned, "abandoned").unwrap();
+    logout(&path).unwrap();
+    logout(&path).unwrap();
+
+    assert!(!abandoned.exists(), "a Claude temporary survived a logout");
+    assert_eq!(fs::read_to_string(&neighbour).unwrap(), "untouched");
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_debug_rendering_error_or_log_line_shows_a_token_code_or_verifier() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+        .with_writer(move || writer.clone())
+        .finish();
+    let (shown, verifier) = async {
+        let mut shown = Vec::new();
+        let mut show = |error: &ClaudeError| {
+            shown.push(format!(
+                "{error} {error:?} {}",
+                dekopon_core::error_chain(error)
+            ));
+        };
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("claude.json");
+
+        // The service echoes what it was sent.
+        let pending = login(&["user:profile"]).unwrap();
+        let verifier = pending.verifier.clone();
+        let refused = |text: String| {
+            MockResponse::failure(
+                400,
+                json!({"error": "invalid_grant", "error_description": text}),
+            )
+        };
+        let (rotation, accepted, release) = MockResponse::json(answer()).held_before_headers();
+        let server = MockServer::start(vec![
+            refused(format!("{CODE} {}", verifier.expose())),
+            refused(format!("{REFRESH} {ACCESS}")),
+            MockResponse::json(json!({"access_token": NEW_ACCESS, "expires_in": NEW_REFRESH})),
+            rotation,
+        ]);
+        let pending = ClaudeLogin {
+            endpoints: ClaudeEndpoints::local(&server.base_url()),
+            ..pending
+        };
+        let client = client_trusting(&[]);
+        let foreign = Redacted::new(format!("{CODE}#other"));
+        show(&pending.finish(&client, &foreign, &path).await.unwrap_err());
+        let code = pasted(&pending);
+        show(&pending.finish(&client, &code, &path).await.unwrap_err());
+
+        let credential = opened(&path, &server, 0);
+        for _ in 0..2 {
+            show(&credential.current(&refresh_client()).await.unwrap_err());
+        }
+        let client = refresh_client();
+        let (unsaved, ()) = tokio::join!(credential.current(&client), async {
+            accepted.await.unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            release.send(()).unwrap();
+        });
+        let unsaved = unsaved.unwrap();
+        assert_eq!(unsaved.refresh, Some(RefreshOutcome::RotatedUnsaved));
+        assert_eq!(unsaved.access.expose(), NEW_ACCESS);
+        credential.drain().await;
+        shown.push(format!("{pending:?} {credential:?} {unsaved:?}"));
+        (shown.join("\n"), verifier)
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let log = String::from_utf8(log.0.lock().clone()).unwrap();
+    assert!(log.contains("claude.refresh"), "{log}");
+    assert!(log.contains("claude_credential_save_failed"), "{log}");
+    assert!(shown.contains("[REDACTED]"), "{shown}");
+    for secret in [
+        CODE,
+        ACCESS,
+        REFRESH,
+        NEW_ACCESS,
+        NEW_REFRESH,
+        verifier.expose(),
+    ] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+        assert!(!log.contains(secret), "{secret} in {log}");
+    }
+}
+
+#[tokio::test]
+async fn refresh_respects_a_completed_logout() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    logout(&path).unwrap();
+
+    let result = holder.current(&refresh_client()).await;
+    assert_eq!(server.connections(), 0);
+    assert!(!path.exists());
+    assert!(matches!(result, Err(ClaudeError::NotLoggedIn { .. })));
+    assert!(!holder.status().unwrap().signed_in);
+}
+
+#[tokio::test]
+async fn refresh_respects_a_shorter_lived_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    let mut replacement = load(&path);
+    replacement.expires_at -= 5;
+    replacement.access = Redacted::new(LOGIN_ACCESS.to_owned());
+    replacement.refresh = Redacted::new("replacement".to_owned());
+    credential::publish::<Claude>(&path, &replacement).unwrap();
+
+    let resolved = holder.current(&refresh_client()).await.unwrap();
+    assert_eq!(
+        server.request_uris(),
+        [format!("{}/token", server.base_url())]
+    );
+    assert_eq!(
+        request_body(&server.requests()[0])["refresh_token"],
+        "replacement"
+    );
+    assert_eq!(resolved.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(resolved.access.expose(), NEW_ACCESS);
+    let saved = load(&path);
+    assert_eq!(saved.access, resolved.access);
+    assert_eq!(saved.refresh.expose(), NEW_REFRESH);
+}
+
+async fn failed_save(path: &Path) -> (Arc<CredentialFile>, MockServer) {
+    let (response, accepted, release) = MockResponse::json(answer()).held_before_headers();
+    let server = MockServer::start(vec![response, MockResponse::json(answer())]);
+    let holder = opened(path, &server, 240);
+    let spent = load(path);
+    let refresh = tokio::spawn({
+        let holder = Arc::clone(&holder);
+        async move { holder.current(&refresh_client()).await }
+    });
+    accepted.await.unwrap();
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+    release.send(()).unwrap();
+    let unsaved = refresh.await.unwrap().unwrap();
+    assert_eq!(unsaved.refresh, Some(RefreshOutcome::RotatedUnsaved));
+    fs::remove_dir(path).unwrap();
+    credential::publish::<Claude>(path, &spent).unwrap();
+    (holder, server)
+}
+
+#[tokio::test]
+async fn a_rotation_found_in_the_store_after_a_failed_save_is_a_new_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (holder, server) = failed_save(&path).await;
+    let rotation = holder.snapshot().unwrap();
+    credential::publish::<Claude>(&path, &rotation).unwrap();
+
+    let resolved = holder
+        .force_refresh(&refresh_client(), &rotation.access)
+        .await
+        .unwrap();
+    assert_eq!(resolved.refresh, Some(RefreshOutcome::Adopted));
+    assert_eq!(resolved.access, rotation.access);
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_the_unsaved_rotation_until_the_store_changes() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (holder, server) = failed_save(&path).await;
+    let unsaved = holder.snapshot().unwrap();
+
+    let saved = holder
+        .force_refresh(&refresh_client(), &unsaved.access)
+        .await
+        .unwrap();
+    assert_eq!(saved.refresh, Some(RefreshOutcome::Rotated));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(request_body(&requests[1])["refresh_token"], NEW_REFRESH);
+    assert_eq!(load(&path).access, saved.access);
+
+    let mut replacement = load(&path);
+    replacement.refresh = Redacted::new("another-grant".to_owned());
+    credential::publish::<Claude>(&path, &replacement).unwrap();
+    let fresh = holder
+        .force_refresh(&refresh_client(), &saved.access)
+        .await
+        .unwrap();
+    assert_eq!(fresh.refresh, Some(RefreshOutcome::Adopted));
+    assert_eq!(server.connections(), 2);
+    assert_eq!(load(&path).refresh, replacement.refresh);
+}
+
+#[tokio::test]
+async fn an_invalid_store_blocks_refresh_without_overwriting_the_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    fs::write(&path, b"{").unwrap();
+    assert!(matches!(
+        holder.current(&refresh_client()).await,
+        Err(ClaudeError::ParseAuth { .. })
+    ));
+    assert_eq!(server.connections(), 0);
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+}

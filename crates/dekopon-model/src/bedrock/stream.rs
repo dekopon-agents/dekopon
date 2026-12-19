@@ -106,7 +106,8 @@ fn decode<T: serde::de::DeserializeOwned>(
     message: &Message,
     secrets: DiagnosticSecrets<'_>,
 ) -> Result<T, ProtocolFailure> {
-    serde_json::from_slice(message.payload()).map_err(|error| secrets.decode_failure(error))
+    serde_json::from_slice(message.payload())
+        .map_err(|error| crate::diagnostic::decode_failure(secrets, error))
 }
 
 impl Answer {
@@ -221,7 +222,7 @@ impl Answer {
                     }
                     let input: &serde_json::value::RawValue =
                         serde_json::from_str(&call.function.arguments)
-                            .map_err(|error| secrets.decode_failure(error))?;
+                            .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
                     if !input.get().starts_with('{') {
                         return Err(ProtocolFailure::InvalidToolArguments {
                             name: secrets.sanitize(&call.function.name),

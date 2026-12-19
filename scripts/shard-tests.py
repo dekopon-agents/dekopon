@@ -618,6 +618,9 @@ LINUX_CHILDREN = {
         "tests::anthropic::configured_anthropic_chat_meters_the_tool_and_answer_and_caches_replayed_history",
         "tests::bedrock::configured_bedrock_agent_uses_a_tool_and_settles_both_calls_with_either_auth_method",
     ],
+    "dekopon-model-auth:test:store:crates/dekopon-model-auth/tests/store.rs": [
+        "refresh_respects_login_and_logout_in_another_process",
+    ],
     "dekopon-shell:test:jq:crates/dekopon-shell/tests/jq.rs": ["a_jq_worker_starts_with_an_empty_environment"],
     "dekopon-telemetry:lib:dekopon_telemetry:crates/dekopon-telemetry/src/lib.rs": ["install::log_file::tests::a_partial_write_before_an_error_counts_toward_the_ceiling"],
 }

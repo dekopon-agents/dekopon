@@ -808,23 +808,7 @@ pub fn assistant_message(turn: &AssistantTurn) -> ModelMessage {
     ModelMessage::assistant(turn)
 }
 
-pub(crate) const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
-
-pub(crate) fn sanitize_diagnostic(value: &str) -> String {
-    truncate_diagnostic(strip_controls(value))
-}
-
-pub(crate) fn strip_controls(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-        .collect()
-}
-
-pub(crate) fn truncate_diagnostic(mut value: String) -> String {
-    value.truncate(value.floor_char_boundary(MAX_ERROR_BODY_BYTES as usize));
-    value
-}
+pub(crate) use dekopon_model_auth::diagnostic::{MAX_ERROR_BODY_BYTES, sanitize_diagnostic};
 
 #[cfg(test)]
 mod durable_key_tests {

@@ -1,0 +1,574 @@
+use std::{
+    error::Error,
+    fmt,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use dekopon_core::{OffloadTrace, Redacted, RemoteText, TaskOutcome, offload};
+use parking_lot::Mutex;
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::JoinSet,
+};
+use tracing::{Instrument as _, instrument::WithSubscriber as _};
+
+mod store;
+
+#[cfg(test)]
+pub(crate) use store::save;
+use store::{FileStore, LockedStore};
+pub(crate) use store::{Temporaries, export, load, publish, remove};
+
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthStatus {
+    pub path: PathBuf,
+    pub signed_in: bool,
+    pub expired: bool,
+    pub expires_at: Option<u64>,
+}
+
+impl AuthStatus {
+    pub(crate) fn signed_out(path: PathBuf) -> Self {
+        Self {
+            path,
+            signed_in: false,
+            expired: false,
+            expires_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefreshOutcome {
+    Adopted,
+    Rotated,
+    RotatedUnsaved,
+}
+
+impl RefreshOutcome {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Adopted => "adopted",
+            Self::Rotated => "rotated",
+            Self::RotatedUnsaved => "rotated-unsaved",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RefreshClient {
+    pub(crate) http: reqwest::Client,
+    pub(crate) timeout: Duration,
+}
+
+impl RefreshClient {
+    #[must_use]
+    pub const fn new(client: reqwest::Client, timeout: Duration) -> Self {
+        Self {
+            http: client,
+            timeout,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CredentialExport {
+    path: PathBuf,
+    document: Redacted<String>,
+}
+
+impl CredentialExport {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn expose_document(&self) -> &str {
+        self.document.expose()
+    }
+}
+
+#[derive(Debug)]
+pub struct TokenRefusal {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) code: Option<String>,
+    pub(crate) detail: RemoteText,
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    Configuration(String),
+    NotLoggedIn {
+        path: PathBuf,
+    },
+    Read {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        category: serde_json::error::Category,
+        line: usize,
+        column: usize,
+    },
+    Serialize {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    Lock {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Write {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Remove {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Task(io::Error),
+    Request(String),
+    Protocol(String),
+    Refused(TokenRefusal),
+}
+
+pub enum Report<'a, E> {
+    SaveFailed {
+        path: &'a Path,
+        error: &'a E,
+    },
+    TaskFailed(&'a TaskOutcome),
+    TemporaryOrphaned {
+        path: &'a Path,
+        source: &'a io::Error,
+    },
+    TemporarySwept {
+        path: &'a Path,
+    },
+}
+
+pub trait Subscription: Send + Sync + 'static {
+    type Credentials: Clone + PartialEq + DeserializeOwned + Serialize + Send + Sync;
+    type Endpoints: Clone + Send + Sync;
+    type Error: Error + From<Failure> + Send + Sync;
+    type Resolved;
+
+    const REFRESH_MARGIN: Duration;
+    const TEMPORARIES: Temporaries;
+
+    fn production() -> Self::Endpoints;
+    fn check(path: &Path, credentials: &Self::Credentials) -> Result<(), Self::Error>;
+    fn access(credentials: &Self::Credentials) -> &Redacted<String>;
+    fn expires_at(credentials: &Self::Credentials) -> u64;
+    fn resolved(credentials: Self::Credentials, refresh: Option<RefreshOutcome>) -> Self::Resolved;
+    fn refresh(
+        client: &RefreshClient,
+        endpoints: &Self::Endpoints,
+        credentials: &Self::Credentials,
+    ) -> impl Future<Output = Result<Self::Credentials, Self::Error>> + Send;
+    fn refresh_span(forced: bool) -> tracing::Span;
+    fn report(report: Report<'_, Self::Error>);
+}
+
+enum Login<C> {
+    Document(C),
+    Stored(C),
+    Unsaved { stored: C, current: C },
+    SignedOut,
+}
+
+impl<C> Login<C> {
+    fn current(&self) -> Option<&C> {
+        match self {
+            Self::Document(current) | Self::Stored(current) | Self::Unsaved { current, .. } => {
+                Some(current)
+            }
+            Self::SignedOut => None,
+        }
+    }
+}
+
+enum Refresh<C> {
+    Use(C),
+    Exchange(C),
+}
+
+pub struct CredentialFile<S: Subscription> {
+    admission: Arc<Semaphore>,
+    pub(crate) tasks: Mutex<JoinSet<()>>,
+    store: FileStore,
+    login: Mutex<Login<S::Credentials>>,
+    endpoints: S::Endpoints,
+}
+
+impl<S: Subscription> fmt::Debug for CredentialFile<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Debug on CredentialFile must render only the path field, since the struct also holds a
+        // live access token and refresh token.
+        formatter
+            .debug_struct("CredentialFile")
+            .field("path", &self.path())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Subscription> CredentialFile<S> {
+    pub fn open(auth_path: &Path) -> Result<Self, S::Error> {
+        Ok(Self::new(
+            auth_path,
+            S::production(),
+            Login::Stored(load::<S>(auth_path)?),
+        ))
+    }
+
+    pub fn from_document(auth_path: &Path, bytes: &[u8]) -> Result<Self, S::Error> {
+        Self::from_document_with_endpoints(auth_path, bytes, S::production())
+    }
+
+    pub(crate) fn from_document_with_endpoints(
+        auth_path: &Path,
+        bytes: &[u8],
+        endpoints: S::Endpoints,
+    ) -> Result<Self, S::Error> {
+        Ok(Self::new(
+            auth_path,
+            endpoints,
+            Login::Document(store::parse::<S>(auth_path, bytes)?),
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_endpoints(auth_path: &Path, endpoints: S::Endpoints) -> Result<Self, S::Error> {
+        Ok(Self::new(
+            auth_path,
+            endpoints,
+            Login::Stored(load::<S>(auth_path)?),
+        ))
+    }
+
+    fn new(auth_path: &Path, endpoints: S::Endpoints, login: Login<S::Credentials>) -> Self {
+        Self {
+            admission: Arc::new(Semaphore::new(1)),
+            tasks: Mutex::new(JoinSet::new()),
+            store: FileStore::new(auth_path),
+            login: Mutex::new(login),
+            endpoints,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.store.path()
+    }
+
+    pub fn status(&self) -> Result<AuthStatus, S::Error> {
+        match self.login.lock().current() {
+            Some(credentials) => signed_in::<S>(self.path().to_path_buf(), credentials),
+            None => Ok(AuthStatus::signed_out(self.path().to_path_buf())),
+        }
+    }
+
+    pub async fn current(
+        self: &Arc<Self>,
+        client: &RefreshClient,
+    ) -> Result<S::Resolved, S::Error> {
+        self.refresh_if_needed(client, None).await
+    }
+
+    pub async fn force_refresh(
+        self: &Arc<Self>,
+        client: &RefreshClient,
+        rejected: &Redacted<String>,
+    ) -> Result<S::Resolved, S::Error> {
+        self.refresh_if_needed(client, Some(rejected.clone())).await
+    }
+
+    pub async fn drain(&self) {
+        let mut tasks = {
+            let mut tasks = self.tasks.lock();
+            self.admission.close();
+            std::mem::take(&mut *tasks)
+        };
+        while let Some(result) = tasks.join_next().await {
+            observe_refresh_task::<S>(result);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<S::Credentials> {
+        self.login.lock().current().cloned()
+    }
+
+    pub(crate) fn signed_out(&self) -> Failure {
+        Failure::NotLoggedIn {
+            path: self.path().to_path_buf(),
+        }
+    }
+
+    async fn refresh_if_needed(
+        self: &Arc<Self>,
+        client: &RefreshClient,
+        rejected: Option<Redacted<String>>,
+    ) -> Result<S::Resolved, S::Error> {
+        if rejected.is_none()
+            && let Some(credentials) = self.snapshot()
+            && !needs_refresh::<S>(&credentials)?
+        {
+            return Ok(S::resolved(credentials, None));
+        }
+        let permit =
+            tokio::time::timeout(client.timeout, Arc::clone(&self.admission).acquire_owned())
+                .await
+                .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
+                .map_err(|source| Failure::Task(io::Error::other(source)))?;
+        let permit = Arc::new(permit);
+        let lock = tokio::time::timeout(client.timeout, self.acquire_lock(&permit))
+            .await
+            .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))??;
+        let (reply, wait) = oneshot::channel();
+        {
+            let mut tasks = self.tasks.lock();
+            if self.admission.is_closed() {
+                return Err(shut_down().into());
+            }
+            while let Some(result) = tasks.try_join_next() {
+                observe_refresh_task::<S>(result);
+            }
+            let owner = Arc::clone(self);
+            let client = client.clone();
+            let span = tracing::Span::current();
+            tasks.spawn(
+                async move {
+                    let _permit = permit;
+                    let result = owner.refresh_locked(lock, client, rejected).await;
+                    let _waiter_dropped = reply.send(result);
+                }
+                .instrument(span)
+                .with_current_subscriber(),
+            );
+        }
+        let (credentials, outcome) = wait
+            .await
+            .map_err(|source| Failure::Task(io::Error::other(source)))??;
+        Ok(S::resolved(credentials, Some(outcome)))
+    }
+
+    async fn acquire_lock(
+        &self,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<impl LockedStore<S>, Failure> {
+        loop {
+            if self.admission.is_closed() {
+                return Err(shut_down());
+            }
+            let store = self.store.clone();
+            let permit = Arc::clone(permit);
+            let attempt = offload(move || {
+                let _permit = permit;
+                store.try_lock::<S>()
+            })
+            .await
+            .map_err(offload_failure)??;
+            if let Some(lock) = attempt {
+                return Ok(lock);
+            }
+            tokio::time::sleep(LOCK_POLL).await;
+        }
+    }
+
+    async fn refresh_locked(
+        self: &Arc<Self>,
+        store: impl LockedStore<S>,
+        client: RefreshClient,
+        rejected: Option<Redacted<String>>,
+    ) -> Result<(S::Credentials, RefreshOutcome), S::Error> {
+        let span = S::refresh_span(rejected.is_some());
+        let started = Instant::now();
+        let result = async {
+            let owner = Arc::clone(self);
+            let (store, refresh) = offload(move || {
+                let refresh = owner.select(store.read(), rejected.as_ref());
+                (store, refresh)
+            })
+            .await
+            .map_err(offload_failure)?;
+            let credentials = match refresh? {
+                Refresh::Use(credentials) => return Ok((credentials, RefreshOutcome::Adopted)),
+                Refresh::Exchange(credentials) => credentials,
+            };
+            let credentials = S::refresh(&client, &self.endpoints, &credentials).await?;
+            let owner = Arc::clone(self);
+            let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+            let rotated = offload(move || {
+                trace.in_scope(|| {
+                    let outcome = match store.write(&credentials) {
+                        Ok(()) => {
+                            *owner.login.lock() = Login::Stored(credentials.clone());
+                            RefreshOutcome::Rotated
+                        }
+                        Err(error) => {
+                            S::report(Report::SaveFailed {
+                                path: owner.path(),
+                                error: &error,
+                            });
+                            owner.retain_unsaved(&credentials);
+                            RefreshOutcome::RotatedUnsaved
+                        }
+                    };
+                    (credentials, outcome)
+                })
+            })
+            .await
+            .map_err(offload_failure)?;
+            Ok(rotated)
+        }
+        .instrument(span.clone())
+        .await;
+        match &result {
+            Ok((credentials, outcome)) => {
+                span.record("outcome", outcome.label());
+                span.record("duration_ms", elapsed_ms(started));
+                span.record("credential.expires_at", S::expires_at(credentials));
+            }
+            Err(_) => {
+                span.record("outcome", "failed");
+                span.record("otel.status_code", "error");
+                span.record("duration_ms", elapsed_ms(started));
+            }
+        }
+        result
+    }
+
+    fn select(
+        &self,
+        read: Result<Option<S::Credentials>, S::Error>,
+        rejected: Option<&Redacted<String>>,
+    ) -> Result<Refresh<S::Credentials>, S::Error> {
+        let stored = match read {
+            Ok(stored) => stored,
+            Err(error) => {
+                let login = self.login.lock();
+                if let Login::Unsaved { current, .. } = &*login
+                    && rejected.is_some_and(|token| token != S::access(current))
+                    && !needs_refresh::<S>(current)?
+                {
+                    let current = current.clone();
+                    drop(login);
+                    dekopon_core::warn_event!(
+                        event: "credential_read_failed",
+                        class: "read",
+                        error: &error,
+                        path = %self.path().display()
+                    );
+                    return Ok(Refresh::Use(current));
+                }
+                return Err(error);
+            }
+        };
+        let mut login = self.login.lock();
+        let changed = match (&*login, stored) {
+            (Login::Document(_), None) => false,
+            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, None) => {
+                *login = Login::SignedOut;
+                return Err(self.signed_out().into());
+            }
+            (Login::Document(document), Some(read)) => {
+                let changed = *document != read;
+                *login = Login::Stored(read);
+                changed
+            }
+            (Login::Stored(stored) | Login::Unsaved { stored, .. }, Some(read))
+                if *stored == read =>
+            {
+                false
+            }
+            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, Some(read)) => {
+                *login = Login::Stored(read);
+                true
+            }
+        };
+        let current = login.current().ok_or_else(|| self.signed_out())?;
+        if (changed || rejected != Some(S::access(current))) && !needs_refresh::<S>(current)? {
+            Ok(Refresh::Use(current.clone()))
+        } else {
+            Ok(Refresh::Exchange(current.clone()))
+        }
+    }
+
+    fn retain_unsaved(&self, credentials: &S::Credentials) {
+        let mut login = self.login.lock();
+        match &mut *login {
+            Login::Stored(stored) => {
+                *login = Login::Unsaved {
+                    stored: stored.clone(),
+                    current: credentials.clone(),
+                };
+            }
+            Login::Unsaved { current, .. } | Login::Document(current) => {
+                *current = credentials.clone()
+            }
+            Login::SignedOut => {}
+        }
+    }
+}
+
+fn shut_down() -> Failure {
+    Failure::Task(io::Error::other("credential refresh owner shut down"))
+}
+
+pub(crate) fn offload_failure(source: dekopon_core::OffloadError) -> Failure {
+    Failure::Task(io::Error::other(TaskOutcome::from(source)))
+}
+
+fn observe_refresh_task<S: Subscription>(result: Result<(), tokio::task::JoinError>) {
+    if let Err(source) = result {
+        S::report(Report::TaskFailed(&TaskOutcome::from_join_error(source)));
+    }
+}
+
+pub(crate) fn needs_refresh<S: Subscription>(
+    credentials: &S::Credentials,
+) -> Result<bool, Failure> {
+    let refresh_at = S::expires_at(credentials).saturating_sub(S::REFRESH_MARGIN.as_secs());
+    Ok(unix_time()? >= refresh_at)
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn signed_in<S: Subscription>(
+    path: PathBuf,
+    credentials: &S::Credentials,
+) -> Result<AuthStatus, S::Error> {
+    let expires_at = S::expires_at(credentials);
+    Ok(AuthStatus {
+        path,
+        signed_in: true,
+        expired: expires_at <= unix_time()?,
+        expires_at: Some(expires_at),
+    })
+}
+
+#[expect(
+    clippy::map_err_ignore,
+    reason = "SystemTimeError carries only how far the clock sits before the epoch, which is the \
+              same fact the message already states; the operator's fix is to set the clock either \
+              way"
+)]
+pub(crate) fn unix_time() -> Result<u64, Failure> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| Failure::Configuration("system clock is before Unix epoch".to_owned()))
+}
