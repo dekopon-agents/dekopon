@@ -1345,6 +1345,7 @@ fn an_argument_past_the_scratch_buffer_is_validated_without_leaving_the_journal(
                 arguments: Kept::new(&arguments, usize::MAX),
             },
             result: ToolResult {
+                receipt: None,
                 outcome: Outcome::Exit(0),
                 text: Kept::new("done", usize::MAX),
             },
@@ -1429,6 +1430,7 @@ fn a_lone_surrogate_argument_replays_as_a_cut_after_reopen() {
                     arguments: Kept::new(arguments, usize::MAX),
                 },
                 result: ToolResult {
+                    receipt: None,
                     outcome: Outcome::Exit(0),
                     text: Kept::new("done", usize::MAX),
                 },
@@ -1461,3 +1463,371 @@ fn a_lone_surrogate_argument_replays_as_a_cut_after_reopen() {
 }
 
 mod forget;
+
+fn spool_turn(id: &str) -> CapturedTurn {
+    use dekopon_agent::memory::{Call, Exchange, Outcome, Tool, ToolResult};
+    use dekopon_core::spool::{CopyStatus, Receipt};
+    let mut turn = captured("run", Some("done"));
+    turn.original.insert(
+        1,
+        Item::Exchange(Exchange {
+            call: Call {
+                id: "call".into(),
+                tool: Tool::Bash,
+                arguments: Kept::new("{}", 2),
+            },
+            result: ToolResult {
+                outcome: Outcome::Exit(0),
+                text: Kept::new(&"x".repeat(1024), 1024),
+                receipt: Some(Receipt {
+                    bytes: 4096,
+                    lines: 1,
+                    copy: CopyStatus::Whole { id: id.into() },
+                }),
+            },
+        }),
+    );
+    turn
+}
+
+#[test]
+fn a_window_trims_only_the_preview_or_omits_the_whole_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let mut turn = spool_turn("example");
+    let Item::Exchange(exchange) = &mut turn.original[1] else {
+        panic!("missing tool exchange");
+    };
+    exchange.result.text = Kept::new(&"\\".repeat(1024), 1024);
+    append_turn(&journal, STEM, SystemTime::now(), &turn, None);
+    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
+    let replay = |max_bytes| {
+        project(&ProjectionInput {
+            thread_reader: None,
+            projection: crate::config::memory::JournalProjection::Ladder,
+            file: &snapshot.file,
+            records: &snapshot.records,
+            prior: &[],
+            hot_turns: 1,
+            max_turns: 8,
+            max_bytes,
+            model: &ModelKey::new(Backend::OpenRouter, "model"),
+            assets: None,
+        })
+        .unwrap()
+        .messages
+    };
+    let result = |limit| {
+        replay(limit)
+            .iter()
+            .map(message_text)
+            .find(|(role, _)| role == "tool")
+            .unwrap()
+            .1
+    };
+    let full = result(4096);
+    let (_, receipt) = full.split_once('\n').unwrap();
+    assert!(receipt.contains("the whole output is in spool/example"));
+    let trimmed = result(512);
+    let (preview, rest) = trimmed.split_once('\n').unwrap();
+    assert!(!preview.is_empty() && preview.len() < 1024);
+    assert_eq!(
+        rest,
+        format!(
+            "[trimmed in history: {} of 1024 bytes kept]\n{receipt}",
+            preview.len()
+        )
+    );
+    assert!(trimmed.len() + preview.len() <= 512);
+    assert!(replay(40).is_empty());
+}
+
+fn forget_at(journal: &Journal, stem: &str, index: usize) {
+    let turn = journal
+        .record_snapshot(stem, true)
+        .unwrap()
+        .unwrap()
+        .records[index]
+        .header
+        .turn;
+    tokio::task::block_in_place(|| {
+        let turns = BTreeSet::from([turn]);
+        assert_eq!(journal.forget(stem, &turns, &mut |_| {}).unwrap(), turns);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_leaving_persisted_history_releases_the_spool_with_the_eviction_reason() {
+    use crate::tests::spooled_output::{Files, spool_files};
+    let (capture, _guard) = crate::tests::capture_spans();
+    for reason in ["forget", "record-age", "file-age", "agent-cap"] {
+        let dir = crate::tests::temporary();
+        let files = Arc::new(Mutex::new(Files::default()));
+        let broker = spool_files(dir.path(), Arc::clone(&files)).await;
+        let mut journal = open(dir.path());
+        journal.attach_spools(broker.leg_client().unwrap());
+        let now = SystemTime::now();
+        append_user(&journal, STEM, now, "first");
+        append_turn(&journal, STEM, now, &spool_turn(reason), None);
+        append_user(&journal, STEM, now, "last");
+        forget_at(&journal, STEM, 0);
+        forget_at(&journal, STEM, 1);
+        assert_eq!(header_ids(&journal.path(STEM)), [3]);
+        journal.seal(STEM, now).unwrap();
+        assert!(files.lock().removed.is_empty());
+        match reason {
+            "forget" => forget_at(&journal, STEM, 0),
+            "agent-cap" => {
+                journal.max_bytes_per_agent = 1;
+                tokio::task::block_in_place(|| journal.maintain(STEM, now, 1, &mut |_| {}));
+            }
+            "record-age" => tokio::task::block_in_place(|| {
+                journal.maintain(STEM, now + 2 * RETENTION, 1, &mut |_| {})
+            }),
+            "file-age" => {
+                tokio::task::block_in_place(|| journal.expire(now + 2 * RETENTION)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(files.lock().removed, [reason]);
+        assert!(
+            capture
+                .records()
+                .iter()
+                .any(|record| record.field("spool.id") == Some(reason)
+                    && record.field("spool.reason") == Some(reason)
+                    && record.field("spool.bytes") == Some("4096"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_room_spool_survives_until_both_journals_let_go_even_across_restart() {
+    use crate::tests::spooled_output::{Files, spool_files};
+    for restart in [false, true] {
+        let dir = crate::tests::temporary();
+        let files = Arc::new(Mutex::new(Files::default()));
+        let broker = spool_files(dir.path(), Arc::clone(&files)).await;
+        let client = broker.leg_client().unwrap();
+        let mut journal = open(dir.path());
+        journal.attach_spools(client.clone());
+        let from = format!("reviewer/room-{}", "1".repeat(64));
+        let into = format!("reviewer/room-{}", "2".repeat(64));
+        crate::tests::append_captured_at(
+            &journal,
+            &from,
+            &[],
+            &spool_turn("shared"),
+            SystemTime::now(),
+            Some(RoomMessage {
+                author: "drn:slack:user:t0123abc:u1".parse().unwrap(),
+                message_id: "1700000000.000001".into(),
+                native_root: "1700000000.000001".into(),
+            }),
+        );
+        assert!(journal.marked_spools().unwrap().contains("shared"));
+        assert_eq!(
+            journal
+                .adopt(&from, &into, RETENTION, |_| true, &mut |_| {})
+                .unwrap()
+                .copied,
+            1
+        );
+        if restart {
+            drop(journal);
+            journal = open(dir.path());
+            journal.attach_spools(client.clone());
+        }
+        forget_at(&journal, &from, 0);
+        assert!(files.lock().removed.is_empty());
+        forget_at(&journal, &into, 0);
+        crate::spools::sweep(
+            &client,
+            Some(&Arc::new(journal)),
+            Duration::from_millis(1),
+            SystemTime::now() + RETENTION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.lock().removed, ["shared"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_header_scans_never_authorize_spool_removal() {
+    use crate::tests::spooled_output::{Files, spool_files};
+    use dekopon_core::spool::SpoolInfo;
+    use std::os::unix::fs::symlink;
+
+    for directory in [false, true] {
+        let dir = crate::tests::temporary();
+        let files = Arc::new(Mutex::new(Files::default()));
+        let broker = spool_files(dir.path(), Arc::clone(&files)).await;
+        let client = broker.leg_client().unwrap();
+        let journal = Arc::new(open(dir.path()));
+        journal.attach_spools(client.clone());
+        let now = SystemTime::now();
+        let room = format!("another/room-{}", "2".repeat(64));
+        for stem in [STEM, &room] {
+            append_turn(&journal, stem, now, &spool_turn("shared"), None);
+        }
+        let path = if directory {
+            dir.path().join("another")
+        } else {
+            journal.path(&room)
+        };
+        let saved = dir.path().join(".saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink("missing", &path).unwrap();
+        files.lock().entries.push(SpoolInfo {
+            id: "shared".into(),
+            bytes: 4096,
+            modified: now,
+        });
+        forget_at(&journal, STEM, 0);
+        crate::spools::sweep(
+            &client,
+            Some(&journal),
+            Duration::from_millis(1),
+            now + RETENTION,
+        )
+        .await
+        .unwrap();
+        assert!(files.lock().removed.is_empty());
+        assert!(matches!(
+            journal.marked_spools(),
+            Err(JournalError::Io {
+                kind: io::ErrorKind::NotFound
+            })
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, &path).unwrap();
+        assert!(journal.marked_spools().unwrap().contains("shared"));
+        forget_at(&journal, &room, 0);
+        assert_eq!(files.lock().removed, ["shared"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without_a_turn() {
+    use crate::tests::spooled_output::{Files, spool_files};
+    use dekopon_core::spool::SpoolInfo;
+    let (capture, _guard) = crate::tests::capture_spans();
+    let dir = crate::tests::temporary();
+    let files = Arc::new(Mutex::new(Files::default()));
+    let broker = spool_files(dir.path(), Arc::clone(&files)).await;
+    let client = broker.leg_client().unwrap();
+    let journal = Arc::new(open(dir.path()));
+    journal.attach_spools(
+        dekopon_broker_protocol::BrokerClient::new(
+            dir.path().join("offline.sock"),
+            broker.server_uid,
+            broker.frame,
+        )
+        .unwrap(),
+    );
+    let now = SystemTime::now();
+    let age = Duration::from_millis(1);
+    let live = crate::spools::Live::default();
+    let pending = live.mint().unwrap();
+    let abandoned = live.mint().unwrap();
+    let old = now - Duration::from_secs(10);
+    for id in [
+        "legacy",
+        "keep",
+        "missed",
+        "reset",
+        "failed",
+        "young",
+        pending.as_str(),
+        abandoned.as_str(),
+    ] {
+        files.lock().entries.push(SpoolInfo {
+            id: id.to_owned(),
+            bytes: 4096,
+            modified: if id == "young" { now } else { old },
+        });
+    }
+    append_turn(&journal, STEM, now, &spool_turn("missed"), None);
+    forget_at(&journal, STEM, 0);
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_spool_remove_failed"),
+                    ("spool.id", "missed")
+                ]
+            )
+            .len(),
+        1
+    );
+    append_turn(&journal, STEM, now, &spool_turn("reset"), None);
+    fs::write(journal.path(STEM), b"broken\n").unwrap();
+    journal.reset(CorruptStem(STEM.into()));
+    journal.fail_next_append();
+    assert!(
+        journal
+            .append(
+                STEM,
+                &Entry {
+                    at: now,
+                    grant: &grant(),
+                    captured: &spool_turn("failed"),
+                    room_message: None,
+                    plan: None,
+                    attachments: Default::default(),
+                    arrivals: &[],
+                    inventory: &[],
+                    next_asset_id: 1,
+                }
+            )
+            .is_err()
+    );
+    assert!(files.lock().removed.is_empty());
+    crate::spools::sweep(&client, Some(&journal), age, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        files.lock().removed,
+        ["failed", "keep", "legacy", "missed", "reset"]
+    );
+    for id in ["failed", "keep", "legacy", "missed", "reset"] {
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[
+                        ("event", "gateway_spool_stale"),
+                        ("spool.id", id),
+                        ("spool.age_ms", "10000"),
+                        ("spool.bytes", "4096")
+                    ]
+                )
+                .len(),
+            1
+        );
+        assert!(
+            capture
+                .records()
+                .iter()
+                .any(|record| record.field("spool.id") == Some(id)
+                    && record.field("spool.reason") == Some("sweep"))
+        );
+    }
+    append_turn(&journal, STEM, now, &spool_turn(&pending), None);
+    drop(live);
+    assert_eq!(files.lock().removed.len(), 5);
+    crate::spools::sweep(&client, Some(&journal), age, now)
+        .await
+        .unwrap();
+    assert_eq!(files.lock().removed.last(), Some(&abandoned));
+    assert_eq!(files.lock().removed.len(), 6);
+    assert!(journal.marked_spools().unwrap().contains(&pending));
+    drop(journal);
+    assert_eq!(files.lock().removed.len(), 6);
+    crate::spools::sweep(&client, None, age, now + RETENTION)
+        .await
+        .unwrap();
+    assert!(files.lock().entries.is_empty());
+}

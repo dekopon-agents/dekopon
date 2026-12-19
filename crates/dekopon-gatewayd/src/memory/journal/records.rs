@@ -85,6 +85,8 @@ pub(crate) enum Field {
         original_bytes: u64,
     },
     Result {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<Box<dekopon_core::spool::Receipt>>,
         outcome: Outcome,
         original_bytes: u64,
     },
@@ -462,11 +464,16 @@ impl<W: Write> BodyWriter<W> {
                 self.kept(
                     index,
                     Field::Result {
+                        receipt: exchange.result.receipt.clone().map(Box::new),
                         outcome: exchange.result.outcome,
                         original_bytes: exchange.result.text.original_bytes(),
                     },
                     &exchange.result.text,
                 )?;
+                if let Some(receipt) = &exchange.result.receipt {
+                    self.write_all(b",\"receipt\":")?;
+                    self.json(receipt)?;
+                }
                 self.write_all(b"}}")?;
             }
             Item::Asset(number) => {
@@ -807,23 +814,20 @@ impl Journal {
         mut take: impl FnMut(&Header) -> bool,
         requeue: &mut dyn FnMut(Replacement),
     ) -> Result<Adopted, JournalError> {
+        let mut retired = Vec::new();
         let _lock = self.lock.lock();
         let mut adopted = Adopted::default();
+        let mut spools = Vec::new();
         let mut requeued = Vec::new();
         let mut moved = std::collections::HashSet::new();
-        let open = |path: &std::path::Path| match File::open(path) {
-            Ok(file) => scan(file, false, None).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(JournalError::from(error)),
-        };
-        let Some(source) = open(&self.path(from))? else {
+        let Some(source) = self.record_snapshot(from, false)? else {
             return Ok(adopted);
         };
         let sealed_ms = self
             .read_seal(from, forget_after)?
             .map(|seal| super::millis(seal.at));
         let path = self.path(into);
-        let held = match open(&path) {
+        let held = match self.record_snapshot(into, false) {
             Err(JournalError::Corrupt) => {
                 super::reset_file(&path);
                 None
@@ -895,6 +899,7 @@ impl Journal {
                 // A copied turn can mention old numbers, but its inventory belongs to another room.
                 if carried {
                     header.assets.clear();
+                    spools.extend(header.spools());
                 }
                 if index + 1 == rows.len() {
                     header.next_asset_id = next_asset_id;
@@ -946,13 +951,14 @@ impl Journal {
             let _removed = std::fs::remove_file(&temporary);
         }
         result?;
+        self.retain_spools(spools.into_iter());
         requeue(Replacement {
             stem: into.to_owned(),
             invalidated: moved,
             tasks: requeued,
         });
         if let Some((agent, _)) = into.split_once('/') {
-            self.enforce_agent_cap(agent, requeue)?;
+            self.enforce_agent_cap(agent, requeue, &mut retired)?;
         }
         Ok(adopted)
     }
@@ -960,6 +966,7 @@ impl Journal {
 
 #[derive(Debug, Default)]
 pub(super) struct Rewritten {
+    pub spools: Vec<(String, u64)>,
     pub evicted: Vec<RecordId>,
     pub moved: Vec<RecordId>,
     pub requeued: Vec<(RecordId, TurnId, NonZeroU8)>,
@@ -1008,6 +1015,13 @@ pub(super) fn rewrite_path(
             .map(|head| keep(&head.header))
             .collect::<Vec<_>>();
         let mut rewritten = Rewritten {
+            spools: snapshot
+                .records
+                .iter()
+                .zip(&kept)
+                .filter(|(_, kept)| !**kept)
+                .flat_map(|(head, _)| head.header.spools())
+                .collect(),
             evicted: snapshot
                 .records
                 .iter()
@@ -1466,6 +1480,13 @@ pub(crate) fn visit_text(
         }
         first = false;
         decode_escaped(file, offset, span.len, &mut buffer, sink)?;
+        if let Field::Result {
+            receipt: Some(receipt),
+            ..
+        } = &span.field
+        {
+            sink(format!("\n{receipt}").as_bytes());
+        }
     }
     Ok(())
 }

@@ -33,6 +33,7 @@ pub(crate) struct PostReply {
 
 #[derive(Default)]
 pub(crate) struct Deferred {
+    pub spools: Arc<crate::spools::Live>,
     pub corrupt: Option<CorruptStem>,
     pub follows: Vec<PendingFollow>,
     pub pins: Vec<(TurnId, PinLine)>,
@@ -131,6 +132,7 @@ fn maintain(
 
 async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
     let Deferred {
+        spools,
         corrupt,
         follows,
         pins,
@@ -196,6 +198,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                     next_asset_id,
                 },
             );
+            drop(spools);
             if let Some(publication) = publication {
                 publication.finish_blocking();
             }

@@ -181,7 +181,7 @@ mod slack_sender;
 mod slack_socket;
 mod slack_threads;
 mod slack_uploads;
-mod spooled_output;
+pub(crate) mod spooled_output;
 #[path = "tests/steering.rs"]
 mod steering;
 #[path = "tests/steering_e2e.rs"]

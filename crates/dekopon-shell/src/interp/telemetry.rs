@@ -348,7 +348,7 @@ pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
         | FatalError::Limit(LimitExceeded::ValueBytes { .. })
         | FatalError::Limit(LimitExceeded::ShellThreads { .. })
         | FatalError::Unsupported(_) => ExitCode::SYNTAX,
-        FatalError::Assertion(_) => ExitCode::FAILURE,
+        FatalError::Assertion(_) | FatalError::IncompleteCapture { .. } => ExitCode::FAILURE,
     }
 }
 
@@ -363,6 +363,7 @@ pub(crate) fn fatal_outcome(fatal: &FatalError) -> &'static str {
         | FatalError::Limit(LimitExceeded::ShellThreads { .. }) => "limit-exceeded",
         FatalError::Unsupported(_) => "rejected",
         FatalError::Assertion(_) => "assertion-failed",
+        FatalError::IncompleteCapture { .. } => "incomplete-input",
     }
 }
 

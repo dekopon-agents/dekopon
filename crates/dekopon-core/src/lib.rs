@@ -99,6 +99,8 @@ pub use vm::{VM_SESSION_HEADER, VmSession};
 // The fs provider reads at most this much in one call, so one `fs cat` reaches every spooled byte.
 pub const MAX_SPOOLED_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
+pub mod spool;
+
 // macOS sets CLOEXEC separately after socketpair and recvmsg, so spawning in between can prevent EOF.
 #[cfg(all(target_os = "macos", feature = "spawn-lock"))]
 pub static SPAWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

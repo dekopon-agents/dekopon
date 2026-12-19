@@ -188,6 +188,7 @@ pub fn next_broker_reply(
         | BrokerResponse::Upcall { .. }
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
+        | BrokerResponse::Spools { .. }
         | BrokerResponse::Generation { .. }) => {
             return Some((
                 ResponseEnvelope {

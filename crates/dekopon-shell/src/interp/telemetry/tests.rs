@@ -88,6 +88,7 @@ impl CapabilityInvoker for Fixture {
             return (self.run(call, streams, tree), None);
         }
         drop(streams);
+        let large = !call.argv.is_empty();
         let provisional = crate::RunResult::Invoked {
             capability: "fs.put".into(),
             input: json!({}),
@@ -96,7 +97,10 @@ impl CapabilityInvoker for Fixture {
         };
         (
             provisional,
-            Some(crate::HeldCommit::new(|decision| match decision {
+            Some(crate::HeldCommit::new(move |decision| match decision {
+                crate::Settle::Commit if large => {
+                    CapabilityCallResult::SucceededWithStderr("x".repeat(16_777_216))
+                }
                 crate::Settle::Commit => CapabilityCallResult::Failed {
                     error: "publish failed".to_owned(),
                     detail: None,
@@ -821,6 +825,24 @@ fn control_words_and_their_dispatcher_agree() {
             .output
             .contains("command not found")
     );
+}
+
+#[test]
+fn merged_commit_diagnostics_count_the_newline_beyond_the_prefix() {
+    let limits = Limits {
+        spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
+        ..Limits::default()
+    };
+    let outcome = capture_with(": | save large 2>&1", limits, false).outcome;
+    let (_, receipt) = outcome.whole.unwrap().settle(
+        crate::Kept::Spooled {
+            id: "output".into(),
+        },
+        outcome.output,
+    );
+    assert_eq!(receipt.bytes, 16_777_217);
+    assert_eq!(receipt.lines, 1);
+    assert_eq!(receipt.spool(), Some(("output", 16_777_216)));
 }
 
 #[test]

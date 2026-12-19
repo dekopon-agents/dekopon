@@ -578,6 +578,11 @@ impl BrokerLeg {
 
     pub fn keep_output(&self, whole: &WholeOutput, name: String) -> Kept {
         use std::os::fd::AsFd as _;
+        if !self.has_command_word("fs") || !self.is_granted("fs.read") {
+            return Kept::Failed {
+                reason: "this agent can't read the workspace".to_owned(),
+            };
+        }
         let (Some((file, bytes)), Some(attestation)) = (whole.copy(), self.attestation.clone())
         else {
             return Kept::Nowhere;
@@ -585,12 +590,12 @@ impl BrokerLeg {
         let spooled = self.runtime.block_on(self.client.spool_output(
             attestation,
             self.identifiers.trace_parent(),
-            name,
+            name.clone(),
             file.as_fd(),
             bytes,
         ));
         match spooled {
-            Ok(path) => Kept::Spooled { path },
+            Ok(_) => Kept::Spooled { id: name },
             Err(ClientError::Remote { code, .. })
                 if code == dekopon_broker_protocol::ERROR_STORAGE_ABSENT =>
             {
@@ -3271,6 +3276,7 @@ mod tests {
                     other @ (BrokerRequest::Capabilities { .. }
                     | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::CarryWorkspace { .. }
+                    | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::Settle { .. }

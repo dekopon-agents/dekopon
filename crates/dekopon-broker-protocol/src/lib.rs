@@ -969,6 +969,21 @@ pub enum BrokerRequest {
         digest: String,
     },
     ObserveGeneration,
+    ManageSpools {
+        action: SpoolOperation,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum SpoolOperation {
+    List {
+        before: std::time::SystemTime,
+        after: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
 }
 
 impl BrokerRequest {
@@ -1019,6 +1034,7 @@ impl BrokerRequest {
             | Self::Capabilities { .. }
             | Self::RecordDeliveredTurn { .. }
             | Self::CarryWorkspace { .. }
+            | Self::ManageSpools { .. }
             | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
             | Self::Settle { .. }
@@ -1102,6 +1118,7 @@ impl HeldRun {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1456,6 +1473,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => {}
         }
         self
@@ -1471,6 +1489,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => {}
         }
         self
@@ -1486,6 +1505,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => {}
         }
         self
@@ -1622,6 +1642,9 @@ impl ResponseEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerResponse {
+    Spools {
+        entries: Vec<dekopon_core::spool::SpoolInfo>,
+    },
     Ran {
         outcome: RunOutcome,
     },
@@ -2154,6 +2177,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2257,6 +2281,7 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2322,6 +2347,7 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2359,6 +2385,7 @@ impl BrokerClient {
                 | BrokerResponse::Invocation { .. }
                 | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
+                | BrokerResponse::Spools { .. }
                 | BrokerResponse::Generation { .. }) => return Ok((response, descriptors)),
             };
             let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
@@ -2393,6 +2420,7 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2428,6 +2456,7 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2475,6 +2504,30 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn manage_spools(
+        &self,
+        action: SpoolOperation,
+    ) -> Result<Vec<dekopon_core::spool::SpoolInfo>, ClientError> {
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha3,
+                request: BrokerRequest::ManageSpools { action },
+            })
+            .await?
+        {
+            BrokerResponse::Spools { entries } => Ok(entries),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2499,7 +2552,8 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2531,7 +2585,8 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2544,6 +2599,7 @@ impl BrokerClient {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
@@ -2566,7 +2622,8 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 

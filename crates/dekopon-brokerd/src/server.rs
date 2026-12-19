@@ -497,17 +497,18 @@ async fn handle(
             return Err(ConnectionError::InvalidRequest);
         }
     };
-    let generation_request = matches!(
+    let management_request = matches!(
         request.request,
-        BrokerRequest::PrepareGeneration { .. }
+        BrokerRequest::ManageSpools { .. }
+            | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration
     );
-    if generation_request != (request.api_version == ProtocolVersion::V1Alpha3) {
+    if management_request != (request.api_version == ProtocolVersion::V1Alpha3) {
         return refuse_invalid_claim(&mut stream, limits).await;
     }
-    if generation_request
+    if management_request
         && !(peer.is_reconciliation_owner()
             && coordination.is_none_or(|coordination| coordination.owns(uid)))
     {
@@ -863,6 +864,13 @@ async fn handle(
                 Err(error) => return write_broker_failure(&mut stream, limits, error).await,
             }
         }
+        BrokerRequest::ManageSpools { action } => match broker.manage_spools(action).await {
+            Ok(entries) => ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha3,
+                response: dekopon_broker_protocol::BrokerResponse::Spools { entries },
+            },
+            Err(error) => ResponseEnvelope::error(ERROR_STORAGE_IO, error.to_string()),
+        },
         BrokerRequest::PrepareGeneration { digest } => {
             let (digest, outcome) = match coordination {
                 Some(owner) => owner.prepare(&digest, uid).await,
@@ -1020,6 +1028,7 @@ async fn handle(
                         SpoolError::AttestationRefused | SpoolError::NotAnAgentChat => {
                             ERROR_UNAUTHENTICATED
                         }
+                        SpoolError::Unreadable => ERROR_UNAUTHENTICATED,
                         SpoolError::Absent => ERROR_STORAGE_ABSENT,
                         SpoolError::Quota(_) => ERROR_STORAGE_QUOTA,
                         SpoolError::Task(_) | SpoolError::Failed(_) => ERROR_STORAGE_IO,
@@ -1264,6 +1273,7 @@ impl Upcaller<'_> {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
@@ -1440,6 +1450,7 @@ impl ReceivedRequest {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
@@ -1731,6 +1742,8 @@ mod generation_tests {
         async {
             for stranger in &strangers {
                 for request in [
+                    BrokerRequest::ManageSpools { action: dekopon_broker_protocol::SpoolOperation::List { before: std::time::SystemTime::now(), after: None } },
+                    BrokerRequest::ManageSpools { action: dekopon_broker_protocol::SpoolOperation::Remove { id: "example".into() } },
                     BrokerRequest::PrepareGeneration { digest: old.clone() },
                     BrokerRequest::CommitGeneration { digest: next.clone() },
                     BrokerRequest::AbortGeneration { digest: next.clone() },
@@ -1764,7 +1777,7 @@ mod generation_tests {
             "dekopon_brokerd::server",
             &[("event", "broker_generation_refused")],
         );
-        assert_eq!(refused.len(), 12);
+        assert_eq!(refused.len(), 16);
         for record in refused {
             assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(

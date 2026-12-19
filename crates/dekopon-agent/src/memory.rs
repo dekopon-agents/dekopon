@@ -134,6 +134,8 @@ impl Tool {
 pub struct ToolResult {
     pub outcome: Outcome,
     pub text: Kept,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<dekopon_core::spool::Receipt>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -225,6 +227,16 @@ impl RecordBuilder {
     }
 
     pub(crate) fn exchange(&mut self, call: &ModelToolCall, text: &str, outcome: Outcome) {
+        self.exchange_with_receipt(call, text, outcome, None);
+    }
+
+    pub(crate) fn exchange_with_receipt(
+        &mut self,
+        call: &ModelToolCall,
+        text: &str,
+        outcome: Outcome,
+        receipt: Option<dekopon_core::spool::Receipt>,
+    ) {
         let tool = Tool::named(&call.function.name, self.cap);
         let text = Kept::new(tool.kept_result(text), self.cap);
         self.original.push(Item::Exchange(Exchange {
@@ -233,7 +245,11 @@ impl RecordBuilder {
                 tool,
                 arguments: Kept::new(&call.function.arguments, usize::MAX),
             },
-            result: ToolResult { outcome, text },
+            result: ToolResult {
+                outcome,
+                text,
+                receipt,
+            },
         }));
     }
 

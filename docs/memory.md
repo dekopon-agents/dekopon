@@ -124,10 +124,12 @@ turns share one. `relaxed` never rotates.
 
 ## Big script results
 
-A big script result replays as its first and last lines and the path of a `spool/` file in the
-conversation's shared workspace holding what one `fs cat` can return; read it with
-`fs cat PATH --lines A:B` or `rg -n PATTERN PATH`. No grant writes it; whatever reads the workspace
-reads it. A full pool drops its oldest spools, never another file.
+Receipts count all bytes and lines, identify the whole output or saved prefix in `spool/ID`,
+or explain why nothing was kept. Readers of the agent's shared conversation workspace can read it.
+
+Trimming replay preserves the file. Dropping the last stored receipt deletes it. Pool limits
+can evict it sooner. Sweeps delete orphans after `sessions.memory.retention.spoolSweepAfterMs`
+from last modification. Live turns protect pending files.
 
 ## Memory never grants authority
 

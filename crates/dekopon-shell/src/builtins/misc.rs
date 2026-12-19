@@ -179,26 +179,38 @@ fn escape<'a>(
 }
 
 pub(crate) fn printf(
-    context: &mut BuiltinContext<'_>,
-    arguments: &[String],
-    _input: Option<Value>,
+    budget: &mut crate::limits::Budget,
+    arguments: &mut [String],
+    expanded: &mut Vec<dekopon_process::RetainedBytes>,
 ) -> Result<CommandResult, CommandFailure> {
-    let arguments = match arguments.split_first() {
-        Some((first, rest)) if first == "--" => rest,
-        _ => arguments,
+    let arguments = match arguments {
+        [first, rest @ ..] if first == "--" => rest,
+        rest => rest,
     };
-    let Some((format, values)) = arguments.split_first() else {
+    let Some((format, values)) = arguments.split_first_mut() else {
         return Err(CommandFailure::usage(
             "printf: a format argument is required",
         ));
     };
+    if let [text] = values
+        && let Some(suffix) = format.strip_prefix("%s")
+    {
+        budget.charge_step()?;
+        let (tail, _) = format_pass(suffix, &[])?;
+        crate::interp::retain_bytes(budget, (text.len() + tail.len()) as u64, expanded)?;
+        let mut output = std::mem::take(text);
+        output.push_str(&tail);
+        let mut result = CommandResult::value(Value::String(output)).without_newline();
+        result.retained = std::mem::take(expanded);
+        return Ok(result);
+    }
     let mut output = String::new();
     let mut charges = Vec::new();
-    let mut remaining = values;
+    let mut remaining = &values[..];
     loop {
-        context.budget.charge_step()?;
+        budget.charge_step()?;
         let (pass, consumed) = format_pass(format, remaining)?;
-        charges.push(context.budget.charge_value_bytes(pass.len() as u64)?);
+        charges.push(budget.charge_value_bytes(pass.len() as u64)?);
         output.push_str(&pass);
         remaining = &remaining[consumed..];
         if consumed == 0 || remaining.is_empty() {
@@ -599,9 +611,19 @@ mod tests {
     use dekopon_process::Limits;
 
     use super::{
-        echo as Echo, fail as False, printf as Printf, progress as Progress, sleep as Sleep,
-        succeed as True, test as Test, test_bracket as TestBracket,
+        echo as Echo, fail as False, progress as Progress, sleep as Sleep, succeed as True,
+        test as Test, test_bracket as TestBracket,
     };
+
+    use printf as Printf;
+
+    fn printf(
+        context: &mut super::BuiltinContext<'_>,
+        arguments: &[String],
+        _input: Option<Value>,
+    ) -> Result<super::CommandResult, CommandFailure> {
+        super::printf(context.budget, &mut arguments.to_vec(), &mut Vec::new())
+    }
 
     #[derive(Default)]
     struct Notes(Mutex<Vec<(String, Option<Duration>)>>);

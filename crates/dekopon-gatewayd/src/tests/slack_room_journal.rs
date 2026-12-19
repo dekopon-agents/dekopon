@@ -24,7 +24,7 @@ impl ChatDriver for RoomDriver {
     }
 }
 
-fn room_message(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
+pub(super) fn room_message(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
     let mut inbound = group_turn(user, id);
     inbound.conversation.id = "groom".into();
     inbound.conversation.thread = Some(root.into());
@@ -47,7 +47,7 @@ fn mapped(principal: &str, grant: &str) -> ResponseEnvelope {
     )
 }
 
-fn room_route() -> crate::routes::BoundRoute {
+pub(super) fn room_route() -> crate::routes::BoundRoute {
     let mut route = persistent_route(
         model_config(),
         MemoryWindow {
@@ -1438,6 +1438,7 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }

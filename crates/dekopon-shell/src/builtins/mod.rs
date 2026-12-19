@@ -20,7 +20,7 @@ pub(crate) struct CommandResult {
     pub status: ExitCode,
     pub suppress_newline: bool,
     pub retained: Vec<dekopon_process::RetainedBytes>,
-    pub output: Option<crate::interp::stage_out::StageOut>,
+    pub merged: crate::interp::CapturedBytes,
 }
 
 impl CommandResult {
@@ -30,7 +30,7 @@ impl CommandResult {
             status: ExitCode::SUCCESS,
             suppress_newline: false,
             retained: Vec::new(),
-            output: None,
+            merged: Default::default(),
         }
     }
 
@@ -40,7 +40,7 @@ impl CommandResult {
             status,
             suppress_newline: false,
             retained: Vec::new(),
-            output: None,
+            merged: Default::default(),
         }
     }
 
@@ -96,6 +96,7 @@ pub(crate) enum FatalError {
     Limit(LimitExceeded),
     Unsupported(String),
     Assertion(String),
+    IncompleteCapture { omitted: u64 },
 }
 
 pub(crate) struct BuiltinContext<'a> {
