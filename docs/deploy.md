@@ -67,17 +67,16 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
   over a fresh copy of the deployed lock and store; the check advances it. `accessChanges` lists
   what the sync will refuse. Read them, then set `broker.providerSync.acceptAccessChange` to the
   hash, approving only that lock transition. `compared: false` means unknown.
-- **Seed the ChatGPT credential once.** Log in on a workstation (`dekopon-model-auth`), then export
-  a Secret:
+- **Seed ChatGPT once from a workstation.** The gateway uses `dekopon-model-auth`.
 
   ```console
   dekopon-gatewayd auth chatgpt login
   dekopon-gatewayd auth chatgpt export --expose-credential --namespace dekopon | kubectl apply -f -
   ```
 
-  Set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`. The gateway rotates its
-  token on the state claim. Never restore the old Secret after rotation. For a deliberate re-login,
-  set `gateway.chatgpt.reseed: true` for one roll. The broker needs a separate login.
+  Set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`. Tokens rotate on the
+  state claim. Never restore the old Secret. For a new login, set `gateway.chatgpt.reseed: true`
+  for one roll. Log the broker in separately.
 
 ## Mac
 

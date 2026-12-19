@@ -7,10 +7,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_core::{
-    Redacted, offload,
-    private_file::{self, TemporarySweep},
-};
+use dekopon_core::{Redacted, offload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -54,6 +51,7 @@ impl Subscription for ChatGpt {
     type Error = ChatGptError;
     type Resolved = ResolvedCredential;
 
+    const TEMPORARIES: credential::Temporaries = credential::Temporaries::IncludingLegacy;
     const REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
     fn production() -> ChatGptEndpoints {
@@ -154,10 +152,6 @@ impl Subscription for ChatGpt {
             ),
         }
     }
-
-    fn sweep_temporaries(path: &Path, keep: Option<&Path>) -> Vec<TemporarySweep> {
-        private_file::sweep_stale_temporaries(path, keep)
-    }
 }
 
 impl CredentialFile {
@@ -167,15 +161,11 @@ impl CredentialFile {
         bytes: &[u8],
         base: &str,
     ) -> Result<Self, ChatGptError> {
-        Ok(Self::with_credentials(
-            auth_path,
-            ChatGptEndpoints::local(base),
-            credential::parse::<ChatGpt>(auth_path, bytes)?,
-        ))
+        Self::from_document_with_endpoints(auth_path, bytes, ChatGptEndpoints::local(base))
     }
 
     pub fn unrefreshed(&self) -> Result<ResolvedCredential, ChatGptError> {
-        let credentials = self.snapshot();
+        let credentials = self.snapshot().ok_or_else(|| self.signed_out())?;
         if credential::needs_refresh::<ChatGpt>(&credentials)? {
             return Err(ChatGptError::Configuration(
                 "credential needs a refresh, which a loopback endpoint never performs".to_owned(),
@@ -239,12 +229,7 @@ pub fn status(auth_path: Option<&Path>) -> Result<ChatGptAuthStatus, ChatGptErro
     let path = resolve_auth_path(auth_path)?;
     match credential::load::<ChatGpt>(&path) {
         Ok(credentials) => credential::signed_in::<ChatGpt>(path, &credentials),
-        Err(ChatGptError::NotLoggedIn { .. }) => Ok(ChatGptAuthStatus {
-            path,
-            signed_in: false,
-            expired: false,
-            expires_at: None,
-        }),
+        Err(ChatGptError::NotLoggedIn { .. }) => Ok(ChatGptAuthStatus::signed_out(path)),
         Err(error) => Err(error),
     }
 }
@@ -323,7 +308,7 @@ struct TokenResponse {
     expires_in: u64,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatGptCredentials {
     version: u32,

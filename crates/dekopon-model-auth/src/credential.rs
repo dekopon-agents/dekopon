@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    fmt, fs,
+    fmt,
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -8,10 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_core::{
-    OffloadTrace, Redacted, RemoteText, TaskOutcome, offload,
-    private_file::{self, PrivateFileLock, TemporarySweep},
-};
+use dekopon_core::{OffloadTrace, Redacted, RemoteText, TaskOutcome, offload};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -19,6 +16,13 @@ use tokio::{
     task::JoinSet,
 };
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
+
+mod store;
+
+#[cfg(test)]
+pub(crate) use store::save;
+use store::{FileStore, LockedStore};
+pub(crate) use store::{Temporaries, export, load, publish, remove};
 
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -28,6 +32,17 @@ pub struct AuthStatus {
     pub signed_in: bool,
     pub expired: bool,
     pub expires_at: Option<u64>,
+}
+
+impl AuthStatus {
+    pub(crate) fn signed_out(path: PathBuf) -> Self {
+        Self {
+            path,
+            signed_in: false,
+            expired: false,
+            expires_at: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,12 +159,13 @@ pub enum Report<'a, E> {
 }
 
 pub trait Subscription: Send + Sync + 'static {
-    type Credentials: Clone + DeserializeOwned + Serialize + Send + Sync;
+    type Credentials: Clone + PartialEq + DeserializeOwned + Serialize + Send + Sync;
     type Endpoints: Clone + Send + Sync;
     type Error: Error + From<Failure> + Send + Sync;
     type Resolved;
 
     const REFRESH_MARGIN: Duration;
+    const TEMPORARIES: Temporaries;
 
     fn production() -> Self::Endpoints;
     fn check(path: &Path, credentials: &Self::Credentials) -> Result<(), Self::Error>;
@@ -163,14 +179,36 @@ pub trait Subscription: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Credentials, Self::Error>> + Send;
     fn refresh_span(forced: bool) -> tracing::Span;
     fn report(report: Report<'_, Self::Error>);
-    fn sweep_temporaries(path: &Path, keep: Option<&Path>) -> Vec<TemporarySweep>;
+}
+
+enum Login<C> {
+    Document(C),
+    Stored(C),
+    Unsaved { stored: C, current: C },
+    SignedOut,
+}
+
+impl<C> Login<C> {
+    fn current(&self) -> Option<&C> {
+        match self {
+            Self::Document(current) | Self::Stored(current) | Self::Unsaved { current, .. } => {
+                Some(current)
+            }
+            Self::SignedOut => None,
+        }
+    }
+}
+
+enum Refresh<C> {
+    Use(C),
+    Exchange(C),
 }
 
 pub struct CredentialFile<S: Subscription> {
     admission: Arc<Semaphore>,
     pub(crate) tasks: Mutex<JoinSet<()>>,
-    path: PathBuf,
-    credentials: Mutex<S::Credentials>,
+    store: FileStore,
+    login: Mutex<Login<S::Credentials>>,
     endpoints: S::Endpoints,
 }
 
@@ -180,58 +218,65 @@ impl<S: Subscription> fmt::Debug for CredentialFile<S> {
         // live access token and refresh token.
         formatter
             .debug_struct("CredentialFile")
-            .field("path", &self.path)
+            .field("path", &self.path())
             .finish_non_exhaustive()
     }
 }
 
 impl<S: Subscription> CredentialFile<S> {
     pub fn open(auth_path: &Path) -> Result<Self, S::Error> {
-        Ok(Self::with_credentials(
+        Ok(Self::new(
             auth_path,
             S::production(),
-            load::<S>(auth_path)?,
+            Login::Stored(load::<S>(auth_path)?),
         ))
     }
 
     pub fn from_document(auth_path: &Path, bytes: &[u8]) -> Result<Self, S::Error> {
-        Ok(Self::with_credentials(
+        Self::from_document_with_endpoints(auth_path, bytes, S::production())
+    }
+
+    pub(crate) fn from_document_with_endpoints(
+        auth_path: &Path,
+        bytes: &[u8],
+        endpoints: S::Endpoints,
+    ) -> Result<Self, S::Error> {
+        Ok(Self::new(
             auth_path,
-            S::production(),
-            parse::<S>(auth_path, bytes)?,
+            endpoints,
+            Login::Document(store::parse::<S>(auth_path, bytes)?),
         ))
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_endpoints(auth_path: &Path, endpoints: S::Endpoints) -> Result<Self, S::Error> {
-        Ok(Self::with_credentials(
+        Ok(Self::new(
             auth_path,
             endpoints,
-            load::<S>(auth_path)?,
+            Login::Stored(load::<S>(auth_path)?),
         ))
     }
 
-    pub(crate) fn with_credentials(
-        auth_path: &Path,
-        endpoints: S::Endpoints,
-        credentials: S::Credentials,
-    ) -> Self {
+    fn new(auth_path: &Path, endpoints: S::Endpoints, login: Login<S::Credentials>) -> Self {
         Self {
             admission: Arc::new(Semaphore::new(1)),
             tasks: Mutex::new(JoinSet::new()),
-            path: auth_path.to_path_buf(),
-            credentials: Mutex::new(credentials),
+            store: FileStore::new(auth_path),
+            login: Mutex::new(login),
             endpoints,
         }
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.store.path()
     }
 
     pub fn status(&self) -> Result<AuthStatus, S::Error> {
-        signed_in::<S>(self.path.clone(), &self.snapshot())
+        match self.login.lock().current() {
+            Some(credentials) => signed_in::<S>(self.path().to_path_buf(), credentials),
+            None => Ok(AuthStatus::signed_out(self.path().to_path_buf())),
+        }
     }
 
     pub async fn current(
@@ -260,13 +305,14 @@ impl<S: Subscription> CredentialFile<S> {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> S::Credentials {
-        self.credentials.lock().clone()
+    pub(crate) fn snapshot(&self) -> Option<S::Credentials> {
+        self.login.lock().current().cloned()
     }
 
-    fn install(&self, credentials: &S::Credentials) {
-        let mut stored = self.credentials.lock();
-        *stored = credentials.clone();
+    pub(crate) fn signed_out(&self) -> Failure {
+        Failure::NotLoggedIn {
+            path: self.path().to_path_buf(),
+        }
     }
 
     async fn refresh_if_needed(
@@ -274,8 +320,10 @@ impl<S: Subscription> CredentialFile<S> {
         client: &RefreshClient,
         rejected: Option<Redacted<String>>,
     ) -> Result<S::Resolved, S::Error> {
-        let credentials = self.snapshot();
-        if rejected.is_none() && !needs_refresh::<S>(&credentials)? {
+        if rejected.is_none()
+            && let Some(credentials) = self.snapshot()
+            && !needs_refresh::<S>(&credentials)?
+        {
             return Ok(S::resolved(credentials, None));
         }
         let permit =
@@ -318,23 +366,19 @@ impl<S: Subscription> CredentialFile<S> {
     async fn acquire_lock(
         &self,
         permit: &Arc<OwnedSemaphorePermit>,
-    ) -> Result<PrivateFileLock, Failure> {
+    ) -> Result<impl LockedStore<S>, Failure> {
         loop {
             if self.admission.is_closed() {
                 return Err(shut_down());
             }
-            let path = self.path.clone();
+            let store = self.store.clone();
             let permit = Arc::clone(permit);
             let attempt = offload(move || {
                 let _permit = permit;
-                PrivateFileLock::try_acquire(&path)
+                store.try_lock::<S>()
             })
             .await
-            .map_err(offload_failure)?
-            .map_err(|error| Failure::Lock {
-                path: error.path,
-                source: error.source,
-            })?;
+            .map_err(offload_failure)??;
             if let Some(lock) = attempt {
                 return Ok(lock);
             }
@@ -344,37 +388,43 @@ impl<S: Subscription> CredentialFile<S> {
 
     async fn refresh_locked(
         self: &Arc<Self>,
-        lock: PrivateFileLock,
+        store: impl LockedStore<S>,
         client: RefreshClient,
         rejected: Option<Redacted<String>>,
     ) -> Result<(S::Credentials, RefreshOutcome), S::Error> {
         let span = S::refresh_span(rejected.is_some());
         let started = Instant::now();
         let result = async {
-            let _lock = lock;
             let owner = Arc::clone(self);
-            let (credentials, adopted) = offload(move || owner.adopt(rejected.as_ref()))
-                .await
-                .map_err(offload_failure)??;
-            if adopted {
-                return Ok((credentials, RefreshOutcome::Adopted));
-            }
+            let (store, refresh) = offload(move || {
+                let refresh = owner.select(store.read(), rejected.as_ref());
+                (store, refresh)
+            })
+            .await
+            .map_err(offload_failure)?;
+            let credentials = match refresh? {
+                Refresh::Use(credentials) => return Ok((credentials, RefreshOutcome::Adopted)),
+                Refresh::Exchange(credentials) => credentials,
+            };
             let credentials = S::refresh(&client, &self.endpoints, &credentials).await?;
             let owner = Arc::clone(self);
             let trace = OffloadTrace::capture(Some(tracing::Span::current()));
             let rotated = offload(move || {
                 trace.in_scope(|| {
-                    let outcome = match save::<S>(&owner.path, &credentials) {
-                        Ok(()) => RefreshOutcome::Rotated,
+                    let outcome = match store.write(&credentials) {
+                        Ok(()) => {
+                            *owner.login.lock() = Login::Stored(credentials.clone());
+                            RefreshOutcome::Rotated
+                        }
                         Err(error) => {
                             S::report(Report::SaveFailed {
-                                path: &owner.path,
+                                path: owner.path(),
                                 error: &error,
                             });
+                            owner.retain_unsaved(&credentials);
                             RefreshOutcome::RotatedUnsaved
                         }
                     };
-                    owner.install(&credentials);
                     (credentials, outcome)
                 })
             })
@@ -385,10 +435,10 @@ impl<S: Subscription> CredentialFile<S> {
         .instrument(span.clone())
         .await;
         match &result {
-            Ok((_, outcome)) => {
+            Ok((credentials, outcome)) => {
                 span.record("outcome", outcome.label());
                 span.record("duration_ms", elapsed_ms(started));
-                span.record("credential.expires_at", S::expires_at(&self.snapshot()));
+                span.record("credential.expires_at", S::expires_at(credentials));
             }
             Err(_) => {
                 span.record("outcome", "failed");
@@ -399,30 +449,71 @@ impl<S: Subscription> CredentialFile<S> {
         result
     }
 
-    fn adopt(
+    fn select(
         &self,
+        read: Result<Option<S::Credentials>, S::Error>,
         rejected: Option<&Redacted<String>>,
-    ) -> Result<(S::Credentials, bool), S::Error> {
-        let mut credentials = self.snapshot();
-        let installed_replacement = rejected
-            .is_some_and(|token| S::access(&credentials).expose() != token.expose())
-            && !needs_refresh::<S>(&credentials)?;
-        let adopted = !installed_replacement && adopt_stored::<S>(&self.path, &mut credentials);
-        if let Some(rejected) = rejected
-            && S::access(&credentials).expose() == rejected.expose()
-            && let Ok(stored) = load::<S>(&self.path)
-            && S::access(&stored).expose() != rejected.expose()
-            && !needs_refresh::<S>(&stored)?
-        {
-            credentials = stored;
+    ) -> Result<Refresh<S::Credentials>, S::Error> {
+        let stored = match read {
+            Ok(stored) => stored,
+            Err(error) => {
+                let login = self.login.lock();
+                if let Login::Unsaved { current, .. } = &*login
+                    && rejected.is_some_and(|token| token != S::access(current))
+                    && !needs_refresh::<S>(current)?
+                {
+                    let current = current.clone();
+                    drop(login);
+                    dekopon_core::warn_event!(
+                        event: "credential_read_failed",
+                        class: "read",
+                        error: &error,
+                        path = %self.path().display()
+                    );
+                    return Ok(Refresh::Use(current));
+                }
+                return Err(error);
+            }
+        };
+        let mut login = self.login.lock();
+        let changed = match (&*login, stored) {
+            (Login::Document(_), None) => false,
+            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, None) => {
+                *login = Login::SignedOut;
+                return Err(self.signed_out().into());
+            }
+            (Login::Unsaved { stored, .. }, Some(read)) if *stored == read => false,
+            (
+                Login::Document(_) | Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut,
+                Some(read),
+            ) => {
+                let changed = login.current() != Some(&read);
+                *login = Login::Stored(read);
+                changed
+            }
+        };
+        let current = login.current().ok_or_else(|| self.signed_out())?;
+        if (changed || rejected != Some(S::access(current))) && !needs_refresh::<S>(current)? {
+            Ok(Refresh::Use(current.clone()))
+        } else {
+            Ok(Refresh::Exchange(current.clone()))
         }
-        let replaced =
-            rejected.is_none_or(|token| S::access(&credentials).expose() != token.expose());
-        let adopted = (adopted || replaced) && !needs_refresh::<S>(&credentials)?;
-        if adopted {
-            self.install(&credentials);
+    }
+
+    fn retain_unsaved(&self, credentials: &S::Credentials) {
+        let mut login = self.login.lock();
+        match &mut *login {
+            Login::Stored(stored) => {
+                *login = Login::Unsaved {
+                    stored: stored.clone(),
+                    current: credentials.clone(),
+                };
+            }
+            Login::Unsaved { current, .. } | Login::Document(current) => {
+                *current = credentials.clone()
+            }
+            Login::SignedOut => {}
         }
-        Ok((credentials, adopted))
     }
 }
 
@@ -447,17 +538,6 @@ pub(crate) fn needs_refresh<S: Subscription>(
     Ok(unix_time()? >= refresh_at)
 }
 
-fn adopt_stored<S: Subscription>(path: &Path, credentials: &mut S::Credentials) -> bool {
-    let Ok(stored) = load::<S>(path) else {
-        return false;
-    };
-    if S::expires_at(&stored) <= S::expires_at(credentials) {
-        return false;
-    }
-    *credentials = stored;
-    true
-}
-
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -473,133 +553,6 @@ pub(crate) fn signed_in<S: Subscription>(
         expired: expires_at <= unix_time()?,
         expires_at: Some(expires_at),
     })
-}
-
-pub(crate) fn load<S: Subscription>(path: &Path) -> Result<S::Credentials, S::Error> {
-    let bytes = fs::read(path).map_err(|source| {
-        if source.kind() == io::ErrorKind::NotFound {
-            Failure::NotLoggedIn {
-                path: path.to_path_buf(),
-            }
-        } else {
-            Failure::Read {
-                path: path.to_path_buf(),
-                source,
-            }
-        }
-    })?;
-    parse::<S>(path, &bytes)
-}
-
-pub(crate) fn parse<S: Subscription>(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<S::Credentials, S::Error> {
-    let credentials =
-        serde_json::from_slice::<S::Credentials>(bytes).map_err(|source| Failure::Parse {
-            path: path.to_path_buf(),
-            category: source.classify(),
-            line: source.line(),
-            column: source.column(),
-        })?;
-    S::check(path, &credentials)?;
-    Ok(credentials)
-}
-
-// A login publishes under the refresh lock, so a refresh in flight cannot overwrite the new grant.
-pub(crate) fn publish<S: Subscription>(
-    path: &Path,
-    credentials: &S::Credentials,
-) -> Result<(), S::Error> {
-    create_parent(path)?;
-    let _lock = PrivateFileLock::acquire(path).map_err(|error| Failure::Lock {
-        path: error.path,
-        source: error.source,
-    })?;
-    save::<S>(path, credentials)
-}
-
-fn create_parent(path: &Path) -> Result<(), Failure> {
-    let parent = path.parent().ok_or_else(|| {
-        Failure::Configuration("credential path must have a parent directory".to_owned())
-    })?;
-    fs::create_dir_all(parent).map_err(|source| Failure::Write {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-pub(crate) fn save<S: Subscription>(
-    path: &Path,
-    credentials: &S::Credentials,
-) -> Result<(), S::Error> {
-    create_parent(path)?;
-    let temporary = private_file::temporary_path(path);
-    sweep_stale_temporaries::<S>(path, Some(&temporary));
-    let mut bytes = serde_json::to_vec(credentials).map_err(|source| Failure::Serialize {
-        path: temporary,
-        source,
-    })?;
-    bytes.push(b'\n');
-    private_file::replace_private_file(path, &bytes).map_err(|error| Failure::Write {
-        path: error.path,
-        source: error.source,
-    })?;
-    Ok(())
-}
-
-pub(crate) fn remove<S: Subscription>(path: &Path) -> Result<(), S::Error> {
-    // Under the lock, so a refresh in flight cannot write the credential back after the removal.
-    let _lock = match PrivateFileLock::acquire(path) {
-        Ok(lock) => lock,
-        Err(error) if error.source.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(Failure::Lock {
-                path: error.path,
-                source: error.source,
-            }
-            .into());
-        }
-    };
-    sweep_stale_temporaries::<S>(path, None);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(Failure::Remove {
-            path: path.to_path_buf(),
-            source,
-        }
-        .into()),
-    }
-}
-
-pub(crate) fn export<S: Subscription>(path: PathBuf) -> Result<CredentialExport, S::Error> {
-    let credentials = load::<S>(&path)?;
-    let document = serde_json::to_string(&credentials)
-        .map(|json| format!("{json}\n"))
-        .map_err(|source| Failure::Serialize {
-            path: path.clone(),
-            source,
-        })?;
-    Ok(CredentialExport {
-        path,
-        document: Redacted::new(document),
-    })
-}
-
-// Sweeping other writers' plaintext is safe because every writer holds the lock.
-fn sweep_stale_temporaries<S: Subscription>(path: &Path, keep: Option<&Path>) {
-    for outcome in S::sweep_temporaries(path, keep) {
-        match outcome {
-            TemporarySweep::Failed { path, source } => S::report(Report::TemporaryOrphaned {
-                path: &path,
-                source: &source,
-            }),
-            TemporarySweep::Removed { path } => {
-                S::report(Report::TemporarySwept { path: &path });
-            }
-        }
-    }
 }
 
 #[expect(

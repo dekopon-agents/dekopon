@@ -631,3 +631,104 @@ async fn no_debug_rendering_error_or_log_line_shows_a_token_code_or_verifier() {
         assert!(!log.contains(secret), "{secret} in {log}");
     }
 }
+
+#[tokio::test]
+async fn refresh_respects_a_completed_logout() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    logout(&path).unwrap();
+
+    let result = holder.current(&refresh_client()).await;
+    assert_eq!(server.connections(), 0);
+    assert!(!path.exists());
+    assert!(matches!(result, Err(ClaudeError::NotLoggedIn { .. })));
+    assert!(!holder.status().unwrap().signed_in);
+}
+
+#[tokio::test]
+async fn refresh_respects_a_shorter_lived_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    let mut replacement = load(&path);
+    replacement.expires_at -= 5;
+    replacement.access = Redacted::new(LOGIN_ACCESS.to_owned());
+    replacement.refresh = Redacted::new("replacement".to_owned());
+    credential::publish::<Claude>(&path, &replacement).unwrap();
+
+    let resolved = holder.current(&refresh_client()).await.unwrap();
+    assert_eq!(
+        server.request_uris(),
+        [format!("{}/token", server.base_url())]
+    );
+    assert_eq!(
+        request_body(&server.requests()[0])["refresh_token"],
+        "replacement"
+    );
+    assert_eq!(resolved.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(resolved.access.expose(), NEW_ACCESS);
+    let saved = load(&path);
+    assert_eq!(saved.access, resolved.access);
+    assert_eq!(saved.refresh.expose(), NEW_REFRESH);
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_the_unsaved_rotation_until_the_store_changes() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (response, accepted, release) = MockResponse::json(answer()).held_before_headers();
+    let server = MockServer::start(vec![response, MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    let spent = load(&path);
+    let refresh = tokio::spawn({
+        let holder = Arc::clone(&holder);
+        async move { holder.current(&refresh_client()).await }
+    });
+    accepted.await.unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    release.send(()).unwrap();
+    let unsaved = refresh.await.unwrap().unwrap();
+    assert_eq!(unsaved.refresh, Some(RefreshOutcome::RotatedUnsaved));
+    fs::remove_dir(&path).unwrap();
+    credential::publish::<Claude>(&path, &spent).unwrap();
+
+    let saved = holder
+        .force_refresh(&refresh_client(), &unsaved.access)
+        .await
+        .unwrap();
+    assert_eq!(saved.refresh, Some(RefreshOutcome::Rotated));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(request_body(&requests[1])["refresh_token"], NEW_REFRESH);
+    assert_eq!(load(&path).access, saved.access);
+
+    let mut replacement = load(&path);
+    replacement.refresh = Redacted::new("another-grant".to_owned());
+    credential::publish::<Claude>(&path, &replacement).unwrap();
+    let fresh = holder
+        .force_refresh(&refresh_client(), &saved.access)
+        .await
+        .unwrap();
+    assert_eq!(fresh.refresh, Some(RefreshOutcome::Adopted));
+    assert_eq!(server.connections(), 2);
+    assert_eq!(load(&path).refresh, replacement.refresh);
+}
+
+#[tokio::test]
+async fn an_invalid_store_blocks_refresh_without_overwriting_the_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    let holder = opened(&path, &server, 240);
+    fs::write(&path, b"{").unwrap();
+    assert!(matches!(
+        holder.current(&refresh_client()).await,
+        Err(ClaudeError::ParseAuth { .. })
+    ));
+    assert_eq!(server.connections(), 0);
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+}

@@ -5,10 +5,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_core::{
-    Redacted, RemoteText, offload,
-    private_file::{self, TemporarySweep},
-};
+use dekopon_core::{Redacted, RemoteText, offload};
 use reqwest::{Url, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,6 +50,7 @@ impl Subscription for Claude {
     type Error = ClaudeError;
     type Resolved = ResolvedCredential;
 
+    const TEMPORARIES: credential::Temporaries = credential::Temporaries::Private;
     const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
     fn production() -> ClaudeEndpoints {
@@ -166,11 +164,6 @@ impl Subscription for Claude {
                 path = %path.display()
             ),
         }
-    }
-
-    // Claude never wrote `<stem>.tmp-<pid>` temporaries, so a file named so beside it is not ours.
-    fn sweep_temporaries(path: &Path, _keep: Option<&Path>) -> Vec<TemporarySweep> {
-        private_file::sweep_private_temporaries(path)
     }
 }
 
@@ -325,7 +318,7 @@ impl ClaudeEndpoints {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeCredentials {
     version: u32,

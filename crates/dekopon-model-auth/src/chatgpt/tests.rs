@@ -901,3 +901,84 @@ fn a_missing_credential_file_refuses_to_open() {
 
     assert!(matches!(refused, ChatGptError::NotLoggedIn { .. }));
 }
+
+#[tokio::test]
+async fn refresh_respects_a_completed_logout() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let server = MockServer::start(vec![rotation_response()]);
+    let holder = refresh_fixture(&path, &server);
+    logout(Some(&path)).unwrap();
+
+    let result = holder.current(&refresh_client()).await;
+    assert_eq!(server.connections(), 0);
+    assert!(!path.exists());
+    assert!(matches!(result, Err(ChatGptError::NotLoggedIn { .. })));
+    assert!(!holder.status().unwrap().signed_in);
+    assert!(matches!(
+        holder.unrefreshed(),
+        Err(ChatGptError::NotLoggedIn { .. })
+    ));
+}
+
+#[tokio::test]
+async fn refresh_respects_a_shorter_lived_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let server = MockServer::start(vec![rotation_response()]);
+    let now = credential::unix_time().unwrap();
+    let publish = |refresh, remaining| {
+        credential::publish::<ChatGpt>(
+            &path,
+            &credential_fixture("acct-test", refresh, now + remaining),
+        )
+        .unwrap();
+    };
+    publish("original", 45);
+    let holder = Arc::new(
+        CredentialFile::with_endpoints(&path, ChatGptEndpoints::local(&server.base_url())).unwrap(),
+    );
+    publish("replacement", 40);
+
+    let resolved = holder.current(&refresh_client()).await.unwrap();
+    assert_eq!(
+        server.request_uris(),
+        [format!("{}/token", server.base_url())]
+    );
+    let requests = server.requests();
+    let body = requests[0].split_once("\r\n\r\n").unwrap().1;
+    assert!(
+        body.split('&')
+            .any(|field| field == "refresh_token=replacement")
+    );
+    assert_eq!(resolved.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(resolved.access.expose(), &fake_access("acct-rotated"));
+    let saved = load_credentials(&path).unwrap();
+    assert_eq!(saved.access, resolved.access);
+    assert_eq!(saved.refresh.expose(), "refresh-rotated");
+}
+
+#[tokio::test]
+async fn a_document_seeds_an_empty_store_once_then_respects_logout() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let server = MockServer::start(vec![rotation_response(), rotation_response()]);
+    let bytes = serde_json::to_vec(&credential_fixture("acct-old", "from-document", 0)).unwrap();
+    let holder = Arc::new(
+        CredentialFile::from_document_at_local_endpoints(&path, &bytes, &server.base_url())
+            .unwrap(),
+    );
+    let client = refresh_client();
+    let resolved = holder.current(&client).await.unwrap();
+    assert_eq!(resolved.refresh, Some(RefreshOutcome::Rotated));
+    assert!(server.requests()[0].contains("refresh_token=from-document"));
+    assert_eq!(load_credentials(&path).unwrap().access, resolved.access);
+
+    logout(Some(&path)).unwrap();
+    assert!(matches!(
+        holder.force_refresh(&client, &resolved.access).await,
+        Err(ChatGptError::NotLoggedIn { .. })
+    ));
+    assert_eq!(server.connections(), 1);
+    assert!(!path.exists());
+}
