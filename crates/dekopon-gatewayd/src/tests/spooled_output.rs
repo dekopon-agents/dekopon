@@ -323,42 +323,67 @@ async fn a_refused_spool_reports_every_byte_and_line_and_only_readable_legs_send
     }
 }
 
+fn producer(lines: usize) -> String {
+    format!(r#"awk 'BEGIN {{ for (i=0; i<{lines}; i++) printf "%04095d\n", i }}'"#)
+}
+
+async fn check_copy(script: &str, expected: &str, receipt: &str) {
+    let (tool, spools) = one_turn(Workspace::Writes, script).await;
+    assert_eq!(spools.len(), 1, "{script}: {tool}");
+    let spool = &spools[0];
+    let len = expected.len().min(16_777_216);
+    assert_eq!(spool.bytes.len(), len, "{script}");
+    assert!(spool.bytes == expected.as_bytes()[..len], "{script}");
+    assert!(
+        tool.contains(&format!("[incomplete: {receipt} spool/{};", spool.name)),
+        "{script}: {tool}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn receipts_match_the_descriptor_prefix_across_redirected_pipelines() {
-    for (lines, produced, count, held) in [
-        (4000, "16,384,000", "4,000", "the whole output is in"),
+    for (lines, receipt) in [
+        (
+            4000,
+            "16,384,000 bytes, 4,000 lines; the whole output is in",
+        ),
         (
             4200,
-            "17,203,200",
-            "4,200",
-            "the first 16,777,216 bytes are in",
+            "17,203,200 bytes, 4,200 lines; the first 16,777,216 bytes are in",
         ),
     ] {
         let expected: String = (0..lines).map(|i| format!("{i:04095}\n")).collect();
-        for pipe in [" | cat >&2", " | cat | cat >&2", ""] {
-            let script = format!(
-                r#"awk 'BEGIN {{ for (i=0; i<{lines}; i++) printf "%04095d\n", i }}'{pipe}"#
-            );
-            let (tool, spools) = one_turn(Workspace::Writes, &script).await;
-            assert_eq!(
-                spools.len(),
-                1,
-                "{pipe}: {}",
-                tool.chars().take(200).collect::<String>()
-            );
-            let spool = &spools[0];
-            let len = expected.len().min(16_777_216);
-            assert_eq!(spool.bytes.len(), len, "{pipe}");
-            assert!(spool.bytes == expected.as_bytes()[..len]);
-            assert!(
-                tool.contains(&format!(
-                    "[incomplete: {produced} bytes, {count} lines; {held} spool/{};",
-                    spool.name
-                )),
-                "{pipe}: {tool}"
-            );
+        let source = producer(lines);
+        for script in [
+            format!("{source} | cat >&2"),
+            format!("{source} | cat | cat >&2"),
+            format!("{{ {source} | cat >&2; }} 2>&1"),
+            source,
+        ] {
+            check_copy(&script, &expected, receipt).await;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_redirects_transfer_their_bytes_to_the_spool_once() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let source = producer(4000);
+    let input: String = (0..4000).map(|i| format!("{i:04095}\n")).collect();
+    for stage in ["grep 0", "sed -n '1,4000p'", "head -n 4000"] {
+        check_copy(
+            &format!("{source} | {stage} >&2"),
+            &input,
+            "16,384,000 bytes, 4,000 lines; the whole output is in",
+        )
+        .await;
+    }
+    check_copy(
+        &format!("{source} | base64 >&2"),
+        &STANDARD.encode(&input),
+        "21,845,336 bytes, 1 lines; the first 16,777,216 bytes are in",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

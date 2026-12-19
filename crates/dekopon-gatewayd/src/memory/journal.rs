@@ -512,12 +512,12 @@ impl Journal {
     ) -> Result<(), JournalError> {
         for agent in fs::read_dir(&self.dir)? {
             let agent = agent?.path();
-            if !is_agent_directory(&agent) {
+            if !is_agent_directory(&agent)? {
                 continue;
             }
             for entry in fs::read_dir(&agent)? {
                 let path = entry?.path();
-                if !is_journal_file(&path) {
+                if !is_journal_file(&path)? {
                     continue;
                 }
                 let stem = path
@@ -526,9 +526,9 @@ impl Journal {
                     .with_extension("")
                     .to_string_lossy()
                     .into_owned();
-                let Some(snapshot) = self.record_snapshot(&stem, true)? else {
-                    continue;
-                };
+                let snapshot = self
+                    .record_snapshot(&stem, true)?
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
                 for head in snapshot.records {
                     visit(&stem, &head.header);
                 }
@@ -927,7 +927,7 @@ impl Journal {
         let _assets = AssetSync(self);
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
-            if is_agent_directory(&path)
+            if is_agent_directory(&path)?
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
                 self.enforce_agent_cap(agent, &mut |_replacement| {}, &mut retired)?;
@@ -945,14 +945,14 @@ impl Journal {
     ) -> Result<(), JournalError> {
         let limit = self.agent_cap(agent);
         let directory = self.dir.join(agent);
-        if !directory.exists() {
+        if !directory.try_exists()? {
             return Ok(());
         }
         let mut files = Vec::new();
         let mut total = 0u64;
         for entry in fs::read_dir(directory)? {
             let path = entry?.path();
-            if is_journal_file(&path) {
+            if is_journal_file(&path)? {
                 let size = fs::metadata(&path)?.len();
                 total = total.saturating_add(size);
                 files.push((path, size));
@@ -1031,7 +1031,7 @@ impl Journal {
     fn reset_legacy_files(&self) -> Result<(), JournalError> {
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
-            if is_journal_file(&path) {
+            if is_journal_file(&path)? {
                 remove(&path);
                 dekopon_core::warn_event!(event: "gateway_journal_reset", class: "legacy");
             }
@@ -1058,26 +1058,25 @@ impl Journal {
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
-            if is_agent_directory(&path) {
+            if is_agent_directory(&path)? {
                 for file in fs::read_dir(&path)? {
                     let file = file?;
                     let file_path = file.path();
-                    let modified_before = |limit: SystemTime| {
-                        file.metadata()
-                            .and_then(|m| m.modified())
-                            .is_ok_and(|modified| modified < limit)
+                    let expired_file = || -> io::Result<bool> {
+                        let modified = file.metadata()?.modified()?;
+                        Ok(cutoff.is_some_and(|limit| modified < limit))
                     };
                     if file_path
                         .extension()
                         .is_some_and(|extension| extension == MOVED_EXTENSION)
-                        && cutoff.is_some_and(modified_before)
+                        && expired_file()?
                     {
                         remove(&file_path);
                     }
-                    if !is_journal_file(&file_path) {
+                    if !is_journal_file(&file_path)? {
                         continue;
                     }
-                    if cutoff.is_some_and(modified_before) {
+                    if expired_file()? {
                         let mut evicted = Vec::new();
                         let mut spools = Vec::new();
                         match records::scan_path(&file_path) {
@@ -1193,19 +1192,18 @@ impl Drop for AssetSync<'_> {
     }
 }
 
-fn is_agent_directory(path: &Path) -> bool {
-    path.is_dir()
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.parse::<AgentId>().is_ok())
+fn is_agent_directory(path: &Path) -> io::Result<bool> {
+    Ok(path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.parse::<AgentId>().is_ok())
+        && path.metadata()?.is_dir())
 }
 
-fn is_journal_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .is_some_and(|extension| extension == EXTENSION)
+fn is_journal_file(path: &Path) -> io::Result<bool> {
+    Ok(path
+        .extension()
+        .is_some_and(|extension| extension == EXTENSION)
         && path
             .file_stem()
             .and_then(|name| name.to_str())
@@ -1213,6 +1211,7 @@ fn is_journal_file(path: &Path) -> bool {
                 let digest = stem.strip_prefix(ROOM_JOURNAL_PREFIX).unwrap_or(stem);
                 digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
+        && path.metadata()?.is_file())
 }
 
 fn parse_seal(file: File) -> Result<SealedConversation, JournalError> {

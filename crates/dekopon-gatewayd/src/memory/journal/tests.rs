@@ -1654,6 +1654,61 @@ async fn a_copied_room_spool_survives_until_both_journals_let_go_even_across_res
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn incomplete_header_scans_never_authorize_spool_removal() {
+    use crate::tests::spooled_output::{Files, spool_files};
+    use dekopon_core::spool::SpoolInfo;
+    use std::os::unix::fs::symlink;
+
+    for directory in [false, true] {
+        let dir = crate::tests::temporary();
+        let files = Arc::new(Mutex::new(Files::default()));
+        let broker = spool_files(dir.path(), Arc::clone(&files)).await;
+        let client = broker.leg_client().unwrap();
+        let journal = Arc::new(open(dir.path()));
+        journal.attach_spools(client.clone());
+        let now = SystemTime::now();
+        let room = format!("another/room-{}", "2".repeat(64));
+        for stem in [STEM, &room] {
+            append_turn(&journal, stem, now, &spool_turn("shared"), None);
+        }
+        let path = if directory {
+            dir.path().join("another")
+        } else {
+            journal.path(&room)
+        };
+        let saved = dir.path().join(".saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink("missing", &path).unwrap();
+        files.lock().entries.push(SpoolInfo {
+            id: "shared".into(),
+            bytes: 4096,
+            modified: now,
+        });
+        forget_at(&journal, STEM, 0);
+        crate::spools::sweep(
+            &client,
+            Some(&journal),
+            Duration::from_millis(1),
+            now + RETENTION,
+        )
+        .await
+        .unwrap();
+        assert!(files.lock().removed.is_empty());
+        assert!(matches!(
+            journal.marked_spools(),
+            Err(JournalError::Io {
+                kind: io::ErrorKind::NotFound
+            })
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, &path).unwrap();
+        assert!(journal.marked_spools().unwrap().contains("shared"));
+        forget_at(&journal, &room, 0);
+        assert_eq!(files.lock().removed, ["shared"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without_a_turn() {
     use crate::tests::spooled_output::{Files, spool_files};
     use dekopon_core::spool::SpoolInfo;

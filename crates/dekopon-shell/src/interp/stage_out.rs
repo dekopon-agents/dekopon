@@ -21,7 +21,7 @@ enum Destination {
 }
 
 #[derive(Debug)]
-pub(crate) struct StageOut {
+pub(super) struct StageOut {
     destination: Destination,
     mode: OutputMode,
     deferred: bool,
@@ -156,21 +156,48 @@ impl StageOut {
         Ok(())
     }
 
-    pub(super) fn value(
-        &mut self,
+    fn capture_value(
         evaluator: &mut Evaluator<'_>,
         mut result: CommandResult,
     ) -> Result<(), LimitExceeded> {
+        retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
+        if let Some(capture) = evaluator.captures.last_mut() {
+            capture.push(result);
+        }
+        Ok(())
+    }
+
+    pub(super) fn value(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        result: CommandResult,
+    ) -> Result<(), LimitExceeded> {
         match &self.destination {
             Destination::Discard => {}
-            Destination::Diagnostics => evaluator.write_redirected_diagnostics(&result),
-            Destination::Buffer(name) => evaluator.append_buffer(name, result)?,
-            Destination::Capture => {
-                retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
-                if let Some(capture) = evaluator.captures.last_mut() {
-                    capture.push(result);
+            Destination::Diagnostics | Destination::Buffer(_) => {
+                let mut prefix = match result.value {
+                    Value::String(text) => text.into_bytes(),
+                    value @ (Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Array(_)
+                    | Value::Object(_)) => display(&value).into_bytes(),
+                };
+                if !result.suppress_newline {
+                    prefix.push(b'\n');
                 }
+                if let Destination::Diagnostics = self.destination {
+                    drop(result.retained);
+                }
+                self.merged(
+                    evaluator,
+                    CapturedBytes {
+                        prefix,
+                        omitted: Omitted::default(),
+                    },
+                )?;
             }
+            Destination::Capture => Self::capture_value(evaluator, result)?,
             Destination::Pipe => {
                 if let Some(stdout) = evaluator.stdout.as_mut() {
                     let written = match write_display(stdout, &result.value) {
@@ -192,6 +219,43 @@ impl StageOut {
                 } else {
                     evaluator.output.push_block(&text);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn merged(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        bytes: CapturedBytes,
+    ) -> Result<(), LimitExceeded> {
+        match &self.destination {
+            Destination::Discard => {}
+            Destination::Diagnostics => {
+                bytes.write(&mut evaluator.stderr_capture, &mut evaluator.output)
+            }
+            Destination::Buffer(name) => evaluator.append_buffer(name, bytes)?,
+            Destination::Terminal => {
+                telemetry::stage_write(bytes.prefix.len(), true, &None);
+                bytes.write(&mut [], &mut evaluator.output);
+            }
+            Destination::Pipe => {
+                if let Some(stdout) = evaluator.stdout.as_mut() {
+                    evaluator.reader_gone |=
+                        stdout.write(&bytes.prefix) == WriteOutcome::ReaderGone;
+                }
+            }
+            Destination::Capture => {
+                let mut prefix = bytes.prefix;
+                let terminated = prefix.last() == Some(&b'\n');
+                if terminated {
+                    prefix.pop();
+                }
+                let text = String::from_utf8(prefix)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let mut result = CommandResult::value(Value::String(text));
+                result.suppress_newline = !terminated;
+                Self::capture_value(evaluator, result)?;
             }
         }
         Ok(())
@@ -331,14 +395,15 @@ impl StageOut {
         if name == DEV_NULL {
             return Ok(true);
         }
-        let Some(bytes) = evaluator.buffers.get(name) else {
+        let Some(buffer) = evaluator.buffers.get(name) else {
             return evaluator.cat_file(name, sink);
         };
+        let bytes = &buffer.prefix;
         match &self.destination {
             Destination::Discard => {}
             Destination::Buffer(destination) => evaluator.append_named_buffer(name, destination)?,
             Destination::Diagnostics => {
-                push_diagnostic_bytes(bytes, &mut evaluator.stderr_capture, &mut evaluator.output)
+                buffer.write(&mut evaluator.stderr_capture, &mut evaluator.output)
             }
             Destination::Pipe => {
                 if let Some(writer) = evaluator.stdout.as_mut()
@@ -358,16 +423,13 @@ impl StageOut {
                     capture.push(result);
                 }
             }
-            Destination::Terminal => match std::str::from_utf8(bytes) {
-                Ok(text) => evaluator.output.push_fragment(text),
-                Err(_invalid_utf8) => push_lossy_bytes(&mut evaluator.output, bytes),
-            },
+            Destination::Terminal => buffer.write(&mut [], &mut evaluator.output),
         }
         Ok(true)
     }
 
     pub(super) fn finish(
-        mut self,
+        self,
         evaluator: &mut Evaluator<'_>,
         status: ExitCode,
     ) -> Result<CommandResult, CommandFailure> {
@@ -421,24 +483,21 @@ impl StageOut {
                 Ok(CommandResult::status(status))
             }
             Destination::Diagnostics | Destination::Capture => {
-                let text = String::from_utf8(std::mem::take(&mut self.bytes)).map_err(
-                    |_invalid_utf8| {
-                        if self.mode == OutputMode::Lines {
-                            CommandFailure::Fatal(FatalError::Unsupported(
-                                "standard input is not valid UTF-8 text".to_owned(),
-                            ))
-                        } else {
-                            invalid_utf8()
-                        }
-                    },
-                )?;
-                let retained = std::mem::take(&mut self.charges);
+                let text = String::from_utf8(self.bytes).map_err(|_invalid_utf8| {
+                    if self.mode == OutputMode::Lines {
+                        CommandFailure::Fatal(FatalError::Unsupported(
+                            "standard input is not valid UTF-8 text".to_owned(),
+                        ))
+                    } else {
+                        invalid_utf8()
+                    }
+                })?;
                 Ok(CommandResult {
                     value: Value::String(text),
                     status,
                     suppress_newline: true,
-                    retained,
-                    output: Some(self),
+                    retained: self.charges,
+                    merged: CapturedBytes::default(),
                 })
             }
             Destination::Discard | Destination::Pipe | Destination::Terminal => {

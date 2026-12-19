@@ -423,7 +423,7 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 struct StageOutcome {
     collected: BTreeSet<JobId>,
     status: Result<ExitCode, FatalError>,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: CapturedBytes,
     enclosing: Option<PipeReader<StageObservation>>,
 }
 
@@ -453,14 +453,13 @@ impl Stage<'_> {
     }
 }
 
-#[derive(Debug)]
-enum Diagnostic {
-    Line(Vec<u8>),
-    Fragment(Vec<u8>),
-    Omitted(Omitted),
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapturedBytes {
+    prefix: Vec<u8>,
+    omitted: Omitted,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Omitted {
     bytes: u64,
     newlines: u64,
@@ -469,63 +468,51 @@ struct Omitted {
 
 impl Omitted {
     fn add(&mut self, other: Self) {
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        self.newlines = self.newlines.saturating_add(other.newlines);
-        self.open = other.open;
+        if other.bytes != 0 {
+            self.bytes = self.bytes.saturating_add(other.bytes);
+            self.newlines = self.newlines.saturating_add(other.newlines);
+            self.open = other.open;
+        }
+    }
+
+    fn count(&mut self, bytes: &[u8]) {
+        if let Some(&last) = bytes.last() {
+            self.add(Self {
+                bytes: bytes.len() as u64,
+                newlines: bytes.iter().filter(|&&b| b == b'\n').count() as u64,
+                open: last != b'\n',
+            });
+        }
+    }
+
+    fn report(self, output: &mut OutputBuffer) {
+        if self.bytes != 0 {
+            output.omitted(self.bytes, self.newlines, self.open);
+        }
     }
 }
 
-impl Diagnostic {
-    fn from_result(result: &CommandResult) -> Option<Self> {
-        if result.value.is_null() {
-            return None;
-        }
-        let text = display(&result.value).into_bytes();
-        Some(if result.suppress_newline {
-            Self::Fragment(text)
+impl CapturedBytes {
+    fn is_empty(&self) -> bool {
+        self.prefix.is_empty() && self.omitted.bytes == 0
+    }
+
+    fn append(&mut self, bytes: &[u8], omitted: Omitted) {
+        if self.omitted.bytes == 0 {
+            self.prefix.extend_from_slice(bytes);
         } else {
-            Self::Line(text)
-        })
-    }
-
-    fn followed_by(self, next: Self) -> Self {
-        let mut text = match self {
-            Self::Line(mut text) => {
-                text.push(b'\n');
-                text
-            }
-            Self::Fragment(text) => text,
-            Self::Omitted(_) => b"... redirected diagnostics truncated ...".to_vec(),
-        };
-        match next {
-            Self::Omitted(_) => {
-                text.extend_from_slice(b"... redirected diagnostics truncated ...");
-                Self::Line(text)
-            }
-            Self::Line(next) => {
-                text.extend_from_slice(&next);
-                Self::Line(text)
-            }
-            Self::Fragment(next) => {
-                text.extend_from_slice(&next);
-                Self::Fragment(text)
-            }
+            self.omitted.count(bytes);
         }
+        self.omitted.add(omitted);
     }
 
-    fn into_result(self) -> CommandResult {
-        let text = |bytes: Vec<u8>| {
-            Value::String(
-                String::from_utf8(bytes)
-                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
-            )
-        };
-        match self {
-            Self::Omitted(_) => CommandResult::value(Value::String(
-                "... redirected diagnostics truncated ...".into(),
-            )),
-            Self::Line(bytes) => CommandResult::value(text(bytes)),
-            Self::Fragment(bytes) => CommandResult::value(text(bytes)).without_newline(),
+    fn write(&self, captures: &mut [StderrCapture], output: &mut OutputBuffer) {
+        if let Some(capture) = captures.last_mut() {
+            capture.push_bytes(&self.prefix);
+            capture.omitted.add(self.omitted);
+        } else {
+            push_lossy_bytes(output, &self.prefix);
+            self.omitted.report(output);
         }
     }
 }
@@ -587,13 +574,7 @@ impl StderrCapture {
             }
             let (held, rest) = bytes.split_at(take);
             self.held.extend_from_slice(held);
-            if let Some(&last) = rest.last() {
-                self.omitted.add(Omitted {
-                    bytes: rest.len() as u64,
-                    newlines: rest.iter().filter(|&&b| b == b'\n').count() as u64,
-                    open: last != b'\n',
-                });
-            }
+            self.omitted.count(rest);
             return;
         }
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -618,29 +599,18 @@ impl StderrCapture {
         }
     }
 
-    fn finish(mut self) -> Vec<Diagnostic> {
-        if self.omitted.bytes != 0 {
-            return vec![
-                Diagnostic::Fragment(self.held),
-                Diagnostic::Omitted(self.omitted),
-            ];
-        }
+    fn finish(mut self) -> CapturedBytes {
         if self.truncated {
             if !self.held.is_empty() && !self.held.ends_with(b"\n") {
                 self.held.push(b'\n');
             }
             self.held
-                .extend_from_slice(b"... redirected diagnostics truncated ...");
-            return vec![Diagnostic::Line(self.held)];
+                .extend_from_slice(b"... redirected diagnostics truncated ...\n");
         }
-        if self.held.ends_with(b"\n") {
-            self.held.pop();
-            return vec![Diagnostic::Line(self.held)];
+        CapturedBytes {
+            prefix: self.held,
+            omitted: self.omitted,
         }
-        if self.held.is_empty() {
-            return Vec::new();
-        }
-        vec![Diagnostic::Fragment(self.held)]
     }
 }
 
@@ -907,7 +877,7 @@ struct Evaluator<'a> {
     frames: Vec<Frame>,
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
-    buffers: Arc<BTreeMap<String, Vec<u8>>>,
+    buffers: Arc<BTreeMap<String, CapturedBytes>>,
     captures: Vec<Vec<CommandResult>>,
     active_buffer: Option<(String, usize)>,
     discard_capture_depth: Option<usize>,
@@ -962,7 +932,7 @@ struct HeldTail<'a> {
 
 pub(crate) struct JobScope {
     globals: Arc<BTreeMap<String, Binding>>,
-    buffers: Arc<BTreeMap<String, Vec<u8>>>,
+    buffers: Arc<BTreeMap<String, CapturedBytes>>,
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
     frames: Vec<Frame>,
@@ -1003,37 +973,12 @@ impl<'a> Evaluator<'a> {
         telemetry::fatal_exit_code(fatal)
     }
 
-    fn write_redirected_diagnostics(&mut self, result: &CommandResult) {
-        if let Some(diagnostic) = Diagnostic::from_result(result) {
-            self.write_diagnostic(diagnostic);
-        }
-    }
-
     fn write_line(&mut self, line: &str) {
         if let Some(capture) = self.stderr_capture.last_mut() {
             capture.push(line);
             return;
         }
         self.output.push_block(line);
-    }
-
-    fn write_diagnostic(&mut self, diagnostic: Diagnostic) {
-        match diagnostic {
-            Diagnostic::Omitted(rest) => {
-                if let Some(capture) = self.stderr_capture.last_mut() {
-                    capture.omitted.add(rest);
-                } else {
-                    self.output.omitted(rest.bytes, rest.newlines, rest.open);
-                }
-            }
-            Diagnostic::Line(mut text) => {
-                text.push(b'\n');
-                push_diagnostic_bytes(&text, &mut self.stderr_capture, &mut self.output);
-            }
-            Diagnostic::Fragment(text) => {
-                push_diagnostic_bytes(&text, &mut self.stderr_capture, &mut self.output)
-            }
-        }
     }
 
     fn active_buffer_name(&self) -> Option<&str> {
@@ -1058,14 +1003,18 @@ impl<'a> Evaluator<'a> {
     }
 
     fn emit_to(&mut self, mut result: CommandResult, sink: &Sink) -> Result<(), LimitExceeded> {
-        if result.value.is_null() {
+        if result.value.is_null() && result.merged.is_empty() {
             return Ok(());
         }
-        let mut output = result
-            .output
-            .take()
-            .unwrap_or_else(|| StageOut::new(self, sink, OutputMode::Value));
-        output.value(self, result)
+        let output = StageOut::new(self, sink, OutputMode::Value);
+        let merged = std::mem::take(&mut result.merged);
+        if !result.value.is_null() {
+            output.value(self, result)?;
+        }
+        if !merged.is_empty() {
+            output.merged(self, merged)?;
+        }
+        Ok(())
     }
 
     fn absorb(&mut self, failure: CommandFailure) -> Result<ExitCode, FatalError> {
@@ -1273,7 +1222,11 @@ impl<'a> Evaluator<'a> {
 
     fn unshare_buffers(&mut self) -> Result<(), LimitExceeded> {
         if Arc::strong_count(&self.buffers) > 1 {
-            let bytes = self.buffers.values().map(|bytes| bytes.len() as u64).sum();
+            let bytes = self
+                .buffers
+                .values()
+                .map(|bytes| bytes.prefix.len() as u64)
+                .sum();
             self.shared_charges
                 .push(self.budget.charge_value_bytes(bytes)?);
         }
@@ -1919,9 +1872,9 @@ impl<'a> Evaluator<'a> {
                             .started
                             .retain(|id| !outcome.collected.contains(id));
                     }
-                    for diagnostic in outcome.diagnostics {
-                        self.write_diagnostic(diagnostic);
-                    }
+                    outcome
+                        .diagnostics
+                        .write(&mut self.stderr_capture, &mut self.output);
                     match outcome.status {
                         Ok(status) => {
                             if index == 0
@@ -1944,9 +1897,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        for diagnostic in diagnostics {
-            self.write_diagnostic(diagnostic);
-        }
+        diagnostics.write(&mut self.stderr_capture, &mut self.output);
         let executed = fatal.map_or(executed, Err).inspect_err(|error| {
             // A fatal stage abandons the write without sending a settlement frame.
             if let TailHold::Held(held) = &tail {
@@ -2165,7 +2116,7 @@ impl<'a> Evaluator<'a> {
             self.global_charges.insert(name.clone(), vec![charge]);
         }
         for (name, bytes) in self.buffers.iter() {
-            let charge = self.budget.charge_value_bytes(bytes.len() as u64)?;
+            let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
             self.buffer_charges.insert(name.clone(), vec![charge]);
         }
         Ok(())
@@ -2321,7 +2272,7 @@ impl<'a> Evaluator<'a> {
         if piped {
             self.stdin.pop();
         }
-        let mut diagnostics = capturing
+        let diagnostics = capturing
             .then(|| self.stderr_capture.pop())
             .flatten()
             .map(StderrCapture::finish)
@@ -2339,15 +2290,13 @@ impl<'a> Evaluator<'a> {
         let mut result = CommandResult::status(status);
         if stderr == Sink::Value {
             if let Sink::Buffer { name, .. } = &stdout {
-                for diagnostic in diagnostics.drain(..) {
-                    self.append_buffer(name, diagnostic.into_result())?;
-                }
+                self.append_buffer(name, diagnostics)?;
             } else {
                 merge_diagnostics(&mut result, diagnostics);
-                diagnostics = Vec::new();
             }
+        } else {
+            self.route_diagnostics(diagnostics, &stderr)?;
         }
-        self.route_diagnostics(diagnostics, &stderr)?;
         retain_value(&self.budget, &result.value, &mut result.retained)?;
 
         match stdout {
@@ -2499,7 +2448,7 @@ impl<'a> Evaluator<'a> {
         // The stderr capture is removed before the fallible step that follows can return early, so
         // a fatal error can never leave a capture installed that silently swallows the rest of the
         // script's diagnostics.
-        let mut diagnostics = capturing
+        let diagnostics = capturing
             .then(|| self.stderr_capture.pop())
             .flatten()
             .map(StderrCapture::finish)
@@ -2514,13 +2463,9 @@ impl<'a> Evaluator<'a> {
 
         if stderr == Sink::Value {
             merge_diagnostics(&mut result, diagnostics);
-            diagnostics = Vec::new();
+        } else {
+            self.route_diagnostics(diagnostics, &stderr)?;
         }
-
-        // A redirect truncates its target once, when it is set up, not on every write, so combining
-        // a value redirect with a merged stderr redirect cannot let one silently overwrite the
-        // other depending on order.
-        self.route_diagnostics(diagnostics, &stderr)?;
 
         self.redirect_result(result, &stdout)
     }
@@ -2548,7 +2493,7 @@ impl<'a> Evaluator<'a> {
             } = sink
             {
                 self.unshare_buffers()?;
-                Arc::make_mut(&mut self.buffers).insert(name.clone(), Vec::new());
+                Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
                 self.buffer_charges.remove(name);
             }
         }
@@ -2600,7 +2545,7 @@ impl<'a> Evaluator<'a> {
 
     fn route_flow_diagnostics(
         &mut self,
-        diagnostics: Vec<Diagnostic>,
+        diagnostics: CapturedBytes,
         stdout: &Sink,
         stderr: &Sink,
     ) -> Result<(), FatalError> {
@@ -2619,7 +2564,7 @@ impl<'a> Evaluator<'a> {
 
     fn route_diagnostics(
         &mut self,
-        diagnostics: Vec<Diagnostic>,
+        diagnostics: CapturedBytes,
         sink: &Sink,
     ) -> Result<(), FatalError> {
         if diagnostics.is_empty() {
@@ -2628,16 +2573,9 @@ impl<'a> Evaluator<'a> {
         match sink {
             Sink::Discard => {}
             Sink::Diagnostics | Sink::Value => {
-                for diagnostic in diagnostics {
-                    self.write_diagnostic(diagnostic);
-                }
+                diagnostics.write(&mut self.stderr_capture, &mut self.output);
             }
-            Sink::Buffer { name, .. } => {
-                let name = name.clone();
-                for diagnostic in diagnostics {
-                    self.append_buffer(&name, diagnostic.into_result())?;
-                }
-            }
+            Sink::Buffer { name, .. } => self.append_buffer(name, diagnostics)?,
         }
         Ok(())
     }
@@ -2648,37 +2586,27 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn append_buffer(&mut self, name: &str, result: CommandResult) -> Result<(), LimitExceeded> {
-        if result.value.is_null() {
+    fn append_buffer(&mut self, name: &str, bytes: CapturedBytes) -> Result<(), LimitExceeded> {
+        if bytes.is_empty() {
             return Ok(());
         }
-        let suppress_newline = result.suppress_newline;
-        let text = match result.value {
-            Value::String(text) => text,
-            value @ (Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::Array(_)
-            | Value::Object(_)) => display(&value),
-        };
-        self.append_buffer_bytes(name, text.as_bytes())?;
-        if !suppress_newline {
-            self.append_buffer_bytes(name, b"\n")?;
+        self.unshare_buffers()?;
+        let buffer = Arc::make_mut(&mut self.buffers)
+            .entry(name.to_owned())
+            .or_default();
+        if buffer.omitted.bytes == 0 {
+            let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
+            self.buffer_charges
+                .entry(name.to_owned())
+                .or_default()
+                .push(charge);
+        }
+        if buffer.is_empty() {
+            *buffer = bytes;
+        } else {
+            buffer.append(&bytes.prefix, bytes.omitted);
         }
         Ok(())
-    }
-
-    fn append_buffer_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<(), LimitExceeded> {
-        append_buffer_bytes(
-            &self.budget,
-            BufferStorage {
-                buffers: &mut self.buffers,
-                charges: &mut self.buffer_charges,
-                shared_charges: &mut self.shared_charges,
-            },
-            name,
-            bytes,
-        )
     }
 
     fn append_charged_buffer_bytes(
@@ -2860,8 +2788,8 @@ impl<'a> Evaluator<'a> {
         let Some(bytes) = self.buffers.get(name) else {
             return Ok(TextInput::File(name));
         };
-        let charge = self.budget.charge_value_bytes(bytes.len() as u64)?;
-        let reader = PipeReader::from_bytes(bytes.clone(), None, telemetry::stage_read);
+        let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
+        let reader = PipeReader::from_bytes(bytes.prefix.clone(), None, telemetry::stage_read);
         Ok(TextInput::Stream(StageInput::Piped(reader), Some(charge)))
     }
 
@@ -2886,24 +2814,37 @@ impl<'a> Evaluator<'a> {
         destination: &str,
     ) -> Result<(), LimitExceeded> {
         self.unshare_buffers()?;
-        let length = self.buffers.get(source).map_or(0, Vec::len);
-        let charge = self.budget.charge_value_bytes(length as u64)?;
+        let length = self
+            .buffers
+            .get(source)
+            .map_or(0, |buffer| buffer.prefix.len());
         let buffers = Arc::make_mut(&mut self.buffers);
+        let save = buffers
+            .get(destination)
+            .is_none_or(|target| target.omitted.bytes == 0);
+        if save {
+            self.buffer_charges
+                .entry(destination.to_owned())
+                .or_default()
+                .push(self.budget.charge_value_bytes(length as u64)?);
+        }
         if source == destination {
             if let Some(bytes) = buffers.get_mut(source) {
-                bytes.extend_from_within(..length);
+                if bytes.omitted.bytes == 0 {
+                    bytes.prefix.extend_from_within(..length);
+                } else {
+                    let omitted = bytes.omitted;
+                    bytes.omitted.count(&bytes.prefix);
+                    bytes.omitted.add(omitted);
+                }
             }
         } else {
             let mut target = buffers.remove(destination).unwrap_or_default();
             if let Some(bytes) = buffers.get(source) {
-                target.extend_from_slice(bytes);
+                target.append(&bytes.prefix, bytes.omitted);
             }
             buffers.insert(destination.to_owned(), target);
         }
-        self.buffer_charges
-            .entry(destination.to_owned())
-            .or_default()
-            .push(charge);
         Ok(())
     }
 
@@ -5092,7 +5033,7 @@ impl<'a> Evaluator<'a> {
             text.truncate(text.trim_end_matches('\n').len());
         }
         let mut result = CommandResult {
-            output: None,
+            merged: CapturedBytes::default(),
             value,
             status: self.last_substitution_status,
             suppress_newline: false,
@@ -5224,20 +5165,14 @@ fn parameter_length(value: &Value) -> Value {
     }
 }
 
-fn merge_diagnostics(result: &mut CommandResult, diagnostics: Vec<Diagnostic>) {
-    let mut diagnostics = diagnostics.into_iter();
-    let Some(first) = diagnostics.next() else {
-        return;
-    };
-    let first = match Diagnostic::from_result(result) {
-        Some(output) => output.followed_by(first),
-        None => first,
-    };
-    let merged = diagnostics
-        .fold(first, Diagnostic::followed_by)
-        .into_result();
-    result.value = merged.value;
-    result.suppress_newline = merged.suppress_newline;
+fn merge_diagnostics(result: &mut CommandResult, diagnostics: CapturedBytes) {
+    if result.merged.is_empty() {
+        result.merged = diagnostics;
+    } else {
+        result
+            .merged
+            .append(&diagnostics.prefix, diagnostics.omitted);
+    }
 }
 
 fn write_display(stdout: &mut PipeWriter<StageObservation>, value: &Value) -> WriteOutcome {
@@ -5258,7 +5193,7 @@ fn invert(status: ExitCode) -> ExitCode {
 }
 
 struct BufferStorage<'a> {
-    buffers: &'a mut Arc<BTreeMap<String, Vec<u8>>>,
+    buffers: &'a mut Arc<BTreeMap<String, CapturedBytes>>,
     charges: &'a mut BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     shared_charges: &'a mut Vec<dekopon_process::RetainedBytes>,
 }
@@ -5272,8 +5207,7 @@ fn append_buffer_bytes(
     if bytes.is_empty() {
         return Ok(());
     }
-    let charge = budget.charge_value_bytes(bytes.len() as u64)?;
-    append_charged_buffer(budget, storage, name, bytes, vec![charge])
+    append_charged_buffer(budget, storage, name, bytes, Vec::new())
 }
 
 fn append_charged_buffer(
@@ -5287,21 +5221,24 @@ fn append_charged_buffer(
         let length: u64 = storage
             .buffers
             .values()
-            .map(|value| value.len() as u64)
+            .map(|value| value.prefix.len() as u64)
             .sum();
         storage
             .shared_charges
             .push(budget.charge_value_bytes(length)?);
     }
-    Arc::make_mut(storage.buffers)
+    let buffer = Arc::make_mut(storage.buffers)
         .entry(name.to_owned())
-        .or_default()
-        .extend_from_slice(bytes);
-    storage
-        .charges
-        .entry(name.to_owned())
-        .or_default()
-        .extend(charges);
+        .or_default();
+    if buffer.omitted.bytes == 0 {
+        let retained = storage.charges.entry(name.to_owned()).or_default();
+        if charges.is_empty() {
+            grow_charge(budget, retained, bytes.len() as u64)?;
+        } else {
+            retained.extend(charges);
+        }
+    }
+    buffer.append(bytes, Omitted::default());
     Ok(())
 }
 
