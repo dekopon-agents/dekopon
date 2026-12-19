@@ -330,14 +330,18 @@ impl StorageState {
             *violation = Some(StorageRejection::Interface);
             return Err(ws_failure("", ws::Failure::PermissionDenied));
         };
-        let joined = offload_storage(move || {
+        let (mut session, result) = offload_storage(move || {
             let result = session.commit_files(&files);
             (session, result)
         })
-        .await;
-        let Ok((mut session, result)) = joined else {
-            return Err(ws_failure("", ws::Failure::Io));
-        };
+        .await
+        .map_err(|error| {
+            dekopon_core::warn_event!(
+                event: "storage_commit_files_worker_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
+            ws_failure("", ws::Failure::Io)
+        })?;
         let result = match result {
             Ok(()) => Ok(()),
             Err(CommitFilesError::Limit(error)) => {

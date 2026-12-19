@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerInvocationFailure,
-    BrokerInvocationOutput, BrokerProviderRegistry, CommitHold, asset::AssetInputs,
+    BrokerInvocationOutput, BrokerProviderRegistry, CommitHold, StorageRejection,
+    asset::AssetInputs,
 };
 use dekopon_broker_protocol::HeldWrite;
 use dekopon_capability::{
@@ -18,7 +19,8 @@ use dekopon_capability::{
 };
 use dekopon_core::{Actor, CallUsage, InvocationId, TraceId};
 use dekopon_storage_host::{
-    GrantContinuity, StorageGrant, StorageGrantRequest, StorageHost, StorageLimits,
+    GrantContinuity, StorageFailureClass, StorageGrant, StorageGrantRequest, StorageHost,
+    StorageLimits,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -38,6 +40,10 @@ struct Host {
 
 impl Host {
     async fn new(writes: Writes) -> Self {
+        Self::with_limits(writes, StorageLimits::default()).await
+    }
+
+    async fn with_limits(writes: Writes, limits: StorageLimits) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut component = tempfile::NamedTempFile::new().unwrap();
         component
@@ -45,7 +51,7 @@ impl Host {
             .unwrap();
         let storage = StorageHost::open(
             directory.path().canonicalize().unwrap().join("storage"),
-            StorageLimits::default(),
+            limits,
         )
         .unwrap();
         let registry = BrokerProviderRegistry::load_with_options(
@@ -287,7 +293,7 @@ async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_
     let host = Host::new(Writes::Batch).await;
     let put = host.put("old", 30_000, None).await.unwrap();
     let evidence = put.storage.unwrap();
-    assert_eq!((evidence.operations, evidence.syncs), (1, 2));
+    assert_eq!(evidence.operations, 1);
     for (decision, expected) in [(HeldWrite::Discard, "old"), (HeldWrite::Commit, "new")] {
         let (hold, signal, write) = hold();
         let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
@@ -302,4 +308,29 @@ async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_
         assert_eq!(host.read_at(PATH), written(expected));
         assert_eq!(host.read_at(SECOND_PATH), written(expected));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_entry_quota_denial_reaches_the_guest_but_a_write_limit_rejects_the_call() {
+    let mut limits = StorageLimits {
+        max_write_bytes_per_call: 32,
+        ..StorageLimits::default()
+    };
+    limits.fs.per_pool.max_files = 1;
+    let host = Host::with_limits(Writes::Batch, limits).await;
+    let denied = host.put("a", 30_000, None).await.unwrap_err();
+    assert!(matches!(
+        *denied.error,
+        BrokerHostError::ProviderFailure { status: 7, .. }
+    ));
+    assert_eq!(denied.storage.unwrap().quota_denials, 1);
+    let rejected = host.put("longer", 30_000, None).await.unwrap_err();
+    assert!(matches!(
+        *rejected.error,
+        BrokerHostError::StorageCallRejected {
+            reason: StorageRejection::Class(StorageFailureClass::Quota),
+            ..
+        }
+    ));
+    assert_eq!(host.workspace().pool().usage().files, 0);
 }

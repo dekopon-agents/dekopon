@@ -1609,7 +1609,7 @@ impl WorkspaceSession {
     }
 
     pub fn commit_files(&mut self, files: &[FileWrite]) -> Result<(), CommitFilesError> {
-        self.writable("")?;
+        self.writable(files.first().map_or("", |file| file.path.as_str()))?;
         let bytes = files
             .iter()
             .fold(0_usize, |sum, file| sum.saturating_add(file.bytes.len()));

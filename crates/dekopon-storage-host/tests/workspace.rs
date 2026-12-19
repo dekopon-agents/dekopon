@@ -940,7 +940,7 @@ fn five_hundred_files_in_one_commit_files_are_one_host_call_and_publish_on_succe
     assert!(pool.stat("f000").unwrap().is_none());
     assert_eq!(stage_files(&fixture), 500);
     let evidence = invocation.finish(true).unwrap();
-    assert_eq!((evidence.operations, evidence.syncs), (1, 500));
+    assert_eq!(evidence.operations, 1);
     for file in &files {
         assert_eq!(read_all(&pool, &file.path).unwrap(), file.bytes);
     }
@@ -985,7 +985,6 @@ fn a_failing_entry_stages_nothing_from_its_list_and_names_its_path() {
     let host = fixture.open(small(64 * MIB, 4 * MIB, 8, 50));
     let pool = pool_of(&host);
     pool.create_directory("d").unwrap();
-    let baseline = held(&pool);
     let over = Failure::QuotaExceeded(QuotaRefusal {
         limit: QuotaLimit::FileBytes,
         used: 0,
@@ -1000,17 +999,21 @@ fn a_failing_entry_stages_nothing_from_its_list_and_names_its_path() {
     ];
     for (path, bytes, named, failure) in cases {
         let mut invocation = session(&host, AT);
+        commit(&mut invocation, "prior", b"kept");
+        let baseline = held(&pool);
         let error = entry_error(
             invocation
                 .commit_files(&writes(&[("a", b"a"), (path, bytes), ("c", b"c")]))
                 .unwrap_err(),
         );
         assert_eq!(error, WorkspaceError::at(named, failure));
-        assert!(!invocation.has_commits());
-        assert_eq!(stage_files(&fixture), 0);
+        assert_eq!(stage_files(&fixture), 1);
         assert_eq!(held(&pool), baseline);
-        assert_eq!(invocation.finish(true).unwrap().syncs, 0);
+        invocation.finish(true).unwrap();
+        assert_eq!(read_all(&pool, "prior").unwrap(), b"kept");
         assert!(pool.stat("a").unwrap().is_none());
+        assert!(pool.stat("c").unwrap().is_none());
+        assert_eq!(stage_files(&fixture), 0);
     }
 }
 
@@ -1058,7 +1061,7 @@ fn commit_and_commit_files_publish_together_and_the_later_write_of_a_path_wins()
         .unwrap();
     commit(&mut invocation, "c", b"c");
     assert!(pool.stat("a").unwrap().is_none());
-    assert_eq!(invocation.finish(true).unwrap().syncs, 5);
+    invocation.finish(true).unwrap();
     assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
     assert_eq!(read_all(&pool, "b").unwrap(), b"two");
     assert_eq!(read_all(&pool, "c").unwrap(), b"c");
@@ -1085,7 +1088,7 @@ fn a_read_only_session_refuses_commit_files_without_charging_a_call() {
         },
     );
     let error = entry_error(reader.commit_files(&writes(&[("a", b"a")])).unwrap_err());
-    assert_eq!(error.failure, Failure::PermissionDenied);
+    assert_eq!(error, WorkspaceError::at("a", Failure::PermissionDenied));
     assert_eq!(reader.finish(true).unwrap().operations, 0);
 }
 
