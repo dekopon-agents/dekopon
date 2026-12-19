@@ -659,6 +659,72 @@ fn rotation_response() -> MockResponse {
     }))
 }
 
+#[tokio::test]
+async fn interrupted_drain_retries_the_same_memory_rotation_until_saved() {
+    let server = MockServer::start(vec![rotation_response()]);
+    credential::tests::interrupted_drain::<ChatGpt>(
+        ChatGptEndpoints::local(&server.base_url()),
+        &credential_fixture("initial", "fixture-refresh", 0),
+        &refresh_client(),
+    )
+    .await;
+    assert_eq!(
+        server.request_uris(),
+        [format!("{}/token", server.base_url())]
+    );
+}
+
+#[tokio::test]
+async fn queued_memory_readers_share_a_short_lived_rotation() {
+    let response = MockResponse::json(json!({
+        "access_token": fake_access("rotated"),
+        "refresh_token": "fixture-rotated",
+        "expires_in": 45,
+    }));
+    let (response, accepted, release) = response.held_before_headers();
+    let server = MockServer::start(vec![
+        response,
+        MockResponse::failure(400, json!({"error":"invalid_grant"})),
+    ]);
+    let (memory, mut pending) = credential::tests::held_persist::<ChatGpt>(
+        ChatGptEndpoints::local(&server.base_url()),
+        &credential_fixture("initial", "fixture-refresh", 0),
+    );
+    let client = refresh_client();
+    let mut first = Box::pin(memory.current(&client));
+    tokio::select! {
+        result = &mut first => panic!("unexpected return: {result:?}"),
+        ready = accepted => ready.unwrap(),
+    }
+    let mut second = Box::pin(memory.current(&client));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    release.send(()).unwrap();
+    let (_, saved) = tokio::select! {
+        result = &mut first => panic!("returned before persistence: {result:?}"),
+        write = pending.recv() => write.unwrap(),
+    };
+    saved.send(Ok(())).unwrap();
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert_eq!(first.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(first.account_id, "rotated");
+    assert_eq!(second.refresh, Some(RefreshOutcome::Adopted));
+    assert_eq!(second.access, first.access);
+    let endpoint = format!("{}/token", server.base_url());
+    assert_eq!(server.request_uris(), std::slice::from_ref(&endpoint));
+    assert!(pending.try_recv().is_err());
+
+    assert!(matches!(
+        memory.current(&client).await,
+        Err(ChatGptError::TokenRefused { status: 400, code: Some(code), .. })
+            if code == "invalid_grant"
+    ));
+    memory.drain().await;
+    assert!(pending.try_recv().is_err());
+    assert_eq!(server.request_uris(), [endpoint.as_str(); 2]);
+    assert!(server.requests()[1].contains("refresh_token=fixture-rotated"));
+}
+
 fn refresh_fixture(path: &Path, server: &MockServer) -> Arc<CredentialFile> {
     save_credentials(path, &credential_fixture("acct-old", "refresh-old", 0)).unwrap();
     Arc::new(
@@ -981,4 +1047,42 @@ async fn a_document_seeds_an_empty_store_once_then_respects_logout() {
     ));
     assert_eq!(server.connections(), 1);
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn document_login_refusals_hide_echoed_codes_and_verifiers() {
+    let start = || {
+        MockResponse::json(json!({
+            "device_auth_id": "fixture-device", "user_code": "fixture-user", "interval": 0,
+        }))
+    };
+    let server = MockServer::start(vec![
+        start(),
+        MockResponse::failure(400, json!({"error":"fixture-user fixture-device"})),
+        start(),
+        MockResponse::json(json!({
+            "authorization_code":"fixture-authorization", "code_verifier":"fixture-verifier"
+        })),
+        MockResponse::failure(
+            400,
+            json!({
+                "error":"invalid_grant", "error_description":"fixture-authorization fixture-verifier"
+            }),
+        ),
+    ]);
+    let client = client_trusting(&[]);
+    let refused = || {
+        super::login_document_with_endpoints(&client, ChatGptEndpoints::local(&server.base_url()))
+    };
+    let poll = refused().await.unwrap_err();
+    assert!(matches!(poll, ChatGptError::Login(_)));
+    let exchange = refused().await.unwrap_err();
+    assert!(matches!(
+        exchange,
+        ChatGptError::TokenRefused { status: 400, .. }
+    ));
+    for error in [poll, exchange] {
+        let shown = format!("{error:?} {error} {}", dekopon_core::error_chain(&error));
+        assert!(!shown.contains("fixture-"));
+    }
 }
