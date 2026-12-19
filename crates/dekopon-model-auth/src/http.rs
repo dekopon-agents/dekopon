@@ -10,6 +10,9 @@ use crate::{
 
 pub const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
 
+// An error body without an OAuth code is not shown: it can carry what a success would have.
+pub(crate) const UNRECOGNIZED_ERROR: &str = "the response names no OAuth error";
+
 #[must_use]
 pub fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     let value = response
@@ -39,12 +42,14 @@ pub(crate) async fn token_answer<T: DeserializeOwned>(
         let retry_after = retry_after(&response);
         let body = read_error_body(response, secrets).await;
         let code = oauth_error_code(&body).map(|value| secrets.sanitize(&value));
+        let detail = match code.as_deref() {
+            Some(code) => secrets.sanitize(&oauth_detail(&body, Some(code))).into(),
+            None => UNRECOGNIZED_ERROR.into(),
+        };
         return Err(Failure::Refused(TokenRefusal {
             status,
             retry_after,
-            detail: secrets
-                .sanitize(&oauth_detail(&body, code.as_deref()))
-                .into(),
+            detail,
             code,
         }));
     }
@@ -114,7 +119,7 @@ pub(crate) async fn read_error_body(
 
 pub(crate) fn oauth_detail(body: &str, code: Option<&str>) -> String {
     let Some(code) = code else {
-        return body.to_owned();
+        return UNRECOGNIZED_ERROR.to_owned();
     };
     match oauth_error_description(body) {
         Some(description) => format!("{code}: {description}"),

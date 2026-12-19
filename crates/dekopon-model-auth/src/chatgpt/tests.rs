@@ -671,6 +671,36 @@ fn refresh_fixture(path: &Path, server: &MockServer) -> Arc<CredentialFile> {
 }
 
 #[tokio::test]
+async fn an_error_answer_without_an_oauth_code_shows_none_of_its_body() {
+    let issued = fake_access("acct-issued");
+    let server = MockServer::start(vec![MockResponse::failure(
+        502,
+        json!({"access_token": issued, "refresh_token": "refresh-issued", "expires_in": 3600}),
+    )]);
+    let temp = TempDir::new().expect("temporary directory");
+    let credential = refresh_fixture(&temp.path().join("auth.json"), &server);
+
+    let refused = credential.current(&refresh_client()).await.unwrap_err();
+
+    let ChatGptError::TokenRefused {
+        status: 502,
+        code: None,
+        detail,
+        ..
+    } = &refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(detail.as_str(), crate::http::UNRECOGNIZED_ERROR);
+    let shown = format!(
+        "{refused} {refused:?} {}",
+        dekopon_core::error_chain(&refused)
+    );
+    assert!(!shown.contains(&issued), "{shown}");
+    assert!(!shown.contains("refresh-issued"), "{shown}");
+}
+
+#[tokio::test]
 async fn dropping_the_waiter_preserves_a_spent_rotation_for_another_holder() {
     let (response, accepted, release) = rotation_response().held_before_headers();
     let server = MockServer::start(vec![response]);

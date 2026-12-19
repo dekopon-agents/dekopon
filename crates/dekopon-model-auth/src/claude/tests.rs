@@ -400,6 +400,140 @@ fn a_document_without_scopes_is_refused_and_a_logged_out_path_is_not_signed_in()
     ));
 }
 
+#[tokio::test]
+async fn an_error_answer_without_an_oauth_code_shows_none_of_its_body() {
+    let server = MockServer::start(vec![
+        MockResponse::failure(502, answer()),
+        MockResponse::failure(502, answer()),
+    ]);
+    let login = local_login(&server);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+
+    let refusals = [
+        login
+            .finish(&client_trusting(&[]), &pasted(&login), &path)
+            .await
+            .unwrap_err(),
+        opened(&temp.path().join("due.json"), &server, 0)
+            .current(&refresh_client())
+            .await
+            .unwrap_err(),
+    ];
+
+    for refused in refusals {
+        let ClaudeError::TokenRefused {
+            status: 502,
+            code: None,
+            detail,
+            ..
+        } = &refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(detail.as_str(), crate::http::UNRECOGNIZED_ERROR);
+        let shown = format!(
+            "{refused} {refused:?} {}",
+            dekopon_core::error_chain(&refused)
+        );
+        for secret in [NEW_ACCESS, NEW_REFRESH] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
+    assert!(!path.exists());
+}
+
+const LOGIN_ACCESS: &str = "access-sentinel-login-0a1b";
+
+async fn refresh_held(
+    path: &Path,
+) -> (
+    MockServer,
+    tokio::task::JoinHandle<Result<super::ResolvedCredential, ClaudeError>>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (rotation, accepted, release) = MockResponse::json(answer()).held_before_headers();
+    let server = MockServer::start(vec![rotation]);
+    let credential = opened(path, &server, 0);
+    let refresh = tokio::spawn(async move { credential.current(&refresh_client()).await });
+    accepted.await.unwrap();
+    (server, refresh, release)
+}
+
+async fn still_waiting<T>(task: &mut tokio::task::JoinHandle<T>) -> bool {
+    tokio::time::timeout(Duration::from_millis(200), task)
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn a_login_waits_for_a_refresh_in_flight_and_its_grant_is_the_one_kept() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (_refresh_server, refresh, release) = refresh_held(&path).await;
+    let mut granted = answer();
+    granted["access_token"] = json!(LOGIN_ACCESS);
+    let login_server = MockServer::start(vec![MockResponse::json(granted)]);
+    let pending = local_login(&login_server);
+    let code = pasted(&pending);
+    let mut login = tokio::spawn({
+        let path = path.clone();
+        async move {
+            pending
+                .finish(&client_trusting(&[]), &code, &path)
+                .await
+                .map(|resolved| resolved.access)
+        }
+    });
+
+    assert!(still_waiting(&mut login).await, "published under a refresh");
+    release.send(()).unwrap();
+
+    let refreshed = refresh.await.unwrap().unwrap();
+    assert_eq!(refreshed.refresh, Some(RefreshOutcome::Rotated));
+    assert_eq!(login.await.unwrap().unwrap().expose(), LOGIN_ACCESS);
+    assert_eq!(load(&path).access.expose(), LOGIN_ACCESS);
+}
+
+#[tokio::test]
+async fn a_logout_waits_for_a_refresh_in_flight_and_the_credential_stays_gone() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (_server, refresh, release) = refresh_held(&path).await;
+    let mut removal = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || logout(&path)
+    });
+
+    assert!(still_waiting(&mut removal).await, "removed under a refresh");
+    release.send(()).unwrap();
+
+    refresh.await.unwrap().unwrap();
+    removal.await.unwrap().unwrap();
+    assert!(!path.exists());
+    logout(&temp.path().join("never/seeded.json")).expect("nothing to remove is no failure");
+}
+
+#[test]
+fn saving_and_logging_out_leave_other_files_named_like_old_temporaries() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let neighbour = temp.path().join("claude.tmp-42");
+    let abandoned = temp.path().join("claude.json.tmp-private-abc123");
+    for (file, text) in [(&neighbour, "untouched"), (&abandoned, "abandoned")] {
+        fs::write(file, text).unwrap();
+    }
+
+    credential::save::<Claude>(&path, &stored(3_600)).unwrap();
+    assert!(!abandoned.exists(), "a Claude temporary survived a save");
+    fs::write(&abandoned, "abandoned").unwrap();
+    logout(&path).unwrap();
+    logout(&path).unwrap();
+
+    assert!(!abandoned.exists(), "a Claude temporary survived a logout");
+    assert_eq!(fs::read_to_string(&neighbour).unwrap(), "untouched");
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 

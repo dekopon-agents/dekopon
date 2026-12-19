@@ -7,7 +7,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_core::{Redacted, offload};
+use dekopon_core::{
+    Redacted, offload,
+    private_file::{self, TemporarySweep},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -15,7 +18,10 @@ use thiserror::Error;
 use crate::{
     credential::{self, Failure, Report, Subscription},
     diagnostic::DiagnosticSecrets,
-    http::{oauth_detail, oauth_error_code, read_error_body, read_json, token_answer},
+    http::{
+        UNRECOGNIZED_ERROR, oauth_detail, oauth_error_code, read_error_body, read_json,
+        token_answer,
+    },
 };
 
 pub use crate::credential::{
@@ -148,6 +154,10 @@ impl Subscription for ChatGpt {
             ),
         }
     }
+
+    fn sweep_temporaries(path: &Path, keep: Option<&Path>) -> Vec<TemporarySweep> {
+        private_file::sweep_stale_temporaries(path, keep)
+    }
 }
 
 impl CredentialFile {
@@ -219,7 +229,7 @@ async fn login_with_endpoints(
     let authorization = poll_device_login(http, &endpoints, &device).await?;
     let credentials = exchange_authorization(http, &endpoints, &authorization).await?;
     let saved_path = path.clone();
-    offload(move || credential::save::<ChatGpt>(&saved_path, &credentials))
+    offload(move || credential::publish::<ChatGpt>(&saved_path, &credentials))
         .await
         .map_err(credential::offload_failure)??;
     Ok(path)
@@ -433,7 +443,7 @@ async fn poll_device_login(
         }
         return Err(ChatGptError::Login(format!(
             "device authorization failed with HTTP {status}: {}",
-            error_code.unwrap_or(body)
+            error_code.unwrap_or_else(|| UNRECOGNIZED_ERROR.to_owned())
         )));
     }
     match transport_failure {

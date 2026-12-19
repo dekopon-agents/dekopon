@@ -5,7 +5,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_core::{Redacted, RemoteText, offload};
+use dekopon_core::{
+    Redacted, RemoteText, offload,
+    private_file::{self, TemporarySweep},
+};
 use reqwest::{Url, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,6 +167,11 @@ impl Subscription for Claude {
             ),
         }
     }
+
+    // Claude never wrote `<stem>.tmp-<pid>` temporaries, so a file named so beside it is not ours.
+    fn sweep_temporaries(path: &Path, _keep: Option<&Path>) -> Vec<TemporarySweep> {
+        private_file::sweep_private_temporaries(path)
+    }
 }
 
 pub struct ClaudeLogin {
@@ -275,10 +283,11 @@ impl ClaudeLogin {
             scopes,
         };
         let path = auth_path.to_path_buf();
-        let credentials =
-            offload(move || credential::save::<Claude>(&path, &credentials).map(|()| credentials))
-                .await
-                .map_err(credential::offload_failure)??;
+        let credentials = offload(move || {
+            credential::publish::<Claude>(&path, &credentials).map(|()| credentials)
+        })
+        .await
+        .map_err(credential::offload_failure)??;
         Ok(Claude::resolved(credentials, None))
     }
 }

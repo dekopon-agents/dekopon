@@ -163,6 +163,7 @@ pub trait Subscription: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Credentials, Self::Error>> + Send;
     fn refresh_span(forced: bool) -> tracing::Span;
     fn report(report: Report<'_, Self::Error>);
+    fn sweep_temporaries(path: &Path, keep: Option<&Path>) -> Vec<TemporarySweep>;
 }
 
 pub struct CredentialFile<S: Subscription> {
@@ -505,18 +506,34 @@ pub(crate) fn parse<S: Subscription>(
     Ok(credentials)
 }
 
-pub(crate) fn save<S: Subscription>(
+// A login publishes under the refresh lock, so a refresh in flight cannot overwrite the new grant.
+pub(crate) fn publish<S: Subscription>(
     path: &Path,
     credentials: &S::Credentials,
 ) -> Result<(), S::Error> {
+    create_parent(path)?;
+    let _lock = PrivateFileLock::acquire(path).map_err(|error| Failure::Lock {
+        path: error.path,
+        source: error.source,
+    })?;
+    save::<S>(path, credentials)
+}
+
+fn create_parent(path: &Path) -> Result<(), Failure> {
     let parent = path.parent().ok_or_else(|| {
         Failure::Configuration("credential path must have a parent directory".to_owned())
     })?;
     fs::create_dir_all(parent).map_err(|source| Failure::Write {
         path: path.to_path_buf(),
         source,
-    })?;
+    })
+}
 
+pub(crate) fn save<S: Subscription>(
+    path: &Path,
+    credentials: &S::Credentials,
+) -> Result<(), S::Error> {
+    create_parent(path)?;
     let temporary = private_file::temporary_path(path);
     sweep_stale_temporaries::<S>(path, Some(&temporary));
     let mut bytes = serde_json::to_vec(credentials).map_err(|source| Failure::Serialize {
@@ -532,6 +549,18 @@ pub(crate) fn save<S: Subscription>(
 }
 
 pub(crate) fn remove<S: Subscription>(path: &Path) -> Result<(), S::Error> {
+    // Under the lock, so a refresh in flight cannot write the credential back after the removal.
+    let _lock = match PrivateFileLock::acquire(path) {
+        Ok(lock) => lock,
+        Err(error) if error.source.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Failure::Lock {
+                path: error.path,
+                source: error.source,
+            }
+            .into());
+        }
+    };
     sweep_stale_temporaries::<S>(path, None);
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -558,9 +587,9 @@ pub(crate) fn export<S: Subscription>(path: PathBuf) -> Result<CredentialExport,
     })
 }
 
-// Sweeping other writers' plaintext is safe because refreshes lock and logins are human-paced.
+// Sweeping other writers' plaintext is safe because every writer holds the lock.
 fn sweep_stale_temporaries<S: Subscription>(path: &Path, keep: Option<&Path>) {
-    for outcome in private_file::sweep_stale_temporaries(path, keep) {
+    for outcome in S::sweep_temporaries(path, keep) {
         match outcome {
             TemporarySweep::Failed { path, source } => S::report(Report::TemporaryOrphaned {
                 path: &path,
