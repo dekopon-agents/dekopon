@@ -850,7 +850,11 @@ fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writ
     commit(&mut invocation, "a", b"first");
     commit(&mut invocation, "a", b"second a");
     commit(&mut invocation, "d/f", b"f");
-    assert_eq!(invocation.finish(true).unwrap().syncs, 3);
+    assert_eq!(
+        invocation.finish(true).unwrap().syncs,
+        0,
+        "a workspace publish makes no disk sync"
+    );
     assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
     assert_eq!(read_all(&pool, "d/f").unwrap(), b"f");
     assert_eq!(pool.usage().used_bytes, 8 + 5 + 1);
