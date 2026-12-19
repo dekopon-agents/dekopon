@@ -343,7 +343,10 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
         "cut -f 1 -c 1",
         "uniq -d -u",
         "xargs -n +1 echo",
-        "grep -o a",
+        "grep -w a",
+        "grep -E -F a",
+        "tail -c 1 -n 1",
+        "cat -n -b",
         "head -n",
         "jq --argjson s 1 .",
     ] {
@@ -362,13 +365,13 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
     let result = run("grep --bogus; echo after");
     assert_eq!(
         result.output,
-        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -q -A N -B N -C N)\nafter"
+        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)\nafter"
     );
     assert_eq!(result.exit_code.get(), 0);
     let result = run("printf 'unread\\n' | { grep --bogus; cat; }");
     assert_eq!(
         result.output,
-        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -q -A N -B N -C N)"
+        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
     );
     let result = run("head -n 3 --help; echo after");
     assert!(result.output.contains("--help"), "{result:?}");
@@ -1088,8 +1091,10 @@ fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
 }
 
 #[test]
-fn grep_and_sed_stream_fragmented_lines_without_adding_newlines() {
+fn grep_terminates_a_fragmented_last_line_and_sed_preserves_it() {
     assert_eq!(output("printf 'abc\\ndef' | grep -n -E '^d'"), "2:def");
+    assert_eq!(output("printf 'abc\\ndef' | grep -m1 def | wc -c"), "4");
+    assert_eq!(output("printf 'abc\\ndef' | sed -n '2p' | wc -c"), "3");
     assert_eq!(
         output("printf 'abc\\ndef' | sed -E 's/([a-z]+)/x/g'"),
         "x\nx"
@@ -1104,6 +1109,10 @@ fn grep_and_sed_stream_fragmented_lines_without_adding_newlines() {
 
 #[test]
 fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
+    assert_eq!(
+        output("printf 'unread\\n' | { grep -m 0 -c hit; cat; }"),
+        "unread"
+    );
     assert_eq!(
         output("printf 'a\\nb\\n' | grep -qc b; echo ${PIPESTATUS[@]}"),
         "0 0"
@@ -1736,7 +1745,7 @@ fn text_operands_read_exact_named_buffers_without_host_paths() {
         "{missing:?}"
     );
     for command in [
-        "grep a", "sort", "uniq", "wc -l", "cut -f 1", "head", "tail",
+        "grep a", "sort", "uniq", "wc -l", "cut -f 1", "head", "tail", "jq .",
     ] {
         let outcome = run(&format!("echo a | {command} first second"));
         assert_eq!(outcome.exit_code.get(), 2, "{command}: {outcome:?}");
@@ -1758,7 +1767,7 @@ fn text_operands_read_exact_named_buffers_without_host_paths() {
         output("printf '/w==' | base64 -d > buf; cat buf | base64"),
         "/w=="
     );
-    assert_eq!(code("jq -n . buf"), 2);
+    assert_eq!(output("echo '{\"a\":2}' > doc; jq .a doc"), "2");
     let invalid = run("jq -n --arg 1bad value '$s'");
     assert_eq!(invalid.exit_code.get(), 2, "{invalid:?}");
     assert!(invalid.output.contains("1bad"), "{invalid:?}");
@@ -2002,12 +2011,12 @@ fn help_interception_decides_on_the_unexpanded_word_not_the_expanded_string() {
     assert_eq!(output(r#"x=--help; echo "$x""#), "--help");
     assert_eq!(
         output(r#"pat=--help; grep "$pat""#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -q -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
     );
     assert_eq!(output(r#"printf 'a\n--help\n' | xargs echo"#), "a\n--help");
     assert_eq!(
         output(r#"f() { "$@" --help; }; f grep -v"#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -q -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
     );
 }
 

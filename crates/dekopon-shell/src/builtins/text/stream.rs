@@ -25,6 +25,13 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
+    pub(crate) fn skips_input(&self) -> bool {
+        match self {
+            Self::Grep(config) => config.max_count == 0,
+            Self::Sed(_) => false,
+        }
+    }
+
     fn reads_last_line(&self) -> bool {
         match self {
             Self::Grep(_) => false,
@@ -52,6 +59,9 @@ pub(crate) fn run_parsed(
 
     mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<ExitCode, CommandFailure> {
+    if operation.skips_input() {
+        return Ok(ExitCode::FAILURE);
+    }
     let lookahead = operation.reads_last_line();
     let mut pending = Vec::new();
     let mut pending_charge = None;
@@ -70,7 +80,7 @@ pub(crate) fn run_parsed(
                     budget,
                     &mut emit,
                 )? {
-                    return Ok(ExitCode::SUCCESS);
+                    return finish(&operation, &progress, budget, &mut emit);
                 }
                 pending = line;
                 pending.clear();
@@ -96,31 +106,36 @@ pub(crate) fn run_parsed(
                 budget,
                 &mut emit,
             )? {
-                return Ok(ExitCode::SUCCESS);
+                return finish(&operation, &progress, budget, &mut emit);
             }
             pending.clear();
         }
     }
     if let Some((line, charge)) =
         held.or_else(|| pending_charge.map(|charge| (std::mem::take(&mut pending), charge)))
-        && !process_line(
+    {
+        process_line(
             &operation,
             (&line, charge),
             Place::Last,
             &mut progress,
             budget,
             &mut emit,
-        )?
-    {
-        return Ok(ExitCode::SUCCESS);
+        )?;
     }
+    finish(&operation, &progress, budget, &mut emit)
+}
+
+fn finish(
+    operation: &Operation,
+    progress: &LineProgress,
+    budget: &mut Budget,
+
+    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<ExitCode, CommandFailure> {
     if let Operation::Grep(config) = &operation {
         if let GrepMode::Count = config.mode
-            && !super::sed::emit_chunks(
-                format!("{}\n", progress.matches).as_bytes(),
-                budget,
-                &mut emit,
-            )?
+            && !super::sed::emit_chunks(format!("{}\n", progress.matches).as_bytes(), budget, emit)?
         {
             return Ok(ExitCode::SUCCESS);
         }
@@ -147,64 +162,8 @@ fn process_line(
     let text = std::str::from_utf8(bytes).map_err(|_invalid_utf8| {
         CommandFailure::failed("standard input is not valid UTF-8 text")
     })?;
-    let line = text.strip_suffix('\n').unwrap_or(text);
-    let terminated = line.len() < text.len();
-    let emitted = match operation {
-        Operation::Grep(config) => {
-            let selected = config.selects(line, budget)?;
-            if selected {
-                progress.matches += 1;
-                if let GrepMode::Quiet = config.mode {
-                    return Ok(false);
-                }
-            }
-            if let GrepMode::Count = config.mode {
-                return Ok(true);
-            }
-            if matches!(config.mode, GrepMode::Lines) && (config.before > 0 || config.after > 0) {
-                if selected {
-                    for (index, saved, _charge) in std::mem::take(&mut progress.before) {
-                        if !emit_grep(config, progress, (index, &saved, false), budget, emit)? {
-                            return Ok(false);
-                        }
-                    }
-                    progress.after_until = progress.index.saturating_add(config.after);
-                }
-                if selected || progress.index <= progress.after_until {
-                    if !emit_grep(
-                        config,
-                        progress,
-                        (progress.index, bytes, selected),
-                        budget,
-                        emit,
-                    )? {
-                        return Ok(false);
-                    }
-                } else if config.before > 0 {
-                    let charge = budget.charge_entry::<BeforeLine>(Some(charge), 0)?;
-                    progress
-                        .before
-                        .push_back((progress.index, bytes.to_vec(), charge));
-                    if progress.before.len() > config.before {
-                        progress.before.pop_front();
-                    }
-                }
-                return Ok(true);
-            }
-            if !selected {
-                return Ok(true);
-            }
-            if config.number()
-                && !super::sed::emit_chunks(
-                    format!("{}:", progress.index).as_bytes(),
-                    budget,
-                    emit,
-                )?
-            {
-                return Ok(false);
-            }
-            super::sed::emit_chunks(line.as_bytes(), budget, emit)?
-        }
+    let config = match operation {
+        Operation::Grep(config) => config,
         Operation::Sed(script) => {
             return script.cycle(
                 text,
@@ -215,39 +174,120 @@ fn process_line(
             );
         }
     };
-    if !emitted {
-        return Ok(false);
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let selected = progress.matches < config.max_count && config.selects(line, budget)?;
+    if selected {
+        progress.matches += 1;
     }
-    if terminated {
-        super::sed::emit_chunks(b"\n", budget, emit)
+    match config.mode {
+        GrepMode::Quiet => return Ok(!selected),
+        GrepMode::Count => return Ok(progress.matches < config.max_count),
+        GrepMode::Lines => {}
+    }
+    let shown = if selected {
+        for (index, saved, _charge) in std::mem::take(&mut progress.before) {
+            if !emit_grep(
+                config,
+                progress,
+                (index, Shown::Context(&saved)),
+                budget,
+                emit,
+            )? {
+                return Ok(false);
+            }
+        }
+        progress.after_until = progress.index.saturating_add(config.after);
+        Shown::Selected { line, bytes }
+    } else if progress.index <= progress.after_until {
+        Shown::Context(bytes)
     } else {
-        Ok(true)
-    }
+        if config.before > 0 {
+            let charge = budget.charge_entry::<BeforeLine>(Some(charge), 0)?;
+            progress
+                .before
+                .push_back((progress.index, bytes.to_vec(), charge));
+            if progress.before.len() > config.before {
+                progress.before.pop_front();
+            }
+        }
+        return Ok(true);
+    };
+    let emitted = emit_grep(config, progress, (progress.index, shown), budget, emit)?;
+    Ok(emitted
+        && (progress.matches < config.max_count
+            || (!config.only_matching && progress.index < progress.after_until)))
+}
+
+enum Shown<'a> {
+    Selected { line: &'a str, bytes: &'a [u8] },
+    Context(&'a [u8]),
 }
 
 fn emit_grep(
     config: &GrepConfig,
     progress: &mut LineProgress,
-    line: (usize, &[u8], bool),
+    (index, shown): (usize, Shown<'_>),
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
-    let (index, bytes, selected) = line;
-    if progress.last_emitted > 0
+    let context = config.before > 0 || config.after > 0;
+    if context
+        && progress.last_emitted > 0
         && index > progress.last_emitted.saturating_add(1)
         && !super::sed::emit_chunks(b"--\n", budget, emit)?
     {
         return Ok(false);
     }
     progress.last_emitted = index;
-    if config.number() {
-        let marker = if selected { ':' } else { '-' };
-        if !super::sed::emit_chunks(format!("{index}{marker}").as_bytes(), budget, emit)? {
+    let (bytes, marker) = match shown {
+        Shown::Selected { line, .. } if config.only_matching => {
+            return emit_matches(config, index, line, budget, emit);
+        }
+        Shown::Context(_) if config.only_matching => return Ok(true),
+        Shown::Selected { bytes, .. } => (bytes, ':'),
+        Shown::Context(bytes) => (bytes, '-'),
+    };
+    if config.number()
+        && !super::sed::emit_chunks(format!("{index}{marker}").as_bytes(), budget, emit)?
+    {
+        return Ok(false);
+    }
+    Ok(super::sed::emit_chunks(bytes, budget, emit)?
+        && (bytes.ends_with(b"\n") || super::sed::emit_chunks(b"\n", budget, emit)?))
+}
+
+fn emit_matches(
+    config: &GrepConfig,
+    index: usize,
+    line: &str,
+    budget: &mut Budget,
+
+    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<bool, CommandFailure> {
+    let mut from = 0;
+    while let Some(found) = config.next_match(line, from) {
+        budget.charge_step()?;
+        if found.is_empty() {
+            match line[found.start..].chars().next() {
+                Some(character) => from = found.start + character.len_utf8(),
+                None => break,
+            }
+            continue;
+        }
+        from = found.end;
+        if config.number()
+            && !super::sed::emit_chunks(format!("{index}:").as_bytes(), budget, emit)?
+        {
+            return Ok(false);
+        }
+        if !super::sed::emit_chunks(line[found].as_bytes(), budget, emit)?
+            || !super::sed::emit_chunks(b"\n", budget, emit)?
+        {
             return Ok(false);
         }
     }
-    super::sed::emit_chunks(bytes, budget, emit)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -388,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn context_across_chunks_emits_one_numbered_unterminated_tail() {
+    fn context_across_chunks_terminates_the_last_numbered_line() {
         let mut input = b"x\n".repeat(pipe::CHUNK_BYTES / 2 - 1);
         input.extend_from_slice(b"P\nx\nP\ntail");
         let mut reader = PipeReader::from_bytes(input, None, crate::interp::telemetry::stage_read);
@@ -409,7 +449,7 @@ mod tests {
         assert_eq!(
             output,
             format!(
-                "{}-x\n{}:P\n{}-x\n{}:P\n{}-tail",
+                "{}-x\n{}:P\n{}-x\n{}:P\n{}-tail\n",
                 pipe::CHUNK_BYTES / 2 - 1,
                 pipe::CHUNK_BYTES / 2,
                 pipe::CHUNK_BYTES / 2 + 1,
@@ -467,6 +507,49 @@ mod tests {
                 LimitExceeded::ValueBytes { maximum: 7 }
             ))
         ));
+    }
+
+    #[test]
+    fn grep_stops_before_an_oversized_line_after_the_limit_or_its_context() {
+        for (flags, prefix, expected) in [
+            ("-m1", "hit\n", "hit\n"),
+            ("-nm1", "hit\n", "1:hit\n"),
+            ("-om1", "hit hit\n", "hit\nhit\n"),
+            ("-om1 -A1", "hit hit\n", "hit\nhit\n"),
+            ("-cm1 -A1", "hit\n", "1\n"),
+            ("-m1 -B1", "hit\n", "hit\n"),
+            ("-nm1 -A1", "hit\nhit\n", "1:hit\n2-hit\n"),
+            ("-vm1", "miss\n", "miss\n"),
+        ] {
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.extend(std::iter::repeat_n(b'x', pipe::CHUNK_BYTES * 2));
+            let mut reader =
+                PipeReader::from_bytes(bytes, None, crate::interp::telemetry::stage_read);
+            let mut budget = Budget::start(Limits {
+                max_value_bytes: 16,
+                ..Limits::default()
+            });
+            let args = format!("{flags} hit")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let mut output = Vec::new();
+            let status = Builtin::Grep
+                .run_text(&args, &mut reader, &mut budget, |part| {
+                    output.extend_from_slice(part);
+                    Ok(true)
+                })
+                .expect("only the selected lines and requested context must fit");
+            assert_eq!(status, ExitCode::SUCCESS, "{flags}");
+            assert_eq!(output, expected.as_bytes(), "{flags}");
+        }
+    }
+
+    #[test]
+    fn grep_zero_limit_neither_reads_nor_prints_a_count() {
+        let (bytes, status) = run_bytes(Builtin::Grep, &["-m", "0", "-c", "hit"], b"\xff").unwrap();
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(bytes.is_empty());
     }
 
     #[test]
@@ -558,13 +641,7 @@ mod tests {
                 received
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .expect("line arrives before close"),
-                b"x"
-            );
-            assert_eq!(
-                received
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .expect("newline arrives before close"),
-                b"\n"
+                b"x\n"
             );
             drop(writer);
             assert_eq!(

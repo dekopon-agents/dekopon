@@ -1,5 +1,5 @@
 use crate::interp::telemetry::StageObservation;
-use dekopon_process::pipe::{PipeReader, ReadOutcome};
+use dekopon_process::pipe::{CHUNK_BYTES, PipeReader, ReadOutcome};
 use std::collections::VecDeque;
 
 use clap::{Arg, Command};
@@ -14,7 +14,9 @@ pub(crate) enum Selection {
     First(usize),
     FirstBytes(usize),
     Last(usize),
+    LastBytes(usize),
     From(usize),
+    FromByte(usize),
 }
 
 pub(crate) fn parse_count(name: &str, digits: &str) -> Result<usize, CommandFailure> {
@@ -50,7 +52,22 @@ pub(crate) fn head(arguments: &[String]) -> Result<(Selection, Option<String>), 
 }
 
 pub(crate) fn tail(arguments: &[String]) -> Result<(Selection, Option<String>), CommandFailure> {
-    let matches = flags(crate::builtins::Builtin::Tail, arguments, None)?;
+    let matches = flags(
+        crate::builtins::Builtin::Tail,
+        arguments,
+        Some(Arg::new("bytes").short('c').long("bytes").num_args(1)),
+    )?;
+    let input = matches.get_one::<String>("input").cloned();
+    if let Some(bytes) = matches.get_one::<String>("bytes") {
+        if matches.contains_id("lines") {
+            return Err(CommandFailure::usage("tail: -c and -n cannot be combined"));
+        }
+        let selection = match bytes.strip_prefix('+') {
+            Some(digits) => Selection::FromByte(parse_count("tail", digits)?.max(1)),
+            None => Selection::LastBytes(parse_count("tail", bytes)?),
+        };
+        return Ok((selection, input));
+    }
     let number = matches
         .get_one::<String>("lines")
         .map(String::as_str)
@@ -59,7 +76,7 @@ pub(crate) fn tail(arguments: &[String]) -> Result<(Selection, Option<String>), 
         Some(digits) => Selection::From(parse_count("tail", digits)?.max(1)),
         None => Selection::Last(parse_count("tail", number)?),
     };
-    Ok((selection, matches.get_one::<String>("input").cloned()))
+    Ok((selection, input))
 }
 
 fn flags(
@@ -109,9 +126,20 @@ pub(crate) fn run(
 ) -> Result<(), CommandFailure> {
     if matches!(
         selection,
-        Selection::First(0) | Selection::FirstBytes(0) | Selection::Last(0)
+        Selection::First(0)
+            | Selection::FirstBytes(0)
+            | Selection::Last(0)
+            | Selection::LastBytes(0)
     ) {
         return Ok(());
+    }
+    match selection {
+        Selection::LastBytes(count) => return last_bytes(count, reader, budget, emit),
+        Selection::FromByte(start) => return from_byte(start, reader, budget, emit),
+        Selection::First(_)
+        | Selection::FirstBytes(_)
+        | Selection::Last(_)
+        | Selection::From(_) => {}
     }
     if let Selection::FirstBytes(mut remaining) = selection {
         while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
@@ -170,7 +198,10 @@ pub(crate) fn run(
                             }
                         }
                     }
-                    Selection::From(_) | Selection::FirstBytes(_) => {}
+                    Selection::From(_)
+                    | Selection::FirstBytes(_)
+                    | Selection::LastBytes(_)
+                    | Selection::FromByte(_) => {}
                 }
                 pending.clear();
             } else {
@@ -190,12 +221,64 @@ pub(crate) fn run(
                     kept.pop_front();
                 }
             }
-            Selection::From(_) | Selection::Last(_) | Selection::FirstBytes(_) => {}
+            Selection::From(_)
+            | Selection::Last(_)
+            | Selection::FirstBytes(_)
+            | Selection::LastBytes(_)
+            | Selection::FromByte(_) => {}
         }
     }
     for (line, _charge) in kept {
         budget.charge_step()?;
         if !emit(&line)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn last_bytes(
+    count: usize,
+    reader: &mut PipeReader<StageObservation>,
+    budget: &mut Budget,
+
+    mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<(), CommandFailure> {
+    let mut window = VecDeque::new();
+    let mut charge = None;
+    while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
+        budget.charge_step()?;
+        let keep = &chunk[chunk.len().saturating_sub(count)..];
+        let grown = keep.len().min(count - window.len());
+        if grown > 0 {
+            charge = Some(budget.charge_entry::<()>(charge.take(), grown as u64)?);
+        }
+        window.drain(..keep.len() - grown);
+        window.extend(keep);
+    }
+    let (front, back) = window.as_slices();
+    for part in front.chunks(CHUNK_BYTES).chain(back.chunks(CHUNK_BYTES)) {
+        budget.charge_step()?;
+        if !emit(part)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn from_byte(
+    start: usize,
+    reader: &mut PipeReader<StageObservation>,
+    budget: &mut Budget,
+
+    mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<(), CommandFailure> {
+    let mut skip = start.saturating_sub(1);
+    while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
+        budget.charge_step()?;
+        let skipped = skip.min(chunk.len());
+        skip -= skipped;
+        if skipped < chunk.len() && !emit(&chunk[skipped..])? {
             break;
         }
     }

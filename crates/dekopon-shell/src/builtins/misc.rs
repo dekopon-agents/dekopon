@@ -1,9 +1,11 @@
+use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, LimitExceeded};
 use std::{thread, time::Duration};
 
 use serde_json::Value;
 
-use super::{BuiltinContext, CommandFailure, CommandResult};
+use super::{BuiltinContext, CommandFailure, CommandResult, unsupported_flag};
+use crate::{interp::telemetry::StageObservation, limits::Budget};
 
 pub(super) const ECHO_HELP: &str = "-n -e -E";
 
@@ -486,21 +488,97 @@ pub(crate) fn sleep(
     Ok(CommandResult::status(ExitCode::SUCCESS))
 }
 
+pub(crate) const CAT_HELP: &str = "-n --number";
+
+pub(crate) enum CatMode<'a> {
+    Copy,
+    Number(Vec<&'a str>),
+}
+
+fn is_number_flag(argument: &str) -> bool {
+    argument == "-n" || argument == "--number"
+}
+
+pub(crate) fn cat_mode(arguments: &[String]) -> Result<CatMode<'_>, CommandFailure> {
+    if !arguments.iter().any(|argument| is_number_flag(argument)) {
+        return Ok(CatMode::Copy);
+    }
+    let names = arguments
+        .iter()
+        .map(String::as_str)
+        .filter(|argument| !is_number_flag(argument))
+        .collect::<Vec<_>>();
+    match names.iter().find(|name| is_flag(name)) {
+        Some(flag) => Err(unsupported_flag("cat", flag, CAT_HELP)),
+        None => Ok(CatMode::Number(names)),
+    }
+}
+
+fn is_flag(argument: &str) -> bool {
+    argument.starts_with('-') && argument.len() > 1
+}
+
 pub(crate) fn cat_stream(
     arguments: &[String],
     mut emit: impl FnMut(&str) -> Result<bool, CommandFailure>,
 ) -> Result<(), CommandFailure> {
     for name in arguments {
-        if name.starts_with('-') && name.len() > 1 {
-            return Err(CommandFailure::usage(format!(
-                "cat: unsupported flag {name}"
-            )));
+        if is_flag(name) {
+            return Err(unsupported_flag("cat", name, CAT_HELP));
         }
         if !emit(name)? {
             break;
         }
     }
     Ok(())
+}
+
+pub(crate) struct LineNumbers {
+    next: usize,
+    at_line_start: bool,
+}
+
+impl Default for LineNumbers {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            at_line_start: true,
+        }
+    }
+}
+
+impl LineNumbers {
+    pub(crate) fn number(
+        &mut self,
+        reader: &mut PipeReader<StageObservation>,
+        budget: &mut Budget,
+        emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+    ) -> Result<(), CommandFailure> {
+        while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
+            budget.charge_step()?;
+            let mut rest = chunk.as_slice();
+            while let Some(end) = rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|at| at + 1)
+                .or((!rest.is_empty()).then_some(rest.len()))
+            {
+                if self.at_line_start {
+                    if !emit(format!("{:>6}\t", self.next).as_bytes())? {
+                        return Ok(());
+                    }
+                    self.next = self.next.saturating_add(1);
+                }
+                let (line, after) = rest.split_at(end);
+                if !emit(line)? {
+                    return Ok(());
+                }
+                self.at_line_start = line.ends_with(b"\n");
+                rest = after;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

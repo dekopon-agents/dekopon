@@ -34,7 +34,7 @@ const FLAGS: &str = flags!();
 pub(crate) const HELP: &str = concat!(
     flags!(),
     " (long forms: --raw-output --compact-output --null-input --slurp)\n",
-    "Input comes from the pipe; a file name is refused.\n",
+    "Input comes from the pipe, or from one FILE operand after the filter.\n",
     "Unlike jq: each JSON result prints on one line, with or without -c; ",
     "integers past 64 bits can lose precision (100000000000000000001 prints 1e+20); ",
     "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
@@ -70,7 +70,7 @@ fn request_header(
     Ok((header, charge))
 }
 
-pub(crate) fn options(arguments: &[String]) -> Result<Options, CommandFailure> {
+pub(crate) fn options(arguments: &[String]) -> Result<(Options, Option<String>), CommandFailure> {
     let mut grammar = ClapCommand::new("jq");
     for (id, short, long) in [
         ("raw", 'r', "raw-output"),
@@ -94,7 +94,8 @@ pub(crate) fn options(arguments: &[String]) -> Result<Options, CommandFailure> {
                     .allow_hyphen_values(true)
                     .action(ArgAction::Append),
             )
-            .arg(Arg::new("filter").required(true)),
+            .arg(Arg::new("filter").required(true))
+            .arg(Arg::new("input")),
         arguments,
         "jq",
         FLAGS,
@@ -111,16 +112,19 @@ pub(crate) fn options(arguments: &[String]) -> Result<Options, CommandFailure> {
             bindings.push((name.clone(), value.clone()));
         }
     }
-    Ok(Options {
-        filter: matches
-            .get_one::<String>("filter")
-            .cloned()
-            .unwrap_or_default(),
-        bindings,
-        raw: matches.get_flag("raw"),
-        null_input: matches.get_flag("null"),
-        slurp: matches.get_flag("slurp"),
-    })
+    Ok((
+        Options {
+            filter: matches
+                .get_one::<String>("filter")
+                .cloned()
+                .unwrap_or_default(),
+            bindings,
+            raw: matches.get_flag("raw"),
+            null_input: matches.get_flag("null"),
+            slurp: matches.get_flag("slurp"),
+        },
+        matches.get_one::<String>("input").cloned(),
+    ))
 }
 
 pub(crate) fn stream(
@@ -689,7 +693,7 @@ mod tests {
 
     #[test]
     fn request_header_releases_binding_copies_and_orders_last_appearances() {
-        let mut opts = options(
+        let (mut opts, _) = options(
             &[
                 "--arg", "s", "first", "--arg", "t", "two", "--arg", "s", "last", "$s",
             ]

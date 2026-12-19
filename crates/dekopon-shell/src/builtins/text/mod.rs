@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use regex_bites::{Regex, RegexBuilder};
 
 use crate::builtins::CommandFailure;
@@ -145,7 +147,7 @@ impl Pattern {
         let needle = literal_pattern(command, needle)?;
         Ok(Self::Literal {
             needle: if ignore_case {
-                needle.to_lowercase()
+                folded_chars(&needle).collect()
             } else {
                 needle
             },
@@ -153,6 +155,64 @@ impl Pattern {
             anchored_end,
             ignore_case,
         })
+    }
+
+    pub(crate) fn fixed(needle: &str, ignore_case: bool) -> Self {
+        Self::Literal {
+            needle: if ignore_case {
+                folded_chars(needle).collect()
+            } else {
+                needle.to_owned()
+            },
+            anchored_start: false,
+            anchored_end: false,
+            ignore_case,
+        }
+    }
+
+    pub(crate) fn first_match(&self, line: &str, from: usize) -> Option<Range<usize>> {
+        let (needle, anchored_start, anchored_end, ignore_case) = match self {
+            Self::Extended(regex) => return regex.find_at(line, from).map(|found| found.range()),
+            Self::Literal {
+                needle,
+                anchored_start,
+                anchored_end,
+                ignore_case,
+            } => (
+                needle.as_str(),
+                *anchored_start,
+                *anchored_end,
+                *ignore_case,
+            ),
+        };
+        let at = |start: usize| -> Option<usize> {
+            if ignore_case {
+                folded_match_end(line, start, needle)
+            } else {
+                line[start..]
+                    .starts_with(needle)
+                    .then_some(start + needle.len())
+            }
+        };
+        let fits = |end: usize| !anchored_end || end == line.len();
+        if anchored_start {
+            return (from == 0)
+                .then(|| at(0))
+                .flatten()
+                .filter(|end| fits(*end))
+                .map(|end| 0..end);
+        }
+        if !ignore_case && !anchored_end {
+            return line
+                .get(from..)?
+                .find(needle)
+                .map(|offset| from + offset..from + offset + needle.len());
+        }
+        line.get(from..)?
+            .char_indices()
+            .map(|(offset, _)| from + offset)
+            .chain(std::iter::once(line.len()))
+            .find_map(|start| at(start).filter(|end| fits(*end)).map(|end| start..end))
     }
 
     pub(crate) fn matches_charged(
@@ -170,15 +230,12 @@ impl Pattern {
             } => (needle, *anchored_start, *anchored_end, *ignore_case),
         };
         let folded_len = if ignore_case {
-            line.chars()
-                .flat_map(char::to_lowercase)
-                .map(char::len_utf8)
-                .sum::<usize>()
+            folded_chars(line).map(char::len_utf8).sum::<usize>()
         } else {
             0
         };
         let _charge = budget.charge_value_bytes(folded_len as u64)?;
-        let folded = ignore_case.then(|| line.to_lowercase());
+        let folded = ignore_case.then(|| folded_chars(line).collect::<String>());
         let candidate = folded.as_deref().unwrap_or(line);
         Ok(match (anchored_start, anchored_end) {
             (true, true) => candidate == needle,
@@ -196,6 +253,23 @@ impl Pattern {
         )
         .expect("test pattern fits the default retention budget")
     }
+}
+
+fn folded_chars(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+fn folded_match_end(line: &str, start: usize, needle: &str) -> Option<usize> {
+    let mut rest = needle;
+    for (offset, character) in line[start..].char_indices() {
+        if rest.is_empty() {
+            return Some(start + offset);
+        }
+        for lower in character.to_lowercase() {
+            rest = rest.strip_prefix(lower)?;
+        }
+    }
+    rest.is_empty().then_some(line.len())
 }
 
 #[cfg(test)]

@@ -109,6 +109,7 @@ enum ParsedStream<'a> {
     Extra(builtins::text::extra::Operation),
     Jq(builtins::jq::Options),
     Awk(builtins::awk::Options),
+    Number(&'a mut builtins::misc::LineNumbers),
 }
 
 impl ParsedStream<'_> {
@@ -128,7 +129,8 @@ impl ParsedStream<'_> {
             | Self::Lines(_)
             | Self::Text(_)
             | Self::Extra(_)
-            | Self::Jq(_) => {}
+            | Self::Jq(_)
+            | Self::Number(_) => {}
         }
         let (mut reader, _charge) = input.open();
         match self {
@@ -149,6 +151,9 @@ impl ParsedStream<'_> {
                 builtins::encode::stream(arguments, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
             }
+            Self::Number(numbers) => numbers
+                .number(&mut reader, budget, emit)
+                .map(|()| ExitCode::SUCCESS),
             Self::Cat(_) => {
                 while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
                     budget.charge_step()?;
@@ -171,13 +176,19 @@ impl ParsedStream<'_> {
             Self::Lines(Selection::FirstBytes(count)) => {
                 vec!["--limit".to_owned(), count.to_string()]
             }
-            Self::Lines(Selection::Last(_) | Selection::From(_))
+            Self::Lines(
+                Selection::Last(_)
+                | Selection::LastBytes(_)
+                | Selection::From(_)
+                | Selection::FromByte(_),
+            )
             | Self::Cat(_)
             | Self::Base64(_)
             | Self::Text(_)
             | Self::Extra(_)
             | Self::Jq(_)
-            | Self::Awk(_) => Vec::new(),
+            | Self::Awk(_)
+            | Self::Number(_) => Vec::new(),
         }
     }
 }
@@ -269,13 +280,18 @@ impl Builtin {
                 .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
             Self::Sort => builtins::text::extra::sort(arguments)
                 .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
-            Self::Jq => {
-                builtins::jq::options(arguments).map(|options| (ParsedStream::Jq(options), None))
-            }
+            Self::Jq => builtins::jq::options(arguments)
+                .map(|(options, operand)| (ParsedStream::Jq(options), operand)),
             Self::Awk => builtins::awk::parse(arguments, &evaluator.budget)
                 .map(|(options, operand)| (ParsedStream::Awk(options), operand))
                 .map_err(CommandFailure::from),
-            Self::Cat => Ok((ParsedStream::Cat(arguments), None)),
+            Self::Cat => match builtins::misc::cat_mode(arguments) {
+                Ok(builtins::misc::CatMode::Copy) => Ok((ParsedStream::Cat(arguments), None)),
+                Ok(builtins::misc::CatMode::Number(names)) => {
+                    return evaluator.cat_numbered(&names, input, stdout_sink);
+                }
+                Err(failure) => Err(failure),
+            },
             Self::Base64 => Ok((ParsedStream::Base64(arguments), None)),
             Self::Xargs => return evaluator.run_xargs(arguments, input, stdout_sink),
         };
@@ -2730,6 +2746,9 @@ impl<'a> Evaluator<'a> {
             Err(failure) => return self.failed(failure),
         };
         let mode = match &parsed {
+            ParsedStream::Text(operation) if operation.skips_input() => {
+                return Ok(Executed::Result(CommandResult::status(ExitCode::FAILURE)));
+            }
             ParsedStream::Cat([]) => {
                 if self.stdout.is_none()
                     && self.captures.is_empty()
@@ -2750,10 +2769,10 @@ impl<'a> Evaluator<'a> {
             ParsedStream::Lines(_)
             | ParsedStream::Text(_)
             | ParsedStream::Extra(_)
-            | ParsedStream::Jq(_) => OutputMode::Lines,
+            | ParsedStream::Jq(_)
+            | ParsedStream::Number(_) => OutputMode::Lines,
         };
         let mut output = StageOut::new(self, stdout_sink, mode);
-        let mut budget = self.budget.fork();
         let outcome = match parsed {
             ParsedStream::Cat(arguments) => {
                 builtins::misc::cat_stream(arguments, |name| output.named(self, name, stdout_sink))
@@ -2764,22 +2783,74 @@ impl<'a> Evaluator<'a> {
             | ParsedStream::Text(_)
             | ParsedStream::Extra(_)
             | ParsedStream::Jq(_)
-            | ParsedStream::Awk(_)) => match self.text_input(name, operand.as_deref(), input) {
-                Ok(TextInput::File(path)) => self.run_on_file(name, path, parsed, &mut output),
-                Ok(TextInput::Stream(input, charge)) => {
-                    use builtins::awk::StageReader;
-                    let (stdin, mut target) = WriteTarget::split(self);
-                    let input = match input {
-                        StageInput::Piped(reader) => StageReader::Ready(reader, charge),
-                        StageInput::Inherited => StageReader::Inherited(stdin.last_mut()),
-                    };
-                    parsed.run(input, &mut budget, &mut |bytes| {
-                        output.write(&mut target, bytes)
-                    })
-                }
-                Err(failure) => Err(failure),
-            },
+            | ParsedStream::Awk(_)
+            | ParsedStream::Number(_)) => {
+                self.run_operand(name, operand.as_deref(), parsed, input, &mut output)
+            }
         };
+        self.finish_stream(outcome, output)
+    }
+
+    fn cat_numbered(
+        &mut self,
+        names: &[&str],
+        input: StageInput,
+        stdout_sink: &Sink,
+    ) -> Result<Executed, FatalError> {
+        let mut output = StageOut::new(self, stdout_sink, OutputMode::Lines);
+        let mut numbers = builtins::misc::LineNumbers::default();
+        let mut input = Some(input);
+        let mut outcome = Ok(ExitCode::SUCCESS);
+        for name in if names.is_empty() { &["-"] } else { names } {
+            let stage = match *name {
+                "-" => input.take(),
+                _ => None,
+            }
+            .unwrap_or_else(|| StageInput::Piped(PipeReader::default()));
+            outcome = self.run_operand(
+                "cat",
+                Some(name),
+                ParsedStream::Number(&mut numbers),
+                stage,
+                &mut output,
+            );
+            if outcome.is_err() || self.reader_gone {
+                break;
+            }
+        }
+        self.finish_stream(outcome, output)
+    }
+
+    fn run_operand(
+        &mut self,
+        command: &str,
+        operand: Option<&str>,
+        parsed: ParsedStream<'_>,
+        input: StageInput,
+        output: &mut StageOut,
+    ) -> Result<ExitCode, CommandFailure> {
+        match self.text_input(command, operand, input)? {
+            TextInput::File(path) => self.run_on_file(command, path, parsed, output),
+            TextInput::Stream(input, charge) => {
+                use builtins::awk::StageReader;
+                let mut budget = self.budget.fork();
+                let (stdin, mut target) = WriteTarget::split(self);
+                let input = match input {
+                    StageInput::Piped(reader) => StageReader::Ready(reader, charge),
+                    StageInput::Inherited => StageReader::Inherited(stdin.last_mut()),
+                };
+                parsed.run(input, &mut budget, &mut |bytes| {
+                    output.write(&mut target, bytes)
+                })
+            }
+        }
+    }
+
+    fn finish_stream(
+        &mut self,
+        outcome: Result<ExitCode, CommandFailure>,
+        mut output: StageOut,
+    ) -> Result<Executed, FatalError> {
         output.flush_diagnostics(self);
         let status = outcome.or_else(|failure| self.absorb(failure))?;
         let outcome = output.finish(self, status);

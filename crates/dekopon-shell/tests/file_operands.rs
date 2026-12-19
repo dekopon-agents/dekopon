@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 const READ_LIMIT: usize = 16 * 1024 * 1024;
-const COMMANDS: [&str; 10] = [
+const COMMANDS: [&str; 13] = [
     "cat",
     "head",
     "tail",
@@ -29,6 +29,47 @@ const COMMANDS: [&str; 10] = [
     "sort",
     "uniq -c",
     "awk 'END{print NR}'",
+    "cat -n",
+    "tail -c 5",
+    "grep -o -F e",
+];
+
+// Each row's expected bytes and status are what GNU grep 3.12, coreutils and jq print on its input.
+#[rustfmt::skip]
+const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
+    ("grep -F '(a.b)'", b"(a.b)\n(axb)\n", b"(a.b)\n", 0),
+    ("grep -F -i 'a.b'", b"A.B\naxb\n", b"A.B\n", 0),
+    ("grep -F x", b"a\nb\n", b"", 1),
+    ("grep -m 2 -c a", b"a\na\na\nb\n", b"2\n", 0),
+    ("grep -m 2 -n a", b"a\nb\na\na\n", b"1:a\n3:a\n", 0),
+    ("grep -n -m 1 -A 3 a", b"a\nb\na\nc\nd\n", b"1:a\n2-b\n3-a\n4-c\n", 0),
+    ("grep -m 2 -B 1 a", b"x\na\ny\na\nz\na\n", b"x\na\ny\na\n", 0),
+    ("grep -F a", b"a", b"a\n", 0),
+    ("grep -m 1 -A 1 a", b"a\nb", b"a\nb\n", 0),
+    ("grep -v -m 2 a", b"a\nb\nc\nd\n", b"b\nc\n", 0),
+    ("grep -o -n foo", b"xx foo bar foo\nnone\nfoo\n", b"1:foo\n1:foo\n3:foo\n", 0),
+    ("grep -o -i foo", b"FooBAR foo\n", b"Foo\nfoo\n", 0),
+    ("grep -oiF ΣΟΣ", "ΣΟΣ\n".as_bytes(), "ΣΟΣ\n".as_bytes(), 0),
+    ("grep -n -o -C 1 a", b"x\na\nb\nc\nd\na\ne\n", b"2:a\n--\n6:a\n", 0),
+    ("grep -o -c a", b"aa\nb\n", b"1\n", 0),
+    ("grep -o -E '[0-9]+'", b"a1b22\nc333", b"1\n22\n333\n", 0),
+    ("grep -o 'ab$'", b"abab\n", b"ab\n", 0),
+    ("grep -o -v a", b"a\nb\n", b"", 0),
+    ("grep -o -F .", b"a.b.c\n", b".\n.\n", 0),
+    ("grep -o -m 1 -n o", b"foo\nboo\n", b"1:o\n1:o\n", 0),
+    ("tail -c 5", b"a\xc3\xa9xyz\n", b"\xa9xyz\n", 0),
+    ("tail -c +3", b"hello", b"llo", 0),
+    ("tail -c +0", b"hello", b"hello", 0),
+    ("tail -c 0", b"hello", b"", 0),
+    ("tail -c 100", b"hello\nworld\n", b"hello\nworld\n", 0),
+    ("cat -n", b"a\n\n", b"     1\ta\n     2\t\n", 0),
+    ("cat -n", b"one\ntwo", b"     1\tone\n     2\ttwo", 0),
+    ("cat -n", b"", b"", 0),
+    ("jq '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"\"done\"\n", 0),
+    ("jq -r '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"done\n", 0),
+    ("jq -c '.n'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"[1,2]\n", 0),
+    ("jq -s 'length'", b"1\n2\n", b"2\n", 0),
+    ("jq -n '.'", b"1\n2\n", b"null\n", 0),
 ];
 
 fn shell_threads() -> dekopon_process::ShellThreads {
@@ -89,13 +130,20 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
         "empty.txt" => String::new(),
         "huge.txt" => "0123456789abcde\n".repeat(READ_LIMIT / 16 + 1),
         "cut-off.txt" => "one\ntwo\n".to_owned(),
+        "big.json" => r#"{"a":2}"#.to_owned(),
         "denied.txt" => {
             return Err(CapabilityCallResult::Denied {
                 reason: "policy refused this path".to_owned(),
             });
         }
         "src" => return Err(failed("fs: src: is a directory\n")),
-        _ => return Err(failed(&format!("fs: {path}: not found\n"))),
+        _ => match path
+            .strip_prefix("sip-")
+            .and_then(|index| index.parse::<usize>().ok())
+        {
+            Some(index) => return serve(SIPS[index].1, stdout),
+            None => return Err(failed(&format!("fs: {path}: not found\n"))),
+        },
     };
     let mut stdout = BufWriter::new(stdout);
     if let Some(lines) = input["lines"].as_str() {
@@ -120,6 +168,12 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
         return Err(failed("fs: cut-off.txt: read failed at byte 8\n"));
     }
     Ok(())
+}
+
+fn serve(bytes: &[u8], stdout: UnixStream) -> Result<(), CapabilityCallResult> {
+    let mut stdout = BufWriter::new(stdout);
+    stdout.write_all(bytes).map_err(reader_gone)?;
+    stdout.flush().map_err(reader_gone)
 }
 
 impl CapabilityInvoker for Workspace {
@@ -183,6 +237,9 @@ impl CapabilityInvoker for Workspace {
 }
 
 fn run_in(workspace: &Workspace, script: &str) -> ScriptOutcome {
+    let _already_set = dekopon_shell::set_jq_worker_executable(
+        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
+    );
     Interpreter::new(Limits::default(), shell_threads()).run(script, workspace)
 }
 
@@ -209,6 +266,11 @@ fn a_file_operand_prints_what_the_command_prints_over_fs_cat() {
         ("sort -r", None),
         ("awk 'NR == 7 {print $1}'", Some("00007")),
         ("cat", None),
+        ("cat -n", None),
+        ("tail -c 100", None),
+        ("tail -c +299990", None),
+        ("grep -m 1 -o -n filler", Some("1:filler")),
+        ("grep -F -c filler", Some("4999")),
     ] {
         for file in ["big.txt", "unended.txt", "empty.txt"] {
             let status = "; echo $?; printf end";
@@ -418,4 +480,64 @@ fn a_lone_dash_stays_a_buffer_name_for_cat() {
         "{outcome:?}"
     );
     assert!(proposals.is_empty(), "{proposals:?}");
+}
+
+#[test]
+fn sipping_commands_print_what_gnu_prints_over_a_buffer_and_a_file() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    for (index, (command, input, expected, status)) in SIPS.iter().enumerate() {
+        let file = format!("sip-{index}");
+        let want = format!("{}\n{status}", STANDARD.encode(expected));
+        let exit = "s=${PIPESTATUS[0]}; echo; echo $s";
+        let (named, proposals) = run(&format!("{command} {file} | base64; {exit}"));
+        assert_eq!(named.output, want, "{command} on a file");
+        assert_eq!(proposals, [json!({"path": file})], "{command}");
+        let (buffered, proposals) = run(&format!(
+            "printf %s {} | base64 -d > {file}; {command} {file} | base64; {exit}",
+            STANDARD.encode(input)
+        ));
+        assert_eq!(buffered.output, want, "{command} on a buffer");
+        assert!(proposals.is_empty(), "{command}: {proposals:?}");
+    }
+}
+
+#[test]
+fn grep_zero_limit_skips_the_operand_even_in_count_mode() {
+    for flags in ["-m 0", "-m 0 -c"] {
+        for setup in ["", "printf hit > big.txt; "] {
+            let (outcome, proposals) = run(&format!("{setup}grep {flags} hit big.txt"));
+            assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+            assert_eq!(outcome.output, "", "{flags}");
+            assert!(proposals.is_empty(), "{proposals:?}");
+        }
+    }
+}
+
+#[test]
+fn jq_reads_a_workspace_file_with_one_call_and_fails_like_the_others_without_the_grant() {
+    let (outcome, proposals) = run("jq '.a' big.json");
+    assert_eq!(outcome.output, "2", "{outcome:?}");
+    assert_eq!(outcome.capability_calls, 1, "{outcome:?}");
+    assert_eq!(proposals, [json!({"path": "big.json"})]);
+
+    let workspace = Workspace {
+        granted: false,
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "jq '.a' big.json");
+    assert_eq!(
+        outcome.output,
+        "jq: big.json: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
+    );
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+}
+
+#[test]
+fn cat_n_numbers_on_across_buffers_and_files_as_one_stream() {
+    let (outcome, proposals) = run("printf a > first; cat -n first unended.txt");
+    assert_eq!(outcome.output, "     1\taa\n     2\tb", "{outcome:?}");
+    assert_eq!(proposals, [json!({"path": "unended.txt"})]);
+    let (outcome, _) = run("printf 'x\ny\n' | cat -n");
+    assert_eq!(outcome.output, "     1\tx\n     2\ty", "{outcome:?}");
 }
