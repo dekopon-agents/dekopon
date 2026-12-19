@@ -1096,6 +1096,7 @@ async fn a_boot_cap_cut_leaves_one_task_per_surviving_pending_record_for_a_one_s
             retention: crate::config::memory::Retention {
                 max_age_ms: std::num::NonZeroU64::new(24 * 3600 * 1000).unwrap(),
                 max_bytes_per_agent: std::num::NonZeroU64::new(len * 5 / 6).unwrap(),
+                ..Default::default()
             },
             summaries: crate::config::memory::SummaryEngine {
                 queue: 1.try_into().unwrap(),
@@ -2643,6 +2644,7 @@ fn exchange(
             arguments: Kept::new(arguments, usize::MAX),
         },
         result: ToolResult {
+            receipt: None,
             outcome: Outcome::Exit(0),
             text: Kept::new(result, usize::MAX),
         },

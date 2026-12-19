@@ -3170,6 +3170,23 @@ impl Broker {
         })
     }
 
+    pub async fn manage_spools(
+        &self,
+        operation: dekopon_broker_protocol::SpoolOperation,
+    ) -> Result<Vec<dekopon_core::spool::SpoolInfo>, SpoolError> {
+        use dekopon_broker_protocol::SpoolOperation;
+        let Some(host) = self.registry.storage_host() else {
+            return Ok(Vec::new());
+        };
+        offload(move || match operation {
+            SpoolOperation::List { before, after } => host.list_spools(before, after.as_deref()),
+            SpoolOperation::Remove { id } => host.remove_spool(&id).map(|()| Vec::new()),
+        })
+        .await
+        .map_err(|source| SpoolError::Task(dekopon_core::TaskOutcome::from(source)))?
+        .map_err(SpoolError::Failed)
+    }
+
     pub async fn spool_output(
         &self,
         peer: &AuthenticatedContext,
@@ -3193,6 +3210,15 @@ impl Broker {
         let Some(host) = self.registry.storage_host() else {
             return Err(SpoolError::Absent);
         };
+        if !self.constraints.iter().any(|(capability, set)| {
+            capability.as_str() == "fs.read"
+                && set.constraints.storage.as_ref().is_some_and(|storage| {
+                    storage.interface == StorageInterface::Workspace
+                        && storage.isolation == StorageIsolation::Shared
+                })
+        }) {
+            return Err(SpoolError::Unreadable);
+        }
         let identity = PoolIdentity::new(
             agent.as_str(),
             scope.level.unwrap_or_default(),
@@ -6239,6 +6265,8 @@ fn quota_text(refusal: &QuotaRefusal) -> String {
 
 #[derive(Debug, Error)]
 pub enum SpoolError {
+    #[error("this agent can't read the workspace")]
+    Unreadable,
     #[error("the attestation does not admit this spool")]
     AttestationRefused,
     #[error("only an agent's chat conversation has a workspace to spool into")]

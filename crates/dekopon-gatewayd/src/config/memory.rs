@@ -47,6 +47,8 @@ impl JournalProjection {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Retention {
     #[serde(default = "default_age")]
+    pub spool_sweep_after_ms: NonZeroU64,
+    #[serde(default = "default_age")]
     pub max_age_ms: NonZeroU64,
     #[serde(default = "default_agent_bytes")]
     pub max_bytes_per_agent: NonZeroU64,
@@ -55,6 +57,7 @@ pub struct Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
+            spool_sweep_after_ms: default_age(),
             max_age_ms: default_age(),
             max_bytes_per_agent: default_agent_bytes(),
         }
@@ -488,6 +491,19 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
 mod tests {
     use super::*;
     use dekopon_agent::memory_tools::AttachmentTargets;
+
+    #[test]
+    fn spool_sweeps_default_to_seven_days_and_reject_zero() {
+        let defaults: MemorySettings = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(defaults.retention.spool_sweep_after_ms.get(), 604_800_000);
+        let settings: MemorySettings =
+            serde_yaml::from_str("retention: {spoolSweepAfterMs: 1}").unwrap();
+        assert_eq!(settings.retention.spool_sweep_after_ms.get(), 1);
+        let error = serde_yaml::from_str::<MemorySettings>("retention: {spoolSweepAfterMs: 0}")
+            .unwrap_err();
+        assert!(error.location().is_some());
+        assert!(error.to_string().contains("spoolSweepAfterMs"));
+    }
 
     #[test]
     fn attachment_targets_follow_the_resolved_route_override() {

@@ -37,6 +37,7 @@ mod pr_subscription;
 mod routes;
 mod session;
 mod settings;
+mod spools;
 mod store;
 mod threads;
 mod transport;
@@ -342,6 +343,9 @@ where
             config.memory.summaries.concurrency,
         )
     });
+    if let Some(journal) = &journal {
+        journal.attach_spools(broker_client.clone());
+    }
     let thread_owner = threads::Owner::new(shell_threads);
     let runner = Arc::new(SessionRunner {
         pending_notices: Default::default(),
@@ -372,6 +376,12 @@ where
     });
     let (mut owned_tasks, boot_proxy) =
         start_metering_tasks(config, &candidate.routes, &configured, &metering)?;
+
+    owned_tasks.spawn(spools::run(
+        broker_client,
+        runner.journal.clone(),
+        Duration::from_millis(config.memory.retention.spool_sweep_after_ms.get()),
+    ));
 
     tracing::info!(
         event = "gateway_started",

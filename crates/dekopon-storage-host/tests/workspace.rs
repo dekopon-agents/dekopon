@@ -1272,3 +1272,95 @@ fn a_source_shorter_than_its_claim_publishes_nothing() {
     assert_eq!(error.failure, Failure::Io);
     assert_eq!(pool_of(&host).stat("spool/0001-call_a.txt").unwrap(), None);
 }
+
+#[test]
+fn removal_by_id_releases_only_the_recorded_file_and_its_usage() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    spool(&host, "first", b"first").unwrap();
+    spool(&host, "second", b"second").unwrap();
+    put(&pool, "spool/second", b"mine").unwrap();
+    put(&pool, "spool/own", b"notes").unwrap();
+    let before = SystemTime::now() + Duration::from_secs(1);
+    let entries = host.list_spools(before, None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "first");
+    assert_eq!(entries[0].bytes, 5);
+    assert!(
+        host.list_spools(entries[0].modified, None)
+            .unwrap()
+            .is_empty()
+    );
+    let used = host.workspace_used_bytes();
+    for id in ["first", "second", "own", "unknown", "first"] {
+        host.remove_spool(id).unwrap();
+    }
+    assert_eq!(host.workspace_used_bytes(), used - 5);
+    assert_eq!(held(&pool).0, 9);
+    assert_eq!(pool.stat("spool/first").unwrap(), None);
+    assert_eq!(read_all(&pool, "spool/second").unwrap(), b"mine");
+    assert_eq!(read_all(&pool, "spool/own").unwrap(), b"notes");
+    assert!(host.list_spools(before, None).unwrap().is_empty());
+}
+
+#[test]
+fn a_carried_spool_and_a_legacy_record_are_found_across_keep_pools_after_restart() {
+    let fixture = Fixture::new();
+    let before = SystemTime::now() + Duration::from_secs(60);
+    let channel = At {
+        level: ConversationLevel::Channel,
+        ..AT
+    };
+    let destination = At {
+        channel: MOVED_TO,
+        ..channel
+    };
+    {
+        let host = fixture.open(FsConfig::default());
+        let source = session(&host, channel).pool();
+        host.spool_output(source.identity(), "carried", &spool_source(b"one"), 3)
+            .unwrap();
+        carry(&host, channel.level, &[], before).unwrap();
+        assert_eq!(
+            read_all(&session(&host, destination).pool(), "spool/carried").unwrap(),
+            b"one"
+        );
+        spool(&host, "legacy.txt", b"two").unwrap();
+        let record = walk(&fixture.root)
+            .into_iter()
+            .find(|path| {
+                path.ends_with("spools")
+                    && std::fs::read_to_string(path)
+                        .unwrap()
+                        .contains("legacy.txt")
+            })
+            .unwrap();
+        let line = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(line.split_whitespace().count(), 5);
+        assert!(line.ends_with(" /spool/legacy.txt\n"));
+    }
+    let host = fixture.open(FsConfig::default());
+    let listed = host.list_spools(before, None).unwrap();
+    assert_eq!(
+        listed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["carried", "legacy.txt"]
+    );
+    assert_eq!(
+        host.list_spools(before, Some("carried")).unwrap(),
+        listed[1..]
+    );
+    host.remove_spool("carried").unwrap();
+    for at in [channel, destination] {
+        assert!(
+            session(&host, at)
+                .pool()
+                .stat("spool/carried")
+                .unwrap()
+                .is_none()
+        );
+    }
+    host.remove_spool("legacy.txt").unwrap();
+    assert!(pool_of(&host).stat("spool/legacy.txt").unwrap().is_none());
+    assert_eq!(host.workspace_used_bytes(), 0);
+}

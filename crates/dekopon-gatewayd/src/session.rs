@@ -3789,6 +3789,7 @@ async fn session_turn(
     };
     let leg = Arc::new(leg);
     let spool_leg = Arc::clone(&leg);
+    let live = Arc::clone(&deferred.spools);
     let spool_over_bytes = route.spool_over_bytes;
     let notes = (message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
@@ -3952,6 +3953,7 @@ async fn session_turn(
                 },
                 table: participant_table,
                 spool: spool_leg,
+                live,
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;

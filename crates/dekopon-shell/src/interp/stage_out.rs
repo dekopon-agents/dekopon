@@ -231,19 +231,12 @@ impl StageOut {
                 return Ok(true);
             }
             Destination::Diagnostics if !self.deferred => {
-                if self.mode == OutputMode::Copy {
-                    let room =
-                        held_diagnostic_bytes(evaluator.limits).saturating_sub(self.pending.len());
-                    let mut take = bytes.len().min(room);
-                    if evaluator.limits.spool_over_bytes.is_some() {
-                        match evaluator.budget.charge_value_bytes(take as u64) {
-                            Ok(charge) => self.charges.push(charge),
-                            Err(limit) => {
-                                tracing::debug!(event = "shell_diagnostics_unheld", error = ?limit);
-                                take = 0;
-                            }
-                        }
-                    }
+                if self.mode == OutputMode::Copy && evaluator.limits.spool_over_bytes.is_none() {
+                    let room = evaluator
+                        .limits
+                        .max_output_bytes
+                        .saturating_sub(self.pending.len());
+                    let take = bytes.len().min(room);
                     self.truncated |= bytes.len() > take;
                     self.pending.extend_from_slice(&bytes[..take]);
                 } else {
@@ -452,14 +445,6 @@ impl StageOut {
                 Ok(CommandResult::status(status))
             }
         }
-    }
-}
-
-// A spooling script holds redirected diagnostics up to the spool ceiling so its copy is whole.
-fn held_diagnostic_bytes(limits: &Limits) -> usize {
-    match limits.spool_over_bytes {
-        Some(_) => usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES).unwrap_or(usize::MAX),
-        None => limits.max_output_bytes,
     }
 }
 

@@ -1605,12 +1605,13 @@ mod tests {
             "x=////; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do x=$x$x; done; printf %s \"$x\" | base64 -d",
         );
         assert_eq!(spooled_bytes(&outcome), vec![0xff; 24_576]);
-        let text = outcome.whole.expect("spooled").settle(
+        let (preview, receipt) = outcome.whole.expect("spooled").settle(
             crate::Kept::Spooled {
-                path: "spool/a.txt".to_owned(),
+                id: "a.txt".to_owned(),
             },
             outcome.output,
         );
+        let text = format!("{preview}\n{receipt}");
         assert!(
             text.contains("[incomplete: 24,576 bytes, 1 lines; "),
             "{text}"

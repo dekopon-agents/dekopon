@@ -11,7 +11,10 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,6 +34,7 @@ use crate::{
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
     memory::engine::Replacement,
+    spools::{Markers, Reason, Reclaimer, Stored},
 };
 
 const EXTENSION: &str = "jsonl";
@@ -258,6 +262,20 @@ impl Entry<'_> {
 }
 
 impl records::Header {
+    fn spools(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.spans.iter().filter_map(|span| {
+            if let records::Field::Result {
+                receipt: Some(receipt),
+                ..
+            } = &span.field
+            {
+                receipt.spool().map(|(id, bytes)| (id.to_owned(), bytes))
+            } else {
+                None
+            }
+        })
+    }
+
     fn next_asset_id(&self) -> u64 {
         // Older rooms always wrote 1, even when their turns named files starting at 1001.
         if self.room_message.is_some() && self.next_asset_id == 1 {
@@ -315,6 +333,8 @@ pub(crate) struct Journal {
     retention: Duration,
     seal_retention: Duration,
     lock: Mutex<()>,
+    reclaimer: OnceLock<Arc<Reclaimer>>,
+    markers: Mutex<Option<Markers>>,
     #[cfg(test)]
     fail_next_append: std::sync::atomic::AtomicBool,
     assets: Mutex<Option<std::sync::Weak<Mutex<crate::asset::Retention>>>>,
@@ -385,10 +405,66 @@ impl Journal {
             retention,
             seal_retention,
             lock: Mutex::new(()),
+            reclaimer: OnceLock::new(),
+            markers: Mutex::default(),
             #[cfg(test)]
             fail_next_append: Default::default(),
             assets: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn attach_spools(&self, client: dekopon_broker_protocol::BrokerClient) {
+        self.reclaimer.get_or_init(|| {
+            Arc::new(Reclaimer {
+                client,
+                runtime: tokio::runtime::Handle::current(),
+            })
+        });
+    }
+
+    fn read_markers(&self) -> Result<Markers, JournalError> {
+        let mut markers = Markers::default();
+        self.visit_headers(|_, header| markers.retain(header.spools()))?;
+        Ok(markers)
+    }
+
+    pub(crate) fn marked_spools(&self) -> Result<HashSet<String>, JournalError> {
+        let _lock = self.lock.lock();
+        let markers = self.read_markers()?;
+        let ids = markers.ids();
+        *self.markers.lock() = Some(markers);
+        Ok(ids)
+    }
+
+    fn retain_spools(&self, ids: impl Iterator<Item = (String, u64)>) {
+        if let Some(markers) = self.markers.lock().as_mut() {
+            markers.retain(ids);
+        }
+    }
+
+    fn retire(&self, ids: &[(String, u64)], reason: Reason, retired: &mut Vec<Stored>) {
+        let Some(owner) = self.reclaimer.get() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        // On first use the rewrite has already committed, so reconstruct its prior references.
+        if self.markers.lock().is_none() {
+            match self.read_markers() {
+                Ok(mut markers) => {
+                    markers.retain(ids.iter().cloned());
+                    *self.markers.lock() = Some(markers);
+                }
+                Err(error) => {
+                    dekopon_core::warn_event!(event: "gateway_spool_references_failed", class: error.label(), error: &error);
+                    return;
+                }
+            }
+        }
+        if let Some(markers) = self.markers.lock().as_mut() {
+            markers.release(ids, owner, reason, retired);
+        }
     }
 
     pub(crate) fn attach_assets(
@@ -426,6 +502,14 @@ impl Journal {
             return Ok(());
         };
         let mut references = HashSet::new();
+        self.visit_headers(|stem, header| references.extend(header.stored_keys(stem)))?;
+        assets.lock().reconcile(&references).map_err(blob_error)
+    }
+
+    fn visit_headers(
+        &self,
+        mut visit: impl FnMut(&str, &records::Header),
+    ) -> Result<(), JournalError> {
         for agent in fs::read_dir(&self.dir)? {
             let agent = agent?.path();
             if !is_agent_directory(&agent) {
@@ -446,11 +530,11 @@ impl Journal {
                     continue;
                 };
                 for head in snapshot.records {
-                    references.extend(head.header.stored_keys(&stem));
+                    visit(&stem, &head.header);
                 }
             }
         }
-        assets.lock().reconcile(&references).map_err(blob_error)
+        Ok(())
     }
 
     pub fn seal(&self, stem: &str, at: SystemTime) -> Result<(), JournalError> {
@@ -655,6 +739,7 @@ impl Journal {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         remove(&self.path(&corrupt.0));
+        *self.markers.lock() = None;
         dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
     }
 
@@ -728,6 +813,7 @@ impl Journal {
             drop(buffered.into_parts());
             result
         })?;
+        self.retain_spools(header.spools());
         // Ownership transfers before fallible scans can encounter another corrupt journal file.
         if let Some(assets) = self
             .assets
@@ -765,15 +851,17 @@ impl Journal {
         next_asset_id: u64,
         requeue: &mut dyn FnMut(Replacement),
     ) {
+        let mut retired = Vec::new();
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
-            let _reset = self.sweep(SystemTime::now(), false)?;
+            let _reset = self.sweep(SystemTime::now(), false, &mut retired)?;
             let path = self.path(stem);
             let horizon = millis(now).saturating_sub(duration_millis(self.age_for(stem)));
             match sweep_file(&path, horizon) {
                 Ok(rewritten) => {
+                    self.retire(&rewritten.spools, Reason::RecordAge, &mut retired);
                     expired(&rewritten.evicted, Expiry::RecordAge);
                     requeue(rewritten.replacement(stem));
                 }
@@ -784,7 +872,7 @@ impl Journal {
                 Err(error) => return Err(error),
             }
             if let Some((agent, _)) = stem.split_once('/') {
-                self.enforce_agent_cap(agent, requeue)?;
+                self.enforce_agent_cap(agent, requeue, &mut retired)?;
             }
             self.finish_pending_assets(stem, next_asset_id)
         })();
@@ -804,6 +892,7 @@ impl Journal {
         turns: &BTreeSet<TurnId>,
         requeue: &mut dyn FnMut(Replacement),
     ) -> Result<BTreeSet<TurnId>, JournalError> {
+        let mut retired = Vec::new();
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         let path = self.path(stem);
@@ -827,11 +916,13 @@ impl Journal {
         if rewritten.survivors == 0 {
             remove(&path);
         }
+        self.retire(&rewritten.spools, Reason::Forget, &mut retired);
         requeue(rewritten.replacement(stem));
         Ok(removed)
     }
 
     fn enforce_caps(&self) -> Result<(), JournalError> {
+        let mut retired = Vec::new();
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         for entry in fs::read_dir(&self.dir)? {
@@ -839,7 +930,7 @@ impl Journal {
             if is_agent_directory(&path)
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                self.enforce_agent_cap(agent, &mut |_replacement| {})?;
+                self.enforce_agent_cap(agent, &mut |_replacement| {}, &mut retired)?;
             }
         }
         Ok(())
@@ -850,6 +941,7 @@ impl Journal {
         &self,
         agent: &str,
         requeue: &mut dyn FnMut(Replacement),
+        retired: &mut Vec<Stored>,
     ) -> Result<(), JournalError> {
         let limit = self.agent_cap(agent);
         let directory = self.dir.join(agent);
@@ -903,6 +995,7 @@ impl Journal {
         for (index, ids) in cut {
             let path = &files[index].0;
             let rewritten = records::rewrite_path(path, |header| !ids.contains(&header.id))?;
+            self.retire(&rewritten.spools, Reason::AgentCap, retired);
             expired(&rewritten.evicted, Expiry::AgentCap);
             let file = path.file_stem().unwrap_or_default().to_string_lossy();
             requeue(rewritten.replacement(&format!("{agent}/{file}")));
@@ -947,12 +1040,18 @@ impl Journal {
     }
 
     fn expire(&self, now: SystemTime) -> Result<u32, JournalError> {
+        let mut retired = Vec::new();
         let _lock = self.lock.lock();
-        self.sweep(now, true)
+        self.sweep(now, true, &mut retired)
     }
 
     // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
-    fn sweep(&self, now: SystemTime, records: bool) -> Result<u32, JournalError> {
+    fn sweep(
+        &self,
+        now: SystemTime,
+        records: bool,
+        retired: &mut Vec<Stored>,
+    ) -> Result<u32, JournalError> {
         let mut reset = 0_u32;
         let cutoff = now.checked_sub(self.retention);
         let seal_cutoff = now.checked_sub(self.seal_retention);
@@ -979,12 +1078,21 @@ impl Journal {
                         continue;
                     }
                     if cutoff.is_some_and(modified_before) {
-                        let evicted: Vec<RecordId> = records::scan_path(&file_path)
-                            .map(|snapshot| {
-                                snapshot.records.iter().map(|head| head.header.id).collect()
-                            })
-                            .unwrap_or_default();
+                        let mut evicted = Vec::new();
+                        let mut spools = Vec::new();
+                        match records::scan_path(&file_path) {
+                            Ok(snapshot) => {
+                                for head in snapshot.records {
+                                    evicted.push(head.header.id);
+                                    spools.extend(head.header.spools());
+                                }
+                            }
+                            Err(error) => {
+                                dekopon_core::warn_event!(event: "gateway_spool_references_failed", class: error.label(), error: &error)
+                            }
+                        }
                         if remove(&file_path) {
+                            self.retire(&spools, Reason::FileAge, retired);
                             expired(&evicted, Expiry::FileAge);
                         }
                     } else if records {
@@ -996,7 +1104,10 @@ impl Journal {
                         let horizon =
                             millis(now).saturating_sub(duration_millis(self.age_for(&stem)));
                         match sweep_file(&file_path, horizon) {
-                            Ok(rewritten) => expired(&rewritten.evicted, Expiry::RecordAge),
+                            Ok(rewritten) => {
+                                self.retire(&rewritten.spools, Reason::RecordAge, retired);
+                                expired(&rewritten.evicted, Expiry::RecordAge);
+                            }
                             Err(JournalError::Corrupt) => {
                                 if remove(&file_path) {
                                     reset = reset.saturating_add(1);

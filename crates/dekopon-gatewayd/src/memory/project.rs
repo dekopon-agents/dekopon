@@ -237,6 +237,7 @@ fn envelope_text(head: &Head, rung: Rung) -> String {
 }
 
 struct Native {
+    receipts: std::collections::BTreeMap<u64, String>,
     messages: Vec<ModelMessage>,
     bytes: u64,
     opaque_dropped: u32,
@@ -249,17 +250,46 @@ impl Native {
             if excess == 0 {
                 break;
             }
-            if let ModelMessage::Journal {
+            let ModelMessage::Journal {
                 message: ReplayMessage::Tool { text, .. },
             } = message
-                && let Text::File { len, .. } = *text
-                && let prefix @ Text::File { len: kept, .. } =
-                    text.prefix(len.saturating_sub(excess))?
-            {
-                *text = prefix;
-                self.bytes -= len - kept;
-                excess = excess.saturating_sub(len - kept);
-            }
+            else {
+                continue;
+            };
+            let Text::File {
+                ref file,
+                offset,
+                len,
+            } = *text
+            else {
+                continue;
+            };
+            let room = len.saturating_sub(excess);
+            let (replacement, saved) = if let Some(suffix) = self.receipts.get(&offset) {
+                let total = whole(file, offset, len)?.len();
+                let note = |kept| format!("\n[trimmed in history: {kept} of {total} bytes kept]");
+                let room = room.saturating_sub(note(total).len() as u64);
+                let Text::File { len: kept, .. } = text.prefix(room)? else {
+                    continue;
+                };
+                let mut preview = whole(file, offset, kept)?;
+                let note = note(preview.len());
+                let saved = len.saturating_sub(kept + note.len() as u64);
+                if saved == 0 {
+                    continue;
+                }
+                preview.push_str(&note);
+                preview.push_str(suffix);
+                (Text::Owned(preview), saved)
+            } else {
+                let prefix @ Text::File { len: kept, .. } = text.prefix(room)? else {
+                    continue;
+                };
+                (prefix, len - kept)
+            };
+            *text = replacement;
+            self.bytes -= saved;
+            excess = excess.saturating_sub(saved);
         }
         Ok(())
     }
@@ -399,6 +429,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     let spans = &head.header.spans;
     let mut out = Vec::new();
     let mut step = Step::default();
+    let mut receipts = std::collections::BTreeMap::new();
     let mut bytes = 0_u64;
     let mut opaque_dropped = 0;
     let mut index = 0;
@@ -496,7 +527,16 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                                 Text::Owned(cut)
                             });
                         }
-                        Field::Result { .. } => {
+                        Field::Result {
+                            receipt, outcome, ..
+                        } => {
+                            if let (Some(receipt), dekopon_agent::memory::Outcome::Exit(code)) =
+                                (receipt, outcome)
+                            {
+                                let suffix = format!("\n{receipt}\n[exit code: {code}]");
+                                bytes = bytes.saturating_add(suffix.len() as u64);
+                                receipts.insert(offset, suffix);
+                            }
                             bytes = bytes.saturating_add(span.len);
                             result = Some(slice(file, head, span.rel_offset, span.len)?);
                         }
@@ -526,6 +566,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     }
     step.flush(&mut out, model);
     Ok(Native {
+        receipts,
         messages: out,
         bytes,
         opaque_dropped,
@@ -755,7 +796,17 @@ fn assemble(
             Some(Rung::Native) => {
                 counts.native += 1;
                 opaque_dropped += native.opaque_dropped;
-                for (index, message) in native.messages.into_iter().enumerate() {
+                for (index, mut message) in native.messages.into_iter().enumerate() {
+                    if let ModelMessage::Journal {
+                        message: ReplayMessage::Tool { text, .. },
+                    } = &mut message
+                        && let Text::File { file, offset, len } = text
+                        && let Some(suffix) = native.receipts.get(offset)
+                    {
+                        let mut preview = whole(file, *offset, *len)?;
+                        preview.push_str(suffix);
+                        *text = Text::Owned(preview);
+                    }
                     messages.push(message);
                     for asset in &mut rows[i] {
                         if native
@@ -932,6 +983,7 @@ mod tests {
                 arguments: Kept::new("{\"id\":1}", 1024),
             },
             result: ToolResult {
+                receipt: None,
                 outcome: Outcome::Exit(0),
                 text: Kept::new("a wren", 1024),
             },

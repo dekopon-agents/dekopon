@@ -3785,3 +3785,29 @@ fn a_spool_over_the_spooled_output_ceiling_is_refused() {
         Err(ProtocolError::SpoolTooLarge)
     ));
 }
+
+#[test]
+fn spool_maintenance_frames_need_no_chat_claim_or_file_path() {
+    use super::SpoolOperation;
+    for action in [
+        SpoolOperation::List {
+            before: std::time::UNIX_EPOCH,
+            after: None,
+        },
+        SpoolOperation::Remove {
+            id: "example".into(),
+        },
+    ] {
+        let request = RequestEnvelope {
+            api_version: ProtocolVersion::V1Alpha3,
+            request: BrokerRequest::ManageSpools { action },
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["request"]["operation"], "manageSpools");
+        assert_eq!(value["request"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            serde_json::from_value::<RequestEnvelope>(value).unwrap(),
+            request
+        );
+    }
+}

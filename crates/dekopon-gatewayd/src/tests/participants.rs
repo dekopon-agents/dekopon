@@ -16,7 +16,7 @@ fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
     .with_space(mapped.then(|| vec!["cli-probe.upper".parse().expect("capability")]))
 }
 
-fn speaker(index: usize, text: &str) -> InboundMessage {
+pub(super) fn speaker(index: usize, text: &str) -> InboundMessage {
     let mut inbound = owned_slack_message(text, false);
     inbound.subject = dekopon_core::AttestedSubject::one(
         format!("drn:slack:user:t0123abc:u{index}xyz")
@@ -29,7 +29,7 @@ fn speaker(index: usize, text: &str) -> InboundMessage {
     inbound
 }
 
-fn shared_route() -> BoundRoute {
+pub(super) fn shared_route() -> BoundRoute {
     let mut route = persistent_route(model_config(), window());
     route.transport = "scientist-slack".to_owned();
     route

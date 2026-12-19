@@ -63,6 +63,7 @@ fn body_spans_preserve_the_capture_encoding_and_item_numbers() {
                 arguments: Kept::new("{\"q\":1}", 1024),
             },
             result: ToolResult {
+                receipt: None,
                 outcome: Outcome::Failed,
                 text: Kept::new("failure", 1024),
             },

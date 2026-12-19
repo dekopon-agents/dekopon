@@ -562,6 +562,7 @@ pub(crate) mod tests {
                     | BrokerRequest::AbortGeneration { .. }
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
+                    | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. } => None,
                 })
                 .collect()

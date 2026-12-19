@@ -839,6 +839,18 @@ impl StorageHost {
         self.inner.workspace.carry(carry)
     }
 
+    pub fn list_spools(
+        &self,
+        before: std::time::SystemTime,
+        after: Option<&str>,
+    ) -> Result<Vec<dekopon_core::spool::SpoolInfo>, WorkspaceError> {
+        self.inner.workspace.list_spools(before, after)
+    }
+
+    pub fn remove_spool(&self, id: &str) -> Result<(), WorkspaceError> {
+        self.inner.workspace.remove_spool(id)
+    }
+
     pub fn spool_output(
         &self,
         identity: &PoolIdentity,

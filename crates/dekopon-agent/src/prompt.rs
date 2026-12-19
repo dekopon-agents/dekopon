@@ -88,7 +88,7 @@ pub trait ScriptRuntime {
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome;
 
-    fn keep_output(&self, _whole: &WholeOutput, _call: &str) -> Kept {
+    fn keep_output(&self, _whole: &WholeOutput, _participant: Option<&str>) -> Kept {
         Kept::Nowhere
     }
 
@@ -1598,12 +1598,18 @@ where
                 check_cancelled(cancellation)?;
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
-                if let Some(whole) = outcome.whole.take() {
-                    let kept = runtime.keep_output(&whole, call.id.as_str());
-                    outcome.output = whole.settle(kept, outcome.output);
-                }
-                let text = format_script_outcome(&outcome);
-                record.exchange(call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
+                let exit = RecordedOutcome::Exit(outcome.exit_code.get());
+                let text = if let Some(whole) = outcome.whole.take() {
+                    let kept = runtime.keep_output(&whole, arguments.participant.as_deref());
+                    let (preview, receipt) = whole.settle(kept, outcome.output);
+                    outcome.output = format!("{preview}\n{receipt}");
+                    record.exchange_with_receipt(call, &preview, exit, Some(receipt));
+                    format_script_outcome(&outcome)
+                } else {
+                    let text = format_script_outcome(&outcome);
+                    record.exchange(call, &text, exit);
+                    text
+                };
                 messages.push(ModelMessage::tool(call.id.clone(), text));
                 continue;
             } else {

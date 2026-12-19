@@ -6024,7 +6024,16 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
         retention: Default::default(),
         namespace: None,
     });
-    let broker = builder.build().await;
+    builder.storage_limits.fs.per_pool.max_bytes = 102_000;
+    builder.storage_limits.fs.per_pool.max_file_bytes = 102_000;
+    let mut broker = builder.build().await;
+    let read: CapabilityId = "fs.read".parse().unwrap();
+    let shared = broker
+        .constraints
+        .get(&"storage-probe.run".parse().unwrap())
+        .unwrap()
+        .clone();
+    broker.constraints.sets.insert(read.clone(), shared.clone());
     let mut scope = chat_scope(
         ChatTransportKind::Slack,
         ConversationKind::Thread,
@@ -6081,32 +6090,60 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
         .get(&request.capability)
         .expect("constrained")
         .clone();
-    let workspace = broker
-        .registry
-        .storage_host()
-        .expect("storage")
-        .begin_workspace(
-            broker
-                .prepare_storage_grant(
-                    &attested_agent_context(SESSION_MEMBER, scope),
-                    &request,
-                    &set,
-                )
-                .expect("prepared")
-                .expect("a workspace grant")
-                .materialize()
-                .expect("materialized"),
-        )
-        .expect("the workspace opens");
+    let open = |broker: &Broker, member: &str, scope| {
+        let grant = broker
+            .prepare_storage_grant(&attested_agent_context(member, scope), &request, &set)
+            .unwrap()
+            .unwrap()
+            .materialize()
+            .unwrap();
+        broker
+            .registry
+            .storage_host()
+            .unwrap()
+            .begin_workspace(grant)
+            .unwrap()
+            .pool()
+    };
+    let workspace = open(&broker, SESSION_MEMBER, scope.clone());
     let path = broker
         .spool_output(&gateway, grant.as_ref(), &claim, spool())
         .await
         .expect("spooled");
 
     assert_eq!(path, "spool/20261216T101530.123Z-call_1.txt");
-    let file = workspace
-        .pool()
-        .open(&path)
-        .expect("the grant's pool holds it");
+    let file = workspace.open(&path).expect("the grant's pool holds it");
     assert_eq!(file.read_at(0, 1 << 20).expect("read"), printed.as_bytes());
+    let second = "drn:slack:user:t0123abc:u8xyz";
+    let other = open(&broker, second, scope.clone());
+    assert_eq!(
+        other.open(&path).unwrap().read_at(0, 1 << 20).unwrap(),
+        printed.as_bytes()
+    );
+    scope.conversation.id = "other".into();
+    assert!(open(&broker, second, scope).stat(&path).unwrap().is_none());
+
+    let mut isolated = shared.clone();
+    isolated.constraints.storage.as_mut().unwrap().isolation =
+        dekopon_capability::StorageIsolation::Provider;
+    broker.constraints.sets.insert(read.clone(), isolated);
+    let next = || super::OutputSpool {
+        name: "next".to_owned(),
+        ..spool()
+    };
+    let refused = broker
+        .spool_output(&gateway, grant.as_ref(), &claim, next())
+        .await;
+    assert!(matches!(refused, Err(super::SpoolError::Unreadable)));
+    assert!(other.stat("spool/next").unwrap().is_none());
+    assert!(other.stat(&path).unwrap().is_some());
+    broker.constraints.sets.insert(read, shared);
+    assert_eq!(
+        broker
+            .spool_output(&gateway, grant.as_ref(), &claim, next())
+            .await
+            .unwrap(),
+        "spool/next"
+    );
+    assert!(other.stat(&path).unwrap().is_none());
 }

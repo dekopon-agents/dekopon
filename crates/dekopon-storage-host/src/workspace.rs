@@ -14,6 +14,7 @@ use std::{
 };
 
 use dekopon_capability::{StorageAccess, StorageRetention};
+use dekopon_core::spool::SpoolInfo;
 
 use crate::{
     RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
@@ -191,6 +192,7 @@ pub(crate) struct Workspace {
     shared: Arc<Shared>,
     pools: Mutex<HashMap<PoolIdentity, Arc<Pool>>>,
     trash_seq: AtomicU64,
+    carrying: Mutex<()>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -284,6 +286,7 @@ impl Workspace {
             shared,
             pools: Mutex::new(pools),
             trash_seq: AtomicU64::new(0),
+            carrying: Mutex::new(()),
         })
     }
 
@@ -312,6 +315,7 @@ impl Workspace {
     }
 
     pub(crate) fn carry(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
+        let _carrying = self.carrying.lock();
         let threads = carry
             .threads
             .iter()
@@ -383,6 +387,50 @@ impl Workspace {
         };
         pool.spool(name, source, len)
             .map(|path| Spooled::Written { path })
+    }
+
+    pub(crate) fn list_spools(
+        &self,
+        before: SystemTime,
+        after: Option<&str>,
+    ) -> Result<Vec<SpoolInfo>, WorkspaceError> {
+        let mut page = std::collections::BTreeMap::new();
+        let pools: Vec<_> = self.pools.lock().values().cloned().collect();
+        for pool in pools {
+            for record in pool.spools.lock().iter() {
+                if after.is_some_and(|cursor| record.id.as_str() <= cursor) {
+                    continue;
+                }
+                let Some(meta) = pool.recorded(record)? else {
+                    continue;
+                };
+                let modified = meta.modified().map_err(host_failure(&record.path))?;
+                if modified < before {
+                    page.insert(
+                        record.id.clone(),
+                        SpoolInfo {
+                            id: record.id.clone(),
+                            bytes: record.len,
+                            modified,
+                        },
+                    );
+                    if page.len() > 256 {
+                        page.pop_last();
+                    }
+                }
+            }
+        }
+        Ok(page.into_values().collect())
+    }
+
+    pub(crate) fn remove_spool(&self, id: &str) -> Result<(), WorkspaceError> {
+        // A carry must publish its destination before removal takes the pool snapshot.
+        let _carrying = self.carrying.lock();
+        let pools: Vec<_> = self.pools.lock().values().cloned().collect();
+        for pool in pools {
+            pool.remove_recorded(Some(id))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn lock_stats(&self) -> LockSnapshot {
@@ -570,6 +618,7 @@ fn carry_file(
     carried: &mut Carried,
 ) -> Result<(), WorkspaceError> {
     let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
+    let records = from.spools.lock();
     let mut source = match File::open(from.host_path(&path)) {
         Ok(source) => source,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -579,6 +628,11 @@ fn carry_file(
         Err(error) => return Err(WorkspaceError::io(&path, &error)),
     };
     let meta = source.metadata().map_err(host_failure(&path))?;
+    let spool = records
+        .iter()
+        .find(|record| record.path == path && record.matches(&meta))
+        .map(|record| record.id.clone());
+    drop(records);
     let modified = meta.modified().map_err(host_failure(&path))?;
     if meta.is_dir() || modified > moved_at {
         carried.newer += 1;
@@ -601,7 +655,11 @@ fn carry_file(
         .file
         .set_modified(modified)
         .map_err(host_failure(&path))?;
-    if staged.publish_absent()? {
+    let published = match spool {
+        Some(id) => into.publish_spool(id, path, staged)?,
+        None => staged.publish_absent()?,
+    };
+    if published {
         carried.files += 1;
     } else {
         carried.present += 1;
@@ -625,6 +683,7 @@ pub struct Pool {
 // length and mtime the broker wrote. The device is left out because a remount may renumber it.
 #[derive(Debug)]
 struct SpoolRecord {
+    id: String,
     path: WsPath,
     ino: u64,
     len: u64,
@@ -632,8 +691,9 @@ struct SpoolRecord {
 }
 
 impl SpoolRecord {
-    fn of(path: WsPath, meta: &fs::Metadata) -> Self {
+    fn of(id: String, path: WsPath, meta: &fs::Metadata) -> Self {
         Self {
+            id,
             path,
             ino: meta.ino(),
             len: meta.len(),
@@ -668,8 +728,14 @@ impl SpoolRecord {
         let len = fields.next()?.parse().ok()?;
         let seconds = fields.next()?.parse().ok()?;
         let nanos = fields.next()?.parse().ok()?;
-        let path = WsPath::parse(fields.next()?).ok()?;
+        let raw = fields.next()?;
+        let id = raw.strip_prefix("/spool/")?;
+        if id.contains('/') || id.is_empty() {
+            return None;
+        }
+        let path = WsPath::parse(raw).ok()?;
         Some(Self {
+            id: id.to_owned(),
             path,
             ino,
             len,
@@ -767,7 +833,7 @@ impl Pool {
         len: u64,
     ) -> Result<String, WorkspaceError> {
         let raw = format!("{SPOOL_DIR}/{name}");
-        if name.contains(['/', '\n']) {
+        if name.is_empty() || name.contains(['/', '\n', '\r']) {
             return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
         }
         let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
@@ -782,79 +848,116 @@ impl Pool {
             });
             match attempt {
                 Ok(staged) => break staged,
-                Err(error) if evictable(&error) && self.evict_spool()? => {}
+                Err(error) if evictable(&error) && self.remove_recorded(None)? => {}
                 Err(error) => return Err(error),
             }
         };
+        if !self.publish_spool(name.to_owned(), path.clone(), staged)? {
+            return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
+        }
+        Ok(raw)
+    }
+
+    fn publish_spool(
+        &self,
+        id: String,
+        path: WsPath,
+        staged: StagedFile,
+    ) -> Result<bool, WorkspaceError> {
         let meta = staged
             .staging
             .file
             .metadata()
             .map_err(host_failure(&path))?;
-        if !staged.publish_absent()? {
-            return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
-        }
         let mut spools = self.spools.lock();
         spools.retain(|record| record.live(&self.tree));
-        spools.push_back(SpoolRecord::of(path, &meta));
-        self.persist_spools(&spools);
-        Ok(raw)
+        spools.push_back(SpoolRecord::of(id, path, &meta));
+        let published = self.persist_spools(&spools).and_then(|()| {
+            #[cfg(test)]
+            if tests::FAIL_PUBLISH.replace(false) {
+                return Err(WorkspaceError::at(SPOOL_DIR, Failure::Io));
+            }
+            staged.publish_absent()
+        });
+        if published != Ok(true) {
+            spools.pop_back();
+        }
+        published
     }
 
-    // The record lock is held across eviction and the rewrite so the file keeps the queue's order.
-    fn evict_spool(&self) -> Result<bool, WorkspaceError> {
+    fn recorded(&self, record: &SpoolRecord) -> Result<Option<fs::Metadata>, WorkspaceError> {
+        match fs::symlink_metadata(self.host_path(&record.path)) {
+            Ok(meta) => Ok(record.matches(&meta).then_some(meta)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(WorkspaceError::io(&record.path, &error)),
+        }
+    }
+
+    fn remove_recorded(&self, id: Option<&str>) -> Result<bool, WorkspaceError> {
         let mut spools = self.spools.lock();
-        let evicted = loop {
-            let Some(record) = spools.pop_front() else {
-                break Ok(false);
-            };
+        let mut changed = false;
+        let mut removed = false;
+        while let Some(index) = spools
+            .iter()
+            .position(|record| id.is_none_or(|id| record.id == id))
+        {
+            let record = &spools[index];
             let _guard = self.locks.lock(&[&record.path], &self.shared.lock_stats);
-            let host = self.host_path(&record.path);
-            let meta = match fs::symlink_metadata(&host) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => break Err(WorkspaceError::io(&record.path, &error)),
-            };
-            if !record.matches(&meta) {
-                continue;
+            if let Some(meta) = self.recorded(record)? {
+                fs::remove_file(self.host_path(&record.path))
+                    .map_err(host_failure(&record.path))?;
+                self.shared.ledger.release_bytes(&self.ledger, meta.len());
+                BrokerLedger::release_entry(&self.ledger);
+                removed = true;
+                if id.is_none() {
+                    tracing::info!(
+                        event = "storage_fs_spool_evicted",
+                        storage.fs.bytes = meta.len(),
+                        "storage.fs.spool.evicted"
+                    );
+                }
             }
-            if let Err(error) = fs::remove_file(&host) {
-                break Err(WorkspaceError::io(&record.path, &error));
+            spools.remove(index);
+            changed = true;
+            if removed {
+                break;
             }
-            self.shared.ledger.release_bytes(&self.ledger, meta.len());
-            BrokerLedger::release_entry(&self.ledger);
-            tracing::info!(
-                event = "storage_fs_spool_evicted",
-                storage.fs.bytes = meta.len(),
-                "storage.fs.spool.evicted"
-            );
-            break Ok(true);
-        };
-        self.persist_spools(&spools);
-        evicted
+        }
+        if changed {
+            self.persist_spools(&spools)?;
+        }
+        Ok(removed)
     }
 
-    // A lost rewrite leaves spools on disk as ordinary files that eviction no longer knows.
-    fn persist_spools(&self, spools: &VecDeque<SpoolRecord>) {
+    fn persist_spools(&self, spools: &VecDeque<SpoolRecord>) -> Result<(), WorkspaceError> {
         let path = self.dir.join(SPOOL_RECORDS);
         let next = self.dir.join("spools.next");
-        let text = spools.iter().map(SpoolRecord::line).collect::<String>();
-        let written = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&next)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .and_then(|()| fs::rename(&next, &path));
-        if let Err(error) = written {
-            dekopon_core::warn_event!(
-                event: "storage_fs_spool_records_unwritten",
-                class: error.kind(),
-                error: &error,
-                errno = error.raw_os_error()
+        let write = || -> io::Result<()> {
+            let mut file = io::BufWriter::new(
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&next)?,
             );
-        }
+            for record in spools {
+                file.write_all(record.line().as_bytes())?;
+            }
+            file.flush()?;
+            fs::rename(&next, &path)
+        };
+        write().map_err(|error| {
+            dekopon_core::warn_event!(event: "storage_fs_spool_records_unwritten", class: error.kind(), error: &error, errno = error.raw_os_error());
+            WorkspaceError::at(SPOOL_RECORDS, failure_of(&error))
+        })
     }
 
     #[must_use]
@@ -1638,6 +1741,7 @@ mod tests {
     const FLOOR: u64 = 1024 * MIB;
 
     thread_local! {
+        pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static CARRY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -1738,6 +1842,47 @@ mod tests {
         );
         sparse.write_at(0, &vec![4; 4 * MIB as usize]).unwrap();
         assert_eq!(pool.usage().headroom_bytes, 4 * MIB);
+    }
+
+    #[test]
+    fn a_failed_record_write_never_publishes_a_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let pool = pool(&workspace);
+        let source = tempfile::tempfile().unwrap();
+        source.write_all_at(b"abc", 0).unwrap();
+        std::fs::create_dir(pool.dir.join("spools.next")).unwrap();
+        assert!(workspace.spool(pool.identity(), "id", &source, 3).is_err());
+        assert!(pool.stat("spool/id").unwrap().is_none());
+        assert!(pool.spools.lock().is_empty());
+    }
+
+    #[test]
+    fn a_restart_between_record_and_publish_discards_the_unpublished_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = || Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let workspace = boot();
+        let source = tempfile::tempfile().unwrap();
+        source.write_all_at(b"abc", 0).unwrap();
+        let identity = pool(&workspace).identity().clone();
+        FAIL_PUBLISH.set(true);
+        assert_eq!(
+            workspace
+                .spool(&identity, "id", &source, 3)
+                .unwrap_err()
+                .failure,
+            Failure::Io
+        );
+        assert!(
+            !std::fs::read(pool(&workspace).dir.join(SPOOL_RECORDS))
+                .unwrap()
+                .is_empty()
+        );
+        drop(workspace);
+        let workspace = boot();
+        assert!(pool(&workspace).spools.lock().is_empty());
+        assert!(pool(&workspace).stat("spool/id").unwrap().is_none());
+        workspace.spool(&identity, "id", &source, 3).unwrap();
     }
 
     fn channel_pool(workspace: &Workspace, channel: &str) -> Arc<Pool> {

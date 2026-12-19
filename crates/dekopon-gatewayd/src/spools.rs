@@ -1,0 +1,205 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock},
+    time::{Duration, SystemTime},
+};
+
+use dekopon_broker_protocol::{BrokerClient, ClientError, SpoolOperation};
+use parking_lot::Mutex;
+use tokio::runtime::Handle;
+use tracing::Instrument as _;
+
+use crate::journal::Journal;
+
+static LIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+pub(crate) struct Live(Mutex<Vec<String>>);
+
+impl Live {
+    pub(crate) fn mint(&self) -> Result<String, getrandom::Error> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)?;
+        let id = format!("{:032x}", u128::from_be_bytes(bytes));
+        LIVE.lock().insert(id.clone());
+        self.0.lock().push(id.clone());
+        Ok(id)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut live = LIVE.lock();
+        for id in self.0.get_mut() {
+            live.remove(id);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Reason {
+    Forget,
+    RecordAge,
+    FileAge,
+    AgentCap,
+    Sweep,
+}
+
+impl Reason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Forget => "forget",
+            Self::RecordAge => "record-age",
+            Self::FileAge => "file-age",
+            Self::AgentCap => "agent-cap",
+            Self::Sweep => "sweep",
+        }
+    }
+}
+
+pub(crate) struct Reclaimer {
+    pub client: BrokerClient,
+    pub runtime: Handle,
+}
+
+pub(crate) struct Stored {
+    id: String,
+    bytes: u64,
+    removal: Option<(Arc<Reclaimer>, Reason)>,
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        if let Some((owner, reason)) = self.removal.take() {
+            owner
+                .runtime
+                .block_on(remove(&owner.client, &self.id, self.bytes, reason));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Markers(HashMap<String, Vec<Arc<Stored>>>);
+
+impl Markers {
+    pub(crate) fn retain(&mut self, ids: impl Iterator<Item = (String, u64)>) {
+        for (id, bytes) in ids {
+            let markers = self.0.entry(id.clone()).or_default();
+            let handle = markers.first().map_or_else(
+                || {
+                    Arc::new(Stored {
+                        id,
+                        bytes,
+                        removal: None,
+                    })
+                },
+                Arc::clone,
+            );
+            markers.push(handle);
+        }
+    }
+
+    pub(crate) fn release(
+        &mut self,
+        ids: &[(String, u64)],
+        owner: &Arc<Reclaimer>,
+        reason: Reason,
+        retired: &mut Vec<Stored>,
+    ) {
+        for (id, _) in ids {
+            if let Some(markers) = self.0.get_mut(id)
+                && let Some(handle) = markers.pop()
+                && let Ok(mut last) = Arc::try_unwrap(handle)
+            {
+                self.0.remove(id);
+                last.removal = Some((Arc::clone(owner), reason));
+                retired.push(last);
+            }
+        }
+    }
+
+    pub(crate) fn ids(&self) -> HashSet<String> {
+        self.0.keys().cloned().collect()
+    }
+}
+
+async fn remove(client: &BrokerClient, id: &str, bytes: u64, reason: Reason) {
+    let span = tracing::info_span!(
+        "gateway.spool.remove",
+        spool.id = id,
+        spool.bytes = bytes,
+        spool.reason = reason.label()
+    );
+    async {
+        if let Err(error) = client.manage_spools(SpoolOperation::Remove { id: id.to_owned() }).await {
+            dekopon_core::warn_event!(event: "gateway_spool_remove_failed", class: "broker", error: &error, spool.id = id);
+        }
+    }.instrument(span).await;
+}
+
+pub(crate) async fn run(client: BrokerClient, journal: Option<Arc<Journal>>, age: Duration) {
+    let mut interval = tokio::time::interval(Duration::from_secs(12 * 60 * 60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if let Err(error) = sweep(&client, journal.as_ref(), age, SystemTime::now()).await {
+            dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: "broker", error: &error);
+        }
+    }
+}
+
+pub(crate) async fn sweep(
+    client: &BrokerClient,
+    journal: Option<&Arc<Journal>>,
+    age: Duration,
+    now: SystemTime,
+) -> Result<(), ClientError> {
+    let Some(before) = now.checked_sub(age) else {
+        return Ok(());
+    };
+    let mut after = None;
+    loop {
+        let entries = client
+            .manage_spools(SpoolOperation::List {
+                before,
+                after: after.clone(),
+            })
+            .await?;
+        let Some(last) = entries.last() else {
+            return Ok(());
+        };
+        if after.as_ref().is_some_and(|cursor| cursor >= &last.id) {
+            return Err(ClientError::UnexpectedResponse);
+        }
+        after = Some(last.id.clone());
+        // Take live ids first so a turn moving from pending to persisted cannot fall between snapshots.
+        let mut marked = LIVE.lock().clone();
+        if let Some(journal) = journal {
+            let journal = Arc::clone(journal);
+            match dekopon_core::offload(move || journal.marked_spools()).await {
+                Ok(Ok(stored)) => marked.extend(stored),
+                Ok(Err(error)) => {
+                    dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: error.label(), error: &error);
+                    return Ok(());
+                }
+                Err(error) => {
+                    dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: "task", error: &error);
+                    return Ok(());
+                }
+            }
+        }
+        for spool in entries {
+            if !marked.contains(&spool.id) && spool.modified < before {
+                let elapsed = now.duration_since(spool.modified).unwrap_or_default();
+                tracing::info!(
+                    event = "gateway_spool_stale",
+                    spool.id = spool.id,
+                    spool.bytes = spool.bytes,
+                    spool.age_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "gateway.spool.stale"
+                );
+                remove(client, &spool.id, spool.bytes, Reason::Sweep).await;
+            }
+        }
+    }
+}

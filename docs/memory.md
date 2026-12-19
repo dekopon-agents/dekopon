@@ -1,8 +1,5 @@
 # Memory
 
-An agent remembers a conversation by replaying its transcript into the next prompt. The gateway
-keeps replayed history stable so the provider's prompt cache keeps matching.
-
 ## The journal and its summaries
 
 With storage configured, the gateway appends one record per persistent turn after replying.
@@ -20,8 +17,8 @@ Summary calls are metered outside the agent's token budget.
 
 ## The ladder
 
-The newest records, the hot window, replay as originals. An older record replays at one rung.
-The ladder descends from the original through summaries of decreasing detail to a metadata line.
+The hot window replays originals. Older records step down from originals through progressively
+shorter summaries to metadata.
 Summary and metadata rungs are text in one leading `[gateway: earlier conversation]` message, never
 executable tool calls.
 
@@ -124,10 +121,13 @@ turns share one. `relaxed` never rotates.
 
 ## Big script results
 
-A big script result replays as its first and last lines and the path of a `spool/` file in the
-conversation's shared workspace holding what one `fs cat` can return; read it with
-`fs cat PATH --lines A:B` or `rg -n PATTERN PATH`. No grant writes it; whatever reads the workspace
-reads it. A full pool drops its oldest spools, never another file.
+A preview's receipt counts all bytes and lines and identifies the whole file or saved prefix
+by `spool/ID`, or explains why nothing was kept. Anyone who can read the conversation's shared
+workspace through that agent can read it. Pool limits can evict it early.
+
+Dropping the last stored receipt deletes the file. Trimming replay leaves it alone.
+`memory.retention.spoolSweepAfterMs` sets how long an unreferenced file must age before cleanup.
+Live turns protect pending files.
 
 ## Memory never grants authority
 

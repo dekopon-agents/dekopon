@@ -457,6 +457,22 @@ impl Stage<'_> {
 enum Diagnostic {
     Line(Vec<u8>),
     Fragment(Vec<u8>),
+    Omitted(Omitted),
+}
+
+#[derive(Debug, Default)]
+struct Omitted {
+    bytes: u64,
+    newlines: u64,
+    open: bool,
+}
+
+impl Omitted {
+    fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.newlines = self.newlines.saturating_add(other.newlines);
+        self.open = other.open;
+    }
 }
 
 impl Diagnostic {
@@ -479,8 +495,13 @@ impl Diagnostic {
                 text
             }
             Self::Fragment(text) => text,
+            Self::Omitted(_) => b"... redirected diagnostics truncated ...".to_vec(),
         };
         match next {
+            Self::Omitted(_) => {
+                text.extend_from_slice(b"... redirected diagnostics truncated ...");
+                Self::Line(text)
+            }
             Self::Line(next) => {
                 text.extend_from_slice(&next);
                 Self::Line(text)
@@ -500,6 +521,9 @@ impl Diagnostic {
             )
         };
         match self {
+            Self::Omitted(_) => CommandResult::value(Value::String(
+                "... redirected diagnostics truncated ...".into(),
+            )),
             Self::Line(bytes) => CommandResult::value(text(bytes)),
             Self::Fragment(bytes) => CommandResult::value(text(bytes)).without_newline(),
         }
@@ -511,6 +535,7 @@ struct StderrCapture {
     held: Vec<u8>,
     lines: usize,
     hold: Hold,
+    omitted: Omitted,
     truncated: bool,
 }
 
@@ -536,6 +561,7 @@ impl StderrCapture {
             held: Vec::new(),
             lines: 0,
             hold,
+            omitted: Omitted::default(),
             truncated: false,
         }
     }
@@ -546,6 +572,30 @@ impl StderrCapture {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
+        if let Hold::Spooled(charge) = &mut self.hold {
+            let room = usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.held.len());
+            let mut take = if self.omitted.bytes == 0 {
+                bytes.len().min(room)
+            } else {
+                0
+            };
+            if let Err(limit) = charge.grow(take as u64) {
+                tracing::debug!(event = "shell_diagnostics_unheld", error = ?limit);
+                take = 0;
+            }
+            let (held, rest) = bytes.split_at(take);
+            self.held.extend_from_slice(held);
+            if let Some(&last) = rest.last() {
+                self.omitted.add(Omitted {
+                    bytes: rest.len() as u64,
+                    newlines: rest.iter().filter(|&&b| b == b'\n').count() as u64,
+                    open: last != b'\n',
+                });
+            }
+            return;
+        }
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             if self.truncated {
                 return;
@@ -553,19 +603,11 @@ impl StderrCapture {
             let room = match &self.hold {
                 Hold::Shown { max_lines, .. } if self.lines >= *max_lines => 0,
                 Hold::Shown { max_bytes, .. } => max_bytes.saturating_sub(self.held.len()),
-                Hold::Spooled(_) => usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(self.held.len()),
+                Hold::Spooled(_) => return,
             };
             let mut take = part.len().min(room);
             while take > 0 && take < part.len() && part[take] & 0xC0 == 0x80 {
                 take -= 1;
-            }
-            if let Hold::Spooled(charge) = &mut self.hold
-                && let Err(limit) = charge.grow(take as u64)
-            {
-                tracing::debug!(event = "shell_diagnostics_unheld", error = ?limit);
-                take = 0;
             }
             self.held.extend_from_slice(&part[..take]);
             if take < part.len() {
@@ -577,6 +619,12 @@ impl StderrCapture {
     }
 
     fn finish(mut self) -> Vec<Diagnostic> {
+        if self.omitted.bytes != 0 {
+            return vec![
+                Diagnostic::Fragment(self.held),
+                Diagnostic::Omitted(self.omitted),
+            ];
+        }
         if self.truncated {
             if !self.held.is_empty() && !self.held.ends_with(b"\n") {
                 self.held.push(b'\n');
@@ -971,6 +1019,13 @@ impl<'a> Evaluator<'a> {
 
     fn write_diagnostic(&mut self, diagnostic: Diagnostic) {
         match diagnostic {
+            Diagnostic::Omitted(rest) => {
+                if let Some(capture) = self.stderr_capture.last_mut() {
+                    capture.omitted.add(rest);
+                } else {
+                    self.output.omitted(rest.bytes, rest.newlines, rest.open);
+                }
+            }
             Diagnostic::Line(mut text) => {
                 text.push(b'\n');
                 push_diagnostic_bytes(&text, &mut self.stderr_capture, &mut self.output);
