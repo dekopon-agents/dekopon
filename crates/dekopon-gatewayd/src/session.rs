@@ -2471,6 +2471,7 @@ struct TakenSteer {
 }
 
 struct SessionSteers {
+    spools: Arc<crate::spools::Live>,
     tracking: Tracking,
     opening: Option<String>,
     gate: SessionGate,
@@ -2597,7 +2598,12 @@ impl SessionSteers {
         handle: Option<participants::Handle>,
     ) -> Steer {
         let post = match &steer.message_id {
-            MessageId::Job { .. } => return Steer::Notice(steer.text),
+            MessageId::Job { receipt, .. } => {
+                if let Some(receipt) = receipt {
+                    self.spools.notice(receipt);
+                }
+                return Steer::Notice(steer.text);
+            }
             MessageId::Native(id) | MessageId::Follow(id, _) => {
                 if steer.transport_kind == ChatTransportKind::Slack {
                     format!("Slack post {id} ")
@@ -3438,7 +3444,17 @@ async fn session_turn(
         },
     );
     let text = participants::with_handle(text, asker_handle);
-    let text = participants::with_join(text, asker_join.as_deref());
+    let mut text = participants::with_join(text, asker_join.as_deref());
+    if let MessageId::Job {
+        receipt: Some(receipt),
+        ..
+    } = &message.message_id
+    {
+        deferred.spools.notice(receipt);
+        if text.len() > crate::transport::MAX_INBOUND_TEXT_BYTES {
+            crate::jobs::fit_notice(&mut text, receipt);
+        }
+    }
     let text = format!("{text}\n\n{time_reference}");
     let mut pause = recalled_journal
         .as_ref()
@@ -3486,6 +3502,7 @@ async fn session_turn(
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
+        spools: Arc::clone(&deferred.spools),
         tracking: message.tracking.clone(),
         inventory,
         gate: runner.gate.clone(),
@@ -3693,11 +3710,7 @@ async fn session_turn(
                 message,
                 anchor,
                 runner.broker.clone(),
-                ShellLimits {
-                    max_capability_calls: limits.max_capability_calls,
-                    timeout: route.background_job_max_runtime,
-                    ..ShellLimits::default()
-                },
+                route.job_limits(),
             )
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
@@ -3750,14 +3763,7 @@ async fn session_turn(
                     },
                     runner.shell_threads.clone(),
                 ),
-                Some((
-                    Arc::clone(&runner.jobs),
-                    ShellLimits {
-                        max_capability_calls: limits.max_capability_calls,
-                        timeout: route.background_job_max_runtime,
-                        ..ShellLimits::default()
-                    },
-                )),
+                Some((Arc::clone(&runner.jobs), route.job_limits())),
             )
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
@@ -3830,7 +3836,6 @@ async fn session_turn(
             thread_asset_import,
             attachments: Arc::clone(&attachments),
             jobs: Arc::clone(&runner.jobs),
-            shell,
             calls: calls.clone(),
             progress: Arc::clone(&progress_sink),
             turn_calls,

@@ -2551,8 +2551,8 @@ Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments,
 tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
 `[exit code: N]` trailer.
 
-- Batch commands in one Bash script. For concurrent checks use `&`, save each `$!`, then `wait`. \
-After waiting or a notice, `jobs --result N` reads JSON with output, exit, outcome, truncated and assets until eviction.
+- Batch with `&`, save each `$!`, then `wait`. Until eviction, `jobs --result N` returns JSON: \
+`exit`, `outcome`, `assets`, `truncated`, `output` window, total `bytes`/`lines`, `kept.spool` path and `kept.whole` or `kept.nowhere` reason.
 - Run provider commands like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \

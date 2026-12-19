@@ -277,6 +277,7 @@ impl Anchor {
     ) -> InboundMessage {
         self.inbound_message(
             MessageId::Job {
+                receipt: None,
                 id,
                 agent: self.agent.clone(),
             },

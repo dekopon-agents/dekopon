@@ -8,6 +8,7 @@ use std::{
 
 pub(crate) fn fixture() -> TurnRecord {
     TurnRecord {
+        job_receipts: Vec::new(),
         id: RecordId(NonZeroU64::new(1).unwrap()),
         turn: TurnId(1),
         at_ms: 1,

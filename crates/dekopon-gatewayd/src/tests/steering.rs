@@ -437,6 +437,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
     let mut job = owned_slack_message("finished", false);
     job.conversation.kind = ConversationKind::Channel;
     job.message_id = MessageId::Job {
+        receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
     };

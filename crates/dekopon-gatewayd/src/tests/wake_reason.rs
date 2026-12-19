@@ -114,6 +114,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
                 origin: crate::wake::WakeOrigin::Scheduled,
             },
             MessageId::Job {
+                receipt: None,
                 id: JobId::new(9),
                 agent: "reviewer".parse().unwrap(),
             },

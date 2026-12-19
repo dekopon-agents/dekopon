@@ -39,6 +39,8 @@ pub(crate) struct Header {
     pub body_len: u64,
     pub spans: Vec<Span>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub job_receipts: Vec<dekopon_core::spool::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arrived: Vec<ArrivedAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<dekopon_agent::memory_tools::Rung>,
@@ -553,6 +555,7 @@ pub(super) fn encode_record(
         next_asset_id: record.next_asset_id,
         body_len: body.offset,
         spans: body.spans,
+        job_receipts: record.job_receipts.clone(),
         arrived,
         pin: None,
         choice: None,

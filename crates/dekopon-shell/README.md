@@ -1,3 +1,4 @@
 # dekopon-shell
 
-The sandboxed bash-flavored interpreter for model scripts: it runs no operating-system programs, and reads a workspace path only through `fs cat`.
+Sandboxed Bash subset. `jobs --result N` JSON pairs an `output` window with total `bytes`/`lines`.
+Read shared `kept.spool` via `fs cat` (check `kept.whole`). Otherwise `kept.nowhere` explains why.

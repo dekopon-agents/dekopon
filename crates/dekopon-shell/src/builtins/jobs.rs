@@ -58,12 +58,25 @@ pub(crate) fn jobs(
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
             context.started_jobs.retain(|started| *started != id);
+            use dekopon_core::spool::CopyStatus;
+            let kept = match &result.output.receipt.copy {
+                CopyStatus::Whole { id } => {
+                    serde_json::json!({"spool": format!("spool/{id}"), "whole": true})
+                }
+                CopyStatus::Prefix { id, .. } => {
+                    serde_json::json!({"spool": format!("spool/{id}"), "whole": false})
+                }
+                CopyStatus::NotKept { reason } => serde_json::json!({"nowhere": reason}),
+            };
             let mut value = serde_json::json!({
                 "id": id.get(),
                 "outcome": result.outcome.as_str(),
                 "exit": result.exit.get(),
-                "output": result.output,
-                "truncated": result.truncated,
+                "output": result.output.text,
+                "bytes": result.output.receipt.bytes,
+                "lines": result.output.receipt.lines,
+                "kept": kept,
+                "truncated": result.output.truncated,
                 "assets": result.assets.iter().map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
             });
             if !result.asset_errors.is_empty() {

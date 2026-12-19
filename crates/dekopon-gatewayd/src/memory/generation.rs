@@ -184,8 +184,9 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();
-            let appended = journal.append(
+            let appended = journal.append_with_jobs(
                 &stem,
+                spools.take_jobs(),
                 &journal::Entry {
                     at: SystemTime::now(),
                     grant: &grant,

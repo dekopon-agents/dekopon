@@ -127,7 +127,7 @@ builtins! {
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
-    Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N reads a finished job as JSON: id, outcome, exit, output, truncated, assets and any asset_errors. Use assets for this turn’s references. Pipe to jq to select from large results.";
+    Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N returns JSON with id, outcome, exit, output (a window), truncated, total bytes and lines, assets and any asset_errors. kept.spool names the file and kept.whole says whether it is complete. kept.nowhere explains why there is no file. Use assets for this turn’s references.";
     Wait => "wait", "Wait for this script's remaining jobs or named ids. Save $! after each start, then read each with jobs --result N.";
     Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
     Cap => "cap", cap::USAGE;

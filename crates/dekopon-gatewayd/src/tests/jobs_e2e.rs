@@ -733,6 +733,9 @@ async fn a_notice_with_a_large_output_is_bounded_to_sixteen_kibibytes() {
             .starts_with("[gateway: job 1 finished, exit 0, after")
     );
     assert_eq!(notice.text.len(), crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(notice.text.ends_with(
+        "[incomplete: 113,400 bytes, 1,800 lines; not kept: this agent can't read the workspace]"
+    ));
 }
 
 fn notice_for(inbound: &InboundMessage, id: u64) -> InboundMessage {
@@ -1293,7 +1296,10 @@ async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
         serde_json::from_str(output.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
     assert_eq!(
         result,
-        json!({"id":3, "exit":0, "output":"third", "outcome":"succeeded", "truncated":false, "assets":[]})
+        json!({
+            "id":3, "exit":0, "output":"third", "outcome":"succeeded", "truncated":false,
+            "assets":[], "bytes":6, "lines":1, "kept":{"nowhere":"within the spool threshold"}
+        })
     );
 }
 
@@ -1365,7 +1371,7 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     let abandoned = jobs.result(&owned_by("a"), id, None).unwrap();
     assert_eq!(abandoned.outcome, JobOutcome::Failed);
     assert_eq!(abandoned.exit, ExitCode::FAILURE);
-    assert!(!abandoned.output.is_empty());
+    assert!(!abandoned.output.text.is_empty());
     let mut elsewhere = from("a", "work");
     elsewhere.conversation.id = "elsewhere".to_owned();
     for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {

@@ -174,6 +174,7 @@ impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
         let plan = self.plan.clone();
         let mut record = TurnRecord {
+            job_receipts: Vec::new(),
             id,
             turn: TurnId(mint_turn_id()),
             at_ms: millis(self.at),
@@ -263,17 +264,21 @@ impl Entry<'_> {
 
 impl records::Header {
     fn spools(&self) -> impl Iterator<Item = (String, u64)> + '_ {
-        self.spans.iter().filter_map(|span| {
-            if let records::Field::Result {
-                receipt: Some(receipt),
-                ..
-            } = &span.field
-            {
-                receipt.spool().map(|(id, bytes)| (id.to_owned(), bytes))
-            } else {
-                None
-            }
-        })
+        self.spans
+            .iter()
+            .filter_map(|span| {
+                if let records::Field::Result {
+                    receipt: Some(receipt),
+                    ..
+                } = &span.field
+                {
+                    Some(receipt.as_ref())
+                } else {
+                    None
+                }
+            })
+            .chain(&self.job_receipts)
+            .filter_map(|receipt| receipt.spool().map(|(id, bytes)| (id.to_owned(), bytes)))
     }
 
     fn next_asset_id(&self) -> u64 {
@@ -748,6 +753,15 @@ impl Journal {
         stem: &str,
         entry: &Entry<'_>,
     ) -> Result<Option<records::Header>, AppendError> {
+        self.append_with_jobs(stem, Vec::new(), entry)
+    }
+
+    pub(crate) fn append_with_jobs(
+        &self,
+        stem: &str,
+        job_receipts: Vec<dekopon_core::spool::Receipt>,
+        entry: &Entry<'_>,
+    ) -> Result<Option<records::Header>, AppendError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         let path = self.path(stem);
@@ -766,7 +780,8 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => NonZeroU64::MIN,
             Err(error) => return Err(error.into()),
         };
-        let (record, arrived) = entry.record(RecordId(next_record_id))?;
+        let (mut record, arrived) = entry.record(RecordId(next_record_id))?;
+        record.job_receipts = job_receipts;
         let mut size = records::Counted(0);
         records::encode_record(&mut size, &record, arrived.clone())?;
         let agent = stem.split_once('/').map(|(agent, _)| agent);
