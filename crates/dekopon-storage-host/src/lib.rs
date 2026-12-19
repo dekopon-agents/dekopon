@@ -830,6 +830,7 @@ impl StorageHost {
         };
         Ok(WorkspaceSession::begin(
             pool,
+            grant.invocation,
             grant.access,
             base_token,
             grant.limits,

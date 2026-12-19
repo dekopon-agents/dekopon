@@ -28,6 +28,8 @@ use dekopon_storage_host::{
     StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
     WorkspaceSession,
 };
+use dekopon_test_support::{CaptureLayer, Record};
+use tracing_subscriber::prelude::*;
 
 const MIB: u64 = 1024 * 1024;
 const PIPE_CHUNK: usize = 4096;
@@ -97,8 +99,12 @@ const AT: At<'static> = At {
 };
 
 fn session(host: &StorageHost, at: At<'_>) -> WorkspaceSession {
+    named_session(host, at, "workspace-invocation")
+}
+
+fn named_session(host: &StorageHost, at: At<'_>, invocation: &str) -> WorkspaceSession {
     let request = StorageGrantRequest::new(
-        "workspace-invocation".parse().unwrap(),
+        invocation.parse().unwrap(),
         "fs.put".parse().unwrap(),
         at.provider.parse().unwrap(),
         StorageInterface::Workspace,
@@ -823,6 +829,82 @@ fn commit(session: &mut WorkspaceSession, path: &str, bytes: &[u8]) {
     session.commit(staged);
 }
 
+fn replacements(capture: &CaptureLayer) -> Vec<Record> {
+    capture.events_where(
+        "dekopon_storage_host",
+        &[("event", "storage_fs_commit_replaced_newer")],
+    )
+}
+
+#[test]
+fn a_deferred_commit_warns_once_when_it_replaces_another_writers_newer_file() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let writer = named_session(&host, AT, "writer");
+    let pool = writer.pool();
+    pool.create_directory("dir").unwrap();
+    put(&pool, "dir/Existing file", b"original").unwrap();
+    for path in ["dir/New file", "dir/Existing file"] {
+        let mut concurrent = pool.stage(path, StageFrom::Empty).unwrap();
+        concurrent.write_at(0, b"concurrent").unwrap();
+        let capture = CaptureLayer::new();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let mut invocation = named_session(&host, AT, "checkout");
+        commit(&mut invocation, path, b"committed");
+        // Linux filesystem timestamps can lag the wall clock by a tick.
+        thread::sleep(Duration::from_millis(20));
+        concurrent.publish().unwrap();
+        assert!(replacements(&capture).is_empty());
+        invocation.finish(true).unwrap();
+
+        assert_eq!(read_all(&pool, path).unwrap(), b"committed");
+        let events = replacements(&capture);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], Record::Event { level: "WARN", .. }));
+        assert_eq!(
+            events[0].field("storage.fs.path"),
+            Some(format!("/{path}").as_str())
+        );
+        assert_eq!(events[0].field("invocation.id"), Some("checkout"));
+    }
+}
+
+#[test]
+fn deferred_commits_ignore_missing_unchanged_and_own_files() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let other = pool_of(&host);
+    put(&other, "unchanged", b"original").unwrap();
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let mut invocation = named_session(&host, AT, "batch");
+    let pool = invocation.pool();
+    thread::sleep(Duration::from_millis(20));
+    put(&pool, "own", b"published").unwrap();
+    put(&pool, "changed", b"published").unwrap();
+    put(&other, "changed", b"other").unwrap();
+    commit(&mut invocation, "twice", b"first");
+    let files = writes(&[
+        ("unchanged", b"updated"),
+        ("missing", b"created"),
+        ("own", b"committed"),
+        ("twice", b"second"),
+        ("changed", b"last"),
+    ]);
+    invocation.commit_files(&files).unwrap();
+    assert!(replacements(&capture).is_empty());
+    invocation.finish(true).unwrap();
+    for file in files {
+        assert_eq!(read_all(&pool, &file.path).unwrap(), file.bytes);
+    }
+    let events = replacements(&capture);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("storage.fs.path"), Some("/changed"));
+    assert_eq!(events[0].field("invocation.id"), Some("batch"));
+}
+
 #[test]
 fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writes() {
     let fixture = Fixture::new();
@@ -838,9 +920,15 @@ fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writ
     commit(&mut invocation, "c", b"new c");
     commit(&mut invocation, "d/f", b"new d/f");
     commit(&mut invocation, "b", b"new b");
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    thread::sleep(Duration::from_millis(20));
+    put(&pool, "a", b"other").unwrap();
     pool.remove("d").unwrap();
     assert!(matches!(invocation.finish(true), Err(StorageHostError::Io)));
-    assert_eq!(read_all(&pool, "a").unwrap(), b"old a");
+    assert!(replacements(&capture).is_empty());
+    assert_eq!(read_all(&pool, "a").unwrap(), b"other");
     assert_eq!(read_all(&pool, "b").unwrap(), b"old b");
     assert!(pool.stat("c").unwrap().is_none());
     pool.create_directory("d").unwrap();
