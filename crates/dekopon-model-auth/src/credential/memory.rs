@@ -6,8 +6,8 @@ use parking_lot::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    Credential, Failure, LockedStore, Refresh, RefreshOutcome, Selection, Subscription, document,
-    needs_refresh, unix_time,
+    Credential, Failure, LockedStore, Refresh, RefreshOutcome, RefreshRequest, Selection,
+    Subscription, document, needs_refresh, unix_time,
 };
 
 type Persist =
@@ -101,8 +101,10 @@ impl<S: Subscription> CredentialMemory<S> {
         let Ok(_permit) = self.admission.acquire().await else {
             return;
         };
-        self.join_tasks().await;
-        self.retry_pending().await;
+        match self.retry_pending().await {
+            RefreshOutcome::RotatedUnsaved => {}
+            RefreshOutcome::Adopted | RefreshOutcome::Rotated => self.join_tasks().await,
+        }
     }
 
     async fn retry_pending(&self) -> RefreshOutcome {
@@ -158,16 +160,24 @@ impl<S: Subscription> LockedStore<S> for CredentialMemory<S> {
     async fn read(
         self: &Arc<Self>,
         (): (),
-        rejected: Option<Redacted<String>>,
+        request: RefreshRequest<S::Credentials>,
     ) -> Selection<S, ()> {
         let outcome = self.retry_pending().await;
         let current = self.store.login.lock().current().clone();
-        let refresh =
-            if rejected.as_ref() == Some(S::access(&current)) || needs_refresh::<S>(&current)? {
-                Refresh::Exchange(current)
-            } else {
-                Refresh::Use(current, outcome)
-            };
+        let exchange = match request {
+            RefreshRequest::Current(observed) if observed.as_ref() != Some(&current) => {
+                S::expires_at(&current) <= unix_time()?
+            }
+            RefreshRequest::Current(_) => needs_refresh::<S>(&current)?,
+            RefreshRequest::Forced(rejected) => {
+                &rejected == S::access(&current) || needs_refresh::<S>(&current)?
+            }
+        };
+        let refresh = if exchange {
+            Refresh::Exchange(current)
+        } else {
+            Refresh::Use(current, outcome)
+        };
         Ok(((), refresh))
     }
 

@@ -19,6 +19,8 @@ use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 mod memory;
 mod store;
+#[cfg(test)]
+pub(crate) mod tests;
 
 pub use memory::{CredentialMemory, MemoryStatus};
 
@@ -205,6 +207,20 @@ impl<C> Login<C> {
     }
 }
 
+pub enum RefreshRequest<C> {
+    Current(Option<C>),
+    Forced(Redacted<String>),
+}
+
+impl<C> RefreshRequest<C> {
+    fn rejected(&self) -> Option<&Redacted<String>> {
+        match self {
+            Self::Current(_) => None,
+            Self::Forced(token) => Some(token),
+        }
+    }
+}
+
 pub enum Refresh<C> {
     Use(C, RefreshOutcome),
     Exchange(C),
@@ -224,7 +240,7 @@ pub trait LockedStore<S: Subscription>: Send + Sync + 'static {
     fn read(
         self: &Arc<Self>,
         lock: Self::Lock,
-        rejected: Option<Redacted<String>>,
+        request: RefreshRequest<S::Credentials>,
     ) -> impl Future<Output = Selection<S, Self::Lock>> + Send;
     fn write(
         self: &Arc<Self>,
@@ -435,11 +451,11 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
     async fn read(
         self: &Arc<Self>,
         store: LockedFile,
-        rejected: Option<Redacted<String>>,
+        request: RefreshRequest<S::Credentials>,
     ) -> Selection<S, LockedFile> {
         let owner = Arc::clone(self);
         let (store, refresh) = offload(move || {
-            let refresh = owner.select(store.read::<S>(), rejected.as_ref());
+            let refresh = owner.select(store.read::<S>(), request.rejected());
             (store, refresh)
         })
         .await
@@ -497,7 +513,15 @@ where
         self: &Arc<Self>,
         client: &RefreshClient,
     ) -> Result<S::Resolved, S::Error> {
-        self.refresh_if_needed(client, None).await
+        match self.ready() {
+            Some(credentials) if !needs_refresh::<S>(&credentials)? => {
+                Ok(S::resolved(credentials, None))
+            }
+            observed => {
+                self.refresh(client, RefreshRequest::Current(observed))
+                    .await
+            }
+        }
     }
 
     pub async fn force_refresh(
@@ -505,7 +529,8 @@ where
         client: &RefreshClient,
         rejected: &Redacted<String>,
     ) -> Result<S::Resolved, S::Error> {
-        self.refresh_if_needed(client, Some(rejected.clone())).await
+        self.refresh(client, RefreshRequest::Forced(rejected.clone()))
+            .await
     }
 
     async fn join_tasks(&self) {
@@ -519,17 +544,11 @@ where
         }
     }
 
-    async fn refresh_if_needed(
+    async fn refresh(
         self: &Arc<Self>,
         client: &RefreshClient,
-        rejected: Option<Redacted<String>>,
+        request: RefreshRequest<S::Credentials>,
     ) -> Result<S::Resolved, S::Error> {
-        if rejected.is_none()
-            && let Some(credentials) = self.ready()
-            && !needs_refresh::<S>(&credentials)?
-        {
-            return Ok(S::resolved(credentials, None));
-        }
         let permit =
             tokio::time::timeout(client.timeout, Arc::clone(&self.admission).acquire_owned())
                 .await
@@ -554,7 +573,7 @@ where
             tasks.spawn(
                 async move {
                     let _permit = permit;
-                    let result = owner.refresh_locked(lock, client, rejected).await;
+                    let result = owner.refresh_locked(lock, client, request).await;
                     let _waiter_dropped = reply.send(result);
                 }
                 .instrument(span)
@@ -571,12 +590,12 @@ where
         self: &Arc<Self>,
         store: <Self as LockedStore<S>>::Lock,
         client: RefreshClient,
-        rejected: Option<Redacted<String>>,
+        request: RefreshRequest<S::Credentials>,
     ) -> Result<(S::Credentials, RefreshOutcome), S::Error> {
-        let span = S::refresh_span(rejected.is_some());
+        let span = S::refresh_span(request.rejected().is_some());
         let started = Instant::now();
         let result = async {
-            let (store, refresh) = self.read(store, rejected).await?;
+            let (store, refresh) = self.read(store, request).await?;
             let credentials = match refresh {
                 Refresh::Use(credentials, outcome) => return Ok((credentials, outcome)),
                 Refresh::Exchange(credentials) => credentials,

@@ -756,38 +756,32 @@ async fn an_invalid_store_blocks_refresh_without_overwriting_the_login() {
     assert_eq!(fs::read(&path).unwrap(), b"{");
 }
 
-type PendingWrite = (
-    Redacted<Vec<u8>>,
-    tokio::sync::oneshot::Sender<Result<(), io::ErrorKind>>,
-);
-
-fn held_persist(
-    server: &MockServer,
-    original: &ClaudeCredentials,
-) -> (
-    Arc<super::CredentialMemory>,
-    tokio::sync::mpsc::Receiver<PendingWrite>,
-) {
-    let (writes, pending) = tokio::sync::mpsc::channel(2);
-    let memory = super::CredentialMemory::with_endpoints(
-        &serde_json::to_vec(original).unwrap(),
-        move |document| {
-            let (done, wait) = tokio::sync::oneshot::channel();
-            writes.try_send((document, done)).unwrap();
-            async move { wait.await.unwrap() }
-        },
+#[tokio::test]
+async fn interrupted_drain_retries_the_same_memory_rotation_until_saved() {
+    let server = MockServer::start(vec![MockResponse::json(answer())]);
+    credential::tests::interrupted_drain::<Claude>(
         ClaudeEndpoints::local(&server.base_url()),
+        &stored(0),
+        &refresh_client(),
     )
-    .unwrap();
-    (Arc::new(memory), pending)
+    .await;
+    assert_eq!(
+        server.request_uris(),
+        [format!("{}/token", server.base_url())]
+    );
 }
 
 #[tokio::test]
 async fn memory_waits_for_persistence_and_shares_one_rotation() {
-    for expires_in in [60, 3600] {
-        let server = MockServer::start(vec![without(answer(), "refresh_token")]);
+    for (expires_in, lifetime) in [(60, 240), (3600, 28_800)] {
+        let mut response = answer();
+        response["expires_in"] = json!(lifetime);
+        let server = MockServer::start(vec![without(response, "refresh_token")]);
         let original = stored(expires_in);
-        let (memory, mut pending) = held_persist(&server, &original);
+        let (memory, mut pending) = credential::tests::held_persist::<Claude>(
+            ClaudeEndpoints::local(&server.base_url()),
+            &original,
+        );
         let client = refresh_client();
         let mut first = Box::pin(async {
             if expires_in == 60 {
@@ -880,7 +874,10 @@ async fn an_unsaved_memory_rotation_is_retried_on_current_and_drain() {
 #[tokio::test]
 async fn a_cancelled_waiter_leaves_the_memory_rotation_for_drain() {
     let server = MockServer::start(vec![MockResponse::json(answer())]);
-    let (memory, mut pending) = held_persist(&server, &stored(0));
+    let (memory, mut pending) = credential::tests::held_persist::<Claude>(
+        ClaudeEndpoints::local(&server.base_url()),
+        &stored(0),
+    );
     let client = refresh_client();
     let (first, release) = tokio::select! {
         result = memory.current(&client) => panic!("unexpected return: {result:?}"),
@@ -943,7 +940,10 @@ async fn a_timed_out_hook_is_retried_before_spending_the_rotated_grant() {
         MockResponse::json(answer()),
         MockResponse::failure(400, json!({"error":"invalid_grant"})),
     ]);
-    let (memory, mut pending) = held_persist(&server, &stored(0));
+    let (memory, mut pending) = credential::tests::held_persist::<Claude>(
+        ClaudeEndpoints::local(&server.base_url()),
+        &stored(0),
+    );
     let client = refresh_client();
     let mut first = Box::pin(memory.current(&client));
     let (document, release) = tokio::select! {
