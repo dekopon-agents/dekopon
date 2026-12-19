@@ -14,7 +14,7 @@ use std::{
 };
 
 use dekopon_capability::{StorageAccess, StorageRetention};
-use dekopon_core::spool::SpoolInfo;
+use dekopon_core::{InvocationId, spool::SpoolInfo};
 
 use crate::{
     RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
@@ -190,7 +190,7 @@ pub(crate) struct Workspace {
     trash: PathBuf,
     config: FsConfig,
     shared: Arc<Shared>,
-    pools: Mutex<HashMap<PoolIdentity, Arc<Pool>>>,
+    pools: Mutex<HashMap<PoolIdentity, Arc<PoolState>>>,
     trash_seq: AtomicU64,
     carrying: Mutex<()>,
 }
@@ -265,7 +265,7 @@ impl Workspace {
         let pools = counted
             .into_iter()
             .map(|(identity, dir, bytes, files)| {
-                let pool = Pool::new(&config, &shared, identity.clone(), dir, bytes, files);
+                let pool = PoolState::new(&config, &shared, identity.clone(), dir, bytes, files);
                 (identity, Arc::new(pool))
             })
             .collect::<HashMap<_, _>>();
@@ -293,7 +293,7 @@ impl Workspace {
     pub(crate) fn pool(&self, identity: &PoolIdentity) -> Result<Arc<Pool>, StorageHostError> {
         let mut pools = self.pools.lock();
         if let Some(pool) = pools.get(identity) {
-            return Ok(Arc::clone(pool));
+            return Ok(Pool::handle(Arc::clone(pool)));
         }
         // Made here, not at boot, so a broker that never grants `workspace` leaves the root as an
         // older broker expects it.
@@ -302,7 +302,7 @@ impl Workspace {
             let path = dir.join(sub);
             private_dir(&path).map_err(|source| StorageHostError::RootIo { path, source })?;
         }
-        let pool = Arc::new(Pool::new(
+        let pool = Arc::new(PoolState::new(
             &self.config,
             &self.shared,
             identity.clone(),
@@ -311,7 +311,7 @@ impl Workspace {
             0,
         ));
         pools.insert(identity.clone(), Arc::clone(&pool));
-        Ok(pool)
+        Ok(Pool::handle(pool))
     }
 
     pub(crate) fn carry(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
@@ -385,7 +385,8 @@ impl Workspace {
         let Some(pool) = self.pools.lock().get(identity).map(Arc::clone) else {
             return Ok(Spooled::NoPool);
         };
-        pool.spool(name, source, len)
+        Pool::handle(pool)
+            .spool(name, source, len)
             .map(|path| Spooled::Written { path })
     }
 
@@ -410,7 +411,7 @@ impl Workspace {
                         record.id.clone(),
                         SpoolInfo {
                             id: record.id.clone(),
-                            bytes: record.len,
+                            bytes: record.version.len,
                             modified,
                         },
                     );
@@ -583,7 +584,7 @@ fn recount(dir: &Path) -> io::Result<(u64, u64)> {
 }
 
 fn carry_tree(
-    from: &Pool,
+    from: &PoolState,
     into: &Arc<Pool>,
     moved_at: SystemTime,
     carried: &mut Carried,
@@ -611,7 +612,7 @@ fn carry_tree(
 
 // The mtime and the bytes come from one descriptor: a turn may replace the source file meanwhile.
 fn carry_file(
-    from: &Pool,
+    from: &PoolState,
     into: &Arc<Pool>,
     raw: &str,
     moved_at: SystemTime,
@@ -669,6 +670,20 @@ fn carry_file(
 
 #[derive(Debug)]
 pub struct Pool {
+    state: Arc<PoolState>,
+    placed: Mutex<HashSet<FileVersion>>,
+}
+
+impl std::ops::Deref for Pool {
+    type Target = PoolState;
+
+    fn deref(&self) -> &PoolState {
+        &self.state
+    }
+}
+
+#[derive(Debug)]
+pub struct PoolState {
     identity: PoolIdentity,
     dir: PathBuf,
     tree: PathBuf,
@@ -685,9 +700,24 @@ pub struct Pool {
 struct SpoolRecord {
     id: String,
     path: WsPath,
+    version: FileVersion,
+}
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct FileVersion {
     ino: u64,
     len: u64,
     mtime: (i64, i64),
+}
+
+impl FileVersion {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
 }
 
 impl SpoolRecord {
@@ -695,16 +725,12 @@ impl SpoolRecord {
         Self {
             id,
             path,
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
+            version: FileVersion::of(meta),
         }
     }
 
     fn matches(&self, meta: &fs::Metadata) -> bool {
-        meta.is_file()
-            && (meta.ino(), meta.len(), (meta.mtime(), meta.mtime_nsec()))
-                == (self.ino, self.len, self.mtime)
+        meta.is_file() && self.version == FileVersion::of(meta)
     }
 
     fn live(&self, tree: &Path) -> bool {
@@ -715,10 +741,10 @@ impl SpoolRecord {
     }
 
     fn line(&self) -> String {
-        let (seconds, nanos) = self.mtime;
+        let (seconds, nanos) = self.version.mtime;
         format!(
             "{} {} {seconds} {nanos} {}\n",
-            self.ino, self.len, self.path
+            self.version.ino, self.version.len, self.path
         )
     }
 
@@ -737,9 +763,11 @@ impl SpoolRecord {
         Some(Self {
             id: id.to_owned(),
             path,
-            ino,
-            len,
-            mtime: (seconds, nanos),
+            version: FileVersion {
+                ino,
+                len,
+                mtime: (seconds, nanos),
+            },
         })
     }
 }
@@ -802,7 +830,7 @@ fn host_failure(path: &WsPath) -> impl Fn(io::Error) -> WorkspaceError + '_ {
     move |error| WorkspaceError::io(path, &error)
 }
 
-impl Pool {
+impl PoolState {
     fn new(
         config: &FsConfig,
         shared: &Arc<Shared>,
@@ -824,6 +852,15 @@ impl Pool {
             shared: Arc::clone(shared),
             spools: Mutex::new(spools),
         }
+    }
+}
+
+impl Pool {
+    fn handle(state: Arc<PoolState>) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            placed: Mutex::default(),
+        })
     }
 
     fn spool(
@@ -884,7 +921,9 @@ impl Pool {
         }
         published
     }
+}
 
+impl PoolState {
     fn recorded(&self, record: &SpoolRecord) -> Result<Option<fs::Metadata>, WorkspaceError> {
         match fs::symlink_metadata(self.host_path(&record.path)) {
             Ok(meta) => Ok(record.matches(&meta).then_some(meta)),
@@ -1077,7 +1116,9 @@ impl Pool {
             next_cursor,
         })
     }
+}
 
+impl Pool {
     pub fn stage(
         self: &Arc<Self>,
         raw: &str,
@@ -1125,7 +1166,9 @@ impl Pool {
         }
         Ok(StagedFile { staging })
     }
+}
 
+impl PoolState {
     fn stage_name(&self) -> PathBuf {
         let seq = self.shared.stage_seq.fetch_add(1, Ordering::AcqRel);
         self.stage.join(seq.to_string())
@@ -1347,12 +1390,9 @@ impl Staging {
         Ok(DiskHold { shared, bytes })
     }
 
-    fn reconcile(&mut self) -> Result<(), WorkspaceError> {
-        let len = self
-            .file
-            .metadata()
-            .map_err(host_failure(&self.path))?
-            .len();
+    fn reconcile(&mut self) -> Result<FileVersion, WorkspaceError> {
+        let meta = self.file.metadata().map_err(host_failure(&self.path))?;
+        let len = meta.len();
         if len < self.reserved {
             self.pool
                 .shared
@@ -1360,7 +1400,7 @@ impl Staging {
                 .release_bytes(&self.pool.ledger, self.reserved - len);
             self.reserved = len;
         }
-        Ok(())
+        Ok(FileVersion::of(&meta))
     }
 
     fn copy_from(&mut self, dest: &Path) -> Result<(), WorkspaceError> {
@@ -1424,7 +1464,7 @@ impl Drop for DiskHold {
 
 struct Swap {
     dest: PathBuf,
-    backup: Option<(PathBuf, u64)>,
+    backup: Option<(PathBuf, fs::Metadata)>,
 }
 
 impl Swap {
@@ -1446,10 +1486,15 @@ impl Swap {
 
 // Each replaced file is hard-linked aside under the per-path lock before its rename, so an
 // error renames earlier swaps back and two publishes can't both credit the same replaced bytes.
-fn publish_all(pool: &Pool, mut writes: Vec<Staging>) -> Result<(), WorkspaceError> {
-    for staging in &mut writes {
-        staging.reconcile()?;
-    }
+fn publish_all(
+    pool: &Pool,
+    mut writes: Vec<Staging>,
+    deferred: Option<&Invocation>,
+) -> Result<(), WorkspaceError> {
+    let versions = writes
+        .iter_mut()
+        .map(Staging::reconcile)
+        .collect::<Result<Vec<_>, _>>()?;
     let paths = writes
         .iter()
         .map(|staging| &staging.path)
@@ -1467,13 +1512,25 @@ fn publish_all(pool: &Pool, mut writes: Vec<Staging>) -> Result<(), WorkspaceErr
             }
         }
     }
-    for (staging, swap) in writes.iter_mut().zip(swaps) {
+    for ((staging, swap), version) in writes.iter_mut().zip(swaps).zip(versions) {
         staging.published = true;
-        if let Some((backup, bytes)) = swap.backup {
+        if let Some((backup, meta)) = swap.backup {
             remove_stage_file(&backup);
-            pool.shared.ledger.release_bytes(&pool.ledger, bytes);
+            pool.shared.ledger.release_bytes(&pool.ledger, meta.len());
             BrokerLedger::release_entry(&pool.ledger);
+            if let Some(invocation) = deferred
+                && invocation.changed_since_start(&meta)
+                && !pool.placed.lock().contains(&FileVersion::of(&meta))
+            {
+                dekopon_core::warn_event!(
+                    event: "storage_fs_commit_replaced_newer",
+                    class: "replaced-newer",
+                    storage.fs.path = %staging.path,
+                    invocation.id = %invocation.id
+                );
+            }
         }
+        pool.placed.lock().insert(version);
     }
     Ok(())
 }
@@ -1486,7 +1543,7 @@ fn swap_in(pool: &Pool, staging: &Staging) -> Result<Swap, WorkspaceError> {
         Ok(meta) => {
             let backup = pool.stage_name();
             fs::hard_link(&dest, &backup).map_err(host_failure(path))?;
-            Some((backup, meta.len()))
+            Some((backup, meta))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(WorkspaceError::io(path, &error)),
@@ -1564,7 +1621,7 @@ impl StagedFile {
 
     pub fn publish(self) -> Result<(), WorkspaceError> {
         let pool = Arc::clone(&self.staging.pool);
-        publish_all(&pool, vec![self.staging])
+        publish_all(&pool, vec![self.staging], None)
     }
 
     // Under the path lock every publisher takes, so nothing lands between the check and the rename.
@@ -1608,8 +1665,26 @@ pub enum CommitFilesError {
 }
 
 #[derive(Debug)]
+struct Invocation {
+    id: InvocationId,
+    started: SystemTime,
+}
+
+impl Invocation {
+    fn changed_since_start(&self, meta: &fs::Metadata) -> bool {
+        let changed = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        let started = self.started.duration_since(UNIX_EPOCH).map_or_else(
+            |before| -(before.duration().as_nanos() as i128),
+            |after| after.as_nanos() as i128,
+        );
+        changed >= started
+    }
+}
+
+#[derive(Debug)]
 pub struct WorkspaceSession {
     pool: Arc<Pool>,
+    invocation: Invocation,
     access: StorageAccess,
     base_token: String,
     limits: StorageLimits,
@@ -1623,13 +1698,19 @@ pub struct WorkspaceSession {
 impl WorkspaceSession {
     pub(crate) fn begin(
         pool: Arc<Pool>,
+        id: InvocationId,
         access: StorageAccess,
         base_token: String,
         limits: StorageLimits,
     ) -> Self {
+        let invocation = Invocation {
+            id,
+            started: SystemTime::now(),
+        };
         pool.touch();
         Self {
             pool,
+            invocation,
             access,
             base_token,
             limits,
@@ -1729,7 +1810,8 @@ impl WorkspaceSession {
     // All or none on error only: a crash between renames leaves the earlier ones published.
     pub fn finish(self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         let committed = self.committed.len() as u64;
-        let published = succeeded.then(|| publish_all(&self.pool, self.committed));
+        let published =
+            succeeded.then(|| publish_all(&self.pool, self.committed, Some(&self.invocation)));
         if let Some(Err(error)) = &published {
             dekopon_core::warn_event!(
                 event: "storage_fs_publish_failed",
