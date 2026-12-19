@@ -1821,6 +1821,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-test-support",
  "getrandom 0.4.3",
+ "libc",
  "parking_lot 0.13.0",
  "rustix",
  "serde",

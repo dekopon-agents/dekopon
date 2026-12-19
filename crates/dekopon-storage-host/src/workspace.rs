@@ -22,7 +22,7 @@ use crate::{
     key::{DOMAIN_DECISION_EVIDENCE, commitment},
     path_lock::{LockSnapshot, LockStats, PathLocks},
     pool_identity::{PoolCarry, PoolIdentity},
-    workspace_path::{WsPath, decode_component},
+    workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
@@ -1250,8 +1250,10 @@ impl PoolState {
             return Err(WorkspaceError::new(&to, Failure::InvalidPath));
         }
         let _guard = self.locks.lock(&[&from, &to], &self.shared.lock_stats);
-        let source = fs::symlink_metadata(self.host_path(&from)).map_err(host_failure(&from))?;
-        let replaced = match fs::symlink_metadata(self.host_path(&to)) {
+        let source_path = self.host_path(&from);
+        let destination = self.host_path(&to);
+        let source = fs::symlink_metadata(&source_path).map_err(host_failure(&from))?;
+        let replaced = match fs::symlink_metadata(&destination) {
             Ok(meta) if meta.is_dir() && !source.is_dir() => {
                 return Err(WorkspaceError::new(&to, Failure::IsADirectory));
             }
@@ -1262,7 +1264,14 @@ impl PoolState {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(WorkspaceError::io(&to, &error)),
         };
-        fs::rename(self.host_path(&from), self.host_path(&to)).map_err(host_failure(&to))?;
+        let growth = destination
+            .as_os_str()
+            .len()
+            .saturating_sub(source_path.as_os_str().len());
+        if source.is_dir() && growth > 0 {
+            check_moved_paths(&source_path, growth).map_err(host_failure(&to))?;
+        }
+        fs::rename(source_path, destination).map_err(host_failure(&to))?;
         if let Some(meta) = replaced {
             if !meta.is_dir() {
                 self.shared.ledger.release_bytes(&self.ledger, meta.len());
@@ -1276,6 +1285,36 @@ impl PoolState {
     pub fn usage(&self) -> PoolUsage {
         self.shared.ledger.usage(&self.ledger)
     }
+}
+
+fn check_moved_paths(source: &Path, growth: usize) -> io::Result<()> {
+    let children = |dir: &Path| -> io::Result<Vec<_>> {
+        let prefix = dir.as_os_str().len() + growth + 1;
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if prefix + name.len() > MAX_HOST_PATH_BYTES {
+                return Err(io::ErrorKind::InvalidFilename.into());
+            }
+            if entry.file_type()?.is_dir() {
+                directories.push(name);
+            }
+        }
+        Ok(directories)
+    };
+    let mut dir = source.to_owned();
+    let mut stack = vec![children(&dir)?];
+    while let Some(siblings) = stack.last_mut() {
+        if let Some(child) = siblings.pop() {
+            dir.push(child);
+            stack.push(children(&dir)?);
+        } else {
+            stack.pop();
+            dir.pop();
+        }
+    }
+    Ok(())
 }
 
 fn entry_stat(meta: &fs::Metadata) -> EntryStat {
@@ -1873,6 +1912,31 @@ mod tests {
             },
         );
         workspace.pool(&identity).unwrap()
+    }
+
+    #[test]
+    fn a_directory_rename_counts_encoded_bytes_through_the_last_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = Workspace::boot(&root, FsConfig::default()).unwrap();
+        let pool = pool(&workspace);
+        pool.create_directory("d").unwrap();
+        let mut suffix = String::new();
+        let mut remaining = libc::PATH_MAX as usize - 1 - pool.tree.join("dd").as_os_str().len();
+        while remaining > 0 {
+            let bytes = if remaining > 256 { 201 } else { remaining };
+            suffix.push('/');
+            suffix.push_str(&"x".repeat(bytes - 1));
+            pool.create_directory(&format!("d{suffix}")).unwrap();
+            remaining -= bytes;
+        }
+        pool.rename("d", "dd").unwrap();
+        let error = pool.rename("dd", "A").unwrap_err();
+        assert_eq!(error.failure, Failure::NameTooLong);
+        assert_eq!(error.path, "/A");
+        pool.rename("dd", "bb").unwrap();
+        pool.remove(&format!("bb{suffix}")).unwrap();
+        pool.rename("bb", "A").unwrap();
     }
 
     #[test]
