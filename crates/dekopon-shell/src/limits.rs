@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_process::{LimitExceeded, Limits, RetainedBytes, TreeContext};
 
 #[derive(Debug)]
@@ -139,7 +140,7 @@ enum Spill {
     Lost(io::ErrorKind),
 }
 
-const GAP: &str = "\n...\n";
+pub(crate) const GAP: &str = "\n...\n";
 
 fn spool_ceiling() -> usize {
     usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES).unwrap_or(usize::MAX)
@@ -347,10 +348,23 @@ impl OutputBuffer {
         (self.max_bytes / 2).max(1)
     }
 
+    pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
+        // A route can set a threshold smaller than a single result with an empty window.
+        if let Some(capture) = &mut self.whole {
+            if capture.bytes == 0
+                && let Some(size) = NonZeroUsize::new(bytes)
+            {
+                capture.over = capture.over.max(size);
+            }
+        } else if self.head_bytes == 0 && self.pending.is_empty() {
+            self.max_bytes = self.max_bytes.max(bytes);
+        }
+    }
+
     pub(crate) fn remaining_bytes(&self) -> usize {
         if let Some(whole) = &self.whole {
             return usize::try_from(whole.bytes)
-                .map_or(0, |bytes| spool_ceiling().saturating_sub(bytes));
+                .map_or(0, |bytes| whole.over.get().saturating_sub(bytes));
         }
         self.max_bytes
             .saturating_sub(self.head_bytes)
@@ -480,6 +494,36 @@ impl OutputBuffer {
         lines.join("\n")
     }
 
+    pub fn settle_job(mut self, keep: impl FnOnce(&WholeOutput) -> Kept) -> crate::JobOutput {
+        if let Some(whole) = self.take_whole() {
+            let kept = keep(&whole);
+            let (text, receipt) = whole.settle_preview(kept);
+            return crate::JobOutput {
+                text,
+                receipt,
+                truncated: true,
+            };
+        }
+        let output = self.render();
+        let (bytes, lines) = self
+            .whole
+            .as_ref()
+            .map_or((output.len() as u64, self.total_lines as u64), |capture| {
+                (capture.bytes, capture.lines())
+            });
+        crate::JobOutput {
+            text: output,
+            truncated: false,
+            receipt: Receipt {
+                bytes,
+                lines,
+                copy: CopyStatus::NotKept {
+                    reason: "within the spool threshold".into(),
+                },
+            },
+        }
+    }
+
     pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {
         let whole = self.whole.take()?;
         let (bytes, lines, preview) = (whole.bytes, whole.lines(), whole.preview());
@@ -522,8 +566,16 @@ impl WholeOutput {
     }
 
     #[must_use]
-    pub fn settle(self, kept: Kept, cut: String) -> (String, dekopon_core::spool::Receipt) {
-        use dekopon_core::spool::{CopyStatus, Receipt};
+    pub fn settle(self, kept: Kept, cut: String) -> (String, Receipt) {
+        let (preview, receipt) = self.settle_preview(kept);
+        let preview = match receipt.copy {
+            CopyStatus::NotKept { .. } => cut,
+            CopyStatus::Whole { .. } | CopyStatus::Prefix { .. } => preview,
+        };
+        (preview, receipt)
+    }
+
+    fn settle_preview(self, kept: Kept) -> (String, Receipt) {
         let copy = match (self.copy, kept) {
             (Err(kind), _) => CopyStatus::NotKept {
                 reason: format!("the shell's temporary copy failed ({kind})"),
@@ -538,12 +590,8 @@ impl WholeOutput {
                 bytes: copy.kept,
             },
         };
-        let preview = match copy {
-            CopyStatus::NotKept { .. } => cut,
-            CopyStatus::Whole { .. } | CopyStatus::Prefix { .. } => self.preview,
-        };
         (
-            preview,
+            self.preview,
             Receipt {
                 bytes: self.bytes,
                 lines: self.lines,

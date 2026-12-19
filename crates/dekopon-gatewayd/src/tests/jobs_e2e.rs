@@ -733,6 +733,9 @@ async fn a_notice_with_a_large_output_is_bounded_to_sixteen_kibibytes() {
             .starts_with("[gateway: job 1 finished, exit 0, after")
     );
     assert_eq!(notice.text.len(), crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(notice.text.ends_with(
+        "[incomplete: 113,400 bytes, 1,800 lines; not kept: this agent can't read the workspace]"
+    ));
 }
 
 fn notice_for(inbound: &InboundMessage, id: u64) -> InboundMessage {
@@ -1293,7 +1296,10 @@ async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
         serde_json::from_str(output.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
     assert_eq!(
         result,
-        json!({"id":3, "exit":0, "output":"third", "outcome":"succeeded", "truncated":false, "assets":[]})
+        json!({
+            "id":3, "exit":0, "output":"third", "outcome":"succeeded", "truncated":false,
+            "assets":[], "bytes":6, "lines":1, "kept":{"nowhere":"within the spool threshold"}
+        })
     );
 }
 
@@ -1365,7 +1371,7 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     let abandoned = jobs.result(&owned_by("a"), id, None).unwrap();
     assert_eq!(abandoned.outcome, JobOutcome::Failed);
     assert_eq!(abandoned.exit, ExitCode::FAILURE);
-    assert!(!abandoned.output.is_empty());
+    assert!(!abandoned.output.text.is_empty());
     let mut elsewhere = from("a", "work");
     elsewhere.conversation.id = "elsewhere".to_owned();
     for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
@@ -2130,6 +2136,57 @@ async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_canno
             vec![Trigger::Probe, Trigger::Probe]
         )
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() {
+    let directory = temporary();
+    let routes = job_routes(directory.path(), None).await;
+    let listings = (0..7)
+        .map(|_| {
+            ResponseEnvelope::capabilities(
+                vec![capability("fs.read")],
+                vec!["fs".into()],
+                BTreeMap::new(),
+            )
+        })
+        .collect();
+    let (broker, mut observed) = host_stub_broker(directory.path(), listings).await;
+    let script = r#"big() { awk 'BEGIN { for (i=0; i<20; i++) printf "%01023d\n", i }'; }
+        { big & wait $!; big; } & wait $!; exit 1"#;
+    let models = ModelScript::new([watch(script), answer("watching")]);
+    let store = super::wakes::wake_store(directory.path());
+    let runner = watching(broker, &models, &store);
+    let inbound = super::wakes::slack_message("watch it");
+    let owner = JobOwner::of(&inbound);
+    let route = routes.route(&inbound).cloned().expect("routed");
+    let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    let check = |first| {
+        for (id, bytes, lines) in [(first, 20484, 21), (first + 1, 20480, 20)] {
+            let result = runner
+                .jobs
+                .result(&owner, JobId::new(id), None)
+                .expect(&receipt);
+            let output = &result.output;
+            assert_eq!((output.receipt.bytes, output.receipt.lines), (bytes, lines));
+            assert!(output.truncated && output.text.ends_with("19"));
+            assert_eq!(
+                output.receipt.copy,
+                dekopon_core::spool::CopyStatus::NotKept {
+                    reason: "watch probes are read-only".into(),
+                }
+            );
+        }
+    };
+    check(1);
+    tick_once(&runner, &routes, &store).await;
+    check(3);
+    while let Ok(request) = observed.try_recv() {
+        assert!(!matches!(
+            request.request,
+            BrokerRequest::SpoolOutput { .. }
+        ));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -5286,6 +5286,7 @@ async fn a_group_job_wake_registers_its_file_outside_the_room() {
     let mut wake = said("u1", "1700000000.000002", ROOT, "job finished");
     wake.slack_room_text = None;
     wake.message_id = MessageId::Job {
+        receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: room.route.agent.clone(),
     };

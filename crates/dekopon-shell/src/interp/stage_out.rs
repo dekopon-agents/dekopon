@@ -132,25 +132,48 @@ impl StageOut {
     pub(super) fn fit_job_result(
         &self,
         value: &mut Value,
-        output: &OutputBuffer,
+        output: &mut OutputBuffer,
+        over: Option<std::num::NonZeroUsize>,
     ) -> Result<(), LimitExceeded> {
-        match self.destination {
-            Destination::Terminal => {}
+        let room = match self.destination {
+            Destination::Terminal => output.remaining_bytes(),
             Destination::Pipe
             | Destination::Buffer(_)
             | Destination::Capture
             | Destination::Discard
-            | Destination::Diagnostics => return Ok(()),
-        }
-        let budget = output.remaining_bytes().saturating_sub(1) as u64;
-        while rendered_bytes(value, u64::MAX)? > budget {
+            | Destination::Diagnostics => match over {
+                Some(over) => over.get(),
+                None => return Ok(()),
+            },
+        };
+        let budget = room.saturating_sub(1) as u64;
+        loop {
+            let size = rendered_bytes(value, u64::MAX)?;
+            if size <= budget {
+                break;
+            }
             let Some(Value::String(text)) = value.get_mut("output") else {
                 break;
             };
             if text.is_empty() {
+                if let Destination::Terminal = self.destination {
+                    output.fit_job_metadata(
+                        usize::try_from(size)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(1),
+                    );
+                }
                 break;
             }
-            text.truncate(text.floor_char_boundary(text.len() / 2));
+            let half = text.len() / 4;
+            if half <= crate::limits::GAP.len() {
+                text.clear();
+            } else {
+                text.replace_range(
+                    text.floor_char_boundary(half)..text.ceil_char_boundary(text.len() - half),
+                    crate::limits::GAP,
+                );
+            }
             value["truncated"] = Value::Bool(true);
         }
         Ok(())

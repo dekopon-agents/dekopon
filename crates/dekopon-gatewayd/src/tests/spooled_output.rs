@@ -28,10 +28,78 @@ enum Workspace {
     NoWord,
     Mapped { second_reads: bool },
     Room,
+    Pools,
+}
+
+impl Workspace {
+    fn capabilities(self, attestation: Option<&Attestation>) -> ResponseEnvelope {
+        let second =
+            attestation.is_some_and(|claim| claim.subjects.name().to_string().ends_with(":u8xyz"));
+        let mut grants = vec![capability("cli-probe.upper")];
+        grants.extend(FIXTURE_JOB_ACTIONS.iter().map(|name| capability(name)));
+        if !matches!(
+            (self, second),
+            (Workspace::NoRead, _)
+                | (
+                    Workspace::Mapped {
+                        second_reads: false
+                    },
+                    true
+                )
+        ) {
+            grants.push(capability("fs.read"));
+        }
+        let words = if matches!(self, Workspace::NoWord) {
+            Vec::new()
+        } else {
+            vec!["fs".into()]
+        };
+        if matches!(
+            self,
+            Workspace::Mapped { .. } | Workspace::Room | Workspace::Pools
+        ) {
+            let principal = if second { "second" } else { "first" };
+            ResponseEnvelope::chat_capabilities(
+                grants,
+                words,
+                BTreeMap::new(),
+                None,
+                Some(principal.parse().unwrap()),
+            )
+            .with_space(
+                matches!(self, Workspace::Mapped { .. })
+                    .then(|| vec!["cli-probe.upper".parse().unwrap()]),
+            )
+        } else {
+            ResponseEnvelope::capabilities(grants, words, BTreeMap::new())
+        }
+    }
+
+    fn spooled(self, path: String) -> ResponseEnvelope {
+        match self {
+            Workspace::Writes | Workspace::Mapped { .. } | Workspace::Room | Workspace::Pools => {
+                ResponseEnvelope::spooled(path)
+            }
+            Workspace::NoRead | Workspace::NoWord => panic!("unreadable spool"),
+            Workspace::Isolated => ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
+                "this agent can't read the workspace",
+            ),
+            Workspace::Full => ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_STORAGE_QUOTA,
+                "the workspace is full: storage.fs.perPool.maxBytes used 1 of 1",
+            ),
+            Workspace::Absent => ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
+                "this conversation has no workspace",
+            ),
+        }
+    }
 }
 
 struct Spool {
     subject: String,
+    trigger: dekopon_broker_protocol::Trigger,
     name: String,
     bytes: Vec<u8>,
 }
@@ -47,6 +115,7 @@ async fn spool_broker(
 pub(crate) struct Files {
     pub entries: Vec<SpoolInfo>,
     pub removed: Vec<String>,
+    reads: Vec<Vec<u8>>,
 }
 
 impl Files {
@@ -81,6 +150,38 @@ pub(crate) async fn spool_files(directory: &Path, files: Arc<Mutex<Files>>) -> R
         .0
 }
 
+fn pool(
+    host: &dekopon_storage_host::StorageHost,
+    claim: &Attestation,
+) -> Arc<dekopon_storage_host::Pool> {
+    use dekopon_capability::{StorageAccess, StorageInterface, StorageIsolation, StorageScope};
+    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest};
+    let scope = claim.scope.as_ref().unwrap();
+    let request = StorageGrantRequest::new(
+        "read".parse().unwrap(),
+        "fs.read".parse().unwrap(),
+        "fs".parse().unwrap(),
+        StorageInterface::Workspace,
+        StorageAccess::ReadOnly,
+        StorageScope::SharedConversation,
+        claim.agent.clone(),
+        claim.subjects.name().clone(),
+        scope.kind.to_string(),
+        scope.transport.to_string(),
+        scope.conversation.id.clone(),
+        scope.conversation.key(),
+        GrantContinuity::Relaxed,
+    )
+    .with_workspace(
+        scope.level.unwrap_or_default(),
+        StorageIsolation::Shared,
+        scope.conversation.thread.clone(),
+    );
+    host.begin_workspace(host.grant(request).unwrap())
+        .unwrap()
+        .pool()
+}
+
 async fn recording_broker(
     directory: &Path,
     workspace: Workspace,
@@ -90,6 +191,13 @@ async fn recording_broker(
     let listener = UnixListener::bind(&socket).expect("bind stub broker");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure stub socket");
     let (spools, received) = mpsc::unbounded_channel();
+    let host = matches!(workspace, Workspace::Pools).then(|| {
+        dekopon_storage_host::StorageHost::open(
+            directory.canonicalize().unwrap().join("storage"),
+            Default::default(),
+        )
+        .unwrap()
+    });
     let _server = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let mut stream = DescriptorStream::new(stream);
@@ -101,44 +209,55 @@ async fn recording_broker(
             };
             let response = match request.request {
                 BrokerRequest::Capabilities { attestation, .. } => {
-                    let second = attestation
-                        .is_some_and(|claim| claim.subjects.name().to_string().ends_with(":u8xyz"));
-                    let mut grants = vec![capability("cli-probe.upper")];
-                    if !matches!(
-                        (workspace, second),
-                        (Workspace::NoRead, _)
-                            | (
-                                Workspace::Mapped {
-                                    second_reads: false
-                                },
-                                true
-                            )
-                    ) {
-                        grants.push(capability("fs.read"));
-                    }
-                    let words = if matches!(workspace, Workspace::NoWord) {
-                        Vec::new()
-                    } else {
-                        vec!["fs".into()]
+                    workspace.capabilities(attestation.as_ref())
+                }
+                BrokerRequest::Invoke { invocation, .. }
+                    if FIXTURE_JOB_ACTIONS.contains(&invocation.capability.as_str()) =>
+                {
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
+                }
+                BrokerRequest::Run {
+                    word,
+                    argv,
+                    attestation: Some(claim),
+                    ..
+                } if word == "fs" => {
+                    use dekopon_broker_protocol::{Arg, RunOutcome};
+                    let pool = pool(host.as_ref().unwrap(), &claim);
+                    let [Arg::Text(command), Arg::Text(path)] = &argv[..] else {
+                        panic!("{argv:?}");
                     };
-                    if matches!(workspace, Workspace::Mapped { .. } | Workspace::Room) {
-                        let principal = if second { "second" } else { "first" };
-                        ResponseEnvelope::chat_capabilities(
-                            grants,
-                            words,
-                            BTreeMap::new(),
-                            None,
-                            Some(principal.parse().unwrap()),
-                        )
-                        .with_space(
-                            matches!(workspace, Workspace::Mapped { .. })
-                                .then(|| vec!["cli-probe.upper".parse().unwrap()]),
-                        )
-                    } else {
-                        ResponseEnvelope::capabilities(grants, words, BTreeMap::new())
+                    let stdout = match command.as_str() {
+                        "cat" => {
+                            let bytes = pool.open(path).unwrap().read_at(0, 1 << 20).unwrap();
+                            files.lock().reads.push(bytes.clone());
+                            String::from_utf8(bytes).unwrap()
+                        }
+                        "ls" if pool.stat(path).unwrap().is_none() => String::new(),
+                        "ls" => pool
+                            .list(path, None, 100)
+                            .unwrap()
+                            .entries
+                            .into_iter()
+                            .map(|entry| format!("{}\n", entry.name))
+                            .collect(),
+                        _ => panic!("{command}"),
+                    };
+                    ResponseEnvelope {
+                        api_version: request.api_version,
+                        response: BrokerResponse::Ran {
+                            outcome: RunOutcome::Rendered {
+                                stdout,
+                                stderr: String::new(),
+                                status: 0,
+                            },
+                        },
                     }
                 }
                 BrokerRequest::ManageSpools { action } => {
+                    if let (Some(host), SpoolOperation::Remove { id }) = (&host, &action) {
+                        host.remove_spool(id).unwrap();
+                    }
                     let entries = files.lock().manage(action);
                     ResponseEnvelope {
                         api_version: request.api_version,
@@ -156,6 +275,14 @@ async fn recording_broker(
                     file.read_exact_at(&mut copied, 0)
                         .expect("the spooled bytes");
                     let path = format!("spool/{name}");
+                    if let Some(host) = &host {
+                        let pool = pool(host, &attestation);
+                        assert_eq!(
+                            host.spool_output(pool.identity(), &name, &file, bytes)
+                                .unwrap(),
+                            dekopon_storage_host::Spooled::Written { path: path.clone() }
+                        );
+                    }
                     files.lock().entries.push(SpoolInfo {
                         id: name.clone(),
                         bytes,
@@ -163,27 +290,11 @@ async fn recording_broker(
                     });
                     drop(spools.send(Spool {
                         subject: attestation.subjects.name().to_string(),
+                        trigger: attestation.scope.unwrap().trigger,
                         name,
                         bytes: copied,
                     }));
-                    match workspace {
-                        Workspace::Writes | Workspace::Mapped { .. } | Workspace::Room => {
-                            ResponseEnvelope::spooled(path)
-                        }
-                        Workspace::NoRead | Workspace::NoWord => panic!("unreadable spool"),
-                        Workspace::Isolated => ResponseEnvelope::error(
-                            dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
-                            "this agent can't read the workspace",
-                        ),
-                        Workspace::Full => ResponseEnvelope::error(
-                            dekopon_broker_protocol::ERROR_STORAGE_QUOTA,
-                            "the workspace is full: storage.fs.perPool.maxBytes used 1 of 1",
-                        ),
-                        Workspace::Absent => ResponseEnvelope::error(
-                            dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
-                            "this conversation has no workspace",
-                        ),
-                    }
+                    workspace.spooled(path)
                 }
                 other @ (BrokerRequest::Run { .. }
                 | BrokerRequest::Invoke { .. }
@@ -639,5 +750,309 @@ async fn a_group_dm_spool_replays_to_another_speaker_and_is_swept_only_after_for
     .unwrap();
     assert!(files.lock().removed.is_empty());
     forget_first(journal, dir.path(), &room_route());
+    assert_eq!(files.lock().removed, [spool.name]);
+}
+
+const BIG_JOB: &str = r#"awk 'BEGIN { for (i=0; i<2200; i++) printf "%061d\n", i; for (i=2200; i<5000; i++) printf "%060d\n", i }' &"#;
+
+fn job_json(tool: &str) -> Value {
+    let object = tool
+        .strip_suffix("\n[exit code: 0]")
+        .expect("successful result");
+    assert!(object.len() < 16 * 1024);
+    serde_json::from_str(object).expect("one complete job result")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_output_is_readable_only_in_its_conversation() {
+    use super::slack_room_journal::room_message;
+    let root = "1700000000.000001";
+    for kind in [
+        ConversationKind::DirectMessage,
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Thread,
+        ConversationKind::Channel,
+    ] {
+        let inbound = |user: &str, id: &str| {
+            if kind == ConversationKind::DirectMessage {
+                return message("run");
+            }
+            let mut msg = room_message(user, id, root, "run");
+            msg.assets.clear();
+            msg.conversation.kind = kind;
+            if kind == ConversationKind::Channel {
+                msg.conversation.thread = None;
+            }
+            msg
+        };
+        let dir = temporary();
+        let files = Arc::new(Mutex::new(Files::default()));
+        let (broker, mut received) =
+            recording_broker(dir.path(), Workspace::Pools, Arc::clone(&files)).await;
+        let models = ModelScript::new([
+            script_call(BIG_JOB),
+            answer("started"),
+            script_call("jobs --result 1"),
+            answer("done"),
+            script_call("jobs --result 1 | cat"),
+            answer("piped"),
+        ]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut notices = runner.jobs.take_notices();
+        let run = |msg| {
+            run_session(
+                Arc::clone(&runner),
+                route(model_config()),
+                msg,
+                Arc::new(RecordingDriver::default()),
+            )
+        };
+        run(inbound("u9xyz", root)).await;
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let spool = received.try_recv().expect("job's spool");
+        assert_eq!(spool.trigger, dekopon_broker_protocol::Trigger::Job);
+        let expected = (0..5000)
+            .map(|i| {
+                if i < 2200 {
+                    format!("{i:061}\n")
+                } else {
+                    format!("{i:060}\n")
+                }
+            })
+            .collect::<String>();
+        assert!(spool.bytes == expected.as_bytes());
+        let path = format!("spool/{}", spool.name);
+        assert!(notice.text.contains(&format!(
+            "[incomplete: 307,200 bytes, 5,000 lines; the whole output is in {path};"
+        )));
+        run(inbound("u9xyz", "1700000000.000002")).await;
+        let result = job_json(&tool_message(&models, 3));
+        assert_eq!(result["bytes"], 307200);
+        assert_eq!(result["lines"], 5000);
+        assert_eq!(result["kept"], json!({"spool":path,"whole":true}));
+        assert_eq!(result["truncated"], true);
+        let output = result["output"].as_str().unwrap();
+        assert!(output.starts_with(&format!("{:061}\n", 0)));
+        assert!(output.ends_with(&format!("{:060}", 4999)));
+        run(inbound("u9xyz", "1700000000.000003")).await;
+        assert_eq!(job_json(&tool_message(&models, 5)), result);
+        models.turns.lock().extend([
+            Ok(script_call(&format!("fs ls spool; fs cat {path} | wc -c"))),
+            Ok(answer("read")),
+            Ok(script_call("fs ls spool")),
+            Ok(answer("other")),
+        ]);
+        let reader = inbound("u8xyz", "1700000000.000004");
+        run(reader.clone()).await;
+        assert_eq!(
+            tool_message(&models, 7),
+            format!("{}\n307200\n[exit code: 0]", spool.name)
+        );
+        assert!(files.lock().reads == [expected.as_bytes()]);
+        let mut other = reader;
+        other.conversation.id = "other".into();
+        run(other).await;
+        assert_eq!(tool_message(&models, 9), "[exit code: 0]");
+        assert!(received.try_recv().is_err(), "no second spool");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unavailable_job_spools_leave_parseable_json_with_counts_and_cause() {
+    for (workspace, reason, writes) in [
+        (Workspace::Absent, "this conversation has no workspace", 1),
+        (
+            Workspace::Full,
+            "the workspace is full: storage.fs.perPool.maxBytes used 1 of 1",
+            1,
+        ),
+        (Workspace::NoRead, "this agent can't read the workspace", 0),
+        (Workspace::NoWord, "this agent can't read the workspace", 0),
+    ] {
+        let (tool, spools) = one_turn(workspace, &format!("{BIG_JOB} wait; jobs --result 1")).await;
+        let result = job_json(tool.strip_prefix("[1]\n").expect("job id"));
+        assert_eq!(spools.len(), writes);
+        assert_eq!(result["bytes"], 307200);
+        assert_eq!(result["lines"], 5000);
+        assert_eq!(result["kept"], json!({"nowhere":reason}));
+        assert_eq!(result["truncated"], true);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("{:060}", 4999))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_job_output_keeps_the_final_newline_in_its_counts_only() {
+    let (tool, spools) = one_turn(
+        Workspace::Writes,
+        r#"awk 'BEGIN { printf "%04095d\n", 1 }' & wait; jobs --result 1"#,
+    )
+    .await;
+    assert!(spools.is_empty());
+    let result = job_json(tool.strip_prefix("[1]\n").unwrap());
+    assert_eq!(
+        result,
+        json!({"id":1, "outcome":"succeeded", "exit":0, "output":format!("{:04095}",1), "assets":[], "truncated":false, "bytes":4096, "lines":1, "kept":{"nowhere":"within the spool threshold"}})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_spools_piped_stderr_with_stdout_in_order() {
+    let (tool, spools) = one_turn(Workspace::Writes, r#"{ echo before; awk 'BEGIN { for (i=0; i<200; i++) printf "%01023d\n", i }' | cat >&2; echo after; } & wait; jobs --result 1"#).await;
+    assert_eq!(spools.len(), 1);
+    let stderr = (0..200).map(|i| format!("{i:01023}\n")).collect::<String>();
+    assert!(spools[0].bytes == format!("before\n{stderr}after\n").as_bytes());
+    let result = job_json(tool.strip_prefix("[1]\n").unwrap());
+    assert_eq!(result["bytes"], 204813);
+    assert_eq!(result["lines"], 202);
+    assert_eq!(result["kept"]["whole"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_beyond_the_file_ceiling_reports_a_prefix_and_counts_the_rest() {
+    let script = format!("{} & wait; jobs --result 1", producer(4200));
+    let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+    assert_eq!(spools.len(), 1);
+    let spool = &spools[0];
+    assert_eq!(
+        spool.bytes.len() as u64,
+        dekopon_core::MAX_SPOOLED_OUTPUT_BYTES
+    );
+    let result = job_json(tool.strip_prefix("[1]\n").unwrap());
+    assert_eq!(result["bytes"], 17_203_200);
+    assert_eq!(result["lines"], 4200);
+    assert_eq!(
+        result["kept"],
+        json!({"spool":format!("spool/{}", spool.name), "whole":false})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_notice_record_owns_the_job_spool_across_restart() {
+    let dir = temporary();
+    let files = Arc::new(Mutex::new(Files::default()));
+    let (broker, mut received) =
+        recording_broker(dir.path(), Workspace::Pools, Arc::clone(&files)).await;
+    let models = ModelScript::new([
+        script_call(r#"awk 'BEGIN { for (i=0; i<100; i++) printf "%01023d\n", i }' &"#),
+        answer("started"),
+        answer("noticed"),
+    ]);
+    let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(&models)), dir.path());
+    let mut notices = runner.jobs.take_notices();
+    let route = persistent_route(model_config(), window());
+    let run = |msg| {
+        run_settled(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::new(RecordingDriver::default()),
+        )
+    };
+    run(message("start")).await;
+    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let spool = received.try_recv().unwrap();
+    let marker = notice.text.lines().last().unwrap().to_owned();
+    assert!(notice.text.len() <= 16 * 1024);
+    assert_eq!(
+        marker,
+        format!(
+            "[incomplete: 102,400 bytes, 100 lines; the whole output is in spool/{}; read it with fs cat spool/{} --lines A:B or rg -n PATTERN spool/{}]",
+            spool.name, spool.name, spool.name
+        )
+    );
+    assert!(
+        runner
+            .journal
+            .as_ref()
+            .unwrap()
+            .marked_spools()
+            .unwrap()
+            .is_empty()
+    );
+    run(notice).await;
+    assert!(
+        models
+            .prompt(2)
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains(&marker))
+    );
+    let restarted = journaled_runner(broker.clone(), Arc::new(Arc::clone(&models)), dir.path());
+    let journal = restarted.journal.as_ref().unwrap();
+    journal.attach_spools(broker.leg_client().unwrap());
+    assert!(journal.marked_spools().unwrap().contains(&spool.name));
+    forget_first(journal, dir.path(), &route);
+    assert!(files.lock().removed.is_empty());
+    let name = &journal_files(dir.path(), &route)[0];
+    let stem = format!("{}/{}", route.agent, name.trim_end_matches(".jsonl"));
+    tokio::task::block_in_place(|| {
+        journal.maintain(
+            &stem,
+            SystemTime::now() + Duration::from_secs(7200),
+            1,
+            &mut |_| {},
+        )
+    });
+    assert_eq!(files.lock().removed, [spool.name]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steered_job_spool_expires_with_the_receiving_turn() {
+    let dir = temporary();
+    let files = Arc::new(Mutex::new(Files::default()));
+    let (broker, mut received) =
+        recording_broker(dir.path(), Workspace::Writes, Arc::clone(&files)).await;
+    let models = InterruptibleModel::at_request(
+        [
+            script_call("awk 'BEGIN { printf \"%04095d\", 1 }' &"),
+            answer("started"),
+            answer("draft"),
+            answer("noticed"),
+        ],
+        3,
+    );
+    let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(&models)), dir.path());
+    let mut notices = runner.jobs.take_notices();
+    let journal = runner.journal.as_ref().unwrap();
+    journal.attach_spools(broker.leg_client().unwrap());
+    let mut route = persistent_route(model_config(), window());
+    route.spool_over_bytes = std::num::NonZeroUsize::new(1024).unwrap();
+    let run = |msg| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::new(RecordingDriver::default()),
+        )
+    };
+    run(message("start")).await;
+    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let spool = received.try_recv().unwrap();
+    let pending = tokio::spawn(run(message("new turn")));
+    models.wait_until_entered().await;
+    run(notice).await;
+    models.release();
+    pending.await.unwrap();
+    assert!(models.prompt(3).iter().any(|(role, text)| role == "user"
+        && text.contains(&format!(
+            "4,095 bytes, 1 lines; the whole output is in spool/{}",
+            spool.name
+        ))));
+    forget_first(journal, dir.path(), &route);
+    assert!(files.lock().removed.is_empty());
+    forget_first(journal, dir.path(), &route);
     assert_eq!(files.lock().removed, [spool.name]);
 }

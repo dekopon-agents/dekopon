@@ -29,11 +29,17 @@ pub(crate) const WAIT_JOBS_CAPABILITY: &str = "gateway-actions.wait-jobs";
 pub(crate) const CANCEL_JOB_CAPABILITY: &str = "gateway-actions.cancel-job";
 
 #[derive(Clone, Debug)]
+pub struct JobOutput {
+    pub text: String,
+    pub truncated: bool,
+    pub receipt: dekopon_core::spool::Receipt,
+}
+
+#[derive(Clone, Debug)]
 pub struct JobResult {
     pub outcome: JobOutcome,
     pub exit: ExitCode,
-    pub output: String,
-    pub truncated: bool,
+    pub output: JobOutput,
     pub assets: Vec<u64>,
     pub asset_errors: Vec<String>,
 }

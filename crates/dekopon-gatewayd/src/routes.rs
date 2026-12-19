@@ -53,6 +53,15 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
+    pub(crate) fn job_limits(&self) -> dekopon_process::Limits {
+        dekopon_process::Limits {
+            max_capability_calls: self.limits.max_capability_calls,
+            timeout: self.background_job_max_runtime,
+            spool_over_bytes: Some(self.spool_over_bytes),
+            ..dekopon_process::Limits::default()
+        }
+    }
+
     pub(crate) fn stores_memory(&self) -> bool {
         self.memory_knobs.is_some()
     }

@@ -7,12 +7,15 @@ use std::{
 use dekopon_agent::attachment::{ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
-use dekopon_core::AgentId;
+use dekopon_core::{
+    AgentId,
+    spool::{CopyStatus, Receipt},
+};
 use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
     Limits as ShellLimits, TreeContext,
 };
-use dekopon_shell::{Interpreter, JobControl, JobRefusal, JobResult, JobSeed};
+use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
@@ -23,8 +26,7 @@ use crate::{
     left_work::{LeftWork, WorkScope},
     routes::BoundRoute,
     transport::{
-        CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, bound_inbound,
-        floor_boundary,
+        CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, floor_boundary,
     },
     wake::Anchor,
 };
@@ -344,7 +346,6 @@ impl Jobs {
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
-                truncated: ended.truncated,
                 assets: assets.unwrap_or_default(),
                 asset_errors: Vec::new(),
             });
@@ -398,7 +399,7 @@ impl Jobs {
                 job.outcome = outcome.as_str(),
                 job.exit_code = result.exit.get(),
                 job.waited = waited,
-                job.output.bytes = result.output.len(),
+                job.output.bytes = result.output.receipt.bytes,
                 "gateway.job.finished"
             );
             let noticed = match outcome {
@@ -406,17 +407,16 @@ impl Jobs {
                 JobOutcome::Cancelled | JobOutcome::Killed => false,
             };
             if noticed {
-                let body = format!(
-                    "[gateway: job {id} finished, exit {}, after {}s]\n{text}\n{}",
+                let header = format!(
+                    "[gateway: job {id} finished, exit {}, after {}s]\n",
                     result.exit.get(),
                     after.as_secs(),
-                    result.output
                 );
-                let mut bounded = bound_inbound(&body);
-                if bounded.len() > MAX_INBOUND_TEXT_BYTES {
-                    bounded.truncate(floor_boundary(&bounded, MAX_INBOUND_TEXT_BYTES));
+                let body = notice_body(header, &text, &result);
+                let mut message = run.anchor.job_inbound(id, body, run.completed_trace);
+                if let MessageId::Job { receipt, .. } = &mut message.message_id {
+                    *receipt = Some(Box::new(result.output.receipt.clone()));
                 }
-                let message = run.anchor.job_inbound(id, bounded, run.completed_trace);
                 if let Err(error) = self.notices.try_send(message)
                     && let Some(notice) = Notice::of(&error.into_inner())
                 {
@@ -604,6 +604,28 @@ pub(crate) struct Admitted {
     pub(crate) thread: crate::threads::Ticket,
 }
 
+fn notice_body(mut body: String, source: &str, result: &JobResult) -> String {
+    body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
+    body.push('\n');
+    body.push_str(
+        &result.output.text[..floor_boundary(&result.output.text, MAX_INBOUND_TEXT_BYTES)],
+    );
+    if result.output.truncated || body.len() > MAX_INBOUND_TEXT_BYTES {
+        fit_notice(&mut body, &result.output.receipt);
+    }
+    body
+}
+
+pub(crate) fn fit_notice(body: &mut String, receipt: &Receipt) {
+    let mut marker = format!("\n{receipt}");
+    if marker.len() > MAX_INBOUND_TEXT_BYTES {
+        marker.truncate(floor_boundary(&marker, MAX_INBOUND_TEXT_BYTES - 4));
+        marker.push_str("...]");
+    }
+    body.truncate(floor_boundary(body, MAX_INBOUND_TEXT_BYTES - marker.len()));
+    body.push_str(&marker);
+}
+
 pub(crate) struct Notice {
     id: JobId,
     agent: AgentId,
@@ -613,7 +635,7 @@ pub(crate) struct Notice {
 impl Notice {
     pub(crate) fn of(message: &InboundMessage) -> Option<Self> {
         match &message.message_id {
-            MessageId::Job { id, agent } => Some(Self {
+            MessageId::Job { id, agent, .. } => Some(Self {
                 id: *id,
                 agent: agent.clone(),
                 owner: JobOwner::of(message),
@@ -662,8 +684,7 @@ enum Ending {
 
 struct Ended {
     exit: ExitCode,
-    output: String,
-    truncated: bool,
+    output: JobOutput,
     assets: Option<(Arc<AssetAccess>, Vec<u64>)>,
     ending: Ending,
 }
@@ -672,8 +693,17 @@ impl Ended {
     fn abandoned(message: &str) -> Self {
         Self {
             exit: ExitCode::FAILURE,
-            output: message.to_owned(),
-            truncated: false,
+            output: JobOutput {
+                text: message.to_owned(),
+                receipt: Receipt {
+                    bytes: message.len() as u64,
+                    lines: 1,
+                    copy: CopyStatus::NotKept {
+                        reason: "job abandoned".into(),
+                    },
+                },
+                truncated: false,
+            },
             assets: None,
             ending: Ending::Abandoned,
         }
@@ -956,17 +986,22 @@ impl JobContext {
         };
         let outcome =
             Interpreter::new(self.limits, tree.shell_threads().clone()).run_seed(seed, &leg, &tree);
+        let expired = tree.expired();
         Ended {
             exit: outcome.exit_code,
-            output: outcome.output,
-            truncated: outcome.truncated,
+            output: outcome.output.settle_job(|whole| match self.trigger() {
+                Trigger::Probe => dekopon_shell::Kept::Failed {
+                    reason: "watch probes are read-only".into(),
+                },
+                Trigger::Message | Trigger::Wake | Trigger::Job => {
+                    crate::spools::Live::default().keep(&leg, whole)
+                }
+            }),
             assets: attachments.and_then(|(assets, slot)| {
                 let ids = slot.take_job_assets();
                 (!ids.is_empty()).then(|| (Arc::new(assets.access().clone()), ids))
             }),
-            ending: Ending::Ran {
-                expired: tree.expired(),
-            },
+            ending: Ending::Ran { expired },
         }
     }
 }

@@ -4661,7 +4661,7 @@ impl JobControl for StubJobs {
             &Fixture::default(),
             &TreeContext::new(Limits::default(), CallBudget::new(4), shell_threads()),
         );
-        self.outputs.lock().push(outcome.output);
+        self.outputs.lock().push(outcome.output.render());
         Ok(id)
     }
 
@@ -4714,8 +4714,17 @@ impl JobControl for StubJobs {
         Ok(std::sync::Arc::new(dekopon_shell::JobResult {
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: ExitCode::SUCCESS,
-            output,
-            truncated: false,
+            output: dekopon_shell::JobOutput {
+                receipt: dekopon_core::spool::Receipt {
+                    bytes: output.len() as u64,
+                    lines: output.lines().count() as u64,
+                    copy: dekopon_core::spool::CopyStatus::NotKept {
+                        reason: "inline".into(),
+                    },
+                },
+                text: output,
+                truncated: false,
+            },
             assets: Vec::new(),
             asset_errors: Vec::new(),
         }))
@@ -4810,13 +4819,45 @@ fn a_large_job_result_stays_json_at_the_terminal_and_complete_in_a_pipe() {
     let outcome = shell.run(&format!("echo '{text}' & wait; jobs --result 1"), &invoker);
     let result: Value = serde_json::from_str(outcome.output.lines().nth(1).unwrap()).unwrap();
     assert_eq!(result["truncated"], true);
-    assert!(text.starts_with(result["output"].as_str().unwrap()));
+    let window = result["output"].as_str().unwrap();
+    assert!(window.starts_with('"') && window.ends_with('"'));
     assert_eq!(
         shell
             .run("jobs --result 1 | jq -r '.output | length'", &invoker)
             .output,
         "200"
     );
+}
+
+#[test]
+fn a_job_result_fits_escaped_unicode_and_keeps_its_metadata_at_tiny_thresholds() {
+    let invoker = WithJobs::default();
+    let text = "🌱\n\"".repeat(5000);
+    invoker.jobs.outputs.lock().push(text.clone());
+    for threshold in [1, 1024] {
+        let shell = Interpreter::new(
+            Limits {
+                spool_over_bytes: std::num::NonZeroUsize::new(threshold),
+                ..Limits::default()
+            },
+            shell_threads(),
+        );
+        let outcome = shell.run("jobs --result 1", &invoker);
+        assert!(outcome.whole.is_none());
+        let value: Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["bytes"], text.len());
+        assert_eq!(value["kept"]["nowhere"], "inline");
+        if threshold == 1 {
+            assert_eq!(value["output"], "");
+        } else {
+            assert!(outcome.output.len() < threshold);
+            assert!(value["output"].as_str().unwrap().contains("🌱"));
+            let piped = shell.run("jobs --result 1 | jq -r .output", &invoker);
+            assert_eq!(piped.exit_code, ExitCode::SUCCESS);
+            assert_eq!(piped.output, value["output"]);
+        }
+    }
 }
 
 #[test]
@@ -4879,7 +4920,10 @@ fn a_job_seed_that_does_not_fit_its_tree_fails_before_running() {
                 &TreeContext::new(limits, CallBudget::new(1), shell_threads()),
             );
             assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-            assert!(outcome.output.contains("1024 bytes"), "{outcome:?}");
+            assert!(
+                outcome.output.render().contains("1024 bytes"),
+                "{outcome:?}"
+            );
             Ok(JobId::new(1))
         }
         fn list(&self) -> Vec<JobSummary> {

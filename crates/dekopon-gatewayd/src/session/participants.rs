@@ -126,12 +126,7 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
             }
             _ => Arc::clone(&self.spool),
         };
-        match self.live.mint() {
-            Ok(id) => leg.keep_output(whole, id),
-            Err(error) => dekopon_shell::Kept::Failed {
-                reason: format!("could not mint spool id ({error})"),
-            },
-        }
+        self.live.keep(&leg, whole)
     }
 
     fn capability_calls_used(&self) -> u32 {
@@ -357,7 +352,6 @@ pub(super) struct Inputs {
     pub thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     pub attachments: Arc<ReplyAttachments>,
     pub jobs: Arc<crate::jobs::Jobs>,
-    pub shell: ShellLimits,
     pub calls: CallBudget,
     pub progress: Arc<dyn ProgressSink>,
     pub turn_calls: Option<TurnCalls>,
@@ -617,11 +611,7 @@ fn with_jobs(
                 message,
                 anchor,
                 inputs.broker.clone(),
-                ShellLimits {
-                    max_capability_calls: inputs.shell.max_capability_calls,
-                    timeout: inputs.route.background_job_max_runtime,
-                    ..ShellLimits::default()
-                },
+                inputs.route.job_limits(),
             )
             .with_assets(
                 Arc::clone(&inputs.assets),
@@ -752,7 +742,6 @@ mod tests {
                 "dev".to_owned(),
             )),
             jobs: Arc::new(crate::jobs::Jobs::new(1, crate::threads::Owner::new(1))),
-            shell: ShellLimits::default(),
             calls: CallBudget::new(4),
             progress: Arc::new(Quiet),
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),

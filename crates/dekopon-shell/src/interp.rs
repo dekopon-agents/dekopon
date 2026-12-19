@@ -258,8 +258,11 @@ impl Builtin {
                 if let Executed::Result(result) = &mut executed
                     && result.value.is_object()
                 {
-                    StageOut::new(evaluator, stdout_sink, OutputMode::Value)
-                        .fit_job_result(&mut result.value, &evaluator.output)?;
+                    StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
+                        &mut result.value,
+                        &mut evaluator.output,
+                        evaluator.limits.spool_over_bytes,
+                    )?;
                 }
                 return Ok(executed);
             }
@@ -704,7 +707,7 @@ pub(crate) fn run_with_tree(
         }
     };
 
-    let evaluator = Evaluator {
+    let mut evaluator = Evaluator {
         invoker,
         budget: Budget::start_tree(limits, tree.clone()),
         nesting: nesting::Nesting::root(),
@@ -745,9 +748,20 @@ pub(crate) fn run_with_tree(
         jobs: ScriptJobs::default(),
         tail: TailHold::Off,
     };
-    conclude(evaluator, calls_before, |evaluator| {
+    let exit_code = conclude(&mut evaluator, |evaluator| {
         evaluator.execute_program(&program)
-    })
+    });
+    ScriptOutcome {
+        output: evaluator.output.render(),
+        whole: evaluator.output.take_whole(),
+        exit_code,
+        truncated: evaluator.output.is_truncated(),
+        capability_calls: evaluator
+            .budget
+            .capability_calls()
+            .saturating_sub(calls_before),
+        steps: evaluator.budget.steps(),
+    }
 }
 
 pub(crate) fn run_seed(
@@ -755,8 +769,7 @@ pub(crate) fn run_seed(
     invoker: &dyn CapabilityInvoker,
     limits: Limits,
     tree: &TreeContext,
-) -> ScriptOutcome {
-    let calls_before = tree.calls().used();
+) -> crate::SeedOutcome {
     let JobSeed {
         statement, scope, ..
     } = seed;
@@ -765,7 +778,11 @@ pub(crate) fn run_seed(
         budget: Budget::start_tree(limits, tree.clone()),
         nesting: nesting::Nesting::root(),
         limits,
-        output: OutputBuffer::new(&limits),
+        output: OutputBuffer::new(&limits).spooling(
+            limits
+                .spool_over_bytes
+                .or(std::num::NonZeroUsize::new(limits.max_output_bytes)),
+        ),
         globals: scope.globals,
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
@@ -796,21 +813,24 @@ pub(crate) fn run_seed(
         tail: TailHold::Off,
     };
     let charged = evaluator.adopt();
-    conclude(evaluator, calls_before, |evaluator| {
+    let exit_code = conclude(&mut evaluator, |evaluator| {
         charged.map_err(FatalError::Limit)?;
         evaluator.execute_statement(&statement)
-    })
+    });
+    crate::SeedOutcome {
+        exit_code,
+        output: evaluator.output,
+    }
 }
 
 fn conclude(
-    mut evaluator: Evaluator<'_>,
-    calls_before: u32,
+    evaluator: &mut Evaluator<'_>,
     body: impl FnOnce(&mut Evaluator<'_>) -> Result<Flow, FatalError>,
-) -> ScriptOutcome {
+) -> ExitCode {
     let script = telemetry::script_span();
     let exit_code = {
         let _entered = script.enter();
-        match body(&mut evaluator) {
+        match body(evaluator) {
             Ok(Flow::Exit(code)) | Ok(Flow::Return(code)) => {
                 script.record("outcome", telemetry::outcome_label(code));
                 code
@@ -828,17 +848,7 @@ fn conclude(
     evaluator.counters.record_on(&script);
 
     evaluator.output.finish();
-    ScriptOutcome {
-        output: evaluator.output.render(),
-        whole: evaluator.output.take_whole(),
-        exit_code,
-        truncated: evaluator.output.is_truncated(),
-        capability_calls: evaluator
-            .budget
-            .capability_calls()
-            .saturating_sub(calls_before),
-        steps: evaluator.budget.steps(),
-    }
+    exit_code
 }
 
 enum IndexKeys {

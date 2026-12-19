@@ -14,15 +14,47 @@ use crate::journal::Journal;
 static LIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
-pub(crate) struct Live(Mutex<Vec<String>>);
+pub(crate) struct Live(Mutex<Pending>);
+
+#[derive(Default)]
+struct Pending {
+    ids: Vec<String>,
+    jobs: Vec<dekopon_core::spool::Receipt>,
+}
 
 impl Live {
+    pub(crate) fn keep(
+        &self,
+        leg: &dekopon_agent::BrokerLeg,
+        whole: &dekopon_shell::WholeOutput,
+    ) -> dekopon_shell::Kept {
+        match self.mint() {
+            Ok(id) => leg.keep_output(whole, id),
+            Err(error) => dekopon_shell::Kept::Failed {
+                reason: format!("could not mint spool id ({error})"),
+            },
+        }
+    }
+
+    pub(crate) fn notice(&self, receipt: &dekopon_core::spool::Receipt) {
+        if let Some((id, _)) = receipt.spool() {
+            LIVE.lock().insert(id.to_owned());
+            let mut pending = self.0.lock();
+            pending.ids.push(id.to_owned());
+            pending.jobs.push(receipt.clone());
+        }
+    }
+
+    pub(crate) fn take_jobs(&self) -> Vec<dekopon_core::spool::Receipt> {
+        std::mem::take(&mut self.0.lock().jobs)
+    }
+
     pub(crate) fn mint(&self) -> Result<String, getrandom::Error> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
         let id = format!("{:032x}", u128::from_be_bytes(bytes));
         LIVE.lock().insert(id.clone());
-        self.0.lock().push(id.clone());
+        self.0.lock().ids.push(id.clone());
         Ok(id)
     }
 }
@@ -30,7 +62,7 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         let mut live = LIVE.lock();
-        for id in self.0.get_mut() {
+        for id in &self.0.get_mut().ids {
             live.remove(id);
         }
     }

@@ -83,7 +83,7 @@ mod ast;
 mod builtins;
 mod interp;
 mod job;
-pub use job::{JobControl, JobRefusal, JobResult, JobSeed, START_JOB_CAPABILITY};
+pub use job::{JobControl, JobOutput, JobRefusal, JobResult, JobSeed, START_JOB_CAPABILITY};
 mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
@@ -518,6 +518,12 @@ impl From<&CapabilityCallResult> for ExitCode {
 }
 
 #[derive(Debug)]
+pub struct SeedOutcome {
+    pub exit_code: ExitCode,
+    pub output: limits::OutputBuffer,
+}
+
+#[derive(Debug)]
 pub struct ScriptOutcome {
     pub output: String,
     pub exit_code: ExitCode,
@@ -621,7 +627,7 @@ impl Interpreter {
         seed: JobSeed,
         invoker: &dyn CapabilityInvoker,
         tree: &TreeContext,
-    ) -> ScriptOutcome {
+    ) -> SeedOutcome {
         interp::run_seed(seed, invoker, self.limits, tree)
     }
 

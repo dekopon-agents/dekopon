@@ -1260,11 +1260,7 @@ fn spawn_tick(
             tick.anchor().clone(),
             broker.clone(),
             runtime.clone(),
-            dekopon_process::Limits {
-                max_capability_calls: route.limits.max_capability_calls,
-                timeout: route.background_job_max_runtime,
-                ..dekopon_process::Limits::default()
-            },
+            route.job_limits(),
             std::time::Instant::now(),
         )
         .with_calls(live.map(|live| {

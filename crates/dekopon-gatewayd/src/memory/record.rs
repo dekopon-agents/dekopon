@@ -40,6 +40,7 @@ impl GrantDigest {
 }
 
 pub(crate) struct TurnRecord {
+    pub job_receipts: Vec<dekopon_core::spool::Receipt>,
     pub id: RecordId,
     pub turn: TurnId,
     pub at_ms: u64,
