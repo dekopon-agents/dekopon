@@ -125,14 +125,14 @@ builtins! {
     False => "false", "";
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
-    Cat => "cat", "";
+    Cat => "cat", misc::CAT_HELP;
     Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N reads a finished job as JSON: id, outcome, exit, output, truncated, assets and any asset_errors. Use assets for this turn’s references. Pipe to jq to select from large results.";
     Wait => "wait", "Wait for this script's remaining jobs or named ids. Save $! after each start, then read each with jobs --result N.";
     Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
-    Tail => "tail", "-n N --lines N -N -n +N";
-    Grep => "grep", "-v -i -c -n -E -q -A N -B N -C N";
+    Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
+    Grep => "grep", "-v -i -c -n -E -F -o -q -m N -A N -B N -C N";
     Sed => "sed", "-n -e -E";
     Cut => "cut", "-d -f -c";
     Uniq => "uniq", "-c -d -u";
@@ -161,7 +161,8 @@ impl Builtin {
             | Self::Cut
             | Self::Uniq
             | Self::Wc
-            | Self::Sort => Some(
+            | Self::Sort
+            | Self::Jq => Some(
                 "An input operand names a buffer from `> NAME` in this script, else a workspace \
                  path, read through `fs cat PATH` under `fs.read`.",
             ),
@@ -177,7 +178,6 @@ impl Builtin {
             | Self::Wait
             | Self::Kill
             | Self::Cap
-            | Self::Jq
             | Self::Base64
             | Self::Xargs => None,
         }
@@ -548,12 +548,12 @@ mod tests {
 
         assert_eq!(
             run("grep --help").output,
-            "grep: -v -i -c -n -E -q -A N -B N -C N\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+            "grep: -v -i -c -n -E -F -o -q -m N -A N -B N -C N\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(
             run("cat --help").output,
-            "cat: no flags\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+            "cat: -n --number\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
         );
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn every_command_that_reads_an_operand_says_a_workspace_path_will_do() {
         for name in [
-            "awk", "cat", "cut", "grep", "head", "sed", "sort", "tail", "uniq", "wc",
+            "awk", "cat", "cut", "grep", "head", "jq", "sed", "sort", "tail", "uniq", "wc",
         ] {
             let outcome = Interpreter::new(Limits::default(), crate::test_threads())
                 .run(&format!("{name} --help"), &NoCapabilities);
@@ -585,11 +585,11 @@ mod tests {
     #[test]
     fn unsupported_flag_names_the_accepted_subset() {
         let result = Interpreter::new(Limits::default(), crate::test_threads())
-            .run("grep -o a <<EOF\na\nEOF", &NoCapabilities);
+            .run("grep -w a <<EOF\na\nEOF", &NoCapabilities);
         assert_eq!(result.exit_code, ExitCode::SYNTAX);
         assert!(
             result.output.contains(
-                "grep: option not yet supported: -o (supported: -v -i -c -n -E -q -A N -B N -C N)"
+                "grep: option not yet supported: -w (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
             ),
             "{result:?}"
         );

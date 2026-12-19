@@ -11,9 +11,18 @@ pub(crate) enum GrepMode {
     Quiet,
 }
 
+#[derive(Clone, Copy)]
+enum Matcher {
+    Basic,
+    Extended,
+    Fixed,
+}
+
 pub(crate) struct GrepConfig {
     invert: bool,
     number: bool,
+    pub(crate) only_matching: bool,
+    pub(crate) max_count: usize,
     pub(crate) mode: GrepMode,
     pub(crate) before: usize,
     pub(crate) after: usize,
@@ -29,6 +38,8 @@ impl GrepConfig {
             ("count", 'c', "count"),
             ("number", 'n', "line-number"),
             ("extended", 'E', "extended-regexp"),
+            ("fixed", 'F', "fixed-strings"),
+            ("only", 'o', "only-matching"),
             ("quiet", 'q', "quiet"),
         ] {
             grammar = grammar.arg(
@@ -42,6 +53,7 @@ impl GrepConfig {
             ("after", 'A', "after-context"),
             ("before", 'B', "before-context"),
             ("context", 'C', "context"),
+            ("max", 'm', "max-count"),
         ] {
             grammar = grammar.arg(Arg::new(id).short(short).long(long).num_args(1));
         }
@@ -61,6 +73,14 @@ impl GrepConfig {
                 .get_one::<String>(id)
                 .map(|n| parse_count("grep", n))
                 .transpose()
+        };
+        let matcher = match (matches.get_flag("extended"), matches.get_flag("fixed")) {
+            (true, true) => {
+                return Err(CommandFailure::usage("grep: -E and -F cannot be combined"));
+            }
+            (true, false) => Matcher::Extended,
+            (false, true) => Matcher::Fixed,
+            (false, false) => Matcher::Basic,
         };
         let context = count("context")?.unwrap_or(0);
         let common = matches.index_of("context");
@@ -82,11 +102,9 @@ impl GrepConfig {
                 after: side("after")?,
                 invert: matches.get_flag("invert"),
                 number: matches.get_flag("number"),
-                patterns: compile_patterns(
-                    pattern,
-                    matches.get_flag("ignore"),
-                    matches.get_flag("extended"),
-                )?,
+                only_matching: matches.get_flag("only"),
+                max_count: count("max")?.unwrap_or(usize::MAX),
+                patterns: compile_patterns(pattern, matches.get_flag("ignore"), matcher)?,
             },
             matches.get_one::<String>("input").cloned(),
         ))
@@ -108,19 +126,31 @@ impl GrepConfig {
     pub(crate) fn number(&self) -> bool {
         self.number
     }
+
+    pub(crate) fn next_match(&self, line: &str, from: usize) -> Option<std::ops::Range<usize>> {
+        self.patterns
+            .iter()
+            .filter_map(|pattern| pattern.first_match(line, from))
+            .min_by_key(|range| (range.start, std::cmp::Reverse(range.end)))
+    }
 }
 
 fn compile_patterns(
     pattern: &str,
     ignore_case: bool,
-    extended: bool,
+    matcher: Matcher,
 ) -> Result<Vec<Pattern>, CommandFailure> {
-    if extended {
-        check_extended_length("grep", pattern)?;
+    match matcher {
+        Matcher::Extended => check_extended_length("grep", pattern)?,
+        Matcher::Basic | Matcher::Fixed => {}
     }
     pattern
         .split('\n')
-        .map(|line| Pattern::compile("grep", line, ignore_case, extended))
+        .map(|line| match matcher {
+            Matcher::Basic => Pattern::compile("grep", line, ignore_case, false),
+            Matcher::Extended => Pattern::compile("grep", line, ignore_case, true),
+            Matcher::Fixed => Ok(Pattern::fixed(line, ignore_case)),
+        })
         .collect()
 }
 
@@ -213,9 +243,9 @@ mod tests {
 
     #[test]
     fn unsupported_flags_are_rejected_by_name() {
-        let failure = run_test(Builtin::Grep, &["-o", "a"], json!("a"))
-            .expect_err("only-matching is not implemented");
-        assert!(format!("{failure:?}").contains("-o"), "{failure:?}");
+        let failure = run_test(Builtin::Grep, &["-w", "a"], json!("a"))
+            .expect_err("word matching is not implemented");
+        assert!(format!("{failure:?}").contains("-w"), "{failure:?}");
     }
 
     #[test]
