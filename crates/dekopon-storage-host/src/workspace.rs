@@ -1491,6 +1491,20 @@ impl StagedFile {
 }
 
 #[derive(Debug)]
+pub struct FileWrite {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CommitFilesError {
+    #[error("the files exceed this invocation's storage limits")]
+    Limit(#[source] StorageHostError),
+    #[error(transparent)]
+    Entry(#[from] WorkspaceError),
+}
+
+#[derive(Debug)]
 pub struct WorkspaceSession {
     pool: Arc<Pool>,
     access: StorageAccess,
@@ -1584,6 +1598,24 @@ impl WorkspaceSession {
 
     pub fn commit(&mut self, staged: StagedFile) {
         self.committed.push(staged.staging);
+    }
+
+    pub fn commit_files(&mut self, files: &[FileWrite]) -> Result<(), CommitFilesError> {
+        self.writable(files.first().map_or("", |file| file.path.as_str()))?;
+        let bytes = files
+            .iter()
+            .fold(0_usize, |sum, file| sum.saturating_add(file.bytes.len()));
+        self.charge_write(bytes).map_err(CommitFilesError::Limit)?;
+        let staged = files
+            .iter()
+            .map(|file| {
+                let mut staged = self.pool.stage(&file.path, StageFrom::Empty)?;
+                staged.write_at(0, &file.bytes)?;
+                Ok(staged.staging)
+            })
+            .collect::<Result<Vec<_>, WorkspaceError>>()?;
+        self.committed.extend(staged);
+        Ok(())
     }
 
     #[must_use]

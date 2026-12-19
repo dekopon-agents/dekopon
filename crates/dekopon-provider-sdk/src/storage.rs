@@ -315,8 +315,8 @@ pub mod workspace {
     use wit as host;
 
     pub use wit::{
-        DirEntry, EntryKind, EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
-        StageFrom, StorageError,
+        DirEntry, EntryKind, EntryStat, Failure, FileWrite, Listing, PoolUsage, QuotaLimit,
+        QuotaRefusal, StageFrom, StorageError,
     };
 
     pub struct File(host::File);
@@ -358,6 +358,9 @@ pub mod workspace {
     }
     pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
         host::stage(path, start).map(StagedFile)
+    }
+    pub(crate) fn commit_files(files: &[FileWrite]) -> Result<(), StorageError> {
+        host::commit_files(files)
     }
     pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
         host::stat(path)

@@ -3084,6 +3084,7 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
 }
 
 fn published(root: &Path) -> Vec<std::path::PathBuf> {
+    use workspace_component::{PATH, SECOND_PATH};
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -3091,11 +3092,15 @@ fn published(root: &Path) -> Vec<std::path::PathBuf> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.file_name() == Some(workspace_component::PATH.as_ref()) {
+            } else if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(PATH | SECOND_PATH)
+            ) {
                 found.push(path);
             }
         }
     }
+    found.sort();
     found
 }
 
@@ -3176,11 +3181,18 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+    use workspace_component::Writes;
+    dekopon_broker_host::enable_test_component_memoization();
+    for (writes, files) in [(Writes::Staged, 1), (Writes::Batch, 2)] {
+        check_pipeline_commit(writes, files).await;
+    }
+}
+
+async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
     use dekopon_capability::{
         StorageAccess, StorageConstraints, StorageInterface, StorageIsolation, StorageScope,
     };
     use workspace_component::{CAPABILITY, PROVIDER};
-    dekopon_broker_host::enable_test_component_memoization();
     let uid = current_uid();
     let directory = private_directory();
     let socket = directory.path().join("workspace.sock");
@@ -3188,7 +3200,7 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
     let component = directory.path().join("ws-probe.wasm");
     fs::write(
         &component,
-        wat::parse_str(workspace_component::wat()).unwrap(),
+        wat::parse_str(workspace_component::wat(writes)).unwrap(),
     )
     .unwrap();
     let root = directory.path().canonicalize().unwrap().join("storage");
@@ -3291,11 +3303,13 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
     seed_workspace_write(&client, &claim).await;
     let paths = published(&root);
-    let [path] = paths.as_slice() else {
-        panic!("expected one seeded workspace file, found {paths:?}");
+    assert_eq!(paths.len(), files);
+    let assert_contents = |expected: &[u8]| {
+        for path in &paths {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
     };
-    let old = fs::read(path).unwrap();
-    assert_eq!(old, br#"{"text":"old"}"#);
+    assert_contents(br#"{"text":"old"}"#);
     let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
     let run = |script: &'static str| {
         let leg = Arc::clone(&leg);
@@ -3313,14 +3327,14 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
         failed.output,
         format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
     );
-    assert_eq!(fs::read(path).unwrap(), old);
+    assert_contents(br#"{"text":"old"}"#);
 
     let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
         .await
         .unwrap();
     assert_eq!(succeeded.output, "0 0");
     assert_eq!(published(&root), paths);
-    assert_eq!(fs::read(path).unwrap(), br#"{"text":"new"}"#);
+    assert_contents(br#"{"text":"new"}"#);
 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

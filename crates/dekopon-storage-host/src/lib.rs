@@ -78,8 +78,9 @@ pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsola
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 pub use workspace::{
-    Carried, DirEntry, EntryKind, EntryStat, Failure, Listing, MAX_LIST_ENTRIES, Pool, Spooled,
-    StageFrom, StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
+    Carried, CommitFilesError, DirEntry, EntryKind, EntryStat, Failure, FileWrite, Listing,
+    MAX_LIST_ENTRIES, Pool, Spooled, StageFrom, StagedFile, WorkspaceError, WorkspaceFile,
+    WorkspaceSession,
 };
 
 use key::{

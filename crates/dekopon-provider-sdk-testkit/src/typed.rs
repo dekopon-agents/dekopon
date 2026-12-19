@@ -1080,15 +1080,16 @@ impl<P: Provider> Native<P> {
             panic!("{}", HarnessError::Fixture("expected child not run"));
         }
         let session = finished.lock().take();
-        if let Some(session) = session {
+        let workspace_calls = session.map(|session| {
             session
                 .finish(status == 0)
-                .unwrap_or_else(|error| panic!("{}", HarnessError::Host(error)));
-        }
+                .unwrap_or_else(|error| panic!("{}", HarnessError::Host(error)))
+        });
         NativeOutput {
             status,
             stdout: std::mem::take(&mut *stdout.0.lock()),
             stderr,
+            workspace_calls,
         }
     }
 }
@@ -1098,6 +1099,7 @@ pub struct NativeOutput {
     pub status: u8,
     pub stdout: Vec<u8>,
     pub stderr: String,
+    pub workspace_calls: Option<u64>,
 }
 
 #[derive(Clone, Default)]

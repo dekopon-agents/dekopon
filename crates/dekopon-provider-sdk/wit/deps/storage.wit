@@ -1,4 +1,4 @@
-package dekopon:storage@0.1.2;
+package dekopon:storage@0.1.3;
 
 interface jsonl {
     enum storage-error {
@@ -188,6 +188,11 @@ interface workspace {
         current,
     }
 
+    record file-write {
+        path: string,
+        bytes: list<u8>,
+    }
+
     record pool-usage {
         used-bytes: u64,
         max-bytes: u64,
@@ -236,6 +241,10 @@ interface workspace {
     open: func(path: string) -> result<file, storage-error>;
     /// The parent directory must exist.
     stage: func(path: string, start: stage-from) -> result<staged-file, storage-error>;
+    /// Each entry is `stage(path, empty)`, one write of `bytes`, then `commit`, in one host call.
+    /// The whole list is staged or none of it is, and the error names the path that failed.
+    /// Like `commit`, the files publish when the invocation finishes successfully and not otherwise.
+    commit-files: func(files: list<file-write>) -> result<_, storage-error>;
     /// `none` when nothing is at the path.
     stat: func(path: string) -> result<option<entry-stat>, storage-error>;
     /// At most `max-entries`, capped by the host, after `cursor`.

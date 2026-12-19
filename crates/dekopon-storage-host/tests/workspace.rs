@@ -22,10 +22,11 @@ use dekopon_capability::{
     StorageScope,
 };
 use dekopon_storage_host::{
-    Carried, EntryKind, Failure, FsConfig, GrantContinuity, MAX_LIST_ENTRIES, OverrideMatch, Pool,
-    PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QuotaLimit, QuotaRefusal,
-    RetentionPolicies, Spooled, StageFrom, StorageConfigError, StorageGrantRequest, StorageHost,
-    StorageHostError, StorageLimits, WorkspaceError, WorkspaceSession,
+    Carried, CommitFilesError, EntryKind, Failure, FileWrite, FsConfig, GrantContinuity,
+    MAX_LIST_ENTRIES, OverrideMatch, Pool, PoolCarry, PoolIsolation, PoolLimits, PoolOverride,
+    QuotaLimit, QuotaRefusal, RetentionPolicies, Spooled, StageFrom, StorageConfigError,
+    StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
+    WorkspaceSession,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -907,6 +908,192 @@ fn staging_onto_a_directory_is_refused_at_stage() {
     }
     assert_eq!(held(&pool), (0, 1));
     assert_eq!(stage_files(&fixture), 0);
+}
+
+fn writes(files: &[(&str, &[u8])]) -> Vec<FileWrite> {
+    files
+        .iter()
+        .map(|(path, bytes)| FileWrite {
+            path: (*path).to_owned(),
+            bytes: bytes.to_vec(),
+        })
+        .collect()
+}
+
+fn entry_error(error: CommitFilesError) -> WorkspaceError {
+    match error {
+        CommitFilesError::Entry(error) => error,
+        CommitFilesError::Limit(error) => panic!("expected an entry error, got {error:?}"),
+    }
+}
+
+#[test]
+fn five_hundred_files_in_one_commit_files_are_one_host_call_and_publish_on_success() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    let files = (0..500)
+        .map(|index| FileWrite {
+            path: format!("f{index:03}"),
+            bytes: format!("file {index}").into_bytes(),
+        })
+        .collect::<Vec<_>>();
+
+    let mut invocation = session(&host, AT);
+    invocation.commit_files(&files).unwrap();
+    assert!(pool.stat("f000").unwrap().is_none());
+    assert_eq!(stage_files(&fixture), 500);
+    let evidence = invocation.finish(true).unwrap();
+    assert_eq!(evidence.operations, 1);
+    for file in &files {
+        assert_eq!(read_all(&pool, &file.path).unwrap(), file.bytes);
+    }
+    assert_eq!(pool.usage().files, 500);
+    assert_eq!(stage_files(&fixture), 0);
+}
+
+#[test]
+fn an_empty_commit_files_is_one_call_that_commits_nothing() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut invocation = session(&host, AT);
+    invocation.commit_files(&[]).unwrap();
+    assert!(!invocation.has_commits());
+    let evidence = invocation.finish(true).unwrap();
+    assert_eq!((evidence.operations, evidence.syncs), (1, 0));
+}
+
+#[test]
+fn files_from_commit_files_publish_nothing_when_the_invocation_fails() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    put(&pool, "a", b"old a").unwrap();
+    let baseline = held(&pool);
+
+    let mut invocation = session(&host, AT);
+    invocation
+        .commit_files(&writes(&[("a", b"new a"), ("b", b"new b")]))
+        .unwrap();
+    let evidence = invocation.finish(false).unwrap();
+    assert_eq!(evidence.syncs, 0);
+    assert_eq!(read_all(&pool, "a").unwrap(), b"old a");
+    assert!(pool.stat("b").unwrap().is_none());
+    assert_eq!(held(&pool), baseline);
+    assert_eq!(stage_files(&fixture), 0);
+}
+
+#[test]
+fn a_failing_entry_stages_nothing_from_its_list_and_names_its_path() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(64 * MIB, 4 * MIB, 8, 50));
+    let pool = pool_of(&host);
+    pool.create_directory("d").unwrap();
+    let over = Failure::QuotaExceeded(QuotaRefusal {
+        limit: QuotaLimit::FileBytes,
+        used: 0,
+        cap: 8,
+        requested: 10,
+    });
+    let cases: [(&str, &[u8], &str, Failure); 4] = [
+        ("d/../x", b"x", "d/../x", Failure::InvalidPath),
+        ("missing/x", b"x", "/missing/x", Failure::NotFound),
+        ("d", b"x", "/d", Failure::IsADirectory),
+        ("big", b"over eight", "/big", over),
+    ];
+    for (path, bytes, named, failure) in cases {
+        let mut invocation = session(&host, AT);
+        commit(&mut invocation, "prior", b"kept");
+        let baseline = held(&pool);
+        let error = entry_error(
+            invocation
+                .commit_files(&writes(&[("a", b"a"), (path, bytes), ("c", b"c")]))
+                .unwrap_err(),
+        );
+        assert_eq!(error, WorkspaceError::at(named, failure));
+        assert_eq!(stage_files(&fixture), 1);
+        assert_eq!(held(&pool), baseline);
+        invocation.finish(true).unwrap();
+        assert_eq!(read_all(&pool, "prior").unwrap(), b"kept");
+        assert!(pool.stat("a").unwrap().is_none());
+        assert!(pool.stat("c").unwrap().is_none());
+        assert_eq!(stage_files(&fixture), 0);
+    }
+}
+
+#[test]
+fn a_list_over_the_write_limits_is_refused_before_anything_is_staged() {
+    let fixture = Fixture::new();
+    let host = StorageHost::open(
+        &fixture.root,
+        StorageLimits {
+            max_write_bytes_per_call: 8,
+            max_write_bytes_per_invocation: 12,
+            ..limits(FsConfig::default())
+        },
+    )
+    .unwrap();
+
+    let mut invocation = session(&host, AT);
+    assert!(matches!(
+        invocation.commit_files(&writes(&[("a", b"12345"), ("b", b"6789")])),
+        Err(CommitFilesError::Limit(StorageHostError::QuotaExceeded))
+    ));
+    assert_eq!(stage_files(&fixture), 0);
+    invocation
+        .commit_files(&writes(&[("a", b"1234"), ("b", b"5678")]))
+        .unwrap();
+    assert!(matches!(
+        invocation.commit_files(&writes(&[("c", b"12345")])),
+        Err(CommitFilesError::Limit(StorageHostError::QuotaExceeded))
+    ));
+    assert_eq!(stage_files(&fixture), 2);
+    assert_eq!(invocation.finish(false).unwrap().write_bytes, 8);
+    assert_eq!(stage_files(&fixture), 0);
+}
+
+#[test]
+fn commit_and_commit_files_publish_together_and_the_later_write_of_a_path_wins() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+
+    let mut invocation = session(&host, AT);
+    commit(&mut invocation, "a", b"first a");
+    invocation
+        .commit_files(&writes(&[("a", b"second a"), ("b", b"one"), ("b", b"two")]))
+        .unwrap();
+    commit(&mut invocation, "c", b"c");
+    assert!(pool.stat("a").unwrap().is_none());
+    invocation.finish(true).unwrap();
+    assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
+    assert_eq!(read_all(&pool, "b").unwrap(), b"two");
+    assert_eq!(read_all(&pool, "c").unwrap(), b"c");
+    assert_eq!(held(&pool), (8 + 3 + 1, 3));
+    assert_eq!(stage_files(&fixture), 0);
+
+    let mut invocation = session(&host, AT);
+    commit(&mut invocation, "a", b"lost");
+    invocation.commit_files(&writes(&[("b", b"lost")])).unwrap();
+    invocation.finish(false).unwrap();
+    assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
+    assert_eq!(read_all(&pool, "b").unwrap(), b"two");
+}
+
+#[test]
+fn a_read_only_session_refuses_commit_files_without_charging_a_call() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut reader = session(
+        &host,
+        At {
+            access: StorageAccess::ReadOnly,
+            ..AT
+        },
+    );
+    let error = entry_error(reader.commit_files(&writes(&[("a", b"a")])).unwrap_err());
+    assert_eq!(error, WorkspaceError::at("a", Failure::PermissionDenied));
+    assert_eq!(reader.finish(true).unwrap().operations, 0);
 }
 
 const MOVED_TO: &str = "c0moved";
