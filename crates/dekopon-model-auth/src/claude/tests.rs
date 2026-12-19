@@ -675,26 +675,49 @@ async fn refresh_respects_a_shorter_lived_login() {
     assert_eq!(saved.refresh.expose(), NEW_REFRESH);
 }
 
-#[tokio::test]
-async fn a_failed_save_keeps_the_unsaved_rotation_until_the_store_changes() {
-    let temp = TempDir::new().unwrap();
-    let path = temp.path().join("claude.json");
+async fn failed_save(path: &Path) -> (Arc<CredentialFile>, MockServer) {
     let (response, accepted, release) = MockResponse::json(answer()).held_before_headers();
     let server = MockServer::start(vec![response, MockResponse::json(answer())]);
-    let holder = opened(&path, &server, 240);
-    let spent = load(&path);
+    let holder = opened(path, &server, 240);
+    let spent = load(path);
     let refresh = tokio::spawn({
         let holder = Arc::clone(&holder);
         async move { holder.current(&refresh_client()).await }
     });
     accepted.await.unwrap();
-    fs::remove_file(&path).unwrap();
-    fs::create_dir(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
     release.send(()).unwrap();
     let unsaved = refresh.await.unwrap().unwrap();
     assert_eq!(unsaved.refresh, Some(RefreshOutcome::RotatedUnsaved));
-    fs::remove_dir(&path).unwrap();
-    credential::publish::<Claude>(&path, &spent).unwrap();
+    fs::remove_dir(path).unwrap();
+    credential::publish::<Claude>(path, &spent).unwrap();
+    (holder, server)
+}
+
+#[tokio::test]
+async fn a_rotation_found_in_the_store_after_a_failed_save_is_a_new_login() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (holder, server) = failed_save(&path).await;
+    let rotation = holder.snapshot().unwrap();
+    credential::publish::<Claude>(&path, &rotation).unwrap();
+
+    let resolved = holder
+        .force_refresh(&refresh_client(), &rotation.access)
+        .await
+        .unwrap();
+    assert_eq!(resolved.refresh, Some(RefreshOutcome::Adopted));
+    assert_eq!(resolved.access, rotation.access);
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_the_unsaved_rotation_until_the_store_changes() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (holder, server) = failed_save(&path).await;
+    let unsaved = holder.snapshot().unwrap();
 
     let saved = holder
         .force_refresh(&refresh_client(), &unsaved.access)

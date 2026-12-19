@@ -2024,6 +2024,11 @@ mod tests {
         for stale_disk in [false, true] {
             let directory = TempDir::new().unwrap();
             write_credential(&directory, "initial", u64::MAX - 1);
+            let read_login = || {
+                let bytes = std::fs::read(directory.path().join("auth.json")).unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            };
+            let initial = read_login();
             let token = format!("header.{}.signature", URL_SAFE_NO_PAD.encode(
             br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account"}}"#
         ));
@@ -2088,8 +2093,12 @@ mod tests {
             for request in &requests[..2] {
                 assert!(request.contains("Bearer synthetic-access-initial"));
             }
-            for request in &requests[2..] {
-                assert!(request.contains(&format!("Bearer {token}")));
+            assert!(requests[2].contains(&format!("Bearer {token}")));
+            if stale_disk {
+                assert!(requests[3].contains("Bearer synthetic-access-initial"));
+                assert_eq!(read_login(), initial);
+            } else {
+                assert!(requests[3].contains(&format!("Bearer {token}")));
             }
             assert_eq!(oauth.requests().len(), 1);
             assert!(oauth.requests()[0].contains("synthetic-refresh-initial"));

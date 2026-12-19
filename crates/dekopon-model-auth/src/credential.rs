@@ -482,14 +482,19 @@ impl<S: Subscription> CredentialFile<S> {
                 *login = Login::SignedOut;
                 return Err(self.signed_out().into());
             }
-            (Login::Unsaved { stored, .. }, Some(read)) if *stored == read => false,
-            (
-                Login::Document(_) | Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut,
-                Some(read),
-            ) => {
-                let changed = login.current() != Some(&read);
+            (Login::Document(document), Some(read)) => {
+                let changed = *document != read;
                 *login = Login::Stored(read);
                 changed
+            }
+            (Login::Stored(stored) | Login::Unsaved { stored, .. }, Some(read))
+                if *stored == read =>
+            {
+                false
+            }
+            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, Some(read)) => {
+                *login = Login::Stored(read);
+                true
             }
         };
         let current = login.current().ok_or_else(|| self.signed_out())?;
