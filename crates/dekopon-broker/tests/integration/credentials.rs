@@ -77,6 +77,8 @@ struct Setup {
     secret_policy: String,
     bindings: Vec<SecretUseBinding>,
     runners: BTreeMap<SecretDrn, SecretDrn>,
+    profile: Option<SecretDrn>,
+    subscriptions: BTreeSet<SecretDrn>,
 }
 
 impl Setup {
@@ -86,7 +88,14 @@ impl Setup {
             secret_policy: String::new(),
             bindings: vec![secret_binding("app-a", APP_A, authority, PATH)],
             runners: BTreeMap::new(),
+            profile: None,
+            subscriptions: BTreeSet::new(),
         }
+    }
+
+    fn with_fetch_profile(mut self, profile: &str) -> Self {
+        self.profile = Some(drn(profile));
+        self
     }
 
     fn with_policy(mut self, policy: &str) -> Self {
@@ -126,10 +135,17 @@ impl Setup {
             .as_mut()
             .expect("HTTP constraints")
             .allowed_methods = vec!["GET".to_owned(), "DELETE".to_owned()];
+        let fetch = ConstraintSet {
+            egress_profile: self
+                .profile
+                .clone()
+                .map(|drn| dekopon_broker::EgressProfile { drn }),
+            ..set("http-probe", loopback_constraints(authority))
+        };
         self.over(
             registry,
             [
-                (FETCH, set("http-probe", loopback_constraints(authority))),
+                (FETCH, fetch),
                 (
                     PURGE,
                     set_with_metadata(
@@ -185,7 +201,8 @@ impl Setup {
                 self.bindings,
                 Arc::new(StaticSecretResolver(TOKEN.as_bytes())),
             )?
-            .with_signed_jwt_runners(self.runners),
+            .with_signed_jwt_runners(self.runners)
+            .with_subscription_profiles(self.subscriptions),
         )
     }
 }
@@ -745,5 +762,92 @@ async fn a_credential_table_warns_of_each_entry_nothing_can_use() {
             .map(|capability| capability.parse::<CapabilityId>().expect("capability"))
             .iter()
             .collect()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_egress_login_counts_as_usable_only_through_the_profiles_capability_and_sink() {
+    let authority = "127.0.0.1:9";
+    let egress = |binding: SecretUseBinding| {
+        Setup::new(
+            authority,
+            json!({ "reader": { "http-probe": { "default": [APP_A], "egress": [APP_B] } } }),
+        )
+        .with_fetch_profile(APP_B)
+        .with_bindings([binding])
+    };
+    let profile_binding = |capability: &str| SecretUseBinding {
+        sink: SecretSinkKind::VmEgressProfile,
+        capabilities: [capability.parse().expect("capability")].into(),
+        ..secret_binding("app-b", APP_B, authority, PATH)
+    };
+    let mut subscription = egress(SecretUseBinding {
+        capabilities: [PURGE.parse().expect("capability")].into(),
+        ..secret_binding("app-b", APP_B, authority, PATH)
+    });
+    subscription.subscriptions.insert(drn(APP_B));
+    let unbound = |access: dekopon_broker::CredentialAccess| {
+        access
+            .warnings
+            .into_iter()
+            .filter(|warning| matches!(warning, CredentialWarning::Unbound { .. }))
+            .collect::<Vec<_>>()
+    };
+
+    for (case, setup) in [
+        ("its own capability", egress(profile_binding(FETCH))),
+        ("a subscription source", subscription),
+    ] {
+        let access = setup
+            .build(authority)
+            .await
+            .expect("broker")
+            .credential_access();
+        assert_eq!(unbound(access), [], "{case}");
+    }
+    let access = egress(profile_binding(PURGE))
+        .build(authority)
+        .await
+        .expect("an unbound entry warns and serves")
+        .credential_access();
+    assert_eq!(
+        unbound(access),
+        [CredentialWarning::Unbound {
+            agent: "reader".parse().expect("agent"),
+            provider: "http-probe".parse().expect("provider"),
+            role: CredentialRole::Egress,
+            secret: drn(APP_B),
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_egress_login_bound_twice_for_one_capability_is_refused() {
+    let authority = "127.0.0.1:9";
+    let Err(BrokerBuildError::Credentials { problems }) = Setup::new(
+        authority,
+        json!({ "reader": { "http-probe": { "default": [APP_A], "egress": [APP_B] } } }),
+    )
+    .with_fetch_profile(APP_B)
+    .with_bindings([
+        secret_binding("app-b", APP_B, authority, PATH),
+        SecretUseBinding {
+            sink: SecretSinkKind::HttpBot,
+            ..secret_binding("app-b-bot", APP_B, authority, PATH)
+        },
+    ])
+    .build(authority)
+    .await
+    else {
+        panic!("an ambiguous egress login must not serve");
+    };
+    assert_eq!(
+        problems,
+        [CredentialProblem::AmbiguousCredential {
+            agent: "reader".parse().expect("agent"),
+            provider: "http-probe".parse().expect("provider"),
+            secret: drn(APP_B),
+            capabilities: vec![FETCH.parse().expect("capability")],
+        }]
     );
 }

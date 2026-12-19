@@ -184,7 +184,7 @@ const fn unbound_cause(role: CredentialRole) -> &'static str {
         CredentialRole::Default => "a default needs an HTTP binding in the secret map",
         CredentialRole::Pick => "a pick needs an HTTP or VM persona binding in the secret map",
         CredentialRole::Egress => {
-            "an egress login needs an egressProfile that names it and a secret map entry"
+            "an egress login needs an egressProfile that names it, and a vmEgressProfile binding for that capability or a chatgptSubscription source"
         }
     }
 }
@@ -438,10 +438,10 @@ impl SecretCatalog {
                 set.egress_profile
                     .as_ref()
                     .is_some_and(|profile| &profile.drn == secret)
-                    && self
-                        .bindings
-                        .iter()
-                        .any(|binding| &binding.secret == secret)
+                    && (self
+                        .binding_for_sink(capability, secret, SecretSinkKind::VmEgressProfile)
+                        .is_some()
+                        || self.subscription_profiles.contains(secret))
             }
         }
     }
@@ -473,7 +473,11 @@ impl SecretCatalog {
                         .or_default()
                         .push(capability.clone());
                 }
-                for secret in list.default.union(&list.pick) {
+                for secret in list
+                    .entries()
+                    .map(|(_, secret)| secret)
+                    .collect::<BTreeSet<_>>()
+                {
                     let bound = self.bindings.iter().filter(|binding| {
                         &binding.secret == secret && binding.capabilities.contains(capability)
                     });
@@ -622,13 +626,7 @@ impl Broker {
                 });
             }
         }
-        for (agent, credentials) in &self.constraints.agents {
-            if !credentials.by_provider.is_empty() && !self.policy.names_agent(agent) {
-                warnings.push(CredentialWarning::UnknownAgent {
-                    agent: agent.clone(),
-                });
-            }
-        }
+        warnings.extend(self.unknown_agents());
         let bound = self.secrets.drns().collect::<BTreeSet<_>>();
         let mut credentials = Vec::new();
         for secret in bound
@@ -665,6 +663,27 @@ impl Broker {
             uncredentialed,
             warnings,
         }
+    }
+
+    #[must_use]
+    pub fn credential_access_without_bindings(&self) -> CredentialAccess {
+        CredentialAccess {
+            credentials: Vec::new(),
+            uncredentialed: Vec::new(),
+            warnings: self.unknown_agents().collect(),
+        }
+    }
+
+    fn unknown_agents(&self) -> impl Iterator<Item = CredentialWarning> {
+        self.constraints
+            .agents
+            .iter()
+            .filter(|(agent, credentials)| {
+                !credentials.by_provider.is_empty() && !self.policy.names_agent(agent)
+            })
+            .map(|(agent, _)| CredentialWarning::UnknownAgent {
+                agent: agent.clone(),
+            })
     }
 
     fn credential_row(&self, secret: &SecretDrn, agents: Vec<CredentialListing>) -> CredentialRow {

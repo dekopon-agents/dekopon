@@ -994,6 +994,7 @@ pub struct SecretCatalog {
     authority_revision: Option<String>,
     jwt_runners: BTreeMap<SecretDrn, SecretDrn>,
     reserved_runner_secrets: BTreeSet<SecretDrn>,
+    subscription_profiles: BTreeSet<SecretDrn>,
 }
 
 impl fmt::Debug for SecretCatalog {
@@ -1015,6 +1016,7 @@ impl Default for SecretCatalog {
             authority_revision: None,
             jwt_runners: BTreeMap::new(),
             reserved_runner_secrets: BTreeSet::new(),
+            subscription_profiles: BTreeSet::new(),
         }
     }
 }
@@ -1080,6 +1082,12 @@ impl SecretCatalog {
     pub fn with_signed_jwt_runners(mut self, runners: BTreeMap<SecretDrn, SecretDrn>) -> Self {
         self.reserved_runner_secrets = runners.values().cloned().collect();
         self.jwt_runners = runners;
+        self
+    }
+
+    #[must_use]
+    pub fn with_subscription_profiles(mut self, profiles: BTreeSet<SecretDrn>) -> Self {
+        self.subscription_profiles = profiles;
         self
     }
 
@@ -3349,19 +3357,30 @@ impl Broker {
             })
             .filter(|(binding, capability)| {
                 effective_capabilities.contains(*capability)
-                    && self.constraints.get(capability).is_some_and(|set| {
-                        self.secrets.spending(binding).iter().any(|proposal| {
-                            self.select_secret(context.actor(), capability, proposal)
-                                .is_some_and(|selected| {
-                                    selected.uses(proposal).all(|(proposal, selection)| {
-                                        self.authorize_secret_use(
-                                            context, capability, set, proposal, selection,
-                                        )
-                                        .allowed
-                                    })
+                    && self
+                        .constraints
+                        .get(capability)
+                        .is_some_and(|set| match binding.sink {
+                            SecretSinkKind::VmEgressProfile => self
+                                .allowed_egress_profile(context, capability, set)
+                                .is_some_and(|profile| profile == &binding.secret),
+                            SecretSinkKind::HttpBearer
+                            | SecretSinkKind::HttpBasic
+                            | SecretSinkKind::HttpBot
+                            | SecretSinkKind::VmExecStdin => {
+                                self.secrets.spending(binding).iter().any(|proposal| {
+                                    self.select_secret(context.actor(), capability, proposal)
+                                        .is_some_and(|selected| {
+                                            selected.uses(proposal).all(|(proposal, selection)| {
+                                                self.authorize_secret_use(
+                                                    context, capability, set, proposal, selection,
+                                                )
+                                                .allowed
+                                            })
+                                        })
                                 })
+                            }
                         })
-                    })
             })
             .collect()
     }
@@ -3428,7 +3447,7 @@ impl Broker {
                 set,
                 self.secret_use_or_default(context.actor(), capability, None)
                     .as_ref(),
-                self.constraints.egress_profile(set, context.actor()),
+                self.allowed_egress_profile(context, capability, set),
                 digest,
             );
             let fuel = operational.host.fuel_for_capability(capability);

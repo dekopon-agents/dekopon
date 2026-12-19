@@ -23,7 +23,7 @@ agents:
     credentials:
       http-probe:
         pick: ["drn:secret:example/not-yet"]
-        egress: ["drn:secret:example/vm-login"]
+        egress: ["drn:secret:example/vm-login", "drn:secret:example/subscription"]
   ghost:
     credentials:
       http-probe: []
@@ -40,7 +40,8 @@ capabilities:
     capabilities:
       http-probe.fetch:
         egressProfile: { drn: "drn:secret:example/vm-login" }
-      http-probe.purge: {}
+      http-probe.purge:
+        egressProfile: { drn: "drn:secret:example/subscription" }
 "#;
 
 const POLICIES: &str = r#"
@@ -113,6 +114,16 @@ secrets:
         allowedHosts: [login.example.com]
         allowedMethods: [POST]
         allowedPaths: [{ match: exact, path: /v1/messages }]
+  - drn: drn:secret:example/subscription
+    destinations: [api.example.com]
+    source: { kind: chatgptSubscription, authFile: {{ .auth_file }} }
+    bindings:
+      - id: subscription
+        capabilities: [http-probe.fetch]
+        sink: httpBearer
+        allowedHosts: [api.example.com]
+        allowedMethods: [POST]
+        allowedPaths: [{ match: exact, path: /v1/responses }]
   - drn: drn:secret:example/spare
     destinations: [api.example.com]
     source: { kind: secureFile, path: /absent/spare }
@@ -151,6 +162,12 @@ credential|drn:secret:example/not-yet
   forbids|0
 credential|drn:secret:example/spare|UNLISTED
   capability|http-probe.purge|write
+  permit|any-runner-or-push|any secret, tests selection
+  forbids|0
+credential|drn:secret:example/subscription
+  capability|http-probe.fetch
+  egress profile|http-probe.purge
+  agent|archivist|http-probe egress
   permit|any-runner-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/vm-login

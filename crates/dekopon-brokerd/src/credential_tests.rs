@@ -554,6 +554,26 @@ async fn unlisted_unbound_and_unknown_agent_warn_at_boot_and_reload_and_fail_che
 }
 
 #[tokio::test]
+async fn check_still_reports_an_unknown_agent_when_the_secret_map_cannot_be_read() {
+    let mut deployment = Deployment::new("127.0.0.1:9");
+    deployment.list("typo", json!({"http-probe": [APP_A]}));
+    deployment.document["secretMapPath"] = json!("absent.yaml");
+    deployment.write();
+
+    let checked = crate::check(deployment.config(), None, None).await;
+
+    assert!(
+        checked.problems.iter().any(|problem| matches!(
+            problem,
+            BrokerdError::CredentialAccess(CredentialWarning::UnknownAgent { agent })
+                if agent.as_str() == "typo"
+        )),
+        "{:?}",
+        checked.problems
+    );
+}
+
+#[tokio::test]
 async fn a_listed_credential_awaiting_its_binding_may_be_named_in_policy_but_not_used() {
     const PENDING: &str = "drn:secret:example/not-yet";
     let permit = |secret: &str| {

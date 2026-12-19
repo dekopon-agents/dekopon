@@ -1983,7 +1983,12 @@ async fn prepare(
         .collect();
     validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
         .map_err(|error| vec![error])?;
-    let credential_access = (!secrets_unchecked).then(|| broker.credential_access());
+    let credential_access = if secrets_unchecked {
+        let access = broker.credential_access_without_bindings();
+        (!access.warnings.is_empty()).then_some(access)
+    } else {
+        Some(broker.credential_access())
+    };
     Ok(Ready {
         github_logins,
         identity_digest: identity_digest.expect("a ready policy has an identity world"),

@@ -130,7 +130,19 @@ struct SecretEntry<S = SecretSource> {
 
 enum SourceShape {
     Resolved(SecretSource),
-    Template { runner_secret: Option<SecretDrn> },
+    Template {
+        runner_secret: Option<SecretDrn>,
+        subscription: bool,
+    },
+}
+
+impl SourceShape {
+    fn is_subscription(&self) -> bool {
+        match self {
+            Self::Resolved(source) => source.is_subscription(),
+            Self::Template { subscription, .. } => *subscription,
+        }
+    }
 }
 
 impl SecretEntry {
@@ -156,6 +168,8 @@ impl<'de> Deserialize<'de> for SourceShape {
                     .map(SecretDrn::deserialize)
                     .transpose()
                     .map_err(serde::de::Error::custom)?,
+                subscription: value.get("kind").and_then(serde_yaml::Value::as_str)
+                    == Some("chatgptSubscription"),
             }),
             Err(error) => Err(serde::de::Error::custom(error)),
         }
@@ -1434,6 +1448,10 @@ impl Check<'_> {
 }
 
 impl SecretSource {
+    fn is_subscription(&self) -> bool {
+        matches!(self, Self::ChatgptSubscription { .. })
+    }
+
     fn runner_secret(&self) -> Option<&SecretDrn> {
         if let Self::SignedJwt(config) = self
             && let JwtSource::Persona(config) = config.as_ref()
@@ -1943,16 +1961,21 @@ pub(crate) async fn load_shapes(
     problems.extend(entry_count_problem(&secrets));
     let mut seen = BTreeSet::new();
     let mut runners = BTreeMap::new();
-    let mut bindings = Vec::new();
+    let mut subscriptions = BTreeSet::new();
+    let mut ledger = BindingLedger::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
+        problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
         let runner = match &entry.source {
             SourceShape::Resolved(source) => source.runner_secret(),
-            SourceShape::Template { runner_secret } => runner_secret.as_ref(),
+            SourceShape::Template { runner_secret, .. } => runner_secret.as_ref(),
         };
         runners.extend(runner.map(|runner| (entry.drn.clone(), runner.clone())));
+        if entry.source.is_subscription() {
+            subscriptions.insert(entry.drn.clone());
+        }
         let source = match &mut entry.source {
             SourceShape::Resolved(source) => Some(source),
             SourceShape::Template { .. } => {
@@ -1963,13 +1986,16 @@ pub(crate) async fn load_shapes(
                 None
             }
         };
-        bindings.extend(entry_bindings(
-            &entry.drn,
-            &entry.destinations,
-            entry.bindings,
-            source,
+        ledger.admit(
+            entry_bindings(
+                &entry.drn,
+                &entry.destinations,
+                entry.bindings,
+                source,
+                &mut problems,
+            ),
             &mut problems,
-        ));
+        );
         if let (Some(problems), SourceShape::Resolved(source)) =
             (material_problems.as_deref_mut(), entry.source)
             && let Err(error) =
@@ -1978,11 +2004,27 @@ pub(crate) async fn load_shapes(
             problems.push(error);
         }
     }
+    let bindings = ledger.finish(&mut problems);
+    let runners = runners.into_iter().collect::<Vec<_>>();
+    let jwt_problems = signed_jwt_binding_problems(&runners, &bindings);
+    if !jwt_problems.is_empty() {
+        return Err(SecretMapError::SignedJwtValidation {
+            problems,
+            jwt_problems,
+        });
+    }
     if !problems.is_empty() {
         return Err(SecretMapError::Validation { problems });
     }
     SecretCatalog::unresolved(bindings)
-        .map(|catalog| (catalog.with_signed_jwt_runners(runners), bytes))
+        .map(|catalog| {
+            (
+                catalog
+                    .with_signed_jwt_runners(runners.into_iter().collect())
+                    .with_subscription_profiles(subscriptions),
+                bytes,
+            )
+        })
         .map_err(|source| SecretMapError::Catalog { source })
 }
 
@@ -2080,6 +2122,63 @@ async fn check_github_app_key(path: &Path, uid: u32) -> Result<(), MaterialError
     })
     .await
     .map_err(dekopon_core::TaskOutcome::from)?
+}
+
+fn binding_count_problem(drn: &SecretDrn, count: usize) -> Option<String> {
+    (count == 0 || count > MAX_BINDINGS_PER_SECRET)
+        .then(|| format!("{drn} has an invalid binding count"))
+}
+
+#[derive(Default)]
+struct BindingLedger {
+    ids: BTreeSet<String>,
+    keys: BTreeSet<(SecretDrn, CapabilityId, SecretSinkKind, Option<String>)>,
+    bindings: Vec<SecretUseBinding>,
+}
+
+impl BindingLedger {
+    fn admit(&mut self, entry: Vec<SecretUseBinding>, problems: &mut Vec<String>) {
+        for (position, resolved) in entry.into_iter().enumerate() {
+            if !self.ids.insert(resolved.binding_id.clone()) {
+                problems.push(format!(
+                    "{} binding #{} repeats an earlier binding identifier",
+                    resolved.secret,
+                    position + 1
+                ));
+            }
+            if resolved.capabilities.is_empty() {
+                problems.push(format!(
+                    "{} binding #{} names no capabilities",
+                    resolved.secret,
+                    position + 1
+                ));
+            }
+            for capability in &resolved.capabilities {
+                if !self.keys.insert((
+                    resolved.secret.clone(),
+                    capability.clone(),
+                    resolved.sink,
+                    resolved.basic_username.clone(),
+                )) {
+                    problems.push(format!(
+                        "{} has conflicting bindings for capability {capability}",
+                        resolved.secret
+                    ));
+                }
+            }
+            self.bindings.push(resolved);
+        }
+    }
+
+    fn finish(self, problems: &mut Vec<String>) -> Vec<SecretUseBinding> {
+        if self.bindings.len() > MAX_SECRET_BINDINGS {
+            problems.push(format!(
+                "secret bindings contain {} entries; maximum is {MAX_SECRET_BINDINGS}",
+                self.bindings.len()
+            ));
+        }
+        self.bindings
+    }
 }
 
 fn entry_bindings(
@@ -2310,10 +2409,8 @@ async fn validate_map(
     let mut file_owners: BTreeMap<PathBuf, BTreeSet<SecretDrn>> = BTreeMap::new();
     let mut bootstrap_paths = BTreeSet::new();
     let mut material_paths = BTreeSet::new();
-    let mut binding_ids = BTreeSet::new();
-    let mut binding_keys = BTreeSet::new();
+    let mut ledger = BindingLedger::default();
     let mut entries = Vec::new();
-    let mut bindings = Vec::new();
     for entry in file.secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
@@ -2341,9 +2438,7 @@ async fn validate_map(
                 .or_default()
                 .insert(entry.drn.clone());
         }
-        if entry.bindings.is_empty() || entry.bindings.len() > MAX_BINDINGS_PER_SECRET {
-            problems.push(format!("{} has an invalid binding count", entry.drn));
-        }
+        problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
         problems.extend(
             entry
                 .projection
@@ -2371,38 +2466,10 @@ async fn validate_map(
             projection,
             bindings: entry,
         } = entry;
-        let entry_bindings =
-            entry_bindings(&drn, &destinations, entry, Some(&mut source), &mut problems);
-        for (position, resolved) in entry_bindings.into_iter().enumerate() {
-            if !binding_ids.insert(resolved.binding_id.clone()) {
-                problems.push(format!(
-                    "{} binding #{} repeats an earlier binding identifier",
-                    resolved.secret,
-                    position + 1
-                ));
-            }
-            if resolved.capabilities.is_empty() {
-                problems.push(format!(
-                    "{} binding #{} names no capabilities",
-                    resolved.secret,
-                    position + 1
-                ));
-            }
-            for capability in &resolved.capabilities {
-                if !binding_keys.insert((
-                    resolved.secret.clone(),
-                    capability.clone(),
-                    resolved.sink,
-                    resolved.basic_username.clone(),
-                )) {
-                    problems.push(format!(
-                        "{} has conflicting bindings for capability {capability}",
-                        resolved.secret
-                    ));
-                }
-            }
-            bindings.push(resolved);
-        }
+        ledger.admit(
+            entry_bindings(&drn, &destinations, entry, Some(&mut source), &mut problems),
+            &mut problems,
+        );
         entries.push((drn, (source, projection)));
     }
     if bootstrap_paths.contains(map_path) {
@@ -2433,12 +2500,7 @@ async fn validate_map(
             ));
         }
     }
-    if bindings.len() > MAX_SECRET_BINDINGS {
-        problems.push(format!(
-            "secret bindings contain {} entries; maximum is {MAX_SECRET_BINDINGS}",
-            bindings.len()
-        ));
-    }
+    let bindings = ledger.finish(&mut problems);
     entries.sort_by(|(left, _), (right, _)| left.cmp(right));
     for (drn, (source, _)) in &entries {
         if let SecretSource::OAuth2Refresh {
@@ -2521,8 +2583,18 @@ async fn validate_map(
         expected_uid,
     });
     let dyn_resolver: Arc<dyn SecretResolver> = Arc::<MapResolver>::clone(&resolver);
+    let subscriptions = resolver
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.source.is_subscription())
+        .map(|(drn, _)| drn.clone())
+        .collect();
     let catalog = SecretCatalog::new(bindings, dyn_resolver)
-        .map(|catalog| catalog.with_signed_jwt_runners(runners.into_iter().collect()))
+        .map(|catalog| {
+            catalog
+                .with_signed_jwt_runners(runners.into_iter().collect())
+                .with_subscription_profiles(subscriptions)
+        })
         .and_then(|catalog| catalog.with_authority_revision(file.map_revision))
         .map_err(|source| SecretMapError::Catalog { source })?;
     Ok(ValidatedMap {
@@ -3831,6 +3903,103 @@ secrets:
             super::load_shapes(&map, uid(), None, &mut Vec::new()).await,
             Err(SecretMapError::Decode { diagnostic })
                 if diagnostic.starts_with("missing field") && diagnostic.ends_with("(bindings)")
+        ));
+    }
+
+    #[tokio::test]
+    async fn check_refuses_the_binding_shapes_serve_refuses_under_a_templated_source() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        let binding = |id: &str, capabilities: &[&str], sink: &str, method: &str| {
+            serde_json::json!({
+                "id": id,
+                "capabilities": capabilities,
+                "sink": sink,
+                "allowedHosts": ["api.example.test"],
+                "allowedMethods": [method],
+                "allowedPaths": [{"match": "segmentPrefix", "path": "/v1"}]
+            })
+        };
+        let document = |persona: serde_json::Value, extra: Option<serde_json::Value>| {
+            let mut secrets = vec![
+                serde_json::json!({
+                    "drn": "drn:secret:example/login",
+                    "source": {
+                        "kind": "signedJwt",
+                        "runnerSecret": "drn:secret:example/runner",
+                        "privateKey": "/absent/persona.pem",
+                        "ttl": "{{ .ttl }}"
+                    },
+                    "destinations": ["api.example.test"],
+                    "bindings": [persona]
+                }),
+                serde_json::json!({
+                    "drn": "drn:secret:example/runner",
+                    "source": {"kind": "secureFile", "path": "/absent/runner"},
+                    "destinations": ["api.example.test"],
+                    "bindings": [binding("runner", &["http-probe.fetch"], "httpBearer", "POST")]
+                }),
+            ];
+            secrets.extend(extra);
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+                "mapRevision": "test",
+                "secrets": secrets
+            }))
+            .expect("map serializes")
+        };
+        let fetch = binding("login", &["http-probe.fetch"], "vmExecStdin", "POST");
+        write(&map, &document(fetch.clone(), None)).await;
+        super::load_shapes(&map, uid(), None, &mut Vec::new())
+            .await
+            .expect("a valid persona and runner pass check");
+
+        let refused = async |persona| {
+            write(&map, &document(persona, None)).await;
+            match super::load_shapes(&map, uid(), None, &mut Vec::new()).await {
+                Err(SecretMapError::SignedJwtValidation { jwt_problems, .. }) => jwt_problems,
+                other => panic!("check accepts a persona serve refuses: {other:?}"),
+            }
+        };
+        let wide = binding(
+            "login",
+            &["http-probe.fetch", "http-probe.purge"],
+            "vmExecStdin",
+            "POST",
+        );
+        assert!(matches!(
+            refused(wide).await.as_slice(),
+            [super::SignedJwtProblem {
+                source: super::SignedJwtConfigError::RunnerBinding,
+                ..
+            }]
+        ));
+        let get = binding("login", &["http-probe.fetch"], "vmExecStdin", "GET");
+        assert!(matches!(
+            refused(get).await.as_slice(),
+            [super::SignedJwtProblem {
+                source: super::SignedJwtConfigError::SinkBinding,
+                ..
+            }]
+        ));
+
+        write(
+            &map,
+            &document(
+                fetch,
+                Some(serde_json::json!({
+                    "drn": "drn:secret:example/spare",
+                    "source": {"kind": "secureFile", "path": "/absent/spare"},
+                    "destinations": ["api.example.test"],
+                    "bindings": []
+                })),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            super::load_shapes(&map, uid(), None, &mut Vec::new()).await,
+            Err(SecretMapError::Validation { problems })
+                if problems == ["drn:secret:example/spare has an invalid binding count"]
         ));
     }
 

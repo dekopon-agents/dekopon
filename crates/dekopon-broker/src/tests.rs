@@ -2708,7 +2708,8 @@ async fn an_egress_profile_another_agent_lists_leaves_the_callers_authority_gene
     let dirs = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
     let mut surfaces = Vec::new();
     for (dir, agent) in dirs.iter().zip([None, Some("builder"), Some("reviewer")]) {
-        let mut broker = SurfaceBroker::new(dir.path(), &[("cli-probe.upper", "cli-probe")]);
+        let mut broker = SurfaceBroker::new(dir.path(), &[("cli-probe.upper", "cli-probe")])
+            .with_policy(EGRESS_PERMIT);
         if let Some(agent) = agent {
             broker.constraints[0].1.egress_profile = Some(super::EgressProfile {
                 drn: SECRET_DRN.parse().expect("secret"),
@@ -2724,6 +2725,68 @@ async fn an_egress_profile_another_agent_lists_leaves_the_callers_authority_gene
     };
     assert_eq!(others, bare, "the caller is reviewer, not builder");
     assert_ne!(own, bare);
+}
+
+const EGRESS_PERMIT: &str = r#"@id("egress")
+    permit(principal, action == Dekopon::Action::"secret.use", resource)
+    when { context.selection == "egress" };"#;
+
+#[tokio::test]
+async fn the_authority_shows_an_egress_binding_only_for_a_push_the_agent_lists_and_cedar_allows() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    let effective = ["http-probe.fetch".parse().expect("capability")].into();
+    let listed = serde_json::json!({ "reviewer": { "http-probe": { "egress": [SECRET_DRN] } } });
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
+    let mut surfaces = Vec::new();
+    for (dir, (credentials, policy, shown)) in dirs.iter().zip([
+        (listed.clone(), EGRESS_PERMIT, 1),
+        (listed, "", 0),
+        (
+            serde_json::json!({ "builder": { "http-probe": { "egress": [SECRET_DRN] } } }),
+            EGRESS_PERMIT,
+            0,
+        ),
+    ]) {
+        let mut broker = SurfaceBroker::new(dir.path(), &[("http-probe.fetch", "http-probe")])
+            .with_policy(policy)
+            .with_binding(super::SecretUseBinding {
+                binding_id: "http-probe-login".to_owned(),
+                sink: dekopon_core::SecretSinkKind::VmEgressProfile,
+                ..http_probe_binding()
+            })
+            .with_credentials(credentials.clone());
+        broker.secret_binding = Some(None);
+        for (capability, set) in &mut broker.constraints {
+            if capability.as_str() == "http-probe.fetch" {
+                set.egress_profile = Some(super::EgressProfile {
+                    drn: SECRET_DRN.parse().expect("secret"),
+                });
+            }
+        }
+        let broker = broker.build().await;
+        let bindings = broker.authorized_bindings(&context, &effective);
+        assert_eq!(bindings.len(), shown, "{credentials} {policy}");
+        assert!(
+            bindings
+                .iter()
+                .all(|(binding, _)| binding.binding_id == "http-probe-login")
+        );
+        surfaces.push(surface(&broker, false));
+    }
+    let [allowed, denied, unlisted] = &surfaces[..] else {
+        panic!("three surfaces");
+    };
+    assert_eq!(denied, unlisted, "a push Cedar refuses is no authority");
+    assert_ne!(allowed, unlisted);
 }
 
 #[tokio::test]
