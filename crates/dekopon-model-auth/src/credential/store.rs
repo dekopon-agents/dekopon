@@ -10,12 +10,6 @@ use dekopon_core::{
 
 use super::{CredentialExport, Failure, Report, Subscription};
 
-pub(super) trait LockedStore<S: Subscription>: Send + 'static {
-    fn read(&self) -> Result<Option<S::Credentials>, S::Error>;
-    fn write(&self, credentials: &S::Credentials) -> Result<(), S::Error>;
-    fn remove(self) -> Result<(), S::Error>;
-}
-
 pub enum Temporaries {
     Private,
     IncludingLegacy,
@@ -24,7 +18,7 @@ pub enum Temporaries {
 #[derive(Clone)]
 pub(super) struct FileStore(PathBuf);
 
-struct LockedFile {
+pub struct LockedFile {
     path: PathBuf,
     _lock: PrivateFileLock,
 }
@@ -45,7 +39,7 @@ impl FileStore {
         &self.0
     }
 
-    pub(super) fn try_lock<S: Subscription>(self) -> Result<Option<impl LockedStore<S>>, Failure> {
+    pub(super) fn try_lock(self) -> Result<Option<LockedFile>, Failure> {
         Ok(PrivateFileLock::try_acquire(&self.0)
             .map_err(lock_failure)?
             .map(|lock| LockedFile {
@@ -54,9 +48,7 @@ impl FileStore {
             }))
     }
 
-    fn lock<S: Subscription>(
-        path: &Path,
-    ) -> Result<impl LockedStore<S>, private_file::PrivateFileError> {
+    fn lock(path: &Path) -> Result<LockedFile, private_file::PrivateFileError> {
         Ok(LockedFile {
             path: path.to_path_buf(),
             _lock: PrivateFileLock::acquire(path)?,
@@ -64,16 +56,19 @@ impl FileStore {
     }
 }
 
-impl<S: Subscription> LockedStore<S> for LockedFile {
-    fn read(&self) -> Result<Option<S::Credentials>, S::Error> {
+impl LockedFile {
+    pub(super) fn read<S: Subscription>(&self) -> Result<Option<S::Credentials>, S::Error> {
         read::<S>(&self.path)
     }
 
-    fn write(&self, credentials: &S::Credentials) -> Result<(), S::Error> {
+    pub(super) fn write<S: Subscription>(
+        &self,
+        credentials: &S::Credentials,
+    ) -> Result<(), S::Error> {
         save::<S>(&self.path, credentials)
     }
 
-    fn remove(self) -> Result<(), S::Error> {
+    fn remove<S: Subscription>(self) -> Result<(), S::Error> {
         let path = &self.path;
         sweep_stale_temporaries::<S>(path, None);
         match fs::remove_file(path) {
@@ -93,14 +88,14 @@ pub(crate) fn publish<S: Subscription>(
     credentials: &S::Credentials,
 ) -> Result<(), S::Error> {
     create_parent(path)?;
-    FileStore::lock::<S>(path)
+    FileStore::lock(path)
         .map_err(lock_failure)?
-        .write(credentials)
+        .write::<S>(credentials)
 }
 
 pub(crate) fn remove<S: Subscription>(path: &Path) -> Result<(), S::Error> {
-    match FileStore::lock::<S>(path) {
-        Ok(store) => store.remove(),
+    match FileStore::lock(path) {
+        Ok(store) => store.remove::<S>(),
         Err(error) if error.source.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(lock_failure(error).into()),
     }
@@ -138,7 +133,7 @@ pub(super) fn parse<S: Subscription>(
             line: source.line(),
             column: source.column(),
         })?;
-    S::check(path, &credentials)?;
+    S::check(path.display(), &credentials)?;
     Ok(credentials)
 }
 
@@ -152,17 +147,31 @@ fn create_parent(path: &Path) -> Result<(), Failure> {
     })
 }
 
+fn encode(credentials: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(credentials)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) fn document(credentials: &impl serde::Serialize) -> Result<Redacted<Vec<u8>>, Failure> {
+    encode(credentials).map(Redacted::new).map_err(|error| {
+        Failure::Configuration(format!(
+            "could not serialize credential document: {:?}",
+            error.classify()
+        ))
+    })
+}
+
 pub(crate) fn save<S: Subscription>(
     path: &Path,
     credentials: &S::Credentials,
 ) -> Result<(), S::Error> {
     let temporary = private_file::temporary_path(path);
     sweep_stale_temporaries::<S>(path, Some(&temporary));
-    let mut bytes = serde_json::to_vec(credentials).map_err(|source| Failure::Serialize {
+    let bytes = encode(credentials).map_err(|source| Failure::Serialize {
         path: temporary,
         source,
     })?;
-    bytes.push(b'\n');
     private_file::replace_private_file(path, &bytes).map_err(|error| Failure::Write {
         path: error.path,
         source: error.source,

@@ -14,7 +14,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_core::Redacted;
-use dekopon_model_auth::chatgpt::login_at_local_endpoints;
+use dekopon_model_auth::chatgpt::{self, login_at_local_endpoints};
 use serde_json::json;
 use tempfile::TempDir;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -145,4 +145,164 @@ fn login_persists_after_stale_cleanup_with_stderr_logging_without_deadlock() {
         server.request_uris(),
         ["device-code", "device-token", "token"].map(|part| format!("{endpoint}/{part}"))
     );
+}
+
+#[tokio::test]
+async fn document_logins_and_memory_refresh_leave_home_and_tmp_empty() {
+    use std::{env, process::Command};
+
+    const CHILD: &str = "DEKOPON_TEST_DOCUMENT_LOGIN";
+    if env::var_os(CHILD).is_none() {
+        let empty = TempDir::new().unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "document_logins_and_memory_refresh_leave_home_and_tmp_empty",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", empty.path())
+            .env("TMPDIR", empty.path())
+            .env_remove("DEKOPON_CHATGPT_AUTH_FILE")
+            .env_remove("XDG_CONFIG_HOME")
+            .current_dir(empty.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("Enter code: fixture-device"));
+        for secret in [
+            "fixture-authorization",
+            "fixture-verifier",
+            "fixture-paste",
+            "fixture-refresh",
+            "fixture-access",
+            "header.",
+        ] {
+            assert!(!stderr.contains(secret));
+        }
+        assert!(fs::read_dir(empty.path()).unwrap().next().is_none());
+        return;
+    }
+    let client = client_trusting(&[]);
+    let refresh = chatgpt::RefreshClient::new(client.clone(), Duration::from_secs(5));
+    chatgpt_document(&client, &refresh).await;
+    claude_document(&client, &refresh).await;
+}
+
+async fn chatgpt_document(client: &reqwest::Client, refresh: &chatgpt::RefreshClient) {
+    let server = MockServer::start(vec![
+        MockResponse::json(
+            json!({"device_auth_id":"fixture", "user_code":"fixture-device", "interval":0}),
+        ),
+        MockResponse::json(
+            json!({"authorization_code":"fixture-authorization", "code_verifier":"fixture-verifier"}),
+        ),
+        MockResponse::json(
+            json!({"access_token":fake_access("initial"), "refresh_token":"fixture-refresh", "expires_in":30}),
+        ),
+        MockResponse::json(
+            json!({"access_token":fake_access("rotated"), "refresh_token":"fixture-refresh-new", "expires_in":3600}),
+        ),
+    ]);
+    let base = server.base_url();
+    let login = chatgpt::login_document_at_local_endpoints(client, &base)
+        .await
+        .unwrap();
+    assert_eq!(login.account_id, "initial");
+    let (saved, mut documents) = tokio::sync::mpsc::channel(2);
+    let memory = Arc::new(
+        chatgpt::CredentialMemory::with_endpoints(
+            login.document.expose(),
+            move |document| {
+                saved.try_send(document).unwrap();
+                async { Ok(()) }
+            },
+            chatgpt::ChatGptEndpoints::local(&base),
+        )
+        .unwrap(),
+    );
+    let current = memory.current(refresh).await.unwrap();
+    assert_eq!(current.refresh, Some(chatgpt::RefreshOutcome::Rotated));
+    assert_eq!(current.account_id, "rotated");
+    assert_eq!(current.access.expose(), &fake_access("rotated"));
+    let saved = documents.try_recv().unwrap();
+    let restored = Arc::new(
+        chatgpt::CredentialMemory::with_endpoints(
+            saved.expose(),
+            |_| async { panic!("unchanged") },
+            chatgpt::ChatGptEndpoints::local(&base),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        restored.current(refresh).await.unwrap().access,
+        current.access
+    );
+    assert_eq!(
+        serde_json::from_slice::<Saved>(saved.expose())
+            .unwrap()
+            .refresh
+            .expose(),
+        "fixture-refresh-new"
+    );
+    memory.drain().await;
+    assert!(documents.try_recv().is_err());
+    assert_eq!(
+        server.request_uris(),
+        ["device-code", "device-token", "token", "token"].map(|part| format!("{base}/{part}"))
+    );
+    assert!(server.requests()[3].contains("refresh_token=fixture-refresh"));
+    let shown = format!("{login:?} {memory:?} {current:?}");
+    assert!(!shown.contains("fixture-refresh") && !shown.contains("header."));
+}
+
+async fn claude_document(
+    client: &reqwest::Client,
+    refresh: &dekopon_model_auth::claude::RefreshClient,
+) {
+    use dekopon_model_auth::claude::{self, ClaudeEndpoints, CredentialMemory};
+
+    let server = MockServer::start(vec![MockResponse::json(json!({
+        "access_token": "fixture-access", "refresh_token": "fixture-refresh",
+        "scope": "user:profile", "expires_in": 3600
+    }))]);
+    let base = server.base_url();
+    let pending = claude::login_with_endpoints(
+        &["user:profile", "user:inference"],
+        ClaudeEndpoints::local(&base),
+    )
+    .unwrap();
+    let state = reqwest::Url::parse(pending.authorize_url())
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let login = pending
+        .finish_document(client, &Redacted::new(format!("fixture-paste#{state}")))
+        .await
+        .unwrap();
+    assert_eq!(login.scopes, ["user:profile"]);
+    let memory = Arc::new(
+        CredentialMemory::with_endpoints(
+            login.document.expose(),
+            |_| async { panic!("unchanged") },
+            ClaudeEndpoints::local(&base),
+        )
+        .unwrap(),
+    );
+    let current = memory.current(refresh).await.unwrap();
+    assert_eq!(current.access.expose(), "fixture-access");
+    assert_eq!(current.scopes, login.scopes);
+    assert_eq!(current.refresh, None);
+    memory.drain().await;
+    assert_eq!(server.request_uris(), [format!("{base}/token")]);
+    let shown = format!("{pending:?} {login:?} {memory:?} {current:?}");
+    assert!(!shown.contains("fixture-") && !shown.contains(&state));
 }

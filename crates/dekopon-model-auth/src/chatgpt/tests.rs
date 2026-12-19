@@ -982,3 +982,41 @@ async fn a_document_seeds_an_empty_store_once_then_respects_logout() {
     assert_eq!(server.connections(), 1);
     assert!(!path.exists());
 }
+
+#[tokio::test]
+async fn document_login_refusals_hide_echoed_codes_and_verifiers() {
+    let start = || {
+        MockResponse::json(json!({
+            "device_auth_id": "fixture-device", "user_code": "fixture-user", "interval": 0,
+        }))
+    };
+    let server = MockServer::start(vec![
+        start(),
+        MockResponse::failure(400, json!({"error":"fixture-user fixture-device"})),
+        start(),
+        MockResponse::json(json!({
+            "authorization_code":"fixture-authorization", "code_verifier":"fixture-verifier"
+        })),
+        MockResponse::failure(
+            400,
+            json!({
+                "error":"invalid_grant", "error_description":"fixture-authorization fixture-verifier"
+            }),
+        ),
+    ]);
+    let client = client_trusting(&[]);
+    let refused = || {
+        super::login_document_with_endpoints(&client, ChatGptEndpoints::local(&server.base_url()))
+    };
+    let poll = refused().await.unwrap_err();
+    assert!(matches!(poll, ChatGptError::Login(_)));
+    let exchange = refused().await.unwrap_err();
+    assert!(matches!(
+        exchange,
+        ChatGptError::TokenRefused { status: 400, .. }
+    ));
+    for error in [poll, exchange] {
+        let shown = format!("{error:?} {error} {}", dekopon_core::error_chain(&error));
+        assert!(!shown.contains("fixture-"));
+    }
+}

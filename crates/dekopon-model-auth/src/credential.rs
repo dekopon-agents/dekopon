@@ -17,12 +17,15 @@ use tokio::{
 };
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
+mod memory;
 mod store;
+
+pub use memory::{CredentialMemory, MemoryStatus};
 
 #[cfg(test)]
 pub(crate) use store::save;
-use store::{FileStore, LockedStore};
-pub(crate) use store::{Temporaries, export, load, publish, remove};
+use store::{FileStore, LockedFile};
+pub(crate) use store::{Temporaries, document, export, load, publish, remove};
 
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -168,7 +171,10 @@ pub trait Subscription: Send + Sync + 'static {
     const TEMPORARIES: Temporaries;
 
     fn production() -> Self::Endpoints;
-    fn check(path: &Path, credentials: &Self::Credentials) -> Result<(), Self::Error>;
+    fn check(
+        location: impl fmt::Display,
+        credentials: &Self::Credentials,
+    ) -> Result<(), Self::Error>;
     fn access(credentials: &Self::Credentials) -> &Redacted<String>;
     fn expires_at(credentials: &Self::Credentials) -> u64;
     fn resolved(credentials: Self::Credentials, refresh: Option<RefreshOutcome>) -> Self::Resolved;
@@ -199,18 +205,48 @@ impl<C> Login<C> {
     }
 }
 
-enum Refresh<C> {
-    Use(C),
+pub enum Refresh<C> {
+    Use(C, RefreshOutcome),
     Exchange(C),
 }
 
-pub struct CredentialFile<S: Subscription> {
+type Selection<S, L> =
+    Result<(L, Refresh<<S as Subscription>::Credentials>), <S as Subscription>::Error>;
+
+pub trait LockedStore<S: Subscription>: Send + Sync + 'static {
+    type Lock: Send + 'static;
+
+    fn ready(&self) -> Option<S::Credentials>;
+    fn acquire_lock(
+        &self,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> impl Future<Output = Result<Self::Lock, Failure>> + Send;
+    fn read(
+        self: &Arc<Self>,
+        lock: Self::Lock,
+        rejected: Option<Redacted<String>>,
+    ) -> impl Future<Output = Selection<S, Self::Lock>> + Send;
+    fn write(
+        self: &Arc<Self>,
+        lock: Self::Lock,
+        credentials: S::Credentials,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(S::Credentials, RefreshOutcome), S::Error>> + Send;
+}
+
+pub struct Credential<S: Subscription, B> {
     admission: Arc<Semaphore>,
     pub(crate) tasks: Mutex<JoinSet<()>>,
-    store: FileStore,
-    login: Mutex<Login<S::Credentials>>,
+    store: B,
     endpoints: S::Endpoints,
 }
+
+pub struct File<C> {
+    file: FileStore,
+    login: Mutex<Login<C>>,
+}
+
+pub type CredentialFile<S> = Credential<S, File<<S as Subscription>::Credentials>>;
 
 impl<S: Subscription> fmt::Debug for CredentialFile<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -258,24 +294,202 @@ impl<S: Subscription> CredentialFile<S> {
     }
 
     fn new(auth_path: &Path, endpoints: S::Endpoints, login: Login<S::Credentials>) -> Self {
-        Self {
-            admission: Arc::new(Semaphore::new(1)),
-            tasks: Mutex::new(JoinSet::new()),
-            store: FileStore::new(auth_path),
-            login: Mutex::new(login),
+        Self::with_store(
+            File {
+                file: FileStore::new(auth_path),
+                login: Mutex::new(login),
+            },
             endpoints,
-        }
+        )
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        self.store.path()
+        self.store.file.path()
     }
 
     pub fn status(&self) -> Result<AuthStatus, S::Error> {
-        match self.login.lock().current() {
+        match self.store.login.lock().current() {
             Some(credentials) => signed_in::<S>(self.path().to_path_buf(), credentials),
             None => Ok(AuthStatus::signed_out(self.path().to_path_buf())),
+        }
+    }
+
+    pub async fn drain(&self) {
+        self.join_tasks().await;
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<S::Credentials> {
+        self.store.login.lock().current().cloned()
+    }
+
+    pub(crate) fn signed_out(&self) -> Failure {
+        Failure::NotLoggedIn {
+            path: self.path().to_path_buf(),
+        }
+    }
+
+    fn select(
+        &self,
+        read: Result<Option<S::Credentials>, S::Error>,
+        rejected: Option<&Redacted<String>>,
+    ) -> Result<Refresh<S::Credentials>, S::Error> {
+        let stored = match read {
+            Ok(stored) => stored,
+            Err(error) => {
+                let login = self.store.login.lock();
+                if let Login::Unsaved { current, .. } = &*login
+                    && rejected.is_some_and(|token| token != S::access(current))
+                    && !needs_refresh::<S>(current)?
+                {
+                    let current = current.clone();
+                    drop(login);
+                    dekopon_core::warn_event!(
+                        event: "credential_read_failed",
+                        class: "read",
+                        error: &error,
+                        path = %self.path().display()
+                    );
+                    return Ok(Refresh::Use(current, RefreshOutcome::Adopted));
+                }
+                return Err(error);
+            }
+        };
+        let mut login = self.store.login.lock();
+        let changed = match (&*login, stored) {
+            (Login::Document(_), None) => false,
+            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, None) => {
+                *login = Login::SignedOut;
+                return Err(self.signed_out().into());
+            }
+            (Login::Document(document), Some(read)) => {
+                let changed = *document != read;
+                *login = Login::Stored(read);
+                changed
+            }
+            (Login::Stored(stored) | Login::Unsaved { stored, .. }, Some(read))
+                if *stored == read =>
+            {
+                false
+            }
+            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, Some(read)) => {
+                *login = Login::Stored(read);
+                true
+            }
+        };
+        let current = login.current().ok_or_else(|| self.signed_out())?;
+        if (changed || rejected != Some(S::access(current))) && !needs_refresh::<S>(current)? {
+            Ok(Refresh::Use(current.clone(), RefreshOutcome::Adopted))
+        } else {
+            Ok(Refresh::Exchange(current.clone()))
+        }
+    }
+
+    fn retain_unsaved(&self, credentials: &S::Credentials) {
+        let mut login = self.store.login.lock();
+        match &mut *login {
+            Login::Stored(stored) => {
+                *login = Login::Unsaved {
+                    stored: stored.clone(),
+                    current: credentials.clone(),
+                };
+            }
+            Login::Unsaved { current, .. } | Login::Document(current) => {
+                *current = credentials.clone()
+            }
+            Login::SignedOut => {}
+        }
+    }
+}
+
+impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
+    type Lock = LockedFile;
+
+    fn ready(&self) -> Option<S::Credentials> {
+        self.snapshot()
+    }
+
+    async fn acquire_lock(
+        &self,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<LockedFile, Failure> {
+        loop {
+            if self.admission.is_closed() {
+                return Err(shut_down());
+            }
+            let store = self.store.file.clone();
+            let permit = Arc::clone(permit);
+            let attempt = offload(move || {
+                let _permit = permit;
+                store.try_lock()
+            })
+            .await
+            .map_err(offload_failure)??;
+            if let Some(lock) = attempt {
+                return Ok(lock);
+            }
+            tokio::time::sleep(LOCK_POLL).await;
+        }
+    }
+
+    async fn read(
+        self: &Arc<Self>,
+        store: LockedFile,
+        rejected: Option<Redacted<String>>,
+    ) -> Selection<S, LockedFile> {
+        let owner = Arc::clone(self);
+        let (store, refresh) = offload(move || {
+            let refresh = owner.select(store.read::<S>(), rejected.as_ref());
+            (store, refresh)
+        })
+        .await
+        .map_err(offload_failure)?;
+        Ok((store, refresh?))
+    }
+
+    async fn write(
+        self: &Arc<Self>,
+        store: LockedFile,
+        credentials: S::Credentials,
+        _timeout: Duration,
+    ) -> Result<(S::Credentials, RefreshOutcome), S::Error> {
+        let owner = Arc::clone(self);
+        let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+        let rotated = offload(move || {
+            trace.in_scope(|| {
+                let outcome = match store.write::<S>(&credentials) {
+                    Ok(()) => {
+                        *owner.store.login.lock() = Login::Stored(credentials.clone());
+                        RefreshOutcome::Rotated
+                    }
+                    Err(error) => {
+                        S::report(Report::SaveFailed {
+                            path: owner.path(),
+                            error: &error,
+                        });
+                        owner.retain_unsaved(&credentials);
+                        RefreshOutcome::RotatedUnsaved
+                    }
+                };
+                (credentials, outcome)
+            })
+        })
+        .await
+        .map_err(offload_failure)?;
+        Ok(rotated)
+    }
+}
+
+impl<S: Subscription, B> Credential<S, B>
+where
+    Self: LockedStore<S>,
+{
+    fn with_store(store: B, endpoints: S::Endpoints) -> Self {
+        Self {
+            admission: Arc::new(Semaphore::new(1)),
+            tasks: Mutex::new(JoinSet::new()),
+            store,
+            endpoints,
         }
     }
 
@@ -294,7 +508,7 @@ impl<S: Subscription> CredentialFile<S> {
         self.refresh_if_needed(client, Some(rejected.clone())).await
     }
 
-    pub async fn drain(&self) {
+    async fn join_tasks(&self) {
         let mut tasks = {
             let mut tasks = self.tasks.lock();
             self.admission.close();
@@ -305,23 +519,13 @@ impl<S: Subscription> CredentialFile<S> {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Option<S::Credentials> {
-        self.login.lock().current().cloned()
-    }
-
-    pub(crate) fn signed_out(&self) -> Failure {
-        Failure::NotLoggedIn {
-            path: self.path().to_path_buf(),
-        }
-    }
-
     async fn refresh_if_needed(
         self: &Arc<Self>,
         client: &RefreshClient,
         rejected: Option<Redacted<String>>,
     ) -> Result<S::Resolved, S::Error> {
         if rejected.is_none()
-            && let Some(credentials) = self.snapshot()
+            && let Some(credentials) = self.ready()
             && !needs_refresh::<S>(&credentials)?
         {
             return Ok(S::resolved(credentials, None));
@@ -363,74 +567,22 @@ impl<S: Subscription> CredentialFile<S> {
         Ok(S::resolved(credentials, Some(outcome)))
     }
 
-    async fn acquire_lock(
-        &self,
-        permit: &Arc<OwnedSemaphorePermit>,
-    ) -> Result<impl LockedStore<S>, Failure> {
-        loop {
-            if self.admission.is_closed() {
-                return Err(shut_down());
-            }
-            let store = self.store.clone();
-            let permit = Arc::clone(permit);
-            let attempt = offload(move || {
-                let _permit = permit;
-                store.try_lock::<S>()
-            })
-            .await
-            .map_err(offload_failure)??;
-            if let Some(lock) = attempt {
-                return Ok(lock);
-            }
-            tokio::time::sleep(LOCK_POLL).await;
-        }
-    }
-
     async fn refresh_locked(
         self: &Arc<Self>,
-        store: impl LockedStore<S>,
+        store: <Self as LockedStore<S>>::Lock,
         client: RefreshClient,
         rejected: Option<Redacted<String>>,
     ) -> Result<(S::Credentials, RefreshOutcome), S::Error> {
         let span = S::refresh_span(rejected.is_some());
         let started = Instant::now();
         let result = async {
-            let owner = Arc::clone(self);
-            let (store, refresh) = offload(move || {
-                let refresh = owner.select(store.read(), rejected.as_ref());
-                (store, refresh)
-            })
-            .await
-            .map_err(offload_failure)?;
-            let credentials = match refresh? {
-                Refresh::Use(credentials) => return Ok((credentials, RefreshOutcome::Adopted)),
+            let (store, refresh) = self.read(store, rejected).await?;
+            let credentials = match refresh {
+                Refresh::Use(credentials, outcome) => return Ok((credentials, outcome)),
                 Refresh::Exchange(credentials) => credentials,
             };
             let credentials = S::refresh(&client, &self.endpoints, &credentials).await?;
-            let owner = Arc::clone(self);
-            let trace = OffloadTrace::capture(Some(tracing::Span::current()));
-            let rotated = offload(move || {
-                trace.in_scope(|| {
-                    let outcome = match store.write(&credentials) {
-                        Ok(()) => {
-                            *owner.login.lock() = Login::Stored(credentials.clone());
-                            RefreshOutcome::Rotated
-                        }
-                        Err(error) => {
-                            S::report(Report::SaveFailed {
-                                path: owner.path(),
-                                error: &error,
-                            });
-                            owner.retain_unsaved(&credentials);
-                            RefreshOutcome::RotatedUnsaved
-                        }
-                    };
-                    (credentials, outcome)
-                })
-            })
-            .await
-            .map_err(offload_failure)?;
-            Ok(rotated)
+            self.write(store, credentials, client.timeout).await
         }
         .instrument(span.clone())
         .await;
@@ -447,78 +599,6 @@ impl<S: Subscription> CredentialFile<S> {
             }
         }
         result
-    }
-
-    fn select(
-        &self,
-        read: Result<Option<S::Credentials>, S::Error>,
-        rejected: Option<&Redacted<String>>,
-    ) -> Result<Refresh<S::Credentials>, S::Error> {
-        let stored = match read {
-            Ok(stored) => stored,
-            Err(error) => {
-                let login = self.login.lock();
-                if let Login::Unsaved { current, .. } = &*login
-                    && rejected.is_some_and(|token| token != S::access(current))
-                    && !needs_refresh::<S>(current)?
-                {
-                    let current = current.clone();
-                    drop(login);
-                    dekopon_core::warn_event!(
-                        event: "credential_read_failed",
-                        class: "read",
-                        error: &error,
-                        path = %self.path().display()
-                    );
-                    return Ok(Refresh::Use(current));
-                }
-                return Err(error);
-            }
-        };
-        let mut login = self.login.lock();
-        let changed = match (&*login, stored) {
-            (Login::Document(_), None) => false,
-            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, None) => {
-                *login = Login::SignedOut;
-                return Err(self.signed_out().into());
-            }
-            (Login::Document(document), Some(read)) => {
-                let changed = *document != read;
-                *login = Login::Stored(read);
-                changed
-            }
-            (Login::Stored(stored) | Login::Unsaved { stored, .. }, Some(read))
-                if *stored == read =>
-            {
-                false
-            }
-            (Login::Stored(_) | Login::Unsaved { .. } | Login::SignedOut, Some(read)) => {
-                *login = Login::Stored(read);
-                true
-            }
-        };
-        let current = login.current().ok_or_else(|| self.signed_out())?;
-        if (changed || rejected != Some(S::access(current))) && !needs_refresh::<S>(current)? {
-            Ok(Refresh::Use(current.clone()))
-        } else {
-            Ok(Refresh::Exchange(current.clone()))
-        }
-    }
-
-    fn retain_unsaved(&self, credentials: &S::Credentials) {
-        let mut login = self.login.lock();
-        match &mut *login {
-            Login::Stored(stored) => {
-                *login = Login::Unsaved {
-                    stored: stored.clone(),
-                    current: credentials.clone(),
-                };
-            }
-            Login::Unsaved { current, .. } | Login::Document(current) => {
-                *current = credentials.clone()
-            }
-            Login::SignedOut => {}
-        }
     }
 }
 

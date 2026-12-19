@@ -22,8 +22,8 @@ use crate::{
 };
 
 pub use crate::credential::{
-    AuthStatus as ChatGptAuthStatus, CredentialExport as ChatGptCredentialExport, RefreshClient,
-    RefreshOutcome,
+    AuthStatus as ChatGptAuthStatus, CredentialExport as ChatGptCredentialExport, MemoryStatus,
+    RefreshClient, RefreshOutcome,
 };
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -44,6 +44,20 @@ pub struct ResolvedCredential {
 pub enum ChatGpt {}
 
 pub type CredentialFile = credential::CredentialFile<ChatGpt>;
+pub type CredentialMemory = credential::CredentialMemory<ChatGpt>;
+
+pub struct LoginDocument {
+    pub document: Redacted<Vec<u8>>,
+    pub account_id: String,
+}
+
+impl std::fmt::Debug for LoginDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoginDocument")
+            .finish_non_exhaustive()
+    }
+}
 
 impl Subscription for ChatGpt {
     type Credentials = ChatGptCredentials;
@@ -58,11 +72,13 @@ impl Subscription for ChatGpt {
         ChatGptEndpoints::production()
     }
 
-    fn check(path: &Path, credentials: &ChatGptCredentials) -> Result<(), ChatGptError> {
+    fn check(
+        location: impl std::fmt::Display,
+        credentials: &ChatGptCredentials,
+    ) -> Result<(), ChatGptError> {
         if credentials.version != AUTH_VERSION {
             return Err(ChatGptError::Configuration(format!(
-                "ChatGPT credentials at {} have an unsupported `version`; expected {AUTH_VERSION}",
-                path.display()
+                "ChatGPT credentials at {location} have an unsupported `version`; expected {AUTH_VERSION}"
             )));
         }
         if credentials.access.expose().is_empty()
@@ -70,8 +86,7 @@ impl Subscription for ChatGpt {
             || credentials.account_id.is_empty()
         {
             return Err(ChatGptError::Configuration(format!(
-                "ChatGPT credentials at {} are incomplete; `access`, `refresh` and `accountId` must be non-empty",
-                path.display()
+                "ChatGPT credentials at {location} are incomplete; `access`, `refresh` and `accountId` must be non-empty"
             )));
         }
         Ok(())
@@ -207,9 +222,45 @@ async fn login_with_endpoints(
     output: &mut dyn Write,
 ) -> Result<PathBuf, ChatGptError> {
     let path = resolve_auth_path(auth_path)?;
+    let credentials = device_login(http, endpoints, output).await?;
+    let saved_path = path.clone();
+    offload(move || credential::publish::<ChatGpt>(&saved_path, &credentials))
+        .await
+        .map_err(credential::offload_failure)??;
+    Ok(path)
+}
+
+pub async fn login_document(client: &reqwest::Client) -> Result<LoginDocument, ChatGptError> {
+    login_document_with_endpoints(client, ChatGptEndpoints::production()).await
+}
+
+#[cfg(feature = "test-support")]
+pub async fn login_document_at_local_endpoints(
+    client: &reqwest::Client,
+    base: &str,
+) -> Result<LoginDocument, ChatGptError> {
+    login_document_with_endpoints(client, ChatGptEndpoints::local(base)).await
+}
+
+async fn login_document_with_endpoints(
+    client: &reqwest::Client,
+    endpoints: ChatGptEndpoints,
+) -> Result<LoginDocument, ChatGptError> {
+    let credentials = device_login(client, endpoints, &mut io::stderr()).await?;
+    Ok(LoginDocument {
+        document: credential::document(&credentials)?,
+        account_id: credentials.account_id,
+    })
+}
+
+async fn device_login(
+    http: &reqwest::Client,
+    endpoints: ChatGptEndpoints,
+    output: &mut (impl Write + ?Sized),
+) -> Result<ChatGptCredentials, ChatGptError> {
     let device = start_device_login(http, &endpoints).await?;
     writeln!(output, "Open {}", endpoints.verification_url)
-        .and_then(|()| writeln!(output, "Enter code: {}", device.user_code))
+        .and_then(|()| writeln!(output, "Enter code: {}", device.user_code.expose()))
         .and_then(|()| writeln!(output, "Waiting for ChatGPT authorization…"))
         .map_err(|source| ChatGptError::Output { source })?;
     output
@@ -217,12 +268,7 @@ async fn login_with_endpoints(
         .map_err(|source| ChatGptError::Output { source })?;
 
     let authorization = poll_device_login(http, &endpoints, &device).await?;
-    let credentials = exchange_authorization(http, &endpoints, &authorization).await?;
-    let saved_path = path.clone();
-    offload(move || credential::publish::<ChatGpt>(&saved_path, &credentials))
-        .await
-        .map_err(credential::offload_failure)??;
-    Ok(path)
+    exchange_authorization(http, &endpoints, &authorization).await
 }
 
 pub fn status(auth_path: Option<&Path>) -> Result<ChatGptAuthStatus, ChatGptError> {
@@ -285,8 +331,8 @@ struct DeviceCodeResponse {
 }
 
 struct DeviceLogin {
-    device_auth_id: String,
-    user_code: String,
+    device_auth_id: Redacted<String>,
+    user_code: Redacted<String>,
     interval: Duration,
 }
 
@@ -361,8 +407,8 @@ async fn start_device_login(
     .ok_or_else(|| ChatGptError::Protocol("invalid device polling interval".to_owned()))?;
 
     Ok(DeviceLogin {
-        device_auth_id: response.device_auth_id,
-        user_code: response.user_code,
+        device_auth_id: Redacted::new(response.device_auth_id),
+        user_code: Redacted::new(response.user_code),
         interval: Duration::from_secs_f64(interval.clamp(1.0, 30.0)),
     })
 }
@@ -373,6 +419,8 @@ async fn poll_device_login(
     device: &DeviceLogin,
 ) -> Result<DeviceAuthorization, ChatGptError> {
     let started = Instant::now();
+    let secrets =
+        DiagnosticSecrets::new(Some(&device.user_code)).with_previous(&device.device_auth_id);
     let mut interval = device.interval;
     let mut transport_failure: Option<String> = None;
     while started.elapsed() < DEVICE_LOGIN_TIMEOUT {
@@ -384,8 +432,8 @@ async fn poll_device_login(
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(
                 json!({
-                    "device_auth_id": device.device_auth_id,
-                    "user_code": device.user_code,
+                    "device_auth_id": device.device_auth_id.expose(),
+                    "user_code": device.user_code.expose(),
                 })
                 .to_string(),
             )
@@ -407,15 +455,14 @@ async fn poll_device_login(
         transport_failure = None;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
-            let response: DeviceAuthorizationResponse =
-                read_json(response, DiagnosticSecrets::default()).await?;
+            let response: DeviceAuthorizationResponse = read_json(response, secrets).await?;
             return Ok(DeviceAuthorization {
                 code: Redacted::new(response.authorization_code),
                 verifier: Redacted::new(response.code_verifier),
             });
         }
-        let body = read_error_body(response, DiagnosticSecrets::default()).await;
-        let error_code = oauth_error_code(&body);
+        let body = read_error_body(response, secrets).await;
+        let error_code = oauth_error_code(&body).map(|code| secrets.sanitize(&code));
         if status == 403
             || status == 404
             || error_code.as_deref() == Some("deviceauth_authorization_pending")

@@ -19,8 +19,8 @@ use crate::{
 };
 
 pub use crate::credential::{
-    AuthStatus as ClaudeAuthStatus, CredentialExport as ClaudeCredentialExport, RefreshClient,
-    RefreshOutcome,
+    AuthStatus as ClaudeAuthStatus, CredentialExport as ClaudeCredentialExport, MemoryStatus,
+    RefreshClient, RefreshOutcome,
 };
 
 // Claude Code's own public client id, as its 2.1.351 release ships it. Anthropic can retire it or
@@ -43,6 +43,20 @@ pub struct ResolvedCredential {
 pub enum Claude {}
 
 pub type CredentialFile = credential::CredentialFile<Claude>;
+pub type CredentialMemory = credential::CredentialMemory<Claude>;
+
+pub struct LoginDocument {
+    pub document: Redacted<Vec<u8>>,
+    pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for LoginDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoginDocument")
+            .finish_non_exhaustive()
+    }
+}
 
 impl Subscription for Claude {
     type Credentials = ClaudeCredentials;
@@ -57,11 +71,13 @@ impl Subscription for Claude {
         ClaudeEndpoints::production()
     }
 
-    fn check(path: &Path, credentials: &ClaudeCredentials) -> Result<(), ClaudeError> {
+    fn check(
+        location: impl std::fmt::Display,
+        credentials: &ClaudeCredentials,
+    ) -> Result<(), ClaudeError> {
         if credentials.version != AUTH_VERSION {
             return Err(ClaudeError::Configuration(format!(
-                "Claude credentials at {} have an unsupported `version`; expected {AUTH_VERSION}",
-                path.display()
+                "Claude credentials at {location} have an unsupported `version`; expected {AUTH_VERSION}"
             )));
         }
         if credentials.access.expose().is_empty()
@@ -69,8 +85,7 @@ impl Subscription for Claude {
             || credentials.scopes.is_empty()
         {
             return Err(ClaudeError::Configuration(format!(
-                "Claude credentials at {} are incomplete; `access`, `refresh` and `scopes` must be non-empty",
-                path.display()
+                "Claude credentials at {location} are incomplete; `access`, `refresh` and `scopes` must be non-empty"
             )));
         }
         Ok(())
@@ -236,6 +251,33 @@ impl ClaudeLogin {
         pasted: &Redacted<String>,
         auth_path: &Path,
     ) -> Result<ResolvedCredential, ClaudeError> {
+        let credentials = self.exchange(client, pasted).await?;
+        let path = auth_path.to_path_buf();
+        let credentials = offload(move || {
+            credential::publish::<Claude>(&path, &credentials).map(|()| credentials)
+        })
+        .await
+        .map_err(credential::offload_failure)??;
+        Ok(Claude::resolved(credentials, None))
+    }
+
+    pub async fn finish_document(
+        &self,
+        client: &reqwest::Client,
+        pasted: &Redacted<String>,
+    ) -> Result<LoginDocument, ClaudeError> {
+        let credentials = self.exchange(client, pasted).await?;
+        Ok(LoginDocument {
+            document: credential::document(&credentials)?,
+            scopes: credentials.scopes,
+        })
+    }
+
+    async fn exchange(
+        &self,
+        client: &reqwest::Client,
+        pasted: &Redacted<String>,
+    ) -> Result<ClaudeCredentials, ClaudeError> {
         let (code, state) = pasted
             .expose()
             .trim()
@@ -266,7 +308,7 @@ impl ClaudeLogin {
             return Err(ClaudeError::NoGrantedScopes);
         }
         let expires_at = answer.expires_at()?;
-        let credentials = ClaudeCredentials {
+        Ok(ClaudeCredentials {
             version: AUTH_VERSION,
             access: answer.access_token,
             refresh: answer.refresh_token.ok_or_else(|| {
@@ -274,14 +316,7 @@ impl ClaudeLogin {
             })?,
             expires_at,
             scopes,
-        };
-        let path = auth_path.to_path_buf();
-        let credentials = offload(move || {
-            credential::publish::<Claude>(&path, &credentials).map(|()| credentials)
         })
-        .await
-        .map_err(credential::offload_failure)??;
-        Ok(Claude::resolved(credentials, None))
     }
 }
 
