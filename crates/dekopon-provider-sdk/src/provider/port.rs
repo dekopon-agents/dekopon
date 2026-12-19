@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::io;
 
-use crate::storage::workspace::{EntryStat, Listing, PoolUsage, StageFrom, StorageError};
+use crate::storage::workspace::{
+    EntryStat, FileWrite, Listing, PoolUsage, StageFrom, StorageError,
+};
 
 pub trait Port {
     fn now_unix_millis(&mut self) -> u64;
@@ -40,6 +42,7 @@ pub trait Port {
 pub trait NativeWorkspace {
     fn open(&mut self, path: &str) -> Result<u32, StorageError>;
     fn stage(&mut self, path: &str, start: StageFrom) -> Result<u32, StorageError>;
+    fn commit_files(&mut self, files: &[FileWrite]) -> Result<(), StorageError>;
     fn stat(&mut self, path: &str) -> Result<Option<EntryStat>, StorageError>;
     fn list(
         &mut self,
@@ -202,7 +205,9 @@ pub(crate) fn signed_download(
 
 pub(crate) mod workspace {
     use super::{CURRENT, NativeWorkspace};
-    use crate::storage::workspace::{EntryStat, Listing, PoolUsage, StageFrom, StorageError};
+    use crate::storage::workspace::{
+        EntryStat, FileWrite, Listing, PoolUsage, StageFrom, StorageError,
+    };
 
     fn call<R>(work: impl FnOnce(&mut dyn NativeWorkspace) -> R) -> R {
         CURRENT.with(|current| {
@@ -290,6 +295,9 @@ pub(crate) mod workspace {
     }
     pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
         call(|host| host.stage(path, start)).map(StagedFile)
+    }
+    pub(crate) fn commit_files(files: &[FileWrite]) -> Result<(), StorageError> {
+        call(|host| host.commit_files(files))
     }
     pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
         call(|host| host.stat(path))

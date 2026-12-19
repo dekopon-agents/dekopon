@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 #[path = "fixture/workspace_component.rs"]
 mod workspace_component;
 
-use workspace_component::{CAPABILITY, MEMORY_BYTES, PATH, PROVIDER};
+use workspace_component::{CAPABILITY, MEMORY_BYTES, PATH, PROVIDER, SECOND_PATH, Writes};
 
 struct Host {
     _directory: tempfile::TempDir,
@@ -37,11 +37,11 @@ struct Host {
 }
 
 impl Host {
-    async fn new() -> Self {
+    async fn new(writes: Writes) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut component = tempfile::NamedTempFile::new().unwrap();
         component
-            .write_all(workspace_component::wat().as_bytes())
+            .write_all(workspace_component::wat(writes).as_bytes())
             .unwrap();
         let storage = StorageHost::open(
             directory.path().canonicalize().unwrap().join("storage"),
@@ -154,7 +154,11 @@ impl Host {
     }
 
     fn read(&self) -> Option<String> {
-        let file = self.workspace().pool().open(PATH).ok()?;
+        self.read_at(PATH)
+    }
+
+    fn read_at(&self, path: &str) -> Option<String> {
+        let file = self.workspace().pool().open(path).ok()?;
         Some(String::from_utf8(file.read_at(0, 1024).unwrap()).unwrap())
     }
 }
@@ -182,7 +186,7 @@ fn hold() -> (
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_write_publishes_on_commit_and_not_before() {
-    let host = Host::new().await;
+    let host = Host::new(Writes::Staged).await;
     host.put("old", 30_000, None).await.unwrap();
     let (hold, signal, write) = hold();
     let (put, held) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
@@ -200,7 +204,7 @@ async fn a_held_write_publishes_on_commit_and_not_before() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_commit_releases_guest_memory_and_uncommitted_files() {
-    let host = Host::new().await;
+    let host = Host::new(Writes::Staged).await;
     let (hold, signal, write) = hold();
     let (consumer, (files, producer)) =
         tokio::join!(host.put("consumer", 30_000, Some(hold)), async {
@@ -221,7 +225,7 @@ async fn a_waiting_commit_releases_guest_memory_and_uncommitted_files() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_discarded_or_abandoned_hold_keeps_the_old_file() {
-    let host = Host::new().await;
+    let host = Host::new(Writes::Staged).await;
     host.put("old", 30_000, None).await.unwrap();
     for discard in [true, false] {
         let (hold, signal, write) = hold();
@@ -247,7 +251,7 @@ async fn a_discarded_or_abandoned_hold_keeps_the_old_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unanswered_hold_is_discarded_when_the_invocation_deadline_passes() {
-    let host = Host::new().await;
+    let host = Host::new(Writes::Staged).await;
     host.put("old", 30_000, None).await.unwrap();
     let (hold, signal, write) = hold();
     let (put, ()) = tokio::join!(host.put("new", 1_000, Some(hold)), async {
@@ -264,7 +268,7 @@ async fn an_unanswered_hold_is_discarded_when_the_invocation_deadline_passes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_that_cannot_publish_fails_the_invocation() {
-    let host = Host::new().await;
+    let host = Host::new(Writes::Staged).await;
     let (hold, signal, write) = hold();
     let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
         signal.await.unwrap();
@@ -276,4 +280,26 @@ async fn a_commit_that_cannot_publish_fails_the_invocation() {
         matches!(*failure.error, BrokerHostError::Storage { .. }),
         "{failure}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_on_commit() {
+    let host = Host::new(Writes::Batch).await;
+    let put = host.put("old", 30_000, None).await.unwrap();
+    let evidence = put.storage.unwrap();
+    assert_eq!((evidence.operations, evidence.syncs), (1, 2));
+    for (decision, expected) in [(HeldWrite::Discard, "old"), (HeldWrite::Commit, "new")] {
+        let (hold, signal, write) = hold();
+        let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
+            signal.await.unwrap();
+            assert_eq!(host.read_at(SECOND_PATH), written("old"));
+            write.send(decision).unwrap();
+        });
+        assert_eq!(
+            put.unwrap().storage.map(|evidence| evidence.operations),
+            Some(1)
+        );
+        assert_eq!(host.read_at(PATH), written(expected));
+        assert_eq!(host.read_at(SECOND_PATH), written(expected));
+    }
 }

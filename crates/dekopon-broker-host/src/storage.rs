@@ -6,8 +6,9 @@ use std::{
 
 use dekopon_core::{CallUsage, offload};
 use dekopon_storage_host::{
-    Durability, FileStat, OpenOptions, Pool, QuotaLimit, StagedFile, StorageEvidence,
-    StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile, WorkspaceSession,
+    CommitFilesError, Durability, FileStat, FileWrite, OpenOptions, Pool, QuotaLimit, StagedFile,
+    StorageEvidence, StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile,
+    WorkspaceSession,
 };
 use wasmtime::component::{Resource, ResourceTable};
 
@@ -307,6 +308,49 @@ impl StorageState {
                 Err(ws_failure(path, ws::Failure::Io))
             }
         }
+    }
+
+    // The session leaves its slot for the blocking work and returns to it after; a worker panic
+    // leaves the slot empty, so `finish` fails the invocation instead of publishing.
+    async fn commit_files(&mut self, files: Vec<FileWrite>) -> Result<(), ws::StorageError> {
+        let (slot, violation) = match self {
+            Self::Workspace {
+                session, violation, ..
+            } => (session, violation),
+            Self::Disabled { attempted } => {
+                *attempted = true;
+                return Err(ws_failure("", ws::Failure::PermissionDenied));
+            }
+            Self::Active { violation, .. } => {
+                *violation = Some(StorageRejection::Interface);
+                return Err(ws_failure("", ws::Failure::PermissionDenied));
+            }
+        };
+        let Some(mut session) = slot.take() else {
+            *violation = Some(StorageRejection::Interface);
+            return Err(ws_failure("", ws::Failure::PermissionDenied));
+        };
+        let joined = offload_storage(move || {
+            let result = session.commit_files(&files);
+            (session, result)
+        })
+        .await;
+        let Ok((mut session, result)) = joined else {
+            return Err(ws_failure("", ws::Failure::Io));
+        };
+        let result = match result {
+            Ok(()) => Ok(()),
+            Err(CommitFilesError::Limit(error)) => {
+                *violation = Some(StorageRejection::Class(error.class()));
+                Err(ws_failure("", ws::Failure::Io))
+            }
+            Err(CommitFilesError::Entry(error)) => {
+                session.note_failure(&error);
+                Err(ws_error(error))
+            }
+        };
+        *slot = Some(session);
+        result
     }
 
     fn settle<T>(
@@ -620,6 +664,20 @@ impl ws::Host for StoreState {
             })?),
             Err(error) => Err(error),
         })
+    }
+
+    async fn commit_files(
+        &mut self,
+        files: Vec<ws::FileWrite>,
+    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let files = files
+            .into_iter()
+            .map(|file| FileWrite {
+                path: file.path,
+                bytes: file.bytes,
+            })
+            .collect();
+        Ok(self.storage.commit_files(files).await)
     }
 
     async fn stat(

@@ -97,9 +97,10 @@ pub struct TestWorkspaceSession {
 }
 
 impl TestWorkspaceSession {
-    pub fn finish(mut self, succeeded: bool) -> Result<(), BrokerHostError> {
+    pub fn finish(mut self, succeeded: bool) -> Result<u64, BrokerHostError> {
         let violation = self.state.storage.violation();
-        self.handle
+        let evidence = self
+            .handle
             .block_on(self.state.storage.finish(succeeded))
             .map_err(|source| BrokerHostError::Storage { source })?;
         match violation {
@@ -108,7 +109,7 @@ impl TestWorkspaceSession {
                 capability: self.capability,
                 reason,
             }),
-            None => Ok(()),
+            None => Ok(evidence.map_or(0, |evidence| evidence.operations)),
         }
     }
 }
@@ -133,6 +134,20 @@ impl NativeWorkspace for TestWorkspaceSession {
             start.into(),
         ));
         trap(staged).map(|staged| staged.rep()).map_err(error)
+    }
+
+    fn commit_files(&mut self, files: &[sdk::FileWrite]) -> Result<(), sdk::StorageError> {
+        let files = files
+            .iter()
+            .map(|file| ws::FileWrite {
+                path: file.path.clone(),
+                bytes: file.bytes.clone(),
+            })
+            .collect();
+        let committed = self
+            .handle
+            .block_on(ws::Host::commit_files(&mut self.state, files));
+        trap(committed).map_err(error)
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<sdk::EntryStat>, sdk::StorageError> {

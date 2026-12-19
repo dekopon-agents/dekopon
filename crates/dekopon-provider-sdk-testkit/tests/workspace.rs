@@ -6,7 +6,7 @@ use dekopon_provider_sdk::{
     clap::Parser,
     provider::{
         Capability, Code, Failure, Proposal, Provider, Stdout, Storage, Usage, Workspace,
-        workspace::{EntryKind, Failure as Refused, StageFrom, StorageError},
+        workspace::{EntryKind, Failure as Refused, FileWrite, StageFrom, StorageError},
     },
 };
 use dekopon_provider_sdk_testkit::{Native, StorageAccess, Workspace as Pool};
@@ -32,6 +32,8 @@ enum Name {
     Exercise,
     CommitThenFail,
     Read,
+    Batch,
+    ReadBatch,
 }
 
 enum Broke {
@@ -95,6 +97,14 @@ impl Capability for Step {
                 staged.commit()?;
                 return Err(Broke::Deliberate);
             }
+            Name::Batch => {
+                pool.commit_files(&BATCH.map(|path| FileWrite {
+                    path: path.to_owned(),
+                    bytes: path.as_bytes().to_vec(),
+                }))?;
+                json!({})
+            }
+            Name::ReadBatch => json!(BATCH.map(|path| read(&pool, path).unwrap())),
             Name::Read => {
                 let files = ["notes/a.txt", "notes/b.txt", "notes/d.txt", "scratch.txt"]
                     .map(|path| read(&pool, path).unwrap());
@@ -104,6 +114,8 @@ impl Capability for Step {
         writeln!(out, "{value}").map_err(|_closed| Broke::Output)
     }
 }
+
+const BATCH: [&str; 3] = ["batch-a.txt", "batch-b.txt", "batch-c.txt"];
 
 fn read(pool: &Storage<Workspace>, path: &str) -> Result<Option<String>, StorageError> {
     match pool.open(path) {
@@ -263,4 +275,16 @@ fn native_workspace_need_without_a_pool_still_requires_the_component_harness() {
     let output = Native::<Files>::new().call("files.step", r#"{"step":"read"}"#);
     assert_ne!(output.status, 0);
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn files_committed_in_one_call_cost_one_host_call_and_publish_when_the_call_succeeds() {
+    let pool = Pool::new().unwrap();
+    let output = step(&pool, StorageAccess::ReadWrite, "batch");
+    assert_eq!(stdout(&output), json!({}));
+    assert_eq!(output.workspace_calls, Some(1));
+    assert_eq!(
+        stdout(&step(&pool, StorageAccess::ReadOnly, "read-batch")),
+        json!(BATCH)
+    );
 }

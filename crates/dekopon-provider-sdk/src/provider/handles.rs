@@ -371,6 +371,12 @@ impl Storage<Workspace> {
     {
         crate::storage::workspace::stage(path, start)
     }
+    pub fn commit_files(
+        &self,
+        files: &[crate::storage::workspace::FileWrite],
+    ) -> Result<(), crate::storage::workspace::StorageError> {
+        crate::storage::workspace::commit_files(files)
+    }
     pub fn stat(
         &self,
         path: &str,

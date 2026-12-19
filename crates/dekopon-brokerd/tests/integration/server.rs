@@ -61,6 +61,10 @@ mod parked_component;
 #[path = "../fixture/spawn_component.rs"]
 mod spawn_component;
 #[path = "../../../dekopon-broker-host/tests/fixture/workspace_component.rs"]
+#[expect(
+    dead_code,
+    reason = "the pipeline test drives only the staged writer; broker-host tests the batch one"
+)]
 mod workspace_component;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
@@ -3188,7 +3192,10 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
     let component = directory.path().join("ws-probe.wasm");
     fs::write(
         &component,
-        wat::parse_str(workspace_component::wat()).unwrap(),
+        wat::parse_str(workspace_component::wat(
+            workspace_component::Writes::Staged,
+        ))
+        .unwrap(),
     )
     .unwrap();
     let root = directory.path().canonicalize().unwrap().join("storage");
