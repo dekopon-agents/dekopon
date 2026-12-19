@@ -1679,6 +1679,45 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_after_a_gap_survive_spool_settlement_without_joining_the_prefix() {
+        let producer = r#"awk 'BEGIN { for (i=0; i<4200; i++) printf "%04095d\n", i }'"#;
+        let expected: String = (0..4096).map(|i| format!("{i:04095}\n")).collect();
+        let cut = "dekopon-shell: incomplete input: capture cut short by 425984 bytes";
+        let named = format!("{{ {producer} >&2; }} 2>buf; cat buf");
+        for (script, status, diagnostic) in [
+            (format!("{named}; grep 0 buf"), ExitCode::FAILURE, cut),
+            (format!("{named}; cat buf | cat"), ExitCode::FAILURE, cut),
+            (
+                format!(r#"{named}; printf '%s\n' "$(cat buf)""#),
+                ExitCode::FAILURE,
+                cut,
+            ),
+            (
+                format!("{producer} | cat >&2; no_such_command"),
+                ExitCode::NOT_FOUND,
+                "dekopon-shell: no_such_command: command not found",
+            ),
+        ] {
+            let outcome = spooling_run(&script);
+            assert_eq!(outcome.exit_code, status, "{script}");
+            assert!(spooled_bytes(&outcome) == expected.as_bytes(), "{script}");
+            let (preview, receipt) = outcome.whole.unwrap().settle(
+                crate::Kept::Spooled {
+                    id: "output".into(),
+                },
+                outcome.output,
+            );
+            assert_eq!(receipt.spool(), Some(("output", expected.len() as u64)));
+            assert_eq!(receipt.bytes, 17_203_200 + diagnostic.len() as u64 + 1);
+            assert_eq!(receipt.lines, 4201);
+            assert!(
+                preview.ends_with(&format!("\n...\n{diagnostic}")),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
     fn a_value_budget_gap_cannot_turn_into_a_whole_copy_after_merging() {
         let outcome = spooling_run(
             r#"awk 'BEGIN { for (i=0; i<4400; i++) printf "%04095d\n", i }' >buf

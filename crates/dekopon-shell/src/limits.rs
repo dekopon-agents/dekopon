@@ -172,14 +172,6 @@ impl Capture {
             .newlines
             .saturating_add(bytes.iter().filter(|byte| **byte == b'\n').count() as u64);
         self.open_line = last != b'\n';
-        if self.gap {
-            return;
-        }
-        let into_head = bytes
-            .len()
-            .min(self.over.get().saturating_sub(self.head.len()));
-        let (first, rest) = bytes.split_at(into_head);
-        self.head.extend_from_slice(first);
         let keep = self.half().saturating_add(1);
         if bytes.len() >= keep {
             self.tail.clear();
@@ -190,6 +182,14 @@ impl Capture {
                 self.tail.drain(..self.tail.len() - keep);
             }
         }
+        if self.gap {
+            return;
+        }
+        let into_head = bytes
+            .len()
+            .min(self.over.get().saturating_sub(self.head.len()));
+        let (first, rest) = bytes.split_at(into_head);
+        self.head.extend_from_slice(first);
         self.copy = match std::mem::replace(&mut self.copy, Spill::Held) {
             Spill::Held if rest.is_empty() => Spill::Held,
             Spill::Held => match SpoolCopy::open(&self.head) {
@@ -220,8 +220,8 @@ impl Capture {
         let tail = self.tail.strip_suffix(b"\n").unwrap_or(&self.tail);
         let window = &tail[tail.len().saturating_sub(half.saturating_add(1))..];
         let mut last = match window.iter().position(|byte| *byte == b'\n') {
-            Some(start) => &window[start + 1..],
-            None => &window[window.len().saturating_sub(half)..],
+            Some(start) if window.len() > half => &window[start + 1..],
+            Some(_) | None => &window[window.len().saturating_sub(half)..],
         };
         while let Some((byte, rest)) = last.split_first()
             && byte & 0xC0 == 0x80
@@ -314,6 +314,7 @@ impl OutputBuffer {
             whole.newlines = whole.newlines.saturating_add(newlines);
             whole.open_line = open;
             whole.gap = true;
+            whole.tail.clear();
             if let Spill::Held = whole.copy {
                 whole.copy = match SpoolCopy::open(&whole.head) {
                     Ok(copy) => Spill::Spilled(copy),
@@ -915,12 +916,13 @@ mod tests {
         buffer.push_fragment("last\n");
         let whole = buffer.take_whole().unwrap();
         assert_eq!(copied(&whole), b"first\n");
-        let (_, receipt) = whole.settle(
+        let (preview, receipt) = whole.settle(
             Kept::Spooled {
                 id: "example".into(),
             },
             buffer.render(),
         );
+        assert_eq!(preview, "first\n...\nlast");
         assert_eq!(receipt.bytes, 20);
         assert_eq!(receipt.lines, 3);
         assert_eq!(receipt.spool(), Some(("example", 6)));
@@ -929,6 +931,21 @@ mod tests {
                 .to_string()
                 .contains("the first 6 bytes are in spool/example")
         );
+    }
+
+    #[test]
+    fn the_preview_resumes_after_each_gap_but_the_copy_stops_at_the_first() {
+        let mut buffer = spooling();
+        buffer.push_fragment("first\n");
+        buffer.omitted(4, 1, false);
+        buffer.push_fragment("middle\n");
+        buffer.omitted(5, 1, false);
+        buffer.push_fragment("error\n");
+        buffer.push_fragment("details\n");
+        let whole = buffer.take_whole().unwrap();
+        assert_eq!(copied(&whole), b"first\n");
+        assert_eq!(whole.preview, "first\n...\nerror\ndetails");
+        assert_eq!((whole.bytes, whole.lines), (36, 6));
     }
 
     #[test]
