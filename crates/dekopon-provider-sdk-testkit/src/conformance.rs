@@ -107,7 +107,7 @@ fn declared_imports(set: ImportSet) -> BTreeSet<String> {
         ),
         (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.1.2"),
         (ImportSet::ASSETS, ASSET_IMPORT),
-        (ImportSet::SPAWN, "dekopon:spawn/run@0.1.0"),
+        (ImportSet::SPAWN, "dekopon:spawn/run@0.2.0"),
         (ImportSet::STOP, "dekopon:stop/work@0.1.0"),
     ]
     .into_iter()
@@ -277,9 +277,9 @@ mod tests {
         let spawn = <provider::Spawn as provider::Needs>::IMPORTS;
         assert_eq!(
             declared_imports(spawn),
-            imports(&["dekopon:spawn/run@0.1.0", STDIO])
+            imports(&["dekopon:spawn/run@0.2.0", STDIO])
         );
-        check_imports(spawn, imports(&["dekopon:spawn/run@0.1.0", STDIO])).unwrap();
+        check_imports(spawn, imports(&["dekopon:spawn/run@0.2.0", STDIO])).unwrap();
         assert!(check_imports(spawn, imports(&[STDIO])).is_err());
     }
 

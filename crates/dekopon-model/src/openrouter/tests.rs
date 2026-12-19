@@ -220,6 +220,7 @@ async fn text_only_assistant_replay_omits_empty_tool_calls() {
             .await
             .unwrap();
         let request: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(request.get("tools").is_none() && request.get("tool_choice").is_none());
         let assistant = &request["messages"][0];
         assert!(assistant.get("tool_calls").is_none());
         assert!(assistant.get("reasoning_details").is_none());

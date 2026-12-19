@@ -64,7 +64,7 @@ pub(crate) fn parse_arguments(
     let operand = words.next().cloned();
     if let Some(extra) = words.next() {
         return Err(CommandFailure::usage(format!(
-            "sed: {extra:?} is a second input; sed reads one buffer or stdin"
+            "sed: {extra:?} is a second input; sed reads one buffer, workspace file or stdin"
         )));
     }
     Ok((

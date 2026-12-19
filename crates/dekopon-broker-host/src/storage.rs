@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_core::offload;
+use dekopon_core::{CallUsage, offload};
 use dekopon_storage_host::{
     Durability, FileStat, OpenOptions, Pool, QuotaLimit, StagedFile, StorageEvidence,
     StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile, WorkspaceSession,
@@ -35,7 +35,7 @@ pub struct StagedFileResource {
 
 #[derive(Debug)]
 pub struct CommitHold {
-    pub held: tokio::sync::oneshot::Sender<()>,
+    pub held: tokio::sync::oneshot::Sender<Option<CallUsage>>,
     pub write: tokio::sync::oneshot::Receiver<dekopon_broker_protocol::HeldWrite>,
 }
 
@@ -46,12 +46,12 @@ pub(crate) enum Settled {
 }
 
 impl CommitHold {
-    pub(crate) async fn wait(self, remaining: Duration) -> Settled {
+    pub(crate) async fn wait(self, usage: Option<CallUsage>, remaining: Duration) -> Settled {
         if remaining.is_zero() {
             return Settled::Expired;
         }
         let deadline = tokio::time::Instant::now().checked_add(remaining);
-        if self.held.send(()).is_err() {
+        if self.held.send(usage).is_err() {
             return Settled::Gone;
         }
         let decision = match deadline {
@@ -1282,12 +1282,12 @@ mod workspace_tests {
         let (held, signal) = oneshot::channel();
         let (send, write) = oneshot::channel();
         let remaining = Duration::from_secs(1);
-        let settlement = CommitHold { held, write }.wait(remaining);
+        let settlement = CommitHold { held, write }.wait(None, remaining);
         tokio::pin!(settlement);
         tokio::select! {
             biased;
             _ = &mut settlement => panic!("the hold settled without a decision"),
-            signal = signal => signal.unwrap(),
+            signal = signal => assert_eq!(signal.unwrap(), None),
         }
         tokio::time::advance(remaining).await;
         send.send(HeldWrite::Commit).unwrap();

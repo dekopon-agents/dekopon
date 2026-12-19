@@ -1,10 +1,10 @@
 use parking_lot::Mutex;
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
-    io,
-    os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _},
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -26,6 +26,9 @@ use crate::{
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
+const SPOOL_DIR: &str = "spool";
+const SPOOL_RECORDS: &str = "spools";
+const SPOOL_COPY_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
@@ -198,6 +201,12 @@ pub struct Carried {
     pub present: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Spooled {
+    Written { path: String },
+    NoPool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSweep {
     pub(crate) examined: u64,
@@ -359,6 +368,21 @@ impl Workspace {
             ),
         }
         result.map(|()| carried)
+    }
+
+    // A conversation that never opened its workspace gets no pool from a spool.
+    pub(crate) fn spool(
+        &self,
+        identity: &PoolIdentity,
+        name: &str,
+        source: &File,
+        len: u64,
+    ) -> Result<Spooled, WorkspaceError> {
+        let Some(pool) = self.pools.lock().get(identity).map(Arc::clone) else {
+            return Ok(Spooled::NoPool);
+        };
+        pool.spool(name, source, len)
+            .map(|path| Spooled::Written { path })
     }
 
     pub(crate) fn lock_stats(&self) -> LockSnapshot {
@@ -594,6 +618,118 @@ pub struct Pool {
     ledger: PoolLedger,
     locks: PathLocks,
     shared: Arc<Shared>,
+    spools: Mutex<VecDeque<SpoolRecord>>,
+}
+
+// A path alone could name a file an agent wrote over a spool, so eviction also matches the inode,
+// length and mtime the broker wrote. The device is left out because a remount may renumber it.
+#[derive(Debug)]
+struct SpoolRecord {
+    path: WsPath,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl SpoolRecord {
+    fn of(path: WsPath, meta: &fs::Metadata) -> Self {
+        Self {
+            path,
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file()
+            && (meta.ino(), meta.len(), (meta.mtime(), meta.mtime_nsec()))
+                == (self.ino, self.len, self.mtime)
+    }
+
+    fn live(&self, tree: &Path) -> bool {
+        match fs::symlink_metadata(tree.join(self.path.encoded())) {
+            Ok(meta) => self.matches(&meta),
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
+    fn line(&self) -> String {
+        let (seconds, nanos) = self.mtime;
+        format!(
+            "{} {} {seconds} {nanos} {}\n",
+            self.ino, self.len, self.path
+        )
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.splitn(5, ' ');
+        let ino = fields.next()?.parse().ok()?;
+        let len = fields.next()?.parse().ok()?;
+        let seconds = fields.next()?.parse().ok()?;
+        let nanos = fields.next()?.parse().ok()?;
+        let path = WsPath::parse(fields.next()?).ok()?;
+        Some(Self {
+            path,
+            ino,
+            len,
+            mtime: (seconds, nanos),
+        })
+    }
+}
+
+// Oldest first, so eviction order survives a restart; records whose file is gone are dropped.
+fn load_spools(dir: &Path, tree: &Path) -> VecDeque<SpoolRecord> {
+    let text = match fs::read_to_string(dir.join(SPOOL_RECORDS)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return VecDeque::new(),
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "storage_fs_spool_records_unread",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            );
+            return VecDeque::new();
+        }
+    };
+    let mut unparsed = 0_u64;
+    let records = text
+        .lines()
+        .filter_map(|line| {
+            let record = SpoolRecord::parse(line);
+            unparsed += u64::from(record.is_none());
+            record
+        })
+        .filter(|record| record.live(tree))
+        .collect();
+    if unparsed > 0 {
+        dekopon_core::warn_event!(
+            event: "storage_fs_spool_records_unparsed",
+            class: "malformed-record",
+            storage.fs.records = unparsed
+        );
+    }
+    records
+}
+
+const fn evictable(error: &WorkspaceError) -> bool {
+    match error.failure {
+        Failure::QuotaExceeded(refusal) => match refusal.limit {
+            QuotaLimit::PoolBytes | QuotaLimit::PoolFiles => true,
+            QuotaLimit::FileBytes | QuotaLimit::TotalBytes | QuotaLimit::FreeDisk => false,
+        },
+        Failure::NotFound
+        | Failure::AlreadyExists
+        | Failure::InvalidPath
+        | Failure::NameTooLong
+        | Failure::NotADirectory
+        | Failure::IsADirectory
+        | Failure::NotEmpty
+        | Failure::PermissionDenied
+        | Failure::Closed
+        | Failure::Io => false,
+    }
 }
 
 fn host_failure(path: &WsPath) -> impl Fn(io::Error) -> WorkspaceError + '_ {
@@ -610,14 +746,114 @@ impl Pool {
         entries: u64,
     ) -> Self {
         let limits = config.limits_for(identity.agent());
+        let tree = dir.join("tree");
+        let spools = load_spools(&dir, &tree);
         Self {
-            tree: dir.join("tree"),
+            tree,
             stage: dir.join("stage"),
             dir,
             identity,
             ledger: PoolLedger::new(limits, bytes, entries),
             locks: PathLocks::default(),
             shared: Arc::clone(shared),
+            spools: Mutex::new(spools),
+        }
+    }
+
+    fn spool(
+        self: &Arc<Self>,
+        name: &str,
+        source: &File,
+        len: u64,
+    ) -> Result<String, WorkspaceError> {
+        let raw = format!("{SPOOL_DIR}/{name}");
+        if name.contains(['/', '\n']) {
+            return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
+        }
+        let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
+        self.touch();
+        if !self.make_parents(&path)? {
+            return Err(WorkspaceError::new(&path, Failure::NotADirectory));
+        }
+        let staged = loop {
+            let attempt = self.stage(&raw, StageFrom::Empty).and_then(|mut staged| {
+                staged.staging.copy_range(source, len)?;
+                Ok(staged)
+            });
+            match attempt {
+                Ok(staged) => break staged,
+                Err(error) if evictable(&error) && self.evict_spool()? => {}
+                Err(error) => return Err(error),
+            }
+        };
+        let meta = staged
+            .staging
+            .file
+            .metadata()
+            .map_err(host_failure(&path))?;
+        if !staged.publish_absent()? {
+            return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
+        }
+        let mut spools = self.spools.lock();
+        spools.retain(|record| record.live(&self.tree));
+        spools.push_back(SpoolRecord::of(path, &meta));
+        self.persist_spools(&spools);
+        Ok(raw)
+    }
+
+    // The record lock is held across eviction and the rewrite so the file keeps the queue's order.
+    fn evict_spool(&self) -> Result<bool, WorkspaceError> {
+        let mut spools = self.spools.lock();
+        let evicted = loop {
+            let Some(record) = spools.pop_front() else {
+                break Ok(false);
+            };
+            let _guard = self.locks.lock(&[&record.path], &self.shared.lock_stats);
+            let host = self.host_path(&record.path);
+            let meta = match fs::symlink_metadata(&host) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => break Err(WorkspaceError::io(&record.path, &error)),
+            };
+            if !record.matches(&meta) {
+                continue;
+            }
+            if let Err(error) = fs::remove_file(&host) {
+                break Err(WorkspaceError::io(&record.path, &error));
+            }
+            self.shared.ledger.release_bytes(&self.ledger, meta.len());
+            BrokerLedger::release_entry(&self.ledger);
+            tracing::info!(
+                event = "storage_fs_spool_evicted",
+                storage.fs.bytes = meta.len(),
+                "storage.fs.spool.evicted"
+            );
+            break Ok(true);
+        };
+        self.persist_spools(&spools);
+        evicted
+    }
+
+    // A lost rewrite leaves spools on disk as ordinary files that eviction no longer knows.
+    fn persist_spools(&self, spools: &VecDeque<SpoolRecord>) {
+        let path = self.dir.join(SPOOL_RECORDS);
+        let next = self.dir.join("spools.next");
+        let text = spools.iter().map(SpoolRecord::line).collect::<String>();
+        let written = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&next)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .and_then(|()| fs::rename(&next, &path));
+        if let Err(error) = written {
+            dekopon_core::warn_event!(
+                event: "storage_fs_spool_records_unwritten",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            );
         }
     }
 
@@ -1030,6 +1266,32 @@ impl Staging {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(WorkspaceError::io(&self.path, &error)),
         }
+    }
+
+    // Positional reads leave the sender's file offset alone, and the claimed length is reserved
+    // up front so a quota refusal comes before any byte is copied.
+    fn copy_range(&mut self, source: &File, len: u64) -> Result<(), WorkspaceError> {
+        let _hold = self.reserve_write(0, len)?;
+        let mut buffer = vec![0_u8; SPOOL_COPY_CHUNK];
+        let mut offset = 0_u64;
+        let copied = loop {
+            let want = usize::try_from(len.saturating_sub(offset))
+                .map_or(SPOOL_COPY_CHUNK, |left| left.min(SPOOL_COPY_CHUNK));
+            if want == 0 {
+                break Ok(());
+            }
+            match source.read_at(&mut buffer[..want], offset) {
+                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => match self.file.write_all_at(&buffer[..read], offset) {
+                    Ok(()) => offset = offset.saturating_add(read as u64),
+                    Err(error) => break Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        self.reconcile()?;
+        copied.map_err(host_failure(&self.path))
     }
 
     // Committed files are only ever replaced, never written in place, so the open handle's

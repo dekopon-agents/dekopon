@@ -61,7 +61,7 @@ pub use config::{
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
-    HARD_MAX_PROVIDER_COMPONENT_BYTES, HARD_MAX_PROVIDER_MANIFEST_BYTES,
+    AccessComparison, HARD_MAX_PROVIDER_COMPONENT_BYTES, HARD_MAX_PROVIDER_MANIFEST_BYTES,
     HARD_MAX_PROVIDER_STATE_BYTES, HARD_MAX_PROVIDER_STORE_BLOBS, HARD_MAX_PROVIDER_STORE_BYTES,
     PROVIDER_ARTIFACT_TYPE, PROVIDER_LAYER_MEDIA_TYPE, ProviderLock, ProviderLockApiVersion,
     ProviderManager, ProviderManagerError, ProviderManagerOptions, ProviderManagerPaths,
@@ -345,6 +345,7 @@ pub struct CheckReport {
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
     pub continuity: Option<dekopon_broker::ContinuityReport>,
+    pub access: Option<AccessComparison>,
     private_sources: Vec<PathBuf>,
     materialized: bool,
     pub peak_rss_bytes: Option<u64>,
@@ -956,7 +957,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 }
                 (true, Some(providers)) => {
                     provider_lock_file = Some(providers.store.join(PROVIDER_LOCK_FILE));
-                    match resolve_provider_set(providers, uid, report.timings.as_mut()).await {
+                    match resolve_provider_set(providers, uid, &mut report).await {
                         Ok((sources, cwasm_dir)) => {
                             config.host_options.cwasm_dir =
                                 (!config.compile_on_load).then_some(cwasm_dir);
@@ -1531,7 +1532,7 @@ const PROVIDER_LOCK_FILE: &str = "providers.lock.yaml";
 async fn resolve_provider_set(
     providers: CheckProviders,
     uid: u32,
-    mut timings: Option<&mut CheckTimings>,
+    report: &mut CheckReport,
 ) -> Result<(Vec<dekopon_broker_host::LockedProviderSource>, PathBuf), BrokerdError> {
     let mut directory = tokio::fs::DirBuilder::new();
     directory.mode(0o700);
@@ -1557,13 +1558,29 @@ async fn resolve_provider_set(
     })
     .await
     .map_err(BrokerdError::ProviderSet)?;
-    manager
-        .sync_for_check(providers.download_concurrency, timings.as_deref_mut())
+    let synced = manager
+        .sync_for_check(providers.download_concurrency, report.timings.as_mut())
         .await
         .map_err(BrokerdError::ProviderSet)?;
+    match &synced.access {
+        AccessComparison::NoPreviousLock => {
+            report
+                .warnings
+                .push(StartupWarning::AccessWithoutPreviousLock);
+        }
+        AccessComparison::Failed { cause } => {
+            report
+                .warnings
+                .push(StartupWarning::AccessComparisonFailed {
+                    cause: cause.clone(),
+                });
+        }
+        AccessComparison::Unchanged | AccessComparison::Changed { .. } => {}
+    }
+    report.access = Some(synced.access);
     let started = Instant::now();
     let precompiled = manager.precompile().await;
-    if let Some(timings) = timings {
+    if let Some(timings) = &mut report.timings {
         let cache = precompiled.as_ref().ok().map(|report| CompiledCacheCounts {
             hits: report.providers - report.compiled,
             misses: report.compiled,
@@ -2052,6 +2069,10 @@ pub enum StartupWarning {
     RelaxedVerification { stage: Stage },
     #[error("attestor scope {scope} covers the kinds {}", kinds.join(", "))]
     ScopeKinds { scope: String, kinds: Vec<String> },
+    #[error("provider access not compared: the store held no previous provider lock")]
+    AccessWithoutPreviousLock,
+    #[error("provider access not compared: {cause}")]
+    AccessComparisonFailed { cause: String },
 }
 
 impl StartupWarning {
@@ -2096,6 +2117,13 @@ impl StartupWarning {
                 { audit.event = "config.startup.warning", reason = "wildcard-kind-scope" },
                 "{self}"
             ),
+            Self::AccessWithoutPreviousLock | Self::AccessComparisonFailed { .. } => {
+                dekopon_core::warn_event!(
+                    target: "dekopon_brokerd::audit",
+                    { audit.event = "config.startup.warning", reason = "access-not-compared" },
+                    "{self}"
+                )
+            }
             Self::DefaultSecretsUnchecked
             | Self::SecretRequired { .. }
             | Self::IdentitiesRequired => dekopon_core::warn_event!(

@@ -14,17 +14,15 @@ Use the [policy example](authorization.md#example) and its request `forbid`.
 ## Route and model limits
 
 A route defaults to 100 model steps and 256 capability calls per turn. The script timeout is
-330,000 ms (5 minutes 30 seconds) and the turn deadline is 1,800,000 ms (30 minutes). OpenRouter and
-OpenAI-compatible models default `generation.maxOutputTokens` to 32,768.
+330,000 ms and the turn deadline is 1,800,000 ms. OpenRouter and OpenAI-compatible models default
+`generation.maxOutputTokens` to 32,768.
 For each limit, raise for wiggle room, lower to tighten the leash.
 
 For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
 `maxTokens` uses the field Ollama accepts.
 
-`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime (300,000 ms if
-omitted). It grants no permission. Nested jobs inherit their root deadline and share its budgets.
-`sessions.wakes.watchProbeMaxRuntimeMs` sets the per-check limit independently of script and job
-deadlines. It defaults to 330,000 ms and is capped at `minWatchIntervalMs`.
+`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime. It grants no permission.
+Nested jobs inherit their root deadline and share its budgets.
 
 ## Configure chat actions
 
@@ -64,9 +62,11 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
   `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
-  sync Job attaches components to an existing state claim before startup.
-  In Argo CD use a `Sync` hook after its ConfigMap through `broker.providerSync.annotations`.
-  A failed sync leaves the old pod serving.
+  Job attaches components to an existing state claim before startup.
+- **Show access changes before merge.** Run `dekopon-brokerd check --provider-set … --store …`
+  over a fresh copy of the deployed lock and store; the check advances it. `accessChanges` lists
+  what the sync will refuse. Read them, then set `broker.providerSync.acceptAccessChange` to the
+  hash, approving only that lock transition. `compared: false` means unknown.
 - **Seed the ChatGPT credential once.** Log in on a workstation through
   [`dekopon-model-auth`](../crates/dekopon-model-auth), then export a Secret:
 

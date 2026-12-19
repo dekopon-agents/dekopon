@@ -185,6 +185,32 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
             ["image", "image/heif", "admitted"],
         ),
         (
+            message_webhook("sticker", json!({"id":"789", "mime_type":"image/webp"})),
+            ["sticker", "image/webp", "admitted"],
+        ),
+        (
+            message_webhook(
+                "location",
+                json!({"latitude":1.5, "longitude":2.5, "name":CAPTION, "address":BODY}),
+            ),
+            ["location", "unknown", "admitted"],
+        ),
+        (
+            message_webhook("location", json!({"name":CAPTION})),
+            ["location", "unknown", "invalid-location"],
+        ),
+        (
+            message_webhook(
+                "contacts",
+                json!([{"name":{"formatted_name":CAPTION}, "phones":[{"phone":"15550000001"}]}]),
+            ),
+            ["contacts", "unknown", "admitted"],
+        ),
+        (
+            message_webhook("contacts", json!([])),
+            ["contacts", "unknown", "invalid-contacts"],
+        ),
+        (
             message_webhook("future-type", document),
             ["unknown", "unknown", "unsupported-message"],
         ),
@@ -1210,20 +1236,79 @@ async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched()
 }
 
 #[tokio::test]
-async fn an_unsigned_or_group_document_enqueues_nothing() {
-    for case in ["unsigned", "group"] {
+async fn an_unsigned_or_group_message_enqueues_nothing() {
+    for (kind, content) in [
+        ("document", json!({"id":"789", "mime_type":"image/heif"})),
+        ("sticker", json!({"id":"789", "mime_type":"image/webp"})),
+        ("location", json!({"latitude":1.5, "longitude":2.5})),
+        (
+            "contacts",
+            json!([{"name":{"formatted_name":"Ada Example"}}]),
+        ),
+    ] {
+        for case in ["unsigned", "group"] {
+            let (state, mut receiver) = super::tests::state_and_receiver();
+            let mut body = message_webhook(kind, content.clone());
+            if case == "group" {
+                body["entry"][0]["changes"][0]["value"]["messages"][0]["group_id"] = json!("group");
+            }
+            let body = body.to_string();
+            let mut request = super::tests::signed_request(body.as_bytes());
+            if case == "unsigned" {
+                request.headers_mut().remove("x-hub-signature-256");
+            }
+            receive_webhook(State(state), request).await;
+            assert!(receiver.try_recv().is_err(), "{kind} {case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_signed_location_or_contact_card_becomes_one_message_holding_its_values() {
+    for (kind, content, text) in [
+        (
+            "location",
+            json!({"latitude":37.483307, "longitude":-122.148981, "name":"Example Cafe",
+                "address":"1 Example Way, Springfield", "url":"https://example.invalid/cafe"}),
+            "Shared location: latitude 37.483307, longitude -122.148981\n\
+             Name: Example Cafe\n\
+             Address: 1 Example Way, Springfield",
+        ),
+        (
+            "location",
+            json!({"latitude":-33, "longitude":151.25, "name":"", "address":null}),
+            "Shared location: latitude -33, longitude 151.25",
+        ),
+        (
+            "contacts",
+            json!([
+                {"name":{"formatted_name":"Ada Example", "first_name":"Ada"},
+                 "phones":[{"phone":"+1 (555) 000-0002", "wa_id":"15550000002", "type":"CELL"},
+                           {"phone":"+1 555 000 0003", "type":"HOME"}]},
+                {"name":{"formatted_name":"Grace Sample"}, "phones":[{"phone":"+44 20 7946 0000"}]}
+            ]),
+            "Shared contact: Ada Example (phone: +1 (555) 000-0002, +1 555 000 0003)\n\
+             Shared contact: Grace Sample (phone: +44 20 7946 0000)",
+        ),
+        (
+            "contacts",
+            json!([{"name":{"formatted_name":"Ada Example"}}, {"phones":[{"phone":"+1 555 000 0003"}]}]),
+            "Shared contact: Ada Example (no phone number)\n\
+             Shared contact: no name (phone: +1 555 000 0003)",
+        ),
+    ] {
         let (state, mut receiver) = super::tests::state_and_receiver();
-        let mut body = document_webhook(json!({"id":"789", "mime_type":"image/heif"}));
-        if case == "group" {
-            body["entry"][0]["changes"][0]["value"]["messages"][0]["group_id"] = json!("group");
-        }
-        let body = body.to_string();
-        let mut request = super::tests::signed_request(body.as_bytes());
-        if case == "unsigned" {
-            request.headers_mut().remove("x-hub-signature-256");
-        }
-        receive_webhook(State(state), request).await;
-        assert!(receiver.try_recv().is_err(), "{case}");
+        let body = message_webhook(kind, content).to_string();
+        let response =
+            receive_webhook(State(state), super::tests::signed_request(body.as_bytes())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let delivery = receiver.try_recv().expect("enqueued");
+        let [message] = delivery.messages.as_slices().0 else {
+            panic!("one message");
+        };
+        assert_eq!(message.text, text);
+        assert_eq!(message.input_refusal, None);
+        assert!(message.assets.is_empty());
     }
 }
 
@@ -1232,11 +1317,19 @@ async fn an_unhandled_message_kind_or_refused_image_is_marked_for_refusal_and_ne
     for (kind, body) in [
         (
             "sticker",
-            json!({"id":"789", "mime_type":"image/webp", "animated":false}),
+            json!({"id":"../trap?token", "mime_type":"image/webp"}),
         ),
-        ("location", json!({"latitude":1.5, "longitude":2.5})),
-        ("contacts", json!([{"name":{"formatted_name":"A"}}])),
-        ("image", json!({"id":"789", "mime_type":"image/webp"})),
+        ("sticker", json!({"id":"789", "mime_type":"image/svg+xml"})),
+        ("location", json!({"latitude":1.5, "name":"Example Cafe"})),
+        ("location", json!("1.5, 2.5")),
+        ("contacts", json!([])),
+        ("contacts", json!({"name":{"formatted_name":"A"}})),
+        (
+            "interactive",
+            json!({"type":"button_reply", "button_reply":{"id":"yes", "title":"Yes"}}),
+        ),
+        ("button", json!({"payload":"yes", "text":"Yes"})),
+        ("image", json!({"id":"789", "mime_type":"image/svg+xml"})),
         ("image", json!({"id":"789", "mime_type":"image/gif"})),
         (
             "image",

@@ -45,6 +45,7 @@ mod task;
 mod trace;
 #[cfg(unix)]
 mod trusted_file;
+mod usage;
 mod vm;
 mod wit_codes;
 #[cfg(unix)]
@@ -92,7 +93,11 @@ pub use trusted_file::{
     AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, check_trusted_ancestors,
     check_trusted_metadata, read_trusted_file,
 };
+pub use usage::CallUsage;
 pub use vm::{VM_SESSION_HEADER, VmSession};
+
+// The fs provider reads at most this much in one call, so one `fs cat` reaches every spooled byte.
+pub const MAX_SPOOLED_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 // macOS sets CLOEXEC separately after socketpair and recvmsg, so spawning in between can prevent EOF.
 #[cfg(all(target_os = "macos", feature = "spawn-lock"))]

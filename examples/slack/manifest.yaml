@@ -33,7 +33,8 @@
 # - `message.channels`/`channels:history` and `message.groups`/`groups:history`: receive channel
 #   traffic for exact freshly authorized sender/thread continuations and active thread invitations.
 #   Other ambient messages are dropped before routing, authorization, telemetry, or inference.
-# - `files:read`: lazy access to attachments the sender included.
+# - `files:read`: lazy access to attachments the sender included, and finding the message that
+#   holds files the gateway shared.
 # - `files:write`: shares the one bounded PNG an explicitly image-enabled route generated.
 #
 # An xapp token with app-level `connections:write` is still generated manually; app manifests do

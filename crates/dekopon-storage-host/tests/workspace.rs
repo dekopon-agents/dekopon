@@ -22,10 +22,10 @@ use dekopon_capability::{
     StorageScope,
 };
 use dekopon_storage_host::{
-    Carried, EntryKind, Failure, FsConfig, GrantContinuity, OverrideMatch, Pool, PoolCarry,
-    PoolIsolation, PoolLimits, PoolOverride, QuotaLimit, QuotaRefusal, RetentionPolicies,
-    StageFrom, StorageConfigError, StorageGrantRequest, StorageHost, StorageHostError,
-    StorageLimits, WorkspaceError, WorkspaceSession,
+    Carried, EntryKind, Failure, FsConfig, GrantContinuity, MAX_LIST_ENTRIES, OverrideMatch, Pool,
+    PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QuotaLimit, QuotaRefusal,
+    RetentionPolicies, Spooled, StageFrom, StorageConfigError, StorageGrantRequest, StorageHost,
+    StorageHostError, StorageLimits, WorkspaceError, WorkspaceSession,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -1104,4 +1104,167 @@ fn a_thread_level_carry_moves_only_the_named_threads_pools_whatever_their_isolat
         Carried::default(),
         "a channel-level move never takes a thread pool"
     );
+}
+
+fn spool_source(bytes: &[u8]) -> std::fs::File {
+    use std::io::Write as _;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(bytes).unwrap();
+    file
+}
+
+fn spool(host: &StorageHost, name: &str, bytes: &[u8]) -> Result<Spooled, WorkspaceError> {
+    let identity = pool_of(host).identity().clone();
+    host.spool_output(&identity, name, &spool_source(bytes), bytes.len() as u64)
+}
+
+#[test]
+fn a_spool_is_an_ordinary_file_under_spool_that_reads_back_whole() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let bytes = text(100 * 1024, 3);
+    let source = spool_source(&bytes);
+    let identity = pool_of(&host).identity().clone();
+
+    let spooled = host
+        .spool_output(&identity, "0001-call_a.txt", &source, bytes.len() as u64)
+        .unwrap();
+
+    assert_eq!(
+        spooled,
+        Spooled::Written {
+            path: "spool/0001-call_a.txt".to_owned()
+        }
+    );
+    let pool = pool_of(&host);
+    assert_eq!(read_all(&pool, "spool/0001-call_a.txt").unwrap(), bytes);
+    let listing = pool.list("spool", None, MAX_LIST_ENTRIES).unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "0001-call_a.txt");
+    assert_eq!(listing.entries[0].stat.kind, EntryKind::File);
+    assert_eq!(listing.entries[0].stat.size, bytes.len() as u64);
+    assert_eq!(held(&pool).0, bytes.len() as u64);
+}
+
+#[test]
+fn a_conversation_without_a_pool_gets_none_from_a_spool() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let identity = dekopon_storage_host::PoolIdentity::new(
+        "ergo",
+        ConversationLevel::Thread,
+        PoolIsolation::Shared,
+        &dekopon_storage_host::AttestedConversation {
+            transport_kind: "slack".to_owned(),
+            transport: "example-slack".to_owned(),
+            channel: "c0none".to_owned(),
+            thread: None,
+        },
+    );
+
+    let spooled = host
+        .spool_output(&identity, "0001-call_a.txt", &spool_source(b"x\n"), 2)
+        .unwrap();
+
+    assert_eq!(spooled, Spooled::NoPool);
+    assert!(
+        !fixture.root.join("pools").exists(),
+        "{:?}",
+        walk(&fixture.root)
+    );
+}
+
+#[test]
+fn a_full_pool_evicts_its_oldest_spool_and_never_an_agents_file() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(10 * MIB, 100 * 1024, 100 * 1024, 100));
+    let pool = pool_of(&host);
+    put(&pool, "notes.txt", &text(30 * 1024, 1)).unwrap();
+    spool(&host, "0001-call_a.txt", &text(30 * 1024, 2)).unwrap();
+    spool(&host, "0002-call_b.txt", &text(30 * 1024, 3)).unwrap();
+
+    spool(&host, "0003-call_c.txt", &text(30 * 1024, 4)).unwrap();
+
+    let names = pool
+        .list("spool", None, MAX_LIST_ENTRIES)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["0002-call_b.txt", "0003-call_c.txt"]);
+    assert_eq!(read_all(&pool, "notes.txt").unwrap(), text(30 * 1024, 1));
+}
+
+#[test]
+fn a_file_an_agent_wrote_over_a_spool_is_not_evicted() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(10 * MIB, 100 * 1024, 100 * 1024, 100));
+    let pool = pool_of(&host);
+    spool(&host, "0001-call_a.txt", &text(40 * 1024, 2)).unwrap();
+    put(&pool, "spool/0001-call_a.txt", &text(40 * 1024, 7)).unwrap();
+
+    let error = spool(&host, "0002-call_b.txt", &text(70 * 1024, 3)).unwrap_err();
+
+    assert_eq!(refusal(error).limit, QuotaLimit::PoolBytes);
+    assert_eq!(
+        read_all(&pool, "spool/0001-call_a.txt").unwrap(),
+        text(40 * 1024, 7)
+    );
+    assert_eq!(pool.stat("spool/0002-call_b.txt").unwrap(), None);
+}
+
+fn spool_names(pool: &Pool) -> Vec<String> {
+    pool.list("spool", None, MAX_LIST_ENTRIES)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
+}
+
+#[test]
+fn a_restarted_broker_still_evicts_its_oldest_spool_first() {
+    let fixture = Fixture::new();
+    let config = || small(10 * MIB, 40 * 1024, 40 * 1024, 100);
+    let host = fixture.open(config());
+    spool(&host, "0001-call_a.txt", &text(20 * 1024, 2)).unwrap();
+    spool(&host, "0002-call_b.txt", &text(20 * 1024, 3)).unwrap();
+    drop(host);
+
+    let host = fixture.open(config());
+    spool(&host, "0003-call_c.txt", &text(20 * 1024, 4)).unwrap();
+
+    assert_eq!(
+        spool_names(&pool_of(&host)),
+        ["0002-call_b.txt", "0003-call_c.txt"]
+    );
+}
+
+#[test]
+fn eviction_order_holds_past_a_thousand_spools() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(10 * MIB, MIB, MIB, 1_026));
+    for index in 1..=1_026 {
+        spool(&host, &format!("{index:04}.txt"), b"x").unwrap();
+    }
+
+    let pool = pool_of(&host);
+    assert_eq!(pool.stat("spool/0001.txt").unwrap(), None);
+    assert!(pool.stat("spool/0002.txt").unwrap().is_some());
+    assert!(pool.stat("spool/1026.txt").unwrap().is_some());
+}
+
+#[test]
+fn a_source_shorter_than_its_claim_publishes_nothing() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let identity = pool_of(&host).identity().clone();
+
+    let error = host
+        .spool_output(&identity, "0001-call_a.txt", &spool_source(b"abc"), 20_000)
+        .unwrap_err();
+
+    assert_eq!(error.failure, Failure::Io);
+    assert_eq!(pool_of(&host).stat("spool/0001-call_a.txt").unwrap(), None);
 }

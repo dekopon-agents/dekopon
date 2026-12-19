@@ -369,6 +369,59 @@ async fn a_turn_and_its_job_spend_one_capability_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_a_script_waits_for_counts_toward_that_scripts_usage() {
+    let directory = temporary();
+    let usage = dekopon_broker_protocol::CallUsage {
+        fuel: 40,
+        peak_memory_bytes: 65_536,
+    };
+    let costly = dekopon_broker_protocol::InvocationResult {
+        usage: Some(usage),
+        ..record_success()
+    };
+    let (broker, _observed) = host_stub_broker(
+        directory.path(),
+        vec![
+            probe_listing(),
+            upper_proposal("job"),
+            ResponseEnvelope::invocation(costly, Vec::new(), Vec::new(), Vec::new()),
+        ],
+    )
+    .await;
+    let jobs = Arc::new(Jobs::new(2, crate::threads::Owner::new(16)));
+    let inbound = message("usage");
+    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).expect("anchor");
+    let limits = dekopon_process::Limits::default();
+    let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits);
+    let threads = dekopon_process::ShellThreads::new(16, tokio::runtime::Handle::current());
+    let tree = dekopon_process::TreeContext::new(
+        limits,
+        dekopon_process::CallBudget::new(4),
+        threads.clone(),
+    );
+    let script = tree.usage().clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        dekopon_shell::Interpreter::new(limits, threads).run_with_tree(
+            "probe upper --text job & wait $!",
+            &ProbeInvoker(context),
+            &tree,
+        )
+    })
+    .await
+    .expect("the script ends");
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
+    assert_eq!(
+        script.total(),
+        dekopon_process::UsageTotal {
+            calls: 1,
+            fuel: usage.fuel,
+            peak_memory_bytes: usage.peak_memory_bytes,
+        }
+    );
+    jobs.thread_owner.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(10_000)).await;
@@ -1974,6 +2027,7 @@ pub(super) fn attested(
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }

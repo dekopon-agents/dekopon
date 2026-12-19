@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::Read as _,
     net::{SocketAddr, TcpListener},
     path::Path,
@@ -617,6 +618,7 @@ async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_re
         ("[DELETE]", SUBAGENTS_PREFIX),
         ("[POST, PATCH]", SUBAGENTS_PREFIX),
         ("[GET, PATCH]", "[{ match: exact, path: /v1/settings }]"),
+        ("[POST]\n        allowQuery: true", SUBAGENTS_PREFIX),
     ] {
         write(
             &map,
@@ -630,8 +632,8 @@ async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_re
         assert_eq!(
             problems,
             [format!(
-                "{ASSERTION_DRN} binding #1 requires a signedJwt control operation matching one exact GET or PATCH, or one \
-                 segment-prefix POST, with one httpBearer injection and no query"
+                "{ASSERTION_DRN} binding #1 requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, \
+                 or one segment-prefix POST, with one httpBearer injection and no query"
             )],
             "{methods} on {paths}"
         );
@@ -747,7 +749,13 @@ async fn control_bindings_require_an_operation_and_take_no_owner_claims() {
     let map = directory.path().join("map.yaml");
     write(&key, KEY).await;
     let config = assertion_map(&key, "localhost:8443", "[POST]", SUBAGENTS_PREFIX);
-    for operation in ["", "operation: settings.read", "operation: other"] {
+    for operation in [
+        "",
+        "operation: ''",
+        "operation: Backstage.Read",
+        "operation: backstage read",
+        "operation: backstage/read",
+    ] {
         write(
             &map,
             config
@@ -774,4 +782,64 @@ async fn control_bindings_require_an_operation_and_take_no_owner_claims() {
         load(&map, crate::current_uid()).await,
         Err(SecretMapError::Decode { .. })
     ));
+}
+
+#[tokio::test]
+async fn any_operation_on_an_attested_shape_reaches_the_issuer() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("signing-key.pem");
+    let map = directory.path().join("map.yaml");
+    write(&key, KEY).await;
+    for (operation, methods, paths) in [
+        (
+            "backstage.read",
+            "[POST]",
+            "[{ match: segmentPrefix, path: /api/knowledge/.backstage/actions/v1/actions }]",
+        ),
+        (
+            "backstage.bedrock",
+            "[POST]",
+            "[{ match: segmentPrefix, path: /api/knowledge/.backstage/actions/v1/actions }]",
+        ),
+        ("agent.spawn", "[POST]", SUBAGENTS_PREFIX),
+        (
+            "agent.inspect",
+            "[GET]",
+            "[{ match: exact, path: /v1/agent }]",
+        ),
+        (
+            "settings.read",
+            "[GET]",
+            "[{ match: exact, path: /v1/settings }]",
+        ),
+        (
+            "settings.patch",
+            "[PATCH]",
+            "[{ match: exact, path: /v1/settings }]",
+        ),
+    ] {
+        write(
+            &map,
+            assertion_map(&key, "localhost:8443", methods, paths)
+                .replace(
+                    &format!("operation: {SPAWN_OPERATION}"),
+                    &format!("operation: {operation}"),
+                )
+                .as_bytes(),
+        )
+        .await;
+        let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
+        let resolver = loaded.scheduled.resolver.unwrap();
+        let Some(Minted::SignedJwt(crate::token_issuer::Issuer::Control(issuer))) = resolver
+            .entries[&ASSERTION_DRN.parse().unwrap()]
+            .minted
+            .as_deref()
+        else {
+            panic!("expected control issuer for {operation}");
+        };
+        assert_eq!(
+            *issuer.operations,
+            BTreeMap::from([("spawn".to_owned(), Arc::from(operation))]),
+        );
+    }
 }

@@ -19,7 +19,10 @@ use tracing::{Instrument, instrument::WithSubscriber};
 use dekopon_agent::attachment::GeneratedImage;
 use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
-    prompt::{AssetSource, FetchedAsset, model_asset_limit_note},
+    prompt::{
+        ASSET_TOOL_NAME, AssetSource, AudioAsset, FetchedAsset, LISTEN_TOOL_NAME,
+        model_asset_limit_note,
+    },
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
 use dekopon_core::OffloadTrace;
@@ -757,6 +760,7 @@ pub(crate) struct NativeInputs {
     pub images: bool,
     pub documents: bool,
     pub audio: AudioFormats,
+    pub listener: AudioFormats,
 }
 
 impl NativeInputs {
@@ -764,6 +768,7 @@ impl NativeInputs {
         images: true,
         documents: true,
         audio: AudioFormats::NONE,
+        listener: AudioFormats::NONE,
     };
 
     pub(crate) fn accepts(self, kind: AssetKind) -> bool {
@@ -783,12 +788,11 @@ impl NativeInputs {
     }
 
     fn hear(self, mime: &str) -> Result<(), Unreadable> {
-        if self.audio == AudioFormats::NONE {
-            return Err(Unreadable::Unsupported);
-        }
         let sent = AudioFormat::of(mime);
         match sent {
             Some(format) if self.audio.contains(format) => Ok(()),
+            Some(format) if self.listener.contains(format) => Err(Unreadable::Listen),
+            Some(_) | None if self.audio == AudioFormats::NONE => Err(Unreadable::Unsupported),
             Some(_) | None => Err(Unreadable::AudioFormat {
                 sent,
                 accepted: self.audio,
@@ -812,6 +816,15 @@ enum Unreadable {
         sent: Option<AudioFormat>,
         accepted: AudioFormats,
     },
+    #[error("hear it with {}", LISTEN_TOOL_NAME)]
+    Listen,
+    #[error("the listening model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
+    ListenerFormat {
+        sent: Option<AudioFormat>,
+        accepted: AudioFormats,
+    },
+    #[error("it is not audio; open it with {}", ASSET_TOOL_NAME)]
+    NotAudio,
 }
 
 pub(crate) fn attached_marker(id: u64, name: &str) -> String {
@@ -888,7 +901,10 @@ impl NoteLine {
             Self::Refused(
                 reason @ (Unreadable::ImagesOff
                 | Unreadable::DocumentsOff
-                | Unreadable::AudioFormat { .. }),
+                | Unreadable::AudioFormat { .. }
+                | Unreadable::Listen
+                | Unreadable::ListenerFormat { .. }
+                | Unreadable::NotAudio),
             ) => {
                 format!("\n  chat-asset:{id} — {name} ({mime}, {size}) — {reason}{arrived}")
             }
@@ -1083,6 +1099,23 @@ impl AssetRef {
             AssetKind::Image | AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => {
                 inputs.check(kind)
             }
+        }
+    }
+
+    fn check_listen(&self, accepted: AudioFormats) -> Result<AudioFormat, Unreadable> {
+        if self.source.is_none() {
+            return Err(Unreadable::Invisible);
+        }
+        match AssetKind::of(&self.mime) {
+            AssetKind::Audio => match AudioFormat::of(&self.mime) {
+                Some(format) if accepted.contains(format) => Ok(format),
+                sent => Err(Unreadable::ListenerFormat { sent, accepted }),
+            },
+            AssetKind::Image
+            | AssetKind::TextDocument
+            | AssetKind::BinaryDocument
+            | AssetKind::Video
+            | AssetKind::Other => Err(Unreadable::NotAudio),
         }
     }
 
@@ -1437,27 +1470,24 @@ impl AssetSource for SessionAssets {
             }
             return Err(refusal);
         }
-        let data = self
-            .runtime
-            .block_on(self.resolve(&asset, Recency::Keep))
-            .map_err(|failure| failure.for_model(id))?;
-        let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
-            .decoded_len()
-            .map_err(|error| AssetFailure::Storage(error).for_model(id))?;
-        let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-        if AssetKind::of(&asset.mime) == AssetKind::Audio && decoded > limit {
-            return Err(AssetFailure::TooLarge {
-                size: decoded as u64,
-                limit: limit as u64,
-            }
-            .for_model(id));
-        }
-        let reference = self.reference(id, decoded);
+        let data = self.open(&asset).map_err(|failure| failure.for_model(id))?;
         Ok(FetchedAsset {
             name: asset.name,
             mime: asset.mime,
-            data: reference,
+            data,
         })
+    }
+
+    fn listen(&self, id: u64) -> Result<AudioAsset, String> {
+        self.asset(id)
+            .and_then(|asset| {
+                let format = asset
+                    .check_listen(self.native_inputs.listener)
+                    .map_err(|reason| AssetFailure::Unreadable { reason })?;
+                let data = self.open(&asset)?;
+                Ok(AudioAsset { format, data })
+            })
+            .map_err(|failure| failure.for_model(id))
     }
 }
 
@@ -1570,6 +1600,21 @@ enum Recency {
 }
 
 impl SessionAssets {
+    fn open(&self, asset: &AssetRef) -> Result<BlobReference, AssetFailure> {
+        let data = self.runtime.block_on(self.resolve(asset, Recency::Keep))?;
+        let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
+            .decoded_len()
+            .map_err(AssetFailure::Storage)?;
+        let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+        if AssetKind::of(&asset.mime) == AssetKind::Audio && decoded > limit {
+            return Err(AssetFailure::TooLarge {
+                size: decoded as u64,
+                limit: limit as u64,
+            });
+        }
+        Ok(self.reference(asset.id, decoded))
+    }
+
     fn reference(&self, id: u64, decoded: usize) -> BlobReference {
         BlobReference::new(Arc::new(self.scoped(id)), decoded, id)
     }

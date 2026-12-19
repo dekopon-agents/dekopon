@@ -321,7 +321,12 @@ fn sed_reads_a_named_buffer_and_refuses_a_missing_one() {
     let missing = Interpreter::new(Limits::default(), shell_threads())
         .run("sed -n 2p nobuf", &Processes::default());
     assert_eq!(missing.exit_code.get(), 1, "{missing:?}");
-    assert!(missing.output.contains("no such buffer"), "{missing:?}");
+    assert!(
+        missing.output.contains(
+            "sed: nobuf: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
+        ),
+        "{missing:?}"
+    );
 }
 
 #[test]

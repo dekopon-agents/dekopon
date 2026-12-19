@@ -8,9 +8,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
-    ConversationKind, GenerationOutcome, InvocationOutcome, InvocationRequest, InvokeAssets,
-    Trigger, UpcallExit,
+    Attestation, BrokerClient, ChatScopeClaim, ChatTransportKind, ChildUsage, ClientError,
+    Conversation, ConversationKind, GenerationOutcome, InvocationOutcome, InvocationRequest,
+    InvokeAssets, Trigger, UpcallExit,
 };
 use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain, offload};
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
@@ -1104,7 +1104,7 @@ impl Gateway {
                         "collection-full" => "Still sorting through other messages. Try again in a moment.",
                         "incompatible-group" => "I'm still collecting another batch of files. Send this batch again on its own.",
                         "deadline-overflow" => "I can't take that right now: a setting on my side is broken. Not your fault.",
-                        "unsupported-message" => "Please resend as text, a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file, or a PNG, JPEG, HEIC or HEIF image.",
+                        "unsupported-message" => "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file.",
                         _ => "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece.",
                     };
                     session::answer_outside_session(&driver, &message, reply).await;
@@ -1257,6 +1257,7 @@ impl Gateway {
                             async |_| UpcallExit {
                                 status: 1,
                                 stderr: "A native stop cannot run scripts.".to_owned(),
+                                usage: ChildUsage::default(),
                             },
                         )
                         .await?;

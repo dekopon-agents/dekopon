@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, io,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -327,9 +327,12 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn private_thread_models<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<AgentId, Vec<String>>, D::Error> {
+// A map read straight into a BTreeMap keeps the last of two equal keys; a YAML value refuses them.
+fn by_agent<'de, D, T>(deserializer: D) -> Result<BTreeMap<AgentId, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     let value = serde_yaml::Value::deserialize(deserializer)?;
     serde_yaml::from_value(value).map_err(serde::de::Error::custom)
 }
@@ -366,8 +369,10 @@ pub struct GatewaydConfig {
     pub system_instructions: Option<String>,
     #[serde(default)]
     pub private_prompt_overrides: bool,
-    #[serde(default, deserialize_with = "private_thread_models")]
+    #[serde(default, deserialize_with = "by_agent")]
     pub private_thread_models: BTreeMap<AgentId, Vec<String>>,
+    #[serde(default, deserialize_with = "by_agent")]
+    pub listen_models: BTreeMap<AgentId, String>,
     #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
@@ -950,6 +955,8 @@ pub struct RouteLimits {
     pub script_timeout_ms: Option<u64>,
     #[serde(default)]
     pub background_job_max_runtime_ms: Option<u64>,
+    #[serde(default = "default_spool_over_bytes")]
+    pub spool_over_bytes: NonZeroUsize,
     #[serde(
         default,
         rename = "jobTimeoutMs",
@@ -966,6 +973,7 @@ impl Default for RouteLimits {
             max_duration_ms: None,
             script_timeout_ms: None,
             background_job_max_runtime_ms: None,
+            spool_over_bytes: default_spool_over_bytes(),
             _retired_job_timeout: (),
         }
     }
@@ -993,6 +1001,10 @@ impl RouteLimits {
             None => DEFAULT_SCRIPT_TIMEOUT_MS,
         })
     }
+}
+
+const fn default_spool_over_bytes() -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(16 * 1024 - 1)
 }
 
 const fn default_max_steps() -> u32 {
@@ -1294,6 +1306,7 @@ pub struct ResolvedRoute {
     pub model: Option<String>,
     pub failover: Option<RouteFailover>,
     pub(crate) thread_models: Vec<String>,
+    pub(crate) listen_model: Option<String>,
     pub limits: RouteLimits,
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) steering: Steering,
@@ -1983,6 +1996,7 @@ impl GatewaySources {
             ("systemInstructions", "routes"),
             ("privatePromptOverrides", "routes"),
             ("privateThreadModels", "routes"),
+            ("listenModels", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -2169,10 +2183,12 @@ fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
     let disabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: false");
     let choices =
         snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
+    let listening = snapshot("systemInstructions: Shared.\nlistenModels: {reviewer: ears}");
     for (before, after) in [
         (&omitted, &enabled),
         (&enabled, &disabled),
         (&choices, &omitted),
+        (&omitted, &listening),
     ] {
         let changes = before.changes(after).unwrap();
         assert_eq!(changes.swap, ["routes"]);
@@ -3030,6 +3046,26 @@ fn resolve_with_service(
             }
         }
     }
+    for (agent, name) in &config.listen_models {
+        if !agent_ids.contains(agent) {
+            problems.push(ConfigProblem::UnknownListenAgent {
+                agent: agent.clone(),
+            });
+        }
+        match config.models.iter().find(|model| model.name() == name) {
+            None => problems.push(ConfigProblem::UnknownListenModel {
+                agent: agent.clone(),
+                model: name.clone(),
+            }),
+            Some(model) if model.audio_formats() == crate::asset::AudioFormats::NONE => {
+                problems.push(ConfigProblem::DeafListenModel {
+                    agent: agent.clone(),
+                    model: name.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
     if let Err(problem) = &memory_settings {
         problems.push(ConfigProblem::MemoryPolicy {
             route: None,
@@ -3188,6 +3224,12 @@ fn resolve_with_service(
                 agent: route.agent.to_string(),
             });
         }
+        if route.limits.spool_over_bytes.get() as u64 > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES {
+            problems.push(ConfigProblem::SpoolOverCeiling {
+                agent: route.agent.to_string(),
+                spool_over_bytes: route.limits.spool_over_bytes,
+            });
+        }
         if route.limits.script_timeout_ms == Some(0) {
             problems.push(ConfigProblem::InvalidScriptTimeout {
                 agent: route.agent.to_string(),
@@ -3321,6 +3363,7 @@ fn resolve_with_service(
             .unwrap_or_default();
         routes.push(ResolvedRoute {
             thread_models,
+            listen_model: config.listen_models.get(&route.agent).cloned(),
             wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
@@ -4045,6 +4088,12 @@ pub enum ConfigProblem {
     DuplicateThreadModel { agent: AgentId, model: String },
     #[error("privateThreadModels.{agent} names unknown model {model:?}")]
     UnknownThreadModel { agent: AgentId, model: String },
+    #[error("listenModels names unrouted agent {agent}")]
+    UnknownListenAgent { agent: AgentId },
+    #[error("listenModels.{agent} names unknown model {model:?}")]
+    UnknownListenModel { agent: AgentId, model: String },
+    #[error("listenModels.{agent} names model {model:?}, whose modalities list no audio format")]
+    DeafListenModel { agent: AgentId, model: String },
     #[error("routes[{route}] sets both model and failover; failover's first step is the model")]
     FailoverWithModel { route: usize },
     #[error("routes[{route}].failover must name at least one step")]
@@ -4063,6 +4112,14 @@ pub enum ConfigProblem {
     FailoverStickyWithoutFailover { route: usize },
     #[error("route for agent {agent:?} must allow at least one step and one capability call")]
     InvalidRouteLimits { agent: String },
+    #[error(
+        "route for agent {agent:?} sets limits.spoolOverBytes to {spool_over_bytes}, above the {} bytes one spooled file can hold",
+        dekopon_core::MAX_SPOOLED_OUTPUT_BYTES
+    )]
+    SpoolOverCeiling {
+        agent: String,
+        spool_over_bytes: NonZeroUsize,
+    },
     #[error("session bounds must be greater than zero")]
     InvalidSessionLimits,
     #[error(
@@ -5969,6 +6026,29 @@ routes:
         }
     }
 
+    #[test]
+    fn a_spool_size_over_what_one_spooled_file_holds_is_refused() {
+        let error = resolved(
+            "transports:\n\
+             \x20 - name: dev\n\
+             \x20   kind: local\n\
+             \x20   socketPath: dev.sock\n\
+             routes:\n\
+             \x20 - transport: dev\n\
+             \x20   conversation: { kind: [directMessage] }\n\
+             \x20   agent: reviewer\n\
+             \x20   limits: { spoolOverBytes: 17825792 }\n",
+        )
+        .expect_err("a threshold no spooled file can reach");
+
+        assert!(
+            error
+                .to_string()
+                .contains("sets limits.spoolOverBytes to 17825792, above the 16777216 bytes"),
+            "{error}"
+        );
+    }
+
     const FAILOVER_MODELS: &str = "\x20 - {name: sol, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
          \x20 - {name: direct, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
          transports:\n\
@@ -6020,6 +6100,48 @@ routes:
             ConfigProblem::UnknownThreadModel {model: missing, ..},
             ConfigProblem::UnknownThreadModelAgent {agent},
         ] if duplicate == "sol" && missing == "unknown" && agent.as_str() == "writer"));
+    }
+
+    #[test]
+    fn a_listening_model_that_declares_no_audio_format_fails_the_load_by_name() {
+        let mut document = format!(
+            "\x20 - {{name: ears, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: e, timeoutMs: 1000, modalities: [{{audio: [ogg]}}]}}\n\
+             \x20 - {{name: empty, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: e, timeoutMs: 1000, modalities: [image, {{audio: []}}]}}\n{}",
+            failover_document(&["model: m"])
+        );
+        let heard = resolved(&format!("{document}listenModels: {{reviewer: ears}}\n")).unwrap();
+        assert_eq!(heard.routes[0].listen_model.as_deref(), Some("ears"));
+        assert_eq!(resolved(&document).unwrap().routes[0].listen_model, None);
+        for (model, problem) in [
+            (
+                "sol",
+                "listenModels.reviewer names model \"sol\", whose modalities list no audio format",
+            ),
+            (
+                "direct",
+                "listenModels.reviewer names model \"direct\", whose modalities list no audio format",
+            ),
+            (
+                "empty",
+                "listenModels.reviewer names model \"empty\", whose modalities list no audio format",
+            ),
+            (
+                "missing",
+                "listenModels.reviewer names unknown model \"missing\"",
+            ),
+        ] {
+            let error = resolved(&format!("{document}listenModels: {{reviewer: {model}}}\n"))
+                .expect_err("a deaf listening model is refused");
+            assert!(error.to_string().contains(problem), "{error}");
+        }
+        document.push_str("listenModels: {writer: sol}\n");
+        let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
+            panic!("expected an invalid listening model");
+        };
+        assert!(matches!(problems.as_slice(), [
+            super::ConfigProblem::UnknownListenAgent { agent },
+            super::ConfigProblem::DeafListenModel { model, .. },
+        ] if agent.as_str() == "writer" && model == "sol"));
     }
 
     #[test]

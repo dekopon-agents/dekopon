@@ -2483,6 +2483,7 @@ fn failed_with_detail() -> InvocationResult {
             "the image route refused the request with HTTP 400 (moderation_blocked)",
         )),
         evidence: Vec::new(),
+        usage: None,
     }
 }
 
@@ -3681,9 +3682,49 @@ fn a_held_commit_is_marked_on_the_wire_only_when_asked_for() {
             capability: "fs.put".parse().expect("capability"),
             input: json!({}),
             secret_use: None,
+            usage: Some(super::CallUsage {
+                fuel: 9,
+                peak_memory_bytes: 65_536,
+            }),
         })
         .expect("outcome serializes"),
-        json!({"type": "held", "capability": "fs.put", "input": {}})
+        json!({
+            "type": "held",
+            "capability": "fs.put",
+            "input": {},
+            "usage": {"fuel": 9, "peakMemoryBytes": 65_536},
+        })
+    );
+}
+
+#[test]
+fn an_upcall_result_names_every_number_the_child_cost() {
+    let exit = super::UpcallExit {
+        status: 2,
+        stderr: "late".to_owned(),
+        usage: super::ChildUsage {
+            wall_micros: 1_500,
+            fuel: u64::MAX,
+            peak_memory_bytes: 65_536,
+            calls: 3,
+        },
+    };
+    let request = RequestEnvelope::upcall_result(exit).request;
+    let wire = json!({
+        "operation": "upcallResult",
+        "status": 2,
+        "stderr": "late",
+        "usage": {
+            "wallMicros": 1_500,
+            "fuel": u64::MAX,
+            "peakMemoryBytes": 65_536,
+            "calls": 3,
+        },
+    });
+    assert_eq!(serde_json::to_value(&request).expect("serializes"), wire);
+    assert_eq!(
+        serde_json::from_value::<BrokerRequest>(wire).expect("deserializes"),
+        request
     );
 }
 
@@ -3722,4 +3763,25 @@ async fn a_refusing_broker_is_retried_until_the_connect_window_ends() {
         .expect_err("nothing ever accepts");
     assert!(started.elapsed() >= window);
     assert!(matches!(error, ClientError::Connect { .. }), "{error:?}");
+}
+
+#[test]
+fn a_spool_over_the_spooled_output_ceiling_is_refused() {
+    let request = BrokerRequest::SpoolOutput {
+        attestation: Attestation::for_chat(
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+            agent(),
+            scope(),
+        ),
+        trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            .parse()
+            .expect("trace parent"),
+        name: "20261216T101530.123Z-call_1.txt".to_owned(),
+        bytes: 2 * dekopon_core::MAX_SPOOLED_OUTPUT_BYTES,
+    };
+
+    assert!(matches!(
+        request.validate(),
+        Err(ProtocolError::SpoolTooLarge)
+    ));
 }

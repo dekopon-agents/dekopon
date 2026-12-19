@@ -8,17 +8,20 @@ use std::{
 };
 
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, WorkspaceCarry,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
+    WorkspaceCarry,
 };
-use dekopon_broker_host::{ScriptRequest, UpcallExit, UpcallRequest};
+use dekopon_broker_host::{ScriptRequest, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO,
-    ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError,
-    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT,
+    ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest,
+    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
+    UpcallExit, write_frame,
 };
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
+    retryable_accept_error,
 };
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
@@ -336,6 +339,7 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
         ProtocolError::DescriptorsTruncated => "descriptors-truncated",
         ProtocolError::TooManyDescriptors => "too-many-descriptors",
         ProtocolError::MissingStreamDescriptors => "missing-stream-descriptors",
+        ProtocolError::SpoolTooLarge => "spool-too-large",
         ProtocolError::UnexpectedDescriptors => "unexpected-descriptors",
         ProtocolError::DescriptorIndex => "descriptor-index",
         ProtocolError::DescriptorFlags { .. } => "descriptor-flags",
@@ -752,11 +756,9 @@ async fn handle(
                     Some(HeldReply {
                         signal,
                         write,
-                        outcome: RunOutcome::Held {
-                            capability: reported.0.clone(),
-                            input: reported.1.clone(),
-                            secret_use: reported.2.clone(),
-                        },
+                        capability: reported.0.clone(),
+                        input: reported.1.clone(),
+                        secret_use: reported.2.clone(),
                     }),
                 )
             } else {
@@ -982,6 +984,57 @@ async fn handle(
                 }
             }
         }
+        BrokerRequest::SpoolOutput {
+            attestation,
+            trace_parent,
+            name,
+            bytes,
+        } => {
+            if !claim_is_valid(Some(&attestation), None) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let Some(source) = descriptors.into_iter().next() else {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            };
+            let span = tracing::info_span!(
+                "broker.workspace.spool",
+                trace = %trace_parent.trace(),
+                subject = %attestation.subjects,
+                agent = %attestation.agent,
+                spool.bytes = bytes,
+            );
+            adopt_trace_parent(&span, trace_parent);
+            let spool = OutputSpool {
+                name,
+                source: std::fs::File::from(source),
+                bytes,
+            };
+            match broker
+                .spool_output(context, peer.attestor.as_ref(), &attestation, spool)
+                .instrument(span)
+                .await
+            {
+                Ok(path) => ResponseEnvelope::spooled(path),
+                Err(error) => {
+                    let code = match error {
+                        SpoolError::AttestationRefused | SpoolError::NotAnAgentChat => {
+                            ERROR_UNAUTHENTICATED
+                        }
+                        SpoolError::Absent => ERROR_STORAGE_ABSENT,
+                        SpoolError::Quota(_) => ERROR_STORAGE_QUOTA,
+                        SpoolError::Task(_) | SpoolError::Failed(_) => ERROR_STORAGE_IO,
+                    };
+                    if code != ERROR_STORAGE_ABSENT {
+                        dekopon_core::warn_event!(
+                            event: "broker_spool_refused",
+                            class: code,
+                            error: &error
+                        );
+                    }
+                    ResponseEnvelope::error(code, error.to_string())
+                }
+            }
+        }
     };
     use std::os::fd::AsFd as _;
     let descriptors = outputs
@@ -1032,10 +1085,11 @@ impl Upcaller<'_> {
                 Some(request) = requests.recv() => request,
                 signal = held_signal(held.as_mut()) => {
                     match (signal, held.take()) {
-                        (Ok(()), Some(reply)) => {
-                            return Box::pin(self.hold(stream, operation.as_mut(), reply)).await;
+                        (Ok(usage), Some(reply)) => {
+                            return Box::pin(self.hold(stream, operation.as_mut(), reply, usage))
+                                .await;
                         }
-                        (Ok(()) | Err(_), _) => continue,
+                        (Ok(_) | Err(_), _) => continue,
                     }
                 }
                 () = stream.peer_disconnected() => break,
@@ -1071,11 +1125,25 @@ impl Upcaller<'_> {
         stream: &mut DescriptorStream,
         mut operation: Pin<&mut F>,
         reply: HeldReply,
+        usage: Option<CallUsage>,
     ) -> F::Output {
-        let HeldReply { write, outcome, .. } = reply;
+        let HeldReply {
+            write,
+            capability,
+            input,
+            secret_use,
+            ..
+        } = reply;
         let frame = ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: dekopon_broker_protocol::BrokerResponse::Ran { outcome },
+            response: dekopon_broker_protocol::BrokerResponse::Ran {
+                outcome: dekopon_broker_protocol::RunOutcome::Held {
+                    capability,
+                    input,
+                    secret_use,
+                    usage,
+                },
+            },
         };
         if let Err(error) = stream.write_frame(&frame, &[], self.limits).await {
             dekopon_core::warn_event!(
@@ -1175,12 +1243,20 @@ impl Upcaller<'_> {
         };
         let (envelope, descriptors) = received.map_err(UpcallError::Frame)?;
         match envelope.request {
-            BrokerRequest::UpcallResult { status, stderr } => {
+            BrokerRequest::UpcallResult {
+                status,
+                stderr,
+                usage,
+            } => {
                 if !descriptors.is_empty() {
                     return Err(UpcallError::Frame(ProtocolError::UnexpectedDescriptors));
                 }
                 // The guest may already be gone; its exit then has no reader.
-                drop(reply.send(UpcallExit { status, stderr }));
+                drop(reply.send(UpcallExit {
+                    status,
+                    stderr,
+                    usage,
+                }));
                 Ok(())
             }
             BrokerRequest::Capabilities { .. }
@@ -1188,6 +1264,7 @@ impl Upcaller<'_> {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
@@ -1198,12 +1275,16 @@ impl Upcaller<'_> {
 }
 
 struct HeldReply {
-    signal: oneshot::Receiver<()>,
+    signal: oneshot::Receiver<Option<CallUsage>>,
     write: oneshot::Sender<dekopon_broker_protocol::HeldWrite>,
-    outcome: dekopon_broker_protocol::RunOutcome,
+    capability: CapabilityId,
+    input: serde_json::Value,
+    secret_use: Option<dekopon_core::SecretUseProposal>,
 }
 
-async fn held_signal(held: Option<&mut HeldReply>) -> Result<(), oneshot::error::RecvError> {
+async fn held_signal(
+    held: Option<&mut HeldReply>,
+) -> Result<Option<CallUsage>, oneshot::error::RecvError> {
     match held {
         Some(reply) => (&mut reply.signal).await,
         None => std::future::pending().await,
@@ -1349,6 +1430,12 @@ impl ReceivedRequest {
                     return Err(ProtocolError::UnexpectedDescriptors);
                 }
                 streams
+            }
+            BrokerRequest::SpoolOutput { .. } => {
+                if descriptors.len() > 1 {
+                    return Err(ProtocolError::UnexpectedDescriptors);
+                }
+                None
             }
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }

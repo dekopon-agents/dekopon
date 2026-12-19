@@ -48,7 +48,8 @@
 # the message that carried it — Slack just delivers it by reference rather than by
 # value — and resolving that reference is how the gateway hears the whole request.
 # Without the scope Slack withholds the file's id and URL, and every upload is
-# reported to the model as something it cannot open.
+# reported to the model as something it cannot open. The gateway also uses it to find the
+# message that holds files it shared.
 #
 # The gateway does not read a file just because one arrived. Each is named in the
 # prompt as `chat-asset:N`, and the bytes are fetched only if the model calls
