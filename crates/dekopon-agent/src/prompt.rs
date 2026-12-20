@@ -40,7 +40,7 @@ mod notice;
 mod question;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
 pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
-pub use question::Question;
+pub use question::{Question, Questions};
 
 pub use crate::memory::{CapturedTurn, Item};
 pub use crate::{
@@ -476,7 +476,7 @@ pub struct SessionInputs<'a> {
     steering: Option<&'a dyn SteerSource>,
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
-    question: Option<&'a mut Option<Question>>,
+    questions: Questions<'a>,
     decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
@@ -517,7 +517,7 @@ impl<'a> SessionInputs<'a> {
             steering: None,
             progress: None,
             reply_mode: ReplyMode::Required,
-            question: None,
+            questions: Questions::Unlisted,
             decline_offer: DeclineOffer::OptionalTurns,
             skills: &[],
             progress_notes: false,
@@ -706,8 +706,8 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub fn with_questions(mut self, slot: &'a mut Option<Question>) -> Self {
-        self.question = Some(slot);
+    pub fn with_questions(mut self, questions: Questions<'a>) -> Self {
+        self.questions = questions;
         self
     }
 
@@ -733,7 +733,7 @@ struct SessionExtensions<'a> {
     steering: Option<&'a dyn SteerSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
-    question: Option<&'a mut Option<Question>>,
+    questions: Questions<'a>,
     decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
@@ -771,7 +771,7 @@ where
         steering,
         progress,
         reply_mode,
-        question,
+        questions,
         decline_offer,
         skills,
         progress_notes,
@@ -871,7 +871,7 @@ where
             steering,
             progress,
             reply_mode,
-            question,
+            questions,
             decline_offer,
             skills,
             progress_notes,
@@ -977,7 +977,7 @@ where
         steering: _,
         progress,
         reply_mode,
-        question,
+        questions,
         decline_offer,
         skills,
         progress_notes,
@@ -1000,7 +1000,7 @@ where
     if !skills.is_empty() {
         model_tools.push(skills::skill_tool());
     }
-    if question.is_some() {
+    if questions.listed() {
         model_tools.push(question::tool());
     }
     let decline_offered = reply_mode.offered(decline_offer);
@@ -1280,7 +1280,7 @@ where
             remaining: turn.tool_calls.len(),
             pending: Vec::new(),
         };
-        let asked = if question.is_some()
+        let asked = if questions.accepted()
             && turn.tool_calls.len() <= MAX_TOOL_CALLS_PER_TURN
             && turn
                 .tool_calls
@@ -1330,7 +1330,7 @@ where
                 Seal::Stopped => return Err(PromptError::Cancelled),
                 Seal::Sealed { .. } => {}
             }
-            let answer = if let (Some(asked), Some(slot)) = (asked, question) {
+            let answer = if let (Some(asked), Questions::Accepted(slot)) = (asked, questions) {
                 let text = asked.text();
                 *slot = Some(asked);
                 text
@@ -1513,6 +1513,8 @@ where
                 wake::wake_into(&mut messages, registrar, call, model_turns, |capability| {
                     !authorize_wakes || runtime.authorize_host_action(capability, json!({}))
                 })
+            } else if name == question::NAME && questions.listed() {
+                Err(PromptError::QuestionNotAllowed.into())
             } else if name == ASSET_TOOL_NAME
                 && let Some(source) = assets
             {
@@ -2580,6 +2582,8 @@ pub enum PromptError {
     Model(#[from] InferenceError),
     #[error("model requested unknown or unavailable tool {0:?}")]
     UnknownTool(String),
+    #[error("this turn cannot show buttons; ask in the text of your reply instead")]
+    QuestionNotAllowed,
     #[error("model returned {actual} tool calls in one turn; the maximum is {maximum}")]
     TooManyToolCalls { actual: usize, maximum: usize },
     #[error("model returned an empty tool-call ID")]
@@ -2649,6 +2653,7 @@ impl PromptError {
             Self::ZeroSteps => "zero-steps",
             Self::Model(error) => error.kind().as_str(),
             Self::UnknownTool(_) => "unknown-tool",
+            Self::QuestionNotAllowed => "question-not-allowed",
             Self::TooManyToolCalls { .. } => "too-many-tool-calls",
             Self::EmptyToolCallId => "empty-tool-call-id",
             Self::InvalidArguments { .. } => "invalid-json-arguments",
@@ -2721,9 +2726,9 @@ mod tests {
         DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset, Handoff, History, HistoryLimits,
         IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener, MAX_TEXTUAL_ASSET_BYTES,
         MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError,
-        PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
-        SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
-        SessionInputs, Steer, SteerSource, Textual, agent_config_tool, asset_argument,
+        PromptLimits, PromptOutcome, Questions, REQUIRED_REPLY_RESULT, ReplyDisposition,
+        ReviewProgress, SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime,
+        Seal, SessionInputs, Steer, SteerSource, Textual, agent_config_tool, asset_argument,
         format_script_outcome, reject_tool_call, run_prompt, run_prompt_session,
         run_prompt_with_history, run_prompt_with_history_and_options, script_argument, script_tool,
         textual_asset, unknown_tool_feedback,
@@ -7315,7 +7320,8 @@ mod tests {
 
         let interactive = ScriptedModel::new([ask()]);
         let mut question = None;
-        let inputs = SessionInputs::new("export", limits(1, 0)).with_questions(&mut question);
+        let inputs = SessionInputs::new("export", limits(1, 0))
+            .with_questions(Questions::Accepted(&mut question));
         let (outcome, _) = run_prompt_session(&interactive, &runtime, inputs, &[]);
         assert!(
             interactive.observed_tools.lock()[0]
@@ -7327,6 +7333,41 @@ mod tests {
             "Which output?\nText / JSON / CSV / XML"
         );
         assert_eq!(question.unwrap().choices, ["Text", "JSON", "CSV", "XML"]);
+    }
+
+    #[test]
+    fn a_turn_that_refuses_questions_lists_the_same_tools_and_still_replies() {
+        let ask = || {
+            tool_call(
+                "ask",
+                "ask_question",
+                json!({"question":"Which output?", "choices":["Text","JSON"]}),
+            )
+        };
+        let runtime = RecordingRuntime::new(0);
+        let accepting = ScriptedModel::new([ask()]);
+        let mut question = None;
+        let inputs = SessionInputs::new("export", limits(2, 0))
+            .with_questions(Questions::Accepted(&mut question));
+        run_prompt_session(&accepting, &runtime, inputs, &[])
+            .0
+            .unwrap();
+        assert!(question.is_some());
+
+        let refusing = ScriptedModel::new([ask(), answer("Text or JSON?")]);
+        let inputs = SessionInputs::new("export", limits(2, 0)).with_questions(Questions::Refused);
+        let outcome = run_prompt_session(&refusing, &runtime, inputs, &[])
+            .0
+            .unwrap();
+        assert_eq!(outcome.answer, "Text or JSON?");
+        assert_eq!(
+            refusing.tool_messages(),
+            [PromptError::QuestionNotAllowed.to_string()]
+        );
+        assert_eq!(
+            refusing.observed_tools.lock()[0],
+            accepting.observed_tools.lock()[0]
+        );
     }
 
     #[test]
@@ -7345,7 +7386,8 @@ mod tests {
         let runtime = RecordingRuntime::new(0);
         let model = ScriptedModel::new([mixed, answer("done")]);
         let mut question = None;
-        let inputs = SessionInputs::new("ask", limits(2, 1)).with_questions(&mut question);
+        let inputs = SessionInputs::new("ask", limits(2, 1))
+            .with_questions(Questions::Accepted(&mut question));
         let (outcome, _) = run_prompt_session(&model, &runtime, inputs, &[]);
         assert_eq!(outcome.unwrap().answer, "done");
         assert!(runtime.scripts.lock().is_empty());
@@ -7372,7 +7414,8 @@ mod tests {
                 answer("done"),
             ]);
             let mut question = None;
-            let inputs = SessionInputs::new("export", limits(3, 0)).with_questions(&mut question);
+            let inputs = SessionInputs::new("export", limits(3, 0))
+                .with_questions(Questions::Accepted(&mut question));
             let (outcome, _) = run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[]);
             assert_eq!(outcome.unwrap().answer, "done");
             assert!(question.is_none());

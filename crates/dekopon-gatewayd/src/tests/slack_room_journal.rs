@@ -2054,18 +2054,26 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     let MessageId::Follow(root, invitation) = followed.message_id else {
         panic!("the followed room starts from a follow turn");
     };
-    let addressed = |id: &str, text: &str| {
+    let inbound = |id: &str, text: &str, addressed: bool| {
         let mut msg = room_message("u1", id, &root, text);
-        msg.addressed = Some(true);
+        msg.addressed = Some(addressed);
         msg.assets.clear();
+        msg.liveness = Some(LivenessTarget::Slack {
+            channel_id: "GROOM".into(),
+            thread_ts: root.clone(),
+            message_ts: id.into(),
+            initiator_user_id: "U1".into(),
+            conversation_id: msg.conversation.key(),
+        });
         msg
     };
+    let addressed = |id: &str, text: &str| inbound(id, text, true);
     let follow_id = "1700000000.000004";
-    let mut follow = room_message("u1", follow_id, &root, "F-QUESTION");
-    follow.addressed = Some(false);
-    follow.assets.clear();
+    let mut follow = inbound(follow_id, "F-QUESTION", false);
     follow.message_id = MessageId::Follow(follow_id.into(), invitation);
-    let driver = Arc::new(RoomDriver::default());
+    let http =
+        spawn_http_mock(|_, _| json!({"ok": true, "channel": "GROOM", "ts": "1700000000.000009"}));
+    let driver = slack(&http.base).driver();
     for inbound in [
         addressed("1700000000.000002", "SEED-QUESTION"),
         addressed("1700000000.000003", "A1-QUESTION"),
@@ -2076,7 +2084,7 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
             Arc::clone(&runner),
             route.clone(),
             inbound,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            Arc::clone(&driver),
         )
         .await;
     }
@@ -2094,6 +2102,7 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         })
         .collect::<Vec<_>>();
     assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
+    assert!(tools[1].iter().any(|tool| tool.name == "ask_question"));
     for measured in 2..=3 {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");

@@ -19,6 +19,28 @@ pub struct Question {
     pub diff_url: Option<String>,
 }
 
+pub enum Questions<'a> {
+    Unlisted,
+    Refused,
+    Accepted(&'a mut Option<Question>),
+}
+
+impl Questions<'_> {
+    pub(super) const fn listed(&self) -> bool {
+        match self {
+            Self::Unlisted => false,
+            Self::Refused | Self::Accepted(_) => true,
+        }
+    }
+
+    pub(super) const fn accepted(&self) -> bool {
+        match self {
+            Self::Unlisted | Self::Refused => false,
+            Self::Accepted(_) => true,
+        }
+    }
+}
+
 pub(super) fn tool() -> ModelTool {
     ModelTool {
         name: NAME.to_owned(),
