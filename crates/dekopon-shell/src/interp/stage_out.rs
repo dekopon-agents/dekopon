@@ -144,7 +144,7 @@ impl StageOut {
             | Destination::Discard
             | Destination::Diagnostics => false,
         };
-        let (text, cut) = job.fit(|text| {
+        let fitted = job.fit(|text| {
             value["output"] = Value::String(text.into());
             let rendered = display(value);
             if terminal {
@@ -158,12 +158,17 @@ impl StageOut {
                 true
             }
         });
-        value["output"] = Value::String(text);
-        value["truncated"] = Value::Bool(cut);
-        if terminal {
-            let rendered = display(value);
-            if !output.fits_job(&rendered) {
-                output.fit_job_metadata(rendered.len() + 1);
+        match fitted {
+            Ok((text, cut)) => {
+                value["output"] = Value::String(text);
+                value["truncated"] = Value::Bool(cut);
+            }
+            Err(error) => {
+                value["output"] = Value::String(error.minimum);
+                value["truncated"] = Value::Bool(true);
+                if terminal {
+                    output.fit_job_metadata(display(value).len() + 1);
+                }
             }
         }
     }
@@ -318,7 +323,7 @@ impl StageOut {
                 return Ok(true);
             }
             Destination::Diagnostics if !self.deferred => {
-                if self.mode == OutputMode::Copy && evaluator.budget.tree().tool_output.is_none() {
+                if self.mode == OutputMode::Copy && evaluator.budget.strategy().is_none() {
                     let room = evaluator
                         .limits
                         .max_output_bytes

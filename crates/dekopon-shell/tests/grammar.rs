@@ -508,12 +508,14 @@ fn a_previous_output_is_visible_as_prev_and_absent_otherwise() {
     );
     assert_eq!(
         interpreter
-            .run_with_prev(script, "green", &fixture)
+            .run_probe(script, Some("green"), &fixture)
             .exit_code,
         ExitCode::FAILURE
     );
     assert_eq!(
-        interpreter.run_with_prev(script, "red", &fixture).exit_code,
+        interpreter
+            .run_probe(script, Some("red"), &fixture)
+            .exit_code,
         ExitCode::SUCCESS
     );
 }
@@ -4647,6 +4649,7 @@ fn the_last_stage_copying_shared_globals_is_refunded_at_join() {
 struct StubJobs {
     seeds: Mutex<Vec<String>>,
     outputs: Mutex<Vec<String>>,
+    copies: Mutex<Vec<dekopon_core::spool::CopyStatus>>,
     waited: Mutex<Vec<JobId>>,
 }
 
@@ -4656,12 +4659,22 @@ impl JobControl for StubJobs {
         seeds.push(seed.text().to_string());
         let id = JobId::new(seeds.len() as u64);
         drop(seeds);
+        let tree = seed.tree().clone();
         let outcome = Interpreter::new(Limits::default(), shell_threads()).run_seed(
             seed,
             &Fixture::default(),
-            &TreeContext::new(Limits::default(), CallBudget::new(4), shell_threads()),
+            &tree,
         );
         self.outputs.lock().push(outcome.output.render());
+        self.copies.lock().push(
+            outcome
+                .output
+                .settle_job(|_| dekopon_shell::Kept::Spooled {
+                    id: "sample".into(),
+                })
+                .receipt
+                .copy,
+        );
         Ok(id)
     }
 
@@ -4803,6 +4816,45 @@ fn collecting_in_a_pipeline_does_not_make_the_next_batch_wait_again() {
     );
     assert_eq!(outcome.output, "[1]\none\n[2]");
     assert_eq!(*invoker.jobs.waited.lock(), [JobId::new(1), JobId::new(2)]);
+}
+
+#[test]
+fn child_jobs_inherit_the_route_without_cutting_child_stdout() {
+    use dekopon_core::{spool::CopyStatus, tool_output::Strategy};
+    let invoker = WithJobs::default();
+    let limits = Limits::default();
+    let mut tree = TreeContext::new(limits, CallBudget::new(4), shell_threads());
+    tree.tool_output = Some(std::sync::Arc::new(Strategy {
+        spool: false,
+        ..Default::default()
+    }));
+    let outcome = Interpreter::new(limits, shell_threads()).run_child(
+        r#"awk 'BEGIN { for(i=0;i<300;i++) printf "%01000d",i }' & wait; awk 'BEGIN { for(i=0;i<50;i++) printf "%01000d",i }'"#,
+        None, &invoker, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert!(!outcome.truncated && outcome.whole.is_none());
+    assert_eq!(outcome.output.len(), 50004);
+    assert_eq!(
+        *invoker.jobs.copies.lock(),
+        [CopyStatus::NotKept {
+            reason: "this route's strategy keeps no copy".into()
+        }]
+    );
+    assert!(
+        invoker.jobs.outputs.lock()[0]
+            .starts_with("Warning: truncated output (original token count: 75000)")
+    );
+}
+
+#[test]
+fn repeated_job_results_cannot_extend_the_script_budget() {
+    let invoker = WithJobs::default();
+    invoker.jobs.outputs.lock().push("x".repeat(40_000));
+    let shell =
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
+    let outcome = shell.run("jobs --result 1; jobs --result 1", &invoker);
+    assert!(outcome.truncated);
+    assert!(outcome.whole.is_some());
 }
 
 #[test]

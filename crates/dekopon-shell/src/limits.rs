@@ -11,9 +11,16 @@ use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
 use dekopon_process::{LimitExceeded, Limits, RetainedBytes, TreeContext};
 
+#[derive(Clone, Copy, Debug)]
+enum Audience {
+    Model,
+    Internal,
+}
+
 #[derive(Debug)]
 pub struct Budget {
-    limits: Limits,
+    audience: Audience,
+    pub(crate) limits: Limits,
     tree: TreeContext,
 }
 
@@ -33,7 +40,23 @@ impl Budget {
 
     #[must_use]
     pub fn start_tree(limits: Limits, tree: TreeContext) -> Self {
-        Self { limits, tree }
+        Self {
+            audience: Audience::Model,
+            limits,
+            tree,
+        }
+    }
+
+    pub(crate) fn internal(mut self) -> Self {
+        self.audience = Audience::Internal;
+        self
+    }
+
+    pub(crate) fn strategy(&self) -> Option<&Arc<Strategy>> {
+        match self.audience {
+            Audience::Model => self.tree.tool_output.as_ref(),
+            Audience::Internal => None,
+        }
     }
 
     pub(crate) const fn tree(&self) -> &TreeContext {
@@ -42,6 +65,7 @@ impl Budget {
 
     pub(crate) fn fork(&self) -> Self {
         Self {
+            audience: self.audience,
             limits: self.limits,
             tree: self.tree.clone(),
         }
@@ -194,26 +218,17 @@ impl Capture {
         if bytes.is_empty() {
             return;
         }
-        let before = self.total;
         self.total.push(bytes);
-        if self.bound.is_none()
-            && self.total.bytes > self.reserved as u64
-            && let Some(bound) = self.total.bound(&self.strategy.budget)
-        {
-            self.bound = Some(bound);
-            if self.strategy.budget.len() > 1 {
-                let mut scan = before;
-                for byte in bytes {
-                    scan.push(std::slice::from_ref(byte));
-                    if let Some(first) = scan.bound(&self.strategy.budget) {
-                        self.bound = Some(first);
-                        break;
-                    }
-                }
-            }
+        if self.bound.is_none() && self.total.bytes > self.reserved as u64 {
+            self.bound = self.total.bound(&self.strategy.budget);
         }
         if !self.strategy.keep.tail.is_empty() {
-            let keep = ceiling(&self.strategy.keep.tail) + 4;
+            let limits = if self.strategy.keep.head.is_empty() && self.strategy.budget.len() > 1 {
+                &self.strategy.budget
+            } else {
+                &self.strategy.keep.tail
+            };
+            let keep = ceiling(limits) + 4;
             if bytes.len() >= keep {
                 self.tail.clear();
                 self.tail.extend_from_slice(&bytes[bytes.len() - keep..]);
@@ -392,15 +407,11 @@ impl OutputBuffer {
 
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
         if let Some(capture) = &mut self.whole {
-            capture.reserved = capture
-                .head
-                .len()
-                .saturating_add(bytes)
-                .min(spool_ceiling());
-        } else {
-            self.max_bytes = self
-                .max_bytes
-                .max(self.head_bytes + self.pending.len() + bytes);
+            if capture.total.bytes == 0 {
+                capture.reserved = bytes.min(spool_ceiling());
+            }
+        } else if self.total_lines == 0 && self.pending.is_empty() {
+            self.max_bytes = self.max_bytes.max(bytes);
         }
     }
 
@@ -1120,13 +1131,71 @@ mod tests {
     }
 
     #[test]
+    fn pi_labels_the_limit_reached_from_the_tail_before_notice_fitting() {
+        let short = "s\n".repeat(2100);
+        let long = format!("{}\n", "l".repeat(99)).repeat(900);
+        for (first, last, start, suffix) in [
+            (&short, &long, 2489, " (50KB limit)"),
+            (&long, &short, 1001, ""),
+        ] {
+            let strategy = dekopon_core::tool_output::builtins().remove("pi").unwrap();
+            let mut output =
+                OutputBuffer::new(&Limits::default()).spooling(Some(std::sync::Arc::new(strategy)));
+            for part in [first, last] {
+                for chunk in part.as_bytes().chunks(513) {
+                    output.capture(chunk);
+                }
+            }
+            assert!(
+                output
+                    .render()
+                    .ends_with(&format!("[Showing lines {start}-3000 of 3000{suffix}]"))
+            );
+            let job = output.settle_job(|_| Kept::Nowhere);
+            let (notice, _) = job.fit(|s| s.len() <= 2048).unwrap();
+            assert!(notice.contains(&format!("-3000 of 3000{suffix}]")));
+        }
+    }
+
+    #[test]
+    fn character_budgets_count_lossy_display_across_chunks_and_keep_raw_bytes() {
+        let strategy = dekopon_core::tool_output::builtins()
+            .remove("claude")
+            .unwrap();
+        let mut output =
+            OutputBuffer::new(&Limits::default()).spooling(Some(std::sync::Arc::new(strategy)));
+        output.capture(&[0x80; 29999]);
+        for b in "🙂".as_bytes() {
+            output.capture(std::slice::from_ref(b));
+        }
+        assert!(!output.is_truncated());
+        output.capture(&[0x80]);
+        let whole = output.take_whole().unwrap();
+        assert_eq!(whole.copy().unwrap().1, 30004);
+        let (shown, receipt) = whole.settle(Kept::Nowhere);
+        assert_eq!(receipt.bytes, 30004);
+        assert_eq!(shown.matches('�').count(), 2000);
+    }
+
+    #[test]
+    fn job_fitting_refuses_to_return_more_than_the_destination_accepts() {
+        let mut buffer = OutputBuffer::new(&Limits::default()).spooling(Some(Default::default()));
+        buffer.push_fragment(&"x".repeat(50000));
+        let job = buffer.settle_job(|_| Kept::Nowhere);
+        let error = job.fit(|text| text.len() < 10).unwrap_err();
+        assert!(error.minimum.ends_with(&job.receipt.to_string()));
+        assert!(error.minimum.starts_with("Warning: truncated output"));
+        assert!(error.minimum.contains("…12500 tokens truncated…"));
+    }
+
+    #[test]
     fn a_notice_cut_alone_does_not_claim_pi_hit_its_byte_budget() {
         let strategy = dekopon_core::tool_output::builtins().remove("pi").unwrap();
         let mut buffer =
             OutputBuffer::new(&Limits::default()).spooling(Some(std::sync::Arc::new(strategy)));
         buffer.push_fragment(&numbered(1000, 20));
         let job = buffer.settle_job(|_| panic!("inline result"));
-        let (text, cut) = job.fit(|text| text.len() <= 16 * 1024);
+        let (text, cut) = job.fit(|text| text.len() <= 16 * 1024).unwrap();
         assert!(cut && text.len() <= 16 * 1024);
         assert!(text.contains("-1000 of 1000]\n[incomplete: 21,000 bytes, 1,000 lines;"));
         assert!(!text.contains("KB limit"));

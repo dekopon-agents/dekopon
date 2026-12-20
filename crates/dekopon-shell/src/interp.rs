@@ -262,7 +262,7 @@ impl Builtin {
                         &mut result.value,
                         &mut evaluator.output,
                         &job.output,
-                        evaluator.budget.tree().tool_output.as_deref(),
+                        evaluator.budget.strategy().map(Arc::as_ref),
                     );
                 }
                 return Ok(executed);
@@ -542,7 +542,7 @@ impl StderrCapture {
             max_lines: limits.max_output_lines,
             max_bytes: limits.max_output_bytes,
         };
-        let hold = match &budget.tree().tool_output {
+        let hold = match budget.strategy() {
             Some(_) => budget.charge_value_bytes(0).map_or(shown, Hold::Spooled),
             None => shown,
         };
@@ -637,10 +637,9 @@ pub(crate) fn run_with_tree(
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
-    limits: Limits,
-    tree: &TreeContext,
+    budget: Budget,
 ) -> ScriptOutcome {
-    let calls_before = tree.calls().used();
+    let calls_before = budget.capability_calls();
     let program = match parse(script) {
         Ok(program) => program,
         Err(error) => {
@@ -655,12 +654,13 @@ pub(crate) fn run_with_tree(
         }
     };
 
+    let limits = budget.limits;
     let mut evaluator = Evaluator {
         invoker,
-        budget: Budget::start_tree(limits, tree.clone()),
+        output: OutputBuffer::new(&limits).spooling(budget.strategy().cloned()),
+        budget,
         nesting: nesting::Nesting::root(),
         limits,
-        output: OutputBuffer::new(&limits).spooling(tree.tool_output.clone()),
         globals: Arc::new(
             prev.map(|prev| ("PREV".to_owned(), Value::String(prev.to_owned())))
                 .into_iter()

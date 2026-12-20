@@ -18,6 +18,8 @@ pub(crate) struct Counts {
     pub chars: u64,
     pub newlines: u64,
     pub open: bool,
+    partial: [u8; 4],
+    pending: usize,
     first: u64,
     last: u64,
 }
@@ -27,10 +29,34 @@ impl Counts {
         self.newlines + u64::from(self.open)
     }
 
+    fn count_chars(&mut self, mut bytes: &[u8]) {
+        while self.pending > 0 && !bytes.is_empty() {
+            self.partial[self.pending] = bytes[0];
+            match std::str::from_utf8(&self.partial[..=self.pending]) {
+                Ok(_) => self.pending = 0,
+                Err(error) if error.error_len().is_none() => self.pending += 1,
+                Err(_) => {
+                    self.pending = 0;
+                    break;
+                }
+            }
+            bytes = &bytes[1..];
+        }
+        let mut last = &[][..];
+        for chunk in bytes.utf8_chunks() {
+            last = chunk.invalid();
+            self.chars += chunk.valid().chars().count() as u64 + u64::from(!last.is_empty());
+        }
+        if std::str::from_utf8(last).is_err_and(|error| error.error_len().is_none()) {
+            self.pending = last.len();
+            self.partial[..self.pending].copy_from_slice(last);
+        }
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
+        self.count_chars(bytes);
         self.bytes += bytes.len() as u64;
         for &byte in bytes {
-            self.chars += u64::from(byte & 0xc0 != 0x80);
             if !self.open {
                 self.last = 0;
             }
@@ -60,6 +86,8 @@ impl Counts {
         };
         self.bytes += other.bytes;
         self.chars += other.chars;
+        self.partial = other.partial;
+        self.pending = other.pending;
         self.newlines += other.newlines;
         self.open = other.open;
     }
@@ -69,7 +97,7 @@ impl Counts {
             .iter()
             .find_map(|(&unit, &limit)| {
                 let actual = match unit {
-                    Unit::Chars => self.chars.max(self.bytes.div_ceil(4)),
+                    Unit::Chars => self.chars,
                     Unit::Bytes => self.bytes,
                     Unit::Lines => self.lines(),
                     Unit::Tokens => self.bytes.div_ceil(4),
@@ -94,40 +122,45 @@ impl Side {
         }
     }
 
-    fn take<'a>(self, s: &'a str, limits: &Amounts) -> &'a str {
+    fn take<'a>(self, s: &'a str, limits: &Amounts) -> (&'a str, Option<Unit>) {
         if limits.is_empty() {
-            return "";
+            return ("", None);
         }
-        let mut text = self.slice(s, ceiling(limits));
-        if let Some(&chars) = limits.get(&Unit::Chars) {
-            let n = usize::try_from(chars).unwrap_or(usize::MAX);
-            text = match self {
-                Self::Head => text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i]),
-                Self::Tail => text
+        let mut text = self.slice(
+            s,
+            usize::try_from(MAX_SPOOLED_OUTPUT_BYTES).unwrap_or(usize::MAX),
+        );
+        let mut bound = (text.len() < s.len()).then_some(Unit::Bytes);
+        for (&unit, &amount) in limits {
+            let n = usize::try_from(amount).unwrap_or(usize::MAX);
+            let part = match (unit, self) {
+                (Unit::Bytes, _) => self.slice(text, n),
+                (Unit::Tokens, _) => self.slice(text, n.saturating_mul(4)),
+                (Unit::Chars, Self::Head) => {
+                    text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
+                }
+                (Unit::Chars, Self::Tail) => text
                     .char_indices()
                     .rev()
                     .nth(n)
                     .map_or(text, |(i, c)| &text[i + c.len_utf8()..]),
-            };
-        }
-        if let Some(&lines) = limits.get(&Unit::Lines) {
-            let n = usize::try_from(lines)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(1);
-            text = match self {
-                Self::Head => text
+                (Unit::Lines, Self::Head) => text
                     .match_indices('\n')
-                    .nth(n)
+                    .nth(n.saturating_sub(1))
                     .map_or(text, |(i, _)| &text[..=i]),
-                Self::Tail => text
+                (Unit::Lines, Self::Tail) => text
                     .strip_suffix('\n')
                     .unwrap_or(text)
                     .rmatch_indices('\n')
-                    .nth(n)
+                    .nth(n.saturating_sub(1))
                     .map_or(text, |(i, _)| &text[i + 1..]),
             };
+            if part.len() < text.len() {
+                bound = Some(unit);
+                text = part;
+            }
         }
-        text
+        (text, bound)
     }
 
     fn align<'a>(self, original: &'a str, text: &'a str, whole_lines: bool) -> (&'a str, bool) {
@@ -164,6 +197,12 @@ pub(crate) struct Window {
     long: Option<u64>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the fixed output text exceeds the available space")]
+pub struct NoRoom {
+    pub minimum: String,
+}
+
 impl Window {
     pub(crate) fn new(
         strategy: Arc<Strategy>,
@@ -174,8 +213,18 @@ impl Window {
     ) -> Self {
         let first = String::from_utf8_lossy(first);
         let last = String::from_utf8_lossy(last);
-        let head = Side::Head.take(&first, &strategy.keep.head);
-        let tail = Side::Tail.take(&last, &strategy.keep.tail);
+        let bound = if strategy.budget.len() > 1 {
+            let (side, source) = if strategy.keep.head.is_empty() {
+                (Side::Tail, &last)
+            } else {
+                (Side::Head, &first)
+            };
+            side.take(source, &strategy.budget).1.unwrap_or(bound)
+        } else {
+            bound
+        };
+        let (head, _) = Side::Head.take(&first, &strategy.keep.head);
+        let (tail, _) = Side::Tail.take(&last, &strategy.keep.tail);
         let room =
             ceiling(&strategy.budget).min(usize::try_from(total.bytes).unwrap_or(usize::MAX));
         let (head, tail) = if head.len() + tail.len() > room {
@@ -215,10 +264,14 @@ impl Window {
         self.head.len().max(self.tail.len())
     }
 
-    pub(crate) fn fit(&self, path: Option<&str>, mut fits: impl FnMut(&str) -> bool) -> String {
+    pub(crate) fn fit(
+        &self,
+        path: Option<&str>,
+        mut fits: impl FnMut(&str) -> bool,
+    ) -> Result<String, NoRoom> {
         let full = self.render(path);
         if fits(&full) {
-            return full;
+            return Ok(full);
         }
         let mut low = 0;
         let mut high = self.width();
@@ -230,7 +283,12 @@ impl Window {
                 high = mid;
             }
         }
-        self.render_at(path, low)
+        let text = self.render_at(path, low);
+        if fits(&text) {
+            Ok(text)
+        } else {
+            Err(NoRoom { minimum: text })
+        }
     }
 
     fn render_at(&self, path: Option<&str>, width: usize) -> String {
@@ -313,27 +371,104 @@ fn size(n: u64, precision: usize) -> String {
     format!("{:.*}{unit}", precision, n as f64 / f64::from(divisor))
 }
 
-pub fn invalid_placeholder(template: &str, whole: bool, bytes_bound: bool) -> Option<&str> {
+#[derive(Debug, thiserror::Error)]
+pub enum TemplateError {
+    #[error("invalid placeholder {{{0}}}")]
+    Placeholder(String),
+    #[error("{{path}} is only available in the whole form")]
+    Path,
+}
+
+enum Placeholder {
+    Bytes,
+    Chars,
+    Lines,
+    Tokens,
+    Size,
+    KeptSize,
+    ShownFirst,
+    ShownLast,
+    OmittedBytes,
+    OmittedLines,
+    OmittedTokens,
+    LineNumber,
+    LineBytes,
+    BoundBy,
+    BytesBound,
+    ByteLimit,
+    Path,
+}
+
+impl Placeholder {
+    fn parse(key: &str) -> Result<Self, TemplateError> {
+        match key {
+            "bytes" => Ok(Self::Bytes),
+            "chars" => Ok(Self::Chars),
+            "lines" => Ok(Self::Lines),
+            "tokens" => Ok(Self::Tokens),
+            "size" => Ok(Self::Size),
+            "keptSize" => Ok(Self::KeptSize),
+            "shownFirst" => Ok(Self::ShownFirst),
+            "shownLast" => Ok(Self::ShownLast),
+            "omittedBytes" => Ok(Self::OmittedBytes),
+            "omittedLines" => Ok(Self::OmittedLines),
+            "omittedTokens" => Ok(Self::OmittedTokens),
+            "lineNumber" => Ok(Self::LineNumber),
+            "lineBytes" => Ok(Self::LineBytes),
+            "boundBy" => Ok(Self::BoundBy),
+            "bytesBound" => Ok(Self::BytesBound),
+            "byteLimit" => Ok(Self::ByteLimit),
+            "path" => Ok(Self::Path),
+            _ => Err(TemplateError::Placeholder(key.to_owned())),
+        }
+    }
+}
+
+pub fn template_width(
+    template: &str,
+    path: Option<usize>,
+    bytes_bound: Option<usize>,
+    byte_limit: Option<u64>,
+) -> Result<usize, TemplateError> {
     let mut rest = template;
+    let mut width = 0usize;
     while let Some((before, suffix)) = rest.split_once('{') {
         if before.contains('}') {
-            return Some("}");
+            return Err(TemplateError::Placeholder("}".into()));
         }
         let Some((key, after)) = suffix.split_once('}') else {
-            return Some(suffix);
+            return Err(TemplateError::Placeholder(suffix.into()));
         };
-        match key {
-            "path" if whole => {}
-            "byteLimit" if bytes_bound => {}
-            "bytesBound" if !bytes_bound => {}
-            "bytes" | "chars" | "lines" | "tokens" | "size" | "keptSize" | "shownFirst"
-            | "shownLast" | "omittedBytes" | "omittedLines" | "omittedTokens" | "lineNumber"
-            | "lineBytes" | "boundBy" => {}
-            _ => return Some(key),
-        }
+        let n = match Placeholder::parse(key)? {
+            Placeholder::Path => path.ok_or(TemplateError::Path)?,
+            Placeholder::ByteLimit if bytes_bound.is_none() => {
+                byte_limit.map_or(0, |n| size(n, 0).len())
+            }
+            Placeholder::BytesBound => {
+                bytes_bound.ok_or_else(|| TemplateError::Placeholder(key.into()))?
+            }
+            Placeholder::ByteLimit => return Err(TemplateError::Placeholder(key.into())),
+            Placeholder::BoundBy => Unit::Tokens.name().len(),
+            Placeholder::Size => size(u64::MAX, 1).len(),
+            Placeholder::KeptSize | Placeholder::LineBytes => size(u64::MAX, 0).len(),
+            Placeholder::Bytes
+            | Placeholder::Chars
+            | Placeholder::Lines
+            | Placeholder::Tokens
+            | Placeholder::ShownFirst
+            | Placeholder::ShownLast
+            | Placeholder::OmittedBytes
+            | Placeholder::OmittedLines
+            | Placeholder::OmittedTokens
+            | Placeholder::LineNumber => u64::MAX.ilog10() as usize + 1,
+        };
+        width = width.saturating_add(before.len()).saturating_add(n);
         rest = after;
     }
-    rest.contains('}').then_some("}")
+    if rest.contains('}') {
+        return Err(TemplateError::Placeholder("}".into()));
+    }
+    Ok(width.saturating_add(rest.len()))
 }
 
 impl View<'_> {
@@ -355,41 +490,46 @@ impl View<'_> {
                 break;
             };
             output.push_str(before);
-            output.push_str(&self.value(key));
+            match Placeholder::parse(key) {
+                Ok(placeholder) => output.push_str(&self.value(placeholder)),
+                Err(error) => {
+                    dekopon_core::warn_event!(event: "shell_output_invalid_placeholder", class: "template", error: &error)
+                }
+            }
             rest = after;
         }
         output.push_str(rest);
         output
     }
 
-    fn value(&self, key: &str) -> String {
+    fn value(&self, key: Placeholder) -> String {
         let w = self.window;
         let total = &w.total;
         let kept = (self.head.len() + self.tail.len()) as u64;
         let omitted = total.bytes.saturating_sub(kept);
         match key {
-            "bytes" => total.bytes.to_string(),
-            "chars" => total.chars.to_string(),
-            "lines" => total.lines().to_string(),
-            "tokens" => total.bytes.div_ceil(4).to_string(),
-            "size" => size(total.bytes, 1),
-            "keptSize" => size(kept, 0),
-            "shownFirst" if self.head.is_empty() => (total
+            Placeholder::Bytes => total.bytes.to_string(),
+            Placeholder::Chars => total.chars.to_string(),
+            Placeholder::Lines => total.lines().to_string(),
+            Placeholder::Tokens => total.bytes.div_ceil(4).to_string(),
+            Placeholder::Size => size(total.bytes, 1),
+            Placeholder::KeptSize => size(kept, 0),
+            Placeholder::ShownFirst if self.head.is_empty() => (total
                 .lines()
                 .saturating_sub(self.tail.lines().count() as u64)
                 + 1)
             .to_string(),
-            "shownFirst" => "1".into(),
-            "shownLast" if self.tail.is_empty() => self.head.lines().count().to_string(),
-            "shownLast" => total.lines().to_string(),
-            "omittedBytes" => omitted.to_string(),
-            "omittedTokens" => omitted.div_ceil(4).to_string(),
-            "omittedLines" => total
+            Placeholder::ShownFirst => "1".into(),
+            Placeholder::ShownLast if self.tail.is_empty() => self.head.lines().count().to_string(),
+            Placeholder::ShownLast => total.lines().to_string(),
+            Placeholder::OmittedBytes => omitted.to_string(),
+            Placeholder::OmittedTokens => omitted.div_ceil(4).to_string(),
+            Placeholder::OmittedLines => total
                 .lines()
                 .saturating_sub((self.head.lines().count() + self.tail.lines().count()) as u64)
                 .to_string(),
-            "lineNumber" => self.long.unwrap_or(1).to_string(),
-            "lineBytes" => size(
+            Placeholder::LineNumber => self.long.unwrap_or(1).to_string(),
+            Placeholder::LineBytes => size(
                 if self.long == Some(1) {
                     total.first
                 } else {
@@ -397,8 +537,8 @@ impl View<'_> {
                 },
                 0,
             ),
-            "boundBy" => w.bound.name().into(),
-            "bytesBound"
+            Placeholder::BoundBy => w.bound.name().into(),
+            Placeholder::BytesBound
                 if w.bound == Unit::Bytes
                     && w.strategy
                         .budget
@@ -407,13 +547,13 @@ impl View<'_> {
             {
                 self.expand(w.strategy.text.bytes_bound.as_ref())
             }
-            "byteLimit" => w
+            Placeholder::ByteLimit => w
                 .strategy
                 .budget
                 .get(&Unit::Bytes)
                 .map_or_else(String::new, |n| size(*n, 0)),
-            "path" => self.path.unwrap_or_default().into(),
-            _ => String::new(),
+            Placeholder::Path => self.path.unwrap_or_default().into(),
+            Placeholder::BytesBound => String::new(),
         }
     }
 }
@@ -435,9 +575,7 @@ pub fn context_slice(strategy: &Strategy, text: &str, room: usize) -> String {
         text.as_bytes(),
         text.as_bytes(),
     );
-    let shown = window.fit(None, |s| s.len() <= room);
-    if shown.len() > room {
-        return Side::Head.slice(&window.head, room).into();
-    }
-    shown
+    window
+        .fit(None, |s| s.len() <= room)
+        .unwrap_or_else(|NoRoom { .. }| Side::Head.slice(&window.head, room).into())
 }

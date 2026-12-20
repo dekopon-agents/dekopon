@@ -75,6 +75,7 @@ pub enum Command {
     /// Check rejects unknown names, fields and placeholders, built-in redefinitions,
     /// non-built-in parents, empty budgets, zero amounts, keep units outside budget,
     /// sums over budget, elision without both sides and longLine without wholeLines.
+    /// Expanded notices must leave room for job metadata and the receipt.
     /// The file ceiling applies to bytes, chars and tokens (four bytes per char or
     /// token) at load and to line windows at rendering. Replace limits.spoolOverBytes.
     ///

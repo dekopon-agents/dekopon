@@ -329,9 +329,10 @@ where
 }
 
 // A map read straight into a BTreeMap keeps the last of two equal keys; a YAML value refuses them.
-fn by_agent<'de, D, T>(deserializer: D) -> Result<BTreeMap<AgentId, T>, D::Error>
+fn unique_map<'de, D, K, T>(deserializer: D) -> Result<BTreeMap<K, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    K: Ord + serde::de::DeserializeOwned,
     T: serde::de::DeserializeOwned,
 {
     let value = serde_yaml::Value::deserialize(deserializer)?;
@@ -372,9 +373,9 @@ pub struct GatewaydConfig {
     pub system_instructions: Option<String>,
     #[serde(default)]
     pub private_prompt_overrides: bool,
-    #[serde(default, deserialize_with = "by_agent")]
+    #[serde(default, deserialize_with = "unique_map")]
     pub private_thread_models: BTreeMap<AgentId, Vec<String>>,
-    #[serde(default, deserialize_with = "by_agent")]
+    #[serde(default, deserialize_with = "unique_map")]
     pub listen_models: BTreeMap<AgentId, String>,
     #[serde(default)]
     pub broker: BrokerConfig,
@@ -4815,6 +4816,77 @@ routes:
         ] {
             let config = output_config(settings, route).unwrap();
             assert_eq!(*config.routes[0].tool_output, builtins[expected]);
+        }
+    }
+
+    #[test]
+    fn tool_output_refuses_duplicate_strategy_names_in_either_order() {
+        for (first, second) in [("pi", "bad"), ("bad", "pi")] {
+            let input = format!(
+                "{PREAMBLE}toolOutput: {{strategies: {{x: {{from: {first}}}, x: {{from: {second}}}}}}}\n{TAIL}"
+            );
+            assert!(matches!(
+                super::decode(input.as_bytes()),
+                Err(ConfigError::Decode { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn tool_output_reports_nested_form_typos_alongside_independent_faults() {
+        let error = output_config("", "toolOutput: {strategy: pi, budget: {lines: 0}, text: {footer: {whole: ok, otherwise: ok, typo: bad}, header: '{oops}'}}").unwrap_err();
+        let ConfigError::Invalid { problems, .. } = &error else {
+            panic!("{error}")
+        };
+        for field in ["text.footer.typo", "text.header", "budget.lines"] {
+            assert!(
+                problems.iter().any(|problem| matches!(problem,
+                    super::ConfigProblem::ToolOutput { strategy, route: Some(0), field: name, .. }
+                        if strategy == "pi" && name == field
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_output_rejects_notices_that_leave_no_room_for_the_receipt() {
+        let large = "x".repeat(9000);
+        let pair = format!(
+            "toolOutput: {{strategy: claude, text: {{header: {{whole: '{large}', otherwise: ok}}, footer: {{whole: ok, otherwise: '{large}'}}}}}}"
+        );
+        assert!(output_config("", &pair).is_ok());
+        let together = format!(
+            "toolOutput: {{strategies: {{big: {{from: claude, text: {{header: '{large}', footer: '{large}'}}}}}}}}"
+        );
+        assert!(matches!(
+            output_config(&together, ""),
+            Err(ConfigError::Invalid { .. })
+        ));
+        for (name, field, text) in [
+            ("codex", "header", "x".repeat(16400)),
+            ("codex", "elision", "x".repeat(16300)),
+            ("pi", "bytesBound", "{byteLimit}".repeat(4000)),
+            ("pi", "longLine", "{lineNumber}".repeat(1000)),
+            (
+                "claude",
+                "footer",
+                "{whole: '".to_owned() + &"{path}".repeat(500) + "', otherwise: ok}",
+            ),
+        ] {
+            let template = if name == "claude" {
+                text
+            } else {
+                format!("'{text}'")
+            };
+            let result = output_config(
+                "",
+                &format!("toolOutput: {{strategy: {name}, text: {{{field}: {template}}}}}"),
+            );
+            let Err(ConfigError::Invalid { problems, .. }) = result else {
+                panic!("accepted {field}")
+            };
+            assert!(problems.iter().any(|p| matches!(p, super::ConfigProblem::ToolOutput { route:Some(0), strategy, field:key, .. } if strategy == name && key == &format!("text.{field}"))));
         }
     }
 

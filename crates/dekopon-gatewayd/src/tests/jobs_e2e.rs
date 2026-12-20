@@ -1374,7 +1374,7 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     let abandoned = jobs.result(&owned_by("a"), id, None).unwrap();
     assert_eq!(abandoned.outcome, JobOutcome::Failed);
     assert_eq!(abandoned.exit, ExitCode::FAILURE);
-    assert!(!abandoned.output.fit(|_| true).0.is_empty());
+    assert!(!abandoned.output.fit(|_| true).unwrap().0.is_empty());
     let mut elsewhere = from("a", "work");
     elsewhere.conversation.id = "elsewhere".to_owned();
     for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
@@ -2172,7 +2172,7 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
                 .expect(&receipt);
             let output = &result.output;
             assert_eq!((output.receipt.bytes, output.receipt.lines), (bytes, lines));
-            let (text, cut) = output.fit(|_| true);
+            let (text, cut) = output.fit(|_| true).unwrap();
             assert!(cut && text.contains("39\n[incomplete:"));
             assert_eq!(
                 output.receipt.copy,

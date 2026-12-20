@@ -1,7 +1,7 @@
 use super::ConfigProblem;
 use dekopon_core::{
     MAX_SPOOLED_OUTPUT_BYTES,
-    tool_output::{DEFAULT_NAME, Form, Strategy, builtins},
+    tool_output::{DEFAULT_NAME, Form, Strategy, Unit, builtins},
 };
 use serde::Deserialize;
 use serde_yaml::Value;
@@ -12,6 +12,7 @@ use thiserror::Error;
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Config {
     default: Option<String>,
+    #[serde(deserialize_with = "super::unique_map")]
     strategies: BTreeMap<String, Value>,
 }
 
@@ -27,6 +28,8 @@ pub enum Problem {
     Missing,
     #[error("{0}")]
     Decode(#[from] serde_yaml::Error),
+    #[error("unknown field in conditional text, expected whole or otherwise")]
+    FormField,
     #[error("at least one unit is required")]
     Empty,
     #[error("amount must be positive")]
@@ -41,10 +44,13 @@ pub enum Problem {
     Elision,
     #[error("longLine requires wholeLines")]
     LongLine,
-    #[error("invalid placeholder {{{0}}}")]
-    Placeholder(String),
-    #[error("{{path}} is only available in the whole form")]
-    Path,
+    #[error(transparent)]
+    Template(dekopon_shell::TemplateError),
+    #[error(
+        "expanded text and receipt do not fit a {} byte job notice",
+        crate::transport::MAX_INBOUND_TEXT_BYTES
+    )]
+    Notice,
     #[error("use limits.toolOutput instead")]
     Retired,
 }
@@ -87,6 +93,27 @@ impl Check<'_> {
                 fields.extend(std::mem::take(overrides));
                 value = original;
             }
+        }
+        if let Some(text) = value.get_mut("text").and_then(Value::as_mapping_mut) {
+            text.retain(|key, entry| {
+                let Some(field) = key.as_str() else {
+                    return true;
+                };
+                if let Some(variants) = entry.as_mapping_mut() {
+                    variants.retain(|key, _| match key.as_str() {
+                        Some("whole" | "otherwise") | None => true,
+                        Some(unknown) => {
+                            self.error(&format!("text.{field}.{unknown}"), Problem::FormField);
+                            false
+                        }
+                    });
+                }
+                if let Err(error) = serde_yaml::from_value::<Option<Form>>(entry.clone()) {
+                    self.error(&format!("text.{field}"), Problem::Decode(error));
+                    return false;
+                }
+                true
+            });
         }
         let strategy = match serde_yaml::from_value::<Strategy>(value) {
             Ok(strategy) => strategy,
@@ -140,34 +167,59 @@ impl Check<'_> {
         if text.long_line.is_some() && !strategy.whole_lines {
             self.error("text.longLine", Problem::LongLine);
         }
-        for (field, form) in [
-            ("text.header", &text.header),
-            ("text.elision", &text.elision),
-            ("text.footer", &text.footer),
-            ("text.longLine", &text.long_line),
-            ("text.bytesBound", &text.bytes_bound),
-        ] {
-            let mut check = |s: &str, whole| {
-                if let Some(key) =
-                    dekopon_shell::invalid_placeholder(s, whole, field == "text.bytesBound")
-                {
-                    self.error(
-                        field,
-                        if key == "path" {
-                            Problem::Path
-                        } else {
-                            Problem::Placeholder(key.to_owned())
-                        },
-                    );
+        let path = format!("spool/{}", crate::spools::spool_id(u128::MAX));
+        let limit = budget.get(&Unit::Bytes).copied();
+        let room = crate::jobs::notice_text_room();
+        let mut width = |field: &str, form: &Option<Form>, labels: Option<[usize; 2]>| {
+            let mut measure = |template: &str, path, nested| match dekopon_shell::template_width(
+                template, path, nested, limit,
+            ) {
+                Ok(width) => width,
+                Err(error) => {
+                    self.error(field, Problem::Template(error));
+                    0
                 }
             };
+            let whole_label = labels.map(|v| v[0]);
+            let other_label = labels.map(|v| v[1]);
             match form {
-                Some(Form::Always(s)) => check(s, false),
-                Some(Form::Conditional { whole, otherwise }) => {
-                    check(whole, true);
-                    check(otherwise, false);
+                None => [0; 2],
+                Some(Form::Always(s)) if whole_label == other_label => {
+                    [measure(s, None, other_label); 2]
                 }
-                None => {}
+                Some(Form::Always(s)) => {
+                    [measure(s, None, whole_label), measure(s, None, other_label)]
+                }
+                Some(Form::Conditional { whole, otherwise }) => [
+                    measure(whole, Some(path.len()), whole_label),
+                    measure(otherwise, None, other_label),
+                ],
+            }
+        };
+        let label = width("text.bytesBound", &text.bytes_bound, None);
+        let nested = Some(if limit.is_some() { label } else { [0; 2] });
+        let header = width("text.header", &text.header, nested);
+        let marker = width("text.elision", &text.elision, nested);
+        let footer = width("text.footer", &text.footer, nested);
+        let long = width("text.longLine", &text.long_line, nested);
+        for i in 0..2 {
+            let total = header[i]
+                .saturating_add(marker[i])
+                .saturating_add(footer[i].max(long[i]))
+                .saturating_add(2);
+            if total > room {
+                for (field, n) in [
+                    ("text.header", header[i]),
+                    ("text.elision", marker[i]),
+                    ("text.footer", footer[i]),
+                    ("text.longLine", long[i]),
+                    ("text.bytesBound", label[i]),
+                ] {
+                    if n > 0 {
+                        self.error(field, Problem::Notice);
+                    }
+                }
+                break;
             }
         }
     }

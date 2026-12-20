@@ -90,7 +90,7 @@ pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
 pub mod limits;
 mod window;
 pub use limits::{Kept, WholeOutput};
-pub use window::{context_slice, invalid_placeholder};
+pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
@@ -619,7 +619,13 @@ impl Interpreter {
     ) -> ScriptOutcome {
         let mut tree = tree.clone();
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(script, None, None, invoker, self.limits, &tree)
+        interp::run_with_tree(
+            script,
+            None,
+            None,
+            invoker,
+            limits::Budget::start_tree(self.limits, tree),
+        )
     }
 
     pub fn run_child(
@@ -630,9 +636,13 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ScriptOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        let mut tree = tree.clone();
-        tree.tool_output = None;
-        interp::run_with_tree(script, None, stdin, invoker, self.limits, &tree)
+        interp::run_with_tree(
+            script,
+            None,
+            stdin,
+            invoker,
+            limits::Budget::start_tree(self.limits, tree.clone()).internal(),
+        )
     }
 
     pub fn run_seed(
@@ -644,20 +654,30 @@ impl Interpreter {
         interp::run_seed(seed, invoker, self.limits, tree)
     }
 
-    pub fn run_with_prev(
+    pub fn run_probe(
         &self,
         script: &str,
-        prev: &str,
+        prev: Option<&str>,
         invoker: &dyn CapabilityInvoker,
     ) -> ScriptOutcome {
+        let limits = Limits {
+            max_output_lines: self.limits.max_output_bytes,
+            ..self.limits
+        };
         let mut tree = TreeContext::new(
-            self.limits,
+            limits,
             CallBudget::new(self.limits.max_capability_calls),
             self.threads.clone(),
         )
         .with_cancel(invoker.cancel_signals());
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(script, Some(prev), None, invoker, self.limits, &tree)
+        interp::run_with_tree(
+            script,
+            prev,
+            None,
+            invoker,
+            limits::Budget::start_tree(limits, tree).internal(),
+        )
     }
 }
 
@@ -966,12 +986,12 @@ mod tests {
     }
 
     #[test]
-    fn run_with_prev_refuses_an_already_cancelled_invoker() {
+    fn run_probe_refuses_an_already_cancelled_invoker() {
         let (handle, signal) = dekopon_process::CancelSignal::pair();
         handle.cancel();
-        let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run_with_prev(
+        let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run_probe(
             "echo ok",
-            "",
+            Some(""),
             &Cancellation(signal),
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);

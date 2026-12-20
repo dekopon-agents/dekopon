@@ -22,6 +22,10 @@ struct Pending {
     jobs: Vec<dekopon_core::spool::Receipt>,
 }
 
+pub(crate) fn spool_id(value: u128) -> String {
+    format!("{value:032x}")
+}
+
 impl Live {
     pub(crate) fn keep(
         &self,
@@ -52,7 +56,7 @@ impl Live {
     pub(crate) fn mint(&self) -> Result<String, getrandom::Error> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
-        let id = format!("{:032x}", u128::from_be_bytes(bytes));
+        let id = spool_id(u128::from_be_bytes(bytes));
         LIVE.lock().insert(id.clone());
         self.0.lock().ids.push(id.clone());
         Ok(id)

@@ -62,13 +62,13 @@ impl JobOutput {
         }
     }
 
-    pub fn fit(&self, mut fits: impl FnMut(&str) -> bool) -> (String, bool) {
+    pub fn fit(&self, mut fits: impl FnMut(&str) -> bool) -> Result<(String, bool), crate::NoRoom> {
         let fallback;
         let window = match &self.text {
             JobText::Cut(window) => window,
             JobText::Inline(text, strategy) => {
                 if fits(text) {
-                    return (text.clone(), false);
+                    return Ok((text.clone(), false));
                 }
                 let mut total = crate::window::Counts::default();
                 total.push(text.as_bytes());
@@ -90,12 +90,20 @@ impl JobOutput {
             JobText::Inline(_, None) => String::new(),
             JobText::Cut(_) | JobText::Inline(_, Some(_)) => format!("\n{}", self.receipt),
         };
-        let mut text = window.fit(path.as_deref(), |s| fits(&format!("{s}{receipt}")));
-        if receipt.is_empty() && !fits(&text) {
-            text.clear();
+        match window.fit(path.as_deref(), |s| fits(&format!("{s}{receipt}"))) {
+            Ok(mut text) => {
+                text.push_str(&receipt);
+                Ok((text, true))
+            }
+            Err(mut error) => {
+                if receipt.is_empty() {
+                    error.minimum.clear();
+                } else {
+                    error.minimum.push_str(&receipt);
+                }
+                Err(error)
+            }
         }
-        text.push_str(&receipt);
-        (text, true)
     }
 }
 

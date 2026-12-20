@@ -407,11 +407,7 @@ impl Jobs {
                 JobOutcome::Cancelled | JobOutcome::Killed => false,
             };
             if noticed {
-                let header = format!(
-                    "[gateway: job {id} finished, exit {}, after {}s]\n",
-                    result.exit.get(),
-                    after.as_secs(),
-                );
+                let header = notice_header(id, result.exit, after.as_secs());
                 let (body, metadata) = notice_body(header, &text, &result);
                 let mut message = run.anchor.job_inbound(id, body, run.completed_trace);
                 if let MessageId::Job { receipt, .. } = &mut message.message_id {
@@ -610,6 +606,23 @@ pub(crate) struct JobNotice {
     pub metadata: usize,
 }
 
+fn notice_header(id: JobId, exit: ExitCode, seconds: u64) -> String {
+    format!("[gateway: job {id} finished, exit {exit}, after {seconds}s]\n")
+}
+
+pub(crate) fn notice_text_room() -> usize {
+    let header = notice_header(JobId::new(u64::MAX), u8::MAX.into(), u64::MAX);
+    let receipt = Receipt {
+        bytes: u64::MAX,
+        lines: u64::MAX,
+        copy: CopyStatus::Prefix {
+            id: crate::spools::spool_id(u128::MAX),
+            bytes: dekopon_core::MAX_SPOOLED_OUTPUT_BYTES,
+        },
+    };
+    MAX_INBOUND_TEXT_BYTES.saturating_sub(format!("{header}\n\n{receipt}").len())
+}
+
 fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
     body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
     body.push('\n');
@@ -618,11 +631,26 @@ fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, u
 }
 
 pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
-    let (window, _) = output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES);
-    body.truncate(floor_boundary(
-        body,
-        MAX_INBOUND_TEXT_BYTES.saturating_sub(window.len()),
-    ));
+    let window = match output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES) {
+        Ok((text, _)) => text,
+        Err(error) => {
+            let text = if error.minimum.len() < MAX_INBOUND_TEXT_BYTES {
+                error.minimum
+            } else {
+                dekopon_core::warn_event!(event: "gateway_job_notice_too_large", class: "size", error: &error, job.notice.bytes = error.minimum.len());
+                "[gateway: job result cannot fit in this notice. Use jobs --result to read it.]"
+                    .to_owned()
+            };
+            body.truncate(floor_boundary(
+                body,
+                MAX_INBOUND_TEXT_BYTES - text.len() - 1,
+            ));
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            text
+        }
+    };
     let metadata = body.len();
     body.push_str(&window);
     metadata
@@ -1176,6 +1204,36 @@ pub(crate) mod tests {
     };
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_notice_preserves_the_receipt_or_reports_an_impossible_fit() {
+        for reason in [
+            "no workspace".to_owned(),
+            "x".repeat(MAX_INBOUND_TEXT_BYTES),
+        ] {
+            let output = JobOutput::inline(
+                "result".repeat(4000),
+                Receipt {
+                    bytes: 24000,
+                    lines: 1,
+                    copy: CopyStatus::NotKept { reason },
+                },
+                Some(Arc::default()),
+            );
+            let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
+            body.push_str(&"🌱".repeat(5000));
+            let metadata = fit_notice(&mut body, &output);
+            assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
+            assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
+            let receipt = output.receipt.to_string();
+            if receipt.len() < MAX_INBOUND_TEXT_BYTES {
+                assert!(body[metadata..].ends_with(&receipt));
+                assert!(body[metadata..].starts_with("Warning: truncated output"));
+            } else {
+                assert!(body[metadata..].contains("jobs --result"));
+            }
+        }
+    }
 
     pub(crate) fn resolved(broker: &Broker) -> ResolvedBroker {
         ResolvedBroker {

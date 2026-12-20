@@ -435,7 +435,7 @@ impl Probe {
         } else {
             script
         };
-        let prev = match Verdict::from(shell.run(&script, leg)) {
+        let prev = match Verdict::from(shell.run_probe(&script, None, leg)) {
             Verdict::Fire { output } => CheckOutput::success(output),
             Verdict::Wait { output } => CheckOutput::Waiting(output),
             Verdict::Failed { exit, output } => {
@@ -453,7 +453,7 @@ impl Probe {
     }
 
     pub(crate) fn tick(&self, leg: &dyn CapabilityInvoker, shell: &Interpreter) -> Verdict {
-        Verdict::from(shell.run_with_prev(&self.script, self.prev.text(), leg))
+        Verdict::from(shell.run_probe(&self.script, Some(self.prev.text()), leg))
     }
 }
 
