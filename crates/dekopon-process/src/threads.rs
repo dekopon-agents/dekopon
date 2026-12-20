@@ -4,7 +4,7 @@ use std::{
     thread::{self, Scope, ScopedJoinHandle},
 };
 
-use dekopon_core::offload;
+use dekopon_sync::offload;
 use tokio::{
     runtime::Handle,
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},

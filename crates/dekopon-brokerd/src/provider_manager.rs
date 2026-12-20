@@ -19,7 +19,7 @@ use dekopon_broker_host::{
 use dekopon_capability::EffectKind;
 use dekopon_core::{
     AncestorOwners, AncestorPolicy, CapabilityId, FileHygieneError, FileTier, ProviderId,
-    check_trusted_ancestors, check_trusted_metadata, offload,
+    check_trusted_ancestors, check_trusted_metadata,
     private_file::{
         TemporarySweep, replace_private_file, replace_private_file_noclobber,
         sweep_private_temporaries, sync_directory,
@@ -27,6 +27,7 @@ use dekopon_core::{
     read_trusted_file,
     yaml::{self, YamlError},
 };
+use dekopon_sync::offload;
 use futures_util::{StreamExt as _, stream};
 use http_auth::parser::ChallengeParser;
 use reqwest::{

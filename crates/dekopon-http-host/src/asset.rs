@@ -1,4 +1,4 @@
-use dekopon_core::offload;
+use dekopon_sync::offload;
 use std::{
     fs::File,
     io::{self, Write as _},
@@ -87,7 +87,7 @@ impl AssetJobs {
     pub(crate) fn spawn<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> dekopon_core::Offload<Completed<T>> {
+    ) -> dekopon_sync::Offload<Completed<T>> {
         self.0.active.fetch_add(1, Ordering::AcqRel);
         let pending = Pending(Arc::clone(&self.0));
         let span = tracing::Span::current();

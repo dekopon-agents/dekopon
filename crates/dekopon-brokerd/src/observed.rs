@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use dekopon_core::offload;
+use dekopon_sync::offload;
 use dekopon_telemetry::Install;
 
 pub(crate) fn finish(

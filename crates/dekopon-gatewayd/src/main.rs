@@ -7,9 +7,9 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-#[cfg(unix)]
-use dekopon_core::offload;
 use dekopon_gatewayd::cli;
+#[cfg(unix)]
+use dekopon_sync::offload;
 #[cfg(unix)]
 mod auth;
 #[cfg(unix)]
@@ -154,17 +154,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match bounded_runtime(
-        builder,
-        BLOCKING_EXIT_TIMEOUT,
-        serve(config, cli.shell_threads.get(), log),
-    ) {
+    match bounded_runtime(builder, BLOCKING_EXIT_TIMEOUT, async {
+        dekopon_sync::Pool::install("gatewayd.blocking", blocking_threads(&cli));
+        serve(config, cli.shell_threads.get(), log).await
+    }) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(unix)]
+fn blocking_threads(cli: &Cli) -> usize {
+    cli.blocking_threads.map_or(8, std::num::NonZeroUsize::get)
 }
 
 #[cfg(unix)]
@@ -196,7 +200,7 @@ fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
             }
         },
     };
-    let blocking = cli.blocking_threads.map_or(8, std::num::NonZeroUsize::get);
+    let blocking = blocking_threads(cli);
     if workers > MAX_RUNTIME_THREADS || blocking > MAX_RUNTIME_THREADS {
         return Err(Cli::command().error(
             ErrorKind::ValueValidation,

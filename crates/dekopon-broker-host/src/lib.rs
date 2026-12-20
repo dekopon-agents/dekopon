@@ -23,7 +23,7 @@ use dekopon_broker_protocol::DerivedAsset;
 use dekopon_capability::{
     AuthorizedInvocation, ChatSlotValues, ExecutionConstraints, StorageInterface,
 };
-use dekopon_core::{CallUsage, CapabilityId, ProviderId, offload};
+use dekopon_core::{CallUsage, CapabilityId, ProviderId};
 use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
@@ -31,6 +31,7 @@ pub use dekopon_provider_sdk::{
 use dekopon_storage_host::{
     StorageEvidence, StorageFailureClass, StorageGrant, StorageHost, StorageLimits,
 };
+use dekopon_sync::offload;
 pub use host::ProviderConflicts;
 use host::{
     CommandExport, CommandExportProblem, ConflictScan, EngineError, RUN_COMMAND_EXPORT,

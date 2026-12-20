@@ -1,7 +1,7 @@
 use std::{future::Future, time::Duration};
 
-use dekopon_core::offload;
 use dekopon_storage_host::{RetentionPolicies, StorageHost, StorageHostError, SweepSummary};
+use dekopon_sync::offload;
 use tokio::time::MissedTickBehavior;
 
 use crate::{BrokerdError, ServerError, ShutdownDeadline};
@@ -44,7 +44,7 @@ where
 
 async fn drain_after_server(
     server: Result<(), ServerError>,
-    sweep: dekopon_core::Offload<Result<SweepSummary, StorageHostError>>,
+    sweep: dekopon_sync::Offload<Result<SweepSummary, StorageHostError>>,
     deadline: &ShutdownDeadline,
     mut progress: SweepProgress,
 ) -> Result<(), BrokerdError> {
@@ -76,7 +76,7 @@ struct SweepProgress {
 impl SweepProgress {
     fn finish(
         &mut self,
-        result: Result<Result<SweepSummary, StorageHostError>, dekopon_core::OffloadError>,
+        result: Result<Result<SweepSummary, StorageHostError>, dekopon_sync::OffloadError>,
     ) -> Result<(), BrokerdError> {
         self.sequence += 1;
         match result {
@@ -253,7 +253,7 @@ mod tests {
     fn parked_sweep() -> (
         std::sync::mpsc::Sender<()>,
         oneshot::Receiver<()>,
-        dekopon_core::Offload<Result<SweepSummary, StorageHostError>>,
+        dekopon_sync::Offload<Result<SweepSummary, StorageHostError>>,
     ) {
         let (release, released) = std::sync::mpsc::channel();
         let (started, ready) = oneshot::channel();

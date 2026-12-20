@@ -55,8 +55,8 @@ use std::{
 
 use dekopon_broker_protocol::BrokerClient;
 use dekopon_config::LocalCatalog;
-use dekopon_core::offload;
 use dekopon_process::ShellThreads;
+use dekopon_sync::offload;
 use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinSet};
 
@@ -95,7 +95,7 @@ use crate::{
     },
 };
 
-pub const OTEL_TRACE_FILTER: &str = "dekopon_gatewayd=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,hyper=off,h2=off,reqwest=off,tungstenite=off,tokio_tungstenite=off";
+pub const OTEL_TRACE_FILTER: &str = "dekopon_gatewayd=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off,tungstenite=off,tokio_tungstenite=off";
 
 const EGRESS_USER_AGENT: &str = concat!("dekopon-gatewayd/", env!("CARGO_PKG_VERSION"));
 const INBOUND_BUFFER: usize = 64;

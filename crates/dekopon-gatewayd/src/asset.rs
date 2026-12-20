@@ -25,11 +25,10 @@ use dekopon_agent::{
     },
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
-use dekopon_core::OffloadTrace;
 use dekopon_core::asset::AssetKind;
-use dekopon_core::offload;
 use dekopon_model::asset::{BlobError, BlobReference, BlobSource, DiskBlob};
 use dekopon_model::model::AudioFormat;
+use dekopon_sync::{OffloadTrace, offload};
 use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,

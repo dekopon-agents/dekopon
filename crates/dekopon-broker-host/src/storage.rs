@@ -4,12 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_core::{CallUsage, offload};
+use dekopon_core::CallUsage;
 use dekopon_storage_host::{
     CommitFilesError, Durability, FileStat, FileWrite, OpenOptions, Pool, QuotaLimit, StagedFile,
     StorageEvidence, StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile,
     WorkspaceSession,
 };
+use dekopon_sync::offload;
 use wasmtime::component::{Resource, ResourceTable};
 
 use crate::{StorageRejection, StoreState, bindings};
@@ -431,8 +432,8 @@ fn ws_stat(stat: dekopon_storage_host::EntryStat) -> ws::EntryStat {
 
 pub(super) fn offload_storage<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> dekopon_core::Offload<T> {
-    let trace = dekopon_core::OffloadTrace::capture(Some(tracing::Span::current()));
+) -> dekopon_sync::Offload<T> {
+    let trace = dekopon_sync::OffloadTrace::capture(Some(tracing::Span::current()));
     offload(move || trace.in_scope(work))
 }
 

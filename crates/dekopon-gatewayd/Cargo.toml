@@ -27,7 +27,8 @@ clap.workspace = true
 dekopon-agent.workspace = true
 dekopon-broker-protocol = { workspace = true, features = ["jwks"] }
 dekopon-config.workspace = true
-dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
+dekopon-core = { workspace = true, features = ["cli", "tokio-task"] }
+dekopon-sync = { workspace = true, features = ["offload-tracing"] }
 dekopon-model.workspace = true
 dekopon-model-auth.workspace = true
 dekopon-model-proxy.workspace = true

@@ -111,7 +111,7 @@ impl Dispositions {
 
     pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) {
         for ticket in self.deliveries.drain(..) {
-            drop(dekopon_core::offload(move || ticket.settle(disposition)).await);
+            drop(dekopon_sync::offload(move || ticket.settle(disposition)).await);
         }
     }
 }

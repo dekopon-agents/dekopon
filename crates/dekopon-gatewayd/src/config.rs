@@ -19,8 +19,9 @@ use dekopon_config::{Projection, ProjectionError};
 use dekopon_core::{
     AgentId, AttestedSubject, FileHygieneError, FileTier, Subject,
     fragments::{self, FragmentError, MergeRules},
-    offload, read_trusted_file,
+    read_trusted_file,
 };
+use dekopon_sync::offload;
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;

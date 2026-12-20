@@ -14,7 +14,8 @@ use dekopon_broker_protocol::{
         SETTINGS_READ_OPERATION, Scope,
     },
 };
-use dekopon_core::{PrincipalId, offload, strict_json};
+use dekopon_core::{PrincipalId, strict_json};
+use dekopon_sync::offload;
 use sha2::{Digest as _, Sha256};
 
 use crate::{

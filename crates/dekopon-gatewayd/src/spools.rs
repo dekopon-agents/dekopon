@@ -208,7 +208,7 @@ pub(crate) async fn sweep(
         let mut marked = LIVE.lock().clone();
         if let Some(journal) = journal {
             let journal = Arc::clone(journal);
-            match dekopon_core::offload(move || journal.marked_spools()).await {
+            match dekopon_sync::offload(move || journal.marked_spools()).await {
                 Ok(Ok(stored)) => marked.extend(stored),
                 Ok(Err(error)) => {
                     dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: error.label(), error: &error);

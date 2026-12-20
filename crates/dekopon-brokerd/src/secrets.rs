@@ -17,13 +17,13 @@ use dekopon_broker::{
     SecretResolver, SecretUseBinding,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
-use dekopon_core::OffloadTrace;
 use dekopon_core::{
-    CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind, offload,
+    CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind,
     projection::{Projection as MountedFile, ProjectionError},
     read_trusted_file,
     yaml::{self, YamlError},
 };
+use dekopon_sync::{OffloadTrace, offload};
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use futures_util::StreamExt as _;
 use hmac::{Hmac, KeyInit as _, Mac as _};

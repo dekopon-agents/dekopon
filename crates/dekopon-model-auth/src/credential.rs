@@ -8,7 +8,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_core::{OffloadTrace, Redacted, RemoteText, TaskOutcome, offload};
+use dekopon_core::{Redacted, RemoteText, TaskOutcome};
+use dekopon_sync::{OffloadTrace, offload};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -625,7 +626,7 @@ fn shut_down() -> Failure {
     Failure::Task(io::Error::other("credential refresh owner shut down"))
 }
 
-pub(crate) fn offload_failure(source: dekopon_core::OffloadError) -> Failure {
+pub(crate) fn offload_failure(source: dekopon_sync::OffloadError) -> Failure {
     Failure::Task(io::Error::other(TaskOutcome::from(source)))
 }
 

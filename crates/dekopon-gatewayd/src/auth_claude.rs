@@ -8,9 +8,10 @@ use std::{
 };
 
 use dekopon_core::{
-    OffloadError, Redacted, offload,
+    Redacted,
     private_file::{PrivateFileError, replace_private_file},
 };
+use dekopon_sync::{OffloadError, offload};
 use pty_process::blocking::Pty;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},

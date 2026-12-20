@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use dekopon_core::offload;
+use dekopon_sync::offload;
 use tokio::{task::JoinSet, time::MissedTickBehavior};
 use tracing::instrument::WithSubscriber as _;
 

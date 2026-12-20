@@ -11,7 +11,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-use dekopon_core::{AgentId, AssetNumber, OffloadError, OffloadTrace, TaskOutcome, offload};
+use dekopon_core::{AgentId, AssetNumber, TaskOutcome};
 use dekopon_model::{
     error::{InferenceError, TransportFailure},
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage},
@@ -19,6 +19,7 @@ use dekopon_model::{
     text::Text,
 };
 use dekopon_model_token_governor::{Call, Estimate, Metering, Outcome, Sizes, Tokens, Via};
+use dekopon_sync::{OffloadError, OffloadTrace, offload};
 use tokio::{
     sync::{Notify, watch},
     task::{AbortHandle, Id, JoinSet},
