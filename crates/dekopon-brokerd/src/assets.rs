@@ -1,6 +1,6 @@
 use crate::config::AssetsConfig;
-use dekopon_core::offload;
 use dekopon_http_host::asset::AssetDirectory;
+use dekopon_sync::offload;
 use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _},

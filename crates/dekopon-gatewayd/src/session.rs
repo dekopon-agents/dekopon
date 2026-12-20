@@ -25,8 +25,7 @@ use dekopon_broker_protocol::{
     ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
     ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionParticipant, SessionRefusal,
 };
-use dekopon_core::OffloadTrace;
-use dekopon_core::{AttestedSubject, PrincipalId, Subject, offload};
+use dekopon_core::{AttestedSubject, PrincipalId, Subject};
 use dekopon_model::error::InferenceError;
 use dekopon_model::{
     blocking::BlockingModel,
@@ -39,6 +38,7 @@ use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads,
 };
 use dekopon_shell::CapabilityInvoker as _;
+use dekopon_sync::{OffloadTrace, offload};
 use futures_util::StreamExt as _;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};

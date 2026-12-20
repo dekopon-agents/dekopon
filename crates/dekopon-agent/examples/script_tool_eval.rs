@@ -11,7 +11,6 @@ use dekopon_agent::{
     ShellRuntime,
     prompt::{PromptLimits, ScriptRuntime, SessionInputs, run_prompt_session},
 };
-use dekopon_core::offload;
 use dekopon_model::{
     TurnEvent,
     blocking::BlockingModel,
@@ -31,6 +30,7 @@ use dekopon_process::{CallBudget, Limits, ShellThreads, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, CommandRun, ScriptOutcome, Streams,
 };
+use dekopon_sync::offload;
 use parking_lot::Mutex;
 use score::{Attempt, Expected, Problem, Rules, ScriptView};
 use serde::{Deserialize, Serialize};

@@ -23,7 +23,7 @@ use dekopon_broker_protocol::{
     DeliveryIdentity, FrameLimits, InvocationOutcome, ResolvedBrokerSocket, TraceParent, Trigger,
 };
 use dekopon_config::Skill;
-use dekopon_core::{AgentId, AttestedSubject, Subject, offload};
+use dekopon_core::{AgentId, AttestedSubject, Subject};
 use dekopon_model::{
     blocking::BlockingModel, codex::CodexClient, error::InferenceError, inference::ModelClient,
     model::ChatModel, openai::OpenAiClient,
@@ -36,6 +36,7 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
+use dekopon_sync::offload;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::{mpsc::unbounded_channel, watch};

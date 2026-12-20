@@ -26,7 +26,8 @@ dekopon-model.workspace = true
 dekopon-model-auth.workspace = true
 dekopon-broker-protocol = { workspace = true, features = ["jwks"] }
 dekopon-capability.workspace = true
-dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
+dekopon-core = { workspace = true, features = ["cli", "tokio-task"] }
+dekopon-sync = { workspace = true, features = ["offload-tracing"] }
 dekopon-storage-host.workspace = true
 dekopon-telemetry = { workspace = true, features = ["cli", "exporter"] }
 tracing-opentelemetry.workspace = true

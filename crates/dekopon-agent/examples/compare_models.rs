@@ -1,7 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 use dekopon_agent::prompt::{PromptLimits, ScriptRuntime, SessionInputs, run_prompt_session};
-use dekopon_core::offload;
 use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
@@ -10,6 +9,7 @@ use dekopon_model::{
 };
 use dekopon_process::ExitCode;
 use dekopon_shell::ScriptOutcome;
+use dekopon_sync::offload;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use thiserror::Error;
 

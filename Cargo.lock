@@ -1290,6 +1290,7 @@ dependencies = [
  "dekopon-model-token-governor",
  "dekopon-process",
  "dekopon-shell",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "getrandom 0.4.3",
@@ -1324,6 +1325,7 @@ dependencies = [
  "dekopon-model-token-governor",
  "dekopon-policy",
  "dekopon-storage-host",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "getrandom 0.4.3",
@@ -1354,6 +1356,7 @@ dependencies = [
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",
  "dekopon-storage-host",
+ "dekopon-sync",
  "dekopon-test-support",
  "getrandom 0.4.3",
  "parking_lot 0.13.0",
@@ -1415,6 +1418,7 @@ dependencies = [
  "dekopon-process",
  "dekopon-shell",
  "dekopon-storage-host",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "futures-util",
@@ -1509,8 +1513,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1541,6 +1543,7 @@ dependencies = [
  "dekopon-provider-sdk",
  "dekopon-shell",
  "dekopon-storage-host",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "form_urlencoded",
@@ -1591,6 +1594,7 @@ dependencies = [
  "bytes",
  "dekopon-capability",
  "dekopon-core",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "flate2",
@@ -1632,6 +1636,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-model-auth",
  "dekopon-model-token-governor",
+ "dekopon-sync",
  "dekopon-telemetry",
  "futures-util",
  "http",
@@ -1663,6 +1668,7 @@ dependencies = [
  "base64 0.23.1",
  "dekopon-core",
  "dekopon-model-auth",
+ "dekopon-sync",
  "futures-util",
  "getrandom 0.4.3",
  "httpdate",
@@ -1746,6 +1752,7 @@ name = "dekopon-process"
 version = "0.126.0"
 dependencies = [
  "dekopon-core",
+ "dekopon-sync",
  "tokio",
 ]
 
@@ -1785,6 +1792,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-provider-sdk",
+ "dekopon-sync",
  "hyper",
  "hyper-util",
  "parking_lot 0.13.0",
@@ -1842,6 +1850,19 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dekopon-sync"
+version = "0.126.0"
+dependencies = [
+ "dekopon-core",
+ "dekopon-test-support",
+ "parking_lot 0.13.0",
+ "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1907,6 +1928,7 @@ dependencies = [
  "dekopon-process",
  "dekopon-protocol",
  "dekopon-shell",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "futures-util",

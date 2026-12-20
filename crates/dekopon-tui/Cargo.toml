@@ -18,6 +18,7 @@ crossterm.workspace = true
 dekopon-agent.workspace = true
 dekopon-broker-protocol.workspace = true
 dekopon-core = { workspace = true, features = ["tokio-task"] }
+dekopon-sync.workspace = true
 dekopon-model.workspace = true
 dekopon-model-auth.workspace = true
 dekopon-model-token-governor.workspace = true

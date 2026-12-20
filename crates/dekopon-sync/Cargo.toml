@@ -1,0 +1,30 @@
+[package]
+name = "dekopon-sync"
+description = "Blocking work and concurrency tracing for Dekopon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/dekopon-sync"
+keywords = ["async", "tokio", "tracing"]
+categories = ["asynchronous", "concurrency"]
+include = ["src/**", "Cargo.toml"]
+
+[features]
+offload-tracing = []
+
+[dependencies]
+dekopon-core.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dekopon-test-support = { path = "../dekopon-test-support" }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

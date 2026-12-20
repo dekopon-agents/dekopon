@@ -28,8 +28,6 @@ mod failure;
 #[cfg(unix)]
 pub mod fragments;
 mod http_error;
-#[cfg(feature = "tokio-task")]
-mod offload;
 #[cfg(unix)]
 pub mod private_file;
 #[cfg(unix)]
@@ -69,10 +67,6 @@ pub use diagnostics::{
 pub use event::{EventMessage, is_event_name};
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
 pub use http_error::HttpErrorCode;
-#[cfg(feature = "offload-tracing")]
-pub use offload::OffloadTrace;
-#[cfg(feature = "tokio-task")]
-pub use offload::{Offload, OffloadError, offload};
 pub use redaction::{REDACTION_MARKER, Redacted, redaction_marker, serialize_exposed};
 pub use skill::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_NAME_LENGTH, MAX_SKILL_RESOURCE_BYTES,

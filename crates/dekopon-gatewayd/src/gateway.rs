@@ -12,9 +12,10 @@ use dekopon_broker_protocol::{
     Conversation, ConversationKind, GenerationOutcome, InvocationOutcome, InvocationRequest,
     InvokeAssets, Trigger, UpcallExit,
 };
-use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain, offload};
+use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain};
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
+use dekopon_sync::offload;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};

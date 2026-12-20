@@ -330,7 +330,7 @@ Own only what you store; a clone that satisfies the borrow checker is a design s
 
 tokio is the runtime; the `bindgen!` host traits are already `async fn` in traits, so ours are too.
 
-- Yes: `async fn` in a trait [Dispatch](#dispatch) admits, spelled `-> impl Future<Output = …> + Send` where a spawn needs it; `dekopon_core::offload(move || blob.read()).await`.
+- Yes: `async fn` in a trait [Dispatch](#dispatch) admits, spelled `-> impl Future<Output = …> + Send` where a spawn needs it; `dekopon_sync::offload(move || blob.read()).await`.
 - No: `#[async_trait]`, `Pin<Box<dyn Future<Output = …>>>` in a signature, `std::fs::read` inside an `async fn`.
 
 ### Concurrency
@@ -341,9 +341,11 @@ apply [Delete before adding](#proportionate-remedies).
 `disallowed-types`, beside the workspace `await_holding_*` lints. A production use needs a site
 `#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the registry,
 and rustc fails an expectation that stops firing. Raw Tokio blocking spawns are confined to
-`dekopon_core::offload`. Tests are exempt at each crate root.
+`dekopon_sync::offload`. Tests are exempt at each crate root.
+Concurrency waits and holds emit `sync.wait` and `sync.hold` spans at `TRACE`, which a
+`max_level_debug` build removes.
 
-- Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `parking_lot::Mutex` for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_core::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
+- Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `parking_lot::Mutex` for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_sync::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
 - No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `tokio::sync::Mutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation).
 - Yes: a peer-claimed length enforced, never preallocated from; state kept across turns deduplicated or evicted; deadlines and exit observers on spawned threads, connections and network reads.
 - Yes: one owner of a terminal race's compare-and-swap, returning a `#[must_use]` result.

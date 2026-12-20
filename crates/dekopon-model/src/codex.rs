@@ -14,11 +14,11 @@ use crate::{
     sse::{SseEvent, decode_transcript},
     stream::{ModelText, TurnEvent},
 };
-use dekopon_core::offload;
 use dekopon_model_auth::chatgpt::{
     ChatGptError, CredentialFile, RefreshClient, ResolvedCredential, resolve_auth_path,
 };
 use dekopon_model_token_governor::ModelUsage;
+use dekopon_sync::offload;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

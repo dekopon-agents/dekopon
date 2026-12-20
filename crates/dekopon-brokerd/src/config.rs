@@ -22,12 +22,12 @@ use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
     PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
     fragments::{self, FragmentError, MergeRules, Selection},
-    offload,
     projection::{Projection, ProjectionError},
     read_trusted_file,
     yaml::{self, YamlError},
 };
 use dekopon_storage_host::StorageLimits;
+use dekopon_sync::offload;
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;

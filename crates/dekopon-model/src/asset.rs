@@ -303,7 +303,7 @@ impl BlobReference {
     pub(crate) async fn prepare(&self) -> Result<Prepared, crate::error::InferenceError> {
         let reference = self.clone();
         let span = tracing::Span::current();
-        match dekopon_core::offload(move || span.in_scope(|| reference.read()))
+        match dekopon_sync::offload(move || span.in_scope(|| reference.read()))
             .await
             .map_err(|source| {
                 crate::error::TransportFailure::Blocking(dekopon_core::TaskOutcome::from(source))

@@ -20,13 +20,14 @@ use dekopon_capability::{
     AssetConstraints, ChatSlot, ChatSlotValues, ExecutionConstraints, HttpConstraints,
     ProposedInvocation, RequestTemplate, StorageAccess, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId, offload};
+use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId};
 use dekopon_http_host::{LoopbackHttpsPin, PolicyViolation, test_transport::Transport};
 use dekopon_provider_sdk::provider::{
     self, Exit, Header, HttpError, HttpErrorCode, NativeChild, NativeChildStdin, NativeExit,
     NativeStdio, NativeWorkspace, Port, Provider, Request, Response, StreamedRequest,
     StreamedResponse,
 };
+use dekopon_sync::offload;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -529,7 +530,7 @@ fn capture_stdout(
     stdout: std::os::unix::net::UnixStream,
     close_after: Option<usize>,
 ) -> (
-    dekopon_core::Offload<std::io::Result<Vec<u8>>>,
+    dekopon_sync::Offload<std::io::Result<Vec<u8>>>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
     let (closed, ready) = tokio::sync::oneshot::channel();

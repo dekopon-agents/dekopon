@@ -5,11 +5,11 @@ use std::{
     time::Duration,
 };
 
-use dekopon_core::OffloadTrace;
 use dekopon_core::{
-    FileHygieneError, FileTier, Redacted, SecretDrn, offload, private_file::PrivateFileLock,
+    FileHygieneError, FileTier, Redacted, SecretDrn, private_file::PrivateFileLock,
     read_trusted_file,
 };
+use dekopon_sync::{OffloadTrace, offload};
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};

@@ -230,10 +230,16 @@ enum ProviderCommand {
 }
 
 #[cfg(unix)]
-const OTEL_TRACE_FILTER: &str = "dekopon_brokerd=trace,dekopon_broker=trace,dekopon_broker_host=trace,dekopon_http_host=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,hyper=off,h2=off,reqwest=off";
+const OTEL_TRACE_FILTER: &str = "dekopon_brokerd=trace,dekopon_broker=trace,dekopon_broker_host=trace,dekopon_http_host=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off";
 
 #[cfg(unix)]
 const OTEL_LOG_FILTER: &str = OTEL_TRACE_FILTER;
+
+#[cfg(unix)]
+fn blocking_threads(cli: &Cli) -> usize {
+    cli.blocking_threads
+        .map_or(512, std::num::NonZeroUsize::get)
+}
 
 #[cfg(unix)]
 const MAX_RUNTIME_THREADS: usize = 4096;
@@ -264,9 +270,7 @@ fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
             }
         },
     };
-    let blocking = cli
-        .blocking_threads
-        .map_or(512, std::num::NonZeroUsize::get);
+    let blocking = blocking_threads(cli);
     if workers > MAX_RUNTIME_THREADS || blocking > MAX_RUNTIME_THREADS {
         return Err(Cli::command().error(
             ErrorKind::ValueValidation,
@@ -385,6 +389,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if cli.command.is_none() {
+        dekopon_sync::Pool::install("brokerd.blocking", blocking_threads(&cli));
+    }
     observed::finish(runtime, execute(cli, log))
 }
 
@@ -530,7 +537,7 @@ async fn execute_storage(
             to: CopyDestination::Instance,
             agent,
             principal,
-        } => dekopon_core::offload(move || {
+        } => dekopon_sync::offload(move || {
             dekopon_storage_host::copy_agent_database(
                 &storage.root_path,
                 &storage.limits,
@@ -1075,7 +1082,7 @@ enum AppError {
     #[error("broker configuration has no storage block")]
     MissingStorage,
     #[error("storage maintenance worker failed")]
-    StorageWorker(#[source] dekopon_core::OffloadError),
+    StorageWorker(#[source] dekopon_sync::OffloadError),
     #[error("could not copy the agent database")]
     StorageCopy(#[source] dekopon_storage_host::StorageCopyError),
 }

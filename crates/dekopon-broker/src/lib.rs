@@ -71,7 +71,7 @@ use dekopon_capability::{
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUseProposal, Subject, SubjectKind, SubjectScope, TraceId, offload,
+    SecretUseProposal, Subject, SubjectKind, SubjectScope, TraceId,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -84,6 +84,7 @@ use dekopon_storage_host::{
     StorageEvidence, StorageFailureClass, StorageGrantPreparation, StorageGrantRequest,
     StorageScopeCommitment, WorkspaceError,
 };
+use dekopon_sync::offload;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;

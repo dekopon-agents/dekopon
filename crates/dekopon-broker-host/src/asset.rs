@@ -7,7 +7,6 @@ use dekopon_capability::AssetConstraints;
 use dekopon_core::{
     AssetNumber,
     base64::{self, Validator},
-    offload,
 };
 use dekopon_http_host::{
     CHUNK_BYTES, FilePart, Representation,
@@ -15,6 +14,7 @@ use dekopon_http_host::{
     read_decoded,
 };
 use dekopon_provider_sdk::asset::{AssetError, AssetErrorCode};
+use dekopon_sync::offload;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,

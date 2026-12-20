@@ -14,10 +14,10 @@ use dekopon_agent::{
     prompt::{History, HistoryLimits, ScriptRuntime},
 };
 use dekopon_broker_protocol::BrokerClient;
-use dekopon_core::offload;
 use dekopon_model::model::ChatModel;
 use dekopon_process::CallBudget;
 use dekopon_process::CancelSignal;
+use dekopon_sync::offload;
 use futures_util::StreamExt as _;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc::UnboundedReceiver;

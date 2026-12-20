@@ -51,7 +51,8 @@ pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::ResponseEnvelope;
 use dekopon_capability::EffectKind;
-use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain, offload};
+use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
+use dekopon_sync::offload;
 use thiserror::Error;
 
 pub use config::{
@@ -279,7 +280,7 @@ where
     )
     .await;
     if let Some(workspace) = workspace {
-        drop(dekopon_core::offload(move || workspace.flush_workspace()).await);
+        drop(dekopon_sync::offload(move || workspace.flush_workspace()).await);
     }
     let drained = self_reload::drain_bounded(&deadline, limits.shutdown_grace, &mut reload).await;
 
