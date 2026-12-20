@@ -829,17 +829,12 @@ fn control_words_and_their_dispatcher_agree() {
 
 #[test]
 fn merged_commit_diagnostics_count_the_newline_beyond_the_prefix() {
-    let limits = Limits {
-        spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
-        ..Limits::default()
-    };
-    let outcome = capture_with(": | save large 2>&1", limits, false).outcome;
-    let (_, receipt) = outcome.whole.unwrap().settle(
-        crate::Kept::Spooled {
-            id: "output".into(),
-        },
-        outcome.output,
-    );
+    let outcome = Interpreter::new(Limits::default(), crate::test_threads())
+        .with_tool_output(Arc::default())
+        .run(": | save large 2>&1", &Fixture);
+    let (_, receipt) = outcome.whole.unwrap().settle(crate::Kept::Spooled {
+        id: "output".into(),
+    });
     assert_eq!(receipt.bytes, 16_777_217);
     assert_eq!(receipt.lines, 1);
     assert_eq!(receipt.spool(), Some(("output", 16_777_216)));

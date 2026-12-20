@@ -100,6 +100,7 @@ pub use vm::{VM_SESSION_HEADER, VmSession};
 pub const MAX_SPOOLED_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub mod spool;
+pub mod tool_output;
 
 // macOS sets CLOEXEC separately after socketpair and recvmsg, so spawning in between can prevent EOF.
 #[cfg(all(target_os = "macos", feature = "spawn-lock"))]

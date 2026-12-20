@@ -53,6 +53,35 @@ pub enum Command {
     },
     /// Print the versioned gateway control OpenAPI contract
     ControlOpenapi,
+    /// Print the built-in toolOutput strategies and their parameters as YAML.
+    ///
+    /// Set toolOutput.default to a name (codex if omitted). Under toolOutput.strategies,
+    /// define a new name with the fields below or inherit a built-in with from.
+    /// Set a route's limits.toolOutput to a name or {strategy: NAME, ...overrides}.
+    /// Overrides replace budget or keep maps and individual text entries.
+    ///
+    /// Crossing any budget cuts the result. Units are bytes, Unicode chars, lines
+    /// and tokens (one per four bytes, rounded up). Each keep side stops at its
+    /// first limit. wholeLines fits complete lines or the nearest end of one
+    /// oversized line. spool defaults to true. Job envelopes take space first.
+    ///
+    /// Text entries header, elision, footer, longLine and bytesBound accept a string
+    /// or {whole: ..., otherwise: ...}. Only whole may use {path}. Use {bytes},
+    /// {chars}, {lines}, {tokens}, {size}, {keptSize}, {shownFirst}, {shownLast},
+    /// {omittedBytes}, {omittedLines}, {omittedTokens}, {lineNumber}, {lineBytes},
+    /// {boundBy} or {bytesBound}. The last inserts bytesBound only for a byte cut.
+    /// Only bytesBound can use {byteLimit}.
+    ///
+    /// Check rejects unknown names, fields and placeholders, built-in redefinitions,
+    /// non-built-in parents, empty budgets, zero amounts, keep units outside budget,
+    /// sums over budget, elision without both sides and longLine without wholeLines.
+    /// The file ceiling applies to bytes, chars and tokens (four bytes per char or
+    /// token) at load and to line windows at rendering. Replace limits.spoolOverBytes.
+    ///
+    /// Sources are openai/codex 8b691145 (utils/string and output-truncation),
+    /// pi-mono a0875e89 (coding-agent truncate.ts and bash.ts), and Claude Code's
+    /// tools reference (Bash output limits) and persisted-output notices.
+    ToolOutput,
     /// Manage model-account authentication without starting the gateway.
     Auth(AuthOptions),
     /// Run startup validation on a configuration without serving: the broker is never contacted,

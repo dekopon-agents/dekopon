@@ -95,6 +95,18 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Some(cli::Command::ToolOutput) => {
+            return match serde_yaml::to_writer(
+                io::stdout().lock(),
+                &dekopon_core::tool_output::builtins(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("dekopon-gatewayd: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(cli::Command::ControlOpenapi) => {
             use std::io::Write as _;
             let mut stdout = io::stdout().lock();

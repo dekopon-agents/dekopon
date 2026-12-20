@@ -732,7 +732,8 @@ async fn a_notice_with_a_large_output_is_bounded_to_sixteen_kibibytes() {
             .text
             .starts_with("[gateway: job 1 finished, exit 0, after")
     );
-    assert_eq!(notice.text.len(), crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(notice.text.len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(notice.text.contains(" tokens truncated…"));
     assert!(notice.text.ends_with(
         "[incomplete: 113,400 bytes, 1,800 lines; not kept: this agent can't read the workspace]"
     ));
@@ -1304,7 +1305,7 @@ async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_notice_turn_can_read_a_truncated_result_beyond_the_notice() {
+async fn an_inline_job_cut_to_fit_a_notice_stays_whole_in_result_json() {
     let directory = temporary();
     let (broker, _observed) =
         host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
@@ -1322,14 +1323,16 @@ async fn a_notice_turn_can_read_a_truncated_result_beyond_the_notice() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!notice.text.contains("0123456789-2099"));
+    assert!(notice.text.contains("0123456789-2099"));
+    assert!(notice.text.contains(" tokens truncated…"));
+    assert!(!notice.text.contains("0123456789-1050"));
     let output = tool_output_of(&runner, &models, route(), notice).await;
     let result: Value = serde_json::from_str(output.lines().next().unwrap()).unwrap();
-    assert_eq!(result["truncated"], true);
+    assert_eq!(result["truncated"], false);
     let text = result["output"].as_str().unwrap();
     assert!(text.starts_with("0123456789-0\n"));
     assert!(text.ends_with("0123456789-2099"));
-    assert!(!text.contains("0123456789-1050"));
+    assert!(text.contains("0123456789-1050"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1371,7 +1374,7 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     let abandoned = jobs.result(&owned_by("a"), id, None).unwrap();
     assert_eq!(abandoned.outcome, JobOutcome::Failed);
     assert_eq!(abandoned.exit, ExitCode::FAILURE);
-    assert!(!abandoned.output.text.is_empty());
+    assert!(!abandoned.output.fit(|_| true).0.is_empty());
     let mut elsewhere = from("a", "work");
     elsewhere.conversation.id = "elsewhere".to_owned();
     for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
@@ -2152,7 +2155,7 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
         })
         .collect();
     let (broker, mut observed) = host_stub_broker(directory.path(), listings).await;
-    let script = r#"big() { awk 'BEGIN { for (i=0; i<20; i++) printf "%01023d\n", i }'; }
+    let script = r#"big() { awk 'BEGIN { for (i=0; i<40; i++) printf "%01023d\n", i }'; }
         { big & wait $!; big; } & wait $!; exit 1"#;
     let models = ModelScript::new([watch(script), answer("watching")]);
     let store = super::wakes::wake_store(directory.path());
@@ -2162,14 +2165,15 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let route = routes.route(&inbound).cloned().expect("routed");
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |first| {
-        for (id, bytes, lines) in [(first, 20484, 21), (first + 1, 20480, 20)] {
+        for (id, bytes, lines) in [(first, 40964, 41), (first + 1, 40960, 40)] {
             let result = runner
                 .jobs
                 .result(&owner, JobId::new(id), None)
                 .expect(&receipt);
             let output = &result.output;
             assert_eq!((output.receipt.bytes, output.receipt.lines), (bytes, lines));
-            assert!(output.truncated && output.text.ends_with("19"));
+            let (text, cut) = output.fit(|_| true);
+            assert!(cut && text.contains("39\n[incomplete:"));
             assert_eq!(
                 output.receipt.copy,
                 dekopon_core::spool::CopyStatus::NotKept {

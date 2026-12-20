@@ -412,10 +412,10 @@ impl Jobs {
                     result.exit.get(),
                     after.as_secs(),
                 );
-                let body = notice_body(header, &text, &result);
+                let (body, metadata) = notice_body(header, &text, &result);
                 let mut message = run.anchor.job_inbound(id, body, run.completed_trace);
                 if let MessageId::Job { receipt, .. } = &mut message.message_id {
-                    *receipt = Some(Box::new(result.output.receipt.clone()));
+                    *receipt = Some(JobNotice { result, metadata });
                 }
                 if let Err(error) = self.notices.try_send(message)
                     && let Some(notice) = Notice::of(&error.into_inner())
@@ -604,26 +604,28 @@ pub(crate) struct Admitted {
     pub(crate) thread: crate::threads::Ticket,
 }
 
-fn notice_body(mut body: String, source: &str, result: &JobResult) -> String {
-    body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
-    body.push('\n');
-    body.push_str(
-        &result.output.text[..floor_boundary(&result.output.text, MAX_INBOUND_TEXT_BYTES)],
-    );
-    if result.output.truncated || body.len() > MAX_INBOUND_TEXT_BYTES {
-        fit_notice(&mut body, &result.output.receipt);
-    }
-    body
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct JobNotice {
+    pub result: Arc<JobResult>,
+    pub metadata: usize,
 }
 
-pub(crate) fn fit_notice(body: &mut String, receipt: &Receipt) {
-    let mut marker = format!("\n{receipt}");
-    if marker.len() > MAX_INBOUND_TEXT_BYTES {
-        marker.truncate(floor_boundary(&marker, MAX_INBOUND_TEXT_BYTES - 4));
-        marker.push_str("...]");
-    }
-    body.truncate(floor_boundary(body, MAX_INBOUND_TEXT_BYTES - marker.len()));
-    body.push_str(&marker);
+fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
+    body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
+    body.push('\n');
+    let metadata = fit_notice(&mut body, &result.output);
+    (body, metadata)
+}
+
+pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
+    let (window, _) = output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES);
+    body.truncate(floor_boundary(
+        body,
+        MAX_INBOUND_TEXT_BYTES.saturating_sub(window.len()),
+    ));
+    let metadata = body.len();
+    body.push_str(&window);
+    metadata
 }
 
 pub(crate) struct Notice {
@@ -693,17 +695,17 @@ impl Ended {
     fn abandoned(message: &str) -> Self {
         Self {
             exit: ExitCode::FAILURE,
-            output: JobOutput {
-                text: message.to_owned(),
-                receipt: Receipt {
+            output: JobOutput::inline(
+                message.to_owned(),
+                Receipt {
                     bytes: message.len() as u64,
                     lines: 1,
                     copy: CopyStatus::NotKept {
                         reason: "job abandoned".into(),
                     },
                 },
-                truncated: false,
-            },
+                None,
+            ),
             assets: None,
             ending: Ending::Abandoned,
         }
@@ -965,7 +967,8 @@ impl JobContext {
                 .iter()
                 .map(|invitation| invitation.signal.clone()),
         );
-        let tree = tree.clone().with_cancel(signals).with_script_timer(None);
+        let mut tree = tree.clone().with_cancel(signals).with_script_timer(None);
+        tree.tool_output = seed.tree().tool_output.clone();
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
         }

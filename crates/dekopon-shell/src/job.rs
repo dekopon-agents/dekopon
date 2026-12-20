@@ -28,14 +28,78 @@ pub(crate) const LIST_JOBS_CAPABILITY: &str = "gateway-actions.list-jobs";
 pub(crate) const WAIT_JOBS_CAPABILITY: &str = "gateway-actions.wait-jobs";
 pub(crate) const CANCEL_JOB_CAPABILITY: &str = "gateway-actions.cancel-job";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobOutput {
-    pub text: String,
-    pub truncated: bool,
+    text: JobText,
     pub receipt: dekopon_core::spool::Receipt,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum JobText {
+    Inline(String, Option<Arc<dekopon_core::tool_output::Strategy>>),
+    Cut(crate::window::Window),
+}
+
+impl JobOutput {
+    pub fn inline(
+        text: String,
+        receipt: dekopon_core::spool::Receipt,
+        strategy: Option<Arc<dekopon_core::tool_output::Strategy>>,
+    ) -> Self {
+        Self {
+            text: JobText::Inline(text, strategy),
+            receipt,
+        }
+    }
+
+    pub(crate) fn cut(
+        window: crate::window::Window,
+        receipt: dekopon_core::spool::Receipt,
+    ) -> Self {
+        Self {
+            text: JobText::Cut(window),
+            receipt,
+        }
+    }
+
+    pub fn fit(&self, mut fits: impl FnMut(&str) -> bool) -> (String, bool) {
+        let fallback;
+        let window = match &self.text {
+            JobText::Cut(window) => window,
+            JobText::Inline(text, strategy) => {
+                if fits(text) {
+                    return (text.clone(), false);
+                }
+                let mut total = crate::window::Counts::default();
+                total.push(text.as_bytes());
+                let strategy = strategy
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(crate::limits::byte_strategy(text.len())));
+                fallback = crate::window::Window::new(
+                    strategy,
+                    total,
+                    dekopon_core::tool_output::Unit::Bytes,
+                    text.as_bytes(),
+                    text.as_bytes(),
+                );
+                &fallback
+            }
+        };
+        let path = crate::limits::path(&self.receipt);
+        let receipt = match &self.text {
+            JobText::Inline(_, None) => String::new(),
+            JobText::Cut(_) | JobText::Inline(_, Some(_)) => format!("\n{}", self.receipt),
+        };
+        let mut text = window.fit(path.as_deref(), |s| fits(&format!("{s}{receipt}")));
+        if receipt.is_empty() && !fits(&text) {
+            text.clear();
+        }
+        text.push_str(&receipt);
+        (text, true)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobResult {
     pub outcome: JobOutcome,
     pub exit: ExitCode,

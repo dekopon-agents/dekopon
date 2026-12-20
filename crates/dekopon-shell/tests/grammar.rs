@@ -4714,17 +4714,17 @@ impl JobControl for StubJobs {
         Ok(std::sync::Arc::new(dekopon_shell::JobResult {
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: ExitCode::SUCCESS,
-            output: dekopon_shell::JobOutput {
-                receipt: dekopon_core::spool::Receipt {
+            output: dekopon_shell::JobOutput::inline(
+                output.clone(),
+                dekopon_core::spool::Receipt {
                     bytes: output.len() as u64,
                     lines: output.lines().count() as u64,
                     copy: dekopon_core::spool::CopyStatus::NotKept {
                         reason: "inline".into(),
                     },
                 },
-                text: output,
-                truncated: false,
-            },
+                None,
+            ),
             assets: Vec::new(),
             asset_errors: Vec::new(),
         }))
@@ -4835,13 +4835,12 @@ fn a_job_result_fits_escaped_unicode_and_keeps_its_metadata_at_tiny_thresholds()
     let text = "🌱\n\"".repeat(5000);
     invoker.jobs.outputs.lock().push(text.clone());
     for threshold in [1, 1024] {
-        let shell = Interpreter::new(
-            Limits {
-                spool_over_bytes: std::num::NonZeroUsize::new(threshold),
-                ..Limits::default()
-            },
-            shell_threads(),
-        );
+        let strategy = dekopon_core::tool_output::Strategy {
+            budget: [(dekopon_core::tool_output::Unit::Bytes, threshold as u64)].into(),
+            ..Default::default()
+        };
+        let shell = Interpreter::new(Limits::default(), shell_threads())
+            .with_tool_output(std::sync::Arc::new(strategy));
         let outcome = shell.run("jobs --result 1", &invoker);
         assert!(outcome.whole.is_none());
         let value: Value = serde_json::from_str(&outcome.output).unwrap();

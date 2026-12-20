@@ -16,6 +16,7 @@ pub(crate) mod xargs;
 
 #[derive(Debug)]
 pub(crate) struct CommandResult {
+    pub job: Option<std::sync::Arc<crate::JobResult>>,
     pub value: Value,
     pub status: ExitCode,
     pub suppress_newline: bool,
@@ -30,6 +31,7 @@ impl CommandResult {
             status: ExitCode::SUCCESS,
             suppress_newline: false,
             retained: Vec::new(),
+            job: None,
             merged: Default::default(),
         }
     }
@@ -40,6 +42,7 @@ impl CommandResult {
             status,
             suppress_newline: false,
             retained: Vec::new(),
+            job: None,
             merged: Default::default(),
         }
     }

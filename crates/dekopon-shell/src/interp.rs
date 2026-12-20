@@ -1,8 +1,8 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{self, PipeReader, PipeWriter, ReadOutcome, WriteOutcome};
 use dekopon_process::{
-    CallBudget, ExitCode, JOBS_OFF, JobId, LimitExceeded, Limits, ShellThreads, ThreadName,
-    ThreadPermit, TreeContext,
+    ExitCode, JOBS_OFF, JobId, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
+    TreeContext,
 };
 mod array;
 use array::Binding;
@@ -256,13 +256,14 @@ impl Builtin {
                 let mut executed =
                     evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input)?;
                 if let Executed::Result(result) = &mut executed
-                    && result.value.is_object()
+                    && let Some(job) = result.job.take()
                 {
                     StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
                         &mut result.value,
                         &mut evaluator.output,
-                        evaluator.limits.spool_over_bytes,
-                    )?;
+                        &job.output,
+                        evaluator.budget.tree().tool_output.as_deref(),
+                    );
                 }
                 return Ok(executed);
             }
@@ -484,38 +485,7 @@ pub(crate) struct CapturedBytes {
     omitted: Omitted,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Omitted {
-    bytes: u64,
-    newlines: u64,
-    open: bool,
-}
-
-impl Omitted {
-    fn add(&mut self, other: Self) {
-        if other.bytes != 0 {
-            self.bytes = self.bytes.saturating_add(other.bytes);
-            self.newlines = self.newlines.saturating_add(other.newlines);
-            self.open = other.open;
-        }
-    }
-
-    fn count(&mut self, bytes: &[u8]) {
-        if let Some(&last) = bytes.last() {
-            self.add(Self {
-                bytes: bytes.len() as u64,
-                newlines: bytes.iter().filter(|&&b| b == b'\n').count() as u64,
-                open: last != b'\n',
-            });
-        }
-    }
-
-    fn report(self, output: &mut OutputBuffer) {
-        if self.bytes != 0 {
-            output.omitted(self.bytes, self.newlines, self.open);
-        }
-    }
-}
+use crate::window::Counts as Omitted;
 
 impl CapturedBytes {
     fn require_complete(&self) -> Result<(), FatalError> {
@@ -533,18 +503,18 @@ impl CapturedBytes {
         if self.omitted.bytes == 0 {
             self.prefix.extend_from_slice(bytes);
         } else {
-            self.omitted.count(bytes);
+            self.omitted.push(bytes);
         }
-        self.omitted.add(omitted);
+        self.omitted.append(omitted);
     }
 
     fn write(&self, captures: &mut [StderrCapture], output: &mut OutputBuffer) {
         if let Some(capture) = captures.last_mut() {
             capture.push_bytes(&self.prefix);
-            capture.omitted.add(self.omitted);
+            capture.omitted.append(self.omitted);
         } else {
             push_lossy_bytes(output, &self.prefix);
-            self.omitted.report(output);
+            output.omitted(self.omitted);
         }
     }
 }
@@ -572,7 +542,7 @@ impl StderrCapture {
             max_lines: limits.max_output_lines,
             max_bytes: limits.max_output_bytes,
         };
-        let hold = match limits.spool_over_bytes {
+        let hold = match &budget.tree().tool_output {
             Some(_) => budget.charge_value_bytes(0).map_or(shown, Hold::Spooled),
             None => shown,
         };
@@ -606,7 +576,7 @@ impl StderrCapture {
             }
             let (held, rest) = bytes.split_at(take);
             self.held.extend_from_slice(held);
-            self.omitted.count(rest);
+            self.omitted.push(rest);
             return;
         }
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -662,28 +632,6 @@ struct Frame {
     _positional_charges: Vec<dekopon_process::RetainedBytes>,
 }
 
-pub(crate) fn run(
-    script: &str,
-    prev: Option<&str>,
-    invoker: &dyn CapabilityInvoker,
-    limits: Limits,
-    threads: &ShellThreads,
-) -> ScriptOutcome {
-    run_with_tree(
-        script,
-        prev,
-        None,
-        invoker,
-        limits,
-        &TreeContext::new(
-            limits,
-            CallBudget::new(limits.max_capability_calls),
-            threads.clone(),
-        )
-        .with_cancel(invoker.cancel_signals()),
-    )
-}
-
 pub(crate) fn run_with_tree(
     script: &str,
     prev: Option<&str>,
@@ -712,7 +660,7 @@ pub(crate) fn run_with_tree(
         budget: Budget::start_tree(limits, tree.clone()),
         nesting: nesting::Nesting::root(),
         limits,
-        output: OutputBuffer::new(&limits).spooling(limits.spool_over_bytes),
+        output: OutputBuffer::new(&limits).spooling(tree.tool_output.clone()),
         globals: Arc::new(
             prev.map(|prev| ("PREV".to_owned(), Value::String(prev.to_owned())))
                 .into_iter()
@@ -753,9 +701,9 @@ pub(crate) fn run_with_tree(
     });
     ScriptOutcome {
         output: evaluator.output.render(),
+        truncated: evaluator.output.is_truncated(),
         whole: evaluator.output.take_whole(),
         exit_code,
-        truncated: evaluator.output.is_truncated(),
         capability_calls: evaluator
             .budget
             .capability_calls()
@@ -778,11 +726,11 @@ pub(crate) fn run_seed(
         budget: Budget::start_tree(limits, tree.clone()),
         nesting: nesting::Nesting::root(),
         limits,
-        output: OutputBuffer::new(&limits).spooling(
-            limits
-                .spool_over_bytes
-                .or(std::num::NonZeroUsize::new(limits.max_output_bytes)),
-        ),
+        output: OutputBuffer::new(&limits).spooling(Some(
+            tree.tool_output
+                .clone()
+                .unwrap_or_else(|| Arc::new(crate::limits::byte_strategy(limits.max_output_bytes))),
+        )),
         globals: scope.globals,
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
@@ -2947,8 +2895,8 @@ impl<'a> Evaluator<'a> {
                     bytes.prefix.extend_from_within(..length);
                 } else {
                     let omitted = bytes.omitted;
-                    bytes.omitted.count(&bytes.prefix);
-                    bytes.omitted.add(omitted);
+                    bytes.omitted.push(&bytes.prefix);
+                    bytes.omitted.append(omitted);
                 }
             }
         } else {
@@ -5147,6 +5095,7 @@ impl<'a> Evaluator<'a> {
             text.truncate(text.trim_end_matches('\n').len());
         }
         let mut result = CommandResult {
+            job: None,
             merged: CapturedBytes::default(),
             value,
             status: self.last_substitution_status,

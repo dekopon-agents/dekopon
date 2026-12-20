@@ -155,6 +155,7 @@ pub(crate) struct RecordBuilder {
     original: Vec<Item>,
     model: ModelKey,
     cap: usize,
+    pub(crate) tool_output: std::sync::Arc<dekopon_core::tool_output::Strategy>,
     reads: Reads,
 }
 
@@ -173,6 +174,7 @@ impl RecordBuilder {
                 .collect(),
             model,
             cap,
+            tool_output: Default::default(),
             reads: Reads::Kept,
         }
     }
@@ -238,7 +240,41 @@ impl RecordBuilder {
         receipt: Option<dekopon_core::spool::Receipt>,
     ) {
         let tool = Tool::named(&call.function.name, self.cap);
-        let text = Kept::new(tool.kept_result(text), self.cap);
+        let original = tool.kept_result(text);
+        let (text, receipt) = match (receipt, outcome) {
+            (Some(receipt), Outcome::Exit(code)) => {
+                let suffix = format!("\n{receipt}\n[exit code: {code}]");
+                if original.len() + suffix.len() <= self.cap {
+                    (Kept::new(original, self.cap), Some(receipt))
+                } else {
+                    let mut shown = dekopon_shell::context_slice(
+                        &self.tool_output,
+                        &format!("{original}{suffix}"),
+                        self.cap,
+                    );
+                    let marker = if shown.ends_with(&suffix) {
+                        shown.truncate(shown.len() - suffix.len());
+                        Some(receipt)
+                    } else {
+                        None
+                    };
+                    (
+                        Kept {
+                            text: shown,
+                            original_bytes: original.len() as u64,
+                        },
+                        marker,
+                    )
+                }
+            }
+            (receipt, _) => (
+                Kept {
+                    text: dekopon_shell::context_slice(&self.tool_output, original, self.cap),
+                    original_bytes: original.len() as u64,
+                },
+                receipt,
+            ),
+        };
         self.original.push(Item::Exchange(Exchange {
             call: Call {
                 id: call.id.clone(),
@@ -347,7 +383,14 @@ mod tests {
             arguments.len() as u64
         );
         assert!(serde_json::from_str::<serde_json::Value>(exchange.call.arguments.text()).is_ok());
-        assert_eq!(exchange.result.text.text().len(), cap);
+        let end = "é".repeat(10_000);
+        assert_eq!(
+            exchange.result.text.text(),
+            format!(
+                "{end}\n…{} tokens truncated…\n{end}",
+                (cap * 2 - 40_000) / 4
+            )
+        );
         assert_eq!(exchange.result.text.original_bytes(), (cap * 2) as u64);
     }
 

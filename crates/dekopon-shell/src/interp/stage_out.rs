@@ -133,50 +133,39 @@ impl StageOut {
         &self,
         value: &mut Value,
         output: &mut OutputBuffer,
-        over: Option<std::num::NonZeroUsize>,
-    ) -> Result<(), LimitExceeded> {
-        let room = match self.destination {
-            Destination::Terminal => output.remaining_bytes(),
+        job: &crate::JobOutput,
+        strategy: Option<&dekopon_core::tool_output::Strategy>,
+    ) {
+        let terminal = match self.destination {
+            Destination::Terminal => true,
             Destination::Pipe
             | Destination::Buffer(_)
             | Destination::Capture
             | Destination::Discard
-            | Destination::Diagnostics => match over {
-                Some(over) => over.get(),
-                None => return Ok(()),
-            },
+            | Destination::Diagnostics => false,
         };
-        let budget = room.saturating_sub(1) as u64;
-        loop {
-            let size = rendered_bytes(value, u64::MAX)?;
-            if size <= budget {
-                break;
-            }
-            let Some(Value::String(text)) = value.get_mut("output") else {
-                break;
-            };
-            if text.is_empty() {
-                if let Destination::Terminal = self.destination {
-                    output.fit_job_metadata(
-                        usize::try_from(size)
-                            .unwrap_or(usize::MAX)
-                            .saturating_add(1),
-                    );
-                }
-                break;
-            }
-            let half = text.len() / 4;
-            if half <= crate::limits::GAP.len() {
-                text.clear();
+        let (text, cut) = job.fit(|text| {
+            value["output"] = Value::String(text.into());
+            let rendered = display(value);
+            if terminal {
+                output.fits_job(&rendered)
+            } else if let Some(strategy) = strategy {
+                let mut total = crate::window::Counts::default();
+                total.push(rendered.as_bytes());
+                total.push(b"\n");
+                total.bound(&strategy.budget).is_none()
             } else {
-                text.replace_range(
-                    text.floor_char_boundary(half)..text.ceil_char_boundary(text.len() - half),
-                    crate::limits::GAP,
-                );
+                true
             }
-            value["truncated"] = Value::Bool(true);
+        });
+        value["output"] = Value::String(text);
+        value["truncated"] = Value::Bool(cut);
+        if terminal {
+            let rendered = display(value);
+            if !output.fits_job(&rendered) {
+                output.fit_job_metadata(rendered.len() + 1);
+            }
         }
-        Ok(())
     }
 
     fn capture_value(
@@ -329,7 +318,7 @@ impl StageOut {
                 return Ok(true);
             }
             Destination::Diagnostics if !self.deferred => {
-                if self.mode == OutputMode::Copy && evaluator.limits.spool_over_bytes.is_none() {
+                if self.mode == OutputMode::Copy && evaluator.budget.tree().tool_output.is_none() {
                     let room = evaluator
                         .limits
                         .max_output_bytes
@@ -528,6 +517,7 @@ impl StageOut {
                     }
                 })?;
                 Ok(CommandResult {
+                    job: None,
                     value: Value::String(text),
                     status,
                     suppress_newline: true,

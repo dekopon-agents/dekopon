@@ -243,6 +243,7 @@ impl AssetSource for ImageAssets {
     fn fetch(&self, id: u64) -> Result<FetchedAsset, String> {
         assert_eq!(id, 1);
         Ok(FetchedAsset {
+            encoding: dekopon_broker_protocol::AssetEncoding::Identity,
             name: "photo.png".into(),
             mime: "image/png".into(),
             data: self.0.clone(),

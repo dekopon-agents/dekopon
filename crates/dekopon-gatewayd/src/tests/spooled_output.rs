@@ -327,12 +327,22 @@ async fn recording_broker(
 }
 
 async fn one_turn(workspace: Workspace, script: &str) -> (String, Vec<Spool>) {
+    with_output(workspace, script, Arc::default()).await
+}
+
+async fn with_output(
+    workspace: Workspace,
+    script: &str,
+    strategy: Arc<dekopon_core::tool_output::Strategy>,
+) -> (String, Vec<Spool>) {
     let directory = temporary();
     let (broker, mut received) = spool_broker(directory.path(), workspace).await;
     let models = ModelScript::new([script_call(script), answer("done")]);
+    let mut route = route(model_config());
+    route.tool_output = strategy;
     run_session(
         runner(broker, Arc::clone(&models), 4),
-        route(model_config()),
+        route,
         message("run it"),
         Arc::new(RecordingDriver::default()),
     )
@@ -372,8 +382,11 @@ async fn a_big_result_is_spooled_whole_and_every_turn_sees_only_its_first_and_la
     let (preview, notes) = tool
         .split_once("\n[incomplete: ")
         .expect("the incomplete line");
-    assert!(preview.len() <= 16 * 1024, "{}", preview.len());
-    assert!(preview.starts_with(&format!("{:033}\n", 0)), "{preview}");
+    assert!(preview.len() <= 40_200, "{}", preview.len());
+    assert!(preview.starts_with(
+        "Warning: truncated output (original token count: 25498)\nTotal output lines: 3000\n"
+    ));
+    assert!(preview.contains(&format!("\n{:033}\n", 0)));
     assert!(preview.ends_with(&format!("{:033}", 2999)), "{preview}");
     assert!(!tool.contains(NEEDLE));
     assert_eq!(
@@ -563,7 +576,7 @@ async fn the_selected_participant_must_be_able_to_read_its_own_spool() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_one_byte_preview_survives_idle_eviction_with_the_entire_receipt() {
+async fn a_one_byte_capture_can_drop_the_receipt_without_reopening_the_spool() {
     let (capture, _guard) = capture_spans();
     let dir = temporary();
     let files = Arc::new(Mutex::new(Files::default()));
@@ -598,9 +611,15 @@ async fn a_one_byte_preview_survives_idle_eviction_with_the_entire_receipt() {
     let first = tool_message(&models, 1);
     let (_, receipt) = first.split_once("\n[incomplete: ").unwrap();
     assert!(receipt.contains(&format!("the whole output is in spool/{}", spool.name)));
-    assert_eq!(
-        tool_message(&models, 2),
-        format!("0\n[incomplete: {receipt}")
+    assert_eq!(tool_message(&models, 2), "W");
+    assert!(
+        runner
+            .journal
+            .as_ref()
+            .unwrap()
+            .marked_spools()
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         capture
@@ -753,13 +772,134 @@ async fn a_group_dm_spool_replays_to_another_speaker_and_is_swept_only_after_for
     assert_eq!(files.lock().removed, [spool.name]);
 }
 
+const LINES: &str = r#"awk 'BEGIN { for(i=0;i<400;i++) printf "%034d\n",i; for(i=400;i<3000;i++) printf "%033d\n",i }'"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builtins_match_the_model_transcripts_with_and_without_a_workspace() {
+    let scripts = [
+        ("lines", LINES, 102400),
+        (
+            "long",
+            r#"awk 'BEGIN { for(i=0;i<13100;i++) printf "%010d",i }'"#,
+            131000,
+        ),
+        ("short", r#"awk 'BEGIN { printf "%04096d",7 }'"#, 4096),
+    ];
+    for (name, strategy) in dekopon_core::tool_output::builtins() {
+        for (scenario, script, size) in scripts {
+            for (status, workspace) in [("whole", Workspace::Writes), ("absent", Workspace::Absent)]
+            {
+                let (text, copies) =
+                    with_output(workspace, script, Arc::new(strategy.clone())).await;
+                let fixture = format!("{name}-{scenario}-{status}.txt");
+                let expected = std::fs::read_to_string(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/tool-output")
+                        .join(&fixture),
+                )
+                .unwrap();
+                assert_eq!(copies.len(), usize::from(size != 4096), "{fixture}");
+                let expected = if let Some(copy) = copies.first() {
+                    assert_eq!(copy.bytes.len(), size, "{fixture}");
+                    expected.replace("{id}", &copy.name)
+                } else {
+                    expected
+                };
+                assert_eq!(text, expected, "{fixture}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_notices_and_result_json_preserve_the_strategy_and_receipt() {
+    for (name, strategy) in dekopon_core::tool_output::builtins() {
+        let dir = temporary();
+        let (broker, mut received) = spool_broker(dir.path(), Workspace::Writes).await;
+        let models = ModelScript::new([
+            script_call(&format!("{LINES} &")),
+            answer("started"),
+            script_call("jobs --result 1"),
+            answer("done"),
+        ]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut notices = runner.jobs.take_notices();
+        let mut route = route(model_config());
+        route.tool_output = Arc::new(strategy);
+        let run = |msg| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                msg,
+                Arc::new(RecordingDriver::default()),
+            )
+        };
+        run(message("start")).await;
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let spool = received.try_recv().unwrap();
+        assert_eq!(spool.bytes.len(), 102400);
+        assert!(notice.text.len() <= 16 * 1024);
+        let queued = notice.text.clone();
+        run(notice).await;
+        let tool = tool_message(&models, 3);
+        let json = tool.strip_suffix("\n[exit code: 0]").unwrap();
+        let result: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["bytes"], 102400);
+        let marker = format!(
+            "[incomplete: 102,400 bytes, 3,000 lines; the whole output is in spool/{}; read it with fs cat spool/{} --lines A:B or rg -n PATTERN spool/{}]",
+            spool.name, spool.name, spool.name
+        );
+        let delivered = models
+            .prompt(2)
+            .into_iter()
+            .find_map(|(role, text)| (role == "user" && text.contains(&marker)).then_some(text))
+            .unwrap();
+        let end = delivered.find(&marker).unwrap() + marker.len();
+        for text in [
+            &queued[..],
+            &delivered[..end],
+            result["output"].as_str().unwrap(),
+        ] {
+            let preview = text.strip_suffix(&format!("\n{marker}")).unwrap();
+            match name {
+                "codex" => {
+                    assert!(json.len() < 40_000);
+                    let (_,window) = preview.split_once("Warning: truncated output (original token count: 25600)\nTotal output lines: 3000\n").unwrap();
+                    let (head, rest) = window.split_once("\n…").unwrap();
+                    let (_, tail) = rest.split_once(" tokens truncated…\n").unwrap();
+                    assert!(head.len().abs_diff(tail.len()) <= 1 && head.len() > 7000);
+                    assert!(head.starts_with(&format!("{:034}", 0)));
+                    assert!(tail.ends_with(&format!("{:033}", 2999)));
+                }
+                "pi" => {
+                    assert!(json.len() < 51_200);
+                    assert!(preview.contains(&format!("{:033}\n[Showing lines ", 2999)));
+                    assert!(preview.ends_with(&format!(
+                        "-3000 of 3000 (50KB limit). Full output: spool/{}]",
+                        spool.name
+                    )));
+                }
+                "claude" => {
+                    assert!(preview.contains(&format!("<persisted-output>\nOutput too large (100.0KB). Full output saved to: spool/{}\n\nPreview (first 2KB):",spool.name)));
+                    assert!(preview.ends_with("...\n</persisted-output>"));
+                }
+                _ => panic!("missing built-in case"),
+            }
+        }
+    }
+}
+
 const BIG_JOB: &str = r#"awk 'BEGIN { for (i=0; i<2200; i++) printf "%061d\n", i; for (i=2200; i<5000; i++) printf "%060d\n", i }' &"#;
 
 fn job_json(tool: &str) -> Value {
     let object = tool
         .strip_suffix("\n[exit code: 0]")
         .expect("successful result");
-    assert!(object.len() < 16 * 1024);
+    assert!(object.len() < 40_000);
     serde_json::from_str(object).expect("one complete job result")
 }
 
@@ -835,8 +975,9 @@ async fn job_output_is_readable_only_in_its_conversation() {
         assert_eq!(result["kept"], json!({"spool":path,"whole":true}));
         assert_eq!(result["truncated"], true);
         let output = result["output"].as_str().unwrap();
-        assert!(output.starts_with(&format!("{:061}\n", 0)));
-        assert!(output.ends_with(&format!("{:060}", 4999)));
+        assert!(output.starts_with("Warning: truncated output"));
+        assert!(output.contains(&format!("\n{:061}\n", 0)));
+        assert!(output.contains(&format!("{:060}\n[incomplete:", 4999)));
         run(inbound("u9xyz", "1700000000.000003")).await;
         assert_eq!(job_json(&tool_message(&models, 5)), result);
         models.turns.lock().extend([
@@ -883,7 +1024,7 @@ async fn unavailable_job_spools_leave_parseable_json_with_counts_and_cause() {
             result["output"]
                 .as_str()
                 .unwrap()
-                .ends_with(&format!("{:060}", 4999))
+                .contains(&format!("{:060}\n[incomplete:", 4999))
         );
     }
 }
@@ -1026,7 +1167,14 @@ async fn a_steered_job_spool_expires_with_the_receiving_turn() {
     let journal = runner.journal.as_ref().unwrap();
     journal.attach_spools(broker.leg_client().unwrap());
     let mut route = persistent_route(model_config(), window());
-    route.spool_over_bytes = std::num::NonZeroUsize::new(1024).unwrap();
+    route.tool_output = Arc::new(dekopon_core::tool_output::Strategy {
+        budget: [(dekopon_core::tool_output::Unit::Tokens, 256)].into(),
+        keep: dekopon_core::tool_output::Keep {
+            head: [(dekopon_core::tool_output::Unit::Tokens, 128)].into(),
+            tail: [(dekopon_core::tool_output::Unit::Tokens, 128)].into(),
+        },
+        ..Default::default()
+    });
     let run = |msg| {
         run_session(
             Arc::clone(&runner),
@@ -1055,4 +1203,46 @@ async fn a_steered_job_spool_expires_with_the_receiving_turn() {
     assert!(files.lock().removed.is_empty());
     forget_first(journal, dir.path(), &route);
     assert_eq!(files.lock().removed, [spool.name]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_windows_cut_the_script_and_spool_only_when_requested() {
+    let dir = temporary();
+    let mut input = document(dir.path());
+    input["toolOutput"] = json!({"strategies":{
+        "head-and-tail-lines":{"budget":{"lines":400},"keep":{"head":{"lines":100},"tail":{"lines":200}},"wholeLines":true,"text":{"elision":"[{omittedLines} lines cut]"}},
+        "last":{"from":"pi","budget":{"lines":100},"keep":{"tail":{"lines":100}}}
+    }});
+    for (i,choice) in [
+        json!("head-and-tail-lines"),
+        json!("last"),
+        json!({"strategy":"codex","budget":{"tokens":2000},"keep":{"head":{"tokens":1000},"tail":{"tokens":1000}},"spool":false})
+    ].into_iter().enumerate() {
+        input["routes"][0]["limits"] = json!({"toolOutput":choice});
+        let config = load(dir.path(),&input).await.unwrap();
+        let (tool,copies) = with_output(Workspace::Writes,LINES,Arc::clone(&config.routes[0].tool_output)).await;
+        let (preview,receipt) = tool.split_once("\n[incomplete: 102,400 bytes, 3,000 lines; ").unwrap();
+        match i {
+            0 => {
+                let (first,last) = preview.split_once("\n[2700 lines cut]\n").unwrap();
+                assert_eq!(first.lines().count(),100);
+                assert!(first.ends_with(&format!("{:034}",99)));
+                assert_eq!(last.lines().count(),200);
+                assert!(last.starts_with(&format!("{:033}",2800)));
+                assert_eq!(copies.len(),1);
+            }
+            1 => {
+                assert_eq!(preview.lines().count(),101);
+                assert!(preview.contains("[Showing lines 2901-3000 of 3000. Full output: spool/"));
+                assert!(!preview.contains("KB limit"));
+            }
+            _ => {
+                assert!(copies.is_empty());
+                assert!(receipt.starts_with("not kept: this route's strategy keeps no copy]"));
+                let (head,tail) = preview.split_once("\n…23600 tokens truncated…\n").unwrap();
+                assert_eq!(head.split_once("Total output lines: 3000\n").unwrap().1.len(),4000);
+                assert_eq!(tail.len(),3999);
+            }
+        }
+    }
 }

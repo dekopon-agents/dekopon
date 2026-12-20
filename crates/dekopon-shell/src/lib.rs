@@ -88,7 +88,9 @@ mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
 pub mod limits;
+mod window;
 pub use limits::{Kept, WholeOutput};
+pub use window::{context_slice, invalid_placeholder};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
@@ -559,6 +561,7 @@ impl ChildStdin {
 
 #[derive(Clone, Debug)]
 pub struct Interpreter {
+    tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
     limits: Limits,
     threads: ShellThreads,
 }
@@ -566,7 +569,17 @@ pub struct Interpreter {
 impl Interpreter {
     #[must_use]
     pub fn new(limits: Limits, threads: ShellThreads) -> Self {
-        Self { limits, threads }
+        Self {
+            limits,
+            threads,
+            tool_output: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_tool_output(mut self, strategy: Arc<dekopon_core::tool_output::Strategy>) -> Self {
+        self.tool_output = Some(strategy);
+        self
     }
 
     #[must_use]
@@ -604,7 +617,9 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         tree: &TreeContext,
     ) -> ScriptOutcome {
-        interp::run_with_tree(script, None, None, invoker, self.limits, tree)
+        let mut tree = tree.clone();
+        tree.tool_output = self.tool_output.clone();
+        interp::run_with_tree(script, None, None, invoker, self.limits, &tree)
     }
 
     pub fn run_child(
@@ -615,11 +630,9 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ScriptOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        let limits = Limits {
-            spool_over_bytes: None,
-            ..self.limits
-        };
-        interp::run_with_tree(script, None, stdin, invoker, limits, tree)
+        let mut tree = tree.clone();
+        tree.tool_output = None;
+        interp::run_with_tree(script, None, stdin, invoker, self.limits, &tree)
     }
 
     pub fn run_seed(
@@ -637,7 +650,14 @@ impl Interpreter {
         prev: &str,
         invoker: &dyn CapabilityInvoker,
     ) -> ScriptOutcome {
-        interp::run(script, Some(prev), invoker, self.limits, &self.threads)
+        let mut tree = TreeContext::new(
+            self.limits,
+            CallBudget::new(self.limits.max_capability_calls),
+            self.threads.clone(),
+        )
+        .with_cancel(invoker.cancel_signals());
+        tree.tool_output = self.tool_output.clone();
+        interp::run_with_tree(script, Some(prev), None, invoker, self.limits, &tree)
     }
 }
 
@@ -1549,13 +1569,11 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             read: false,
         };
-        let limits = Limits {
-            spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
-            ..Limits::default()
-        };
+        let limits = Limits::default();
         let script = "x=0123456789abcdef; for _ in 1 2 3 4 5 6 7 8 9 10 11; do x=$x$x; done; printf %s \"$x\"";
         let tree = || TreeContext::new(limits, CallBudget::new(16), crate::test_threads());
-        let interpreter = Interpreter::new(limits, crate::test_threads());
+        let interpreter = Interpreter::new(limits, crate::test_threads())
+            .with_tool_output(std::sync::Arc::new(crate::limits::byte_strategy(16 * 1024)));
 
         let root = interpreter.run_with_tree(script, &invoker, &tree());
         let child = interpreter.run_child(script, None, &invoker, &tree());
@@ -1574,11 +1592,10 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             read: false,
         };
-        let limits = Limits {
-            spool_over_bytes: std::num::NonZeroUsize::new(16 * 1024),
-            ..Limits::default()
-        };
-        Interpreter::new(limits, crate::test_threads()).run(script, &invoker)
+        let limits = Limits::default();
+        Interpreter::new(limits, crate::test_threads())
+            .with_tool_output(std::sync::Arc::new(crate::limits::byte_strategy(16 * 1024)))
+            .run(script, &invoker)
     }
 
     fn spooled_bytes(outcome: &crate::ScriptOutcome) -> Vec<u8> {
@@ -1624,12 +1641,9 @@ mod tests {
             let bytes = spooled_bytes(&outcome);
             assert_eq!(bytes.len(), expected.len(), "{script}");
             assert!(bytes == expected.as_bytes(), "{script}");
-            let (_, receipt) = outcome.whole.unwrap().settle(
-                crate::Kept::Spooled {
-                    id: "output".into(),
-                },
-                outcome.output,
-            );
+            let (_, receipt) = outcome.whole.unwrap().settle(crate::Kept::Spooled {
+                id: "output".into(),
+            });
             assert_eq!(receipt.bytes, 17_203_200 + 4 * tail, "{script}");
             assert_eq!(receipt.lines, 4200 + tail, "{script}");
             assert!(matches!(
@@ -1671,12 +1685,9 @@ mod tests {
                         spooled_bytes(&outcome) == expected.as_bytes()[..16_384_000],
                         "{script}"
                     );
-                    let (_, receipt) = outcome.whole.unwrap().settle(
-                        crate::Kept::Spooled {
-                            id: "output".into(),
-                        },
-                        outcome.output,
-                    );
+                    let (_, receipt) = outcome.whole.unwrap().settle(crate::Kept::Spooled {
+                        id: "output".into(),
+                    });
                     assert_eq!((receipt.bytes, receipt.lines), (16_384_000, 4000));
                     assert!(matches!(receipt.copy, CopyStatus::Whole { .. }));
                 }
@@ -1707,12 +1718,9 @@ mod tests {
             let outcome = spooling_run(&script);
             assert_eq!(outcome.exit_code, status, "{script}");
             assert!(spooled_bytes(&outcome) == expected.as_bytes(), "{script}");
-            let (preview, receipt) = outcome.whole.unwrap().settle(
-                crate::Kept::Spooled {
-                    id: "output".into(),
-                },
-                outcome.output,
-            );
+            let (preview, receipt) = outcome.whole.unwrap().settle(crate::Kept::Spooled {
+                id: "output".into(),
+            });
             assert_eq!(receipt.spool(), Some(("output", expected.len() as u64)));
             assert_eq!(receipt.bytes, 17_203_200 + diagnostic.len() as u64 + 1);
             assert_eq!(receipt.lines, 4201);
@@ -1735,12 +1743,9 @@ printf tail"#,
         let expected: String = (0..4000).map(|i| format!("{i:04095}\n")).collect();
         assert!(!bytes.is_empty() && bytes.len() < expected.len());
         assert!(expected.as_bytes().starts_with(&bytes));
-        let (_, receipt) = outcome.whole.unwrap().settle(
-            crate::Kept::Spooled {
-                id: "output".into(),
-            },
-            outcome.output,
-        );
+        let (_, receipt) = outcome.whole.unwrap().settle(crate::Kept::Spooled {
+            id: "output".into(),
+        });
         assert_eq!(receipt.bytes, 16_384_004);
         assert_eq!(receipt.lines, 4001);
         assert_eq!(receipt.spool(), Some(("output", bytes.len() as u64)));
@@ -1752,12 +1757,12 @@ printf tail"#,
             "x=////; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do x=$x$x; done; printf %s \"$x\" | base64 -d",
         );
         assert_eq!(spooled_bytes(&outcome), vec![0xff; 24_576]);
-        let (preview, receipt) = outcome.whole.expect("spooled").settle(
-            crate::Kept::Spooled {
+        let (preview, receipt) = outcome
+            .whole
+            .expect("spooled")
+            .settle(crate::Kept::Spooled {
                 id: "a.txt".to_owned(),
-            },
-            outcome.output,
-        );
+            });
         let text = format!("{preview}\n{receipt}");
         assert!(
             text.contains("[incomplete: 24,576 bytes, 1 lines; "),
