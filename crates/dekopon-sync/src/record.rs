@@ -11,6 +11,7 @@ pub(crate) const TRACE_COMPILED_IN: bool = matches!(STATIC_MAX_LEVEL, LevelFilte
 pub enum Kind {
     FileLock,
     Pool,
+    Wait,
 }
 
 impl Kind {
@@ -18,6 +19,7 @@ impl Kind {
         match self {
             Self::Pool => "pool",
             Self::FileLock => "file_lock",
+            Self::Wait => "wait",
         }
     }
 }
@@ -30,7 +32,8 @@ pub(crate) struct Primitive {
 }
 
 impl Primitive {
-    pub fn wait(self, capacity: usize, depth: usize) -> Option<Wait> {
+    pub fn wait(self, occupancy: Option<(usize, usize)>) -> Option<Wait> {
+        let (capacity, depth) = occupancy.unzip();
         let span = tracing::trace_span!(
             target: "sync", "sync.wait",
             sync.name = self.name,

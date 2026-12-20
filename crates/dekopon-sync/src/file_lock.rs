@@ -184,7 +184,7 @@ impl FileLock {
             budget,
             depth,
             primitive: self.primitive,
-            span: self.primitive.wait(CAPACITY, depth),
+            span: self.primitive.wait(Some((CAPACITY, depth))),
         })
     }
 }

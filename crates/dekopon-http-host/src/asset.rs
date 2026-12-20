@@ -1,4 +1,4 @@
-use dekopon_sync::offload;
+use dekopon_sync::{offload, wait};
 use std::{
     fs::File,
     io::{self, Write as _},
@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tempfile::TempPath;
 use thiserror::Error;
@@ -73,8 +74,7 @@ impl Drop for Pending {
     }
 }
 
-// A cancelled waiter's result is dropped before its completion notification, so files and budget
-// are reclaimed before drain can return.
+// A cancelled waiter's result must release files and budget before notifying the drain.
 pub(crate) struct Completed<T> {
     pub(crate) value: T,
     _pending: Pending,
@@ -82,6 +82,10 @@ pub(crate) struct Completed<T> {
 
 #[derive(Clone, Debug, Default)]
 pub struct AssetJobs(Arc<Jobs>);
+
+#[derive(Debug, Error)]
+#[error("asset jobs did not finish before the deadline")]
+pub struct DrainTimeout;
 
 impl AssetJobs {
     pub(crate) fn spawn<T: Send + 'static>(
@@ -111,7 +115,22 @@ impl AssetJobs {
             })?
             .value
     }
-    pub async fn drain(&self) {
+
+    pub async fn drain(&self, remaining: Duration) -> Result<(), DrainTimeout> {
+        if self.0.active.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        if remaining.is_zero() {
+            return Err(DrainTimeout);
+        }
+        let started = tokio::time::Instant::now();
+        match tokio::time::timeout(remaining, wait("asset.jobs", self.wait_for_idle())).await {
+            Ok(()) if started.elapsed() < remaining => Ok(()),
+            Ok(()) | Err(_) => Err(DrainTimeout),
+        }
+    }
+
+    async fn wait_for_idle(&self) {
         loop {
             let idle = self.0.idle.notified();
             tokio::pin!(idle);
@@ -176,8 +195,8 @@ impl AssetDirectory {
         }
     }
 
-    pub async fn drain(&self) {
-        self.jobs.drain().await;
+    pub async fn drain(&self, remaining: Duration) -> Result<(), DrainTimeout> {
+        self.jobs.drain(remaining).await
     }
 
     pub async fn allocate(&self) -> Result<Spool, AssetIoError> {
@@ -389,6 +408,76 @@ mod tests {
     use super::*;
     use std::os::unix::fs::FileExt as _;
 
+    #[tokio::test(start_paused = true)]
+    async fn idle_drain_is_ready_even_without_time_left() {
+        let jobs = AssetJobs::default();
+        tokio::select! {
+            biased;
+            result = jobs.drain(Duration::ZERO) => result.unwrap(),
+            () = std::future::ready(()) => panic!("idle drain suspended"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_the_last_job() {
+        let jobs = AssetJobs::default();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let last = jobs.spawn(move || {
+            started.send(()).unwrap();
+            held.blocking_recv().unwrap();
+        });
+        running.await.unwrap();
+        let first = jobs.spawn(|| ()).await.unwrap();
+        let drain = jobs.drain(Duration::from_secs(1));
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("drain finished with two pending jobs"),
+            () = std::future::ready(()) => drop(first),
+        }
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("drain finished with a running job"),
+            () = std::future::ready(()) => release.send(()).unwrap(),
+        }
+        drop(last.await.unwrap());
+        drain.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_times_out_at_its_deadline_with_a_job_still_held() {
+        let jobs = AssetJobs::default();
+        let held = jobs.spawn(|| ()).await.unwrap();
+        let remaining = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        assert!(matches!(jobs.drain(remaining).await, Err(DrainTimeout)));
+        assert_eq!(started.elapsed(), remaining);
+        assert!(matches!(
+            jobs.drain(Duration::ZERO).await,
+            Err(DrainTimeout)
+        ));
+        drop(held);
+        jobs.drain(Duration::ZERO).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_notification_loses_to_an_elapsed_drain_deadline() {
+        let jobs = AssetJobs::default();
+        let held = jobs.spawn(|| ()).await.unwrap();
+        let remaining = Duration::from_secs(1);
+        let drain = jobs.drain(remaining);
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("drain finished with a pending job"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(remaining).await;
+        drop(held);
+        assert!(matches!(drain.await, Err(DrainTimeout)));
+    }
+
     #[derive(Debug)]
     pub(super) struct ReleaseProbe {
         descriptor: PathBuf,
@@ -458,7 +547,7 @@ mod tests {
                 kind: io::ErrorKind::NotFound
             })
         ));
-        directory.drain().await;
+        directory.drain(Duration::from_secs(1)).await.unwrap();
         assert!(observed.load(Ordering::Acquire));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
@@ -529,9 +618,7 @@ mod tests {
         assert_eq!(directory.budget.used.load(Ordering::Relaxed), 4);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         release.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), directory.drain())
-            .await
-            .unwrap();
+        directory.drain(Duration::from_secs(1)).await.unwrap();
         assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
@@ -581,15 +668,9 @@ mod tests {
             directory.allocate().await.unwrap().write(vec![0]).await,
             Err(AssetIoError::OverBudget)
         ));
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(25), directory.drain())
-                .await
-                .is_err()
-        );
+        assert!(directory.drain(Duration::from_millis(25)).await.is_err());
         release.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), directory.drain())
-            .await
-            .unwrap();
+        directory.drain(Duration::from_secs(1)).await.unwrap();
         assert_eq!(directory.budget.used.load(Ordering::Acquire), 0);
         directory
             .allocate()

@@ -4,10 +4,12 @@
 mod file_lock;
 mod offload;
 mod record;
+mod wait;
 
 #[cfg(feature = "offload-tracing")]
 pub use offload::OffloadTrace;
 pub use offload::{Offload, OffloadError, Pool, offload};
+pub use wait::wait;
 
 pub use file_lock::{FileLock, FileLockError, FileLockGuard};
 pub use record::Kind;
