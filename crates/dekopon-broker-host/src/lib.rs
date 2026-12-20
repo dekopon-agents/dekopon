@@ -1463,7 +1463,18 @@ impl BrokerWasmProvider {
             .map_err(|error| invocation_budget_failure(error, store.data().limits.refusal()));
         store.data_mut().stdio.close();
         store.data_mut().spawn = spawn::SpawnState::default();
-        store.data().assets.drain().await;
+        let clock = store.data().stdio.clock.clone();
+        if let Err(dekopon_http_host::asset::DrainTimeout) = store
+            .data()
+            .assets
+            .drain(clock.remaining(operation_timeout, started))
+            .await
+        {
+            executed = Err(BrokerHostError::Timeout {
+                operation: format!("drain assets for {capability}"),
+                timeout_ms: constraints.timeout_ms,
+            });
+        }
         // A caught, typed disk failure stays terminal even if later guest work times out or is
         // refused; never infer exhaustion from cancellation itself.
         if matches!(
@@ -1488,7 +1499,6 @@ impl BrokerWasmProvider {
             Err(error) => Err(error),
         };
         let mut commit = executed.is_ok();
-        let clock = store.data().stdio.clock.clone();
         let usage = record_store_outcome(&mut store, initial_fuel);
         let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
         if commit

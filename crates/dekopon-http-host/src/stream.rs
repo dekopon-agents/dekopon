@@ -1786,13 +1786,15 @@ mod tests {
                 Err(AssetIoError::OverBudget)
             ));
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(25), directory.drain())
+                directory
+                    .drain(std::time::Duration::from_millis(25))
                     .await
                     .is_err()
             );
             release.send(()).unwrap();
             gate.await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(1), directory.drain())
+            directory
+                .drain(std::time::Duration::from_secs(1))
                 .await
                 .unwrap();
             let events = capture.events_where("dekopon_http_host", &[]);
