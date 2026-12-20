@@ -1,3 +1,4 @@
+use dekopon_sync::{FileLock, FileLockError};
 use sha2::{Digest as _, Sha256};
 use std::{
     ffi::OsStr,
@@ -65,7 +66,16 @@ fn build_bash() -> io::Result<PathBuf> {
             .write(true)
             .open(fixture.join("build.lock")),
     )?;
-    fixture_io("lock the fixture across test processes", lock.lock())?;
+    let _lock = FileLock::new(
+        "fixture.bash_build",
+        STEP_LIMIT * 4,
+        FileLock::HOLD_THRESHOLD,
+    )
+    .acquire_blocking(lock, None)
+    .map_err(|error| match error {
+        FileLockError::Refused(refused) => io::Error::new(io::ErrorKind::TimedOut, refused),
+        FileLockError::Io(source) => source,
+    })?;
     let binary = fixture.join("bash");
     if binary.is_file() {
         return Ok(binary);

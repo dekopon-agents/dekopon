@@ -1,14 +1,20 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use dekopon_core::{
     Redacted,
-    private_file::{self, PrivateFileLock, TemporarySweep},
+    private_file::{self, TemporarySweep},
 };
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard, offload};
+use tokio::sync::OwnedSemaphorePermit;
 
-use super::{CredentialExport, Failure, Report, Subscription};
+use super::{
+    CredentialExport, Failure, LOGIN_REQUEST_TIMEOUT, Report, Subscription, offload_failure,
+};
 
 pub enum Temporaries {
     Private,
@@ -20,7 +26,7 @@ pub(super) struct FileStore(PathBuf);
 
 pub struct LockedFile {
     path: PathBuf,
-    _lock: PrivateFileLock,
+    _lock: FileLockGuard,
 }
 
 fn lock_failure(error: private_file::PrivateFileError) -> Failure {
@@ -39,19 +45,55 @@ impl FileStore {
         &self.0
     }
 
-    pub(super) fn try_lock(self) -> Result<Option<LockedFile>, Failure> {
-        Ok(PrivateFileLock::try_acquire(&self.0)
-            .map_err(lock_failure)?
-            .map(|lock| LockedFile {
-                path: self.0,
-                _lock: lock,
-            }))
+    pub(super) async fn acquire(
+        self,
+        permit: Arc<OwnedSemaphorePermit>,
+        timeout: Duration,
+    ) -> Result<LockedFile, Failure> {
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        let path = self.0;
+        let open = offload(move || {
+            let _permit = permit;
+            private_file::open_lock_file(&path).map(|opened| (path, opened))
+        });
+        let (path, (file, sibling)) = tokio::time::timeout(timeout, open)
+            .await
+            .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
+            .map_err(offload_failure)?
+            .map_err(lock_failure)?;
+        let lock = FileLock::new("credential.file", timeout, FileLock::HOLD_THRESHOLD)
+            .acquire(file, deadline.map(tokio::time::Instant::into_std))
+            .await
+            .map_err(|error| match error {
+                FileLockError::Refused(refused) => {
+                    Failure::Task(io::Error::new(io::ErrorKind::TimedOut, refused))
+                }
+                FileLockError::Io(source) => Failure::Lock {
+                    path: sibling,
+                    source,
+                },
+            })?;
+        Ok(LockedFile { path, _lock: lock })
     }
 
     fn lock(path: &Path) -> Result<LockedFile, private_file::PrivateFileError> {
+        let (file, sibling) = private_file::open_lock_file(path)?;
+        let lock = FileLock::new(
+            "credential.publish",
+            LOGIN_REQUEST_TIMEOUT,
+            FileLock::HOLD_THRESHOLD,
+        )
+        .acquire_blocking(file, None)
+        .map_err(|error| private_file::PrivateFileError {
+            path: sibling,
+            source: match error {
+                FileLockError::Refused(refused) => io::Error::new(io::ErrorKind::TimedOut, refused),
+                FileLockError::Io(source) => source,
+            },
+        })?;
         Ok(LockedFile {
             path: path.to_path_buf(),
-            _lock: PrivateFileLock::acquire(path)?,
+            _lock: lock,
         })
     }
 }

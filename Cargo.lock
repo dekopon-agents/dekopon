@@ -1840,6 +1840,7 @@ version = "0.126.0"
 dependencies = [
  "dekopon-capability",
  "dekopon-core",
+ "dekopon-sync",
  "dekopon-test-support",
  "getrandom 0.4.3",
  "libc",
@@ -1861,6 +1862,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-test-support",
  "parking_lot 0.13.0",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -1902,6 +1904,7 @@ dependencies = [
  "dekopon-model",
  "dekopon-process",
  "dekopon-shell",
+ "dekopon-sync",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",

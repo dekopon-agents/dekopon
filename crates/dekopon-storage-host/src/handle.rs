@@ -2,13 +2,13 @@ use crate::{
     StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
     key::{DOMAIN_OPERATION_EVIDENCE, commitment, logical_path_token},
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
-    namespace::{Namespace, deadline_after, lock_exclusive, logical_file},
+    namespace::{Namespace, lease_error, logical_file},
     quota::{QuotaLedger, Reservation},
 };
 use dekopon_capability::{StorageAccess, StorageInterface};
+use dekopon_sync::{FileLock, FileLockGuard};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::Write as _,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -103,7 +103,7 @@ pub struct StorageHandle {
     pub(crate) entropy_bytes: u64,
     pub(crate) evidence: OperationEvidence,
     reservation: Option<Reservation>,
-    lease: Option<File>,
+    lease: Option<FileLockGuard>,
     finalized: bool,
     failed: bool,
 }
@@ -165,11 +165,17 @@ impl StorageHandle {
     fn open_generation(
         namespace: &Namespace,
         limits: &StorageLimits,
-    ) -> Result<(File, Usage, BTreeSet<String>), StorageHostError> {
+    ) -> Result<(FileLockGuard, Usage, BTreeSet<String>), StorageHostError> {
         // This is the one defined lock order: `Namespace::resolve` already holds the base lease
         // before the generation lease is taken here.
         let lease = namespace.directory.open_private("lease.lock", false)?;
-        lock_exclusive(&lease, deadline_after(limits.lock_timeout_ms)?)?;
+        let lease = FileLock::new(
+            "storage.generation_lease",
+            Duration::from_millis(limits.lock_timeout_ms),
+            None,
+        )
+        .acquire_blocking(lease, None)
+        .map_err(lease_error)?;
 
         let usage = usage_with_directory_entry(scan_usage(
             &namespace.directory,

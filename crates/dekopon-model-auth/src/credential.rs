@@ -30,7 +30,7 @@ pub(crate) use store::save;
 use store::{FileStore, LockedFile};
 pub(crate) use store::{Temporaries, document, export, load, publish, remove};
 
-const LOCK_POLL: Duration = Duration::from_millis(10);
+pub const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthStatus {
@@ -237,6 +237,7 @@ pub trait LockedStore<S: Subscription>: Send + Sync + 'static {
     fn acquire_lock(
         &self,
         permit: &Arc<OwnedSemaphorePermit>,
+        timeout: Duration,
     ) -> impl Future<Output = Result<Self::Lock, Failure>> + Send;
     fn read(
         self: &Arc<Self>,
@@ -429,23 +430,12 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
     async fn acquire_lock(
         &self,
         permit: &Arc<OwnedSemaphorePermit>,
+        timeout: Duration,
     ) -> Result<LockedFile, Failure> {
-        loop {
-            if self.admission.is_closed() {
-                return Err(shut_down());
-            }
-            let store = self.store.file.clone();
-            let permit = Arc::clone(permit);
-            let attempt = offload(move || {
-                let _permit = permit;
-                store.try_lock()
-            })
-            .await
-            .map_err(offload_failure)??;
-            if let Some(lock) = attempt {
-                return Ok(lock);
-            }
-            tokio::time::sleep(LOCK_POLL).await;
+        // This caller holds the sole permit, so a second acquisition wakes only at shutdown.
+        tokio::select! {
+            result = self.store.file.clone().acquire(Arc::clone(permit), timeout) => result,
+            _ = self.admission.acquire() => Err(shut_down()),
         }
     }
 
@@ -556,9 +546,7 @@ where
                 .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
                 .map_err(|source| Failure::Task(io::Error::other(source)))?;
         let permit = Arc::new(permit);
-        let lock = tokio::time::timeout(client.timeout, self.acquire_lock(&permit))
-            .await
-            .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))??;
+        let lock = self.acquire_lock(&permit, client.timeout).await?;
         let (reply, wait) = oneshot::channel();
         {
             let mut tasks = self.tasks.lock();

@@ -29,6 +29,7 @@ dekopon-broker-protocol.workspace = true
 dekopon-model.workspace = true
 dekopon-process.workspace = true
 dekopon-shell.workspace = true
+dekopon-sync.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 sha2.workspace = true

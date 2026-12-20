@@ -6,10 +6,10 @@ use std::{
 };
 
 use dekopon_core::{
-    FileHygieneError, FileTier, Redacted, SecretDrn, private_file::PrivateFileLock,
+    FileHygieneError, FileTier, Redacted, SecretDrn, private_file::open_lock_file,
     read_trusted_file,
 };
-use dekopon_sync::{OffloadTrace, offload};
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard, OffloadTrace, offload};
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
@@ -90,7 +90,7 @@ impl OAuth2Record {
 }
 
 struct OpenedRecord {
-    lock: PrivateFileLock,
+    lock: FileLockGuard,
     record: Option<OAuth2Record>,
 }
 
@@ -244,9 +244,15 @@ pub(super) async fn resolve_with_clock(inputs: RefreshInputs) -> Result<Vec<u8>,
         .map_err(|source| classified(SourceError::Internal, &source))?
 }
 
-fn read_locked(path: PathBuf, uid: u32) -> Result<OpenedRecord, SourceError> {
-    let lock = PrivateFileLock::acquire(&path)
-        .map_err(|error| classified(SourceError::Io, &error.source))?;
+fn read_locked(path: PathBuf, uid: u32, timeout: Duration) -> Result<OpenedRecord, SourceError> {
+    let (file, _) =
+        open_lock_file(&path).map_err(|error| classified(SourceError::Io, &error.source))?;
+    let lock = FileLock::new("oauth2.record", timeout, FileLock::HOLD_THRESHOLD)
+        .acquire_blocking(file, None)
+        .map_err(|error| match error {
+            FileLockError::Refused(refused) => classified(SourceError::Io, &refused),
+            FileLockError::Io(source) => classified(SourceError::Io, &source),
+        })?;
     let record = match read_record(&path, uid) {
         Ok(record) => Some(record),
         Err(SourceError::Io)
@@ -324,14 +330,16 @@ async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, Sour
     let started = std::time::Instant::now();
     let locked_path = inputs.path.clone();
     let uid = inputs.uid;
+    let timeout = inputs.timeout;
     let trace = OffloadTrace::capture(Some(span.clone()));
-    let outcome = match offload(move || trace.in_scope(|| read_locked(locked_path, uid))).await {
-        Ok(Ok(opened)) => refresh(opened, inputs)
-            .await
-            .and_then(RefreshResult::checked),
-        Ok(Err(error)) => Err(error),
-        Err(source) => Err(classified(SourceError::Internal, &source)),
-    };
+    let outcome =
+        match offload(move || trace.in_scope(|| read_locked(locked_path, uid, timeout))).await {
+            Ok(Ok(opened)) => refresh(opened, inputs)
+                .await
+                .and_then(RefreshResult::checked),
+            Ok(Err(error)) => Err(error),
+            Err(source) => Err(classified(SourceError::Internal, &source)),
+        };
     span.record(
         "duration_ms",
         i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
@@ -537,14 +545,14 @@ async fn refresh(
 
 async fn save_record(
     path: &Path,
-    lock: PrivateFileLock,
+    lock: FileLockGuard,
     record: &OAuth2Record,
 ) -> Result<(), SourceError> {
     let bytes = serde_json::to_vec(record).map_err(|_source| SourceError::Malformed)?;
     save_bytes(path, lock, bytes).await
 }
 
-async fn save_bytes(path: &Path, lock: PrivateFileLock, bytes: Vec<u8>) -> Result<(), SourceError> {
+async fn save_bytes(path: &Path, lock: FileLockGuard, bytes: Vec<u8>) -> Result<(), SourceError> {
     if bytes.len() > RECORD_BYTES {
         return Err(SourceError::Malformed);
     }

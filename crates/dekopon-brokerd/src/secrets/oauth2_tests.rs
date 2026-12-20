@@ -199,6 +199,51 @@ fn content(request: &str) -> &str {
     request.split_once("\r\n\r\n").expect("request body").1
 }
 
+#[test]
+fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    write_record(&path, u64::MAX);
+    let (file, _) = dekopon_core::private_file::open_lock_file(&path).unwrap();
+    let holder = dekopon_sync::FileLock::new("test.holder", Duration::ZERO, None)
+        .try_acquire(file, None)
+        .unwrap();
+    let api = TokenApi::serving(|_| success());
+    let client = reqwest::Client::new();
+    let resolve = || {
+        super::oauth2::resolve_for(
+            None,
+            super::oauth2::OAuth2Source {
+                path: &path,
+                seed_path: None,
+                endpoint: &api.endpoint,
+                client_id: "public-client-id",
+                timeout_ms: 30,
+            },
+            rustix::process::geteuid().as_raw(),
+            &client,
+        )
+    };
+    runtime.block_on(async {
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(resolve().await, Err(SourceError::Io)));
+            assert!(started.elapsed() >= Duration::from_millis(30));
+            dekopon_sync::offload(|| ()).await.unwrap();
+        })
+        .await
+        .expect("the resolver and its blocking thread finish with the lock still held");
+        drop(holder);
+        assert!(resolve().await.is_ok());
+        assert!(api.requests().is_empty());
+    });
+}
+
 #[tokio::test]
 async fn new_seed_is_adopted_only_once_and_a_changed_seed_replaces_a_live_family() {
     let dir = tempfile::tempdir().unwrap();
