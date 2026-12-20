@@ -3,7 +3,9 @@
 
 mod offload;
 mod record;
+mod wait;
 
 #[cfg(feature = "offload-tracing")]
 pub use offload::OffloadTrace;
 pub use offload::{Offload, OffloadError, Pool, offload};
+pub use wait::wait;

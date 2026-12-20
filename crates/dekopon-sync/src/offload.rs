@@ -112,7 +112,9 @@ impl Pool {
         let primitive = self.primitive;
         let mut job = Job {
             counts: Arc::clone(&self.counts),
-            state: State::Queued(depth.and_then(|depth| primitive.wait(self.capacity, depth))),
+            state: State::Queued(
+                depth.and_then(|depth| primitive.wait(Some((self.capacity, depth)))),
+            ),
         };
         spawn(move || {
             job.start();

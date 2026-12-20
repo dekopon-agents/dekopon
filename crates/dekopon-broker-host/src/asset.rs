@@ -10,7 +10,7 @@ use dekopon_core::{
 };
 use dekopon_http_host::{
     CHUNK_BYTES, FilePart, Representation,
-    asset::{AssetDirectory, AssetFile, AssetIoError, AssetJobs, AssetReader, Spool},
+    asset::{AssetDirectory, AssetFile, AssetIoError, AssetJobs, AssetReader, DrainTimeout, Spool},
     read_decoded,
 };
 use dekopon_provider_sdk::asset::{AssetError, AssetErrorCode};
@@ -56,6 +56,8 @@ pub enum AssetAdmissionError {
 
 #[derive(Debug, Default)]
 pub struct AssetInputs {
+    #[cfg(test)]
+    pub(crate) jobs: AssetJobs,
     pub rows: Vec<AssetRow>,
     pub descriptors: Vec<OwnedFd>,
     pub sends_remaining: u8,
@@ -298,7 +300,10 @@ impl AssetState {
         directory: Option<AssetDirectory>,
         origin: String,
     ) -> Result<Self, AssetAdmissionError> {
+        #[cfg(not(test))]
         let jobs = AssetJobs::default();
+        #[cfg(test)]
+        let jobs = inputs.jobs;
         offload(move || {
             if inputs.rows.len() > MAX_ASSET_ROWS {
                 return Err(AssetAdmissionError::TooManyRows);
@@ -362,8 +367,8 @@ impl AssetState {
         Ok(())
     }
 
-    pub(crate) async fn drain(&self) {
-        self.jobs.drain().await;
+    pub(crate) async fn drain(&self, remaining: Duration) -> Result<(), DrainTimeout> {
+        self.jobs.drain(remaining).await
     }
 
     pub(crate) fn finish(&mut self) -> AssetOutputs {
@@ -1128,10 +1133,7 @@ mod tests {
             }],
             descriptors: vec![file.into()],
             sends_remaining: 1,
-            streams: None,
-            cancel: None,
-            upcalls: None,
-            hold: None,
+            ..Default::default()
         }
     }
 
@@ -2189,6 +2191,108 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_pending_asset_job_times_out_the_invocation_after_guest_success() {
+        use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
+        use tokio::sync::oneshot;
+        use tracing_subscriber::prelude::*;
+
+        let registry = crate::BrokerProviderRegistry::load(
+            [provider_fixture("http-probe-provider.wasm")],
+            BrokerHostLimits::default(),
+        )
+        .await
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 11);
+        let (stdout, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let inputs = AssetInputs {
+            streams: Some(crate::Streams {
+                stdin: None,
+                stdout: stdout.into(),
+            }),
+            ..Default::default()
+        };
+        let jobs = inputs.jobs.clone();
+        let (release, held) = oneshot::channel();
+        let (started, running) = oneshot::channel();
+        let job = jobs.run(move || {
+            started.send(()).unwrap();
+            held.blocking_recv().unwrap();
+            Ok(())
+        });
+        tokio::pin!(job);
+        tokio::select! {
+            _ = &mut job => panic!("job finished before release"),
+            result = running => result.unwrap(),
+        }
+
+        let capture = CaptureLayer::new();
+        let _guard = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let constraints = dekopon_capability::ExecutionConstraints {
+            timeout_ms: 1000,
+            asset: Some(AssetConstraints {
+                attach: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            registry.providers[0].invoke(
+                None,
+                &"http-probe.fetch".parse().unwrap(),
+                &serde_json::json!({"assetMode":"attach"}),
+                &constraints,
+                None,
+                Default::default(),
+                None,
+                None,
+                inputs,
+                Some(directory.clone()),
+            ),
+        )
+        .await
+        .expect("invocation waited for the held job")
+        .unwrap_err();
+        release.send(()).unwrap();
+        job.await.unwrap();
+        let mut output = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut output).unwrap();
+        assert_eq!(output, "{\"ok\":true}\n");
+        assert!(matches!(
+            *failure.error,
+            crate::BrokerHostError::Timeout {
+                timeout_ms: 1000,
+                ..
+            }
+        ));
+        let records = capture.records();
+        assert!(records.iter().any(|r| {
+            matches!(
+                r,
+                Record::Span {
+                    name: "sync.wait",
+                    ..
+                }
+            ) && r.field("sync.name") == Some("asset.jobs")
+                && r.field("sync.kind") == Some("wait")
+        }));
+        assert_eq!(
+            records.iter().find_map(|r| r.field("sync.outcome")),
+            Some("cancelled")
+        );
+        directory
+            .allocate()
+            .await
+            .unwrap()
+            .write(vec![0; 11])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
