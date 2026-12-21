@@ -170,7 +170,12 @@ sys.exit(lab.main())' "$@"
             else:
                 outcome = "pass" if name in DEFAULT[:6] else "exploratory"
                 self.assertEqual((row["exit_code"], row["outcome"]), (0, outcome))
-                self.assertEqual(runner.read_json(run / "verdict.json")["scenario"], name)
+                verdict = runner.read_json(run / "verdict.json")
+                self.assertEqual(verdict["scenario"], name)
+                hashes = {file: hashlib.sha256((run / file).read_bytes()).hexdigest()
+                          for file in ("traces.jsonl", "latency.csv")}
+                self.assertEqual(verdict["inputs_sha256"], hashes)
+                self.assertEqual(row["inputs_sha256"], hashes)
 
     def test_default_explorations_are_nonblocking_and_warm_builds_share_a_target(self):
         result = self.execute(0, "--repeat-build")
@@ -188,6 +193,16 @@ sys.exit(lab.main())' "$@"
         self.assertEqual(result["scenarios"], {})
         self.assertFalse((self.root / "out/lab/runs").exists())
         self.assertFalse((self.root / "collectors").exists())
+
+    def test_failed_warm_build_preserves_only_executed_scenarios(self):
+        cargo = self.root / "cargo"
+        cargo.write_text(cargo.read_text() + 'if [ "$LAB_ACTION" = rebuild ]; then exit 17; fi\n')
+        result = self.execute(5, "--repeat-build", "--scenarios", "baseline,flood")
+        self.assertIn("setup exited 5", result["error"])
+        self.assertIn("flood.log", result["error"])
+        self.assertEqual(list(result["scenarios"]), ["baseline"])
+        self.assertEqual(result["scenarios"]["baseline"]["outcome"], "pass")
+        self.assertFalse((self.root / "out/lab/runs/flood").exists())
 
     def test_required_failure_is_independent_of_later_exploration(self):
         daemon = self.root / "daemon"
@@ -216,6 +231,27 @@ sys.exit(lab.main())'''))
         self.stub("docker", DOCKER.replace("echo true", "echo false"))
         row = self.execute(1, "--scenarios", "restart-mid-summary")["scenarios"]["restart-mid-summary"]
         self.assertEqual((row["exit_code"], row["outcome"]), (5, "infrastructure"))
+
+    def test_post_report_input_swaps_fail_even_when_counts_match(self):
+        self.stub("docker", DOCKER.replace('case "$operation" in', r'''
+        if [ "$operation" = container ]; then
+            read -r container port run < <(tail -1 "$fixture/collectors")
+            if [ -f "$run/verdict.json" ]; then
+                case "${run##*/}" in
+                    flood) cp "$run/../baseline/traces.jsonl" "$run/traces.jsonl" ;;
+                    restart-mid-summary) printf '\r\n' >>"$run/latency.csv" ;;
+                esac
+            fi
+        fi
+        case "$operation" in'''))
+        rows = self.execute(1, "--scenarios", "baseline,flood,restart-mid-summary")["scenarios"]
+        self.assertEqual(rows["baseline"]["outcome"], "pass")
+        for name, filename in (("flood", "traces.jsonl"), ("restart-mid-summary", "latency.csv")):
+            with self.subTest(name=name):
+                row = rows[name]
+                self.assertEqual((row["runner_exit"], row["exit_code"], row["outcome"]),
+                                 (0, 4, "missing-evidence"))
+                self.assertIn(filename, row["reason"])
 
     def test_aggregate_rechecks_evidence_after_zero_exits(self):
         self.stub("docker", DOCKER + '''
@@ -251,6 +287,7 @@ PY
         rows = self.execute(1, "--scenarios", "flood,baseline")["scenarios"]
         self.assertEqual(rows["flood"]["outcome"], "pass")
         self.assertEqual(rows["baseline"]["runner_exit"], 4)
+        self.assertIn("artifact hashes", rows["baseline"]["reason"])
         self.assertEqual(len((self.root / "collectors").read_text().splitlines()), 1)
 
     def test_dropped_report_cannot_pass_an_exploration(self):
@@ -258,11 +295,10 @@ PY
         self.assertEqual(rows["restart-mid-summary"]["runner_exit"], 4)
         self.assertEqual(rows["restart-mid-summary"]["outcome"], "missing-evidence")
 
-    def test_interrupt_stops_the_supervisor_and_retry_requires_a_fresh_directory(self):
-        self.stub("cargo", 'touch "$(dirname "$0")/building"; exec sleep 60')
-        child = subprocess.Popen(self.command("out"), env=self.env, stderr=subprocess.PIPE)
+    def interrupt_build(self, *args):
+        child = subprocess.Popen(self.command("out", *args), env=self.env, stderr=subprocess.PIPE)
         try:
-            end = time.monotonic() + 10
+            end = time.monotonic() + 30
             while not (self.root / "building").exists() and time.monotonic() < end:
                 time.sleep(0.05)
             self.assertTrue((self.root / "building").exists())
@@ -273,6 +309,19 @@ PY
             if child.poll() is None:
                 child.terminate()
                 child.wait()
+
+    def test_interrupt_keeps_completed_verdicts(self):
+        cargo = self.root / "cargo"
+        cargo.write_text(cargo.read_text() + '''
+        if [ "$LAB_ACTION" = rebuild ]; then touch "$here/building"; exec sleep 60; fi''')
+        self.interrupt_build("--repeat-build", "--scenarios", "baseline,flood")
+        rows = runner.read_json(self.root / "out/aggregate.json")["scenarios"]
+        self.assertEqual(list(rows), ["baseline"])
+        self.assertEqual(rows["baseline"]["outcome"], "pass")
+
+    def test_interrupt_stops_the_supervisor_and_retry_requires_a_fresh_directory(self):
+        self.stub("cargo", 'touch "$(dirname "$0")/building"; exec sleep 60')
+        self.interrupt_build()
         original = self.root / "out/aggregate.json"
         self.assertEqual(runner.read_json(original)["scenarios"], {})
         retry = subprocess.run(self.command("out"), env=self.env, capture_output=True)

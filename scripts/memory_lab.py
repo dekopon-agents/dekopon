@@ -25,9 +25,9 @@ def git(*args):
     return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT, text=True)
 
 
-def digest(directory, files=FILES):
+def digest(directory):
     h = hashlib.sha256()
-    for name in files:
+    for name in FILES:
         content = hashlib.sha256()
         with (directory / name).open("rb") as stream:
             while block := stream.read(1024 * 1024):
@@ -58,6 +58,26 @@ def prepare(lab, candidate):
         driver = driver.replace('"recall": "journal", ', '')
         driver = driver.replace('"mode": "persistent", "recall": "none"', '"mode": "oneShot"')
     (lab / "lab.py").write_text(driver)
+
+    reporter = (lab / "report.py").read_text()
+    reporter = reporter.replace("def evidence(run):", '''def input_lines(stream, hashes):
+    import hashlib
+    digest = hashlib.sha256()
+    for line in stream:
+        digest.update(line)
+        yield line.decode("utf-8")
+    hashes[Path(stream.name).name] = digest.hexdigest()
+
+
+def evidence(run):
+    hashes = {}''')
+    reporter = reporter.replace('open(newline="") as stream:', 'open("rb") as stream:')
+    reporter = reporter.replace('csv.DictReader(stream,', 'csv.DictReader(input_lines(stream, hashes),')
+    reporter = reporter.replace('open() as stream:\n        for line in stream:',
+                                'open("rb") as stream:\n        for line in input_lines(stream, hashes):')
+    reporter = reporter.replace("return meta, turns", 'meta["inputs_sha256"] = hashes\n    return meta, turns')
+    reporter = reporter.replace('verdict = {"scenario":', 'verdict = {"inputs_sha256": meta["inputs_sha256"], "scenario":')
+    (lab / "report.py").write_text(reporter)
 
     # Keep the build under the pinned supervisor's deadline, before a run directory can exist.
     script = (lab / "run.sh").read_text()
@@ -119,6 +139,8 @@ def manifest(path):
 def validate(run, report, identity, hashes, row):
     code = row["runner_exit"]
     result = read_json(run / "exit.json")
+    if code in (0, 1, 4, 6) and manifest(run / "artifacts.sha256") != hashes:
+        raise ValueError("staged artifact hashes differ from build")
     if code in (2, 3, 4, 5):
         expected = {2: "usage", 3: "timeout", 4: "missing-evidence", 5: "infrastructure"}[code]
     else:
@@ -127,11 +149,10 @@ def validate(run, report, identity, hashes, row):
                       profile="fake", build="debug", overlay=None, diagnostic=False, status="completed")
         if any(k not in meta or meta[k] != v for k, v in fields.items()):
             raise ValueError("run metadata differs from requested build or scenario")
-        if manifest(run / "artifacts.sha256") != hashes:
-            raise ValueError("artifact hashes differ from build")
-        if digest(run, INPUTS) != row["inputs_sha256"]:
-            raise ValueError("trace or latency evidence changed after scenario exit")
         summary, verdict = report["build"](run)
+        for name in INPUTS:
+            if verdict["inputs_sha256"][name] != row["inputs_sha256"][name]:
+                raise ValueError(f"{name} differs from the reported evidence")
         expected = verdict["outcome"]
         if (read_json(run / "verdict.json") != verdict or (run / "summary.md").read_text() != summary + "\n"
                 or result["reason"] != verdict["reason"]
@@ -172,27 +193,36 @@ def batch(output, candidate, scenarios, repeat, result, state):
                LAB_STATE_ROOT=state, LC_ALL="C", GIT_NO_REPLACE_OBJECTS="1", PYTHONDONTWRITEBYTECODE="1")
     ports = set()
     rows = result["scenarios"]
+    status = 0
     for index, name in enumerate(names):
+        run = lab / "runs" / name
         port = port_for_run(ports)
         action = "first" if not index else "rebuild" if repeat else "reuse"
         start = time.monotonic()
-        code = invoke(lab, name, candidate, dict(env, LAB_ACTION=action, LAB_OTLP_PORT=str(port)))
+        try:
+            code = invoke(lab, name, candidate, dict(env, LAB_ACTION=action, LAB_OTLP_PORT=str(port)))
+        except KeyboardInterrupt:
+            result["error"] = f"interrupted during {name}"
+            status = 5
+            break
         elapsed = time.monotonic() - start
-        if not (work / "build.sha256").is_file():
-            result.update(error=f"setup exited {code}, see {name}.log")
-            print(result["error"], file=sys.stderr)
-            return code if code in (2, 3, 5) else 5
+        if not run.is_dir() and code in (2, 3, 5):
+            result["error"] = f"setup exited {code}, see {name}.log"
+            status = code
+            break
         if not index:
             result["artifacts"] = manifest(work / "build.sha256")
         rows[name] = dict(label=labels[name], port=port, wall_s=elapsed, runner_exit=code)
         if code in (0, 1, 6):
             try:
-                rows[name]["inputs_sha256"] = digest(lab / "runs" / name, INPUTS)
-            except OSError as error:
+                rows[name]["inputs_sha256"] = read_json(run / "verdict.json")["inputs_sha256"]
+            except (OSError, ValueError, TypeError, KeyError) as error:
                 rows[name].update(exit_code=4, outcome="missing-evidence", reason=str(error))
         if digest(lab) != identity["harness_sha256"] or manifest(work / "build.sha256") != result["artifacts"]:
             raise ValueError("harness or build manifest changed during run")
         print(name, "runner exit", code, flush=True)
+    if status:
+        print(result["error"], file=sys.stderr)
     for name, row in rows.items():
         if "outcome" in row:
             print(name, row["outcome"], row["reason"], flush=True)
@@ -209,7 +239,7 @@ def batch(output, candidate, scenarios, repeat, result, state):
         except (OSError, ValueError, TypeError, KeyError, AttributeError, csv.Error) as error:
             row.update(exit_code=4, outcome="missing-evidence", reason=str(error))
         print(name, row["outcome"], row["reason"], flush=True)
-    return int(any(row["exit_code"] != 0 for row in rows.values()))
+    return status or int(any(row["exit_code"] != 0 for row in rows.values()))
 
 
 def main():
