@@ -88,12 +88,13 @@ def comparison(report, kind):
     return next(item for item in report["comparisons"] if item["kind"] == kind)
 
 
+def checks(seconds, job="quality_checks"):
+    return [step(name, seconds) for name in telemetry.COMPILE.get(job, ())]
+
+
 class OfflineCacheEvidence(unittest.TestCase):
     def test_registry_window_charges_transfers_and_main_once_across_attempts(self):
         writer = attempt(environment("registry", 10, ""), 60, steps=[step("Save Cargo registry", 15)])
-        def checks(seconds):
-            return [step(name, seconds) for name in telemetry.COMPILE["quality_checks"]]
-
         window = [writer]
         for run, event in [(20, "pull_request"), (30, "merge_group")]:
             window.append(attempt(environment("quality_checks", run, "", GITHUB_EVENT_NAME=event),
@@ -102,7 +103,8 @@ class OfflineCacheEvidence(unittest.TestCase):
                                               GITHUB_EVENT_NAME=event), 180, stats(), checks(20)))
         report = pilot(*window)
         cost = comparison(report, "registry")
-        self.assertEqual((cost["pairs"], cost["warmer_minutes"], cost["net_runner_minutes"]), (2, 1, 3))
+        self.assertEqual((cost["pairs"], cost["reads_after_warming"], cost["warmer_minutes"]), (2, 2, 1))
+        self.assertAlmostEqual(cost["net_runner_minutes"], (264 - 22 - 60) / 60)
         self.assertAlmostEqual(cost["compile_minutes_saved"], 264 / 60)
         self.assertAlmostEqual(cost["restore_minutes_saved"], -22 / 60)
         self.assertEqual(report["runner_minutes"], 17)
@@ -115,13 +117,14 @@ class OfflineCacheEvidence(unittest.TestCase):
                           ("merge_group", "cold"), ("merge_group", "exact")})
 
     def test_prefix_can_cost_more_than_it_saves(self):
-        result = pilot(attempt(environment("registry", 1, "", PRIMARY_KEY=PREFIX), 120),
-                       attempt(environment("quality_checks", 2, ""), 180, stats()),
-                       attempt(environment("quality_checks", 3, "false"), 120, stats()))
+        result = pilot(attempt(environment("registry", 1, "", PRIMARY_KEY=PREFIX), 120,
+                               steps=[step("Save Cargo registry", 15)]),
+                       attempt(environment("quality_checks", 2, ""), 180, stats(), checks(25)),
+                       attempt(environment("quality_checks", 3, "false"), 120, stats(), checks(15)))
         prefix = result["attempts"][2]["caches"]["registry"]
         self.assertEqual((prefix["outcome"], prefix["matched_key"]), ("partial", PREFIX))
-        self.assertIsNone(comparison(result, "registry")["compile_minutes_saved"])
-        self.assertEqual(comparison(result, "registry")["net_runner_minutes"], -1)
+        self.assertEqual(comparison(result, "registry")["compile_minutes_saved"], 1)
+        self.assertAlmostEqual(comparison(result, "registry")["net_runner_minutes"], -71 / 60)
 
     def test_registry_archive_sizes_require_unambiguous_matching_keys_and_times(self):
         row, job = attempt(environment("registry", hit="false"), 60, steps=[step("Save Cargo registry", 15)])
@@ -148,11 +151,11 @@ class OfflineCacheEvidence(unittest.TestCase):
         result = pilot(attempt(environment("stable"), 60, stats()),
                        attempt(environment("test_build", 2, COMPILE_SECONDS="67.1", GATEWAY_SECONDS="10"),
                                150, stats(0, 8), [step("Test documentation", 15)]),
-                       attempt(environment("test_build", 3), 90, stats(8, 0)))
+                       attempt(environment("test_build", 3, COMPILE_SECONDS="17.1"), 90, stats(8, 0)))
         build = result["attempts"][1]
         self.assertEqual((build["compile_s"], build["gateway_s"], build["doctest_s"]), (67.1, 10, 15))
         self.assertEqual([row["caches"]["sccache"]["hit_rate"] for row in result["attempts"]], [.75, 0, 1])
-        self.assertEqual(comparison(result, "sccache")["net_runner_minutes"], 0)
+        self.assertAlmostEqual(comparison(result, "sccache")["net_runner_minutes"], -10 / 60)
         cache = telemetry.compiler_cache(stats(errors=1))
         self.assertEqual([cache[k] for k in ("requests", "hits", "misses", "non_cacheable", "errors",
                                              "hit_rate", "read_hit_sum_s")], [11, 6, 2, 3, 1, .75, 1.25])
@@ -188,34 +191,85 @@ class OfflineCacheEvidence(unittest.TestCase):
         self.assertEqual([group["reads_after_warming"] for group in report["comparisons"]], [1, 0, 1, 0])
         self.assertTrue(all(item["net_runner_minutes"] is None for item in report["comparisons"]))
 
-    def test_release_exact_vs_non_exact_charges_each_gnu_warmer_once(self):
-        window = []
+    def test_release_upload_changes_only_runner_time_on_each_gnu_target(self):
         for arch in TARGETS:
-            window.extend([
-                attempt(environment("release-dependencies", 1, "false", arch), 180,
-                        steps=[step("Post Cache Linux release dependencies", 28)]),
-                attempt(environment("linux-artifacts", 2, "false", arch), 500,
-                        steps=[step("Build CLIs", 400)]),
-                attempt(environment("linux-artifacts", 2, "true", arch, GITHUB_RUN_ATTEMPT="2"), 200,
-                        steps=[step("Build CLIs", 100)]),
-            ])
-        report = pilot(*window)
-        costs = {item["target"]: item for item in report["comparisons"]}
-        self.assertEqual(set(costs), set(TARGETS.values()))
-        for cost in costs.values():
-            self.assertEqual(cost["net_runner_minutes"], 2)
-            self.assertEqual(cost["baseline"], "non-exact/unknown")
-            self.assertEqual((cost["pairs"], cost["compile_minutes_saved"], cost["warmer_minutes"]), (1, 5, 3))
-        self.assertEqual(report["runner_minutes"], 2 * 880 / 60)
+            for upload in (10, 20):
+                with self.subTest(arch=arch, upload=upload):
+                    report = pilot(
+                        attempt(environment("release-dependencies", 1, "false", arch), 180,
+                                steps=[step("Post Cache Linux release dependencies", 28)]),
+                        attempt(environment("linux-artifacts", 2, "false", arch), 307 + upload,
+                                steps=[step("Build CLIs", 295), step("Upload CLI archive", upload)]),
+                        attempt(environment("linux-artifacts", 2, "true", arch, GITHUB_RUN_ATTEMPT="2"), 142,
+                                steps=[step("Build CLIs", 120), step("Upload CLI archive", 10)]))
+                    cost = comparison(report, "dependencies")
+                    self.assertEqual(cost["target"], TARGETS[arch])
+                    self.assertEqual(cost["baseline"], "non-exact/unknown")
+                    self.assertEqual((cost["pairs"], cost["warmer_minutes"]), (1, 3))
+                    self.assertAlmostEqual(cost["compile_minutes_saved"] * 60, 175)
+                    self.assertAlmostEqual(cost["net_runner_minutes"] * 60, -5)
+                    self.assertAlmostEqual(report["runner_minutes"] * 60, 629 + upload)
+
+    def test_ci_overhead_is_excluded_but_selected_transfers_count_on_both_sides(self):
+        for job, kind, writer, overhead in (
+            ("test_build", "dependencies", "test-dependencies", "Upload shard-0"),
+            ("test_build", "sccache", "stable", "Upload shard-0"),
+            ("quality_checks", "registry", "registry", "Install Rust provider target"),
+            ("quality_checks", "sccache", "stable", "Install Rust provider target"),
+        ):
+            saves = {"test-dependencies": [step("Post Cache Rust test dependencies", 20)],
+                     "registry": [step("Save Cargo registry", 15)], "stable": []}
+            warmer = attempt(environment(writer, 1, "false"), 60, stats(), saves[writer])
+            hit = {"dependencies": "false", "registry": "", "sccache": "true"}[kind]
+            restore = "Configure compiler cache" if kind == "sccache" else telemetry.JOBS[job][1]
+            for delay in (10, 20):
+                with self.subTest(job=job, kind=kind, delay=delay):
+                    cold = attempt(environment(job, 2, hit, COMPILE_SECONDS="120"), 160 + delay,
+                                   stats(0, 8) if kind == "sccache" else stats(),
+                                   [*checks(20, job), step(overhead, delay)])
+                    warm = attempt(environment(job, 3, COMPILE_SECONDS="60"), 110,
+                                   stats(8, 0) if kind == "sccache" else stats(),
+                                   [*checks(10, job), step(overhead, 10)])
+                    report = pilot(warmer, cold, warm)
+                    net = -11 if kind == "registry" else 0
+                    self.assertAlmostEqual(report["runner_minutes"] * 60, 330 + delay)
+                    self.assertAlmostEqual(comparison(report, kind)["net_runner_minutes"] * 60, net)
+                    transfer = next(s for s in cold[1]["steps"] if s["name"] == restore)
+                    transfer["completed_at"] = stamp(telemetry.elapsed(transfer) + 7)
+                    self.assertAlmostEqual(comparison(pilot(warmer, cold, warm), kind)["net_runner_minutes"] * 60,
+                                           net + 7)
+                    warm[1]["steps"].append(step("Post " + restore, 11))
+                    self.assertAlmostEqual(comparison(pilot(warmer, cold, warm), kind)["net_runner_minutes"] * 60,
+                                           net + 7 - 11)
+
+    def test_missing_phase_or_transfer_withholds_net_and_keeps_observed_time(self):
+        for missing in ("compile", "restore", "post", "save", "save step"):
+            with self.subTest(missing=missing):
+                writer = attempt(environment("registry", 1, ""), 60, steps=[step("Save Cargo registry", 15)])
+                cold = attempt(environment("quality_checks", 2, ""), 240, stats(), checks(30))
+                warm = attempt(environment("quality_checks", 3), 120, stats(),
+                               [*checks(15), step("Post Restore Cargo registry", 5)])
+                if missing == "save step":
+                    writer[1]["steps"].pop()
+                else:
+                    timings = {"compile": cold[1]["steps"][1], "restore": warm[1]["steps"][0],
+                               "post": warm[1]["steps"][-2], "save": writer[1]["steps"][1]}
+                    timings[missing]["completed_at"] = None
+                report = pilot(writer, cold, warm)
+                cost = comparison(report, "registry")
+                self.assertIsNone(cost["net_runner_minutes"])
+                self.assertEqual((report["runner_minutes"], cost["warmer_minutes"]), (7, 1))
+                self.assertEqual((cost["baseline_minutes"], cost["warm_minutes"]), (4, 2))
+                self.assertEqual([row["queue_s"] for row in report["attempts"]], [90, 90, 90])
 
     def test_workspace_archive_needs_matching_compiler_work(self):
         writer = attempt(environment("test-dependencies", 1, "false"), 60, stats(),
                          [step("Post Cache Rust test dependencies", 20)])
-        baseline = attempt(environment("test_build", 2, "false"), 300, stats())
-        exact = attempt(environment("test_build", 3), 120, stats())
+        baseline = attempt(environment("test_build", 2, "false", COMPILE_SECONDS="240"), 300, stats())
+        exact = attempt(environment("test_build", 3, COMPILE_SECONDS="60"), 120, stats())
         exact[1]["steps"][0] = step("Restore Rust test dependencies", 42)
         cost = comparison(pilot(writer, baseline, exact), "dependencies")
-        self.assertEqual(cost["net_runner_minutes"], 2)
+        self.assertAlmostEqual(cost["net_runner_minutes"], 1.5)
         self.assertAlmostEqual(cost["restore_minutes_saved"], -.5)
         exact[0]["caches"]["sccache"]["requests"] += 1
         self.assertIsNone(comparison(pilot(writer, baseline, exact), "dependencies")["net_runner_minutes"])
@@ -236,19 +290,19 @@ class OfflineCacheEvidence(unittest.TestCase):
 
                 self.assertEqual(net(), -1)
                 self.assertEqual((cold[0]["compile_s"], warm[0]["compile_s"]), (75, 75))
-                cold[1]["steps"] = [step(restore, 162), step("Post " + restore, 30)]
+                cold[1]["steps"][:1] = [step(restore, 162), step("Post " + restore, 30)]
                 self.assertEqual(net(), -1)
                 cold[1]["steps"][1]["completed_at"] = None
                 self.assertIsNone(net())
-                cold[1]["steps"] = []
+                del cold[1]["steps"][:2]
                 self.assertIsNone(net())
 
     def test_archive_savings_exclude_compiler_actions_and_require_comparable_reads(self):
-        writer = attempt(environment("registry", 1, ""), 60)
+        writer = attempt(environment("registry", 1, ""), 60, steps=[step("Save Cargo registry", 15)])
         cold = attempt(environment("quality_checks", 2, ""), 300, stats(),
-                       [step("Post Configure compiler cache", 180)])
-        warm = attempt(environment("quality_checks", 3), 120, stats())
-        self.assertEqual(comparison(pilot(writer, cold, warm), "registry")["net_runner_minutes"], -1)
+                       [*checks(15), step("Post Configure compiler cache", 180)])
+        warm = attempt(environment("quality_checks", 3), 120, stats(), checks(15))
+        self.assertAlmostEqual(comparison(pilot(writer, cold, warm), "registry")["net_runner_minutes"], -71 / 60)
         for seconds in (None, 180):
             cold[0]["caches"]["sccache"]["read_hit_sum_s"] = seconds
             self.assertIsNone(comparison(pilot(writer, cold, warm), "registry")["net_runner_minutes"])
@@ -256,10 +310,10 @@ class OfflineCacheEvidence(unittest.TestCase):
     def test_missing_writer_or_consumer_snapshot_preserves_cost_and_blocks_estimate(self):
         window = [attempt(environment("stable", 1), 60, stats()),
                   attempt(environment("test-dependencies", 1, "false"), 180, stats()),
-                  attempt(environment("quality_checks", 2), 300, stats(0, 8)),
-                  attempt(environment("quality_checks", 3), 180, stats(8, 0)),
-                  attempt(environment("test_build", 4), 300, stats(0, 8)),
-                  attempt(environment("test_build", 5), 180, stats(8, 0))]
+                  attempt(environment("quality_checks", 2), 300, stats(0, 8), checks(40)),
+                  attempt(environment("quality_checks", 3), 180, stats(8, 0), checks(20)),
+                  attempt(environment("test_build", 4, COMPILE_SECONDS="240"), 300, stats(0, 8)),
+                  attempt(environment("test_build", 5, COMPILE_SECONDS="120"), 180, stats(8, 0))]
         rows, jobs = map(list, zip(*window))
         self.assertEqual(comparison(telemetry.report(rows, jobs), "sccache")["net_runner_minutes"], 0)
         for dropped in ([1], [0], [2, 3], [4, 5]):
@@ -277,8 +331,9 @@ class OfflineCacheEvidence(unittest.TestCase):
             window.extend([
                 attempt(environment("release-dependencies", 1, "false", arch), 60,
                         steps=[step("Post Cache Linux release dependencies", 30)]),
-                attempt(environment("linux-artifacts", 2, "false", arch), 300),
-                attempt(environment("linux-artifacts", 2, "true", arch, GITHUB_RUN_ATTEMPT="2"), 120),
+                attempt(environment("linux-artifacts", 2, "false", arch), 300, steps=[step("Build CLIs", 270)]),
+                attempt(environment("linux-artifacts", 2, "true", arch, GITHUB_RUN_ATTEMPT="2"), 120,
+                        steps=[step("Build CLIs", 90)]),
             ])
         rows, jobs = map(list, zip(*window))
         jobs.extend([dict(jobs[0], run_id=3, conclusion="skipped"), dict(jobs[1], name="build unrelated")])
@@ -308,15 +363,15 @@ class OfflineCacheEvidence(unittest.TestCase):
         for change in ("other cache", "stats missing", "errors", "failed", "commit", "event",
                        "no writer", "writer too late", "no runtime", "oversize"):
             with self.subTest(change=change):
-                writer = attempt(environment("registry", 1, ""), 90)
-                cold = attempt(environment("quality_checks", 2, ""), 300, stats())
-                exact = attempt(environment("quality_checks", 3), 120, stats())
+                writer = attempt(environment("registry", 1, ""), 90, steps=[step("Save Cargo registry", 15)])
+                cold = attempt(environment("quality_checks", 2, ""), 300, stats(), checks(45))
+                exact = attempt(environment("quality_checks", 3), 120, stats(), checks(15))
                 if change == "other cache":
-                    exact = attempt(environment("quality_checks", 3), 120, stats(8, 0))
+                    exact = attempt(environment("quality_checks", 3), 120, stats(8, 0), checks(15))
                 elif change == "stats missing":
-                    exact = attempt(environment("quality_checks", 3), 120)
+                    exact = attempt(environment("quality_checks", 3), 120, steps=checks(15))
                 elif change == "errors":
-                    exact = attempt(environment("quality_checks", 3), 120, stats(errors=1))
+                    exact = attempt(environment("quality_checks", 3), 120, stats(errors=1), checks(15))
                 elif change == "failed":
                     exact[1]["conclusion"] = "failure"
                 elif change == "commit":

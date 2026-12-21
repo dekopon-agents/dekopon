@@ -248,23 +248,24 @@ def complete(data, jobs, entries=()):
     data["provider_checks_s"] = elapsed(steps.get("Format, lint, and test Rust provider examples"))
     for kind, cache in data["caches"].items():
         step = "Configure compiler cache" if kind == "sccache" else restore
-        cache["post_s"] = elapsed(steps.get("Post " + step))
-        actions = ["Post " + step]
+        times = [elapsed(steps.get(step))]
+        post = steps.get("Post " + step)
+        cache["post_s"] = elapsed(post)
+        if post and post.get("conclusion") != "skipped":
+            times.append(cache["post_s"])
         if kind != "sccache":
-            cache["restore_s"] = elapsed(steps.get(step))
+            cache["restore_s"] = times[0]
             if step in steps and steps[step].get("conclusion") != "success":
                 cache["outcome"] = result(steps[step].get("conclusion"))
         if kind == "registry":
-            actions.append("Save Cargo registry")
             save = steps.get("Save Cargo registry")
             cache["save_s"] = elapsed(save)
+            if cache["save"] == "success" or (save and save.get("conclusion") != "skipped"):
+                times.append(cache["save_s"])
             if cache["outcome"] in {"partial", "exact"}:
                 cache["restore_bytes"] = registry_bytes(entries, cache["matched_key"], steps.get(step))
             if cache["save"] == "success":
                 cache["save_bytes"] = registry_bytes(entries, cache["primary_key"], save, saving=True)
-        times = [elapsed(steps.get(step))]
-        times.extend(elapsed(steps[name]) for name in actions
-                     if name in steps and steps[name].get("conclusion") != "skipped")
         cache["action_s"] = total(times)
 
 
@@ -355,6 +356,22 @@ def prior_writer(kind, row, writer):
     return saved["post_s"] is not None and saved["outcome"] == "non-exact/unknown"
 
 
+def net_minutes(kind, before, warm, writers):
+    seconds = 0
+    for writer in writers:
+        actions = writer["caches"][kind]["action_s"]
+        if actions is None or actions > writer["run_s"]:
+            return None
+        seconds -= writer["run_s"]
+    for rows, sign in ((before, 1), (warm, -1)):
+        for row in rows:
+            cost = total((row["compile_s"], row["caches"][kind]["action_s"]))
+            if cost is None or cost > row["run_s"]:
+                return None
+            seconds += sign * cost
+    return seconds / 60
+
+
 def estimate(kind, consumers, writers, reads_after_warming):
     baseline = "non-exact/unknown" if kind == "dependencies" else "cold"
     before, warm = [], []
@@ -383,11 +400,10 @@ def estimate(kind, consumers, writers, reads_after_warming):
         left, right = minutes(before, metric, cache), minutes(warm, metric, cache)
         return left - right if None not in (left, right) else None
 
-    # The selected cache's transfers and the writer's post steps are already in runnable time.
     return dict(pairs=len(before), baseline=baseline, baseline_minutes=minutes(before), warm_minutes=minutes(warm),
                 compile_minutes_saved=delta("compile_s"), restore_minutes_saved=delta("restore_s", kind),
                 other_action_minutes_saved=unrelated_s / 60,
-                net_runner_minutes=delta("run_s") - unrelated_s / 60 - minutes(writers))
+                net_runner_minutes=net_minutes(kind, before, warm, writers))
 
 
 def comparisons(records):
@@ -453,7 +469,8 @@ def main():
         "Supply one complete workload window, including its main warmers. Use equal numbers "
         "of baseline and warm consumers per commit, job, event and configuration. Compare "
         "exact dependency restores to non-exact/unknown, other hits to cold. Net minutes "
-        "exclude other cache actions and charge matching writers once. Missing snapshots "
+        "compare compile time plus the selected cache's actions and charge each matching "
+        "writer's full runtime once. Missing snapshots "
         "count toward runner time but invalidate affected estimates. Null means unavailable."))
     reader.add_argument("records", type=Path, nargs="*", help="downloaded rust-cache.json files")
     reader.add_argument("--jobs", type=Path, nargs="+", required=True,
