@@ -14,6 +14,7 @@ import subprocess
 
 
 REGISTRY = "cargo-registry-v1-Linux"
+COMPILER = "dekopon-v1"
 RUNNERS = {
     "X64": ("ubuntu-24.04", "x86_64-unknown-linux-gnu"),
     "ARM64": ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu"),
@@ -32,7 +33,7 @@ JOBS = {
 COMPILE = {
     "quality_checks": ("Lint all targets", "Check release CLIs", "Check Rust provider examples",
                        "Check guest host-interface bindings for Wasm",
-                       "Check dekopon-telemetry without the exporter feature"),
+                       "Check dekopon-telemetry without the exporter feature", "Build documentation"),
     "stable": ("Warm stable lint objects", "Warm release CLI objects"),
     "test-dependencies": ("Warm stable test objects",),
     "release-dependencies": ("Warm release CLI dependencies",),
@@ -120,7 +121,7 @@ def archive(env, job, target):
         kib = env.get("REGISTRY_KIB", "")
         size = int(kib) * 1024 if re.fullmatch("[0-9]{1,12}", kib) else None
         save = result(env.get("SAVE_RESULT"))
-        if env.get("REGISTRY_ALLOWED") == "false" and save == "skipped":
+        if outcome in {"cold", "partial"} and env.get("REGISTRY_ALLOWED") == "false" and save == "skipped":
             save = "skipped-oversize"
         return {"registry": dict(namespace=REGISTRY, outcome=outcome,
                                  primary_key=registry_key(env.get("PRIMARY_KEY")),
@@ -163,11 +164,11 @@ def snapshot(env, stats):
         raise ValueError("unexpected workflow")
     caches = archive(env, job, target)
     if job in SCCACHE_JOBS:
-        if env["SCCACHE_GHA_VERSION"] != "dekopon-v1":
+        if env["SCCACHE_GHA_VERSION"] != COMPILER:
             raise ValueError("unexpected compiler cache namespace")
         caches["sccache"] = dict(namespace=env["SCCACHE_GHA_VERSION"], **compiler_cache(stats))
     for cache in caches.values():
-        cache.update(restore_s=None, save_s=None, post_s=None, restore_bytes=None, save_bytes=None)
+        cache.update(restore_s=None, save_s=None, post_s=None, action_s=None, restore_bytes=None, save_bytes=None)
     return dict(version=1, workflow=workflow, event=event_class(env), commit=env["GITHUB_SHA"], head=head,
                 run=int(env["GITHUB_RUN_ID"]), attempt=int(env["GITHUB_RUN_ATTEMPT"]), job=job,
                 runner=runner, arch=arch, target=target, work_result=result(env["WORK_RESULT"]),
@@ -210,7 +211,23 @@ def total(values):
     return sum(values) if values and None not in values else None
 
 
-def complete(data, jobs):
+def registry_bytes(entries, key, step, *, saving=False):
+    if not key or not step or step.get("conclusion") != "success" or elapsed(step) is None:
+        return None
+    matches = [item for item in entries if item.get("key") == key]
+    if len(matches) != 1 or matches[0].get("ref") != "refs/heads/main" or not matches[0].get("created_at"):
+        return None
+    created = datetime.fromisoformat(matches[0]["created_at"])
+    start = datetime.fromisoformat(step["started_at"])
+    if saving:
+        if not start <= created <= datetime.fromisoformat(step["completed_at"]):
+            return None
+    elif created > start:
+        return None
+    return number(matches[0].get("size_in_bytes"))
+
+
+def complete(data, jobs, entries=()):
     if data["version"] != 1:
         raise ValueError("unknown cache evidence version")
     name, restore = JOBS[data["job"]]
@@ -232,12 +249,23 @@ def complete(data, jobs):
     for kind, cache in data["caches"].items():
         step = "Configure compiler cache" if kind == "sccache" else restore
         cache["post_s"] = elapsed(steps.get("Post " + step))
+        actions = ["Post " + step]
         if kind != "sccache":
             cache["restore_s"] = elapsed(steps.get(step))
             if step in steps and steps[step].get("conclusion") != "success":
                 cache["outcome"] = result(steps[step].get("conclusion"))
         if kind == "registry":
-            cache["save_s"] = elapsed(steps.get("Save Cargo registry"))
+            actions.append("Save Cargo registry")
+            save = steps.get("Save Cargo registry")
+            cache["save_s"] = elapsed(save)
+            if cache["outcome"] in {"partial", "exact"}:
+                cache["restore_bytes"] = registry_bytes(entries, cache["matched_key"], steps.get(step))
+            if cache["save"] == "success":
+                cache["save_bytes"] = registry_bytes(entries, cache["primary_key"], save, saving=True)
+        times = [elapsed(steps.get(step))]
+        times.extend(elapsed(steps[name]) for name in actions
+                     if name in steps and steps[name].get("conclusion") != "skipped")
+        cache["action_s"] = total(times)
 
 
 def distribution(values):
@@ -259,7 +287,7 @@ def cohorts(records):
         group = dict(zip((*IDENTITY, "kind", "namespace", "outcome", "work_result", "conclusion"), key))
         for metric in ("run_s", "queue_s", "compile_s", "gateway_s", "doctest_s", "provider_checks_s"):
             group[metric] = distribution(row[metric] for row in rows)
-        for metric in ("restore_s", "save_s", "post_s", "hit_rate"):
+        for metric in ("restore_s", "save_s", "post_s", "restore_bytes", "save_bytes", "hit_rate"):
             group[metric] = distribution(row["caches"][group["kind"]].get(metric) for row in rows)
         yield dict(group, n=len(rows))
 
@@ -268,7 +296,10 @@ def controls(row, focus):
     key = [row[k] for k in (*IDENTITY, "commit")]
     for kind, cache in sorted(row["caches"].items()):
         outcome = cache["outcome"]
-        if outcome not in {"exact", "partial", "cold"}:
+        if kind == "dependencies":
+            if outcome != "exact" and not (kind == focus and outcome == "non-exact/unknown"):
+                return None
+        elif outcome not in {"exact", "partial", "cold"}:
             return None
         key.extend((kind, cache["namespace"]))
         if kind == "sccache":
@@ -279,6 +310,11 @@ def controls(row, focus):
             key.extend((cache["requests"], cache["non_cacheable"], cache["hits"] + cache["misses"]))
             if kind != focus:
                 key.append(cache["hits"])
+                # Concurrent compiler reads overlap, so their sum cannot be subtracted from wall time.
+                if cache["hits"]:
+                    if cache["read_hit_sum_s"] is None:
+                        return None
+                    key.append(round(cache["read_hit_sum_s"]))
         if kind == "registry":
             if not cache["primary_key"] or (outcome == "partial" and not cache["matched_key"]):
                 return None
@@ -292,6 +328,7 @@ def controls(row, focus):
 
 WRITERS = {"registry": {"registry"}, "sccache": {"stable", "test-dependencies"},
            "dependencies": {"test-dependencies", "release-dependencies"}}
+CONSUMERS = {"quality_checks", "test_build", "linux-artifacts", "optimized-artifacts"}
 
 
 def minutes(rows, metric="run_s", kind=None):
@@ -315,11 +352,13 @@ def prior_writer(kind, row, writer):
                 saved["primary_key"] == (cache["matched_key"] or cache["primary_key"]))
     if kind == "sccache":
         return bool(saved["writes"])
-    return saved["post_s"] is not None and saved["outcome"] != "exact"
+    return saved["post_s"] is not None and saved["outcome"] == "non-exact/unknown"
 
 
 def estimate(kind, consumers, writers, reads_after_warming):
-    cold, warm = [], []
+    baseline = "non-exact/unknown" if kind == "dependencies" else "cold"
+    before, warm = [], []
+    unrelated_s = 0
     balance = defaultdict(int)
     if not reads_after_warming or not all(map(successful, consumers + writers)):
         return None
@@ -327,24 +366,28 @@ def estimate(kind, consumers, writers, reads_after_warming):
         key = controls(row, kind)
         if key is None:
             return None
-        cache = row["caches"][kind]
-        if cache["outcome"] == "cold":
-            balance[key] += 1
-            cold.append(row)
-            continue
-        balance[key] -= 1
-        warm.append(row)
+        is_baseline = row["caches"][kind]["outcome"] == baseline
+        sign = 1 if is_baseline else -1
+        balance[key] += sign
+        (before if is_baseline else warm).append(row)
+        for name, cache in row["caches"].items():
+            if name == kind:
+                continue
+            if cache["action_s"] is None or cache["action_s"] > row["run_s"]:
+                return None
+            unrelated_s += sign * cache["action_s"]
     if any(balance.values()) or len(warm) != reads_after_warming:
         return None
 
     def delta(metric, cache=None):
-        before, after = minutes(cold, metric, cache), minutes(warm, metric, cache)
-        return before - after if None not in (before, after) else None
+        left, right = minutes(before, metric, cache), minutes(warm, metric, cache)
+        return left - right if None not in (left, right) else None
 
-    # Runnable time already includes restores, saves, post steps and inline compiler transfers.
-    return dict(pairs=len(cold), cold_minutes=minutes(cold), warm_minutes=minutes(warm),
+    # The selected cache's transfers and the writer's post steps are already in runnable time.
+    return dict(pairs=len(before), baseline=baseline, baseline_minutes=minutes(before), warm_minutes=minutes(warm),
                 compile_minutes_saved=delta("compile_s"), restore_minutes_saved=delta("restore_s", kind),
-                net_runner_minutes=delta("run_s") - minutes(writers))
+                other_action_minutes_saved=unrelated_s / 60,
+                net_runner_minutes=delta("run_s") - unrelated_s / 60 - minutes(writers))
 
 
 def comparisons(records):
@@ -353,9 +396,9 @@ def comparisons(records):
         for kind, cache in row["caches"].items():
             key = (kind, cache["namespace"], row["runner"], row["arch"], row["target"])
             consumers, writers = windows[key]
-            if row["event"] == "main" and row["job"] in WRITERS[kind]:
+            if row["event"] in {"main", None} and row["job"] in WRITERS[kind]:
                 writers.append(row)
-            elif row["event"] in {"pull_request", "merge_group", "tag"}:
+            elif row["job"] in CONSUMERS and row["event"] in {"pull_request", "merge_group", "tag", None}:
                 consumers.append(row)
     for key, (consumers, writers) in windows.items():
         if consumers:
@@ -366,16 +409,40 @@ def comparisons(records):
                        **(amounts or {"net_runner_minutes": None}))
 
 
-def report(records, jobs):
+def missing_snapshots(jobs, seen):
+    names = {display.format(target): (job, arch)
+             for job, (display, _) in JOBS.items()
+             for arch, (_, target) in RUNNERS.items() if arch == "X64" or "{}" in display}
+    for job in jobs:
+        if job["name"] not in names or job.get("conclusion") == "skipped":
+            continue
+        name, arch = names[job["name"]]
+        runner, target = RUNNERS[arch]
+        key = (job["run_id"], job["run_attempt"], name, target)
+        if key in seen:
+            continue
+        seen.add(key)
+        caches = archive({}, name, target)
+        if name in SCCACHE_JOBS:
+            caches["sccache"] = dict(namespace=COMPILER, outcome=None)
+        yield dict(run=job["run_id"], attempt=job["run_attempt"], job=name,
+                   runner=runner, arch=arch, target=target, event=None, work_result=None,
+                   conclusion=result(job.get("conclusion")), run_s=elapsed(job),
+                   queue_s=elapsed(job, "created_at", "started_at"), caches=caches)
+
+
+def report(records, jobs, entries=()):
     seen = set()
     for row in records:
         key = tuple(row[k] for k in ("run", "attempt", "job", "target"))
         if key in seen:
             raise ValueError("duplicate job attempt")
         seen.add(key)
-        complete(row, jobs)
-    return dict(version=1, attempts=records, cohorts=list(cohorts(records)),
-                runner_minutes=minutes(records), comparisons=list(comparisons(records)))
+        complete(row, jobs, entries)
+    missing = list(missing_snapshots(jobs, seen))
+    window = [*records, *missing]
+    return dict(version=1, attempts=records, missing_snapshots=missing, cohorts=list(cohorts(records)),
+                runner_minutes=minutes(window), comparisons=list(comparisons(window)))
 
 
 def main():
@@ -384,18 +451,23 @@ def main():
     commands.add_parser("record", help="write one runner snapshot and step summary")
     reader = commands.add_parser("report", description=(
         "Supply one complete workload window, including its main warmers. Use equal numbers "
-        "of cold and warm consumers per commit, job, event and configuration. Net minutes "
-        "compare elapsed runner time, charging matching writers once. Null means unavailable."))
-    reader.add_argument("records", type=Path, nargs="+", help="downloaded rust-cache.json files")
+        "of baseline and warm consumers per commit, job, event and configuration. Compare "
+        "exact dependency restores to non-exact/unknown, other hits to cold. Net minutes "
+        "exclude other cache actions and charge matching writers once. Missing snapshots "
+        "count toward runner time but invalidate affected estimates. Null means unavailable."))
+    reader.add_argument("records", type=Path, nargs="*", help="downloaded rust-cache.json files")
     reader.add_argument("--jobs", type=Path, nargs="+", required=True,
                         help="Actions runs/{run_id}/attempts/{attempt}/jobs JSON pages")
+    reader.add_argument("--caches", type=Path, nargs="+", default=[],
+                        help="optional Actions caches JSON pages for stored registry archive sizes")
     args = parser.parse_args()
     if args.command == "record":
         record(os.environ)
     else:
         records = [json.loads(path.read_text()) for path in args.records]
         jobs = [job for path in args.jobs for job in json.loads(path.read_text())["jobs"]]
-        print(json.dumps(report(records, jobs), allow_nan=False, indent=2))
+        entries = [item for path in args.caches for item in json.loads(path.read_text())["actions_caches"]]
+        print(json.dumps(report(records, jobs, entries), allow_nan=False, indent=2))
 
 
 if __name__ == "__main__":
