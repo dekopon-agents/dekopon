@@ -10,6 +10,10 @@ use tracing::instrument::WithSubscriber as _;
 
 const TOOL: &str = include_str!("../fixtures/openrouter-tool.sse");
 const ANSWER: &str = include_str!("../fixtures/openrouter-answer.sse");
+const BEDROCK_SERVER_ERROR: &str = concat!(
+    "data: {\"error\":{\"message\":\"Upstream error from Amazon Bedrock: ",
+    "The server had an error while processing your request. Sorry about that!\"}}\n\n",
+);
 
 fn control() -> TurnControl {
     TurnControl::new(tokio::sync::watch::channel(false).1, Duration::from_secs(3)).unwrap()
@@ -837,6 +841,56 @@ async fn http_200_errors_keep_numeric_codes_and_exclude_credentials_from_diagnos
         assert!(!format!("{error} {error:?} {}", trace.text()).contains("synthetic-key"));
         requests_have_only_the_authored_headers(&server);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bedrock_server_error_in_http_200_retries_the_model_call() {
+    let server = MockServer::start(vec![
+        MockResponse::sse(BEDROCK_SERVER_ERROR),
+        MockResponse::sse(ANSWER),
+    ]);
+    let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
+    let mut call = crate::mock::ModelCall::default();
+
+    call.run(&client, &control(), &[2]).await.unwrap();
+
+    assert_eq!(call.text, ["done"]);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(request_json(&requests[0]), request_json(&requests[1]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_in_band_server_error_does_not_retry_even_with_a_numeric_code() {
+    let server = MockServer::start(vec![MockResponse::sse(
+        "data: {\"error\":{\"code\":500,\"message\":\"Different upstream error\"}}\n\n",
+    )]);
+    let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
+    let mut call = crate::mock::ModelCall::default();
+
+    let error = call.run(&client, &control(), &[]).await.unwrap_err();
+
+    assert!(matches!(error, InferenceError::Provider(context) if context.status == Some(200)));
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bedrock_server_error_after_answer_text_does_not_retry() {
+    let stream = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\n{BEDROCK_SERVER_ERROR}"
+    );
+    let server = MockServer::start(vec![MockResponse::sse(&stream)]);
+    let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
+    let mut call = crate::mock::ModelCall::default();
+
+    let error = call.run(&client, &control(), &[]).await.unwrap_err();
+
+    assert!(
+        matches!(error, InferenceError::Provider(context) if context.status == Some(200)
+        && context.diagnostic.starts_with("Upstream error from Amazon Bedrock:"))
+    );
+    assert_eq!(call.text, ["partial"]);
+    assert_eq!(server.connections(), 1);
 }
 
 #[tokio::test]
