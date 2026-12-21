@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 LEVELS = ("patch", "minor", "major")
@@ -82,29 +83,82 @@ def lint_levels(listing: str) -> dict[str, str]:
     return levels
 
 
-def rust_reasons(log: str, status: int, levels: dict[str, str], pre_1_0: bool):
+def rust_completion(log: str, status: int | None, findings: int) -> str | None:
+    # 0.52.0 pairs Built with one phase and Finished with the whole crate comparison.
+    if status is None:
+        return "cargo-semver-checks exit status missing"
+    progress = []
+    finished = failures = 0
+    for line in log.splitlines():
+        line = line.strip()
+        if match := re.fullmatch(r"(Building|Parsing) (\S+) v\S+ \((\w+)\)", line):
+            progress.append(match.groups())
+        elif match := re.fullmatch(r"(Built|Parsed) \[[^\]]+\] \((\w+)\)", line):
+            progress.append(match.groups())
+        elif match := re.match(r"Checking (\S+) v", line):
+            progress.append(("Checking", match.group(1)))
+        elif re.match(r"Checked \[[^\]]+\] \d+ checks: \d+ pass", line):
+            progress.append(("Checked",))
+            if match := re.search(r"(\d+) fail\b", line):
+                failures += int(match.group(1))
+        elif line.startswith(("Summary no semver update required", "Summary semver requires ")):
+            progress.append(("Summary",))
+        elif match := re.fullmatch(r"Finished \[[^\]]+\] (\S+)", line):
+            crate = match.group(1)
+            if progress != [
+                ("Building", crate, "current"), ("Built", "current"),
+                ("Parsing", crate, "current"), ("Parsed", "current"),
+                ("Building", crate, "baseline"), ("Built", "baseline"),
+                ("Parsing", crate, "baseline"), ("Parsed", "baseline"),
+                ("Checking", crate), ("Checked",), ("Summary",),
+            ]:
+                return f"ambiguous cargo-semver-checks progress for {crate}"
+            progress.clear()
+            finished += 1
+        elif re.match(r"(Building|Built|Parsing|Parsed|Checking|Checked|Summary|Finished)\b", line):
+            return f"unrecognized cargo-semver-checks progress: {line[:100]}"
+    if progress:
+        pending = " ".join(progress[0][1:]) or progress[0][0]
+        return f"cargo-semver-checks exited {status} before finishing {pending}"
+    if "error: failed to retrieve local crate data from git revision" in log:
+        missing = re.search(r"package `([\w-]+)` not found in ", log)
+        cause = f"{missing.group(1)} absent from baseline" if missing else "baseline lookup failed"
+        return f"cargo-semver-checks exited {status} after {finished} crate comparisons: {cause}"
+    if status != 0 and not findings:
+        return f"cargo-semver-checks exited {status} without reporting a failed lint"
+    if not finished:
+        return "cargo-semver-checks checked no crate"
+    if status != (100 if findings else 0):
+        return f"cargo-semver-checks unexpectedly exited {status} after {finished} crate comparisons"
+    if failures != findings:
+        return f"cargo-semver-checks exited {status} with {failures} failed checks and {findings} reported lints"
+    return None
+
+
+def rust_reasons(log: str, status: int | None, levels: dict[str, str], pre_1_0: bool):
     """Failed lints from cargo-semver-checks' stdout and stderr, in either order."""
     reasons = []
     unknown: set[str] = set()
     lint = None
     failed_in = False
-    summaries = 0
-    started, finished = set(), set()
+    findings = 0
+    reported = False
     for line in log.splitlines():
         stripped = line.strip()
-        if match := re.fullmatch(r"Building (\S+) v\S+ \((?:current|baseline)\)", stripped):
-            started.add(match.group(1))
-        elif match := re.fullmatch(r"Finished \[[^\]]*\] (\S+)", stripped):
-            finished.add(match.group(1))
         if match := re.fullmatch(r"--- failure ([\w-]+): (.*) ---", stripped):
             lint = (match.group(1), match.group(2))
+            if lint[0] not in levels:
+                unknown.add(lint[0])
+            reported = False
             failed_in = False
         elif stripped == "Failed in:":
             failed_in = True
         elif failed_in and re.match(r"  \S", line) and lint:
+            if not reported:
+                findings += 1
+                reported = True
             level = levels.get(lint[0])
             if level is None:
-                unknown.add(lint[0])
                 continue
             if pre_1_0:
                 level = "minor" if level == "major" else "patch"
@@ -114,17 +168,10 @@ def rust_reasons(log: str, status: int, levels: dict[str, str], pre_1_0: bool):
             reasons.append(reason("rust", level, f"{crate}{lint[0]} ({lint[1]}): {where}"))
         elif not line.startswith(" "):
             failed_in = False
-        if stripped.startswith("Summary "):
-            summaries += 1
-    error = None
+    error = rust_completion(log, status, findings)
     if unknown:
-        error = "no level listed for lint " + ", ".join(sorted(unknown))
-    elif started - finished:
-        error = f"cargo-semver-checks exited {status} before finishing " + ", ".join(sorted(started - finished))
-    elif status != 0 and not reasons:
-        error = f"cargo-semver-checks exited {status} without reporting a failed lint"
-    elif summaries == 0 and not reasons:
-        error = "cargo-semver-checks checked no crate"
+        issue = "no level listed for lint " + ", ".join(sorted(unknown))
+        error = f"{issue}; {error}" if error else issue
     return reasons, error
 
 
@@ -682,6 +729,8 @@ def floor_of(reasons: list[dict[str, str]]) -> str:
 
 
 def summary_line(report: dict) -> str:
+    if report["floor"] is None:
+        return "Semver floor unavailable — " + "; ".join(report["errors"])
     line = f"Semver floor since {report['base']}: **{report['floor']}**"
     forcing = [r for r in report["reasons"] if r["level"] != "patch"]
     if forcing:
@@ -704,21 +753,42 @@ def summary_line(report: dict) -> str:
     return line
 
 
-def build_report(repo: Path, base: str, head: str, rust) -> dict:
-    reasons, errors = [], []
-    detectors = [rust, store_reasons, wit_reasons, config_reasons, chart_reasons]
-    for detector in detectors:
-        found, error = detector(repo, base, head)
-        reasons += found
-        if error:
-            errors.append(error)
+def build_report(repo: Path, base: str, head: str, rust, base_sha: str | None = None) -> dict:
+    head = git(repo, "rev-parse", head).strip()
+    if base and base_sha is None:
+        try:
+            base_sha = git(repo, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        except subprocess.CalledProcessError:
+            base_sha = ""
+    rust_complete = False
+    if base and base_sha:
+        reasons, rust_error = rust(repo, base_sha, head)
+        rust_complete = rust_error is None
+        errors = [rust_error] if rust_error else []
+        for detector in (store_reasons, wit_reasons, config_reasons, chart_reasons):
+            found, error = detector(repo, base_sha, head)
+            reasons += found
+            if error:
+                errors.append(error)
+    else:
+        reasons, errors = [], ["no v* release tag resolved"]
     return {
         "base": base,
-        "head": git(repo, "rev-parse", head).strip(),
-        "floor": floor_of(reasons),
+        "base_sha": base_sha,
+        "head": head,
+        "floor": floor_of(reasons) if base and base_sha else None,
         "reasons": reasons,
         "errors": errors,
+        "rust_complete": rust_complete,
     }
+
+
+def milliseconds() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def read_output(path: Path) -> str:
+    return path.read_text(errors="replace") if path.exists() else ""
 
 
 def main() -> int:
@@ -727,9 +797,14 @@ def main() -> int:
     commands.add_parser("newest-tag")
     report = commands.add_parser("report")
     report.add_argument("--base", required=True)
+    report.add_argument("--base-sha")
     report.add_argument("--head", default="HEAD")
+    report.add_argument("--checker-version")
+    report.add_argument("--registry-mode")
+    report.add_argument("--timings", type=Path)
     report.add_argument("--rust-log", required=True, type=Path)
-    report.add_argument("--rust-status", required=True, type=int)
+    report.add_argument("--rust-status", required=True)
+    report.add_argument("--lint-status", default="0")
     report.add_argument("--rust-lints", required=True, type=Path)
     report.add_argument("--json", required=True, type=Path)
     report.add_argument("--summary", type=Path)
@@ -743,16 +818,44 @@ def main() -> int:
         print(tag)
         return 0
 
-    pre_1_0 = args.base.startswith("v0.")
-    levels = lint_levels(args.rust_lints.read_text())
-    log = args.rust_log.read_text(errors="replace")
+    starts = {}
+    if args.timings:
+        for line in read_output(args.timings).splitlines():
+            phase, start = line.split()
+            starts[phase] = int(start)
+    last_phase = next(reversed(starts), "setup")
+    starts["report"] = milliseconds()
+    status = int(args.rust_status) if args.rust_status else None
 
     def rust(_repo, _base, _head):
-        return rust_reasons(log, args.rust_status, levels, pre_1_0)
+        levels = lint_levels(read_output(args.rust_lints))
+        log = read_output(args.rust_log)
+        if status is None and not log:
+            return [], f"cargo-semver-checks did not run (failed during {last_phase})"
+        reasons, error = rust_reasons(log, status, levels, args.base.startswith("v0."))
+        if args.lint_status != "0" or not levels:
+            cause = f"exited {args.lint_status}" if args.lint_status != "0" else "listed no lints"
+            error = f"cargo-semver-checks --list {cause}" + (f"; {error}" if error else "")
+        return reasons, error
 
-    result = build_report(repo, args.base, args.head, rust)
-    args.json.write_text(json.dumps(result, indent=2) + "\n")
+    result = build_report(repo, args.base, args.head or "HEAD", rust, args.base_sha)
+    result["checker_version"] = args.checker_version
+    result["registry_mode"] = args.registry_mode
+    result["rust_status"] = status
     line = summary_line(result)
+    line += f"\n\nBase `{result['base_sha'] or 'unavailable'}` → checkout `{result['head']}`"
+    line += f" · cargo-semver-checks {args.checker_version or 'unknown'} " + (
+        "complete" if result["rust_complete"] else "incomplete"
+    )
+    end = milliseconds()
+    ends = list(starts.values())[1:] + [end]
+    times = {phase: stop - starts[phase] for phase, stop in zip(starts, ends)}
+    times["total"] = end - next(iter(starts.values()))
+    result["timings_ms"] = times
+    line += f"\n\nRegistry {args.registry_mode or 'unknown'} · " + " · ".join(
+        f"{phase} {ms / 1000:.3f}s" for phase, ms in times.items()
+    )
+    args.json.write_text(json.dumps(result, indent=2) + "\n")
     print(line)
     if args.summary:
         with args.summary.open("a") as summary:
