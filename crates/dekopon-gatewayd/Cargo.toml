@@ -66,7 +66,7 @@ tracing-subscriber.workspace = true
 vt100 = "0.18.1"
 
 [dev-dependencies]
-wat = "=1.262.0"
+wat = "=1.264.0"
 aws-smithy-eventstream = "0.61.6"
 aws-smithy-types = "1.10.0"
 dekopon-model = { workspace = true, features = ["test-support"] }
