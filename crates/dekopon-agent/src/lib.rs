@@ -74,6 +74,35 @@ pub struct ShellRuntime<I> {
     pub threads: ShellThreads,
 }
 
+impl<I: CapabilityInvoker> ShellRuntime<I> {
+    pub fn run_for_model(
+        &self,
+        script: &str,
+        strategy: Arc<dekopon_core::tool_output::Strategy>,
+    ) -> ScriptOutcome {
+        self.execute(script, Some(strategy))
+    }
+
+    fn execute(
+        &self,
+        script: &str,
+        strategy: Option<Arc<dekopon_core::tool_output::Strategy>>,
+    ) -> ScriptOutcome {
+        let mut tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
+            .with_cancel(self.invoker.cancel_signals());
+        self.invoker.script_started(&mut tree);
+        let mut shell = Interpreter::new(self.limits, self.threads.clone());
+        if let Some(strategy) = strategy {
+            shell = shell.with_tool_output(strategy);
+        }
+        let outcome = shell.run_with_tree(script, &self.invoker, &tree);
+        // Call script_finished before returning the outcome, or the next turn's progress event
+        // reports out of order.
+        self.invoker.script_finished();
+        outcome
+    }
+}
+
 impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
         let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
@@ -93,18 +122,7 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
                 whole: None,
             };
         }
-        let mut tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
-            .with_cancel(self.invoker.cancel_signals());
-        self.invoker.script_started(&mut tree);
-        let outcome = Interpreter::new(self.limits, self.threads.clone()).run_with_tree(
-            script,
-            &self.invoker,
-            &tree,
-        );
-        // Call script_finished before returning the outcome, or the next turn's progress event
-        // reports out of order.
-        self.invoker.script_finished();
-        outcome
+        self.execute(script, None)
     }
 
     fn capability_calls_used(&self) -> u32 {

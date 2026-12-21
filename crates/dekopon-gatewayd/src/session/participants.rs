@@ -62,6 +62,7 @@ impl Table {
 }
 
 pub(super) struct Runtime<'a, I> {
+    pub tool_output: Arc<dekopon_core::tool_output::Strategy>,
     pub tracking: &'a Tracking,
     pub asker: ShellRuntime<I>,
     pub table: Option<Arc<Mutex<Table>>>,
@@ -72,7 +73,9 @@ pub(super) struct Runtime<'a, I> {
 impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
     fn run_as(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
-            return self.asker.run_script(script, None);
+            return self
+                .asker
+                .run_for_model(script, Arc::clone(&self.tool_output));
         };
         let Some(table) = self.table.as_ref() else {
             tracing::info!(
@@ -80,12 +83,14 @@ impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
                 reason = "unmapped-route",
                 "Ignoring participant selection on an unmapped route"
             );
-            return self.asker.run_script(script, None);
+            return self
+                .asker
+                .run_for_model(script, Arc::clone(&self.tool_output));
         };
         let selected = table.lock().select(name);
         match selected {
-            Some((Handle::ASKER, _)) => self.asker.run_script(script, None),
-            Some((_, leg)) => ShellRuntime { invoker: leg, limits: self.asker.limits, calls: self.asker.calls.clone(), threads: self.asker.threads.clone() }.run_script(script, None),
+            Some((Handle::ASKER, _)) => self.asker.run_for_model(script, Arc::clone(&self.tool_output)),
+            Some((_, leg)) => ShellRuntime { invoker: leg, limits: self.asker.limits, calls: self.asker.calls.clone(), threads: self.asker.threads.clone() }.run_for_model(script, Arc::clone(&self.tool_output)),
             None => dekopon_shell::ScriptOutcome {
                 output: "Unknown participant handle: use a handle in this turn's authenticated attribution lines.".to_owned(),
                 exit_code: dekopon_process::ExitCode::from(2),
@@ -108,6 +113,14 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
         let outcome = self.run_as(script, participant);
         self.tracking.set(Stage::Processing);
         outcome
+    }
+
+    fn tool_output(&self) -> Arc<dekopon_core::tool_output::Strategy> {
+        Arc::clone(&self.tool_output)
+    }
+
+    fn asset_cat_available(&self) -> bool {
+        self.spool.is_granted("asset.cat") && self.spool.has_command_word("asset")
     }
 
     fn keep_output(

@@ -245,7 +245,11 @@ struct Native {
 }
 
 impl Native {
-    fn trim_results(&mut self, mut excess: u64) -> Result<(), JournalError> {
+    fn trim_results(
+        &mut self,
+        mut excess: u64,
+        strategy: &dekopon_core::tool_output::Strategy,
+    ) -> Result<(), JournalError> {
         for message in self.messages.iter_mut().rev() {
             if excess == 0 {
                 break;
@@ -264,29 +268,18 @@ impl Native {
             else {
                 continue;
             };
-            let room = len.saturating_sub(excess);
-            let (replacement, saved) = if let Some(suffix) = self.receipts.get(&offset) {
-                let total = whole(file, offset, len)?.len();
-                let note = |kept| format!("\n[trimmed in history: {kept} of {total} bytes kept]");
-                let room = room.saturating_sub(note(total).len() as u64);
-                let Text::File { len: kept, .. } = text.prefix(room)? else {
-                    continue;
-                };
-                let mut preview = whole(file, offset, kept)?;
-                let note = note(preview.len());
-                let saved = len.saturating_sub(kept + note.len() as u64);
-                if saved == 0 {
-                    continue;
-                }
-                preview.push_str(&note);
-                preview.push_str(suffix);
-                (Text::Owned(preview), saved)
-            } else {
-                let prefix @ Text::File { len: kept, .. } = text.prefix(room)? else {
-                    continue;
-                };
-                (prefix, len - kept)
-            };
+            let suffix = self.receipts.get(&offset).map_or("", String::as_str);
+            let cost = len.saturating_add(suffix.len() as u64);
+            let room = cost.saturating_sub(excess);
+            let mut original = whole(file, offset, len)?;
+            original.push_str(suffix);
+            let shown = dekopon_shell::context_slice(
+                strategy,
+                &original,
+                usize::try_from(room).unwrap_or(usize::MAX),
+            );
+            let saved = cost.saturating_sub(shown.len() as u64);
+            let replacement = Text::Owned(shown);
             *text = replacement;
             self.bytes -= saved;
             excess = excess.saturating_sub(saved);
@@ -608,7 +601,15 @@ fn content_visible(rung: Option<Rung>) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalError> {
+    project_with_strategy(input, &Default::default())
+}
+
+pub(crate) fn project_with_strategy(
+    input: &ProjectionInput<'_>,
+    strategy: &dekopon_core::tool_output::Strategy,
+) -> Result<Projected, JournalError> {
     let records = input.records;
     let hot_from = input.hot_from();
     let prior = match input.prior.first() {
@@ -709,7 +710,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
                 break;
             }
             if i + 1 == records.len() {
-                natives[i].trim_results(bytes - budget)?;
+                natives[i].trim_results(bytes - budget, strategy)?;
                 if projected_cost(&records[i], rungs[i], &natives[i], &rows[i]) <= budget {
                     break;
                 }
