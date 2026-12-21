@@ -862,9 +862,13 @@ async fn bedrock_server_error_in_http_200_retries_the_model_call() {
 
 #[tokio::test(start_paused = true)]
 async fn another_in_band_server_error_does_not_retry_even_with_a_numeric_code() {
-    let server = MockServer::start(vec![MockResponse::sse(
-        "data: {\"error\":{\"code\":500,\"message\":\"Different upstream error\"}}\n\n",
-    )]);
+    let server = MockServer::start(vec![
+        MockResponse::sse(concat!(
+            "data: {\"error\":{\"code\":500,\"message\":\"Upstream error from Amazon Bedrock: ",
+            "Input is too long for requested model.\"}}\n\n",
+        )),
+        MockResponse::sse(ANSWER),
+    ]);
     let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
     let mut call = crate::mock::ModelCall::default();
 
@@ -879,7 +883,7 @@ async fn bedrock_server_error_after_answer_text_does_not_retry() {
     let stream = format!(
         "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\n{BEDROCK_SERVER_ERROR}"
     );
-    let server = MockServer::start(vec![MockResponse::sse(&stream)]);
+    let server = MockServer::start(vec![MockResponse::sse(&stream), MockResponse::sse(ANSWER)]);
     let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
     let mut call = crate::mock::ModelCall::default();
 
