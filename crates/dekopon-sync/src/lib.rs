@@ -18,7 +18,8 @@ pub use record::{Kind, report};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{name} ({kind:?}) refused after {waited:?} at depth {depth}, capacity {capacity}")]
-pub struct Refused {
+pub struct Refused<K = ()> {
+    pub key: K,
     pub name: &'static str,
     pub kind: Kind,
     pub capacity: usize,

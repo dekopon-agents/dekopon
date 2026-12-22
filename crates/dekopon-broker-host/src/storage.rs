@@ -232,6 +232,10 @@ impl StorageState {
         } = self
         {
             let Some(session) = session.take() else {
+                // A cancelled call leaves the worker owning the session, whose drop discards the queue.
+                if !commit {
+                    return Ok(None);
+                }
                 return Err(StorageHostError::corrupt("finalized-transaction"));
             };
             let publish = commit && violation.is_none();
@@ -329,8 +333,6 @@ impl StorageState {
         }
     }
 
-    // The session leaves its slot for the blocking work and returns to it after; a worker panic
-    // leaves the slot empty, so `finish` fails the invocation instead of publishing.
     async fn workspace<T: Send + 'static>(
         &mut self,
         work: impl FnOnce(&mut WorkspaceSession) -> Result<T, QueueError> + Send + 'static,
@@ -1305,6 +1307,13 @@ mod workspace_tests {
         assert_eq!(fixture.read("f").await.as_deref(), Some(&b"old"[..]));
         let evidence = succeeded.storage.finish(true).await.expect("finish");
         assert_eq!(evidence.map(|evidence| evidence.syncs), Some(0));
+        assert!(matches!(
+            succeeded.storage.finish(true).await,
+            Err(dekopon_storage_host::StorageHostError::Corrupt {
+                scope: "finalized-transaction",
+                ..
+            })
+        ));
         assert_eq!(fixture.read("f").await.as_deref(), Some(&b"new"[..]));
     }
 

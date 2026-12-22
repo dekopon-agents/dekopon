@@ -948,14 +948,9 @@ impl PoolState {
     fn lock_paths(&self, paths: &[&WsPath]) -> Result<KeyedLockGuard<'_, WsPath>, WorkspaceError> {
         self.locks
             .lock(paths.iter().flat_map(|path| path.with_ancestors()), None)
-            .map_err(|Refused { .. }| {
-                let path = paths
-                    .first()
-                    .map_or_else(|| "/".to_owned(), ToString::to_string);
-                WorkspaceError {
-                    path,
-                    failure: Failure::Io,
-                }
+            .map_err(|Refused { key, .. }| {
+                let path = paths.iter().copied().find(|path| path.starts_with(&key));
+                WorkspaceError::new(path.unwrap_or(&key), Failure::Io)
             })
     }
 
@@ -2097,8 +2092,8 @@ mod tests {
         put(&other, "dir/a", b"other");
         put(&pool, "file", b"original");
         assert_eq!(
-            pool.rename("file", "dir/b").unwrap_err().failure,
-            Failure::Io
+            pool.rename("file", "dir/b").unwrap_err(),
+            WorkspaceError::at("/dir/b", Failure::Io)
         );
         assert_eq!(
             pool.open("file").unwrap().read_at(0, 8).unwrap(),
@@ -2135,10 +2130,7 @@ mod tests {
         let _held = pool.lock_paths(&[&WsPath::parse("z").unwrap()]).unwrap();
         assert!(matches!(
             call.finish(true),
-            Err(StorageHostError::QueueRefused(WorkspaceError {
-                failure: Failure::Io,
-                ..
-            }))
+            Err(StorageHostError::QueueRefused(error)) if error == WorkspaceError::at("/z", Failure::Io)
         ));
         assert_eq!(pool.stat("a").unwrap(), None);
         assert_eq!(pool.stat("z").unwrap(), None);
@@ -2395,10 +2387,12 @@ mod tests {
             panic!("missing interruption");
         }
         let root = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "workspace::tests::a_process_exit_between_steps_leaves_whole_trees_and_boot_discards_staging"])
-            .env(ROOT, root.path()).status().unwrap();
-        assert_eq!(status.code(), Some(86));
+            .env(ROOT, root.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(86), "{child:?}");
         for _ in 0..2 {
             let workspace =
                 Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();

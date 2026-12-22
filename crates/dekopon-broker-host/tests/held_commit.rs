@@ -6,6 +6,8 @@
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerInvocationFailure,
@@ -24,6 +26,7 @@ use dekopon_storage_host::{
 };
 use serde_json::json;
 use tokio::sync::oneshot;
+use tracing_subscriber::prelude::*;
 
 #[path = "fixture/workspace_component.rs"]
 mod workspace_component;
@@ -109,6 +112,23 @@ impl Host {
         timeout_ms: u64,
         hold: Option<CommitHold>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
+        self.invoke(
+            text,
+            timeout_ms,
+            AssetInputs {
+                hold,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn invoke(
+        &self,
+        text: &str,
+        timeout_ms: u64,
+        assets: AssetInputs,
+    ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
         let (invocation, grant) = self.grant();
         let authorized = AuthorizationGate::new()
             .authorize(
@@ -142,16 +162,7 @@ impl Host {
             )
             .unwrap();
         self.registry
-            .invoke_with_storage(
-                authorized,
-                None,
-                Some(grant),
-                Default::default(),
-                AssetInputs {
-                    hold,
-                    ..Default::default()
-                },
-            )
+            .invoke_with_storage(authorized, None, Some(grant), Default::default(), assets)
             .await
     }
 
@@ -171,6 +182,91 @@ impl Host {
 
 fn written(text: &str) -> Option<String> {
     Some(json!({ "text": text }).to_string())
+}
+
+struct DelayWorker {
+    caller: std::thread::ThreadId,
+    ready: parking_lot::Mutex<Option<oneshot::Sender<mpsc::SyncSender<()>>>>,
+}
+
+impl tracing_subscriber::Layer<tracing_subscriber::Registry> for DelayWorker {
+    fn on_exit(
+        &self,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if std::thread::current().id() == self.caller
+            || ctx.metadata(id).unwrap().name() != "provider.invoke"
+        {
+            return;
+        }
+        let Some(ready) = self.ready.lock().take() else {
+            return;
+        };
+        let (release, wait) = mpsc::sync_channel(1);
+        ready.send(release).unwrap();
+        wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workspace_worker_outliving_its_caller_preserves_timeout_and_disconnect() {
+    let mut failures = Vec::new();
+    for writes in [
+        Writes::Staged,
+        Writes::Queue(workspace_component::BATCH_INVOKE),
+    ] {
+        let host = Host::new(writes).await;
+        host.put("old", 30_000, None).await.unwrap();
+        let pool = host.workspace().pool();
+        let files = pool.usage().files;
+        for disconnect in [false, true] {
+            let (ready, waiting) = oneshot::channel();
+            let _guard = tracing_subscriber::registry()
+                .with(DelayWorker {
+                    caller: std::thread::current().id(),
+                    ready: parking_lot::Mutex::new(Some(ready)),
+                })
+                .set_default();
+            let (cancel, signal) = tokio::sync::watch::channel(false);
+            let assets = AssetInputs {
+                cancel: Some(signal),
+                ..Default::default()
+            };
+            let call = host.invoke("aborted", 30_000, assets);
+            tokio::pin!(call);
+            let release = tokio::select! {
+                result = &mut call => panic!("expected a pending workspace call, got {result:?}"),
+                release = waiting => release.unwrap(),
+            };
+            assert!(pool.usage().files > files);
+            if disconnect {
+                cancel.send(true).unwrap();
+            } else {
+                tokio::time::advance(Duration::from_secs(30)).await;
+            }
+            let failure = call.await.unwrap_err();
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pool.usage().files != files {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the worker drops every reservation");
+            if !matches!(
+                (disconnect, &*failure.error),
+                (true, BrokerHostError::PeerDisconnected)
+                    | (false, BrokerHostError::Timeout { .. })
+            ) {
+                failures.push(failure.error);
+            }
+            assert_eq!(host.read(), written("old"));
+        }
+        host.put("retry", 30_000, None).await.unwrap();
+        assert_eq!(host.read(), written("retry"));
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 fn hold() -> (
