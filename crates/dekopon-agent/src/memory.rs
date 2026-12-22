@@ -3,7 +3,6 @@ use crate::{
     memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME},
     prompt::{AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, SCRIPT_TOOL_NAME},
     skills::SKILL_TOOL_NAME,
-    wake::WAKE_TOOL_NAME,
 };
 use dekopon_core::AssetNumber;
 use dekopon_model::model::{
@@ -106,7 +105,7 @@ impl Tool {
             FORGET_TOOL_NAME => Self::ForgetMemoryRecords,
             AGENT_CONFIG_TOOL_NAME => Self::InspectAgentConfig,
             IMPROVEMENT_TOOL_NAME => Self::SuggestImprovement,
-            WAKE_TOOL_NAME => Self::Wake,
+            "wake" => Self::Wake,
             _ => Self::Rejected(Kept::new(name, cap)),
         }
     }

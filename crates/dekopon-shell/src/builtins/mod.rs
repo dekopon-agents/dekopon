@@ -96,6 +96,8 @@ impl From<LimitExceeded> for FatalError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FatalError {
+    // Flow::Exit stops at a pipeline stage or command substitution, but ask must end the script.
+    Asked,
     Limit(LimitExceeded),
     Unsupported(String),
     Assertion(String),
@@ -106,6 +108,17 @@ pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
     pub jobs: &'a mut crate::job::ScriptJobs,
+}
+
+impl BuiltinContext<'_> {
+    pub(crate) fn authorize(&self, capability: &str) -> Result<(), CommandFailure> {
+        crate::interp::check_host_action(
+            self.invoker,
+            capability,
+            serde_json::json!({}),
+            self.budget.tree(),
+        )
+    }
 }
 
 macro_rules! builtins {
@@ -127,6 +140,8 @@ builtins! {
     TestBracket => "[", misc::TEST_HELP;
     True => "true", "";
     False => "false", "";
+    Ask => "ask", crate::question::HELP;
+    Wake => "wake", crate::wake::HELP;
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
@@ -192,6 +207,8 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Ask
+            | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Jobs
@@ -511,6 +528,7 @@ mod tests {
     fn the_registry_covers_every_documented_builtin() {
         let expected = [
             "[",
+            "ask",
             "awk",
             "base64",
             "cap",
@@ -533,6 +551,7 @@ mod tests {
             "true",
             "uniq",
             "wait",
+            "wake",
             "wc",
             xargs::NAME,
         ];
@@ -841,6 +860,8 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Ask
+            | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Cat
@@ -889,6 +910,8 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Ask
+            | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Cat

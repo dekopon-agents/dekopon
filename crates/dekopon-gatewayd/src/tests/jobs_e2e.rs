@@ -2199,13 +2199,10 @@ fn watching(
 }
 
 fn watch(script: &str) -> AssistantTurn {
-    super::wakes::wake_call(&json!({
-        "action": "watch",
-        "note": "tell them",
-        "script": script,
-        "everySeconds": 60,
-        "forSeconds": 3600,
-    }))
+    script_call(&format!(
+        "wake when '{}' --every 1m --for 1h 'tell them'",
+        script.replace('\'', "'\\''")
+    ))
 }
 
 async fn tick_once(
@@ -2803,4 +2800,115 @@ async fn the_stop_word_ends_a_job_and_its_child_while_killing_the_child_leaves_i
             }
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_in_a_background_job_or_a_turn_without_buttons_suggests_a_text_reply() {
+    let directory = temporary();
+    let (broker, _) = host_action_responses(
+        directory.path(),
+        listings(2, &["gateway-actions.ask"]),
+        FIXTURE_JOB_ACTIONS,
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("ask 'Now?' Yes No & wait $!; ask 'Later?' Yes No"),
+        answer("Now or later?"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        message("ask"),
+    )
+    .await;
+    assert_eq!(
+        output
+            .matches("this turn cannot show buttons. Ask in the text of your reply instead.")
+            .count(),
+        2,
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
+    let directory = temporary();
+    let routes = job_routes(directory.path(), None).await;
+    let (broker, mut observed) = host_stub_broker(
+        directory.path(),
+        vec![
+            probe_listing(),
+            probe_listing(),
+            probe_listing(),
+            probe_listing(),
+            probe_listing(),
+            upper_proposal("first"),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([
+        watch("probe upper --text first & exit 1"),
+        answer("watching"),
+    ]);
+    let store = super::wakes::wake_store(directory.path());
+    let runner = watching(broker, &models, &store);
+    let inbound = super::wakes::slack_message("watch it");
+    let owner = JobOwner::of(&inbound);
+    let mut route = routes.route(&inbound).cloned().unwrap();
+    route.limits.max_capability_calls = 2;
+    let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    assert!(receipt.contains("waiting"), "{receipt}");
+    let rows = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(finished(&rows[0]).1, ExitCode::SYNTAX);
+    assert!(attested(&mut observed).1.is_empty());
+    tick_once(&runner, &routes, &store).await;
+    let rows = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| finished(row).1 == ExitCode::SUCCESS));
+    assert_eq!(attested(&mut observed).1, [Trigger::Probe]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_cannot_use_the_foreground_slack_question_slot() {
+    let directory = temporary();
+    let (broker, _) = host_action_responses(
+        directory.path(),
+        vec![probe_listing(), probe_listing()],
+        &[FIXTURE_JOB_ACTIONS, &["gateway-actions.ask"]].concat(),
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("ask Background Yes No & wait $!; jobs --result 1"),
+        script_call("ask Foreground Yes No"),
+        answer("no buttons"),
+    ]);
+    let mut inbound = super::wakes::slack_message("ask");
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "d0123abc".into(),
+        thread_ts: "1712345678.000100".into(),
+        message_ts: "1712345678.000100".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    let http =
+        spawn_http_mock(|_, _| json!({"ok":true, "channel":"d0123abc", "ts":"1712345678.000101"}));
+    run_session(
+        runner_with_jobs(broker, Arc::clone(&models), 1, 2),
+        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        inbound,
+        slack(&http.base).driver(),
+    )
+    .await;
+    assert!(tool_message(&models, 1).contains("this turn cannot show buttons"));
+    let questions = http
+        .calls()
+        .into_iter()
+        .filter(|(_, body)| body.contains("dekopon-answer-0"))
+        .collect::<Vec<_>>();
+    assert_eq!(questions.len(), 1);
+    assert!(questions[0].1.contains("Foreground"));
 }

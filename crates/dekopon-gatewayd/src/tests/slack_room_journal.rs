@@ -2131,7 +2131,13 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         })
         .collect::<Vec<_>>();
     assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
-    assert!(tools[1].iter().any(|tool| tool.name == "ask_question"));
+    assert!(
+        tools[1]
+            .iter()
+            .all(|tool| tool.name != "ask_question" && tool.name != "wake")
+    );
+    let bash = tools[1].iter().find(|tool| tool.name == "bash").unwrap();
+    assert!(bash.description.contains("`wake`, `ask`"));
     for measured in 2..=3 {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
@@ -5918,6 +5924,50 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 
 #[path = "slack_room_journal/reasoning.rs"]
 mod reasoning;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn granted_questions_post_buttons_on_follows_and_trigger_matches() {
+    let mut posted = Vec::new();
+    for trigger in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = host_action_responses(
+            directory.path(),
+            vec![mapped("alice", "cli-probe.upper")],
+            &["gateway-actions.ask"],
+        )
+        .await;
+        let models = ModelScript::new([script_call("ask Decide Yes No"), answer("no buttons")]);
+        let mut runner = journaled_runner(broker, Arc::new(models), journal.path());
+        let (route, mut inbound) = followed_room(&mut runner, "Decide");
+        let root = inbound.conversation.thread.clone().unwrap();
+        if trigger {
+            inbound.message_id = MessageId::Native(root.clone());
+            inbound.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
+                "trigger".into(),
+            ));
+        }
+        inbound.liveness = Some(LivenessTarget::Slack {
+            channel_id: "GROOM".into(),
+            thread_ts: root.clone(),
+            message_ts: root,
+            initiator_user_id: "U1".into(),
+            conversation_id: inbound.conversation.key(),
+        });
+        let http =
+            spawn_http_mock(|_, _| json!({"ok":true, "channel":"GROOM", "ts":"1700000000.000009"}));
+        run_session(runner, route, inbound, slack(&http.base).driver()).await;
+        posted.push(
+            http.calls()
+                .iter()
+                .filter(|(_, body)| {
+                    body.contains("dekopon-answer-0") && body.contains("dekopon-answer-1")
+                })
+                .count(),
+        );
+    }
+    assert_eq!(posted, [1, 1]);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() {

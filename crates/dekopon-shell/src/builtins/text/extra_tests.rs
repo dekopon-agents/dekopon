@@ -17,6 +17,8 @@ fn arguments(command: Builtin) -> Vec<String> {
         | Builtin::TestBracket
         | Builtin::True
         | Builtin::False
+        | Builtin::Ask
+        | Builtin::Wake
         | Builtin::Progress
         | Builtin::Sleep
         | Builtin::Cat

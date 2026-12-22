@@ -32,20 +32,17 @@ use crate::{
         SessionOutcome,
     },
     skills::{self, SkillReads},
-    wake::{self, WakeRegistrar},
 };
 
 mod history;
 mod notice;
-mod question;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
+pub use dekopon_shell::Question;
+use dekopon_shell::Questions;
 pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
-pub use question::{Question, Questions};
 
 pub use crate::memory::{CapturedTurn, Item};
-pub use crate::{
-    improvement::IMPROVEMENT_TOOL_NAME, skills::SKILL_TOOL_NAME, wake::WAKE_TOOL_NAME,
-};
+pub use crate::{improvement::IMPROVEMENT_TOOL_NAME, skills::SKILL_TOOL_NAME};
 pub use history::{
     ConversationTurn, DEFAULT_MAX_BYTES, DEFAULT_MAX_TURNS, History, HistoryLimits, RawAnswer,
     ThreadRoot,
@@ -79,6 +76,10 @@ const REQUIRED_REPLY_RESULT: &str = "This turn requires a reply. No tool calls f
 pub const INSPECT_AGENT_CONFIG_CAPABILITY: &str = "gateway-actions.inspect-agent-config";
 
 pub trait ScriptRuntime {
+    fn questions(&self) -> Option<&Questions> {
+        None
+    }
+
     fn tool_output(&self) -> Arc<dekopon_core::tool_output::Strategy> {
         Arc::default()
     }
@@ -475,12 +476,9 @@ pub struct SessionInputs<'a> {
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
-    questions: Questions<'a>,
     decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
-    wakes: Option<&'a dyn WakeRegistrar>,
-    authorize_wakes: bool,
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
@@ -516,12 +514,9 @@ impl<'a> SessionInputs<'a> {
             steering: None,
             progress: None,
             reply_mode: ReplyMode::Required,
-            questions: Questions::Unlisted,
             decline_offer: DeclineOffer::OptionalTurns,
             skills: &[],
             progress_notes: false,
-            wakes: None,
-            authorize_wakes: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
@@ -566,19 +561,6 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_recorded_prompt(mut self, recorded: &'a str) -> Self {
         self.recorded = Some(recorded);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_authorized_wakes(mut self, wakes: &'a dyn WakeRegistrar) -> Self {
-        self.wakes = Some(wakes);
-        self.authorize_wakes = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_wakes(mut self, wakes: &'a dyn WakeRegistrar) -> Self {
-        self.wakes = Some(wakes);
         self
     }
 
@@ -701,12 +683,6 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub fn with_questions(mut self, questions: Questions<'a>) -> Self {
-        self.questions = questions;
-        self
-    }
-
-    #[must_use]
     pub const fn with_decline_offer(mut self, offer: DeclineOffer) -> Self {
         self.decline_offer = offer;
         self
@@ -727,12 +703,9 @@ struct SessionExtensions<'a> {
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
-    questions: Questions<'a>,
     decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
-    wakes: Option<&'a dyn WakeRegistrar>,
-    authorize_wakes: bool,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     native_asset_bytes: usize,
 }
@@ -765,12 +738,9 @@ where
         steering,
         progress,
         reply_mode,
-        questions,
         decline_offer,
         skills,
         progress_notes,
-        wakes,
-        authorize_wakes,
         capture_cap,
         memory_tools,
         memory_notice,
@@ -865,12 +835,9 @@ where
             steering,
             progress,
             reply_mode,
-            questions,
             decline_offer,
             skills,
             progress_notes,
-            wakes,
-            authorize_wakes,
         },
     );
     (result, Some(record.finish()))
@@ -970,12 +937,9 @@ where
         steering: _,
         progress,
         reply_mode,
-        questions,
         decline_offer,
         skills,
         progress_notes,
-        wakes,
-        authorize_wakes,
         memory_tools,
         native_asset_bytes,
     } = extensions;
@@ -990,15 +954,9 @@ where
     if !skills.is_empty() {
         model_tools.push(skills::skill_tool(skills));
     }
-    if questions.listed() {
-        model_tools.push(question::tool());
-    }
     let decline_offered = reply_mode.offered(decline_offer);
     if decline_offered {
         model_tools.push(decline_reply_tool());
-    }
-    if wakes.is_some() {
-        model_tools.push(wake::wake_tool());
     }
     if let Some(memory) = memory_tools {
         model_tools.extend(crate::memory_tools::tools(
@@ -1266,85 +1224,6 @@ where
             remaining: turn.tool_calls.len(),
             pending: Vec::new(),
         };
-        let asked = if questions.accepted()
-            && turn.tool_calls.len() <= MAX_TOOL_CALLS_PER_TURN
-            && turn
-                .tool_calls
-                .iter()
-                .any(|call| call.function.name == question::NAME)
-        {
-            for (index, call) in turn.tool_calls.iter().enumerate() {
-                if call.id.as_str().trim().is_empty() {
-                    reject_empty_tool_call(model_turns, index + 1);
-                    return Err(PromptError::EmptyToolCallId);
-                }
-            }
-            match Question::parse(&turn.tool_calls, reply_assets) {
-                Ok((asked, call)) => {
-                    messages.push(ModelMessage::tool(
-                        call.id.clone(),
-                        "Question requested.".to_owned(),
-                    ));
-                    record.result(call, &messages, RecordedOutcome::Exit(0));
-                    Some(asked)
-                }
-                Err(error) => {
-                    rejections.answer(&mut messages, record, &turn.tool_calls, error.into())?;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        if turn.tool_calls.is_empty() || asked.is_some() {
-            rejected_turns = 0;
-            check_cancelled(cancellation)?;
-            let seal = if model_turns < limits.max_steps {
-                let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
-                let Some(seal) = seal else {
-                    continue;
-                };
-                seal
-            } else {
-                lease.seal()
-            };
-            match seal {
-                Seal::Stopped => return Err(PromptError::Cancelled),
-                Seal::Sealed { .. } => {}
-            }
-            let answer = if let (Some(asked), Questions::Accepted(slot)) = (asked, questions) {
-                let text = asked.text();
-                *slot = Some(asked);
-                text
-            } else {
-                turn.content
-                    .filter(|content| !content.trim().is_empty())
-                    .or_else(|| {
-                        reply_assets
-                            .filter(|assets| assets.has_queued())
-                            .map(|_| String::new())
-                    })
-                    .ok_or(PromptError::EmptyAnswer)?
-            };
-            emit(
-                progress,
-                ProgressEvent::Finished {
-                    models,
-                    outcome: SessionOutcome::Answered,
-                    elapsed: session_started.elapsed(),
-                    turns: model_turns,
-                    tool_calls,
-                },
-            );
-            return Ok(PromptOutcome {
-                answer,
-                disposition: ReplyDisposition::Send,
-                model_turns,
-                script_calls,
-                capability_invocations: runtime.capability_calls_used(),
-                suggestions,
-            });
-        }
         if turn.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
             dekopon_core::error_event!(
                 target: "dekopon_agent::audit",
@@ -1475,14 +1354,6 @@ where
                     call,
                     model_turns,
                 )
-            } else if name == WAKE_TOOL_NAME
-                && let Some(registrar) = wakes
-            {
-                wake::wake_into(&mut messages, registrar, call, model_turns, |capability| {
-                    !authorize_wakes || runtime.authorize_host_action(capability, json!({}))
-                })
-            } else if name == question::NAME && questions.listed() {
-                Err(PromptError::QuestionNotAllowed.into())
             } else if name == ASSET_TOOL_NAME
                 && let Some(source) = assets
             {
@@ -1619,6 +1490,64 @@ where
             }
         }
         messages.extend(media);
+        let questions = runtime.questions();
+        let asked = questions.and_then(Questions::text);
+        if asked.is_some()
+            && reply_assets.is_some_and(crate::attachment::ReplyAttachments::has_queued)
+        {
+            drop(questions.and_then(Questions::take));
+            let notice = "[gateway: ask refused. Send the queued attachments in a regular reply.]";
+            messages.push(ModelMessage::user(notice));
+            continue;
+        }
+        if turn.tool_calls.is_empty() || asked.is_some() {
+            rejected_turns = 0;
+            check_cancelled(cancellation)?;
+            let seal = if model_turns < limits.max_steps {
+                let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
+                let Some(seal) = seal else {
+                    drop(questions.and_then(Questions::take));
+                    continue;
+                };
+                seal
+            } else {
+                lease.seal()
+            };
+            match seal {
+                Seal::Stopped => return Err(PromptError::Cancelled),
+                Seal::Sealed { .. } => {}
+            }
+            let answer = if let Some(text) = asked {
+                text
+            } else {
+                turn.content
+                    .filter(|content| !content.trim().is_empty())
+                    .or_else(|| {
+                        reply_assets
+                            .filter(|assets| assets.has_queued())
+                            .map(|_| String::new())
+                    })
+                    .ok_or(PromptError::EmptyAnswer)?
+            };
+            emit(
+                progress,
+                ProgressEvent::Finished {
+                    models,
+                    outcome: SessionOutcome::Answered,
+                    elapsed: session_started.elapsed(),
+                    turns: model_turns,
+                    tool_calls,
+                },
+            );
+            return Ok(PromptOutcome {
+                answer,
+                disposition: ReplyDisposition::Send,
+                model_turns,
+                script_calls,
+                capability_invocations: runtime.capability_calls_used(),
+                suggestions,
+            });
+        }
     }
 }
 
@@ -2497,7 +2426,7 @@ Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments,
 tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
 `[exit code: N]` trailer.
 
-- `a & b & wait` runs slow, independent commands side by side and prints what each wrote. \
+- `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. A job you don't wait for outlives your reply and reports later. Costs: `jobs --help`.
 - Run provider commands like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
@@ -2513,7 +2442,7 @@ exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused constru
 budget; 124 deadline; 126 authorization refused this use, do not retry; 127 not a command here or \
 not granted, do not guess more names. Variables are script-local.
 - Builtins: `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
-`sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`. \
+`sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
 Every builtin answers `--help`; there is no separate `help` builtin.";
 
 #[derive(Debug, Error)]
@@ -2526,8 +2455,6 @@ pub enum PromptError {
     Model(#[from] InferenceError),
     #[error("model requested unknown or unavailable tool {0:?}")]
     UnknownTool(String),
-    #[error("this turn cannot show buttons; ask in the text of your reply instead")]
-    QuestionNotAllowed,
     #[error("model returned {actual} tool calls in one turn; the maximum is {maximum}")]
     TooManyToolCalls { actual: usize, maximum: usize },
     #[error("model returned an empty tool-call ID")]
@@ -2562,18 +2489,10 @@ pub enum PromptError {
     UnknownSkillResource,
     #[error(transparent)]
     InvalidMemory(crate::memory_tools::MemoryRefusal),
-    #[error(transparent)]
-    InvalidWakeValue(wake::WakeRefusal),
     #[error("model arguments for tool {tool:?} do not match the suggestion schema")]
     InvalidSuggestion {
         tool: String,
         reason: &'static str,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("model arguments for tool {tool:?} do not match the wake schema")]
-    InvalidWake {
-        tool: String,
         #[source]
         source: serde_json::Error,
     },
@@ -2593,7 +2512,6 @@ impl PromptError {
             Self::ZeroSteps => "zero-steps",
             Self::Model(error) => error.kind().as_str(),
             Self::UnknownTool(_) => "unknown-tool",
-            Self::QuestionNotAllowed => "question-not-allowed",
             Self::TooManyToolCalls { .. } => "too-many-tool-calls",
             Self::EmptyToolCallId => "empty-tool-call-id",
             Self::InvalidArguments { .. } => "invalid-json-arguments",
@@ -2608,9 +2526,7 @@ impl PromptError {
             Self::UnknownSkill => "unknown-skill",
             Self::UnknownSkillResource => "unknown-resource",
             Self::InvalidMemory(_) => "invalid-memory-arguments",
-            Self::InvalidWakeValue(refusal) => refusal.telemetry_kind(),
             Self::InvalidSuggestion { reason, .. } => reason,
-            Self::InvalidWake { .. } => "invalid-wake",
             Self::UnreportedCapabilityWork => "unreported-capability-work",
             Self::EmptyAnswer => "empty-answer",
             Self::MaxSteps { .. } => "max-steps",
@@ -2625,7 +2541,7 @@ fn tool_calls_json(tool_calls: &[ModelToolCall]) -> String {
 #[cfg(test)]
 #[path = "prompt"]
 mod tests {
-    mod wake_rejection_tests;
+    mod chat_actions;
 
     use parking_lot::Mutex;
     use std::{
@@ -2664,12 +2580,11 @@ mod tests {
         DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset, Handoff, History, HistoryLimits,
         IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener, MAX_TOOL_CALLS_PER_TURN,
         ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError, PromptLimits, PromptOutcome,
-        Questions, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
-        SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
-        SessionInputs, Shown, Textual, agent_config_tool, asset_argument, format_script_outcome,
-        reject_tool_call, run_prompt, run_prompt_session, run_prompt_with_history,
-        run_prompt_with_history_and_options, script_argument, script_tool, textual_asset,
-        unknown_tool_feedback,
+        REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress, SCRIPT_TOOL_DESCRIPTION,
+        SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal, SessionInputs, Shown, Textual,
+        agent_config_tool, asset_argument, format_script_outcome, reject_tool_call, run_prompt,
+        run_prompt_session, run_prompt_with_history, run_prompt_with_history_and_options,
+        script_argument, script_tool, textual_asset, unknown_tool_feedback,
     };
 
     struct ScriptedModel {
@@ -7113,135 +7028,6 @@ mod tests {
             }],
             None,
         )
-    }
-
-    #[test]
-    fn only_a_question_enabled_turn_can_end_with_buttons() {
-        let ask = || {
-            tool_call(
-                "ask",
-                "ask_question",
-                json!({
-                    "question":"Which output?", "choices":["Text","JSON","CSV","XML"]
-                }),
-            )
-        };
-        let runtime = RecordingRuntime::new(0);
-        let ordinary = ScriptedModel::new([ask(), answer("done")]);
-        let result = run_prompt(&ordinary, &runtime, "export", None, limits(2, 0)).unwrap();
-        assert_eq!(result.answer, "done");
-        assert!(
-            ordinary.observed_tools.lock()[0]
-                .iter()
-                .all(|tool| tool.name != "ask_question")
-        );
-
-        let interactive = ScriptedModel::new([ask()]);
-        let mut question = None;
-        let inputs = SessionInputs::new("export", limits(1, 0))
-            .with_questions(Questions::Accepted(&mut question));
-        let (outcome, _) = run_prompt_session(&interactive, &runtime, inputs, &[]);
-        assert!(
-            interactive.observed_tools.lock()[0]
-                .iter()
-                .any(|tool| tool.name == "ask_question")
-        );
-        assert_eq!(
-            outcome.unwrap().answer,
-            "Which output?\nText / JSON / CSV / XML"
-        );
-        assert_eq!(question.unwrap().choices, ["Text", "JSON", "CSV", "XML"]);
-    }
-
-    #[test]
-    fn a_turn_that_refuses_questions_lists_the_same_tools_and_still_replies() {
-        let ask = || {
-            tool_call(
-                "ask",
-                "ask_question",
-                json!({"question":"Which output?", "choices":["Text","JSON"]}),
-            )
-        };
-        let runtime = RecordingRuntime::new(0);
-        let accepting = ScriptedModel::new([ask()]);
-        let mut question = None;
-        let inputs = SessionInputs::new("export", limits(2, 0))
-            .with_questions(Questions::Accepted(&mut question));
-        run_prompt_session(&accepting, &runtime, inputs, &[])
-            .0
-            .unwrap();
-        assert!(question.is_some());
-
-        let refusing = ScriptedModel::new([ask(), answer("Text or JSON?")]);
-        let inputs = SessionInputs::new("export", limits(2, 0)).with_questions(Questions::Refused);
-        let outcome = run_prompt_session(&refusing, &runtime, inputs, &[])
-            .0
-            .unwrap();
-        assert_eq!(outcome.answer, "Text or JSON?");
-        assert_eq!(
-            refusing.tool_messages(),
-            [PromptError::QuestionNotAllowed.to_string()]
-        );
-        assert_eq!(
-            refusing.observed_tools.lock()[0],
-            accepting.observed_tools.lock()[0]
-        );
-    }
-
-    #[test]
-    fn a_question_cannot_run_alongside_a_script() {
-        let mut mixed = script_call("script", "echo ran");
-        mixed.tool_calls.extend(
-            tool_call(
-                "ask",
-                "ask_question",
-                json!({
-                    "question":"Proceed?", "choices":["Yes","No"]
-                }),
-            )
-            .tool_calls,
-        );
-        let runtime = RecordingRuntime::new(0);
-        let model = ScriptedModel::new([mixed, answer("done")]);
-        let mut question = None;
-        let inputs = SessionInputs::new("ask", limits(2, 1))
-            .with_questions(Questions::Accepted(&mut question));
-        let (outcome, _) = run_prompt_session(&model, &runtime, inputs, &[]);
-        assert_eq!(outcome.unwrap().answer, "done");
-        assert!(runtime.scripts.lock().is_empty());
-        assert!(question.is_none());
-        assert_eq!(model.tool_messages().len(), 2);
-    }
-
-    #[test]
-    fn invalid_questions_are_returned_to_the_model_without_opening_buttons() {
-        for arguments in [
-            json!({"question":"?", "choices":["one"]}),
-            json!({"question":"?", "choices":["1","2","3","4","5"]}),
-            json!({"question":"?", "choices":["a"," a "]}),
-            json!({"question":"?", "choices":["a"," "]}),
-            json!({"question":"?", "choices":["a","b".repeat(76)]}),
-            json!({"question":" ", "choices":["a","b"]}),
-            json!({"question":"?", "choices":["a","b"], "diff_url":"javascript:alert(1)"}),
-            json!({"question":"?", "choices":["a","b"], "snippet":"s".repeat(1501)}),
-            json!({"question":"?", "choices":["a","b"], "user":"other"}),
-        ] {
-            let model = ScriptedModel::new([
-                tool_call("first", "ask_question", json!({})),
-                tool_call("ask", "ask_question", arguments),
-                answer("done"),
-            ]);
-            let mut question = None;
-            let inputs = SessionInputs::new("export", limits(3, 0))
-                .with_questions(Questions::Accepted(&mut question));
-            let (outcome, _) = run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[]);
-            assert_eq!(outcome.unwrap().answer, "done");
-            assert!(question.is_none());
-            let feedback = last_tool_results(&model);
-            assert_eq!(feedback.len(), 2);
-            assert!(feedback[0].contains("missing field `question`"));
-            assert!(feedback[1].contains("ask_question"));
-        }
     }
 
     #[test]
