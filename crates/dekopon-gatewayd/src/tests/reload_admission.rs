@@ -40,10 +40,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation {
-            digest: "b".repeat(64),
-            outcome: GenerationOutcome::Active,
-        },
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
     };
     let mut broker = BrokerFixture::answering(root.path(), [response(), response()]);
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 3);
@@ -136,10 +133,7 @@ async fn a_max_concurrent_reload_resizes_media_collection() {
         root.path(),
         [ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 1);

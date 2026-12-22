@@ -4529,20 +4529,26 @@ secrets:
             assert_eq!(loaded()[0].field("expires_at"), Some(BEFORE_EXPIRY));
             assert_eq!(std::fs::read(&auth).unwrap(), rotated.as_bytes());
             assert_eq!(
-                owner.prepare(&digest, uid()).await,
+                crate::tests::digest_outcome(owner.prepare(&digest, uid()).await),
                 (digest.clone(), GenerationOutcome::Prepared)
             );
-            assert_eq!(loaded().len(), 1);
-            assert_eq!(owner.abort(&digest, uid()), GenerationOutcome::Aborted);
             assert_eq!(loaded().len(), 1);
             assert_eq!(
-                owner.prepare(&digest, uid()).await,
+                owner.abort(&digest, uid()).outcome,
+                GenerationOutcome::Aborted
+            );
+            assert_eq!(loaded().len(), 1);
+            assert_eq!(
+                crate::tests::digest_outcome(owner.prepare(&digest, uid()).await),
                 (digest.clone(), GenerationOutcome::Prepared)
             );
-            assert_eq!(owner.commit(&digest, uid()), GenerationOutcome::Applied);
+            assert_eq!(
+                owner.commit(&digest, uid()).outcome,
+                GenerationOutcome::Applied
+            );
             for _ in 0..10 {
                 assert_eq!(
-                    owner.prepare(&digest, uid()).await,
+                    crate::tests::digest_outcome(owner.prepare(&digest, uid()).await),
                     (digest.clone(), GenerationOutcome::Active)
                 );
             }

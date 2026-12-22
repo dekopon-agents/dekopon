@@ -63,7 +63,7 @@ fn configured_bedrock_agent_uses_a_tool_and_settles_both_calls_with_either_auth_
     const CHILD: &str = "DEKOPON_BEDROCK_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
         let home = temporary();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),
@@ -77,9 +77,9 @@ fn configured_bedrock_agent_uses_a_tool_and_settles_both_calls_with_either_auth_
             .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
             .env("AWS_SESSION_TOKEN", "fixture-session")
             .env("AWS_BEARER_TOKEN_BEDROCK", "fixture-bearer")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        dekopon_test_support::assert_child_test_passed(&output);
         return;
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();

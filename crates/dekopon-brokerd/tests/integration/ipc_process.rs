@@ -33,14 +33,30 @@ impl Drop for Process {
     }
 }
 
-fn wait(child: &mut Child) {
+fn wait(command: &mut Command) -> std::process::Output {
+    let stdout = tempfile::NamedTempFile::new().unwrap();
+    let stderr = tempfile::NamedTempFile::new().unwrap();
+    command
+        .stdout(stdout.reopen().unwrap())
+        .stderr(stderr.reopen().unwrap());
+    let mut child = Process(command.spawn().unwrap());
     let until = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "IPC client failed: {status}");
-            return;
+        if let Some(status) = child.0.try_wait().unwrap() {
+            return std::process::Output {
+                status,
+                stdout: fs::read(stdout.path()).unwrap(),
+                stderr: fs::read(stderr.path()).unwrap(),
+            };
         }
-        assert!(Instant::now() < until, "IPC client exceeded deadline");
+        if Instant::now() >= until {
+            drop(child);
+            panic!(
+                "IPC client exceeded deadline\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&fs::read(stdout.path()).unwrap()),
+                String::from_utf8_lossy(&fs::read(stderr.path()).unwrap()),
+            );
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -532,16 +548,15 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
                 .gid(gid)
                 .env("DEKOPON_IPC_TEST_PRIVATE", &private);
         }
-        let mut client = Process(command.spawn().unwrap());
-        wait(&mut client.0);
+        dekopon_test_support::assert_child_test_passed(&wait(&mut command));
     };
     let mut probe = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
     probe.args(["probe", "--socket", socket.to_str().unwrap()]);
     if root {
         probe.uid(server_uid).gid(gid);
     }
-    let mut probe = Process(probe.spawn().unwrap());
-    wait(&mut probe.0);
+    let probe = wait(&mut probe);
+    assert!(probe.status.success(), "broker probe failed: {probe:?}");
     run_client("mapped", client_uid, server_uid, &socket);
     run_client("owner", server_uid, server_uid, &socket);
     run_client("wrong-pin", client_uid, server_uid.wrapping_add(1), &socket);

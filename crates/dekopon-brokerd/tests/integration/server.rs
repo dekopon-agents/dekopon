@@ -40,10 +40,10 @@ use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, SecretDrn,
     SecretSinkKind, SecretUseProposal, Subject,
 };
-use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, JobWait, Limits, TreeContext};
+use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, JobControl, JobRefusal,
-    JobSeed, Streams,
+    JobSeed, JobWait, Streams,
 };
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture, shutdown_on};
 use serde_json::{Value, json};
@@ -1933,7 +1933,7 @@ impl SpawnBroker {
 
 struct ProbeJobs {
     leg: parking_lot::Mutex<Option<std::sync::Weak<BrokerLeg>>>,
-    exit: parking_lot::Mutex<Option<ExitCode>>,
+    result: parking_lot::Mutex<Option<Arc<dekopon_shell::JobResult>>>,
 }
 
 impl JobControl for ProbeJobs {
@@ -1947,7 +1947,13 @@ impl JobControl for ProbeJobs {
         let tree = seed.tree().clone();
         let outcome = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
             .run_seed(seed, leg.as_ref(), &tree);
-        *self.exit.lock() = Some(outcome.exit_code);
+        *self.result.lock() = Some(Arc::new(dekopon_shell::JobResult {
+            outcome: dekopon_process::JobOutcome::Failed,
+            exit: outcome.exit_code,
+            output: outcome.output.settle_job(|_| dekopon_shell::Kept::Nowhere),
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        }));
         Ok(JobId::new(1))
     }
 
@@ -1964,7 +1970,7 @@ impl JobControl for ProbeJobs {
             .map(|id| {
                 assert_eq!(*id, JobId::new(1));
                 Ok(JobWait::Exited(
-                    self.exit.lock().expect("probe job already ran"),
+                    self.result.lock().clone().expect("probe job already ran"),
                 ))
             })
             .collect()
@@ -2005,7 +2011,7 @@ async fn real_broker_probe_child_and_probe_started_job_refuse_write_on_same_leg(
             .expect("real broker client");
         let control = Arc::new(ProbeJobs {
             leg: parking_lot::Mutex::new(None),
-            exit: parking_lot::Mutex::new(None),
+            result: parking_lot::Mutex::new(None),
         });
         let leg = Arc::new(
             BrokerLeg::connect(client, Some(claim))
@@ -2045,7 +2051,7 @@ async fn real_broker_probe_child_and_probe_started_job_refuse_write_on_same_leg(
             "child's write is unavailable at the leg surface: {result:?}"
         );
         assert_eq!(
-            control.exit.lock().map(ExitCode::get),
+            control.result.lock().as_ref().map(|job| job.exit.get()),
             (script.contains('&')).then_some(ExitCode::NOT_FOUND.get()),
             "a probe-started job ran on the same leg"
         );

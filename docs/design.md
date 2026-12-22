@@ -61,9 +61,9 @@ text is prompt text, never authorization input.
 
 ## Adding an arrival
 
-Implement [Arrival](../crates/dekopon-agent/src/arrival.rs) beside the
-[gateway inputs](../crates/dekopon-gatewayd/src/session/arrivals.rs). Choose timing and attribution there.
-Keep posts queued during broker lookup so refusal preserves their order.
+[Gateway inputs](../crates/dekopon-gatewayd/src/session/arrivals.rs) declare
+[timing and attribution](../crates/dekopon-agent/src/arrival.rs).
+Queuing through broker lookup preserves order on refusal.
 
 ## Why two processes and two UIDs
 

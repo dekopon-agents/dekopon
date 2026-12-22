@@ -1,7 +1,8 @@
+use crate::{JobWait, job::Collection};
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
-use dekopon_process::{ExitCode, JOBS_OFF, JobId, JobState, JobWait};
+use dekopon_process::{ExitCode, JOBS_OFF, JobId, JobState};
 
 fn id(word: &str) -> Result<JobId, CommandFailure> {
     let digits = word.strip_prefix('%').unwrap_or(word);
@@ -57,7 +58,6 @@ pub(crate) fn jobs(
             let result = control
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
-            context.started_jobs.retain(|started| *started != id);
             use dekopon_core::spool::CopyStatus;
             let kept = match &result.output.receipt.copy {
                 CopyStatus::Whole { id } => {
@@ -141,27 +141,33 @@ pub(crate) fn wait(
         .collect::<Result<Vec<_>, _>>()?;
     authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
     let ids = if arguments.is_empty() {
-        std::mem::take(context.started_jobs)
+        context.jobs.targets.keys().copied().collect()
     } else {
-        context
-            .started_jobs
-            .retain(|started| !ids.contains(started));
         ids
     };
+    let mut interrupted = false;
     let mut status = ExitCode::SUCCESS;
     let mut refusal = None;
     let answers = control.wait(&ids, &|| {
         !context.budget.tree().is_cancelled() && context.budget.check_deadline().is_ok()
     });
-    for answer in answers {
+    for (id, answer) in ids.into_iter().zip(answers) {
         match answer {
-            Ok(JobWait::Exited(exit)) => status = exit,
-            Ok(JobWait::Interrupted) => {
-                context.budget.charge_step()?;
-                return Ok(CommandResult::status(status));
+            Ok(JobWait::Exited(result)) => {
+                status = result.exit;
+                context.jobs.ready.push((id, Collection::Exited(result)));
             }
-            Err(error) => refusal = Some(error),
+            Ok(JobWait::Interrupted) => interrupted = true,
+            Err(error) => {
+                if error == crate::JobRefusal::NotYours && context.jobs.targets.contains_key(&id) {
+                    context.jobs.ready.push((id, Collection::Evicted));
+                }
+                refusal = Some(error);
+            }
         }
+    }
+    if interrupted {
+        context.budget.charge_step()?;
     }
     if let Some(error) = refusal {
         return Err(CommandFailure::failed(error.to_string()));

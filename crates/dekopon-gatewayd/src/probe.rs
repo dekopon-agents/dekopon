@@ -176,7 +176,7 @@ pub(crate) async fn probe(
     for model in &config.models {
         if baseline.as_ref().is_some_and(|old| {
             old.probe.max_output_tokens == config.probe.max_output_tokens
-                && old.models.iter().any(|old| old == model)
+                && old.models.iter().any(|old| same_probe(old, model))
         }) && baseline_routes
             .as_ref()
             .is_some_and(|old| routes.is_none_or(|routes| !routes.new_binding(model.name(), old)))
@@ -210,6 +210,23 @@ pub(crate) async fn probe(
             }
         }
     }
+}
+
+fn same_probe(old: &ModelConfig, model: &ModelConfig) -> bool {
+    if old.name() != model.name() || old.description() == model.description() {
+        return old == model;
+    }
+    let mut previous = old.clone();
+    match &mut previous {
+        ModelConfig::OpenaiCompatible { description, .. }
+        | ModelConfig::ChatgptSubscription { description, .. }
+        | ModelConfig::Bedrock { description, .. }
+        | ModelConfig::Openrouter { description, .. }
+        | ModelConfig::Anthropic { description, .. } => {
+            *description = model.description().map(str::to_owned);
+        }
+    }
+    &previous == model
 }
 
 async fn probe_model(

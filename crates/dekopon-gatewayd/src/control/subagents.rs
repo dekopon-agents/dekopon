@@ -9,18 +9,49 @@ use axum::{
 use dekopon_broker_protocol::{
     TraceParent,
     gateway_control::{
-        Refusal, RequestBody, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH,
+        MODELS_OPERATION, Refusal, RequestBody, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
+        SUBAGENTS_PATH, SubagentListing, SubagentModel,
     },
 };
 use dekopon_core::strict_json;
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
-use crate::children::{ChildRefusal, Task};
+use crate::children::{ChildRefusal, MODEL_NAME_BYTES, Task, named};
 
-use super::{Control, Refused, clock, refuse, verify};
+use super::{Control, Refused, clock, refuse, verify, verify_get};
 
-const MODEL_NAME_BYTES: usize = 64;
+const REFUSAL_BYTES: usize = 512;
+
+pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let scope = match verify_get(&state, request, MODELS_OPERATION).await {
+        Ok(assertion) => assertion.scope,
+        Err(status) => return status.into_response(),
+    };
+    let Some(parent) = state.calls.parent(&scope) else {
+        return text(
+            StatusCode::NOT_FOUND,
+            "list models from a turn or a job".to_owned(),
+        );
+    };
+    let mut you = None;
+    let models = state
+        .children
+        .available(&parent)
+        .map(|model| {
+            let name = model.name();
+            if name == parent.model.name() {
+                you = Some(name);
+            }
+            SubagentModel {
+                name,
+                upstream: model.vendor_model(),
+                description: model.description(),
+            }
+        })
+        .collect();
+    axum::Json(SubagentListing { you, models }).into_response()
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +111,10 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         return refuse(Refused::DigestMismatch).into_response();
     }
     let Some(model) = model else {
-        return text(StatusCode::NOT_FOUND, "unknown model".to_owned());
+        return text(
+            StatusCode::NOT_FOUND,
+            "unknown model; run `dekopon agent models`".to_owned(),
+        );
     };
     let Some(Spawn { task, input }) = strict_json::object(&bytes)
         .ok()
@@ -90,7 +124,10 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     };
     let scope = assertion.scope;
     let Some(parent) = state.calls.parent(&scope) else {
-        return text(StatusCode::NOT_FOUND, "no parent call".to_owned());
+        return text(
+            StatusCode::NOT_FOUND,
+            "spawn a subagent from a turn or a job".to_owned(),
+        );
     };
     let span = tracing::info_span!(
         "gateway.subagent",
@@ -116,38 +153,75 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     }
     let outcome = state
         .children
-        .run(parent, &model, Task { task, input })
+        .run(Arc::clone(&parent), &model, Task { task, input })
         .instrument(span.clone())
         .await;
     span.record("subagent.outcome", outcome_name(&outcome));
-    match outcome {
-        Ok(answer) => text(StatusCode::OK, answer),
-        Err(ChildRefusal::UnknownModel) => text(StatusCode::NOT_FOUND, "unknown model".to_owned()),
-        Err(ChildRefusal::UnbudgetedModel) => {
-            text(StatusCode::CONFLICT, format!("unbudgeted model {model}"))
-        }
-        Err(ChildRefusal::Busy) => text(StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
-        Err(ChildRefusal::OverBudget(refusal)) => {
-            text(StatusCode::BAD_GATEWAY, refusal.to_string())
-        }
-        Err(ChildRefusal::Failed(line)) => text(StatusCode::BAD_GATEWAY, line),
-        Err(ChildRefusal::Cancelled) => text(StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
-        Err(ChildRefusal::Deadline(after)) => text(
+    let choices = |reason| {
+        with_choices(
+            reason,
+            state.children.available(&parent).map(|model| model.name()),
+        )
+    };
+    let (status, line) = match outcome {
+        Ok(answer) => return text(StatusCode::OK, answer),
+        Err(ChildRefusal::UnknownModel) => (
+            StatusCode::NOT_FOUND,
+            choices(format!("unknown model {model}")),
+        ),
+        Err(ChildRefusal::UnbudgetedModel) => (
+            StatusCode::CONFLICT,
+            choices(format!("unbudgeted model {model}")),
+        ),
+        Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
+        Err(ChildRefusal::OverBudget(refusal)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
+        Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
+        Err(ChildRefusal::Cancelled) => (StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
+        Err(ChildRefusal::Deadline(after)) => (
             StatusCode::GATEWAY_TIMEOUT,
             format!("deadline after {} s", after.as_secs()),
         ),
-    }
+    };
+    text(status, refusal_line(line))
 }
 
-fn named(segment: &str) -> bool {
-    let mut bytes = segment.bytes();
-    segment.len() <= MODEL_NAME_BYTES
-        && bytes
-            .next()
-            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
-        })
+fn with_choices<'a>(mut line: String, names: impl Iterator<Item = &'a str>) -> String {
+    let mut names = names.peekable();
+    if names.peek().is_none() {
+        line.push_str("; no models available, so do the work yourself");
+        return line;
+    }
+    line.push_str("; you can use ");
+    let mut separator = "";
+    while let Some(name) = names.next() {
+        if line.len() + separator.len() + name.len() > REFUSAL_BYTES {
+            let mut omitted = 1 + names.count();
+            loop {
+                let suffix = format!(" and {omitted} more in `dekopon agent models`");
+                if line.len() + suffix.len() <= REFUSAL_BYTES {
+                    line.push_str(&suffix);
+                    return line;
+                }
+                let Some(last) = line.rfind(", ") else {
+                    return line;
+                };
+                line.truncate(last);
+                omitted += 1;
+            }
+        }
+        line.push_str(separator);
+        line.push_str(name);
+        separator = ", ";
+    }
+    line
+}
+
+fn refusal_line(mut line: String) -> String {
+    if line.len() > REFUSAL_BYTES {
+        line.truncate(line.floor_char_boundary(REFUSAL_BYTES - '…'.len_utf8()));
+        line.push('…');
+    }
+    line.replace(crate::config::LINE_BREAKS, " ")
 }
 
 const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
@@ -197,7 +271,7 @@ pub(super) fn openapi() -> serde_json::Value {
                 "200": plain("The child's final answer"),
                 "400": plain("The request body is too large or not a task and input"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "404": plain("unknown model, or no parent call for the assertion's invocation"),
+                "404": plain("Unknown model or spawn requested outside a turn or job"),
                 "409": plain("The model is outside the root agent's budgets"),
                 "429": plain("No thread is free for the child"),
                 "502": plain("The child ended without an answer"),
@@ -254,4 +328,37 @@ async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
         };
         assert_eq!(proposed, named(model), "{model}");
     }
+}
+
+#[test]
+fn refusals_keep_whole_choices_and_the_next_step_in_one_provider_line() {
+    let models: Vec<_> = (0..40).map(|i| format!("{i:064}")).collect();
+    for reason in [
+        format!("unknown model {}", "x".repeat(64)),
+        format!("unbudgeted model {}", "x".repeat(64)),
+    ] {
+        let line = with_choices(reason, models.iter().map(String::as_str));
+        assert!(line.len() <= 512);
+        assert_eq!(line.lines().count(), 1);
+        let (visible, suffix) = line.split_once(" and ").unwrap();
+        let names = visible
+            .split_once("; you can use ")
+            .unwrap()
+            .1
+            .split(", ")
+            .collect::<Vec<_>>();
+        assert_eq!(names, models[..names.len()]);
+        assert_eq!(
+            suffix,
+            format!("{} more in `dekopon agent models`", 40 - names.len())
+        );
+    }
+    let line = refusal_line("issue\r\n€ ".repeat(512));
+    assert!(line.len() <= 512);
+    assert_eq!(line.lines().count(), 1);
+    assert!(line.ends_with('…'));
+    assert_eq!(
+        with_choices("unknown".into(), std::iter::empty()),
+        "unknown; no models available, so do the work yourself"
+    );
 }

@@ -35,10 +35,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation {
-            digest: "b".repeat(64),
-            outcome: GenerationOutcome::Active,
-        },
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
     };
     let mut broker = BrokerFixture::answering(root.path(), [response(), response()]);
     let configured = Arc::new(crate::session::ConfiguredModels::default());
@@ -191,10 +188,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation {
-            digest: "b".repeat(64),
-            outcome: GenerationOutcome::Active,
-        },
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
     };
     let mut broker = BrokerFixture::answering(root.path(), [response(), response(), response()]);
     let configured = Arc::new(crate::session::ConfiguredModels::default());
@@ -213,7 +207,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     .with_reload_owners(
         path.clone(),
         candidate,
-        "b".repeat(64),
+        broker_generation(dekopon_broker_protocol::GenerationOutcome::Active),
         crate::gateway::ResidentModels {
             credentials: Arc::clone(&configured),
             proxy: None,
@@ -274,10 +268,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
         let mut responses = vec![ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }];
         if scenario == "reordered" {
             responses.push(ResponseEnvelope::capabilities(

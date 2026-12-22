@@ -13,7 +13,7 @@ mod file_operand;
 mod nesting;
 pub(crate) mod stage_out;
 use ifs::{Action, Boundary, Ifs, Kind};
-use stage_out::{OutputMode, StageOut, WriteTarget};
+use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
 
 use std::{
     cmp::Ordering,
@@ -41,7 +41,7 @@ use crate::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
         Resolution, xargs,
     },
-    job::ScriptJobs,
+    job::{Collection, ReturnedFiles, ScriptJobs, Started},
     limits::{Budget, OutputBuffer},
     parser::{Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter},
     value::{self, display},
@@ -272,7 +272,11 @@ impl Builtin {
                 return Ok(executed);
             }
             Self::Wait => {
-                return evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
+                let executed = evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
+                for waited in std::mem::take(&mut evaluator.jobs.ready) {
+                    evaluator.collect_job(waited)?;
+                }
+                return executed;
             }
             Self::Kill => {
                 return evaluator.run_simple_builtin(builtins::jobs::kill, arguments, input);
@@ -451,7 +455,8 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 }
 
 struct StageOutcome {
-    collected: BTreeSet<JobId>,
+    forwarded: Vec<crate::job::Waited>,
+    targets: BTreeMap<JobId, Started>,
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
     enclosing: Option<PipeReader<StageObservation>>,
@@ -525,6 +530,7 @@ impl CapturedBytes {
 
 #[derive(Debug)]
 struct StderrCapture {
+    destination: Destination,
     held: Vec<u8>,
     lines: usize,
     hold: Hold,
@@ -541,7 +547,7 @@ enum Hold {
 }
 
 impl StderrCapture {
-    fn new(limits: &Limits, budget: &Budget) -> Self {
+    fn new(limits: &Limits, budget: &Budget, destination: Destination) -> Self {
         let shown = Hold::Shown {
             max_lines: limits.max_output_lines,
             max_bytes: limits.max_output_bytes,
@@ -551,6 +557,7 @@ impl StderrCapture {
             None => shown,
         };
         Self {
+            destination,
             held: Vec::new(),
             lines: 0,
             hold,
@@ -723,7 +730,10 @@ pub(crate) fn run_seed(
     tree: &TreeContext,
 ) -> crate::SeedOutcome {
     let JobSeed {
-        statement, scope, ..
+        statement,
+        scope,
+        tree: parent,
+        ..
     } = seed;
     let mut evaluator = Evaluator {
         invoker,
@@ -769,6 +779,26 @@ pub(crate) fn run_seed(
         charged.map_err(FatalError::Limit)?;
         evaluator.execute_statement(&statement)
     });
+    if let Some(files) = scope.files.upgrade()
+        && !evaluator.jobs.written.is_empty()
+    {
+        let mut buffers = Arc::unwrap_or_clone(evaluator.buffers);
+        drop(evaluator.buffer_charges);
+        let written = evaluator
+            .jobs
+            .written
+            .into_iter()
+            .filter_map(|name| {
+                let bytes = buffers.remove(&name)?;
+                Some(
+                    parent
+                        .retain(bytes.prefix.len() as u64)
+                        .map(|charge| (name, (bytes, charge))),
+                )
+            })
+            .collect();
+        files.get_or_init(|| written);
+    }
     crate::SeedOutcome {
         exit_code,
         output: evaluator.output,
@@ -856,6 +886,12 @@ struct ExpansionSpan {
     retained: Vec<dekopon_process::RetainedBytes>,
 }
 
+#[derive(Default)]
+struct Substitution {
+    values: Vec<CommandResult>,
+    jobs: BTreeSet<JobId>,
+}
+
 struct Evaluator<'a> {
     invoker: &'a dyn CapabilityInvoker,
     budget: Budget,
@@ -869,7 +905,7 @@ struct Evaluator<'a> {
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
-    captures: Vec<Vec<CommandResult>>,
+    captures: Vec<Substitution>,
     active_buffer: Option<(String, usize)>,
     discard_capture_depth: Option<usize>,
     diagnostics_depth: Option<usize>,
@@ -922,6 +958,7 @@ struct HeldTail<'a> {
 }
 
 pub(crate) struct JobScope {
+    files: std::sync::Weak<ReturnedFiles>,
     globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
     functions: BTreeMap<String, Arc<Program>>,
@@ -981,6 +1018,10 @@ impl<'a> Evaluator<'a> {
             .as_ref()
             .filter(|(_, depth)| *depth == self.captures.len())
             .map(|(name, _)| name.as_str())
+    }
+
+    fn capture_stderr(&self, sink: &Sink) -> StderrCapture {
+        StderrCapture::new(&self.limits, &self.budget, Destination::for_job(self, sink))
     }
 
     fn output_discarded(&self) -> bool {
@@ -1786,6 +1827,7 @@ impl<'a> Evaluator<'a> {
             .shell_threads()
             .reserve_many(producers.len())?;
         let pipeline_id = telemetry::next_pipeline();
+        let parent_join = (!producers.is_empty()).then(|| self.jobs.at_join.replace(Vec::new()));
         let meters = (0..pipeline.commands.len())
             .map(|_| Arc::new(telemetry::StageMeter::default()))
             .collect::<Vec<_>>();
@@ -1822,7 +1864,7 @@ impl<'a> Evaluator<'a> {
             }
             if !producers.is_empty() {
                 self.stderr_capture
-                    .push(StderrCapture::new(&self.limits, &self.budget));
+                    .push(self.capture_stderr(&Sink::Diagnostics));
             }
             let last_trace = telemetry::StageTrace::enter(
                 pipeline_id,
@@ -1856,20 +1898,21 @@ impl<'a> Evaluator<'a> {
         });
         self.shared_charges.clear();
         let tail = std::mem::take(&mut self.tail);
+        let deferred =
+            parent_join.and_then(|parent| std::mem::replace(&mut self.jobs.at_join, parent));
 
         let mut stages = Vec::with_capacity(pipeline.commands.len());
         let mut fatal = None;
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(outcome) => {
-                    if !outcome.collected.is_empty() {
-                        self.jobs
-                            .started
-                            .retain(|id| !outcome.collected.contains(id));
-                    }
+                    self.jobs.targets.extend(outcome.targets);
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
+                    for waited in outcome.forwarded {
+                        self.collect_job(waited)?;
+                    }
                     match outcome.status {
                         Ok(status) => {
                             if index == 0
@@ -1891,6 +1934,9 @@ impl<'a> Evaluator<'a> {
                     stages.push(ExitCode::FAILURE);
                 }
             }
+        }
+        for waited in deferred.into_iter().flatten() {
+            self.collect_job(waited)?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
         let executed = fatal.map_or(executed, Err).inspect_err(|error| {
@@ -1981,7 +2027,6 @@ impl<'a> Evaluator<'a> {
                     telemetry::record_compound_stage(span);
                 }
                 let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
-                let mut collected = stage.jobs.started.iter().copied().collect::<BTreeSet<_>>();
                 let inherited = enclosing.is_some();
                 if let Some(reader) = enclosing {
                     stage.stdin.push(reader);
@@ -2010,11 +2055,17 @@ impl<'a> Evaluator<'a> {
                     .pop()
                     .map(StderrCapture::finish)
                     .unwrap_or_default();
-                for pending in stage.jobs.started {
-                    collected.remove(&pending);
-                }
+                stage.jobs.targets.retain(|_, target| {
+                    if let Some(output) = &mut target.output {
+                        output.close_pipe();
+                        true
+                    } else {
+                        false
+                    }
+                });
                 StageOutcome {
-                    collected,
+                    forwarded: stage.jobs.forwarded.unwrap_or_default(),
+                    targets: stage.jobs.targets,
                     status,
                     diagnostics,
                     enclosing,
@@ -2096,11 +2147,23 @@ impl<'a> Evaluator<'a> {
             reader_gone: false,
             stdout_redirected: false,
             shared_charges: Vec::new(),
-            stderr_capture: vec![StderrCapture::new(&self.limits, &self.budget)],
+            stderr_capture: vec![self.capture_stderr(&Sink::Diagnostics)],
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
-            jobs: self.jobs.clone(),
+            jobs: ScriptJobs {
+                targets: self
+                    .jobs
+                    .targets
+                    .iter()
+                    .map(|(&id, started)| (id, started.inherited()))
+                    .collect(),
+                published: self.jobs.published.clone(),
+                printed: self.jobs.printed.clone(),
+                last: self.jobs.last,
+                forwarded: Some(Vec::new()),
+                ..Default::default()
+            },
             tail: TailHold::Off,
         })
     }
@@ -2117,8 +2180,9 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn scope(&self) -> Result<JobScope, LimitExceeded> {
+    fn scope(&self, files: &Arc<ReturnedFiles>) -> Result<JobScope, LimitExceeded> {
         Ok(JobScope {
+            files: Arc::downgrade(files),
             globals: Arc::clone(&self.globals),
             buffers: Arc::clone(&self.buffers),
             functions: self.functions.clone(),
@@ -2145,16 +2209,27 @@ impl<'a> Evaluator<'a> {
             self.write_line("Starting background jobs is not authorized.");
             return Ok(ExitCode::FAILURE);
         }
+        let files = Arc::default();
         let seed = JobSeed {
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
-            scope: self.scope()?,
+            scope: self.scope(&files)?,
             tree: self.budget.tree().clone(),
         };
         Ok(match control.start(seed) {
             Ok(id) => {
                 self.write_line(&format!("[{id}]"));
-                self.jobs.started.push(id);
+                let output = Destination::for_job(self, &Sink::Value);
+                self.jobs.targets.insert(
+                    id,
+                    Started {
+                        output: Some(output),
+                        files,
+                    },
+                );
+                if let Some(capture) = self.captures.last_mut() {
+                    capture.jobs.insert(id);
+                }
                 self.jobs.last = Some(id);
                 ExitCode::SUCCESS
             }
@@ -2163,6 +2238,122 @@ impl<'a> Evaluator<'a> {
                 ExitCode::FAILURE
             }
         })
+    }
+
+    fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
+        if let Collection::Collected { files, terminal } = collection {
+            return self.collect_local(id, files, Destination::Terminal, terminal);
+        }
+        let started = self.jobs.targets.remove(&id);
+        if started.is_none() {
+            if self.jobs.printed.contains(&id) {
+                return Ok(());
+            }
+            if let Some(deferred) = &mut self.jobs.at_join {
+                deferred.push((id, collection));
+                return Ok(());
+            }
+        }
+        let output = match started {
+            Some(Started {
+                output: Some(output),
+                files,
+            }) => {
+                let result = match collection {
+                    Collection::Exited(result) => Some(result),
+                    Collection::Evicted | Collection::Collected { .. } => None,
+                };
+                return self.collect_local(id, files, output, result);
+            }
+            inherited => {
+                if let Some(started) = inherited {
+                    self.publish_job_files(id, started.files)?;
+                }
+                if let Some(forwarded) = &mut self.jobs.forwarded {
+                    if let Collection::Exited(_) = collection {
+                        self.jobs.printed.insert(id);
+                    }
+                    forwarded.push((id, collection));
+                    return Ok(());
+                }
+                if let Some(capture) = self.captures.last_mut() {
+                    capture.jobs.insert(id);
+                }
+                Destination::for_job(self, &Sink::Value)
+            }
+        };
+        if let Collection::Exited(result) = collection
+            && self.jobs.printed.insert(id)
+        {
+            StageOut::job(output).wait_output(self, id, &result)?;
+        }
+        Ok(())
+    }
+
+    fn collect_local(
+        &mut self,
+        id: JobId,
+        files: Arc<ReturnedFiles>,
+        output: Destination,
+        mut result: Option<Arc<crate::JobResult>>,
+    ) -> Result<(), FatalError> {
+        let first = self.jobs.printed.insert(id);
+        if let Some(forwarded) = &mut self.jobs.forwarded {
+            let terminal = if let Destination::Terminal = output {
+                result.take()
+            } else {
+                None
+            };
+            forwarded.push((
+                id,
+                Collection::Collected {
+                    files: Arc::clone(&files),
+                    terminal,
+                },
+            ));
+        }
+        self.publish_job_files(id, files)?;
+        if first && let Some(result) = result {
+            StageOut::job(output).wait_output(self, id, &result)?;
+        }
+        Ok(())
+    }
+
+    fn publish_job_files(
+        &mut self,
+        id: JobId,
+        returned: Arc<ReturnedFiles>,
+    ) -> Result<(), LimitExceeded> {
+        let files = match Arc::try_unwrap(returned) {
+            Ok(files) => files.into_inner().transpose()?.unwrap_or_default(),
+            Err(shared) => {
+                let Some(files) = shared.get() else {
+                    return Ok(());
+                };
+                let mut copied = BTreeMap::new();
+                for (name, (bytes, _)) in files.as_ref().map_err(|error| *error)? {
+                    let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
+                    copied.insert(name.clone(), (bytes.clone(), charge));
+                }
+                copied
+            }
+        };
+        for (name, (bytes, charge)) in files {
+            if self
+                .jobs
+                .published
+                .get(&name)
+                .is_some_and(|newer| *newer > id)
+            {
+                continue;
+            }
+            self.unshare_buffers()?;
+            self.jobs.published.insert(name.clone(), id);
+            self.jobs.written.insert(name.clone());
+            self.buffer_charges.insert(name.clone(), vec![charge]);
+            Arc::make_mut(&mut self.buffers).insert(name, bytes);
+        }
+        Ok(())
     }
 
     fn copy_stdin(
@@ -2221,6 +2412,10 @@ impl<'a> Evaluator<'a> {
             }
         };
         self.open_buffers(&[&stdout, &stderr])?;
+        let capturing = stderr != Sink::Diagnostics;
+        if capturing {
+            self.stderr_capture.push(self.capture_stderr(&stderr));
+        }
         let previous_buffer = match &stdout {
             Sink::Buffer { name, .. } => self
                 .active_buffer
@@ -2229,11 +2424,6 @@ impl<'a> Evaluator<'a> {
             Sink::Diagnostics | Sink::Discard => self.active_buffer.take(),
         };
 
-        let capturing = stderr != Sink::Diagnostics;
-        if capturing {
-            self.stderr_capture
-                .push(StderrCapture::new(&self.limits, &self.budget));
-        }
         let piped = match input {
             StageInput::Piped(reader) => {
                 self.stdin.push(reader);
@@ -2251,13 +2441,10 @@ impl<'a> Evaluator<'a> {
         if stdout == Sink::Diagnostics {
             self.diagnostics_depth = Some(self.captures.len());
         }
-        let saved_stdout = (stdout != Sink::Value)
-            .then(|| self.stdout.take())
-            .flatten();
+        let redirected = self.stdout_redirected;
+        self.stdout_redirected |= stdout != Sink::Value;
         let flow = self.execute_statement(statement);
-        if stdout != Sink::Value {
-            self.stdout = saved_stdout;
-        }
+        self.stdout_redirected = redirected;
         self.discard_capture_depth = previous_discard;
         self.diagnostics_depth = previous_diagnostics;
         if stdout != Sink::Value {
@@ -2414,13 +2601,8 @@ impl<'a> Evaluator<'a> {
 
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
-            self.stderr_capture
-                .push(StderrCapture::new(&self.limits, &self.budget));
+            self.stderr_capture.push(self.capture_stderr(&stderr));
         }
-        let stage_stdout = match stdout {
-            Sink::Value => None,
-            Sink::Diagnostics | Sink::Discard | Sink::Buffer { .. } => self.stdout.take(),
-        };
         let redirected = self.stdout_redirected;
         self.stdout_redirected |= stdout != Sink::Value;
         let active_buffer = (stdout != Sink::Value)
@@ -2437,9 +2619,6 @@ impl<'a> Evaluator<'a> {
             self.active_buffer = active_buffer;
         }
         self.stdout_redirected = redirected;
-        if let Some(writer) = stage_stdout {
-            self.stdout = Some(writer);
-        }
         // The stderr capture is removed before the fallible step that follows can return early, so
         // a fatal error can never leave a capture installed that silently swallows the rest of the
         // script's diagnostics.
@@ -2482,11 +2661,11 @@ impl<'a> Evaluator<'a> {
 
     fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), LimitExceeded> {
         for sink in sinks {
-            if let Sink::Buffer {
-                name,
-                append: false,
-            } = sink
-            {
+            if let Sink::Buffer { name, append } = sink {
+                self.jobs.written.insert(name.clone());
+                if *append && self.buffers.contains_key(name) {
+                    continue;
+                }
                 self.unshare_buffers()?;
                 Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
                 self.buffer_charges.remove(name);
@@ -2727,16 +2906,6 @@ impl<'a> Evaluator<'a> {
                 return Ok(Executed::Result(CommandResult::status(ExitCode::FAILURE)));
             }
             ParsedStream::Cat([]) => {
-                if self.stdout.is_none()
-                    && self.captures.is_empty()
-                    && self.stdout_redirected
-                    && self.active_buffer_name().is_none()
-                    && stdout_sink != &Sink::Diagnostics
-                {
-                    return Ok(Executed::Result(
-                        CommandResult::value(Value::Null).without_newline(),
-                    ));
-                }
                 let outcome = self.copy_stdin(input, stdout_sink);
                 return self.completed(outcome);
             }
@@ -2924,7 +3093,7 @@ impl<'a> Evaluator<'a> {
         let mut context = BuiltinContext {
             invoker: self.invoker,
             budget: &mut self.budget,
-            started_jobs: &mut self.jobs.started,
+            jobs: &mut self.jobs,
         };
         let outcome = run(&mut context, arguments, None);
         self.completed(outcome)
@@ -3201,7 +3370,7 @@ impl<'a> Evaluator<'a> {
 
         // Resolve and open redirects once, at command start. Only the late diagnostics
         // arrive here, after the producers have joined and the broker has replied.
-        let mut capture = StderrCapture::new(&self.limits, &self.budget);
+        let mut capture = self.capture_stderr(&stderr);
         if !upstream {
             capture.push(&format!(
                 "{capability}: write discarded: an earlier stage of the pipeline failed"
@@ -3428,9 +3597,6 @@ impl<'a> Evaluator<'a> {
                 }
                 StageInput::Inherited => false,
             };
-            let saved_stdout = (*stdout_sink != Sink::Value)
-                .then(|| this.stdout.take())
-                .flatten();
             let previous_discard = this.discard_capture_depth;
             let previous_diagnostics = this.diagnostics_depth;
             let enclosing_loops = std::mem::take(&mut this.loop_depth);
@@ -3444,9 +3610,6 @@ impl<'a> Evaluator<'a> {
             }
             let flow = this.execute_program(&body);
             this.loop_depth = enclosing_loops;
-            if *stdout_sink != Sink::Value {
-                this.stdout = saved_stdout;
-            }
             this.discard_capture_depth = previous_discard;
             this.diagnostics_depth = previous_diagnostics;
             if piped {
@@ -5062,7 +5225,7 @@ impl<'a> Evaluator<'a> {
             let function_names = this.function_names.clone();
             let options = this.options;
             this.options.errexit = false;
-            this.captures.push(Vec::new());
+            this.captures.push(Substitution::default());
             let flow = this.execute_program(program);
             let flow = match flow {
                 Ok(Flow::Exit(status)) if this.options.errexit => {
@@ -5071,7 +5234,7 @@ impl<'a> Evaluator<'a> {
                 }
                 flow => flow,
             };
-            let captured = this.captures.pop().unwrap_or_default();
+            let captured = this.captures.pop().unwrap_or_default().values;
             let status = this.last_status;
             this.frames = saved_frames;
             this.globals = globals;

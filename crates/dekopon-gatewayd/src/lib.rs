@@ -221,11 +221,11 @@ where
         .capabilities()
         .await
         .map_err(GatewaydError::BrokerProbe)?;
-    let (broker_digest, outcome) = broker_client
+    let broker_generation = broker_client
         .observe_generation()
         .await
         .map_err(GatewaydError::BrokerProbe)?;
-    if outcome != dekopon_broker_protocol::GenerationOutcome::Active {
+    if broker_generation.outcome != dekopon_broker_protocol::GenerationOutcome::Active {
         return Err(GatewaydError::BrokerGeneration);
     }
     tracing::info!(
@@ -430,7 +430,7 @@ where
     .with_reload_owners(
         config_path.to_path_buf(),
         candidate,
-        broker_digest,
+        broker_generation,
         gateway::ResidentModels {
             credentials: Arc::clone(&configured),
             proxy: boot_proxy,
@@ -950,6 +950,7 @@ pub async fn check_diff(
 }
 
 pub(crate) struct Candidate {
+    files: Vec<dekopon_broker_protocol::gateway_control::ConfigFile>,
     pub(crate) sources: config::GatewaySources,
     pub(crate) config: ResolvedConfig,
     pub(crate) routes: RoutingTable,
@@ -1084,16 +1085,11 @@ async fn load_candidate_with_service(
     }
     let candidate = match (config, routes, catalog) {
         (Some(config), Some(routes), Some(catalog)) if report.problems.is_empty() => {
-            let after_config = config::source_snapshot(config_path, None, current_uid()).await;
-            let after_catalog =
-                config::source_snapshot(catalog.source(), Some(&catalog), current_uid()).await;
-            match (before_config, after_config, after_catalog) {
-                (Ok(before), Ok(after), Ok(catalog_after)) if before == after => {
-                    let sources = config::GatewaySources {
-                        ca_bundles: config.ca_sources.clone(),
-                        config: after,
-                        catalog: catalog_after,
-                    };
+            let loaded =
+                config::serving_sources(config_path, &catalog, &config.ca_sources, current_uid())
+                    .await;
+            match (before_config, loaded) {
+                (Ok(before), Ok((sources, files))) if before == sources.config => {
                     let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
                     match changes {
                         Ok(Some(changes)) if !changes.restart_required.is_empty() => {
@@ -1106,6 +1102,7 @@ async fn load_candidate_with_service(
                             None
                         }
                         Ok(_) => Some(Candidate {
+                            files,
                             sources,
                             config,
                             routes,
@@ -1117,7 +1114,7 @@ async fn load_candidate_with_service(
                         }
                     }
                 }
-                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                (Err(error), _) | (_, Err(error)) => {
                     report.problems.push(error.into());
                     None
                 }
@@ -1454,6 +1451,7 @@ mod openrouter_startup_tests {
             classes: Vec::new(),
             modalities: Vec::new(),
             generation: None,
+            description: None,
             effort: None,
             routing: None,
             cache: None,

@@ -107,7 +107,7 @@ pub(crate) enum FatalError {
 pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
-    pub started_jobs: &'a mut Vec<dekopon_process::JobId>,
+    pub jobs: &'a mut crate::job::ScriptJobs,
 }
 
 impl BuiltinContext<'_> {
@@ -145,8 +145,21 @@ builtins! {
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
-    Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N returns JSON with id, outcome, exit, output (a window), truncated, total bytes and lines, assets and any asset_errors. kept.spool names the file and kept.whole says whether it is complete. kept.nowhere explains why there is no file. Use assets for this turn’s references.";
-    Wait => "wait", "Wait for this script's remaining jobs or named ids. Save $! after each start, then read each with jobs --result N.";
+    Jobs => "jobs", "list the jobs you started in this chat.
+  -p          numbers only
+  --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
+              kept.spool or kept.nowhere, assets
+Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
+Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
+python run. Together they take as long as the slowest.
+Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
+because each extra step costs more than a read.
+Costs: jobs share this turn's capability calls, and all chats share the slots.
+A job you don't wait for keeps running after your reply, with the same permissions and only the calls
+that are left. Its output starts another turn for you.";
+    Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
+The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
+If the script's time runs out first, the job keeps going and reports back later.";
     Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
@@ -470,7 +483,7 @@ pub(crate) mod test_support {
         let mut context = BuiltinContext {
             invoker,
             budget: &mut budget,
-            started_jobs: &mut Vec::new(),
+            jobs: &mut Default::default(),
         };
         let arguments = arguments
             .iter()
@@ -490,7 +503,7 @@ pub(crate) mod test_support {
         let mut context = BuiltinContext {
             invoker: &invoker,
             budget: &mut budget,
-            started_jobs: &mut Vec::new(),
+            jobs: &mut Default::default(),
         };
         let arguments = arguments
             .iter()
