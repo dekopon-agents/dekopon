@@ -1,7 +1,7 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{self, PipeReader, PipeWriter, ReadOutcome, WriteOutcome};
 use dekopon_process::{
-    ExitCode, JOBS_OFF, JobId, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
+    ExitCode, JobId, JobOutcome, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
     TreeContext,
 };
 mod array;
@@ -30,7 +30,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, JobSeed, ScriptOutcome,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, ScriptOutcome,
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
         CaseStatement, Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument,
@@ -253,19 +253,29 @@ impl Builtin {
                 return evaluator.run_simple_builtin(builtins::misc::sleep, arguments, input);
             }
             Self::Jobs => {
-                let mut executed =
+                let executed =
                     evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input)?;
-                if let Executed::Result(result) = &mut executed
-                    && let Some(job) = result.job.take()
-                {
-                    StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
-                        &mut result.value,
-                        &mut evaluator.output,
-                        &job.output,
-                        evaluator.budget.strategy().map(Arc::as_ref),
-                    );
+                let mut result = match executed {
+                    Executed::Flow(_) => return Ok(executed),
+                    Executed::Result(result) => result,
+                };
+                match result.job.take() {
+                    Some(builtins::jobs::Display::Result(job)) => {
+                        StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
+                            &mut result.value,
+                            &mut evaluator.output,
+                            &job.output,
+                            evaluator.budget.strategy().map(Arc::as_ref),
+                        );
+                    }
+                    Some(builtins::jobs::Display::Room(line)) => {
+                        evaluator.emit_to(result, stdout_sink)?;
+                        evaluator.write_line(&line);
+                        result = CommandResult::status(ExitCode::SUCCESS);
+                    }
+                    None => {}
                 }
-                return Ok(executed);
+                return Ok(Executed::Result(result));
             }
             Self::Wait => {
                 let executed = evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
@@ -703,7 +713,7 @@ pub(crate) fn run_with_tree(
         jobs: ScriptJobs::default(),
         tail: TailHold::Off,
     };
-    let exit_code = conclude(&mut evaluator, |evaluator| {
+    let (exit_code, _) = conclude(&mut evaluator, |evaluator| {
         evaluator.execute_program(&program)
     });
     ScriptOutcome {
@@ -725,6 +735,16 @@ pub(crate) fn run_seed(
     limits: Limits,
     tree: &TreeContext,
 ) -> crate::SeedOutcome {
+    evaluate_seed(seed, invoker, limits, tree, nesting::Nesting::root()).0
+}
+
+fn evaluate_seed(
+    seed: JobSeed,
+    invoker: &dyn CapabilityInvoker,
+    limits: Limits,
+    tree: &TreeContext,
+    nesting: nesting::Nesting,
+) -> (crate::SeedOutcome, Option<LimitExceeded>) {
     let JobSeed {
         statement,
         scope,
@@ -734,7 +754,7 @@ pub(crate) fn run_seed(
     let mut evaluator = Evaluator {
         invoker,
         budget: Budget::start_tree(limits, tree.clone()),
-        nesting: nesting::Nesting::root(),
+        nesting,
         limits,
         output: OutputBuffer::new(&limits).spooling(Some(
             tree.tool_output
@@ -767,12 +787,14 @@ pub(crate) fn run_seed(
         counters: telemetry::ScriptCounters::default(),
         last_status: scope.last_status,
         last_substitution_status: ExitCode::SUCCESS,
-        jobs: ScriptJobs::default(),
+        jobs: ScriptJobs {
+            local: scope.local,
+            ..Default::default()
+        },
         tail: TailHold::Off,
     };
-    let charged = evaluator.adopt();
-    let exit_code = conclude(&mut evaluator, |evaluator| {
-        charged.map_err(FatalError::Limit)?;
+    let (exit_code, limit) = conclude(&mut evaluator, |evaluator| {
+        evaluator.adopt()?;
         evaluator.execute_statement(&statement)
     });
     if let Some(files) = scope.files.upgrade()
@@ -795,16 +817,20 @@ pub(crate) fn run_seed(
             .collect();
         files.get_or_init(|| written);
     }
-    crate::SeedOutcome {
-        exit_code,
-        output: evaluator.output,
-    }
+    (
+        crate::SeedOutcome {
+            exit_code,
+            output: evaluator.output,
+        },
+        limit,
+    )
 }
 
 fn conclude(
     evaluator: &mut Evaluator<'_>,
     body: impl FnOnce(&mut Evaluator<'_>) -> Result<Flow, FatalError>,
-) -> ExitCode {
+) -> (ExitCode, Option<LimitExceeded>) {
+    let mut limit = None;
     let script = telemetry::script_span();
     let exit_code = {
         let _entered = script.enter();
@@ -819,6 +845,9 @@ fn conclude(
             }
             Err(fatal) => {
                 script.record("outcome", telemetry::fatal_outcome(&fatal));
+                if let FatalError::Limit(error) = &fatal {
+                    limit = Some(*error);
+                }
                 evaluator.report_fatal(&fatal)
             }
         }
@@ -826,7 +855,7 @@ fn conclude(
     evaluator.counters.record_on(&script);
 
     evaluator.output.finish();
-    exit_code
+    (exit_code, limit)
 }
 
 enum IndexKeys {
@@ -954,6 +983,7 @@ struct HeldTail<'a> {
 }
 
 pub(crate) struct JobScope {
+    local: Arc<crate::job::LocalJobs>,
     files: std::sync::Weak<ReturnedFiles>,
     globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
@@ -2147,6 +2177,7 @@ impl<'a> Evaluator<'a> {
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
             jobs: ScriptJobs {
+                local: Arc::clone(&self.jobs.local),
                 targets: self
                     .jobs
                     .targets
@@ -2177,6 +2208,7 @@ impl<'a> Evaluator<'a> {
 
     fn scope(&self, files: &Arc<ReturnedFiles>) -> Result<JobScope, LimitExceeded> {
         Ok(JobScope {
+            local: Arc::clone(&self.jobs.local),
             files: Arc::downgrade(files),
             globals: Arc::clone(&self.globals),
             buffers: Arc::clone(&self.buffers),
@@ -2188,11 +2220,22 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    fn seed(
+        &self,
+        background: &Background,
+        files: &Arc<ReturnedFiles>,
+    ) -> Result<JobSeed, LimitExceeded> {
+        Ok(JobSeed {
+            statement: Arc::clone(&background.statement),
+            text: Arc::clone(&background.text),
+            scope: self.scope(files)?,
+            tree: self.budget.tree().clone(),
+        })
+    }
+
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, LimitExceeded> {
-        let Some(control) = self.invoker.job_control() else {
-            self.write_line(JOBS_OFF);
-            return Ok(ExitCode::FAILURE);
-        };
+        let local = Arc::clone(&self.jobs.local);
+        let control = self.invoker.job_control().unwrap_or(local.as_ref());
         if control.requires_authorization()
             && !crate::authorize_host_action(
                 self.invoker,
@@ -2201,17 +2244,23 @@ impl<'a> Evaluator<'a> {
                 self.budget.tree(),
             )
         {
-            self.write_line("Starting background jobs is not authorized.");
+            self.write_line(
+                "Starting background jobs is not authorized. Run the command without `&`.",
+            );
             return Ok(ExitCode::FAILURE);
         }
         let files = Arc::default();
-        let seed = JobSeed {
-            statement: Arc::clone(&background.statement),
-            text: Arc::clone(&background.text),
-            scope: self.scope(&files)?,
-            tree: self.budget.tree().clone(),
-        };
-        Ok(match control.start(seed) {
+        let started = control
+            .start(self.seed(background, &files)?)
+            .or_else(|error| {
+                let reason = error.foreground_reason().ok_or(error)?;
+                self.write_line(&format!("{reason}, so this job runs in the foreground"));
+                self.nested(|evaluator| {
+                    let seed = evaluator.seed(background, &files)?;
+                    evaluator.run_foreground(control, seed)
+                })
+            });
+        Ok(match started {
             Ok(id) => {
                 self.write_line(&format!("[{id}]"));
                 let output = Destination::for_job(self, &Sink::Value);
@@ -2228,11 +2277,55 @@ impl<'a> Evaluator<'a> {
                 self.jobs.last = Some(id);
                 ExitCode::SUCCESS
             }
+            Err(JobRefusal::Limit(error)) => return Err(error),
             Err(refusal) => {
                 self.write_line(&refusal.to_string());
                 ExitCode::FAILURE
             }
         })
+    }
+
+    fn run_foreground(
+        &self,
+        control: &dyn crate::JobControl,
+        seed: JobSeed,
+    ) -> Result<JobId, JobRefusal> {
+        let text = Arc::clone(seed.text());
+        let started = std::time::Instant::now();
+        let (ran, limit) = evaluate_seed(
+            seed,
+            self.invoker,
+            self.limits,
+            self.budget.tree(),
+            self.nesting.fork(),
+        );
+        let exit = ran.exit_code;
+        let result = crate::JobResult {
+            exit,
+            outcome: match limit {
+                Some(LimitExceeded::Cancelled) => JobOutcome::Cancelled,
+                Some(LimitExceeded::Deadline { .. }) => JobOutcome::Deadline,
+                None if exit == ExitCode::SUCCESS => JobOutcome::Succeeded,
+                None
+                | Some(
+                    LimitExceeded::Steps { .. }
+                    | LimitExceeded::CapabilityCalls { .. }
+                    | LimitExceeded::RecursionDepth { .. }
+                    | LimitExceeded::ShellThreads { .. }
+                    | LimitExceeded::ValueBytes { .. },
+                ) => JobOutcome::Failed,
+            },
+            output: ran
+                .output
+                .settle_job(|whole| control.keep_output(self.invoker, whole)),
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        };
+        let id = control.file(text, started, result)?;
+        match limit {
+            Some(error) => Err(JobRefusal::Limit(error)),
+            None => Ok(id),
+        }
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {

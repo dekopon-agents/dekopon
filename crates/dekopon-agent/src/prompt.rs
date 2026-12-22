@@ -2508,7 +2508,7 @@ tools. Optional `as`: current participant handle in mapped channels; ignored on 
 `[exit code: N]` trailer.
 
 - `a & b & wait` runs slow, independent commands side by side and prints what each wrote. \
-Files appear then. A job you don't wait for outlives your reply and reports later. Costs: `jobs --help`.
+Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
 - Run provider commands like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
@@ -5000,6 +5000,7 @@ mod tests {
         let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
         assert!(words <= 300, "{words} words: cut before appending");
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
+        assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("prints what each wrote. Files appear then."));
     }
 

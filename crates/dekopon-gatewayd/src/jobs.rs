@@ -15,7 +15,10 @@ use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
-use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait};
+use dekopon_shell::{
+    FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobRoom, JobSeed,
+    JobWait,
+};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
@@ -130,11 +133,63 @@ struct Table {
 }
 
 impl Table {
+    fn insert(
+        &mut self,
+        (owner, turn_received_at): (JobOwner, Instant),
+        anchor: &Anchor,
+        text: Arc<str>,
+        started: Instant,
+        state: RowState,
+    ) -> &mut Row {
+        let id = JobId::new(self.next);
+        self.next += 1;
+        self.rows.push_back_mut(Row {
+            id,
+            owner,
+            conversation: anchor.conversation().clone(),
+            text,
+            state,
+            started,
+            turn_received_at,
+            invitation: None,
+            ended_by_invitation: false,
+            unstopped_work: None,
+            cancel: None,
+            stop: None,
+            stopped_by_owner: false,
+            waiters: 0,
+            waited: false,
+        })
+    }
+
+    fn trim_results(&mut self) {
+        while self.rows.len() > FINISHED_JOBS {
+            let finished =
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| match row.state {
+                        RowState::Running => None,
+                        RowState::Finished { ended, .. } => Some((index, ended, row.waiters)),
+                    });
+            if finished.clone().count() <= FINISHED_JOBS {
+                break;
+            }
+            let Some((index, ..)) = finished
+                .filter(|(_, _, waiters)| *waiters == 0)
+                .min_by_key(|(_, ended, _)| *ended)
+            else {
+                break;
+            };
+            self.rows.remove(index);
+        }
+    }
+
     fn owned(&mut self, owner: &JobOwner, id: JobId) -> Result<&mut Row, JobRefusal> {
         self.rows
             .iter_mut()
             .find(|row| row.id == id && row.owner == *owner)
-            .ok_or(JobRefusal::NotYours)
+            .ok_or(JobRefusal::NotYours(id))
     }
 }
 
@@ -152,6 +207,34 @@ pub(crate) struct Jobs {
     notice_receiver: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
+}
+
+enum Execution {
+    Background,
+    Foreground,
+}
+
+fn record_finish(
+    anchor: &Anchor,
+    id: JobId,
+    result: &JobResult,
+    after: Duration,
+    execution: Execution,
+) {
+    let foreground = match execution {
+        Execution::Background => false,
+        Execution::Foreground => true,
+    };
+    tracing::info!(name: "job.finished", target: "job", {
+        job.id = %id,
+        job.foreground = foreground,
+        job.outcome = result.outcome.as_str(),
+        job.exit_code = result.exit.get(),
+        agent = %anchor.agent(),
+        conversation.id = %anchor.conversation().key(),
+        subject = %anchor.subject().canonical(),
+        duration_ms = after.as_millis() as u64,
+    }, "job.finished");
 }
 
 impl Jobs {
@@ -255,47 +338,21 @@ impl Jobs {
             Ok(permit) => permit,
             Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => return Err(full),
         };
-        let evict = if table.rows.len() >= self.maximum {
-            Some(
-                table
-                    .rows
-                    .iter()
-                    .position(|row| match row.state {
-                        RowState::Running => false,
-                        RowState::Finished { .. } => row.waiters == 0,
-                    })
-                    .ok_or(full)?,
-            )
-        } else {
-            None
-        };
         let thread = self
             .thread_owner
             .reserve(threads)
             .map_err(JobRefusal::Limit)?;
-        if let Some(index) = evict {
-            table.rows.remove(index);
-        }
         let (handle, signal) = CancelSignal::pair();
-        let id = JobId::new(table.next);
-        table.next += 1;
-        table.rows.push_back(Row {
-            id,
-            owner,
-            conversation: anchor.conversation().clone(),
+        let row = table.insert(
+            (owner, turn_received_at),
+            &anchor,
             text,
-            state: RowState::Running,
-            started: Instant::now(),
-            turn_received_at,
-            invitation: invitation.cloned(),
-            ended_by_invitation: false,
-            unstopped_work: None,
-            cancel: Some(handle),
-            stop: None,
-            stopped_by_owner: false,
-            waiters: 0,
-            waited: false,
-        });
+            Instant::now(),
+            RowState::Running,
+        );
+        row.invitation = invitation.cloned();
+        row.cancel = Some(handle);
+        let id = row.id;
         drop(table);
         Ok(Admitted {
             run: JobRun {
@@ -364,6 +421,7 @@ impl Jobs {
                 now.saturating_duration_since(row.started),
             )
         });
+        table.trim_results();
         drop(permit);
         drop(table);
         let (shutdown, by_owner) = finished.as_ref().map_or((false, false), |(stop, ..)| *stop);
@@ -376,17 +434,7 @@ impl Jobs {
         self.ended.notify_all();
         if let Some((_, result, waited, text, after)) = finished {
             let outcome = result.outcome;
-            let record = || {
-                tracing::info!(name: "job.finished", target: "job", {
-                        job.id = %id,
-                        job.outcome = outcome.as_str(),
-                        job.exit_code = result.exit.get(),
-                        agent = %run.anchor.agent(),
-                        conversation.id = %run.anchor.conversation().key(),
-                        subject = %run.anchor.subject().canonical(),
-                        duration_ms = after.as_millis() as u64,
-                    }, "job.finished");
-            };
+            let record = || record_finish(&run.anchor, id, &result, after, Execution::Background);
             if let Some(span) = &run.completed_span {
                 span.in_scope(record);
             } else {
@@ -445,7 +493,7 @@ impl Jobs {
         reader: Option<&SessionAssets>,
     ) -> Result<Arc<JobResult>, JobRefusal> {
         let (mut result, scope) = match &self.table.lock().owned(owner, id)?.state {
-            RowState::Running => return Err(JobRefusal::Running),
+            RowState::Running => return Err(JobRefusal::Running(id)),
             RowState::Finished { result, scope, .. } => (Arc::clone(result), scope.clone()),
         };
         if let Some(scope) = scope {
@@ -583,7 +631,7 @@ impl Jobs {
         let mut table = self.table.lock();
         let row = table.owned(owner, id)?;
         match row.state {
-            RowState::Finished { .. } => Err(JobRefusal::Finished),
+            RowState::Finished { .. } => Err(JobRefusal::Finished(id)),
             RowState::Running => {
                 row.stop.get_or_insert(Stop::Killed);
                 if let Some(handle) = &row.cancel {
@@ -703,6 +751,7 @@ impl Drop for Waiters<'_> {
                 row.waiters -= 1;
             }
         }
+        self.table.trim_results();
     }
 }
 
@@ -1020,14 +1069,9 @@ impl JobContext {
         let expired = tree.expired();
         Ended {
             exit: outcome.exit_code,
-            output: outcome.output.settle_job(|whole| match self.trigger() {
-                Trigger::Probe => dekopon_shell::Kept::Failed {
-                    reason: "watch probes are read-only".into(),
-                },
-                Trigger::Message | Trigger::Wake | Trigger::Job => {
-                    crate::spools::Live::default().keep(&leg, whole)
-                }
-            }),
+            output: outcome
+                .output
+                .settle_job(|whole| self.keep_output(&leg, whole)),
             assets: attachments.and_then(|(assets, slot)| {
                 let ids = slot.take_job_assets();
                 (!ids.is_empty()).then(|| (Arc::new(assets.access().clone()), ids))
@@ -1162,6 +1206,72 @@ impl JobControl for JobContext {
             ),
         }
         Ok(id)
+    }
+
+    fn keep_output(
+        &self,
+        invoker: &dyn dekopon_shell::CapabilityInvoker,
+        whole: &dekopon_shell::WholeOutput,
+    ) -> dekopon_shell::Kept {
+        match self.trigger() {
+            Trigger::Probe => dekopon_shell::Kept::Failed {
+                reason: "watch probes are read-only".into(),
+            },
+            Trigger::Message | Trigger::Wake | Trigger::Job => {
+                crate::spools::Live::default().keep(invoker, whole)
+            }
+        }
+    }
+
+    fn file(
+        &self,
+        text: Arc<str>,
+        started: Instant,
+        result: JobResult,
+    ) -> Result<JobId, JobRefusal> {
+        let result = Arc::new(result);
+        let mut table = self.jobs.table.lock();
+        let ended = Instant::now();
+        let id = table
+            .insert(
+                (self.owner.clone(), self.turn_received_at),
+                &self.anchor,
+                text,
+                started,
+                RowState::Finished {
+                    result: Arc::clone(&result),
+                    scope: None,
+                    ended,
+                },
+            )
+            .id;
+        table.trim_results();
+        drop(table);
+        record_finish(
+            &self.anchor,
+            id,
+            &result,
+            ended.duration_since(started),
+            Execution::Foreground,
+        );
+        Ok(id)
+    }
+
+    fn room(&self, tree: &TreeContext) -> JobRoom {
+        let free = if self.jobs.table.lock().sealed {
+            0
+        } else {
+            self.jobs.permits.available_permits()
+        };
+        let runtime = match self.origin {
+            Origin::Turn if free > 0 => self.limits.timeout,
+            Origin::Turn | Origin::Tree(_) => tree.remaining(),
+        };
+        JobRoom {
+            free,
+            maximum: self.jobs.maximum,
+            runtime,
+        }
     }
 
     fn list(&self) -> Vec<JobSummary> {
@@ -1363,7 +1473,7 @@ pub(crate) mod tests {
             for row in self.jobs.list(&self.owner) {
                 assert!(matches!(
                     self.jobs.kill(&self.owner, row.id),
-                    Ok(()) | Err(JobRefusal::Finished)
+                    Ok(()) | Err(JobRefusal::Finished(_))
                 ));
             }
             let ended = settled(|| {

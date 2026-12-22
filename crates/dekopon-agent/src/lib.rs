@@ -810,6 +810,10 @@ impl CapabilityInvoker for BrokerLeg {
         }
     }
 
+    fn spool_output(&self, whole: &WholeOutput, name: String) -> Kept {
+        self.keep_output(whole, name)
+    }
+
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.jobs.as_deref()
     }

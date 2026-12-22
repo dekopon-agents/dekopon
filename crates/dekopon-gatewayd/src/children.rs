@@ -419,9 +419,13 @@ pub(crate) mod tests {
                 output_tokens: Some(234),
                 ..ModelUsage::default()
             });
-            let answered = messages
-                .iter()
-                .any(|message| matches!(message, ModelMessage::ToolResults { .. }));
+            let output = messages.iter().find_map(|message| match message {
+                ModelMessage::ToolResults { content, .. } => Some(content),
+                ModelMessage::System { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::Journal { .. } => None,
+            });
             if prompt.contains("[fail]") {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
@@ -430,7 +434,17 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[probe]") && !answered {
+            } else if prompt.contains("[jobs]")
+                && let Some(output) = output
+            {
+                Ok(AssistantTurn::new(Some(output.clone()), Vec::new(), usage))
+            } else if (prompt.contains("[probe]") || prompt.contains("[jobs]")) && output.is_none()
+            {
+                let command = if prompt.contains("[jobs]") {
+                    "echo first & echo second & wait"
+                } else {
+                    "probe"
+                };
                 Ok(AssistantTurn::new(
                     None,
                     vec![ModelToolCall {
@@ -438,7 +452,7 @@ pub(crate) mod tests {
                         kind: "function".to_owned(),
                         function: ModelFunctionCall {
                             name: "bash".to_owned(),
-                            arguments: json!({"command": "probe"}).to_string(),
+                            arguments: json!({"command": command}).to_string(),
                         },
                     }],
                     usage,
@@ -1072,10 +1086,15 @@ pub(crate) mod tests {
         assert_eq!(jobs.free_permits(), 0);
 
         let answer = fixture
-            .writer(Duration::from_secs(60), task("say hi"))
+            .writer(Duration::from_secs(60), task("[jobs]"))
             .await;
 
-        assert_eq!(answer.unwrap(), "child answer");
+        let output = answer.unwrap();
+        assert!(
+            output.contains("[2]\nfirst\nsecond\n[exit code: 0]"),
+            "{output}"
+        );
+        assert_eq!(output.matches("runs in the foreground").count(), 2);
         drop(job);
     }
 

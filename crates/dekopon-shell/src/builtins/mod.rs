@@ -16,7 +16,7 @@ pub(crate) mod xargs;
 
 #[derive(Debug)]
 pub(crate) struct CommandResult {
-    pub job: Option<std::sync::Arc<crate::JobResult>>,
+    pub job: Option<jobs::Display>,
     pub value: Value,
     pub status: ExitCode,
     pub suppress_newline: bool,
@@ -130,22 +130,23 @@ builtins! {
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
-    Jobs => "jobs", "list the jobs you started in this chat.
+    Jobs => "jobs", "list the jobs you started in this chat, then the room left.
   -p          numbers only
   --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
-Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
+Start one with `command &`, for example `sleep 2 & echo ready; wait`. `$!` is its number, and `wait` prints what it wrote.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
 Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
 because each extra step costs more than a read.
-Costs: jobs share this turn's capability calls, and all chats share the slots.
-A job you don't wait for keeps running after your reply, with the same permissions and only the calls
+Costs: jobs share this turn's capability calls, and all chats share the slots. With no slot free the
+job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
+A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
 that are left. Its output starts another turn for you.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
-If the script's time runs out first, the job keeps going and reports back later.";
-    Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
+If the script's time runs out first, a background job keeps going and reports back later.";
+    Kill => "kill", "stop jobs by number. What a job already did stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";

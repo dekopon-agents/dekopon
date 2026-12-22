@@ -84,7 +84,8 @@ mod builtins;
 mod interp;
 mod job;
 pub use job::{
-    JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait, START_JOB_CAPABILITY,
+    FINISHED_JOBS, JobControl, JobOutput, JobRefusal, JobResult, JobRoom, JobSeed, JobWait,
+    START_JOB_CAPABILITY,
 };
 mod jq_worker;
 mod lexer;
@@ -412,6 +413,10 @@ pub trait CapabilityInvoker: Send + Sync {
 
     fn script_finished(&self) {}
 
+    fn spool_output(&self, _whole: &WholeOutput, _name: String) -> Kept {
+        Kept::Nowhere
+    }
+
     fn job_control(&self) -> Option<&dyn JobControl> {
         None
     }
@@ -491,6 +496,10 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn script_finished(&self) {
         self.as_ref().script_finished();
+    }
+
+    fn spool_output(&self, whole: &WholeOutput, name: String) -> Kept {
+        self.as_ref().spool_output(whole, name)
     }
 
     fn job_control(&self) -> Option<&dyn JobControl> {

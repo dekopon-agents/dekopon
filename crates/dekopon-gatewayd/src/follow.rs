@@ -923,6 +923,13 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn script_finished(&self) {
         self.inner.script_finished();
     }
+    fn spool_output(
+        &self,
+        whole: &dekopon_shell::WholeOutput,
+        name: String,
+    ) -> dekopon_shell::Kept {
+        self.inner.spool_output(whole, name)
+    }
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.inner.job_control()
     }

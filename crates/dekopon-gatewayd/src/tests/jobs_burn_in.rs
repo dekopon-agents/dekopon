@@ -42,8 +42,7 @@ fn event<'a>(records: &'a [Record], name: &str) -> &'a Record {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_third_start_at_the_default_limit_is_refused_across_two_people_and_succeeds_once_one_ends()
- {
+async fn a_third_start_runs_in_the_foreground_until_another_person_releases_a_slot() {
     let directory = temporary();
     let (broker, _observed) =
         super::jobs_e2e::host_stub_broker(directory.path(), listings(6, &["cli-probe.upper"]))
@@ -51,7 +50,7 @@ async fn a_third_start_at_the_default_limit_is_refused_across_two_people_and_suc
     let models = ModelScript::new([
         script_call("sleep 30 &\nsleep 30 &"),
         answer("A"),
-        script_call("sleep 1 &\necho status=$?"),
+        script_call("echo here &\necho status=$?"),
         answer("B"),
         script_call("sleep 1 &\nwait\necho status=$?"),
         answer("B again"),
@@ -62,17 +61,22 @@ async fn a_third_start_at_the_default_limit_is_refused_across_two_people_and_suc
         2,
         crate::config::DEFAULT_MAX_JOBS,
     );
+    let mut notices = runner.jobs.take_notices();
     let route = job_route(Duration::from_secs(10), Duration::from_secs(30));
     let a = from("a", "start");
     let mut b = from("b", "start");
     b.conversation.id = "other".to_owned();
     let (oa, ob) = (JobOwner::of(&a), JobOwner::of(&b));
     tool_output_of(&runner, &models, route.clone(), a).await;
-    let start = Instant::now();
     let output = tool_output_of(&runner, &models, route.clone(), b.clone()).await;
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert!(output.lines().any(|line| line == "status=1"), "{output}");
-    assert!(runner.jobs.list(&ob).is_empty());
+    assert!(
+        output.contains(
+            "all 2 background slots are busy, so this job runs in the foreground\n[3]\nstatus=0"
+        ),
+        "{output}"
+    );
+    assert_eq!(finished(&runner.jobs.list(&ob)[0]).0, JobOutcome::Succeeded);
+    assert!(notices.try_recv().is_err());
     let rows = runner.jobs.list(&oa);
     assert_eq!(rows.len(), 2);
     assert!(
@@ -89,13 +93,15 @@ async fn a_third_start_at_the_default_limit_is_refused_across_two_people_and_suc
     let output = tool_output_of(&runner, &models, route, b).await;
     assert!(output.lines().any(|line| line == "status=0"), "{output}");
     assert_eq!(
-        finished(&runner.jobs.list(&ob)[0]),
+        finished(&runner.jobs.list(&ob)[1]),
         (JobOutcome::Succeeded, ExitCode::SUCCESS)
     );
     let rows = runner.jobs.list(&oa);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, JobId::new(2));
-    assert!(matches!(rows[0].state, JobState::Running { .. }));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].id, JobId::new(2));
+    assert!(matches!(rows[1].state, JobState::Running { .. }));
+    assert!(!output.contains("foreground"));
+    assert_eq!(runner.jobs.list(&ob).len(), 2);
     runner.jobs.kill(&oa, JobId::new(2)).unwrap();
     settled(&runner.jobs, &oa, Duration::from_secs(3)).await;
 }
@@ -120,6 +126,7 @@ async fn a_job_past_its_deadline_ends_deadline_with_exit_124_and_sends_one_notic
     }.with_subscriber(dispatch).await;
     let records = capture.records();
     let row = event(&records, "job.finished");
+    assert_eq!(row.field("job.foreground"), Some("false"));
     assert_eq!(row.field("job.outcome"), Some("deadline"));
     assert_eq!(row.field("job.exit_code"), Some("124"));
     assert!((2000..3000).contains(&row.field("duration_ms").unwrap().parse::<u64>().unwrap()));
@@ -550,4 +557,44 @@ async fn job_words_without_cedar_grants_are_denied_and_foreign_commands_are_refu
             .collect();
         assert_eq!(updates, [exit]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_job_ends_at_the_script_deadline_without_a_notice() {
+    let (capture, dispatch) = capture_job_records();
+    async {
+        let directory = temporary();
+        let (broker, _) =
+            super::jobs_e2e::host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"]))
+                .await;
+        let models = ModelScript::new([script_call("sleep 30 & echo never"), answer("done")]);
+        let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+        runner.jobs.seal();
+        let mut notices = runner.jobs.take_notices();
+        let inbound = message("deadline");
+        let owner = JobOwner::of(&inbound);
+        let output = tool_output_of(
+            &runner,
+            &models,
+            job_route(Duration::from_secs(1), Duration::from_secs(60)),
+            inbound,
+        )
+        .await;
+        assert!(
+            output.contains("script exceeded its 1000ms deadline"),
+            "{output}"
+        );
+        assert!(!output.contains("never"));
+        assert_eq!(
+            finished(&runner.jobs.list(&owner)[0]),
+            (JobOutcome::Deadline, ExitCode::TIMEOUT)
+        );
+        assert!(notices.try_recv().is_err());
+    }
+    .with_subscriber(dispatch)
+    .await;
+    let records = capture.records();
+    let row = event(&records, "job.finished");
+    assert_eq!(row.field("job.foreground"), Some("true"));
+    assert_eq!(row.field("job.outcome"), Some("deadline"));
 }
