@@ -212,6 +212,8 @@ struct MailboxLease<'a> {
     mailbox: Mailbox<'a>,
 }
 
+const WITHHELD_REPLY: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
+
 impl<'a> MailboxLease<'a> {
     fn new(steering: Option<&'a dyn ArrivalSource>) -> Self {
         Self {
@@ -252,7 +254,11 @@ impl<'a> MailboxLease<'a> {
     ) -> Option<Seal> {
         match self.mailbox {
             Mailbox::Open(mailbox) => match mailbox.seal_or_take() {
-                Handoff::Steers(steers) => {
+                Handoff::Steers(mut steers) => {
+                    if let Some(last) = steers.last_mut() {
+                        last.text.push_str("\n\n");
+                        last.text.push_str(WITHHELD_REPLY);
+                    }
                     self.stage(steers, messages, record, progress, model_turns);
                     None
                 }
@@ -3303,6 +3309,7 @@ mod tests {
 
     #[test]
     fn a_boundary_steer_follows_the_draft_before_the_only_finished_event() {
+        let arrival = format!("msg2\n\n{}", super::WITHHELD_REPLY);
         let model = SteeringModel::new([answer("draft"), answer("done")], SteerMode::Boundary);
         let (sink, progress) = recording_sink();
         let (result, captured) = run_prompt_session(
@@ -3321,7 +3328,7 @@ mod tests {
             [
                 ("user".into(), "msg1".into()),
                 ("assistant".into(), "draft".into()),
-                ("user".into(), "msg2".into())
+                ("user".into(), arrival.clone())
             ]
         );
         assert_eq!(
@@ -3340,7 +3347,7 @@ mod tests {
             [
                 Item::User(kept("msg1")),
                 Item::Assistant(kept("draft")),
-                Item::Steer(kept("msg2")),
+                Item::Steer(kept(&arrival)),
                 Item::Assistant(kept("done"))
             ]
         );
