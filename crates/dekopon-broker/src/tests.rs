@@ -3456,6 +3456,10 @@ async fn the_capability_ceiling_lists_each_available_capability_with_its_words_a
         words.iter().collect::<std::collections::BTreeSet<_>>()
     );
     assert!(help.values().all(|page| !page.is_empty()));
+    assert_eq!(
+        help["smokerecent"],
+        broker.registry.command_word_help()["smokerecent"]
+    );
 
     assert_eq!(
         broker.principal_ceiling(),
@@ -3696,11 +3700,11 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
                         assert_eq!(CAPABILITY_CHECKS.get(), 0);
                     }
                     let expected = if words.iter().any(|candidate| candidate == word) {
-                        broker
-                            .registry
-                            .run_command(word, &argv, false)
-                            .await
-                            .unwrap()
+                        CommandRunOutcome::Rendered {
+                            stdout: broker.command_word_help(&context)[word].clone(),
+                            stderr: String::new(),
+                            status: 0,
+                        }
                     } else {
                         CommandRunOutcome::Rendered {
                             stdout: String::new(),
@@ -3713,6 +3717,60 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
                     assert_eq!(outcome, expected, "{context:?} {word}");
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn help_names_forbidden_and_unconfigured_capabilities_in_order() {
+    use dekopon_broker_host::CommandRunOutcome;
+
+    let set = cli_probe_set(
+        dekopon_capability::EffectKind::ReadOnly,
+        dekopon_core::RiskLevel::Low,
+    );
+    let broker = command_broker(
+        &[("cli-probe.upper", set.clone()), ("cli-probe.reverse", set)],
+        r#"@id("all") permit(principal, action, resource);
+           @id("no-upper") forbid(principal, action == Dekopon::Action::"cli-probe.upper", resource);"#,
+        None,
+    ).await;
+    let context = member_context();
+    let line = "In this plugin but not granted in this chat: cli-probe.count, cli-probe.upper.";
+    CAPABILITY_CHECKS.set(0);
+    let (_, _, pages) = broker.capability_view(&context);
+    assert_eq!(CAPABILITY_CHECKS.get(), 2);
+    assert_eq!(pages["probe"].lines().last(), Some(line));
+    assert_eq!(broker.command_word_help(&context), pages);
+    assert_eq!(
+        broker.capability_ceiling().2["probe"].lines().last(),
+        Some(
+            "In this plugin but not granted in this chat: cli-probe.count, cli-probe.reverse, cli-probe.upper."
+        )
+    );
+    for args in ["--help", "upper --help", "-h", "help", "help upper"] {
+        let argv = args
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        CAPABILITY_CHECKS.set(0);
+        let outcome = broker
+            .run_command(&context, None, None, "probe", &argv, false)
+            .await
+            .unwrap();
+        let CommandRunOutcome::Rendered {
+            stdout,
+            stderr,
+            status: 0,
+        } = outcome
+        else {
+            panic!("{args}: {outcome:?}");
+        };
+        assert_eq!(CAPABILITY_CHECKS.get(), 2);
+        assert!(stderr.is_empty());
+        assert_eq!(stdout.lines().last(), Some(line), "{args}");
+        if args == "--help" {
+            assert_eq!(stdout, pages["probe"]);
         }
     }
 }
@@ -3747,17 +3805,25 @@ async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_prov
         CAPABILITY_CHECKS.set(0);
         assert_eq!(broker.command_words(&context), ["probe"]);
         assert_eq!(CAPABILITY_CHECKS.get(), entries.len());
-        for _ in 0..2 {
+        for args in ["upper --text help", "bogus", "--version"] {
+            let argv = args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             CAPABILITY_CHECKS.set(0);
             let result = broker
-                .run_command(&context, None, None, "probe", &["--help".to_owned()], false)
+                .run_command(&context, None, None, "probe", &argv, false)
                 .await
                 .unwrap();
-            assert!(matches!(
-                result,
-                dekopon_broker_host::CommandRunOutcome::Rendered { status: 0, .. }
-            ));
             assert_eq!(CAPABILITY_CHECKS.get(), 1);
+            assert_eq!(
+                result,
+                broker
+                    .registry
+                    .run_command("probe", &argv, false)
+                    .await
+                    .unwrap()
+            );
         }
     }
 }
@@ -3873,6 +3939,10 @@ async fn an_alias_is_offered_and_run_exactly_where_its_command_is_granted() {
         assert_eq!(outcomes[0], outcomes[1], "granted: {granted}");
         if granted {
             assert_eq!(words, ["fs", "ls"]);
+            assert_eq!(
+                broker.capability_ceiling().2["ls"].lines().last(),
+                Some("In this plugin but not granted in this chat: fs.list.")
+            );
             assert!(
                 broker.command_word_help(&context)["ls"].starts_with("`ls` runs `fs ls`."),
                 "{:?}",

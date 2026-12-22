@@ -53,7 +53,7 @@ pub use egress::{
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
-    ProviderCapability, StorageRejection,
+    ProviderCapability, ProviderManifest, StorageRejection,
 };
 use dekopon_broker_protocol::gateway_control::{ConfirmedKey, Scope};
 pub use dekopon_broker_protocol::{
@@ -1854,6 +1854,33 @@ pub struct Broker {
     console_smoke_nonce: [u8; 16],
 }
 
+fn missing_grant_line(
+    manifest: &ProviderManifest,
+    granted: &BTreeSet<&CapabilityId>,
+) -> Option<String> {
+    let mut missing = manifest
+        .capabilities
+        .iter()
+        .filter(|capability| !granted.contains(&capability.id))
+        .map(|capability| capability.id.as_str())
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort_unstable();
+    Some(format!(
+        "In this plugin but not granted in this chat: {}.\n",
+        missing.join(", ")
+    ))
+}
+
+fn append_help_line(page: &mut String, line: &str) {
+    if !page.ends_with('\n') {
+        page.push('\n');
+    }
+    page.push_str(line);
+}
+
 impl Broker {
     pub fn new(
         registry: BrokerProviderRegistry,
@@ -2390,16 +2417,40 @@ impl Broker {
 
     #[must_use]
     pub fn command_word_help(&self, context: &AuthenticatedContext) -> BTreeMap<String, String> {
-        let words = self.command_words(context);
-        self.command_word_help_for(&words)
+        let authorized = self.authorized_sets(context);
+        let words = self.reachable_command_words(context, &authorized);
+        self.command_word_help_for(&words, &authorized)
     }
 
-    fn command_word_help_for(&self, words: &[String]) -> BTreeMap<String, String> {
-        let all = self.registry.command_word_help();
-        words
+    fn command_word_help_for(
+        &self,
+        words: &[String],
+        authorized: &[(&CapabilityId, &ConstraintSet)],
+    ) -> BTreeMap<String, String> {
+        let mut all = self.registry.command_word_help();
+        let mut pages = words
             .iter()
-            .filter_map(|word| all.get(word).map(|page| (word.clone(), page.clone())))
-            .collect()
+            .filter_map(|word| all.remove_entry(word))
+            .collect::<BTreeMap<_, _>>();
+        let granted = authorized.iter().map(|(id, _)| *id).collect();
+        let memory = self.constraints.chat_memory_provider();
+        for manifest in self.registry.manifests() {
+            if memory == Some(&manifest.id)
+                || !manifest
+                    .command_names()
+                    .any(|word| pages.contains_key(word))
+            {
+                continue;
+            }
+            if let Some(line) = missing_grant_line(manifest, &granted) {
+                for word in manifest.command_names() {
+                    if let Some(page) = pages.get_mut(word) {
+                        append_help_line(page, &line);
+                    }
+                }
+            }
+        }
+        pages
     }
 
     fn reachable_providers(
@@ -2492,22 +2543,28 @@ impl Broker {
         let argv = target.argv(argv);
         let (word, argv) = (target.word, argv.as_ref());
         let sets = || {
-            owner.capabilities.iter().filter_map(|capability| {
-                self.constraints
-                    .get(&capability.id)
-                    .map(|set| (&capability.id, set))
-            })
+            owner
+                .capabilities
+                .iter()
+                .filter_map(|capability| self.constraints.get(&capability.id))
         };
-        let memory_word = sets().any(|(_, set)| set.route.is_chat_memory());
+        let memory_word = sets().any(|set| set.route.is_chat_memory());
+        let context = attested.as_ref().map_or(peer, |(context, _)| context);
+        let granted =
+            |capability: &&ProviderCapability| self.capability_granted(context, &capability.id);
+        let mut remaining = owner.capabilities.iter();
+        let mut first_grant = None;
         let reachable = if memory_word {
             attested.as_ref().is_some_and(|(context, claim)| {
                 self.memory_surface(context, &claim.agent).is_some()
             })
+        } else if context.chat_scope().is_none()
+            && sets().any(|set| set.constraints.storage.is_some())
+        {
+            false
         } else {
-            let context = attested.as_ref().map_or(peer, |(context, _)| context);
-            (context.chat_scope().is_some()
-                || !sets().any(|(_, set)| set.constraints.storage.is_some()))
-                && sets().any(|(id, set)| self.set_authorized(context, id, set))
+            first_grant = remaining.find(granted);
+            first_grant.is_some()
         };
         if !reachable {
             return Ok(CommandRunOutcome::Rendered {
@@ -2516,7 +2573,24 @@ impl Broker {
                 status: 127,
             });
         }
-        let outcome = self.registry.run_command(word, argv, stdin_piped).await?;
+        let mut outcome = self.registry.run_command(word, argv, stdin_piped).await?;
+        if let Some(first) = first_grant
+            && let CommandRunOutcome::Rendered {
+                stdout, status: 0, ..
+            } = &mut outcome
+            && !stdout.is_empty()
+            && argv
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
+        {
+            let authorized = std::iter::once(first)
+                .chain(remaining.filter(granted))
+                .map(|capability| &capability.id)
+                .collect();
+            if let Some(line) = missing_grant_line(owner, &authorized) {
+                append_help_line(stdout, &line);
+            }
+        }
         if matches!(
             &outcome,
             CommandRunOutcome::Proposed { capability, .. } if {
@@ -2562,7 +2636,7 @@ impl Broker {
     ) {
         let authorized = self.authorized_sets(context);
         let words = self.reachable_command_words(context, &authorized);
-        let help = self.command_word_help_for(&words);
+        let help = self.command_word_help_for(&words, &authorized);
         (self.available_capabilities(&authorized), words, help)
     }
 
@@ -2606,7 +2680,7 @@ impl Broker {
             .collect::<Vec<_>>();
         capabilities.sort_by(|left, right| left.capability.id.cmp(&right.capability.id));
         let words = self.registry.command_words();
-        let help = self.registry.command_word_help();
+        let help = self.command_word_help_for(&words, &[]);
         (capabilities, words, help)
     }
 
@@ -2687,7 +2761,7 @@ impl Broker {
             }
             capabilities.sort_by(|left, right| left.capability.id.cmp(&right.capability.id));
             let chat_memory_words = self.chat_memory_words();
-            help.extend(self.command_word_help_for(&chat_memory_words));
+            help.extend(self.command_word_help_for(&chat_memory_words, &[]));
             words.extend(chat_memory_words);
             words.sort();
             words.dedup();
