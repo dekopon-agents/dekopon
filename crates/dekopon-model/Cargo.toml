@@ -46,6 +46,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 parking_lot.workspace = true
+dekopon-core = { workspace = true, features = ["tls"] }
 dekopon-model-auth = { workspace = true, features = ["test-support"] }
 httpdate.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

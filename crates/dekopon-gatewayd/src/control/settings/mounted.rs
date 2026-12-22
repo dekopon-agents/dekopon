@@ -97,7 +97,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let address = listener.local_addr().unwrap();
     let authority = format!("settings.test:{}", address.port());
     let origin = format!("https://{authority}");
-    let (signer, verifier) = signing_fixture(directory.path(), &origin);
+    let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
     let last_status = Arc::new(AtomicU16::new(0));
@@ -189,11 +189,12 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
                 assert_eq!(owned.prompt_instructions(), Some(long_private.as_str()));
             }
         } else {
-            assert_eq!(result.outcome, InvocationOutcome::Failed);
             if reaches_gateway {
+                assert_eq!(result.outcome, InvocationOutcome::Failed);
                 assert_eq!(result.error.as_deref(), Some("provider-failure"));
                 assert_eq!(last_status.load(Ordering::Relaxed), 400);
             } else {
+                assert_eq!(result.outcome, InvocationOutcome::Denied);
                 assert_eq!(result.error.as_deref(), Some("denied"));
             }
             assert!(bytes.is_empty());

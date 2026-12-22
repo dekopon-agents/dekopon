@@ -22,7 +22,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    future::Future,
     ops::ControlFlow,
     sync::Arc,
     time::Instant,
@@ -4348,8 +4347,13 @@ impl Broker {
                     storage_scope_commitment: None,
                     storage: None,
                 });
-                Box::pin(std::future::ready(result.policy.allowed))
-                    as std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
+                if result.policy.allowed {
+                    Ok(())
+                } else if result.policy.errors_present {
+                    Err(dekopon_broker_host::RequestRefusal::PolicyError)
+                } else {
+                    Err(dekopon_broker_host::RequestRefusal::Forbid)
+                }
             }) as dekopon_broker_host::RequestAuthorizer
         });
         let (authorized, digest) =
@@ -4648,7 +4652,21 @@ impl Broker {
                 if host_error_is_fault(&failure.error) {
                     mark_fault(&tracing::Span::current(), &error);
                 }
-                let detail = provider_failure_detail(&failure.error);
+                let (outcome, detail) = if let BrokerHostError::HostCallRejected {
+                    reason:
+                        dekopon_broker_host::HostCallRejection::Http(
+                            dekopon_broker_host::PolicyViolation::Denied(denial),
+                        ),
+                    ..
+                } = failure.error.as_ref()
+                {
+                    (InvocationOutcome::Denied, Some(denial.detail()))
+                } else {
+                    (
+                        InvocationOutcome::Failed,
+                        provider_failure_detail(&failure.error),
+                    )
+                };
                 let mut evidence = vec![policy_evidence];
                 if let Some(storage) = &failure.storage {
                     evidence.push(Evidence {
@@ -4676,7 +4694,7 @@ impl Broker {
                     provider_artifact_sha256.as_deref(),
                     &self.broker_principal,
                     &set,
-                    InvocationOutcome::Failed,
+                    outcome,
                     Some(&failure.error),
                     duration_ms,
                     Some(error.clone()),
@@ -4689,7 +4707,7 @@ impl Broker {
                     InvocationResult {
                         invocation: invocation_id.clone(),
                         decision,
-                        outcome: InvocationOutcome::Failed,
+                        outcome,
                         exit_status: provider_exit_status(&failure.error),
                         error: Some(error),
                         detail,
@@ -5745,6 +5763,7 @@ fn execution_event(
 )]
 fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDetail> {
     match error {
+        BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
         }

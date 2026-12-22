@@ -480,7 +480,7 @@ fn assert_trace_reconstructs_requests(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_steered_cancellation_repeats_the_full_prompt_with_resolved_image_digests() {
-    use dekopon_agent::prompt::{Handoff, Seal, Steer, SteerSource};
+    use dekopon_agent::prompt::{ArrivalSource, Handoff, Seal, Shown};
     use dekopon_model::{
         error::InferenceError,
         model::{AssistantTurn, ChatModel, CompletionOptions, ModelMessage, ModelTool},
@@ -495,9 +495,9 @@ async fn a_steered_cancellation_repeats_the_full_prompt_with_resolved_image_dige
     use tracing_subscriber::prelude::*;
 
     #[derive(Default)]
-    struct Mailbox(Mutex<Vec<Steer>>);
-    impl SteerSource for Mailbox {
-        fn take(&self) -> Vec<Steer> {
+    struct Mailbox(Mutex<Vec<Shown>>);
+    impl ArrivalSource for Mailbox {
+        fn take(&self) -> Vec<Shown> {
             std::mem::take(&mut *self.0.lock())
         }
         fn seal_or_take(&self) -> Handoff {
@@ -529,7 +529,7 @@ async fn a_steered_cancellation_repeats_the_full_prompt_with_resolved_image_dige
                     self.mailbox
                         .0
                         .lock()
-                        .push(Steer::Notice("Describe the image.".into()));
+                        .push(Shown::new("Describe the image.".into()));
                     self.cancel.send(true).unwrap();
                 }
                 2 => self.cancel.send(false).unwrap(),

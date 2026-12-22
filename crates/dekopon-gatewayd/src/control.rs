@@ -159,6 +159,23 @@ pub fn openapi() -> serde_json::Value {
         },
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
+            (SUBAGENTS_PATH): {
+                "get": {
+                    "operationId": "listSubagentModels",
+                    "summary": "List available subagent models for a live turn or job",
+                    "security": [{"brokerAssertion": []}],
+                    "responses": {
+                        "200": {
+                            "description": "Spawn names, upstream models, optional descriptions and the current model if listed",
+                            "content": {"application/json": {"schema": inline_schema::<dekopon_broker_protocol::gateway_control::SubagentListing<'_>>()}}
+                        },
+                        "400": {"description": "Unexpected request input"},
+                        "401": {"description": "Missing, invalid, or mismatched broker assertion"},
+                        "404": {"description": "No live call for the assertion's invocation"},
+                        "503": {"description": "The verifier clock is unavailable"}
+                    }
+                }
+            },
             (format!("{SUBAGENTS_PATH}/{{model}}")): subagents::openapi(),
             (INSPECT_PATH): {
                 "get": {
@@ -168,7 +185,7 @@ pub fn openapi() -> serde_json::Value {
                     "responses": {
                         "200": {
                             "description": "Currently configured route",
-                            "content": {"application/json": {"schema": schemars::schema_for!(AgentInspection)}}
+                            "content": {"application/json": {"schema": inline_schema::<AgentInspection>()}}
                         },
                         "400": {"description": "Unexpected request input"},
                         "401": {"description": "Missing or invalid broker assertion"},
@@ -238,6 +255,7 @@ pub(crate) fn router(
 ) -> Router {
     Router::new()
         .route(INSPECT_PATH, get(inspect))
+        .route(SUBAGENTS_PATH, get(subagents::models))
         .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))
         .route(
             &format!("{SUBAGENTS_PATH}/{{model}}"),
@@ -326,19 +344,26 @@ async fn verify(
         })
 }
 
-async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+async fn verify_get(
+    state: &Control,
+    request: Request<Body>,
+    operation: &str,
+) -> Result<VerifiedAssertion, StatusCode> {
     if request.method() != Method::GET || !request.body().is_end_stream() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST);
     }
-    let scope = match verify(
-        &state,
+    verify(
+        state,
         request.uri(),
         request.headers(),
-        INSPECT_OPERATION,
+        operation,
         RequestBody::Empty,
     )
     .await
-    {
+}
+
+async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let scope = match verify_get(&state, request, INSPECT_OPERATION).await {
         Ok(assertion) => assertion.scope,
         Err(status) => return status.into_response(),
     };
@@ -359,6 +384,7 @@ async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> R
         configured_model: route.model.name().to_owned(),
         max_steps: route.limits.max_steps,
         max_capability_calls: route.limits.max_capability_calls,
+        config: generation.config.clone(),
     })
     .into_response()
 }

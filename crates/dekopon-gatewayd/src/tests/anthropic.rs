@@ -84,7 +84,7 @@ impl ModelFactory for Models {
 fn configured_anthropic_chat_meters_the_tool_and_answer_and_caches_replayed_history() {
     const CHILD: &str = "DEKOPON_ANTHROPIC_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),
@@ -93,9 +93,9 @@ fn configured_anthropic_chat_meters_the_tool_and_answer_and_caches_replayed_hist
             .env_clear()
             .env(CHILD, "1")
             .env("TEST_CLAUDE_KEY", "fixture-anthropic")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        dekopon_test_support::assert_child_test_passed(&output);
         return;
     }
     tokio::runtime::Runtime::new()

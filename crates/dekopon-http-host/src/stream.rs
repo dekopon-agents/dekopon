@@ -476,41 +476,48 @@ impl BufferedHttpClient {
         );
         let index = self.evidence.len();
         let mut in_flight = super::InFlight::armed(&span);
+        let mut head = Request {
+            method: request.method,
+            uri: request.uri,
+            headers: request.headers,
+            body: Vec::new(),
+        };
         let result = self
-            .stream_checked(request, directory)
+            .stream_checked(&mut head, request.body, directory)
             .instrument(span.clone())
             .await;
-        self.record_request(&span, index, &result);
+        self.record_request(&span, index, &head, &result);
         in_flight.settle();
         result
     }
 
     async fn stream_checked(
         &mut self,
-        request: StreamedRequest,
+        head: &mut Request,
+        parts: Vec<Part>,
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
-        let (body, lengths) = StreamBody::new(request.body)?;
+        let (body, lengths) = StreamBody::new(parts)?;
         let upload = Arc::clone(&body.upload);
-        let head = Request {
-            method: request.method,
-            uri: request.uri,
-            headers: request.headers,
-            body: Vec::new(),
-        };
         let result = self.exchange(head, body, lengths, directory).await;
         let spool = upload.close().await;
-        self.select(result, spool)
+        self.select(head, result, spool)
     }
 
     fn select(
         &mut self,
+        head: &Request,
         result: Result<(StreamedResponse, ResponseBody), HttpError>,
         spool: Option<AssetIoError>,
     ) -> Result<StreamedResponse, HttpError> {
         let spool = spool.map(|failure| self.asset_error(failure));
         match (result, spool) {
-            (Err(error), _) if super::PolicyViolation::from_error(&error).is_some() => Err(error),
+            (Err(error), Some(_))
+                if super::PolicyViolation::from_error(&error, head, self.credential.as_ref())
+                    .is_some() =>
+            {
+                Err(error)
+            }
             (_, Some(spool)) => Err(spool),
             (result, None) => result.map(|(response, body)| {
                 body.record_url();
@@ -521,7 +528,7 @@ impl BufferedHttpClient {
 
     async fn exchange(
         &mut self,
-        head: Request,
+        head: &mut Request,
         body: StreamBody,
         lengths: RequestLengths,
         directory: &AssetDirectory,
@@ -919,6 +926,15 @@ mod tests {
     };
     use std::{io::Write as _, time::Duration};
 
+    fn test_head() -> Request {
+        Request {
+            method: "POST".to_owned(),
+            uri: "https://fixture.example.test/".to_owned(),
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
     fn client(
         authority: &str,
         maximum: u64,
@@ -1304,7 +1320,9 @@ mod tests {
     async fn h2_fixture(max_request_bytes: u64) -> H2Fixture {
         let certified =
             rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],
@@ -1493,11 +1511,13 @@ mod tests {
                 }))
             ));
             let mut client = client("fixture.example.test:1", 1024, None);
+            let head = test_head();
             let selected = client.select(
+                &head,
                 Err(http_error(ErrorCode::Protocol, "caught by the guest")),
                 closing.await.unwrap(),
             );
-            client.record_request(&tracing::Span::none(), usize::MAX, &selected);
+            client.record_request(&tracing::Span::none(), usize::MAX, &head, &selected);
             assert_eq!(
                 selected.err().map(|error| error.code),
                 Some(ErrorCode::Internal)
@@ -1527,14 +1547,14 @@ mod tests {
         let (body, lengths) = StreamBody::new(vec![]).unwrap();
         let upload = Arc::clone(&body.upload);
         let reading = upload.start().unwrap();
-        let head = Request {
+        let mut head = Request {
             method: "POST".to_owned(),
             uri: format!("{}/private-path?key=private-value", server.url()),
             headers: vec![],
             body: vec![],
         };
         let response = client
-            .exchange(head, body, lengths, &directory)
+            .exchange(&mut head, body, lengths, &directory)
             .instrument(span.clone())
             .await
             .expect("the response completes while the upload read is pending");
@@ -1551,8 +1571,8 @@ mod tests {
             }
         ));
         let spool = upload.close().await;
-        let result = span.in_scope(|| client.select(Ok(response), spool));
-        client.record_request(&span, 0, &result);
+        let result = span.in_scope(|| client.select(&head, Ok(response), spool));
+        client.record_request(&span, 0, &head, &result);
         assert_eq!(result.err().unwrap().code, ErrorCode::Internal);
         let log = capture.text();
         assert!(log.contains("http.spool.failed"));
@@ -1570,12 +1590,20 @@ mod tests {
             9,
             "response exceeds the authorized byte limit",
         );
+        let head = test_head();
         let denials = [
             (
                 limit.clone(),
                 crate::PolicyViolation::ByteLimit(limit.byte_limit),
             ),
-            (echoed(), crate::PolicyViolation::Denied),
+            (
+                echoed(),
+                crate::PolicyViolation::Denied(Box::new(crate::RequestDenial::new(
+                    &head,
+                    crate::DenialCause::Host(echoed().message),
+                    None,
+                ))),
+            ),
         ];
         for failure_first in [true, false] {
             for kind in [io::ErrorKind::StorageFull, io::ErrorKind::UnexpectedEof] {
@@ -1596,10 +1624,10 @@ mod tests {
                         let _failed = reading.finish::<()>(Err(kind.into()));
                         closing.await.unwrap()
                     };
-                    let selected = client.select(Err(denial.clone()), spool);
-                    client.record_request(&tracing::Span::none(), usize::MAX, &selected);
+                    let selected = client.select(&head, Err(denial.clone()), spool);
+                    client.record_request(&tracing::Span::none(), usize::MAX, &head, &selected);
                     assert_eq!(selected.err(), Some(denial));
-                    assert_eq!(client.policy_violation(), Some(violation));
+                    assert_eq!(client.policy_violation(), Some(&violation));
                     assert!(client.asset_spool_failed());
                     assert_eq!(
                         client.asset_over_budget(),
@@ -2187,7 +2215,7 @@ mod tests {
         .unwrap()
         .with_request_authorizer(Arc::new(move |_| {
             observed.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { false })
+            Err(crate::RequestRefusal::Forbid)
         }));
         let uri = "https://no-such-egress.invalid/reply".to_owned();
         let denied = client
@@ -2379,7 +2407,9 @@ mod tests {
         let plain = b"plain response text";
         let certified =
             rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],

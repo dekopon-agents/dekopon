@@ -2159,7 +2159,7 @@ impl ProviderStore {
             if let Some(reservation) = self.ensure_capacity(descriptor.size)? {
                 break reservation;
             }
-            capacity_changed.await;
+            dekopon_sync::wait("provider.store_capacity", capacity_changed).await;
         };
         let temporary = tempfile::Builder::new()
             .prefix(BLOB_TEMPORARY_PREFIX)

@@ -17,7 +17,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 dekopon-sync.workspace = true
 axum.workspace = true
 bytes.workspace = true
-dekopon-core.workspace = true
+dekopon-core = { workspace = true, features = ["tls"] }
 dekopon-model.workspace = true
 dekopon-model-auth.workspace = true
 dekopon-model-token-governor.workspace = true

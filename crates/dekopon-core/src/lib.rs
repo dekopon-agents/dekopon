@@ -90,6 +90,16 @@ pub use trusted_file::{
 pub use usage::{CallUsage, Effort};
 pub use vm::{VM_SESSION_HEADER, VmSession};
 
+#[cfg(feature = "tls")]
+#[must_use]
+#[expect(
+    deprecated,
+    reason = "rustls 0.23 has only one ring provider constructor"
+)]
+pub fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::ring::default_provider().into()
+}
+
 // The fs provider reads at most this much in one call, so one `fs cat` reaches every spooled byte.
 pub const MAX_SPOOLED_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 

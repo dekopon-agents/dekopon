@@ -119,13 +119,16 @@ impl Previews {
                     };
                     *item = Item::User(authored);
                 }
-                Item::Steer(_) => {
-                    let Some((id, text)) = steers.next().and_then(|steer| steer.room_text.take())
-                    else {
-                        return false;
-                    };
-                    *item = Item::Steer(self.keep(&id, text, cap));
-                }
+                Item::Steer(_) => match steers.next() {
+                    Some(TakenSteer::Notice) => {}
+                    Some(TakenSteer::Person { room_text, .. }) => {
+                        let Some((id, text)) = room_text.take() else {
+                            return false;
+                        };
+                        *item = Item::Steer(self.keep(&id, text, cap));
+                    }
+                    None => return false,
+                },
                 Item::Asset(_) => return false,
                 Item::Instruction(_)
                 | Item::Assistant(_)

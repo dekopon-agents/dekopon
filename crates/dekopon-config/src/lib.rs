@@ -9,7 +9,7 @@
     )
 )]
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     path::{Path, PathBuf},
 };
@@ -296,9 +296,12 @@ fn load_agent_skills(
 ) -> BTreeMap<AgentId, Vec<Skill>> {
     let mut mounted = BTreeMap::new();
     for (agent_id, agent) in agents.iter() {
-        if agent.spec.skills.is_empty() {
-            continue;
-        }
+        let mut open = agent
+            .spec
+            .open_skills
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
         let mut skills = Vec::with_capacity(agent.spec.skills.len());
         let mut names = BTreeMap::new();
         for path in &agent.spec.skills {
@@ -307,7 +310,7 @@ fn load_agent_skills(
             } else {
                 base.join(path)
             };
-            let skill = match skill::load_skill(&resolved) {
+            let mut skill = match skill::load_skill(&resolved) {
                 Ok(skill) => skill,
                 Err(source) => {
                     problems.push(CatalogProblem::Skill {
@@ -329,7 +332,17 @@ fn load_agent_skills(
                 });
                 continue;
             }
+            if open.remove(skill.name().as_str()) {
+                skill.opening = skill::SkillOpening::Open;
+            }
             skills.push(skill);
+        }
+        for name in open {
+            problems.push(CatalogProblem::UnmountedOpenSkill {
+                agent: agent_id.to_string(),
+                name: name.to_owned(),
+                mounted: names.keys().map(ToString::to_string).collect(),
+            });
         }
         mounted.insert(agent_id.clone(), skills);
     }
@@ -531,6 +544,14 @@ pub enum CatalogProblem {
         name: String,
         first: String,
         duplicate: String,
+    },
+    #[error(
+        "agent {agent:?} lists {name:?} in openSkills but does not mount it. Mounted skills: {mounted:?}"
+    )]
+    UnmountedOpenSkill {
+        agent: String,
+        name: String,
+        mounted: Vec<String>,
     },
 }
 

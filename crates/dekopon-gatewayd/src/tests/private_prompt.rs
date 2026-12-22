@@ -117,6 +117,7 @@ fn as_wake(message: &mut InboundMessage) {
 
 fn as_job(message: &mut InboundMessage) {
     message.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&journal_route(), message),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
@@ -297,10 +298,7 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
         let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
             ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
-                response: BrokerResponse::Generation {
-                    digest: "b".repeat(64),
-                    outcome: GenerationOutcome::Active,
-                },
+                response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
             }
         } else {
             principal_listings(&["alice"]).remove(0)

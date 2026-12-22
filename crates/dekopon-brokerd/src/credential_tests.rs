@@ -451,7 +451,7 @@ async fn assert_refused_reload_keeps_the_old_lists(edit: impl FnOnce(&mut Deploy
     deployment.write();
 
     assert_eq!(
-        owner.prepare(&digest, crate::current_uid()).await,
+        crate::tests::digest_outcome(owner.prepare(&digest, crate::current_uid()).await),
         (digest.clone(), GenerationOutcome::Refused)
     );
 

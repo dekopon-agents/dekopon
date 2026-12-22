@@ -109,6 +109,10 @@ impl StdioState {
         })
     }
 
+    pub(crate) fn stderr(&self) -> &str {
+        &self.stderr
+    }
+
     pub(crate) fn take_stderr(&mut self) -> String {
         std::mem::take(&mut self.stderr)
     }

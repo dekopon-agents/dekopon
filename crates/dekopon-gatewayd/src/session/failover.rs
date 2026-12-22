@@ -91,6 +91,7 @@ type Bind<'a> = dyn Fn(&Arc<ModelConfig>) -> Result<SharedModel, SessionError> +
 pub(super) struct Model<'a> {
     pub chain: &'a Failover,
     pub current: Mutex<Active>,
+    pub running: Option<tokio::sync::watch::Sender<Arc<ModelConfig>>>,
     pub bind: &'a Bind<'a>,
     pub cancel: &'a tokio::sync::watch::Receiver<bool>,
     pub progress: &'a crate::progress::ProgressAdapter,
@@ -164,6 +165,9 @@ impl ChatModel for Model<'_> {
             })?;
             self.progress
                 .switched(from.upstream(), client.model_key().upstream());
+            if let Some(running) = &self.running {
+                running.send_replace(Arc::clone(next));
+            }
             active = Active { step, client };
             *self.current.lock() = active.clone();
         }

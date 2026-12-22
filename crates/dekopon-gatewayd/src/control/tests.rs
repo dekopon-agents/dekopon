@@ -17,7 +17,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
     gateway_control::{
-        ConfirmedKey, ControlKey, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
+        ConfirmedKey, ControlKey, MODELS_OPERATION, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
+        Scope, thumbprint,
     },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
@@ -69,11 +70,12 @@ pub(crate) fn verifier(path: &Path, audience: &str) -> Verifier {
     )
 }
 
-pub(super) fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
+pub(super) async fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
     let path = key_list(root);
-    let keys = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let keys = PublishedKeys::new(Location::File(path.clone()), reqwest::Client::new());
     let signer = Arc::new(ControlKey::new(rsa(), ISSUER.to_owned()))
         .confirmed(&keys)
+        .await
         .unwrap();
     (signer, verifier(&path, audience))
 }
@@ -162,10 +164,36 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
         .unwrap()
 }
 
+pub(crate) async fn inspect_config(
+    root: &Path,
+    generation: CurrentGeneration,
+) -> dekopon_broker_protocol::gateway_control::ServingConfig {
+    let (signer, verifier) = signing_fixture(root, AUDIENCE).await;
+    let router = router(generation, verifier, None, crate::children::tests::idle());
+    let now = unix_seconds();
+    let token = signer
+        .sign_http(
+            AUDIENCE,
+            INSPECT_OPERATION,
+            &scope("reviewer", "first"),
+            now..now + 15,
+            None,
+        )
+        .unwrap();
+    let result = response(&router, token.expose(), INSPECT_PATH, false).await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(result.into_body(), 65536)
+        .await
+        .unwrap();
+    serde_json::from_slice::<AgentInspection>(&body)
+        .unwrap()
+        .config
+}
+
 #[tokio::test]
 async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authorization() {
     let directory = tempfile::tempdir().unwrap();
-    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let now = unix_seconds();
     let router = router(
         routes().await,
@@ -254,7 +282,15 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         );
     }
     let schema = openapi();
-    assert!(schema["paths"][INSPECT_PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["configuredModel"].is_object());
+    let fields = &schema["paths"][INSPECT_PATH]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"]["properties"];
+    assert!(fields["configuredModel"].is_object());
+    for daemon in ["gateway", "broker"] {
+        assert_eq!(
+            fields["config"]["properties"][daemon]["items"]["required"],
+            json!(["path", "blob"])
+        );
+    }
 }
 
 fn signed_variant(
@@ -343,19 +379,24 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
         ("reviewer", "console-smoke", Expected::BindingDenied),
         ("reviewer", "first", Expected::Redirect),
         ("reviewer", "first", Expected::Echo),
+        ("reviewer", "first", Expected::Config),
     ];
     for (ordinal, (agent, conversation, expected)) in cases.into_iter().enumerate() {
         let mut scope = scope(agent, conversation);
         scope.invocation = format!("inspect-{ordinal}").parse().unwrap();
         let invocation = scope.invocation.clone();
         let attested = inspect_attestation(scope, conversation);
+        let mut args = vec!["agent".to_owned(), "inspect".to_owned()];
+        if matches!(expected, Expected::Config) {
+            args.push("--config".to_owned());
+        }
         let outcome = broker
             .run_command(
                 &peer,
                 Some(&grant),
                 Some(&attested),
                 "dekopon",
-                &["agent".to_owned(), "inspect".to_owned()],
+                &args,
                 false,
             )
             .await
@@ -424,7 +465,7 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
         let bytes = stdout.join().unwrap();
         let sent_http = matches!(
             expected,
-            Expected::View(_) | Expected::Redirect | Expected::Echo
+            Expected::View(_) | Expected::Config | Expected::Redirect | Expected::Echo
         );
         assert_eq!(
             count.load(Ordering::Relaxed),
@@ -473,6 +514,7 @@ fn inspect_attestation(scope: Scope, conversation: &str) -> Attestation {
 #[derive(Clone, Copy)]
 enum Expected {
     View(&'static str),
+    Config,
     CapabilityDenied,
     RequestDenied,
     BindingDenied,
@@ -489,9 +531,17 @@ fn assert_inspect_outcome(
 ) {
     let (outcome, error) = match expected {
         Expected::View(model) => {
-            let view: AgentInspection = serde_json::from_slice(bytes).unwrap();
-            assert_eq!(view.agent.as_str(), agent);
-            assert_eq!(view.configured_model, model);
+            let view: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(view.as_object().unwrap().len(), 4);
+            assert_eq!(view["agent"], agent);
+            assert_eq!(view["configuredModel"], model);
+            assert!(view["maxSteps"].is_number());
+            assert!(view["maxCapabilityCalls"].is_number());
+            assert_eq!(result.exit_status, None, "{result:?}");
+            (InvocationOutcome::Succeeded, None)
+        }
+        Expected::Config => {
+            assert_eq!(bytes, b"gateway abc routes.yaml\nbroker def policy.cedar\n");
             assert_eq!(result.exit_status, None, "{result:?}");
             (InvocationOutcome::Succeeded, None)
         }
@@ -507,7 +557,7 @@ fn assert_inspect_outcome(
             );
             assert_eq!(records.len(), 1, "{records:?}");
             assert_eq!(records[0].field("policy.ids"), Some("inspect-request"));
-            (InvocationOutcome::Failed, Some("denied"))
+            (InvocationOutcome::Denied, Some("denied"))
         }
         Expected::BindingDenied => (InvocationOutcome::Failed, Some("secret-authorization")),
         Expected::Redirect => {
@@ -521,7 +571,7 @@ fn assert_inspect_outcome(
         }
         Expected::Echo => {
             assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
-            (InvocationOutcome::Failed, Some("denied"))
+            (InvocationOutcome::Denied, Some("denied"))
         }
     };
     assert_eq!(result.outcome, outcome, "{result:?}");
@@ -577,7 +627,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let authority = format!("control.test:{}", address.port());
     let origin = format!("https://{authority}");
 
-    let (signer, verifier) = signing_fixture(directory.path(), &origin);
+    let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
     let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -594,7 +644,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
             let observed = Arc::clone(&observed_tokens);
             async move {
                 assert_eq!(req.method(), Method::GET);
-                assert_eq!(req.uri().path(), INSPECT_PATH);
+                assert_eq!(req.uri(), INSPECT_PATH);
                 let assertion = req.headers()[AUTHORIZATION].to_str().unwrap().to_owned();
                 observed.lock().push(assertion.clone());
                 match ordinal {
@@ -608,7 +658,13 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
                         configured_model: assertion,
                         max_steps: 1,
                         max_capability_calls: 1,
+                        config: Default::default(),
                     })
+                    .into_response(),
+                    4 => axum::Json(json!({"config": {
+                        "gateway": [{"path":"routes.yaml", "blob":"abc"}],
+                        "broker": [{"path":"policy.cedar", "blob":"def"}]
+                    }}))
                     .into_response(),
                     _ => next.run(req).await,
                 }
@@ -777,7 +833,7 @@ impl Subagents {
         .unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("https://control.test:{}", address.port());
-        let (signer, verifier) = signing_fixture(directory.path(), &origin);
+        let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
         let router = router(
             routes().await,
             verifier,
@@ -852,6 +908,101 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
+    use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
+    let now = UnixMillis::now();
+    let agent = "reviewer".parse::<dekopon_core::AgentId>().unwrap();
+    let budget = Budget::new(
+        agent,
+        Some(["second-model".to_owned()].into()),
+        &[MeterSpec::Rolling {
+            limit: Tokens(1_000_000),
+            period: Duration::from_secs(5 * 3600),
+        }],
+        now,
+    );
+    let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let reviewer = fixture.register(&local_claim("reviewer"), &tree, None);
+    let scope = parent_scope("reviewer", &reviewer);
+    let url = format!("{}{SUBAGENTS_PATH}", listener.origin);
+    let request = |method, operation: &str, hash| {
+        let now = unix_seconds();
+        let signed = listener
+            .signer
+            .sign_http(&listener.origin, operation, &scope, now..now + 15, hash)
+            .unwrap();
+        listener
+            .client
+            .request(method, &url)
+            .bearer_auth(signed.expose())
+    };
+    let get = || request(Method::GET, MODELS_OPERATION, None);
+    for (request, expected) in [
+        (
+            request(Method::GET, SPAWN_OPERATION, None),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            request(Method::GET, MODELS_OPERATION, Some([1; 32])),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            request(Method::POST, MODELS_OPERATION, None),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            request(Method::HEAD, MODELS_OPERATION, None),
+            StatusCode::BAD_REQUEST,
+        ),
+        (get().body("unexpected"), StatusCode::BAD_REQUEST),
+        (get().query(&[("foo", "bar")]), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), expected);
+    }
+    let response = get().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listing: serde_json::Value =
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        listing,
+        json!({"you": null, "models": [
+            {"name":"second-model","upstream":"qwen3","description":"quick lookups"}
+        ]})
+    );
+    for name in ["local-qwen", "missing-model"] {
+        let (status, reason) = listener.spawn(scope.clone(), name, "say hi").await;
+        let (expected, prefix) = if name == "local-qwen" {
+            (409, "unbudgeted")
+        } else {
+            (404, "unknown")
+        };
+        assert_eq!(status, expected);
+        assert_eq!(
+            reason,
+            format!("{prefix} model {name}; you can use second-model")
+        );
+    }
+    for model in listing["models"].as_array().unwrap() {
+        assert_eq!(
+            listener
+                .spawn(scope.clone(), model["name"].as_str().unwrap(), "say hi")
+                .await,
+            (200, "child answer".to_owned())
+        );
+    }
+    assert!(openapi()["paths"][SUBAGENTS_PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["models"].is_object());
+    drop(reviewer);
+    let missing = get().send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing.text().await.unwrap(),
+        "list models from a turn or a job"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() {
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens};
 
@@ -879,10 +1030,16 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
             .await,
         (200, "child answer".to_owned())
     );
-    for model in ["missing-model", "local%2Dqwen"] {
+    for (model, reason) in [
+        (
+            "missing-model",
+            "unknown model missing-model; you can use local-qwen, second-model",
+        ),
+        ("local%2Dqwen", "unknown model; run `dekopon agent models`"),
+    ] {
         assert_eq!(
             subagents.spawn(writer_scope.clone(), model, "say hi").await,
-            (404, "unknown model".to_owned())
+            (404, reason.to_owned())
         );
     }
     let unregistered = Scope {
@@ -922,7 +1079,7 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
     ] {
         assert_eq!(
             subagents.spawn(scope, "local-qwen", "say hi").await,
-            (404, "no parent call".to_owned())
+            (404, "spawn a subagent from a turn or a job".to_owned())
         );
     }
     assert_eq!(
@@ -933,7 +1090,10 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
                 "say hi"
             )
             .await,
-        (409, "unbudgeted model second-model".to_owned())
+        (
+            409,
+            "unbudgeted model second-model; you can use local-qwen".to_owned()
+        )
     );
     let (status, over_budget) = subagents
         .spawn(parent_scope("reviewer", &reviewer), "local-qwen", "say hi")
@@ -1083,7 +1243,7 @@ async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
     use tracing_subscriber::prelude::*;
 
     let directory = tempfile::tempdir().unwrap();
-    let (signer, _) = signing_fixture(directory.path(), AUDIENCE);
+    let (signer, _) = signing_fixture(directory.path(), AUDIENCE).await;
     let keys = std::fs::read_to_string(directory.path().join("jwks.json")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/keys", listener.local_addr().unwrap());
@@ -1142,7 +1302,7 @@ async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
                     name: "sync.wait",
                     ..
                 }
-            ) && r.field("sync.name") == Some("jwks.cache")
+            ) && r.field("sync.name") == Some("jwks.refresh")
         })
         .collect();
     if tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE {
@@ -1150,17 +1310,19 @@ async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
         assert_eq!(waits[0].field("sync.kind"), Some("async_mutex"));
         let holder = waits[0].field("sync.blocked_by").unwrap();
         assert!(holder.contains("gateway_control/jwks.rs:"));
-        assert_eq!(waits[0].field("sync.site"), Some(holder));
+        assert_ne!(waits[0].field("sync.site"), Some(holder));
     } else {
         assert!(waits.is_empty());
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn verification_refreshes_unknown_keys_at_most_once_a_minute_and_never_uses_a_stale_set() {
+async fn verification_keeps_the_last_list_through_outages_and_honors_removal() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let (signer, verifier) = signing_fixture(root, AUDIENCE);
+    let (signer, gateway) = signing_fixture(root, AUDIENCE).await;
     let path = root.join("jwks.json");
     let now = unix_seconds();
     let token = signer
@@ -1172,25 +1334,64 @@ async fn verification_refreshes_unknown_keys_at_most_once_a_minute_and_never_use
             None,
         )
         .unwrap();
-    let verify = || verifier.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
+    let verify = || gateway.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
     std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
     key_list(root);
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(verify().await.unwrap().expires_at, now + 15);
-    std::fs::rename(&path, root.join("offline")).unwrap();
+    let offline = root.join("offline");
+    std::fs::rename(&path, &offline).unwrap();
+    assert_eq!(
+        verifier(&path, AUDIENCE)
+            .verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty)
+            .await
+            .err(),
+        Some(Refusal::Unreachable)
+    );
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let events = |name: &str| {
+        capture.events_where(
+            "dekopon_broker_protocol::gateway_control::jwks",
+            &[("event", name)],
+        )
+    };
+    tokio::time::advance(Duration::from_secs(299)).await;
     assert!(verify().await.is_ok());
-    tokio::time::advance(Duration::from_secs(300)).await;
-    assert_eq!(verify().await.err(), Some(Refusal::Unreachable));
+    assert!(events("gateway_control_jwks_outage").is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(verify().await.is_ok());
+    let outage = events("gateway_control_jwks_outage");
+    assert_eq!(outage.len(), 1);
+    assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
+    assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
+
     std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(verify().await.is_ok());
+    assert!(events("gateway_control_jwks_recovered").is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    std::fs::rename(&path, root.join("removed")).unwrap();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
+    std::fs::rename(offline, &path).unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(verify().await.is_ok());
+    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
 }
 
 #[tokio::test]
 async fn verification_distinguishes_bad_signatures_issuers_times_and_digests() {
     let directory = tempfile::tempdir().unwrap();
-    let (key, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (key, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let now = unix_seconds();
     let token = key
         .sign_http(

@@ -656,7 +656,12 @@ when { context.capability == "http-probe.fetch"
         )
         .await
         .expect("host refusal is accounted");
-    assert_eq!(denied.result.outcome, InvocationOutcome::Failed);
+    assert_eq!(denied.result.outcome, InvocationOutcome::Denied);
+    let detail = denied.result.detail.expect("secret scope denial");
+    assert_eq!(
+        detail.message.lines().next(),
+        Some("GET /api/v1/other: request is outside this secret's authorized HTTP scope")
+    );
 
     stop.send(()).expect("stop service");
     service
@@ -2246,6 +2251,54 @@ async fn an_upcall_result_reaches_the_guest_byte_for_byte() {
     broker.stop().await;
 }
 
+#[tokio::test]
+async fn a_delayed_upcall_reply_is_traced_under_its_invocation() {
+    let broker = SpawnBroker::start("broker-delayed-upcall", 4).await;
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    let client = BrokerClient::new(&broker.socket, current_uid(), server_limits().frame).unwrap();
+    let mut invocation = request("invoke-delayed");
+    invocation.trace_parent =
+        dekopon_broker_protocol::TraceParent::new([1; 16], [2; 8], 1).unwrap();
+    invocation.input = json!({});
+    let result = client
+        .invoke(
+            Some(session()),
+            invocation,
+            Default::default(),
+            async |upcall| {
+                assert_eq!(upcall.script, spawn_component::SCRIPT);
+                drop(upcall.streams);
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(10)).await;
+                tokio::time::resume();
+                dekopon_broker_protocol::UpcallExit {
+                    status: 0,
+                    stderr: String::new(),
+                    usage: ChildUsage::default(),
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.result.outcome, InvocationOutcome::Succeeded);
+    broker.stop().await;
+
+    let parent = spans
+        .find("broker.invocation", &[("invocation", "invoke-delayed")])
+        .unwrap();
+    let wait = spans
+        .find(
+            "sync.wait",
+            &[
+                ("sync.name", "broker.upcall_reply"),
+                ("sync.outcome", "acquired"),
+            ],
+        )
+        .expect("the delayed reply closed its wait");
+    assert_eq!(wait.parent_span_id, parent.span_context.span_id());
+    assert_eq!(wait.span_context.trace_id(), parent.span_context.trace_id());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_hangup_mid_upcall() {
     let broker = SpawnBroker::start("broker-gateway-hangup", 4).await;
@@ -3259,7 +3312,10 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
     use workspace_component::Writes;
     dekopon_broker_host::enable_test_component_memoization();
-    for (writes, files) in [(Writes::Staged, 1), (Writes::Batch, 2)] {
+    for (writes, files) in [
+        (Writes::Staged, 1),
+        (Writes::Queue(workspace_component::BATCH_INVOKE), 2),
+    ] {
         check_pipeline_commit(writes, files).await;
     }
 }

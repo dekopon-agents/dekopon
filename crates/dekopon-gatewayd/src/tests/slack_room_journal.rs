@@ -172,11 +172,11 @@ fn concurrent_group_steers_stops_and_late_files_stay_in_their_native_threads() {
     };
     assert!(matches!(
         admit(said("u1", "1700000000.000003", ROOT, "stop this")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert!(matches!(
         admit(said("u1", "1700000000.000004", other, "keep this")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     let late = upload("u1", other, other, "photo.png");
     gate.enrich(Box::new(late.clone())).unwrap();
@@ -226,7 +226,7 @@ fn pooling_active_threads_drains_the_room_in_admission_order_after_both_finish()
         assert!(matches!(admit(&threads, oldest.clone()), Admit::Queued));
         let mut steer = said("u1", "1700000000.000004", other, "unread correction");
         steer.received_at = job.received_at;
-        assert!(matches!(admit(&threads, steer.clone()), Admit::Steered(_)));
+        assert!(matches!(admit(&threads, steer.clone()), Admit::Steered));
         assert!(matches!(admit(&threads, job.clone()), Admit::Queued));
         let (first, last) = if oldest_finishes_first {
             (a, b)
@@ -391,7 +391,13 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
                         .gate
                         .enrich(Box::new(preview.clone()))
                         .unwrap();
-                    router_response(json!({"content":"draft"}), "stop")
+                    if steps == 3 {
+                        router_step(
+                            json!({"tool_calls": [router_call("call-1", "bash", "printf done")]}),
+                        )
+                    } else {
+                        router_response(json!({"content":"draft"}), "stop")
+                    }
                 }
                 _ => router_answer(),
             }
@@ -1132,7 +1138,7 @@ fn owner_grant() -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread_input() {
+async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forwarded_text() {
     for steering in [
         crate::config::Steering::Abort,
         crate::config::Steering::Boundary,
@@ -1185,6 +1191,9 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
             .await
             .unwrap();
+        let notice = jobs_e2e::notice_for(&first, 8);
+        let notice_text = notice.text.clone();
+        run(notice).await;
         let corrections = [
             ("1700000000.000002", "Change the month."),
             ("1700000000.000003", "Change the year."),
@@ -1212,9 +1221,10 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         assert_eq!(models.requests(), 3);
         let prompt = models.prompt(1);
         assert!(!joined(&prompt).contains(&sibling.text));
-        let preview = &prompt.last().unwrap().1;
-        assert!(preview.contains("Slack added a link preview to Slack post 1700000000.000002"));
-        assert!(preview.contains("PRIVATE-TITLE"));
+        assert!(prompt.iter().any(|(_, text)| {
+            text.contains("link preview to Slack post 1700000000.000002")
+                && text.contains("PRIVATE-TITLE")
+        }));
         let fresh = prompt
             .iter()
             .filter(|(role, text)| role == "user" && text.contains("sent while you were working"))
@@ -1242,11 +1252,13 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         assert_eq!(
             kept,
             [
+                notice_text.as_str(),
                 "[gateway: Slack supplied a link preview]\n[gateway: authenticated participant: alice]\nChange the month.",
                 "[gateway: authenticated participant: alice]\nChange the year."
             ]
         );
         let replay = joined(&models.prompt(2));
+        assert_eq!(replay.matches(&notice_text).count(), 1);
         assert_eq!(replay.matches("Slack supplied a link preview").count(), 1);
         assert!(!replay.contains("PRIVATE-TITLE"));
         for (_, text) in corrections {
@@ -5288,6 +5300,7 @@ async fn a_group_job_wake_registers_its_file_outside_the_room() {
     let mut wake = said("u1", "1700000000.000002", ROOT, "job finished");
     wake.slack_room_text = None;
     wake.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&room.route, &wake),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: room.route.agent.clone(),
@@ -5732,3 +5745,112 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 
 #[path = "slack_room_journal/reasoning.rs"]
 mod reasoning;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("One."), answer("Two.")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let driver = Arc::new(RoomDriver::default());
+    let route = room_route();
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let first = said("u1", ROOT, ROOT, "First request.");
+    let active = tokio::spawn(run(first.clone()));
+    models.wait_until_entered().await;
+    run(said("u2", "1700000000.000002", ROOT, "Second request.")).await;
+    run(said("u2", "1700000000.000003", ROOT, "Second detail.")).await;
+    models.release();
+    active.await.unwrap();
+    assert_eq!(capability_listings(&mut observed), 2);
+    assert_eq!(models.requests(), 2);
+    assert!(!joined(&models.prompt(0)).contains("Second"));
+    let prompts = models.prompt(1);
+    let posts = prompts
+        .iter()
+        .filter(|(role, text)| role == "user" && text.contains("Second "))
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 2, "{prompts:?}");
+    assert!(posts[0].contains("Second request.") && posts[1].contains("Second detail."));
+    assert!(
+        posts
+            .iter()
+            .all(|text| text.contains("authenticated participant: bob"))
+    );
+    let rows = room_rows(journal.path(), &route, &first);
+    assert_eq!(rows.len(), 2);
+    let kept = rows[1].1.to_string();
+    for text in ["Second request.", "Second detail."] {
+        assert_eq!(kept.matches(text).count(), 1, "{kept}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_post_behind_a_job_opens_its_own_record_and_replays() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..3).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = InterruptibleModel::new([
+        answer("Job done."),
+        answer("Post reply."),
+        answer("Replay."),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let driver = Arc::new(RoomDriver::default());
+    let mut route = room_route();
+    route.steering = crate::config::Steering::Boundary;
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let post = said("u1", "1700000000.000002", ROOT, "Remember this post.");
+    let active = tokio::spawn(run(jobs_e2e::notice_for(&post, 1)));
+    models.wait_until_entered().await;
+    run(post.clone()).await;
+    models.release();
+    active.await.unwrap();
+    assert_eq!(driver.0.lock().len(), 2);
+    let [(head, body)] = room_rows(journal.path(), &route, &post).try_into().unwrap();
+    assert_eq!(
+        head["roomMessage"]["messageId"],
+        post.message_id.to_string()
+    );
+    let items = body.as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["user"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(&post.text))),
+        "{items:?}"
+    );
+    assert_eq!(items.last().unwrap()["assistant"]["text"], "Post reply.");
+    run(said("u1", "1700000000.000003", ROOT, "Recall it.")).await;
+    let replay = joined(&models.prompt(2));
+    assert!(
+        replay.contains(&post.text) && replay.contains("Post reply."),
+        "{replay}"
+    );
+}

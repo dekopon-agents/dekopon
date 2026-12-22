@@ -94,7 +94,7 @@ impl From<io::Error> for StoreError {
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite {
-            code: error.sqlite_error().map(|error| error.extended_code),
+            code: error.sqlite_error().map(|error| error.extended_code.get()),
         }
     }
 }

@@ -7,8 +7,8 @@ use dekopon_process::TreeContext;
 use dekopon_sync::Mutex;
 
 use crate::{
+    config::ModelConfig,
     routes::{BoundRoute, RoutingTable},
-    transport::MessageId,
 };
 
 pub(crate) struct LiveCalls {
@@ -48,6 +48,7 @@ pub(crate) struct ParentCall {
     pub(crate) work: Option<WorkSink>,
     pub(crate) tree: TreeContext,
     pub(crate) origin: Arc<Origin>,
+    pub(crate) model: Arc<ModelConfig>,
 }
 
 impl ParentCall {
@@ -72,21 +73,43 @@ impl ParentCall {
     }
 }
 
+#[derive(Clone)]
+enum Running {
+    Configured,
+    Turn(tokio::sync::watch::Receiver<Arc<ModelConfig>>),
+    Selected(Arc<ModelConfig>),
+}
+
 pub(crate) struct Watch {
     calls: Arc<LiveCalls>,
     origin: Arc<Origin>,
+    running: Running,
 }
 
 impl Watch {
-    pub(crate) fn new(calls: Arc<LiveCalls>, origin: Arc<Origin>) -> Arc<Self> {
-        Arc::new(Self { calls, origin })
+    pub(crate) fn child(
+        calls: Arc<LiveCalls>,
+        origin: Arc<Origin>,
+        model: Arc<ModelConfig>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls,
+            origin,
+            running: Running::Selected(model),
+        })
     }
 }
 
 impl CallWatch for Watch {
     fn begin(&self, call: CallStart<'_>) -> Box<dyn Send> {
         let invocation = call.invocation.clone();
+        let model = match &self.running {
+            Running::Configured => Arc::clone(&self.origin.route.model),
+            Running::Turn(model) => Arc::clone(&model.borrow()),
+            Running::Selected(model) => Arc::clone(model),
+        };
         let entry = Arc::new(ParentCall {
+            model,
             claim: call.claim.cloned(),
             principal: call.principal.cloned(),
             gate: call.gate.cloned(),
@@ -130,27 +153,35 @@ impl Drop for Registered {
 pub(crate) struct TurnCalls {
     live: Arc<LiveCalls>,
     routes: Arc<RoutingTable>,
+    running: Running,
 }
 
 impl TurnCalls {
     pub(crate) const fn new(live: Arc<LiveCalls>, routes: Arc<RoutingTable>) -> Self {
-        Self { live, routes }
+        Self {
+            live,
+            routes,
+            running: Running::Configured,
+        }
     }
 
-    pub(crate) fn watch(
-        &self,
-        message: &MessageId,
-        identifiers: &IdSequence,
-        route: &BoundRoute,
-        progress: &Arc<dyn ProgressSink>,
-    ) -> Option<Arc<dyn CallWatch>> {
-        match message {
-            MessageId::Follow(..) => None,
-            MessageId::Native(_)
-            | MessageId::QuestionAnswer(_)
-            | MessageId::Github(_)
-            | MessageId::Wake { .. }
-            | MessageId::Job { .. } => Some(self.bound(identifiers, route, Some(progress))),
+    pub(crate) fn select(&mut self, model: &Arc<ModelConfig>) {
+        self.running = Running::Selected(Arc::clone(model));
+    }
+
+    pub(crate) fn track(
+        &mut self,
+        model: &Arc<ModelConfig>,
+    ) -> tokio::sync::watch::Sender<Arc<ModelConfig>> {
+        let (sender, current) = tokio::sync::watch::channel(Arc::clone(model));
+        self.running = Running::Turn(current);
+        sender
+    }
+
+    pub(crate) fn freeze_for_job(&mut self) {
+        if let Running::Turn(current) = &self.running {
+            let model = Arc::clone(&current.borrow());
+            self.running = Running::Selected(model);
         }
     }
 
@@ -160,15 +191,16 @@ impl TurnCalls {
         route: &BoundRoute,
         progress: Option<&Arc<dyn ProgressSink>>,
     ) -> Arc<dyn CallWatch> {
-        Watch::new(
-            Arc::clone(&self.live),
-            Arc::new(Origin {
+        Arc::new(Watch {
+            calls: Arc::clone(&self.live),
+            running: self.running.clone(),
+            origin: Arc::new(Origin {
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),
                 progress: progress.cloned(),
             }),
-        )
+        })
     }
 }
 
@@ -249,14 +281,11 @@ mod tests {
         let routes = routes().await;
         let route = route(&routes, "writer");
         let identifiers = IdSequence::for_session();
-        let watch = TurnCalls::new(Arc::clone(&live), routes)
-            .watch(
-                &MessageId::Native("m1".to_owned()),
-                &identifiers,
-                &route,
-                &progress(),
-            )
-            .unwrap();
+        let watch = TurnCalls::new(Arc::clone(&live), routes).bound(
+            &identifiers,
+            &route,
+            Some(&progress()),
+        );
         let leg = BrokerLeg::connect(
             BrokerClient::new(
                 broker.socket(),
@@ -357,14 +386,11 @@ mod tests {
     async fn calls_sharing_an_id_are_each_found_by_their_scope_and_end_only_themselves() {
         let routes = routes().await;
         let live = Arc::new(LiveCalls::default());
-        let watch = TurnCalls::new(Arc::clone(&live), Arc::clone(&routes))
-            .watch(
-                &MessageId::Native("m1".to_owned()),
-                &IdSequence::for_session(),
-                &route(&routes, "writer"),
-                &progress(),
-            )
-            .unwrap();
+        let watch = TurnCalls::new(Arc::clone(&live), Arc::clone(&routes)).bound(
+            &IdSequence::for_session(),
+            &route(&routes, "writer"),
+            Some(&progress()),
+        );
         let tree = TreeContext::new(
             Limits::default(),
             CallBudget::new(1),
@@ -406,35 +432,5 @@ mod tests {
         assert_eq!(found(&second), None);
         drop(first_registered);
         assert!(live.calls.lock().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_follow_triggered_turn_attaches_no_call_watch() {
-        let routes = routes().await;
-        let route = route(&routes, "writer");
-        let calls = TurnCalls::new(Arc::new(LiveCalls::default()), routes);
-        let identifiers = IdSequence::for_session();
-        let progress = progress();
-
-        assert!(
-            calls
-                .watch(
-                    &MessageId::Follow("m1".to_owned(), 7),
-                    &identifiers,
-                    &route,
-                    &progress
-                )
-                .is_none()
-        );
-        assert!(
-            calls
-                .watch(
-                    &MessageId::Native("m1".to_owned()),
-                    &identifiers,
-                    &route,
-                    &progress
-                )
-                .is_some()
-        );
     }
 }

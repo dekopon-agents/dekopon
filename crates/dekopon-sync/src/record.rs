@@ -232,6 +232,7 @@ impl Take {
             self.site.count(Outcome::Refused, waited, None);
         }
         crate::Refused {
+            key: (),
             name: self.site.name,
             kind: self.site.kind,
             capacity: 1,

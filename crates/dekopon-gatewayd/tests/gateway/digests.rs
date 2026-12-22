@@ -234,7 +234,6 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
         &chat,
         directory,
         vec![
-            meta("reason", "wake_reason", json!({})),
             bash_tool_call("read", script),
             final_answer("Unowned issue #17 waits for an owner; octocat can help."),
         ],
@@ -253,9 +252,6 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
         "Unowned issue #17 waits for an owner; octocat can help."
     );
     assert_space_read(&audit, "gh.issue.list", "probe", root.id());
-    let reason: Value = serde_json::from_str(&fixture.tool_result("reason")).unwrap();
-    assert!(reason["scheduledBy"].is_null());
-    assert_eq!(reason["trigger"], "wake");
     assert_eq!(
         root.thread().transcript().authors(),
         ["ualice", "udekopon", "udekopon"]
@@ -519,8 +515,7 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let call = request("digest", "probe upper --text waiting | jq -r .text");
-    let fixture = boot_digests(
-        &chat,
+    let fixture = boot_with(
         temporary(),
         vec![
             meta("dm", "wake", call.clone()),
@@ -530,8 +525,15 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
             meta("second", "wake", call),
             final_answer("Already set."),
         ],
-        vec![],
-        None,
+        "plain",
+        false,
+        &Timing {
+            fauxlack: Some(chat.clone()),
+            fauxlack_servers: vec!["acme".into()],
+            wakes: Some(vec![]),
+            max_concurrent_sessions: Some(3),
+            ..Timing::default()
+        },
     )
     .await;
     let server = chat.server("acme");

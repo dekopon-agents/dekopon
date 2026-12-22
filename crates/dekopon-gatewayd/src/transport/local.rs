@@ -288,7 +288,7 @@ impl LocalTransport {
                     received_at: tokio::time::Instant::now(),
                     native_group: None,
                     constituents: Vec::new(),
-                    folded: Vec::new(),
+                    earlier: Vec::new(),
                     tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: None,
@@ -474,7 +474,9 @@ impl LocalDriver {
                 .send(LocalWrite { line, ack })
                 .await
                 .map_err(|_| TransportError::Closed)?;
-            received.await.map_err(|_| TransportError::Closed)
+            dekopon_sync::wait("local.write_ack", received)
+                .await
+                .map_err(|_| TransportError::Closed)
         })
         .await;
         match written {

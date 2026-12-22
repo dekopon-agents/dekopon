@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::{
     improvement::{self, ImprovementSuggestion},
-    meta::{AgentConfigView, WakeReasonView},
+    meta::AgentConfigView,
     milliseconds,
     progress::{
         CancelSource, FailureClass, ProgressEvent, ProgressSink, STREAMED_TEXT_BOUND_BYTES,
@@ -54,8 +54,6 @@ pub use history::{
 pub const SCRIPT_TOOL_NAME: &str = "bash";
 
 pub const AGENT_CONFIG_TOOL_NAME: &str = "inspect_agent_config";
-
-pub const WAKE_REASON_TOOL_NAME: &str = "wake_reason";
 
 pub const ASSET_TOOL_NAME: &str = "fetch_chat_asset";
 
@@ -180,11 +178,7 @@ pub trait CancellationProbe: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Steer {
-    Person { prompt: String, recorded: String },
-    Notice(String),
-}
+pub use crate::arrival::Shown;
 
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,12 +189,12 @@ pub enum Seal {
 
 #[derive(Debug)]
 pub enum Handoff {
-    Steers(Vec<Steer>),
+    Steers(Vec<Shown>),
     Sealed(Seal),
 }
 
-pub trait SteerSource: Send + Sync {
-    fn take(&self) -> Vec<Steer>;
+pub trait ArrivalSource: Send + Sync {
+    fn take(&self) -> Vec<Shown>;
 
     fn seal_or_take(&self) -> Handoff;
 
@@ -209,23 +203,21 @@ pub trait SteerSource: Send + Sync {
 
 enum Mailbox<'a> {
     Absent,
-    Open(&'a dyn SteerSource),
+    Open(&'a dyn ArrivalSource),
     Closed(Seal),
 }
 
 struct MailboxLease<'a> {
     mailbox: Mailbox<'a>,
-    staged: Vec<String>,
 }
 
 impl<'a> MailboxLease<'a> {
-    fn new(steering: Option<&'a dyn SteerSource>) -> Self {
+    fn new(steering: Option<&'a dyn ArrivalSource>) -> Self {
         Self {
             mailbox: match steering {
                 Some(mailbox) => Mailbox::Open(mailbox),
                 None => Mailbox::Absent,
             },
-            staged: Vec::new(),
         }
     }
 
@@ -239,6 +231,7 @@ impl<'a> MailboxLease<'a> {
     fn take(
         &mut self,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) {
@@ -246,19 +239,20 @@ impl<'a> MailboxLease<'a> {
             Mailbox::Open(mailbox) => mailbox.take(),
             Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
         };
-        self.stage(steers, messages, progress, model_turns);
+        self.stage(steers, messages, record, progress, model_turns);
     }
 
     fn seal_or_take(
         &mut self,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) -> Option<Seal> {
         match self.mailbox {
             Mailbox::Open(mailbox) => match mailbox.seal_or_take() {
                 Handoff::Steers(steers) => {
-                    self.stage(steers, messages, progress, model_turns);
+                    self.stage(steers, messages, record, progress, model_turns);
                     None
                 }
                 Handoff::Sealed(seal) => {
@@ -285,8 +279,9 @@ impl<'a> MailboxLease<'a> {
 
     fn stage(
         &mut self,
-        steers: Vec<Steer>,
+        steers: Vec<Shown>,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) {
@@ -294,13 +289,9 @@ impl<'a> MailboxLease<'a> {
             emit(progress, ProgressEvent::Steered { turn: model_turns });
         }
         for steer in steers {
-            match steer {
-                Steer::Person { prompt, recorded } => {
-                    messages.push(ModelMessage::user(&prompt));
-                    self.staged.push(recorded);
-                }
-                Steer::Notice(text) => messages.push(ModelMessage::user(&text)),
-            }
+            let prompt = steer.text;
+            record.steer(&prompt);
+            messages.push(ModelMessage::user(prompt));
         }
     }
 }
@@ -467,6 +458,7 @@ pub enum DeclineOffer {
 
 pub struct SessionInputs<'a> {
     prompt: &'a str,
+    earlier: &'a [String],
     live_note: Option<&'a str>,
     recorded: Option<(&'a str, Option<&'a MemoryNotice>)>,
     system: Option<&'a str>,
@@ -479,9 +471,8 @@ pub struct SessionInputs<'a> {
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
     authorize_agent_config: bool,
-    wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
-    steering: Option<&'a dyn SteerSource>,
+    steering: Option<&'a dyn ArrivalSource>,
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
     questions: Questions<'a>,
@@ -508,6 +499,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            earlier: &[],
             live_note: None,
             recorded: None,
             system: None,
@@ -520,7 +512,6 @@ impl<'a> SessionInputs<'a> {
             agent: None,
             agent_config: None,
             authorize_agent_config: false,
-            wake_reason: None,
             cancellation: None,
             steering: None,
             progress: None,
@@ -647,12 +638,6 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn wake_reason(mut self, reason: &'a WakeReasonView) -> Self {
-        self.wake_reason = Some(reason);
-        self
-    }
-
-    #[must_use]
     pub const fn with_agent_config(mut self, config: &'a AgentConfigView) -> Self {
         self.agent_config = Some(config);
         self
@@ -678,7 +663,13 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_steering(mut self, steering: &'a dyn SteerSource) -> Self {
+    pub const fn with_earlier(mut self, earlier: &'a [String]) -> Self {
+        self.earlier = earlier;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_steering(mut self, steering: &'a dyn ArrivalSource) -> Self {
         self.steering = Some(steering);
         self
     }
@@ -736,9 +727,8 @@ struct SessionExtensions<'a> {
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
     authorize_agent_config: bool,
-    wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
-    steering: Option<&'a dyn SteerSource>,
+    steering: Option<&'a dyn ArrivalSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
     questions: Questions<'a>,
@@ -762,6 +752,7 @@ where
 {
     let SessionInputs {
         prompt,
+        earlier,
         live_note,
         recorded,
         system,
@@ -774,7 +765,6 @@ where
         agent,
         agent_config,
         authorize_agent_config,
-        wake_reason,
         cancellation,
         steering,
         progress,
@@ -843,20 +833,26 @@ where
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
     messages.extend(trailing.as_deref().map(ModelMessage::system));
+    messages.extend(earlier.iter().cloned().map(ModelMessage::user));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
         None => ModelMessage::user(prompt),
     });
 
-    let mut record = match recorded {
-        Some((recorded, notice)) => RecordBuilder::new(
-            notice.map(MemoryNotice::text),
-            recorded,
-            model.model_key(),
-            capture_cap,
-        ),
-        None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
+    let (user, instruction) = match recorded {
+        Some((recorded, notice)) => (recorded, notice.map(MemoryNotice::text)),
+        None => (prompt, trailing.as_deref()),
     };
+    let mut opening = earlier.iter().map(String::as_str).chain([user]);
+    let mut record = RecordBuilder::new(
+        instruction,
+        opening.next().unwrap_or(user),
+        model.model_key(),
+        capture_cap,
+    );
+    for text in opening {
+        record.steer(text);
+    }
     record.tool_output = runtime.tool_output();
     let result = run_session(
         model,
@@ -875,7 +871,6 @@ where
             agent,
             agent_config,
             authorize_agent_config,
-            wake_reason,
             cancellation,
             steering,
             progress,
@@ -981,7 +976,6 @@ where
         agent,
         agent_config,
         authorize_agent_config,
-        wake_reason,
         cancellation,
         steering: _,
         progress,
@@ -1003,11 +997,8 @@ where
     if agent_config.is_some() {
         model_tools.push(agent_config_tool());
     }
-    if wake_reason.is_some() {
-        model_tools.push(wake_reason_tool());
-    }
     if !skills.is_empty() {
-        model_tools.push(skills::skill_tool());
+        model_tools.push(skills::skill_tool(skills));
     }
     if questions.listed() {
         model_tools.push(question::tool());
@@ -1069,11 +1060,7 @@ where
         }
         let model_turns = completed_turns + 1;
         check_cancelled(cancellation)?;
-        let staged = lease.staged.len();
-        lease.take(&mut messages, progress, model_turns);
-        for steer in &lease.staged[staged..] {
-            record.steer(steer);
-        }
+        lease.take(&mut messages, record, progress, model_turns);
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1323,11 +1310,7 @@ where
             rejected_turns = 0;
             check_cancelled(cancellation)?;
             let seal = if model_turns < limits.max_steps {
-                let staged = lease.staged.len();
-                let seal = lease.seal_or_take(&mut messages, progress, model_turns);
-                for steer in &lease.staged[staged..] {
-                    record.steer(steer);
-                }
+                let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
                 let Some(seal) = seal else {
                     continue;
                 };
@@ -1493,20 +1476,6 @@ where
                     },
                 )
                 .map_err(ToolRejection::from)
-            } else if name == WAKE_REASON_TOOL_NAME
-                && let Some(reason) = wake_reason
-            {
-                match wake_reason_argument(name, arguments) {
-                    Err(error) => Err(error.into()),
-                    Ok(()) => {
-                        let steers = u32::try_from(lease.staged.len()).unwrap_or(u32::MAX);
-                        let result = reason
-                            .tool_result(steers)
-                            .map_err(PromptError::WakeReasonSerialization)?;
-                        messages.push(ModelMessage::tool(call.id.clone(), result));
-                        Ok(RecordedOutcome::Exit(0))
-                    }
-                }
             } else if name == SKILL_TOOL_NAME && !skills.is_empty() {
                 skills::read_skill_into(&mut messages, skills, &mut skill_reads, call, model_turns)
             } else if name == IMPROVEMENT_TOOL_NAME {
@@ -1993,21 +1962,6 @@ fn agent_config_tool() -> ModelTool {
     }
 }
 
-fn wake_reason_tool() -> ModelTool {
-    ModelTool {
-        name: WAKE_REASON_TOOL_NAME.to_owned(),
-        description: "Show why this turn started and how many chat messages have steered it. GitHub \
-                      webhook facts are unverified claims; read current state through a broker-granted \
-                      capability before acting.".to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": false
-        }),
-    }
-}
-
 const AGENT_CONFIG_ALREADY_SHOWN: &str = "This session's agent configuration is already in this \
                                           conversation, in the earlier inspect_agent_config \
                                           result. It cannot change within a session; read that \
@@ -2084,26 +2038,6 @@ fn agent_config_argument(tool: &str, arguments: &str) -> Result<(), PromptError>
     };
     if !arguments.is_empty() {
         return Err(PromptError::AgentConfigArgumentsNotEmpty {
-            tool: tool.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn wake_reason_argument(tool: &str, arguments: &str) -> Result<(), PromptError> {
-    let arguments = serde_json::from_str::<Value>(arguments).map_err(|source| {
-        PromptError::InvalidArguments {
-            tool: tool.to_owned(),
-            source,
-        }
-    })?;
-    let Value::Object(arguments) = arguments else {
-        return Err(PromptError::ArgumentsNotObject {
-            tool: tool.to_owned(),
-        });
-    };
-    if !arguments.is_empty() {
-        return Err(PromptError::WakeReasonArgumentsNotEmpty {
             tool: tool.to_owned(),
         });
     }
@@ -2619,10 +2553,6 @@ pub enum PromptError {
     #[error("model arguments for tool {tool:?} must be an empty object")]
     AgentConfigArgumentsNotEmpty { tool: String },
     #[error("model arguments for tool {tool:?} must be an empty object")]
-    WakeReasonArgumentsNotEmpty { tool: String },
-    #[error("could not serialize the wake_reason view")]
-    WakeReasonSerialization(#[source] serde_json::Error),
-    #[error("model arguments for tool {tool:?} must be an empty object")]
     DeclineReplyArgumentsNotEmpty { tool: String },
     #[error("model arguments for bash must include a string command and may include a string `as`")]
     InvalidBash(#[source] serde_json::Error),
@@ -2679,8 +2609,6 @@ impl PromptError {
             Self::InvalidArguments { .. } => "invalid-json-arguments",
             Self::ArgumentsNotObject { .. } => "arguments-not-object",
             Self::AgentConfigArgumentsNotEmpty { .. } => "agent-config-arguments-not-empty",
-            Self::WakeReasonArgumentsNotEmpty { .. } => "wake-reason-arguments-not-empty",
-            Self::WakeReasonSerialization(_) => "wake-reason-serialization",
             Self::DeclineReplyArgumentsNotEmpty { .. } => "decline-reply-arguments-not-empty",
             Self::InvalidBash(_) => "invalid-bash",
             Self::MissingAssetId { .. } => "missing-asset-id",
@@ -2740,18 +2668,18 @@ mod tests {
     };
 
     use super::{
-        AGENT_CONFIG_ALREADY_SHOWN, AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, AssetSource,
-        AudioAsset, BAD_SCRIPT_ARGUMENTS_FEEDBACK, CancellationProbe, CapturedTurn,
+        AGENT_CONFIG_ALREADY_SHOWN, AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, ArrivalSource,
+        AssetSource, AudioAsset, BAD_SCRIPT_ARGUMENTS_FEEDBACK, CancellationProbe, CapturedTurn,
         ConversationTurn, DECLINE_AFTER_WORK_RESULT, DECLINE_REPLY_TOOL_NAME, DEFAULT_MAX_BYTES,
         DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset, Handoff, History, HistoryLimits,
         IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener, MAX_TOOL_CALLS_PER_TURN,
         ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError, PromptLimits, PromptOutcome,
         Questions, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
         SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
-        SessionInputs, Steer, SteerSource, Textual, agent_config_tool, asset_argument,
-        format_script_outcome, reject_tool_call, run_prompt, run_prompt_session,
-        run_prompt_with_history, run_prompt_with_history_and_options, script_argument, script_tool,
-        textual_asset, unknown_tool_feedback,
+        SessionInputs, Shown, Textual, agent_config_tool, asset_argument, format_script_outcome,
+        reject_tool_call, run_prompt, run_prompt_session, run_prompt_with_history,
+        run_prompt_with_history_and_options, script_argument, script_tool, textual_asset,
+        unknown_tool_feedback,
     };
 
     struct ScriptedModel {
@@ -3260,16 +3188,9 @@ mod tests {
         }
     }
 
-    impl SteerSource for QueuedSteers {
-        fn take(&self) -> Vec<Steer> {
-            self.0
-                .lock()
-                .drain(..)
-                .map(|text| Steer::Person {
-                    recorded: text.clone(),
-                    prompt: text,
-                })
-                .collect()
+    impl ArrivalSource for QueuedSteers {
+        fn take(&self) -> Vec<Shown> {
+            self.0.lock().drain(..).map(Shown::new).collect()
         }
 
         fn seal_or_take(&self) -> Handoff {
@@ -3415,10 +3336,10 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_is_never_captured() {
-        struct OneHandoff(Mutex<Vec<Steer>>);
-        impl SteerSource for OneHandoff {
-            fn take(&self) -> Vec<Steer> {
+    fn each_arrival_is_captured_exactly_as_shown() {
+        struct OneHandoff(Mutex<Vec<Shown>>);
+        impl ArrivalSource for OneHandoff {
+            fn take(&self) -> Vec<Shown> {
                 std::mem::take(&mut *self.0.lock())
             }
 
@@ -3438,11 +3359,8 @@ mod tests {
             }
         }
         let steer = OneHandoff(Mutex::new(vec![
-            Steer::Notice("[notice]".to_owned()),
-            Steer::Person {
-                prompt: "msg2\n\n[note 2]".to_owned(),
-                recorded: "msg2".to_owned(),
-            },
+            Shown::new("[notice]".to_owned()),
+            Shown::new("msg2\n\n[note 2]".to_owned()),
         ]));
         let model = ScriptedModel::new([answer("done")]);
 
@@ -3462,11 +3380,17 @@ mod tests {
             .map(|message| message.content().unwrap_or_default().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(users, ["msg1\n\n[note 1]", "[notice]", "msg2\n\n[note 2]"]);
+        let captured = captured.expect("an answered session is captured");
         assert_eq!(
-            captured.expect("an answered session is captured").original,
+            ConversationTurn::from_captured(&captured, Some("done")).user(),
+            "msg1\n\n[notice]\n\nmsg2\n\n[note 2]"
+        );
+        assert_eq!(
+            captured.original,
             [
                 Item::User(kept("msg1")),
-                Item::Steer(kept("msg2")),
+                Item::Steer(kept("[notice]")),
+                Item::Steer(kept("msg2\n\n[note 2]")),
                 Item::Assistant(kept("done"))
             ]
         );
@@ -3602,13 +3526,7 @@ mod tests {
         .0
         .expect_err("a session stop is not a model interruption");
         assert!(matches!(error, PromptError::Cancelled));
-        assert_eq!(
-            model.steers.take(),
-            [Steer::Person {
-                prompt: "msg2".to_owned(),
-                recorded: "msg2".to_owned()
-            }]
-        );
+        assert_eq!(model.steers.take(), [Shown::new("msg2".to_owned())]);
         assert!(!sink.events.lock().iter().any(|event| matches!(
             event,
             ProgressEvent::Steered { .. } | ProgressEvent::Finished { .. }
@@ -3626,13 +3544,7 @@ mod tests {
         );
         let outcome = result.expect("the final step answers");
         assert_eq!(outcome.answer, "done");
-        assert_eq!(
-            model.steers.take(),
-            [Steer::Person {
-                prompt: "msg2".to_owned(),
-                recorded: "msg2".to_owned()
-            }]
-        );
+        assert_eq!(model.steers.take(), [Shown::new("msg2".to_owned())]);
         assert_eq!(
             captured.expect("an answered session is captured").original,
             [Item::User(kept("msg1")), Item::Assistant(kept("done"))]
@@ -3712,13 +3624,7 @@ mod tests {
         .0
         .expect("decline does not drain a pending steer");
         assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
-        assert_eq!(
-            model.steers.take(),
-            [Steer::Person {
-                prompt: "msg2".to_owned(),
-                recorded: "msg2".to_owned()
-            }]
-        );
+        assert_eq!(model.steers.take(), [Shown::new("msg2".to_owned())]);
     }
 
     #[test]
@@ -5460,104 +5366,6 @@ mod tests {
                 .contains("there is no separate `help` builtin")
         );
         assert_no_doubled_spaces(&tool.description);
-    }
-
-    fn wake_reason_call(arguments: &str) -> AssistantTurn {
-        AssistantTurn::new(
-            None,
-            vec![ModelToolCall {
-                id: "reason-call".into(),
-                kind: "function".to_owned(),
-                function: ModelFunctionCall {
-                    name: super::WAKE_REASON_TOOL_NAME.to_owned(),
-                    arguments: arguments.to_owned(),
-                },
-            }],
-            None,
-        )
-    }
-
-    #[test]
-    fn wake_reason_is_optional_and_repeated_calls_spend_no_authority() {
-        let reason = crate::meta::WakeReasonView::Job {
-            job: dekopon_process::JobId::new(9),
-        };
-        for supplied in [false, true] {
-            let turns = if supplied {
-                vec![
-                    wake_reason_call("{}"),
-                    wake_reason_call("{}"),
-                    answer("done"),
-                ]
-            } else {
-                vec![answer("done")]
-            };
-            let model = ScriptedModel::new(turns);
-            let runtime = RecordingRuntime::new(0);
-            let mut inputs = SessionInputs::new("why?", limits(4, 2));
-            if supplied {
-                inputs = inputs.wake_reason(&reason);
-            }
-            let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
-            assert_eq!(outcome.script_calls, 0);
-            assert_eq!(outcome.capability_invocations, 0);
-            assert!(runtime.scripts.lock().is_empty());
-            let tools = model.observed_tools.lock();
-            let offered = tools[0]
-                .iter()
-                .find(|tool| tool.name == super::WAKE_REASON_TOOL_NAME);
-            assert_eq!(offered.is_some(), supplied);
-            if let Some(tool) = offered {
-                assert_eq!(
-                    tool.parameters,
-                    json!({
-                        "type":"object", "properties":{}, "required":[], "additionalProperties":false,
-                    })
-                );
-                let messages = model.observed_messages.lock();
-                let results: Vec<_> = messages
-                    .last()
-                    .unwrap()
-                    .iter()
-                    .filter(|message| message.role() == "tool")
-                    .filter_map(ModelMessage::content)
-                    .collect();
-                assert_eq!(results.len(), 2);
-                for result in results {
-                    assert_eq!(
-                        serde_json::from_str::<Value>(result).unwrap(),
-                        json!({"trigger":"job", "job":"j-9"})
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn wake_reason_refuses_arguments_outside_an_empty_object() {
-        let reason = crate::meta::WakeReasonView::Job {
-            job: dekopon_process::JobId::new(9),
-        };
-        for (arguments, reason_text) in [
-            ("{", "EOF while parsing"),
-            ("null", "must be a JSON object"),
-            ("[]", "must be a JSON object"),
-            (r#"{"principal":"forged"}"#, "must be an empty object"),
-        ] {
-            let model = ScriptedModel::new([wake_reason_call(arguments), answer("done")]);
-            let runtime = RecordingRuntime::new(0);
-            let outcome = run_prompt_session(
-                &model,
-                &runtime,
-                SessionInputs::new("why?", limits(2, 2)).wake_reason(&reason),
-                &[],
-            )
-            .0
-            .unwrap();
-            assert_eq!(outcome.answer, "done");
-            assert!(last_tool_results(&model)[0].contains(reason_text));
-            assert!(runtime.scripts.lock().is_empty());
-        }
     }
 
     #[test]

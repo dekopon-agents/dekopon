@@ -348,6 +348,7 @@ guard carries `#[track_caller]`. A `max_level_debug` build removes both counts a
 
 - Yes: locks by key through `dekopon_sync::KeyedLock`, sorted, with its deadline.
 - Yes: a file lock through `dekopon_sync::FileLock`, with its deadline.
+- Yes: an await on a reply or library future that can be slow goes through `dekopon_sync::wait`.
 - Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `dekopon_sync::Mutex`, named, for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_sync::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
 - No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `AsyncMutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation).
 - Yes: a peer-claimed length enforced, never preallocated from; state kept across turns deduplicated or evicted; deadlines and exit observers on spawned threads, connections and network reads.

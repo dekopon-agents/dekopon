@@ -355,7 +355,9 @@ impl ProgressPolicy {
         self.seal();
         let (done, wait) = oneshot::channel();
         let mut delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
-            wait.await.unwrap_or(Delivery::NotDelivered)
+            dekopon_sync::wait("progress.terminal", wait)
+                .await
+                .unwrap_or(Delivery::NotDelivered)
         } else {
             Delivery::NotDelivered
         };

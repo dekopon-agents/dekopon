@@ -11,7 +11,7 @@ use wasmtime::component::Resource;
 
 use crate::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, Runtime, StoreState,
-    bindings::dekopon::storage::workspace as ws,
+    bindings::dekopon::storage0_2_0::workspace as ws,
     clock::ClockState,
     http::HttpState,
     settings::SettingsState,
@@ -25,10 +25,23 @@ pub struct TestWorkspace {
 
 impl TestWorkspace {
     pub fn open(root: &Path) -> Result<Self, BrokerHostError> {
+        Self::with_call_limit(root, StorageLimits::default().max_write_bytes_per_call)
+    }
+
+    pub fn with_call_limit(
+        root: &Path,
+        max_write_bytes_per_call: u64,
+    ) -> Result<Self, BrokerHostError> {
         Ok(Self {
             runtime: Runtime::new(BrokerHostLimits::default(), &BrokerHostOptions::default())?,
-            host: StorageHost::open(root, StorageLimits::default())
-                .map_err(|source| BrokerHostError::Storage { source })?,
+            host: StorageHost::open(
+                root,
+                StorageLimits {
+                    max_write_bytes_per_call,
+                    ..StorageLimits::default()
+                },
+            )
+            .map_err(|source| BrokerHostError::Storage { source })?,
         })
     }
 
@@ -119,7 +132,58 @@ fn trap<T>(result: wasmtime::Result<T>) -> T {
     result.unwrap_or_else(|error| panic!("the workspace host trapped: {error:#}"))
 }
 
+fn condition(expect: sdk::Expect<&sdk::File>) -> ws::Expect {
+    match expect {
+        sdk::Expect::Any => ws::Expect::Any,
+        sdk::Expect::Absent => ws::Expect::Absent,
+        sdk::Expect::Unchanged(file) => {
+            ws::Expect::Unchanged(Resource::new_borrow(file.native_handle()))
+        }
+    }
+}
+
 impl NativeWorkspace for TestWorkspaceSession {
+    fn queue(&mut self, ops: &[sdk::Op]) -> Result<(), sdk::StorageError> {
+        let ops = ops
+            .iter()
+            .map(|op| match op {
+                sdk::Op::CreateDirectory(path) => ws::Op::CreateDirectory(path.to_owned()),
+                sdk::Op::PruneDirectory(path) => ws::Op::PruneDirectory(path.to_owned()),
+                sdk::Op::Write {
+                    path,
+                    bytes,
+                    expect,
+                } => ws::Op::Write(ws::QueuedWrite {
+                    path: path.to_owned(),
+                    bytes: bytes.to_vec(),
+                    expect: condition(expect.as_ref()),
+                }),
+                sdk::Op::Remove { path, unchanged } => ws::Op::Remove(ws::QueuedRemove {
+                    path: path.to_owned(),
+                    unchanged: Some(Resource::new_borrow(unchanged.native_handle())),
+                }),
+                sdk::Op::RemoveAny(path) => ws::Op::Remove(ws::QueuedRemove {
+                    path: path.clone(),
+                    unchanged: None,
+                }),
+            })
+            .collect();
+        trap(self.handle.block_on(ws::Host::queue(&mut self.state, ops))).map_err(error)
+    }
+
+    fn commit(
+        &mut self,
+        staged: u32,
+        expect: sdk::Expect<&sdk::File>,
+    ) -> Result<(), sdk::StorageError> {
+        trap(self.handle.block_on(ws::HostStagedFile::commit(
+            &mut self.state,
+            Resource::new_borrow(staged),
+            condition(expect),
+        )))
+        .map_err(error)
+    }
+
     fn open(&mut self, path: &str) -> Result<u32, sdk::StorageError> {
         let opened = self
             .handle
@@ -134,20 +198,6 @@ impl NativeWorkspace for TestWorkspaceSession {
             start.into(),
         ));
         trap(staged).map(|staged| staged.rep()).map_err(error)
-    }
-
-    fn commit_files(&mut self, files: &[sdk::FileWrite]) -> Result<(), sdk::StorageError> {
-        let files = files
-            .iter()
-            .map(|file| ws::FileWrite {
-                path: file.path.clone(),
-                bytes: file.bytes.clone(),
-            })
-            .collect();
-        let committed = self
-            .handle
-            .block_on(ws::Host::commit_files(&mut self.state, files));
-        trap(committed).map_err(error)
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<sdk::EntryStat>, sdk::StorageError> {
@@ -215,6 +265,7 @@ impl NativeWorkspace for TestWorkspaceSession {
             files: usage.files,
             max_files: usage.max_files,
             max_file_bytes: usage.max_file_bytes,
+            max_call_bytes: usage.max_call_bytes,
             broker_headroom_bytes: usage.broker_headroom_bytes,
             headroom_bytes: usage.headroom_bytes,
             limiting: usage.limiting.into(),
@@ -297,14 +348,6 @@ impl NativeWorkspace for TestWorkspaceSession {
         trap(published).map_err(error)
     }
 
-    fn commit(&mut self, staged: u32) -> Result<(), sdk::StorageError> {
-        let committed = self.handle.block_on(ws::HostStagedFile::commit(
-            &mut self.state,
-            Resource::<StagedFileResource>::new_borrow(staged),
-        ));
-        trap(committed).map_err(error)
-    }
-
     fn discard(&mut self, staged: u32) {
         trap(self.handle.block_on(ws::HostStagedFile::discard(
             &mut self.state,
@@ -352,6 +395,7 @@ fn error(error: ws::StorageError) -> sdk::StorageError {
                 cap: refusal.cap,
                 requested: refusal.requested,
             }),
+            ws::Failure::Changed => sdk::Failure::Changed,
             ws::Failure::Closed => sdk::Failure::Closed,
             ws::Failure::Io => sdk::Failure::Io,
         },

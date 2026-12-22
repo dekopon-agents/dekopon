@@ -9,8 +9,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker::SecretMaterial;
 pub(crate) use dekopon_broker_protocol::gateway_control::thumbprint;
 use dekopon_broker_protocol::gateway_control::{
-    ConfirmedKey, ControlKey, KeySet,
-    jwks::{FetchError, Location, valid_issuer},
+    ConfirmedKey, ControlKey, KeySet, Refusal,
+    jwks::{FetchError, Location, PublishedKeys, valid_issuer},
 };
 use dekopon_core::{FileHygieneError, FileTier, SecretBytes, SecretDrn, read_trusted_file};
 use dekopon_telemetry::egress::{Timeout, client_builder};
@@ -86,8 +86,10 @@ impl JwtSource {
                 )?;
                 Ok(Issuer::Control(Box::new(ControlIssuer {
                     key: Arc::new(ControlKey::new(signing.key.into_key_pair(), config.iss)),
-                    publication: signing.publication,
-                    cached: dekopon_sync::Mutex::new("issuer.key", None),
+                    publication: PublishedKeys::new(
+                        signing.publication.location,
+                        signing.publication.client,
+                    ),
                     operations: Arc::new(config.operations),
                 })))
             }
@@ -102,23 +104,16 @@ pub(crate) enum Issuer {
 
 pub(crate) struct ControlIssuer {
     key: Arc<ControlKey>,
-    publication: Publication,
-    cached: dekopon_sync::Mutex<Option<ConfirmedKey>>,
+    publication: PublishedKeys,
     pub(crate) operations: Arc<BTreeMap<String, Arc<str>>>,
 }
 
 impl ControlIssuer {
     pub(crate) async fn confirmed(&self) -> Result<ConfirmedKey, IssueError> {
-        if let Some(key) = self.cached.lock().as_ref().filter(|key| key.fresh()) {
-            return Ok(key.clone());
-        }
-        let keys = self.publication.fetch().await?;
-        let key = self
-            .key
-            .confirmed(&keys)
-            .ok_or(IssueError::JwksKidNotServed)?;
-        *self.cached.lock() = Some(key.clone());
-        Ok(key)
+        self.key
+            .confirmed(&self.publication)
+            .await
+            .map_err(IssueError::Control)
     }
 }
 
@@ -226,6 +221,8 @@ pub(crate) enum IssueError {
     Signing,
     #[error("signedJwt requires a runner-attested helper digest")]
     RunnerHelperUnattested,
+    #[error("control signing key confirmation failed: {}", .0.reason())]
+    Control(Refusal),
     #[error("the JWKS could not be fetched")]
     JwksUnreachable,
     #[error("the JWKS response is not a key set")]
@@ -241,6 +238,7 @@ impl IssueError {
             Self::Random => "random",
             Self::Signing => "signing",
             Self::RunnerHelperUnattested => "runner-helper-unattested",
+            Self::Control(refusal) => refusal.reason(),
             Self::JwksUnreachable => "jwks-unreachable",
             Self::JwksMalformed => "jwks-malformed",
             Self::JwksKidNotServed => "jwks-kid-not-served",

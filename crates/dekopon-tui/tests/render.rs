@@ -19,6 +19,7 @@ fn agent(name: &str, description: &str) -> Agent {
             enabled: true,
             instructions: None,
             skills: Vec::new(),
+            open_skills: Vec::new(),
             model_class: Some("reasoning".to_owned()),
             instructions_file: None,
         },

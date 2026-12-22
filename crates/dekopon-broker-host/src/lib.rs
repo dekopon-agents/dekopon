@@ -70,7 +70,7 @@ use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
     HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    reachable_destination_settings,
+    RequestRefusal, reachable_destination_settings,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -97,7 +97,8 @@ pub(crate) mod bindings {
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
-            "dekopon:storage/durable-files.file": crate::storage::FileResource,
+            "dekopon:storage/durable-files@0.1.3.file": crate::storage::FileResource,
+            "dekopon:storage/durable-files@0.2.0.file": crate::storage::FileResource,
             "dekopon:storage/workspace.file": crate::storage::WorkspaceFileResource,
             "dekopon:storage/workspace.staged-file": crate::storage::StagedFileResource,
             "dekopon:asset/asset.handle": crate::asset::HandleResource,
@@ -1505,9 +1506,11 @@ impl BrokerWasmProvider {
             && let Some(hold) = hold
             && data.storage.holds_commits()
         {
-            match hold
-                .wait(usage, clock.remaining(operation_timeout, started))
-                .await
+            match dekopon_sync::wait(
+                "broker.held_commit",
+                hold.wait(usage, clock.remaining(operation_timeout, started)),
+            )
+            .await
             {
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
@@ -1642,7 +1645,8 @@ impl BrokerWasmProvider {
                 reason,
             });
         }
-        if let Some(reason) = store.data().http.policy_violation() {
+        let data = store.data_mut();
+        if let Some(reason) = data.http.client.take_policy_violation(data.stdio.stderr()) {
             return Err(BrokerHostError::HostCallRejected {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
