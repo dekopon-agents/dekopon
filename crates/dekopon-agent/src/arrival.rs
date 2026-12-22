@@ -138,7 +138,7 @@ impl Opening {
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
             Self::AssetSendFailed => "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]".into(),
-            Self::Memory(notice) => notice.text().to_owned(),
+            Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
         }
     }

@@ -217,7 +217,7 @@ fn question(case: Case, turn: usize) -> InboundMessage {
         inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
         if case == Case::ChannelFile {
             inbound.conversation.kind = ConversationKind::Channel;
-            if turn == 2 {
+            if turn == 0 {
                 inbound.assets = vec![pending("shot.png", "image/png", 10)];
             }
         }

@@ -93,10 +93,33 @@ pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) {
 }
 
 struct Persisted {
+    key: ConversationKey,
     stem: String,
     access: AssetAccess,
     recalled: Vec<journal::records::Head>,
     appended: Option<journal::records::Header>,
+}
+
+impl Persisted {
+    fn finish(self, runner: &SessionRunner) {
+        if self
+            .appended
+            .as_ref()
+            .is_some_and(|header| header.next_notice.is_some())
+        {
+            runner.pending_notices.lock().remove(&self.key);
+        }
+        if let Some(summaries) = runner.summaries.as_ref() {
+            summaries.sweep(
+                &self.stem,
+                &self.access,
+                self.recalled
+                    .iter()
+                    .map(|head| (&head.header, head.asset_lines.as_slice()))
+                    .chain(self.appended.iter().map(|header| (header, &[][..]))),
+            );
+        }
+    }
 }
 
 fn maintain(
@@ -233,6 +256,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 .map(|header| (header.id, header.turn));
             maintain(&journal, summaries.as_ref(), &stem, record, pending_end);
             Some(Persisted {
+                key,
                 stem,
                 access,
                 recalled: recalled.map_or_else(Vec::new, |snapshot| snapshot.records),
@@ -242,19 +266,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
     })
     .await;
     match written {
-        Ok(Some(written)) => {
-            if let Some(summaries) = runner.summaries.as_ref() {
-                summaries.sweep(
-                    &written.stem,
-                    &written.access,
-                    written
-                        .recalled
-                        .iter()
-                        .map(|head| (&head.header, head.asset_lines.as_slice()))
-                        .chain(written.appended.iter().map(|header| (header, &[][..]))),
-                );
-            }
-        }
+        Ok(Some(written)) => written.finish(runner),
         Ok(None) => {}
         Err(error) => dekopon_core::warn_event!(
             event: "gateway_journal_append_failed",

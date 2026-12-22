@@ -337,11 +337,17 @@ async fn check_whatsapp_document(name: &str, mime: &'static str, bytes: &'static
             .await;
         }
         let read = models.requests() - 1;
-        assert!(
-            models.prompt(read - 1).iter().any(|(role, text)| {
-                role == "user" && text.contains(QUESTION) && text.contains(name)
-            }),
-            "{name} captioned={captioned}"
+        let prompt = models.prompt(read - 1);
+        let (role, question) = prompt.last().unwrap();
+        assert_eq!(role, "user");
+        assert!(question.contains(QUESTION));
+        assert_eq!(question.contains(name), captioned);
+        assert_eq!(
+            prompt
+                .iter()
+                .filter(|(role, text)| role == "user" && text.contains(name))
+                .count(),
+            1
         );
         if mime.starts_with("text/") {
             assert_eq!(tool_message(&models, read).as_bytes(), bytes, "{name}");

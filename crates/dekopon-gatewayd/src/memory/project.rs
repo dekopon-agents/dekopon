@@ -52,7 +52,7 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_turns: usize,
     pub max_bytes: usize,
     pub model: &'a ModelKey,
-    pub thread_reader: Option<(&'a str, ThreadReader)>,
+    pub thread_reader: Option<(Option<&'a str>, ThreadReader)>,
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
 }
 
@@ -377,7 +377,7 @@ fn instruction(
         head.header
             .room_message
             .as_ref()
-            .is_none_or(|message| message.native_root == root)
+            .is_none_or(|message| Some(message.native_root.as_str()) == root)
             .then_some(reader)
     });
     MemoryNotice::filter_thread_hint(&mut text, reader);

@@ -218,6 +218,65 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
 }
 
 #[test]
+fn a_notice_commits_with_its_turn_across_a_torn_header_and_an_append_retry() {
+    use dekopon_agent::arrival::PreviousTurn;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "first");
+    let entry = Entry {
+        at: now,
+        grant: &grant(),
+        captured: &captured("second", None),
+        room_message: None,
+        plan: None,
+        attachments: Default::default(),
+        arrivals: &[],
+        inventory: &[],
+        next_asset_id: 1,
+    };
+    let append = |journal: &Journal| {
+        journal.append_turn(
+            STEM,
+            Vec::new(),
+            Some(PreviousTurn::Unconfirmed {
+                rest: true,
+                said: "response".into(),
+            }),
+            &entry,
+        )
+    };
+    let path = journal.path(STEM);
+    journal.fail_next_append();
+    assert!(matches!(
+        append(&journal),
+        Err(AppendError::Lost(JournalError::Io {
+            kind: io::ErrorKind::StorageFull
+        }))
+    ));
+    assert_eq!(users(&path), ["first"]);
+    append(&journal).unwrap().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    drop(journal);
+    let header = bytes.iter().rposition(|b| *b == b'\n').unwrap();
+    let body = bytes[..header].iter().rposition(|b| *b == b'\n').unwrap();
+    for cut in [body + 1, header] {
+        fs::write(&path, &bytes[..cut]).unwrap();
+        let recovered = open(dir.path());
+        assert_eq!(users(&path), ["first"]);
+        append(&recovered).unwrap().unwrap();
+        drop(recovered);
+        let reopened = open(dir.path());
+        let snapshot = reopened.record_snapshot(STEM, true).unwrap().unwrap();
+        assert_eq!(users(&path), ["first", "second"]);
+        assert!(snapshot.records[0].header.next_notice.is_none());
+        assert!(matches!(&snapshot.records[1].header.next_notice,
+            Some(PreviousTurn::Unconfirmed { rest: true, said }) if said == "response"));
+    }
+}
+
+#[test]
 fn the_next_writer_discards_only_the_unfinished_tail() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());

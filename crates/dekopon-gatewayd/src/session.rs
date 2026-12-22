@@ -2614,10 +2614,9 @@ impl SessionSteers {
             "[gateway: {post}sent while you were working, +{seconds}s]\n{}",
             steer.text
         ));
-        let registered = self
-            .store
-            .assets_for_access(&self.access, steer.assets, Instant::now())
-            .for_prompt(self.listing);
+        let registered =
+            self.store
+                .register_assets(&self.access, steer.assets, Instant::now(), self.listing);
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
             participant,
@@ -3367,11 +3366,11 @@ async fn session_turn(
         asset::Listing::Arrivals
     };
     let registered = match offload(move || {
-        trace.in_scope(|| store.assets_for_access(&access, arriving, Instant::now()))
+        trace.in_scope(|| store.register_assets(&access, arriving, Instant::now(), listing))
     })
     .await
     {
-        Ok(registered) => registered.for_prompt(listing),
+        Ok(registered) => registered,
         Err(error) => {
             dekopon_core::error_event!(
                 event: "gateway_session_failed",
@@ -3394,11 +3393,6 @@ async fn session_turn(
         (leg.is_granted(grant) && leg.has_command_word("chat")).then_some(reader)
     });
     let text_reader = leg.text_reader();
-    let recorded = bound_inbound(&format!(
-        "{}{}",
-        message.text,
-        asset::arrival_markers(&registered)
-    ));
     let journal_access = asset_access.clone();
     let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
     let stop_notice = runner
@@ -3485,6 +3479,11 @@ async fn session_turn(
         participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
     };
     let recorded = (!as_sent).then(|| {
+        let recorded = bound_inbound(&format!(
+            "{}{}",
+            message.text,
+            asset::arrival_markers(&registered)
+        ));
         if is_follow {
             attributed_prompt(participant.as_ref(), &recorded)
         } else {
@@ -3810,19 +3809,24 @@ async fn session_turn(
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
         && leg.has_command_word("turso"))
-    .then(|| ShellRuntime {
-        invoker: Arc::clone(&leg),
-        limits: ShellLimits {
-            timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
-                route
-                    .max_duration
-                    .map_or(Duration::MAX, |duration| duration / 4),
-            ),
-            max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
-            ..shell
-        },
-        calls: calls.clone(),
-        threads: runner.shell_threads.clone(),
+    .then(|| {
+        (
+            arrivals::runs_as(route, message),
+            ShellRuntime {
+                invoker: Arc::clone(&leg),
+                limits: ShellLimits {
+                    timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
+                        route
+                            .max_duration
+                            .map_or(Duration::MAX, |duration| duration / 4),
+                    ),
+                    max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
+                    ..shell
+                },
+                calls: calls.clone(),
+                threads: runner.shell_threads.clone(),
+            },
+        )
     });
     let participant_table = mapped_participants.then(|| {
         Arc::new(Mutex::new(participants::Table::new(
@@ -3997,7 +4001,8 @@ async fn session_turn(
                     }
                     match crate::memory::project::project_with_strategy(
                         &crate::memory::project::ProjectionInput {
-                            thread_reader: reply_to.as_deref().zip(thread_reader),
+                            thread_reader: thread_reader
+                                .map(|reader| (reply_to.as_deref(), reader)),
                             projection: knobs.journal_projection,
                             file: &snapshot.file,
                             records: &snapshot.records,
@@ -4185,8 +4190,8 @@ async fn session_turn(
                 });
             }
             let mut text = text;
-            if let Some(notes) = notes {
-                learned::append(&mut text, &skills, &notes);
+            if let Some((who, notes)) = notes {
+                learned::append(&mut text, &skills, &notes, &who);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)

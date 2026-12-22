@@ -521,6 +521,16 @@ impl AssetStore {
         arriving: Vec<PendingAsset>,
         now: Instant,
     ) -> Registered {
+        self.register_assets(access, arriving, now, Listing::Conversation)
+    }
+
+    pub(crate) fn register_assets(
+        &self,
+        access: &AssetAccess,
+        arriving: Vec<PendingAsset>,
+        now: Instant,
+        listing: Listing,
+    ) -> Registered {
         access
             .with_active(|state_key| {
                 let mut entries = self.entries.lock();
@@ -548,7 +558,14 @@ impl AssetStore {
 
                 let inventory = entries.get_mut(state_key).map_or_else(Vec::new, |entry| {
                     entry.touched = now;
-                    entry.assets.iter().map(|row| row.asset.clone()).collect()
+                    let start = match listing {
+                        Listing::Arrivals => entry.assets.len() - arrived.len(),
+                        Listing::Conversation => 0,
+                    };
+                    entry.assets[start..]
+                        .iter()
+                        .map(|row| row.asset.clone())
+                        .collect()
                 });
                 Registered { inventory, arrived }
             })
@@ -1162,16 +1179,6 @@ pub(crate) enum Listing {
 }
 
 impl Registered {
-    pub(crate) fn for_prompt(mut self, listing: Listing) -> Self {
-        match listing {
-            Listing::Arrivals => self
-                .inventory
-                .retain(|asset| self.arrived.contains(&asset.id)),
-            Listing::Conversation => {}
-        }
-        self
-    }
-
     fn empty() -> Self {
         Self {
             inventory: Vec::new(),

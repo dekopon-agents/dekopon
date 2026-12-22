@@ -2,10 +2,10 @@
 
 ## The journal and its summaries
 
-With storage, the gateway journals each persistent turn after replying. Outside Slack rooms it
-keeps the request and opening notes as sent, answer, reasoning, tool calls and results.
-File lists stay with arrivals. A stop or delivery failure travels with its turn so the next
-request can report it after a restart, including uncertainty about delivery.
+After replying, the gateway journals persistent turns when storage is configured.
+Outside Slack rooms it keeps requests and opening notes as sent, delivered replies, reasoning
+and tool exchanges. File lists stay with their messages even after files expire.
+Each turn records stops and failed or uncertain delivery for the next request, even across restarts.
 Slack room records keep authored text, delivered replies, tool exchanges and room notices.
 They exclude unsent drafts and keep messages as sent only without forwarded text.
 Records are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
@@ -31,8 +31,8 @@ Hot records can use the full budget. The gateway drops them oldest first until t
 If the newest record alone is too large, it trims tool results before dropping that record.
 
 Between repacks, older records stay byte-identical for caching. Late summaries wait.
-Outside Slack rooms, opening notes follow history. A memory notice repeats only when it
-changes or leaves replay.
+Outside Slack rooms, opening notes follow history. Journaled memory notices repeat only
+when they change or leave replay.
 
 Some models reject thinking after a context change. Dekopon's OpenRouter client returns each
 block only to the same model, and only if its saved digest matches the tools, preceding messages
@@ -43,12 +43,13 @@ With OpenRouter's `cache.style: automatic` (the default except for `anthropic/` 
 use `explicitPrefix` by default), the next turn's first request can start with the last request
 byte for byte, including instructions and tool steps. This requires unchanged model, tools,
 system prompt, cache key and replayable history. Native media, repacks, cuts,
-[withholding](#reading-back-and-pinning) or retries without reasoning can break that guarantee. In shared Slack history, removing
-forwarded text or file lists drops the turn's reasoning. Unsent drafts break replay at their step.
+[withholding](#reading-back-and-pinning) or retries without reasoning can break that guarantee.
+In shared Slack history, removing forwarded text or file lists drops the turn's reasoning.
+Unsent drafts break replay at their step.
 
 `explicitPrefix` moves cache markers as history grows, changing earlier bytes. Other backends
-offer no byte guarantee. The cache key helps routing and
-lets the provider link turns. It offers no isolation. Everyone in a Slack room thread shares it.
+offer no byte guarantee. The cache key helps routing and lets the provider link turns.
+It offers no isolation. Everyone in a Slack room thread shares it.
 
 ## Reading back and pinning
 

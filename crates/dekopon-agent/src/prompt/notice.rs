@@ -98,16 +98,20 @@ impl MemoryNotice {
                 if let dekopon_model::model::ModelMessage::System { content } = message
                     && content.starts_with(Self::HEADER)
                 {
-                    // The reply instruction may follow the last newline of a memory notice.
+                    // Only the single-line reply instruction can follow a memory notice.
                     return Some(
                         content
-                            .rsplit_once('\n')
-                            .is_some_and(|(notice, _)| notice == self.text.trim_end_matches('\n')),
+                            .strip_prefix(self.text())
+                            .is_some_and(|tail| !tail.contains('\n')),
                     );
                 }
                 None
             })
             .unwrap_or(false)
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        self.text
     }
 
     const HEADER: &str = "[gateway: memory]\n";

@@ -334,6 +334,44 @@ async fn remembering_the_thread_root_suppresses_the_hint_until_it_leaves_the_win
 }
 
 #[tokio::test]
+async fn a_journaled_stop_follows_the_same_grant_boundary_as_its_request() {
+    let mut responses = listings(1, &["cli-probe.upper", "cli-probe.reverse"]);
+    responses.extend(listings(1, &["cli-probe.upper"]));
+    let mut fixture = Fixture::with_listings(responses).await;
+    fixture.models.turns.lock()[0] = Ok(answer(""));
+    fixture.run().await;
+    fixture.inbound.text = "next question".into();
+    fixture.run().await;
+    let prompt = fixture.models.prompt(1);
+    assert!(
+        fixture
+            .turn_notice(1)
+            .contains("different capability grant")
+    );
+    assert!(
+        prompt
+            .iter()
+            .all(|(_, text)| !text.contains("current question")
+                && !text.contains("previous turn stopped"))
+    );
+}
+
+#[tokio::test]
+async fn an_optional_reply_instruction_replays_beside_its_unchanged_memory_notice() {
+    let mut fixture = Fixture::new(&["cli-probe.upper"]).await;
+    fixture.inbound.thread_continuation = Some(slack_thread_continuation(true));
+    fixture.run().await;
+    let first = fixture.turn_notice(0);
+    let instruction = first.strip_prefix(JOURNAL_FIDELITY_NOTICE).unwrap();
+    assert!(instruction.contains("decline_chat_reply"));
+    fixture.inbound.text = "follow up".into();
+    fixture.run().await;
+    assert_eq!(fixture.models.prompt(1)[1].1, first);
+    assert_eq!(fixture.models.prompt(1)[3].1, "reply");
+    assert_eq!(fixture.models.prompt(1)[4].1, instruction);
+}
+
+#[tokio::test]
 async fn a_whole_window_carries_no_omission_fact() {
     let fixture = Fixture::new(&["cli-probe.upper"]).await;
     fixture.append(&["cli-probe.upper"], "whole conversation");

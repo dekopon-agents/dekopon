@@ -14,7 +14,7 @@ pub(super) fn payload_message(message: &ModelMessage) -> (String, String) {
     let (role, text) = message_text(message);
     let payload = if role == "user" {
         text.rsplit_once(&format!("\n\n{REFERENCE}"))
-            .filter(|(_, sample)| sample.ends_with(']'))
+            .filter(|(_, sample)| sample.ends_with("Z]") && !sample.contains('\n'))
             .map_or(text.as_str(), |(payload, _)| payload)
     } else {
         &text

@@ -86,13 +86,10 @@ async fn dm_message_steer_and_follow_keep_authenticated_attribution_in_prompt_an
             "{steered}"
         );
         assert!(steered.contains("\nalso this\n\n[gateway: files"));
-        let followed = models.prompt(2);
-        assert!(
-            followed
-                .last()
-                .unwrap()
-                .1
-                .starts_with(&format!("{prefix}one more\n\n[gateway: files"))
+        assert!(steered.contains("steer.png") && !steered.contains("first.png"));
+        assert_eq!(
+            models.prompt(2).last().unwrap().1,
+            format!("{prefix}one more")
         );
         let remembered = begin_owned(
             &runner.conversations,

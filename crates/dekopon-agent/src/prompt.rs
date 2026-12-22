@@ -3925,7 +3925,15 @@ mod tests {
     }
 
     fn assert_unanswered(captured: &CapturedTurn, user: &str) {
-        assert_eq!(captured.original[0], Item::User(kept(user)));
+        let request = match captured.original.as_slice() {
+            [Item::Instruction(note), request, ..] => {
+                assert!(note.text().contains(DECLINE_REPLY_TOOL_NAME));
+                request
+            }
+            [request, ..] => request,
+            [] => panic!("missing request"),
+        };
+        assert_eq!(request, &Item::User(kept(user)));
         assert_eq!(
             captured
                 .original

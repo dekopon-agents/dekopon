@@ -3244,6 +3244,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
             access: access.clone(),
             publication: None,
             captured: captured("conversation-canary", Some("delivered-reply-canary")),
+            next_notice: None,
             arrivals,
             attachments: AttachmentSummaries {
                 images: Toggle::Summarize,
@@ -3509,6 +3510,13 @@ fn native_stop(inbound: &InboundMessage) -> crate::transport::CancelRequest {
 fn assert_recalls_the_stopped_request(prompt: &[(String, String)], request: &str) {
     assert!(
         prompt
+            .last()
+            .unwrap()
+            .1
+            .contains("the previous turn stopped before answering: the person stopped it")
+    );
+    assert!(
+        prompt
             .iter()
             .any(|(role, text)| role == "user" && text.contains(request)),
         "{prompt:?}"
@@ -3650,7 +3658,7 @@ async fn a_dm_turn_stopped_before_capture_leaves_its_request_and_stop_notice_to_
         entered: Mutex::new(Some(entered)),
         then: Arc::clone(&model),
     };
-    let runner = journaled_runner(broker, Arc::new(factory), journal.path());
+    let runner = journaled_runner(broker.clone(), Arc::new(factory), journal.path());
     let route = persistent_route(model_config(), window());
     let first = threaded(
         ConversationKind::DirectMessage,
@@ -3663,8 +3671,9 @@ async fn a_dm_turn_stopped_before_capture_leaves_its_request_and_stop_notice_to_
     .await
     .await
     .unwrap();
+    drop(runner);
     run_session(
-        runner,
+        journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path()),
         route,
         threaded(ConversationKind::DirectMessage, REPLY, "go on"),
         Arc::new(RecordingDriver::default()),

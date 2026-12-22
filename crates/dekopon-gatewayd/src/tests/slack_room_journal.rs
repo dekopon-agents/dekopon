@@ -2285,20 +2285,20 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
             id: dekopon_process::JobId::new(1),
             agent: route.agent.clone(),
         };
-        let mut refused = message("retry");
-        refused.reply = ReplyTarget::Slack {
-            channel: "D1".into(),
-            thread_ts: None,
-        };
-        let api = serve_http(|_, _, _| {
-            super::failover::response(200, json!({"ok":false,"error":"msg_too_long"}))
+        let api = serve_http(|_, _, body| {
+            let response = if body.contains("unsent draft") {
+                json!({"ok":false,"error":"msg_too_long"})
+            } else {
+                json!({"ok":true,"channel":"D1","ts":"1700000000.000001"})
+            };
+            super::failover::response(200, response)
         });
-        let driver = Arc::new(RecordingDriver::default());
-        for (turn, inbound) in [
+        let driver = slack(&api).driver();
+        for (turn, mut inbound) in [
             file,
             job,
             message("stop here"),
-            refused,
+            message("retry"),
             message("resume"),
             message("switch"),
             message("continue"),
@@ -2316,12 +2316,17 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
                 i64::try_from(now).unwrap() + if turn == 4 { 3_600_000 } else { 0 },
                 Ordering::SeqCst,
             );
-            let transport = if turn == 3 {
-                slack(&api).driver()
-            } else {
-                Arc::clone(&driver) as Arc<dyn ChatDriver>
+            inbound.reply = ReplyTarget::Slack {
+                channel: "D1".into(),
+                thread_ts: None,
             };
-            run_session(Arc::clone(&runner), route.clone(), inbound, transport).await;
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver),
+            )
+            .await;
         }
         let mut requests = wire_requests(server);
         assert_eq!(requests.len(), 9);
@@ -2329,9 +2334,13 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
         assert_eq!(retry.model, "first");
         assert_eq!(requests[5].model, "second");
         assert_eq!(requests[6].model, "second");
-        assert_eq!(
-            retry.messages.last().unwrap().get(),
-            requests[5].messages.last().unwrap().get()
+        assert_eq!(retry.tools.get(), requests[5].tools.get());
+        assert!(
+            retry
+                .messages
+                .iter()
+                .map(|m| m.get())
+                .eq(requests[5].messages.iter().map(|m| m.get()))
         );
         assert_each_turn_starts_with_the_last(&requests);
         for (turn, note) in [
@@ -2559,20 +2568,29 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
     ] {
         let directory = temporary();
         let journal = temporary();
-        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 4));
         let (broker, _) = stub_broker(
             directory.path(),
-            vec![super::memory_notice::chat_listing(grant, "alice"); 3],
+            vec![super::memory_notice::chat_listing(grant, "alice"); 4],
         )
         .await;
         let runner = journaled_runner(broker, automatic_router(&server), journal.path());
         let route = persistent_route(model_config(), window());
         let driver = Arc::new(RecordingDriver::default());
-        for id in ["101", "102", "103"] {
+        for id in ["101", "102", "103", "job"] {
             let mut inbound = message(id);
             inbound.transport_kind = kind;
             inbound.conversation.thread = Some("100".into());
-            inbound.message_id = MessageId::Native(id.into());
+            inbound.message_id = if id == "job" {
+                MessageId::Job {
+                    origin: crate::session::JobOrigin::live(&route, &inbound),
+                    receipt: None,
+                    id: dekopon_process::JobId::new(1),
+                    agent: route.agent.clone(),
+                }
+            } else {
+                MessageId::Native(id.into())
+            };
             run_session(
                 Arc::clone(&runner),
                 route.clone(),
@@ -2582,7 +2600,7 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
             .await;
         }
         let requests = wire_requests(server);
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(
             !before_the_message(&requests[2]).1["content"]
                 .as_str()
