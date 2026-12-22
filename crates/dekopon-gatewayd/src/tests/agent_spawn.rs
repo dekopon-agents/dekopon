@@ -15,7 +15,8 @@ use dekopon_broker_protocol::gateway_control::{
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{ModelUsage, Tokens};
-use dekopon_test_support::{provider_fixture, shutdown_on};
+use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
+use tracing_subscriber::prelude::*;
 
 const INSPECT: &str = "gateway-control.agent.inspect";
 const ACTION: &str = "gateway-control.agent.spawn";
@@ -123,7 +124,10 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let jwks = key_list(&root);
     let config = broker_config(&root, &authority, &cert, &jwks);
     let policy = control_policy();
-    let (capture, _subscriber) = capture_spans();
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
     let (stop_broker, stopped) = tokio::sync::oneshot::channel();
     let (broker, broker_task) = start_chat_broker(&root, &policy, config, stopped).await;
     assert_spawn_ungranted(&broker).await;
@@ -131,7 +135,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let writer = ModelScript::new([
         charged(
             script_call(
-                "printf '%s' 'changed line' | dekopon agent spawn --model local-qwen 'review this'",
+                "printf '%s' 'changed line' | dekopon agent spawn --model local-qwen --effort high 'review this'",
             ),
             10,
             2,
@@ -229,6 +233,15 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     assert_eq!(view.configured_model, "second-model");
     assert_eq!(received.load(Ordering::Relaxed), 2);
     assert_eq!(reviewer.requests(), 1);
+    let reviews = capture.events_where(
+        "meter",
+        &[
+            ("model.name", "local-qwen"),
+            ("message", "model call charged"),
+        ],
+    );
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].field("model.effort"), Some("high"));
     assert!(reviewer.prompt(0).iter().any(|(role, text)| role == "user"
         && text.contains("review this\n\n[gateway: input]\nchanged line")));
     assert_eq!(used(), Tokens(4 * 12 + 1234));

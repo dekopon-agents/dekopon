@@ -22,13 +22,6 @@ use super::{Control, Refused, clock, refuse, verify};
 
 const MODEL_NAME_BYTES: usize = 64;
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Spawn {
-    task: String,
-    input: String,
-}
-
 pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
     let assertion = match verify(
         &state,
@@ -82,11 +75,13 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     let Some(model) = model else {
         return text(StatusCode::NOT_FOUND, "unknown model".to_owned());
     };
-    let Some(Spawn { task, input }) = strict_json::object(&bytes)
+    let Some(task) = strict_json::object(&bytes)
         .ok()
         .and_then(|fields| serde_json::from_value(serde_json::Value::Object(fields)).ok())
     else {
-        return usage("the body must be {\"task\": string, \"input\": string}");
+        return usage(
+            "send task and input as strings and optionally effort (see dekopon agent spawn --help)",
+        );
     };
     let scope = assertion.scope;
     let Some(parent) = state.calls.parent(&scope) else {
@@ -116,7 +111,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     }
     let outcome = state
         .children
-        .run(parent, &model, Task { task, input })
+        .run(parent, &model, task)
         .instrument(span.clone())
         .await;
     span.record("subagent.outcome", outcome_name(&outcome));
@@ -129,6 +124,22 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         Err(ChildRefusal::Busy) => text(StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
         Err(ChildRefusal::OverBudget(refusal)) => {
             text(StatusCode::BAD_GATEWAY, refusal.to_string())
+        }
+        Err(ChildRefusal::FailedAtEffort { effort, words }) => {
+            const ADVICE: &str = "; if that is about the level, try another or leave out --effort";
+            const ROOM: usize = 512 - ADVICE.len();
+            let mut line = format!("{model} failed at effort {}: HTTP 400:", effort.label());
+            for word in words.split_whitespace() {
+                line.push(' ');
+                line.push_str(word);
+                if line.len() > ROOM {
+                    line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
+                    line.push('…');
+                    break;
+                }
+            }
+            line.push_str(ADVICE);
+            text(StatusCode::BAD_GATEWAY, line)
         }
         Err(ChildRefusal::Failed(line)) => text(StatusCode::BAD_GATEWAY, line),
         Err(ChildRefusal::Cancelled) => text(StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
@@ -159,7 +170,7 @@ const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
         Err(ChildRefusal::OverBudget(_)) => "over-budget",
         Err(ChildRefusal::Deadline(_)) => "deadline",
         Err(ChildRefusal::Cancelled) => "cancelled",
-        Err(ChildRefusal::Failed(_)) => "failed",
+        Err(ChildRefusal::FailedAtEffort { .. } | ChildRefusal::Failed(_)) => "failed",
     }
 }
 
@@ -191,11 +202,11 @@ pub(super) fn openapi() -> serde_json::Value {
             }],
             "requestBody": {
                 "required": true,
-                "content": {"application/json": {"schema": super::inline_schema::<Spawn>()}}
+                "content": {"application/json": {"schema": super::inline_schema::<Task>()}}
             },
             "responses": {
                 "200": plain("The child's final answer"),
-                "400": plain("The request body is too large or not a task and input"),
+                "400": plain("The request body exceeds the size limit or has an invalid task, input or effort"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                 "404": plain("unknown model, or no parent call for the assertion's invocation"),
                 "409": plain("The model is outside the root agent's budgets"),

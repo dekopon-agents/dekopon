@@ -88,6 +88,28 @@ fn spawn_requires_a_task_and_one_literal_model_segment_even_on_direct_invocation
     }
 }
 
+#[test]
+fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
+    let CommandRunOutcome::Rendered {
+        stdout, status: 0, ..
+    } = propose(&["agent", "spawn", "--help"], false)
+    else {
+        panic!("expected spawn help");
+    };
+    let help = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "--effort <LEVEL>",
+        "low for lookups and sorting",
+        "high or above for hard reasoning",
+        "Higher effort can cost more",
+        "Not every model accepts every level",
+        "none, minimal, low, medium, high, xhigh, max",
+        "dekopon agent spawn --model reviewer --effort high",
+    ] {
+        assert!(help.contains(phrase), "{help}");
+    }
+}
+
 struct Gateway {
     status: u16,
     reason: &'static str,
