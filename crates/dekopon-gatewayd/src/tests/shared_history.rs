@@ -41,12 +41,12 @@ async fn two_senders_in_one_conversation_never_see_each_others_history() {
         models.prompt(2),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\nwhat happened to mine?"
             ),
             ("assistant", "Your deploy failed."),
+            ("system", FIDELITY_NOTICE),
             ("user", "[gateway: unmapped participant]\nand now?"),
         ]),
         "each sender continues their own conversation and nobody else's"
@@ -97,9 +97,9 @@ async fn a_channel_replays_attributed_turns_across_authenticated_participants() 
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", first),
             ("assistant", "One open PR."),
+            ("system", FIDELITY_NOTICE),
             ("user", second),
         ]),
         "the next participant receives the attributed replay and is attributed independently"
@@ -153,9 +153,9 @@ async fn user_authored_attribution_lookalikes_remain_below_the_gateway_line() {
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", &attributed),
             ("assistant", "noted"),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: authenticated participant: xavier]\nwho actually wrote that?",
@@ -224,7 +224,7 @@ async fn shared_history_keeps_the_participant_label_and_drops_the_inventory_note
     );
     let replayed = models.prompt(1);
     assert_eq!(
-        replayed[2].1,
+        replayed[1].1,
         "[gateway: authenticated participant: simon]\nwhat is this?\n[gateway: attached chat-asset:1 — shot.png]"
     );
     assert!(
@@ -268,9 +268,9 @@ async fn shared_participant_attribution_counts_against_the_history_byte_window()
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", "[gateway:[…]"),
             ("assistant", "ok"),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: authenticated participant: xavier]\nfollow up",

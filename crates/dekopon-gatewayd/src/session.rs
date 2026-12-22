@@ -12,8 +12,8 @@ use dekopon_agent::{
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact,
-        MemoryNotice, OmissionReason, PromptError, Questions, ReplaySource, ReplyDisposition,
-        ReviewProgress, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, run_prompt_session,
+        MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress,
+        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -77,7 +77,7 @@ use crate::{
 mod arrivals;
 pub(crate) use arrivals::{FromParent, JobOrigin, When};
 use arrivals::{Plan, TurnParticipation, Voice};
-use dekopon_agent::arrival::{Arrival, Cause, Lands, RunsAs};
+use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
 pub(crate) use failover::Failover;
 mod learned;
@@ -1819,27 +1819,13 @@ impl CancelOutcome {
     }
 }
 
-pub(crate) enum PendingNotice {
-    Stopped(StopCause),
-    Undelivered(crate::progress::UndeliveredAnswer),
-}
-
-impl PendingNotice {
-    fn text(&self) -> String {
-        match self {
-            Self::Stopped(cause) => cause.notice(),
-            Self::Undelivered(answer) => answer.notice(),
-        }
-    }
-}
-
 pub(crate) struct SessionRunner {
     pub broker: ResolvedBroker,
     pub models: Arc<ModelCache>,
     pub gate: SessionGate,
     pub reply_on_busy: bool,
     pub conversations: ConversationStore,
-    pub pending_notices: Mutex<HashMap<ConversationKey, PendingNotice>>,
+    pub pending_notices: Mutex<HashMap<ConversationKey, PreviousTurn>>,
     pub sealed_conversations: Mutex<HashMap<ConversationKey, SealedConversation>>,
     pub journal: Option<Arc<Journal>>,
     pub summaries: Option<crate::memory::engine::Sender>,
@@ -2496,7 +2482,8 @@ struct SessionSteers {
     access: AssetAccess,
     native_inputs: asset::NativeInputs,
     text_reader: asset::TextReader,
-    delivery_notice: Option<&'static str>,
+    listing: asset::Listing,
+    delivery_notice: Option<String>,
     stop_notice: Option<String>,
     participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
@@ -2627,13 +2614,13 @@ impl SessionSteers {
             "[gateway: {post}sent while you were working, +{seconds}s]\n{}",
             steer.text
         ));
-        let registered = self
-            .store
-            .assets_for_access(&self.access, steer.assets, Instant::now());
+        let registered =
+            self.store
+                .register_assets(&self.access, steer.assets, Instant::now(), self.listing);
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
             participant,
-            delivery: self.delivery_notice,
+            delivery: self.delivery_notice.as_deref(),
             stop: self.stop_notice.as_deref(),
         }
         .inventory(
@@ -2685,12 +2672,7 @@ fn task_time_reference(
 ) -> Result<String, time::error::Error> {
     let timestamp = time::OffsetDateTime::from_unix_timestamp(now.0.div_euclid(1_000))?
         .format(&time::format_description::well_known::Rfc3339)?;
-    Ok(format!(
-        "[gateway: Dekopon runtime time reference, sampled for this task: {timestamp} (UTC). \
-         This is a fixed sample, not a continuously advancing clock. UTC does not establish \
-         your timezone. For time-sensitive work much later, obtain a newer reading through \
-         an already-authorized clock if available; otherwise state the sample's age limitation.]"
-    ))
+    Ok(timestamp)
 }
 
 fn thread_pause_note(
@@ -2703,11 +2685,7 @@ fn thread_pause_note(
         return None;
     }
     let hours = elapsed.saturating_add(HOUR_MS / 2) / HOUR_MS;
-    let unit = if hours == 1 { "hour" } else { "hours" };
-    Some(format!(
-        "[gateway: This thread resumed after about {hours} {unit}. \
-         Recheck any live state you're relying on before acting.]"
-    ))
+    companion(Opening::Resumed { hours })
 }
 
 async fn session(
@@ -2744,8 +2722,13 @@ async fn session(
 
 fn leads_history(fact: &MemoryFact) -> bool {
     match fact {
-        MemoryFact::Fidelity { .. } => true,
-        MemoryFact::WindowOmission { .. }
+        MemoryFact::Fidelity {
+            source: ReplaySource::RoomJournal,
+        } => true,
+        MemoryFact::Fidelity {
+            source: ReplaySource::Journal | ReplaySource::Conversation,
+        }
+        | MemoryFact::WindowOmission { .. }
         | MemoryFact::Omitted { .. }
         | MemoryFact::Replaced { .. }
         | MemoryFact::GrantBoundary
@@ -3218,6 +3201,7 @@ async fn session_turn(
     }
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
+    let mut recalled_notice = None;
     let (seeded, cache_key, conversation_lease, asset_access) = match window {
         Some(window) => {
             let recalled = recall
@@ -3237,6 +3221,7 @@ async fn session_turn(
                         tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                         return MessageOutcome::Declined.into();
                     }
+                    recalled_notice = recalled.next_notice;
                     recalled_journal = recalled.snapshot;
                     (recalled.assets, recalled.next_asset_id)
                 }
@@ -3377,8 +3362,14 @@ async fn session_turn(
     let access = asset_access.clone();
     let arriving = message.assets.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+    let journaled = window.is_some() && runner.journal.is_some();
+    let listing = if journaled && !shared_room {
+        asset::Listing::Arrivals
+    } else {
+        asset::Listing::Conversation
+    };
     let registered = match offload(move || {
-        trace.in_scope(|| store.assets_for_access(&access, arriving, Instant::now()))
+        trace.in_scope(|| store.register_assets(&access, arriving, Instant::now(), listing))
     })
     .await
     {
@@ -3405,18 +3396,14 @@ async fn session_turn(
         (leg.is_granted(grant) && leg.has_command_word("chat")).then_some(reader)
     });
     let text_reader = leg.text_reader();
-    let recorded = bound_inbound(&format!(
-        "{}{}",
-        message.text,
-        asset::arrival_markers(&registered)
-    ));
     let journal_access = asset_access.clone();
     let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
     let stop_notice = runner
         .pending_notices
         .lock()
         .remove(&key)
-        .map(|notice| notice.text());
+        .or(recalled_notice)
+        .and_then(|notice| companion(Opening::Previous(notice)));
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
     let job = if let MessageId::Job {
         receipt: Some(job), ..
@@ -3435,7 +3422,7 @@ async fn session_turn(
     let text = PromptFrame {
         inventory: Some(&inventory),
         participant: participant.as_ref(),
-        delivery: delivery_notice,
+        delivery: delivery_notice.as_deref(),
         stop: stop_notice.as_deref(),
     }
     .inventory(
@@ -3455,7 +3442,11 @@ async fn session_turn(
     if let Some(job) = job {
         crate::jobs::fit_notice(&mut text, &job.result.output);
     }
-    let text = format!("{text}{facts}\n\n{time_reference}");
+    text.push_str(facts);
+    if let Some(time) = companion(Opening::Time(time_reference)) {
+        text.push_str("\n\n");
+        text.push_str(&time);
+    }
     let mut pause = recalled_journal
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
@@ -3466,10 +3457,12 @@ async fn session_turn(
             None => notice,
         });
     }
-    let as_sent = (registered.inventory.is_empty()
-        || message.conversation.kind == ConversationKind::DirectMessage)
-        && window.is_some()
-        && runner.journal.is_some()
+    if !shared_room && let Some(note) = pause.take() {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    let as_sent = (!shared_room || registered.inventory.is_empty())
+        && journaled
         && room_message
             .as_ref()
             .is_none_or(|(_, authored)| message.text == *authored);
@@ -3485,6 +3478,11 @@ async fn session_turn(
         participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
     };
     let recorded = (!as_sent).then(|| {
+        let recorded = bound_inbound(&format!(
+            "{}{}",
+            message.text,
+            asset::arrival_markers(&registered)
+        ));
         if is_follow {
             attributed_prompt(participant.as_ref(), &recorded)
         } else {
@@ -3512,6 +3510,7 @@ async fn session_turn(
         access: asset_access,
         native_inputs,
         text_reader,
+        listing,
         delivery_notice,
         stop_notice,
         participant: participant.clone(),
@@ -3662,13 +3661,7 @@ async fn session_turn(
     // on a runtime worker would stall every other session in the process.
     let blocking_span = span.clone();
     let prompt_cancellation = cancellation.clone();
-    let list_questions = driver.slack().is_some();
-    let accept_questions = list_questions
-        && matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        )
-        && message.trigger_instructions.is_none()
+    let accept_questions = driver.slack().is_some()
         && matches!(
             message.liveness,
             Some(crate::transport::LivenessTarget::Slack { .. })
@@ -3751,11 +3744,9 @@ async fn session_turn(
     } else {
         None
     };
-    let wakes = dekopon_agent::wake::WAKE_CAPABILITIES
-        .iter()
-        .any(|capability| leg.is_granted(capability))
-        .then_some(runner.wakes.as_ref())
-        .flatten()
+    let wakes = runner
+        .wakes
+        .as_ref()
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
@@ -3809,19 +3800,24 @@ async fn session_turn(
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
         && leg.has_command_word("turso"))
-    .then(|| ShellRuntime {
-        invoker: Arc::clone(&leg),
-        limits: ShellLimits {
-            timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
-                route
-                    .max_duration
-                    .map_or(Duration::MAX, |duration| duration / 4),
-            ),
-            max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
-            ..shell
-        },
-        calls: calls.clone(),
-        threads: runner.shell_threads.clone(),
+    .then(|| {
+        (
+            arrivals::runs_as(route, message),
+            ShellRuntime {
+                invoker: Arc::clone(&leg),
+                limits: ShellLimits {
+                    timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
+                        route
+                            .max_duration
+                            .map_or(Duration::MAX, |duration| duration / 4),
+                    ),
+                    max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
+                    ..shell
+                },
+                calls: calls.clone(),
+                threads: runner.shell_threads.clone(),
+            },
+        )
     });
     let participant_table = mapped_participants.then(|| {
         Arc::new(Mutex::new(participants::Table::new(
@@ -3862,7 +3858,11 @@ async fn session_turn(
         },
     )
     .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions);
+    .with_subscriptions(subscriptions)
+    .with_chat_actions(
+        wakes,
+        accept_questions.then(dekopon_shell::Questions::default),
+    );
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -3996,7 +3996,8 @@ async fn session_turn(
                     }
                     match crate::memory::project::project_with_strategy(
                         &crate::memory::project::ProjectionInput {
-                            thread_reader: reply_to.as_deref().zip(thread_reader),
+                            thread_reader: thread_reader
+                                .map(|reader| (reply_to.as_deref(), reader)),
                             projection: knobs.journal_projection,
                             file: &snapshot.file,
                             records: &snapshot.records,
@@ -4148,7 +4149,8 @@ async fn session_turn(
             let (head_facts, turn_facts): (Vec<_>, Vec<_>) =
                 memory_facts.into_iter().partition(leads_history);
             let memory_notice = MemoryNotice::new(&head_facts, None);
-            let turn_notice = MemoryNotice::new(&turn_facts, None);
+            let turn_notice = MemoryNotice::new(&turn_facts, None)
+                .filter(|notice| shared_room || !notice.repeats(&prior));
             let notices = [turn_notice.as_ref(), memory_notice.as_ref()];
             let mut kinds = Vec::new();
             for (kind, leads) in order {
@@ -4183,15 +4185,15 @@ async fn session_turn(
                 });
             }
             let mut text = text;
-            if let Some(notes) = notes {
-                learned::append(&mut text, &skills, &notes);
+            if let Some((who, notes)) = notes {
+                learned::append(&mut text, &skills, &notes, &who);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
                 .with_live_note(pause.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
-                .with_turn_notice(turn_notice.as_ref())
+                .with_turn_notice(turn_notice)
                 .with_system(Some(&instructions))
                 .with_skills(&skills)
                 .with_agent(&agent)
@@ -4259,26 +4261,13 @@ async fn session_turn(
                 inputs = inputs.with_capture_cap(cap);
             }
             if let Some(recorded) = recorded.as_deref() {
-                let gap = turn_notice.as_ref().filter(|_| {
-                    memory_journal.is_some()
-                        && !shared_room
-                        && reply_to.is_some()
-                        && prior.is_empty()
-                });
-                inputs = inputs.with_recorded_prompt(recorded, gap);
+                inputs = inputs.with_recorded_prompt(recorded);
             }
             // Withholding the view hides the dump, not the system prompt it shows.
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
-            let mut question = None;
-            inputs = inputs
-                .with_questions(match (list_questions, accept_questions) {
-                    (true, true) => Questions::Accepted(&mut question),
-                    (true, false) => Questions::Refused,
-                    (false, _) => Questions::Unlisted,
-                })
-                .with_decline_offer(decline_offer);
+            inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
             } else if is_digest && !failed_digest {
@@ -4287,9 +4276,6 @@ async fn session_turn(
                 inputs = inputs.with_quiet_repeat();
             } else if reply_optional {
                 inputs = inputs.with_optional_reply();
-            }
-            if let Some(wakes) = wakes.as_ref() {
-                inputs = inputs.with_authorized_wakes(wakes);
             }
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,
@@ -4314,7 +4300,11 @@ async fn session_turn(
                 Vec::new()
             };
             Turn {
-                question,
+                question: runtime
+                    .asker
+                    .invoker
+                    .questions()
+                    .and_then(dekopon_shell::Questions::take),
                 step,
                 outcome,
                 captured,
@@ -4507,6 +4497,11 @@ async fn session_turn(
                     access: journal_access,
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
+                    next_notice: if shared_room {
+                        None
+                    } else {
+                        runner.pending_notices.lock().get(&key).cloned()
+                    },
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
                         .chain([registered.arrived])
@@ -4704,7 +4699,6 @@ async fn session_turn(
                     PromptError::Cancelled
                     | PromptError::ZeroSteps
                     | PromptError::UnknownTool(_)
-                    | PromptError::QuestionNotAllowed
                     | PromptError::EmptyToolCallId
                     | PromptError::InvalidArguments { .. }
                     | PromptError::ArgumentsNotObject { .. }
@@ -4714,13 +4708,11 @@ async fn session_turn(
                     | PromptError::UnknownSkill
                     | PromptError::UnknownSkillResource
                     | PromptError::InvalidMemory(_)
-                    | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
                     | PromptError::InvalidListenRequest { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }
-                    | PromptError::InvalidWake { .. }
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
@@ -4767,7 +4759,7 @@ async fn session_turn(
         runner
             .pending_notices
             .lock()
-            .insert(key.clone(), PendingNotice::Undelivered(answer.clone()));
+            .insert(key.clone(), answer.notice());
     }
     let delivered = delivery.accepted();
     if delivered {
@@ -5093,7 +5085,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     runner
         .pending_notices
         .lock()
-        .insert(key.clone(), PendingNotice::Stopped(cause));
+        .insert(key.clone(), cause.notice());
     Terminal::Stopped(cause)
 }
 
@@ -6157,7 +6149,7 @@ mod inventory_prompt_tests {
             github_login: None,
         };
         let delivery = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
-        let stop = StopCause::MaxSteps.notice();
+        let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();
         let text = if empty {
             String::new()
         } else {

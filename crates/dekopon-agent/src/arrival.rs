@@ -62,6 +62,7 @@ impl Words {
         match self {
             Self::Said { by, text } => Some(by.render(&text)),
             Self::Returned(text) => Some(text),
+            Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
             // GitHub facts are rendered after coalescing, inside the session span.
             Self::Fact(Fact::GithubBatch) => None,
@@ -70,8 +71,84 @@ impl Words {
 }
 
 pub enum Fact {
+    Opening(Opening),
     GithubBatch,
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub enum PreviousTurn {
+    TimedOut,
+    Stopped { reason: String },
+    Refused { rest: bool, said: String },
+    Unconfirmed { rest: bool, said: String },
+}
+
+impl PreviousTurn {
+    fn render(self) -> String {
+        let answer = |rest| {
+            if rest {
+                "The rest of your previous answer"
+            } else {
+                "Your previous answer"
+            }
+        };
+        let stopped = |reason: &str| {
+            format!(
+                "[gateway: the previous turn stopped before answering: {reason}. Capability calls already made were not undone.]"
+            )
+        };
+        match self {
+            Self::TimedOut => stopped("it reached its time limit"),
+            Self::Stopped { reason } => stopped(&reason),
+            Self::Refused { rest, said } => format!(
+                "[gateway: {} was not delivered ({said}). The person has not seen it.]",
+                answer(rest)
+            ),
+            Self::Unconfirmed { rest, said } => format!(
+                "[gateway: {} may not have been delivered ({said}). The person may have seen it.]",
+                answer(rest)
+            ),
+        }
+    }
+}
+
+pub enum Opening {
+    Time(String),
+    Resumed { hours: i64 },
+    Switched(String),
+    Previous(PreviousTurn),
+    AssetSendFailed,
+    Memory(crate::prompt::MemoryNotice),
+    Reply(&'static str),
+}
+
+impl Arrival for Opening {
+    fn lands(&self) -> Lands {
+        Lands::Rides
+    }
+
+    fn words(self) -> Words {
+        Words::Fact(Fact::Opening(self))
+    }
+}
+
+impl Opening {
+    fn render(self) -> String {
+        match self {
+            Self::Time(utc) => format!("[gateway: time {utc}]"),
+            Self::Resumed { hours } => {
+                let unit = if hours == 1 { "hour" } else { "hours" };
+                format!("[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]")
+            }
+            Self::Switched(change) => format!("[gateway: {change}]"),
+            Self::Previous(outcome) => outcome.render(),
+            Self::AssetSendFailed => "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]".into(),
+            Self::Memory(notice) => notice.into_text(),
+            Self::Reply(instruction) => instruction.to_owned(),
+        }
+    }
 }
 
 fn joined(capabilities: Vec<crate::meta::EffectiveCapabilityView>) -> String {

@@ -340,6 +340,7 @@ pub(crate) fn outcome_label(status: ExitCode) -> &'static str {
 
 pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
     match fatal {
+        FatalError::Asked => ExitCode::SUCCESS,
         FatalError::Limit(LimitExceeded::Deadline { .. }) => ExitCode::TIMEOUT,
         FatalError::Limit(LimitExceeded::Cancelled) => ExitCode::CANCELLED,
         FatalError::Limit(LimitExceeded::Steps { .. })
@@ -354,6 +355,7 @@ pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
 
 pub(crate) fn fatal_outcome(fatal: &FatalError) -> &'static str {
     match fatal {
+        FatalError::Asked => "asked",
         FatalError::Limit(LimitExceeded::Deadline { .. }) => "timed-out",
         FatalError::Limit(LimitExceeded::Cancelled) => "cancelled",
         FatalError::Limit(LimitExceeded::Steps { .. })

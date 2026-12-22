@@ -99,9 +99,10 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
         Speaker::PreviewOf(by).render(&late.text)
     ));
-    let registered = steers
-        .store
-        .assets_for_access(&steers.access, late.assets, Instant::now());
+    let registered =
+        steers
+            .store
+            .register_assets(&steers.access, late.assets, Instant::now(), steers.listing);
     let prompt = PromptFrame {
         inventory: Some(&steers.inventory),
         participant: None,
@@ -255,6 +256,14 @@ fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
     }
 }
 
+pub(super) fn runs_as(route: &BoundRoute, message: &InboundMessage) -> RunsAs {
+    RunsAs {
+        person: message.subject.name().clone(),
+        agent: route.agent.clone(),
+        cause: cause(route, message),
+    }
+}
+
 impl Plan {
     pub(super) fn of(input: impl Arrival, body: &mut String) -> Self {
         let lands = input.lands();
@@ -274,14 +283,8 @@ impl Plan {
         message: &mut InboundMessage,
         receipts: &Dispositions,
     ) -> Self {
-        let person = message.subject.name().clone();
-        let agent = route.agent.clone();
+        let mut who = runs_as(route, message);
         let text = std::mem::take(&mut message.text);
-        let mut who = RunsAs {
-            person,
-            agent,
-            cause: cause(route, message),
-        };
         match &message.message_id {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
             MessageId::Job { agent, origin, .. } => {

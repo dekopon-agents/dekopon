@@ -44,7 +44,7 @@ async fn a_journaled_window_survives_a_restart_of_the_gateway() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn photos_from_an_idle_expired_window_are_still_named_on_the_next_message() {
+async fn photos_from_an_idle_expired_window_stay_with_their_message() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _observed) =
@@ -88,8 +88,11 @@ async fn photos_from_an_idle_expired_window_are_still_named_on_the_next_message(
     let (_, latest) = prompt.last().expect("a user message");
     for index in 0..4 {
         assert!(
-            latest.contains(&format!("photo-{index}.png (image/png")),
-            "{latest}"
+            prompt[2]
+                .1
+                .contains(&format!("photo-{index}.png (image/png"))
+                && !latest.contains(&format!("photo-{index}.png")),
+            "{prompt:?}"
         );
     }
     assert_eq!(prompt[2], ("user".to_owned(), prompt[2].1.clone()));

@@ -15,7 +15,10 @@ use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
-use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait};
+use dekopon_shell::{
+    Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult, JobSeed,
+    JobWait,
+};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
@@ -61,6 +64,7 @@ enum Stop {
 enum RowState {
     Running {
         subagents: Vec<Weak<Subagent>>,
+        progress: JobProgress,
     },
     Finished {
         result: Arc<JobResult>,
@@ -113,7 +117,7 @@ impl Row {
 
     fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
         let children = match &self.state {
-            RowState::Running { subagents } => subagents.as_slice(),
+            RowState::Running { subagents, .. } => subagents.as_slice(),
             RowState::Finished { .. } => &[],
         };
         children.iter().filter_map(Weak::upgrade)
@@ -237,7 +241,7 @@ impl Jobs {
             (owner, turn_received_at),
             anchor,
             starter,
-            text,
+            (text, JobProgress::default()),
             threads,
             None,
         )
@@ -252,7 +256,7 @@ impl Jobs {
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         starter: Option<TraceParent>,
-        text: Arc<str>,
+        (text, progress): (Arc<str>, JobProgress),
         threads: &dekopon_process::ShellThreads,
         invitation: Option<&crate::follow::RunningInvitation>,
     ) -> Result<Admitted, JobRefusal> {
@@ -301,6 +305,7 @@ impl Jobs {
             text,
             state: RowState::Running {
                 subagents: Vec::new(),
+                progress,
             },
             started: Instant::now(),
             turn_received_at,
@@ -460,11 +465,17 @@ impl Jobs {
         owner: &JobOwner,
         id: JobId,
         reader: Option<&SessionAssets>,
-    ) -> Result<Arc<JobResult>, JobRefusal> {
-        let (mut result, scope) = match &self.table.lock().owned(owner, id)?.state {
-            RowState::Running { .. } => return Err(JobRefusal::Running),
+    ) -> Result<JobRead, JobRefusal> {
+        let mut table = self.table.lock();
+        let (mut result, scope) = match &table.owned(owner, id)?.state {
+            RowState::Running { progress, .. } => {
+                let progress = progress.clone();
+                drop(table);
+                return Ok(JobRead::Running(Box::new(progress.snapshot())));
+            }
             RowState::Finished { result, scope, .. } => (Arc::clone(result), scope.clone()),
         };
+        drop(table);
         if let Some(scope) = scope {
             let answer = Arc::make_mut(&mut result);
             answer.assets.retain_mut(|number| {
@@ -485,7 +496,7 @@ impl Jobs {
                 }
             });
         }
-        Ok(result)
+        Ok(JobRead::Finished(result))
     }
 
     pub(crate) fn wait(
@@ -610,7 +621,7 @@ impl Jobs {
         let mut table = self.table.lock();
         match table.rows.iter_mut().find(|row| row.id == id) {
             Some(Row {
-                state: RowState::Running { subagents },
+                state: RowState::Running { subagents, .. },
                 stop: None,
                 ..
             }) => {
@@ -660,7 +671,7 @@ impl Jobs {
             };
             match &row.state {
                 RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
-                RowState::Running { subagents } if subagents.is_empty() => {
+                RowState::Running { subagents, .. } if subagents.is_empty() => {
                     return Err(MessageRefusal::NotStarted(id));
                 }
                 RowState::Running { .. } => row.live().collect(),
@@ -1105,13 +1116,17 @@ impl JobContext {
         identifiers: IdSequence,
         work: &Arc<WorkScope>,
     ) -> Ended {
-        let mut signals = vec![signal.clone()];
-        signals.extend(
-            self.invitation
-                .iter()
-                .map(|invitation| invitation.signal.clone()),
-        );
-        let mut tree = tree.clone().with_cancel(signals).with_script_timer(None);
+        let mut tree = if self.trigger() == Trigger::Probe {
+            tree.clone().with_parent_cancel(signal.clone())
+        } else {
+            let mut signals = vec![signal.clone()];
+            signals.extend(
+                self.invitation
+                    .iter()
+                    .map(|invitation| invitation.signal.clone()),
+            );
+            tree.clone().with_cancel(signals).with_script_timer(None)
+        };
         tree.tool_output = seed.tree().tool_output.clone();
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
@@ -1229,7 +1244,7 @@ impl JobControl for JobContext {
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             current_trace_parent(),
-            Arc::clone(seed.text()),
+            (Arc::clone(seed.text()), seed.progress()),
             seed.tree().shell_threads(),
             self.invitation.as_ref(),
         )?;
@@ -1292,7 +1307,7 @@ impl JobControl for JobContext {
         self.jobs.wait(&self.owner, ids, keep_waiting)
     }
 
-    fn result(&self, id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
         self.jobs.result(&self.owner, id, self.assets.as_deref())
     }
 

@@ -928,8 +928,8 @@ pub(crate) mod tests {
                         thread: Some(thread.to_owned()),
                     },
                 )
-                // The prompt loop adds its own cache markers to the options it is given.
                 .with_stable_system(1)
+                .with_instruction_prefix(1)
                 .with_stable_prefix(1);
             assert_eq!(
                 seen.iter().filter(|options| **options == expected).count(),

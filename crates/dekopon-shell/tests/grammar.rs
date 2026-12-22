@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, Interpreter,
-    JobControl, JobRefusal, JobSeed, JobWait, ScriptOutcome,
+    JobControl, JobRead, JobRefusal, JobSeed, JobWait, ScriptOutcome,
 };
 
 const GRAMMAR_TEST: dekopon_process::ThreadName =
@@ -506,13 +506,13 @@ fn a_previous_output_is_visible_as_prev_and_absent_otherwise() {
     );
     assert_eq!(
         interpreter
-            .run_probe(script, Some("green"), &fixture)
+            .run_probe(script, dekopon_shell::ProbeRun::Tick("green"), &fixture)
             .exit_code,
         ExitCode::FAILURE
     );
     assert_eq!(
         interpreter
-            .run_probe(script, Some("red"), &fixture)
+            .run_probe(script, dekopon_shell::ProbeRun::Tick("red"), &fixture)
             .exit_code,
         ExitCode::SUCCESS
     );
@@ -4655,12 +4655,28 @@ fn the_last_stage_copying_shared_globals_is_refunded_at_join() {
 #[derive(Default)]
 struct StubJobs {
     seeds: Mutex<Vec<String>>,
-    run_at_wait: Option<Mutex<Vec<JobSeed>>>,
+    run_at_wait: Option<Mutex<BTreeMap<JobId, JobSeed>>>,
     outputs: Mutex<Vec<dekopon_shell::JobOutput>>,
     waited: Mutex<Vec<JobId>>,
 }
 
 impl StubJobs {
+    fn finished(&self, id: JobId) -> Result<std::sync::Arc<dekopon_shell::JobResult>, JobRefusal> {
+        let output = self
+            .outputs
+            .lock()
+            .get(id.get() as usize - 1)
+            .cloned()
+            .ok_or(JobRefusal::NotYours)?;
+        Ok(std::sync::Arc::new(dekopon_shell::JobResult {
+            outcome: dekopon_process::JobOutcome::Succeeded,
+            exit: ExitCode::SUCCESS,
+            output,
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        }))
+    }
+
     fn inline(&self, output: String) {
         let receipt = dekopon_core::spool::Receipt {
             bytes: output.len() as u64,
@@ -4700,7 +4716,7 @@ impl JobControl for StubJobs {
         let id = JobId::new(seeds.len() as u64);
         drop(seeds);
         if let Some(pending) = &self.run_at_wait {
-            pending.lock().push(seed);
+            pending.lock().insert(id, seed);
         } else {
             self.run(seed);
         }
@@ -4743,29 +4759,22 @@ impl JobControl for StubJobs {
     ) -> Vec<Result<JobWait, JobRefusal>> {
         self.waited.lock().extend_from_slice(ids);
         if let Some(pending) = &self.run_at_wait {
-            for seed in std::mem::take(&mut *pending.lock()) {
+            for seed in std::mem::take(&mut *pending.lock()).into_values() {
                 self.run(seed);
             }
         }
         ids.iter()
-            .map(|&id| self.result(id).map(JobWait::Exited))
+            .map(|&id| self.finished(id).map(JobWait::Exited))
             .collect()
     }
 
-    fn result(&self, id: JobId) -> Result<std::sync::Arc<dekopon_shell::JobResult>, JobRefusal> {
-        let output = self
-            .outputs
-            .lock()
-            .get(id.get() as usize - 1)
-            .cloned()
-            .ok_or(JobRefusal::NotYours)?;
-        Ok(std::sync::Arc::new(dekopon_shell::JobResult {
-            outcome: dekopon_process::JobOutcome::Succeeded,
-            exit: ExitCode::SUCCESS,
-            output,
-            assets: Vec::new(),
-            asset_errors: Vec::new(),
-        }))
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
+        if let Some(pending) = &self.run_at_wait
+            && let Some(seed) = pending.lock().get(&id)
+        {
+            return Ok(JobRead::Running(Box::new(seed.progress().snapshot())));
+        }
+        self.finished(id).map(JobRead::Finished)
     }
 
     fn kill(&self, _id: JobId) -> Result<(), JobRefusal> {
@@ -4868,6 +4877,51 @@ fn wait_writes_to_the_destination_at_job_start() {
     ] {
         let outcome = shell.run(script, &WithJobs::default());
         assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn wait_writes_stdout_to_a_merged_log_before_the_next_command() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        for (body, read, expected) in [
+            ("echo hi & wait; grep hi log >found", "cat found", "hi"),
+            (
+                "echo before; echo a & wait; echo after",
+                "cat log",
+                "before\n[1]\na\nafter",
+            ),
+            (
+                "echo one & wait 1 2>/dev/null; echo two & wait; echo end >&2",
+                "cat log",
+                "[1]\none\n[2]\ntwo\nend",
+            ),
+        ] {
+            let script = format!("{{ {body}; }} {redirect}; {read}");
+            let outcome = shell.run(&script, &WithJobs::default());
+            assert_eq!(outcome.output, expected, "{script}");
+        }
+    }
+}
+
+#[test]
+fn wait_keeps_an_unterminated_line_separate_from_the_job_number() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        let script = format!("{{ printf done & wait; }} {redirect}; grep '^done$' log");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "done", "{script}");
+    }
+}
+
+#[test]
+fn wait_preserves_requested_order_across_streams_in_a_merged_log() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        let script =
+            format!("{{ echo one & {{ echo two & }} >&2; wait 2 1; }} {redirect}; cat log");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "[1]\n[2]\ntwo\none", "{script}");
     }
 }
 
@@ -5013,6 +5067,22 @@ fn a_pipeline_returns_pending_wait_state_without_replaying_output() {
 }
 
 #[test]
+fn reading_a_running_job_leaves_it_pending_for_bare_wait() {
+    let mut invoker = WithJobs::default();
+    invoker.jobs.run_at_wait = Some(Mutex::default());
+    let outcome = Interpreter::new(Limits::default(), shell_threads())
+        .run(r#"echo done & jobs --result "$!"; wait; wait"#, &invoker);
+    let lines = outcome.output.lines().collect::<Vec<_>>();
+    let ["[1]", snapshot, "done"] = lines.as_slice() else {
+        panic!("{outcome:?}");
+    };
+    let result: Value = serde_json::from_str(snapshot).unwrap();
+    assert_eq!(result["outcome"], "running");
+    assert_eq!(result["output"], "");
+    assert_eq!(*invoker.jobs.waited.lock(), [JobId::new(1)]);
+}
+
+#[test]
 fn inspecting_a_result_does_not_remove_the_job_from_bare_wait() {
     let shell = Interpreter::new(Limits::default(), shell_threads());
     for read in ["jobs --result 1 > j", "jobs --result 1 | cat > j"] {
@@ -5077,6 +5147,8 @@ fn job_help_explains_collection_and_cost() {
     assert!(jobs.contains("`wait` prints what it wrote"));
     assert!(jobs.contains("jobs share this turn's capability calls"));
     assert!(jobs.contains("--result N"));
+    assert!(jobs.contains("While a job is running"));
+    assert!(jobs.contains("output so far"));
 }
 
 #[test]
@@ -5136,6 +5208,30 @@ fn repeated_job_results_cannot_extend_the_script_budget() {
     let outcome = shell.run("jobs --result 1; jobs --result 1", &invoker);
     assert!(outcome.truncated);
     assert!(outcome.whole.is_some());
+}
+
+#[test]
+fn a_wait_after_oversized_result_metadata_keeps_the_spool_contiguous() {
+    use std::io::{Read as _, Seek as _};
+
+    let invoker = WithJobs::default();
+    invoker.jobs.inline("work".into());
+    let strategy = dekopon_core::tool_output::Strategy {
+        budget: [(dekopon_core::tool_output::Unit::Bytes, 64)].into(),
+        ..Default::default()
+    };
+    let shell = Interpreter::new(Limits::default(), shell_threads())
+        .with_tool_output(std::sync::Arc::new(strategy));
+    let metadata = shell.run("jobs --result 1", &invoker).output;
+    for suffix in ["", "more"] {
+        let script = format!("jobs --result 1; wait 1; printf '{suffix}'");
+        let whole = shell.run(&script, &invoker).whole.unwrap();
+        let (mut file, _) = whole.copy().expect("spooled result");
+        file.rewind().unwrap();
+        let mut copy = String::new();
+        file.read_to_string(&mut copy).unwrap();
+        assert_eq!(copy, format!("{metadata}\n{suffix}"));
+    }
 }
 
 #[test]
