@@ -1078,10 +1078,13 @@ pub(crate) mod tests {
         let admitted = Arc::new(AtomicUsize::new(0));
         let gate = {
             let admitted = Arc::clone(&admitted);
-            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
-                admitted.fetch_add(1, Ordering::SeqCst);
-                SendDecision::Admit
-            })
+            SendGate::new(
+                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                move || {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                    SendDecision::Admit
+                },
+            )
         };
         let tree = fixture.tree(Duration::from_secs(60));
         let parent = fixture.register(&parent_claim, &tree, Some(&gate));

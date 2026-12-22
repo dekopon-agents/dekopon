@@ -3,7 +3,7 @@ pub(crate) mod records;
 pub(crate) mod tools;
 pub(crate) use tools::JournalMemoryTools;
 
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
@@ -409,12 +409,12 @@ impl Journal {
             max_bytes_per_agent: DEFAULT_AGENT_BYTES,
             retention,
             seal_retention,
-            lock: Mutex::new(()),
+            lock: Mutex::new("journal.writer", ()),
             reclaimer: OnceLock::new(),
-            markers: Mutex::default(),
+            markers: Mutex::new("journal.markers", Default::default()),
             #[cfg(test)]
             fail_next_append: Default::default(),
-            assets: Mutex::new(None),
+            assets: Mutex::new("journal.assets", None),
         })
     }
 
@@ -1352,7 +1352,8 @@ impl Journal {
         self.fail_next_append.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn hold_io_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+    #[track_caller]
+    pub(crate) fn hold_io_for_test(&self) -> dekopon_sync::MutexGuard<'_, ()> {
         self.lock.lock()
     }
 }

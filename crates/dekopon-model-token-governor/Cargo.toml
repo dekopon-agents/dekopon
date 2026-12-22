@@ -14,11 +14,12 @@ categories = ["development-tools"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
+dekopon-sync.workspace = true
 dekopon-core.workspace = true
-parking_lot.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
 tokio.workspace = true
 tracing-subscriber.workspace = true

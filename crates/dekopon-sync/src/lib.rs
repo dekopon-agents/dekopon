@@ -3,6 +3,7 @@
 
 mod file_lock;
 mod keyed_lock;
+mod lock;
 mod offload;
 mod record;
 mod wait;
@@ -14,6 +15,7 @@ pub use wait::wait;
 
 pub use file_lock::{FileLock, FileLockError, FileLockGuard};
 pub use keyed_lock::{KeyedLock, KeyedLockGuard};
+pub use lock::*;
 pub use record::{Kind, report};
 
 #[derive(Debug, thiserror::Error)]

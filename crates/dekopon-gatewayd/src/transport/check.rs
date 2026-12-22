@@ -18,8 +18,8 @@ use axum::{
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
+use dekopon_sync::Mutex;
 use futures_util::future::BoxFuture;
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -348,7 +348,10 @@ impl CheckTransport {
                 sender,
                 running: Arc::new(Semaphore::new(1)),
                 sequence: Arc::new(AtomicU64::new(1)),
-                refusals: Arc::new(Mutex::new(webhook::RefusalWindow::default())),
+                refusals: Arc::new(Mutex::new(
+                    "check.refusals",
+                    webhook::RefusalWindow::default(),
+                )),
             },
             receiver,
             server: tokio::task::JoinSet::new(),

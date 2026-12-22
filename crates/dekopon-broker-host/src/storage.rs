@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -127,7 +127,7 @@ impl StorageState {
         let finalization_budget = transaction.finalization_budget();
         Self::Active {
             active: ActiveStorage {
-                transaction: Arc::new(Mutex::new(Some(transaction))),
+                transaction: Arc::new(Mutex::new("storage.transaction", Some(transaction))),
                 finalization_budget,
             },
             violation: None,

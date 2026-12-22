@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
+use parking_lot::{ArcMutexGuard, RawMutex};
 
 use crate::{
     Kind, Refused,
@@ -18,12 +18,20 @@ use crate::{
 pub struct KeyedLock<K> {
     primitive: Primitive,
     timeout: Duration,
-    keys: Mutex<BTreeMap<Arc<K>, Arc<Key>>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the keyed lock records the entire key set as one acquisition"
+    )]
+    keys: parking_lot::Mutex<BTreeMap<Arc<K>, Arc<Key>>>,
 }
 
 #[derive(Debug, Default)]
 struct Key {
-    mutex: Arc<Mutex<()>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the keyed lock records the entire key set as one acquisition"
+    )]
+    mutex: Arc<parking_lot::Mutex<()>>,
     holder: AtomicUsize,
     waiters: AtomicUsize,
 }
@@ -60,6 +68,10 @@ impl<K: Ord> Drop for KeyedLockGuard<'_, K> {
 
 impl<K: Ord> KeyedLock<K> {
     #[must_use]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the keyed lock records the entire key set as one acquisition"
+    )]
     pub const fn new(name: &'static str, timeout: Duration) -> Self {
         Self {
             primitive: Primitive {
@@ -68,7 +80,7 @@ impl<K: Ord> KeyedLock<K> {
                 hold_threshold: Some(SPAN_FLOOR),
             },
             timeout,
-            keys: Mutex::new(BTreeMap::new()),
+            keys: parking_lot::Mutex::new(BTreeMap::new()),
         }
     }
 

@@ -87,7 +87,7 @@ impl JwtSource {
                 Ok(Issuer::Control(ControlIssuer {
                     key: Arc::new(ControlKey::new(signing.key.into_key_pair(), config.iss)),
                     publication: signing.publication,
-                    cached: parking_lot::Mutex::new(None),
+                    cached: dekopon_sync::Mutex::new("issuer.key", None),
                     operations: Arc::new(config.operations),
                 }))
             }
@@ -103,7 +103,7 @@ pub(crate) enum Issuer {
 pub(crate) struct ControlIssuer {
     key: Arc<ControlKey>,
     publication: Publication,
-    cached: parking_lot::Mutex<Option<ConfirmedKey>>,
+    cached: dekopon_sync::Mutex<Option<ConfirmedKey>>,
     pub(crate) operations: Arc<BTreeMap<String, Arc<str>>>,
 }
 

@@ -4,7 +4,7 @@ pub(crate) mod tests_media;
 #[cfg(test)]
 mod tests_redelivery;
 
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
@@ -211,8 +211,8 @@ impl WhatsappTransport {
                 phone_number_id,
                 native: liveness.mode == LivenessMode::Native,
                 sender,
-                seen: Arc::new(Mutex::new(SeenIds::new(RECENT_MESSAGES))),
-                refusals: Arc::new(Mutex::new(RefusalLog::new())),
+                seen: Arc::new(Mutex::new("whatsapp.seen", SeenIds::new(RECENT_MESSAGES))),
+                refusals: Arc::new(Mutex::new("whatsapp.refusals", RefusalLog::new())),
                 queue_capacity: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGES)),
                 concurrency: Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENCY)),
             },
@@ -1089,8 +1089,14 @@ mod tests {
                 phone_number_id: "456".to_owned(),
                 native: true,
                 sender,
-                seen: Arc::new(Mutex::new(SeenIds::new(RECENT_MESSAGES))),
-                refusals: Arc::new(Mutex::new(RefusalLog::new())),
+                seen: Arc::new(dekopon_sync::Mutex::new(
+                    "whatsapp.seen",
+                    SeenIds::new(RECENT_MESSAGES),
+                )),
+                refusals: Arc::new(dekopon_sync::Mutex::new(
+                    "whatsapp.refusals",
+                    RefusalLog::new(),
+                )),
                 queue_capacity: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGES)),
                 concurrency: Arc::new(Semaphore::new(1)),
             },

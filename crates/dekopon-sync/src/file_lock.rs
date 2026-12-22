@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
-
 use crate::{
     Kind, Refused,
     record::{Hold, Primitive, SPAN_FLOOR, TRACE_COMPILED_IN, Take, Wait, async_now},
@@ -195,7 +193,12 @@ impl FileLock {
 }
 
 type FileId = (u64, u64);
-static WAITERS: Mutex<BTreeMap<FileId, usize>> = Mutex::new(BTreeMap::new());
+#[expect(
+    clippy::disallowed_types,
+    reason = "file-lock waiter accounting must not trace itself"
+)]
+static WAITERS: parking_lot::Mutex<BTreeMap<FileId, usize>> =
+    parking_lot::Mutex::new(BTreeMap::new());
 
 struct Waiter {
     key: FileId,

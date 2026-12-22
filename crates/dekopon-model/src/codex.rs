@@ -35,7 +35,7 @@ pub(crate) const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/re
 pub struct CodexClient {
     name: String,
     model: String,
-    identity: parking_lot::RwLock<ModelKey>,
+    identity: dekopon_sync::RwLock<ModelKey>,
     credential: Arc<CredentialFile>,
     http: InferenceHttp,
     refresh: RefreshClient,
@@ -100,7 +100,10 @@ impl CodexClient {
         let http = InferenceHttp::new(timeout, extra_ca_bundles)?;
         Ok(Self {
             name: model.clone(),
-            identity: parking_lot::RwLock::new(ModelKey::new(crate::model::Backend::Codex, &model)),
+            identity: dekopon_sync::RwLock::new(
+                "codex.identity",
+                ModelKey::new(crate::model::Backend::Codex, &model),
+            ),
             model,
             credential,
             refresh: RefreshClient::new(http.client(), timeout),
@@ -2519,8 +2522,10 @@ mod tests {
         let changed = include_str!("fixtures/codex-answer.sse").replace("gpt-test", "reported-b");
         let (_directory_b, server_b, mut client_b) = fixture(vec![MockResponse::sse(&changed)]);
         client_b.model = "configured-b".to_owned();
-        client_b.identity =
-            parking_lot::RwLock::new(ModelKey::new(crate::model::Backend::Codex, "configured-b"));
+        client_b.identity = dekopon_sync::RwLock::new(
+            "codex.identity",
+            ModelKey::new(crate::model::Backend::Codex, "configured-b"),
+        );
         let answer = client_b
             .generate(
                 GenerateRequest {

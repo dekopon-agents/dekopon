@@ -28,6 +28,12 @@ const ROW_COUNT: usize = if TRACE_COMPILED_IN { SLOTS } else { 0 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    Mutex,
+    RwLockRead,
+    RwLockWrite,
+    AsyncMutex,
+    AsyncRwLockRead,
+    AsyncRwLockWrite,
     FileLock,
     KeyedLock,
     Pool,
@@ -37,6 +43,12 @@ pub enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::Mutex => "mutex",
+            Self::RwLockRead => "rwlock_read",
+            Self::RwLockWrite => "rwlock_write",
+            Self::AsyncMutex => "async_mutex",
+            Self::AsyncRwLockRead => "async_rwlock_read",
+            Self::AsyncRwLockWrite => "async_rwlock_write",
             Self::Pool => "pool",
             Self::FileLock => "file_lock",
             Self::KeyedLock => "keyed_lock",
@@ -72,6 +84,11 @@ impl fmt::Display for Caller {
     }
 }
 
+#[inline]
+pub(crate) fn recording() -> bool {
+    TRACE_COMPILED_IN && RECORDING.load(Relaxed)
+}
+
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static ROWS: [OnceLock<Box<Row>>; ROW_COUNT] = [const { OnceLock::new() }; ROW_COUNT];
 
@@ -95,7 +112,7 @@ struct Counts {
 
 impl Site {
     fn row(self) -> Option<&'static Row> {
-        if !TRACE_COMPILED_IN || !RECORDING.load(Relaxed) {
+        if !recording() {
             return None;
         }
         let hash = self.caller.line.wrapping_mul(0x9e37_79b9)
@@ -128,7 +145,18 @@ impl Site {
             (Outcome::Refused, _) => {
                 counts.refused.fetch_add(1, Relaxed);
             }
-            (Outcome::Cancelled, Kind::FileLock | Kind::KeyedLock | Kind::Pool) => {}
+            (
+                Outcome::Cancelled,
+                Kind::FileLock
+                | Kind::KeyedLock
+                | Kind::Pool
+                | Kind::Mutex
+                | Kind::RwLockRead
+                | Kind::RwLockWrite
+                | Kind::AsyncMutex
+                | Kind::AsyncRwLockRead
+                | Kind::AsyncRwLockWrite,
+            ) => {}
         }
         if let Some(waited) = waited {
             counts.contended.fetch_add(1, Relaxed);
@@ -188,12 +216,26 @@ impl Take {
             .map(|row| row.site.caller);
     }
 
+    pub fn refuse_lock(self, wait: Option<Wait>, waited: Duration) -> crate::Refused {
+        match wait {
+            Some(wait) => wait.refused(waited),
+            None => self.site.count(Outcome::Refused, Some(waited), None),
+        }
+        crate::Refused {
+            name: self.site.name,
+            kind: self.site.kind,
+            capacity: 1,
+            depth: 1,
+            waited,
+        }
+    }
+
     pub fn ready(self, waited: Option<Duration>) {
         self.site.count(Outcome::Acquired, waited, None);
     }
 
     pub fn hold(self, waited: Option<Duration>) -> Option<Hold> {
-        (TRACE_COMPILED_IN && RECORDING.load(Relaxed)).then(|| Hold {
+        recording().then(|| Hold {
             take: self,
             waited,
             started: (self.now)(),
@@ -435,6 +477,8 @@ impl Row {
 
 #[cfg(test)]
 mod tests {
+    mod locks;
+
     use super::*;
     use crate::{FileLock, FileLockError, KeyedLock, Pool, wait};
     use dekopon_test_support::{CaptureLayer, Record};

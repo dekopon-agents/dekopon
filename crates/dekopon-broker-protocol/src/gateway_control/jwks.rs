@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use reqwest::Url;
 use thiserror::Error;
-use tokio::{io::AsyncReadExt as _, sync::Mutex, time::Instant};
+use tokio::{io::AsyncReadExt as _, time::Instant};
 
 use super::{KeySet, Refusal, RequestBody, VerifiedAssertion, Verifier};
 
@@ -119,7 +119,7 @@ struct Cache {
 pub struct PublishedKeys {
     location: Location,
     client: reqwest::Client,
-    cache: Mutex<Cache>,
+    cache: dekopon_sync::AsyncMutex<Cache, dekopon_sync::Backpressure>,
 }
 
 impl PublishedKeys {
@@ -128,7 +128,7 @@ impl PublishedKeys {
         Self {
             location,
             client,
-            cache: Mutex::default(),
+            cache: dekopon_sync::AsyncMutex::backpressure("jwks.cache", Cache::default()),
         }
     }
 

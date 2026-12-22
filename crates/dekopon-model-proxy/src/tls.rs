@@ -7,11 +7,11 @@ use std::{
 };
 
 use axum::Router;
+use dekopon_sync::Mutex;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use parking_lot::Mutex;
 use rustls::{
     DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
     client::danger::HandshakeSignatureValid,
@@ -230,7 +230,7 @@ impl Reloading {
         let stamp = source.stamp();
         let config = source.config()?;
         Ok(Self {
-            current: Mutex::new((stamp, TlsAcceptor::from(config))),
+            current: Mutex::new("tls.current", (stamp, TlsAcceptor::from(config))),
             source,
         })
     }

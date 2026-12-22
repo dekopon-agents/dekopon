@@ -16,7 +16,7 @@ use dekopon_process::{
     Limits as ShellLimits, TreeContext,
 };
 use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 use crate::{
@@ -140,10 +140,10 @@ impl Table {
 
 #[expect(
     clippy::disallowed_types,
-    reason = "owner: Jobs; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
+    reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
 )]
 pub(crate) struct Jobs {
-    table: Mutex<Table>,
+    table: parking_lot::Mutex<Table>,
     ended: parking_lot::Condvar,
     permits: Arc<Semaphore>,
     maximum: usize,
@@ -157,12 +157,12 @@ pub(crate) struct Jobs {
 impl Jobs {
     #[expect(
         clippy::disallowed_types,
-        reason = "owner: Jobs; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
+        reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
         let (notices, receiver) = mpsc::channel(maximum);
         Self {
-            table: Mutex::new(Table {
+            table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
                 sealed: false,
@@ -172,7 +172,7 @@ impl Jobs {
             maximum,
             thread_owner,
             notices,
-            notice_receiver: Mutex::new(Some(receiver)),
+            notice_receiver: Mutex::new("jobs.notice_receiver", Some(receiver)),
             durable: None,
             left_work: Arc::default(),
         }
@@ -1383,10 +1383,13 @@ pub(crate) mod tests {
         let admitted = Arc::new(AtomicUsize::new(0));
         let gate = {
             let admitted = Arc::clone(&admitted);
-            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
-                admitted.fetch_add(1, Ordering::SeqCst);
-                SendDecision::Admit
-            })
+            SendGate::new(
+                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                move || {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                    SendDecision::Admit
+                },
+            )
         };
         let invitation = crate::follow::RunningInvitation {
             key: "follow".to_owned(),

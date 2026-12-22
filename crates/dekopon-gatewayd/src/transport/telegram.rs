@@ -98,7 +98,10 @@ impl TelegramTransport {
                 endpoint,
                 token: Redacted::new(token),
                 http,
-                liveness_cooldown_until: parking_lot::Mutex::new(None),
+                liveness_cooldown_until: dekopon_sync::Mutex::new(
+                    "telegram.liveness_cooldown",
+                    None,
+                ),
             }),
             offset: 0,
             pending: VecDeque::new(),
@@ -501,7 +504,7 @@ pub(crate) struct TelegramDriver {
     endpoint: String,
     token: Redacted<String>,
     http: reqwest::Client,
-    liveness_cooldown_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    liveness_cooldown_until: dekopon_sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 #[async_trait]
@@ -1408,7 +1411,7 @@ mod tests {
             http: credential_client(Duration::from_secs(5))
                 .build()
                 .expect("test client builds"),
-            liveness_cooldown_until: parking_lot::Mutex::new(None),
+            liveness_cooldown_until: dekopon_sync::Mutex::new("telegram.liveness_cooldown", None),
         }
     }
 

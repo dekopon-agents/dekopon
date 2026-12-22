@@ -1,8 +1,8 @@
 use std::{fmt, future::Future, io, sync::Arc, time::Duration};
 
 use dekopon_core::Redacted;
+use dekopon_sync::Mutex;
 use futures_util::future::BoxFuture;
-use parking_lot::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
@@ -67,7 +67,7 @@ impl<S: Subscription> CredentialMemory<S> {
         S::check("in-memory document", &credentials)?;
         Ok(Self::with_store(
             Memory {
-                login: Mutex::new(Login::Saved(credentials)),
+                login: Mutex::new("credentials.memory", Login::Saved(credentials)),
                 persist: Box::new(move |document| Box::pin(persist(document))),
             },
             S::production(),

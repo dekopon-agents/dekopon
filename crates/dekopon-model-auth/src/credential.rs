@@ -9,8 +9,8 @@ use std::{
 };
 
 use dekopon_core::{Redacted, RemoteText, TaskOutcome};
+use dekopon_sync::Mutex;
 use dekopon_sync::{OffloadTrace, offload};
-use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
@@ -315,7 +315,7 @@ impl<S: Subscription> CredentialFile<S> {
         Self::with_store(
             File {
                 file: FileStore::new(auth_path),
-                login: Mutex::new(login),
+                login: Mutex::new("credentials.login", login),
             },
             endpoints,
         )
@@ -494,7 +494,7 @@ where
     fn with_store(store: B, endpoints: S::Endpoints) -> Self {
         Self {
             admission: Arc::new(Semaphore::new(1)),
-            tasks: Mutex::new(JoinSet::new()),
+            tasks: Mutex::new("credentials.tasks", JoinSet::new()),
             store,
             endpoints,
         }

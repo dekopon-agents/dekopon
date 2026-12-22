@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use thiserror::Error;
@@ -254,10 +254,10 @@ impl DurableStore {
         Ok(Acquired {
             store: Arc::new(Self {
                 _owner: owner,
-                connection: Mutex::new(connection),
+                connection: Mutex::new("gateway.store", connection),
                 migrated: migration.is_some(),
                 fatal: StoreFatal {
-                    first: Mutex::new(Some(sender)),
+                    first: Mutex::new("store.first_error", Some(sender)),
                 },
             }),
             report: BootReport {
@@ -675,7 +675,8 @@ pub(crate) fn millis(at: SystemTime) -> u64 {
 
 #[cfg(test)]
 impl DurableStore {
-    pub(crate) fn hold_for_test(&self) -> parking_lot::MutexGuard<'_, rusqlite::Connection> {
+    #[track_caller]
+    pub(crate) fn hold_for_test(&self) -> dekopon_sync::MutexGuard<'_, rusqlite::Connection> {
         self.connection.lock()
     }
 

@@ -3,7 +3,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_core::base64::{DecoderReader, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
-use parking_lot::Mutex;
+use dekopon_sync::{AsyncMutex, Deadline, Mutex};
 use serde::Serialize;
 use std::{fmt, future::Future, io::Read, os::fd::OwnedFd, pin::Pin, sync::Arc};
 use thiserror::Error;
@@ -404,7 +404,7 @@ impl ReplyAttachments {
             preflight: None,
             post: None,
             messages: None,
-            queued: Mutex::default(),
+            queued: Mutex::new("attachment.queued", Default::default()),
         }
     }
     pub fn with_post(mut self, post: Box<Post>) -> Self {
@@ -679,7 +679,7 @@ pub trait ChatAssetSource: Send + Sync {
 
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
 
-    fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    fn derivation_lock(&self, _source: u64) -> Option<Arc<AsyncMutex<(), Deadline>>> {
         None
     }
 
@@ -702,7 +702,7 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
-    pub(crate) derivation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) derivation_guard: Option<dekopon_sync::OwnedMutexGuard<(), Deadline>>,
 }
 
 pub struct ChatAssetInputs {
@@ -915,9 +915,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_source_without_a_derivation_lock_never_offers_retention() {
+        let inputs = ChatAssetInputs::new(Arc::new(Source {
+            blobs: vec![DiskBlob::from_bytes(b"photo").unwrap()],
+        }));
+        let prepared = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(prepared.derivation_guard.is_none());
+        assert_eq!(prepared.assets.rows[0].derived, None);
+    }
+
     struct Deriving {
         source: Source,
-        lock: Arc<tokio::sync::Mutex<()>>,
+        lock: Arc<AsyncMutex<(), Deadline>>,
     }
     impl ChatAssetSource for Deriving {
         fn list(&self, _: TextReader) -> AssetLines {
@@ -927,7 +940,7 @@ mod tests {
         fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
             self.source.resolve_input(id)
         }
-        fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        fn derivation_lock(&self, _source: u64) -> Option<Arc<AsyncMutex<(), Deadline>>> {
             Some(Arc::clone(&self.lock))
         }
         fn derived_assets(&self, source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
@@ -946,7 +959,11 @@ mod tests {
             source: Source {
                 blobs: vec![DiskBlob::from_bytes(b"photo").unwrap()],
             },
-            lock: Arc::default(),
+            lock: Arc::new(AsyncMutex::deadline(
+                "asset.derivations",
+                std::time::Duration::ZERO,
+                (),
+            )),
         }));
         let first = inputs
             .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)

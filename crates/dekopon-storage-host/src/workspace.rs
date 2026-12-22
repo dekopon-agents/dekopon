@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
@@ -279,9 +279,9 @@ impl Workspace {
             trash,
             config,
             shared,
-            pools: Mutex::new(pools),
+            pools: Mutex::new("workspace.pools", pools),
             trash_seq: AtomicU64::new(0),
-            carrying: Mutex::new(()),
+            carrying: Mutex::new("workspace.carry", ()),
         })
     }
 
@@ -871,7 +871,7 @@ impl PoolState {
             ledger: PoolLedger::new(limits, bytes, entries),
             locks: KeyedLock::new("workspace.paths", shared.lock_timeout),
             shared: Arc::clone(shared),
-            spools: Mutex::new(spools),
+            spools: Mutex::new("workspace.spools", spools),
         }
     }
 }
@@ -880,7 +880,7 @@ impl Pool {
     fn handle(state: Arc<PoolState>) -> Arc<Self> {
         Arc::new(Self {
             state,
-            placed: Mutex::default(),
+            placed: Mutex::new("workspace.placed", Default::default()),
         })
     }
 

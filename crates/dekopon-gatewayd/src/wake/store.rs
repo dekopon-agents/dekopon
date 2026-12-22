@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -684,11 +684,14 @@ impl WakeStore {
         let store = Arc::new_cyclic(|me| Self {
             durable: durable.cloned(),
             bounds,
-            state: Mutex::new(State {
-                wakes,
-                jobs,
-                next_id,
-            }),
+            state: Mutex::new(
+                "wake.state",
+                State {
+                    wakes,
+                    jobs,
+                    next_id,
+                },
+            ),
             me: Weak::clone(me),
             #[cfg(test)]
             on_take_due: Default::default(),

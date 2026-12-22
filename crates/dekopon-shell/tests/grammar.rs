@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![allow(
     clippy::disallowed_methods,
     clippy::unwrap_used,

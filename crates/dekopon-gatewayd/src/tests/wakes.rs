@@ -173,6 +173,74 @@ fn once(store: &WakeStore, note: &str, now: SystemTime) -> WakeId {
         .id
 }
 
+#[test]
+fn next_at_waits_behind_the_wake_state_holder_committing_a_change() {
+    use dekopon_test_support::{CaptureLayer, Record};
+    use tracing_subscriber::prelude::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = wake_store(directory.path());
+    drop(dekopon_sync::report());
+    let writer = CaptureLayer::new();
+    let reader = CaptureLayer::new();
+    let wait_site = |capture: &CaptureLayer, name: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(wait) = capture.records().into_iter().find(|r| {
+                matches!(
+                    r,
+                    Record::Span {
+                        name: "sync.wait",
+                        ..
+                    }
+                ) && r.field("sync.name") == Some(name)
+            }) {
+                return wait;
+            }
+            assert!(Instant::now() < until, "no wait on {name}");
+            std::thread::yield_now();
+        }
+    };
+    let now = SystemTime::now();
+    let wait = std::thread::scope(|scope| {
+        let connection = store.durable_for_test().unwrap().hold_for_test();
+        scope.spawn(|| {
+            let _subscriber = tracing_subscriber::registry()
+                .with(writer.clone())
+                .set_default();
+            once(&store, "wake", now)
+        });
+        wait_site(&writer, "gateway.store");
+        let next = scope.spawn(|| {
+            let _subscriber = tracing_subscriber::registry()
+                .with(reader.clone())
+                .set_default();
+            store.next_at()
+        });
+        let wait = wait_site(&reader, "wake.state");
+        drop(connection);
+        assert_eq!(next.join().unwrap(), Some(now + Duration::from_secs(1)));
+        wait
+    });
+    let records = writer.records();
+    let holder = records
+        .iter()
+        .find(|r| {
+            matches!(
+                r,
+                Record::Span {
+                    name: "sync.hold",
+                    ..
+                }
+            ) && r.field("sync.name") == Some("wake.state")
+        })
+        .unwrap();
+    let site = holder.field("sync.site").unwrap();
+    assert!(site.contains("wake/store.rs:"));
+    assert_eq!(wait.field("sync.blocked_by"), Some(site));
+    assert_ne!(wait.field("sync.site"), Some(site));
+}
+
 pub(super) fn triggers(observed: &mut mpsc::UnboundedReceiver<RequestEnvelope>) -> Vec<Trigger> {
     let mut triggers = Vec::new();
     while let Ok(request) = observed.try_recv() {
