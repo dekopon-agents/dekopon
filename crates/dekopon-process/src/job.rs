@@ -70,9 +70,3 @@ pub struct JobSummary {
     pub state: JobState,
     pub text: Arc<str>,
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum JobWait {
-    Exited(ExitCode),
-    Interrupted,
-}

@@ -16,8 +16,8 @@ pub(super) async fn host_stub_broker(
 use super::*;
 use crate::jobs::{JobContext, JobOwner, Jobs};
 use dekopon_broker_protocol::Trigger;
-use dekopon_process::{ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait};
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker};
+use dekopon_process::{ExitCode, JobId, JobOutcome, JobState, JobSummary};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, JobWait};
 
 // One fake broker conversation for a job or watch tick. The child Invoke is kept
 // unanswered so only the shared tree deadline can end it.
@@ -1101,7 +1101,9 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
     let (broker, _observed) =
         host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
-        script_call("sleep 1 && false & sleep 1 & wait; echo status=$?; wait %1; echo first=$?"),
+        script_call(
+            "sleep 1 && echo first && false & echo second & wait; echo status=$?; wait %1; echo first=$?",
+        ),
         answer("done"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
@@ -1119,8 +1121,10 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
         .find(|(role, _)| role == "tool")
         .unwrap()
         .1;
-    assert!(output.contains("status=0"), "{output}");
-    assert!(output.contains("first=1"), "{output}");
+    assert_eq!(
+        output,
+        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[exit code: 0]"
+    );
     assert_eq!(runner.jobs.free_permits(), 2);
 }
 
@@ -1256,13 +1260,43 @@ async fn a_job_reports_an_unretained_image_without_offering_it_as_input() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wait_releases_an_evicted_job_after_publishing_its_files() {
+    let directory = temporary();
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        script_call(
+            "echo first > x & sleep 1; jobs --result 1 > j; echo second & wait; cat x; wait; echo status=$?",
+        ),
+        answer("done"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        message("eviction"),
+    )
+    .await;
+    assert_eq!(
+        output.matches("no job of this person has that id").count(),
+        1,
+        "{output}"
+    );
+    assert!(
+        output.ends_with("second\nfirst\nstatus=0\n[exit code: 0]"),
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
     let directory = temporary();
     let (broker, _observed) =
         host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
         script_call(
-            "echo first & wait $!; echo second & wait; echo second=$?; echo third & wait; echo third=$?; jobs --result $!; jobs --result 1; echo missing=$?",
+            "echo first > /tmp/x & wait $!; cat /tmp/x; echo second & wait; echo second=$?; echo third & wait; echo third=$?; jobs --result $!; jobs --result 1; echo missing=$?",
         ),
         answer("done"),
     ]);
@@ -1275,7 +1309,7 @@ async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
     )
     .await;
     assert!(
-        output.contains("second=0") && output.contains("third=0"),
+        output.starts_with("[1]\nfirst\n[2]\nsecond\nsecond=0\n[3]\nthird\nthird=0\n"),
         "{output}"
     );
     assert!(
@@ -1770,16 +1804,26 @@ fn a_finished_job_keeps_its_row_while_a_wait_is_reading_it() {
             table.wait(owner, &[id], &|| {
                 parked.send(()).ok();
                 on_release.recv().ok();
-                true
+                false
             })
         });
         on_park.recv().expect("the wait parks");
         drop(waited);
         let next = admitted(&jobs, "a", "next").expect("the released slot");
         drop(release);
+        let answers = waiter.join().expect("the waiter");
+        let _evict = admitted(&jobs, "a", "evict").expect("released row");
         assert_eq!(
-            waiter.join().expect("the waiter"),
-            [Ok(JobWait::Exited(ExitCode::FAILURE))]
+            jobs.result(owner, id, None),
+            Err(dekopon_shell::JobRefusal::NotYours)
+        );
+        let [Ok(JobWait::Exited(result))] = answers.as_slice() else {
+            panic!("{answers:?}");
+        };
+        assert_eq!(result.exit, ExitCode::FAILURE);
+        assert_eq!(
+            result.output.fit(|_| true).unwrap().0,
+            "[gateway: the job stopped before it could finish]"
         );
         drop(next);
     });
@@ -2145,7 +2189,7 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
         .collect();
     let (broker, mut observed) = host_stub_broker(directory.path(), listings).await;
     let script = r#"big() { awk 'BEGIN { for (i=0; i<40; i++) printf "%01023d\n", i }'; }
-        { big & wait $!; big; } & wait $!; exit 1"#;
+        { { big & wait $!; big; } & wait $!; } > preview; head -n 1 preview; exit 1"#;
     let models = ModelScript::new([watch(script), answer("watching")]);
     let store = super::wakes::wake_store(directory.path());
     let runner = watching(broker, &models, &store);
@@ -2154,13 +2198,17 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let route = routes.route(&inbound).cloned().expect("routed");
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |first| {
-        for (id, bytes, lines) in [(first, 40964, 41), (first + 1, 40960, 40)] {
+        for id in [first, first + 1] {
             let result = runner
                 .jobs
                 .result(&owner, JobId::new(id), None)
                 .expect(&receipt);
             let output = &result.output;
-            assert_eq!((output.receipt.bytes, output.receipt.lines), (bytes, lines));
+            if id == first {
+                assert!(output.receipt.bytes > 40964 && output.receipt.lines > 41);
+            } else {
+                assert_eq!((output.receipt.bytes, output.receipt.lines), (40960, 40));
+            }
             let (text, cut) = output.fit(|_| true).unwrap();
             assert!(cut && text.contains("39\n[incomplete:"));
             assert_eq!(
@@ -2262,15 +2310,15 @@ async fn wait_reports_the_exit_status_a_job_ended_with() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wait_ends_at_the_scripts_deadline_while_the_job_runs_on() {
+async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
     let directory = temporary();
     let (broker, _observed) =
-        host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
-        script_call("sleep 30 & wait %1; echo after=$?"),
+        script_call("echo first & sleep 30 & echo last & wait; echo after=$?"),
         answer("done"),
     ]);
-    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 3);
     let started = Instant::now();
     let output = tool_output_of(
         &runner,
@@ -2280,7 +2328,10 @@ async fn wait_ends_at_the_scripts_deadline_while_the_job_runs_on() {
     )
     .await;
     assert!(started.elapsed() < Duration::from_secs(5), "{output}");
-    assert!(!output.contains("after="), "{output}");
+    assert_eq!(
+        output,
+        "[1]\n[2]\n[3]\nfirst\nlast\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+    );
     assert!(running(
         &runner.jobs.list(&JobOwner::of(&message("deadline")))
     ));
@@ -2501,13 +2552,13 @@ fn a_multi_job_wait_holds_every_target_against_notices_and_eviction() {
         );
         drop(held_threads);
         drop(first);
-        assert_eq!(
-            waiter.join().expect("the waiter"),
-            [
-                Ok(JobWait::Exited(ExitCode::FAILURE)),
-                Ok(JobWait::Exited(ExitCode::FAILURE))
-            ]
-        );
+        let answers = waiter.join().expect("the waiter");
+        assert_eq!(answers.len(), 2);
+        for answer in answers {
+            assert!(
+                matches!(answer, Ok(JobWait::Exited(result)) if result.exit == ExitCode::FAILURE)
+            );
+        }
     });
     assert!(notices.try_recv().is_err());
 }
