@@ -7,6 +7,7 @@ use std::{
 
 use dekopon_broker_protocol::{ipc_socket_mode, secure_socket, secure_socket_parent};
 use dekopon_core::{AncestorOwners, AncestorPolicy, FileHygieneError, check_trusted_ancestors};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -117,56 +118,66 @@ fn validate_ancestors(path: &Path) -> Result<(), SocketError> {
     })
 }
 
-#[allow(
-    clippy::let_underscore_must_use,
-    reason = "each `remove_file` here only rolls back a socket this call just created, on a path already returning the SocketError that explains the failure; a leftover socket is the lesser problem and must not replace that cause"
-)]
 pub async fn bind(
     path: &Path,
     expected_uid: u32,
 ) -> Result<(UnixListener, SocketGuard), SocketError> {
     let parent = validate_socket_parent(path, expected_uid)?;
     remove_stale(path, expected_uid, &parent).await?;
-    let listener = UnixListener::bind(path).map_err(|source| SocketError::Bind {
+    bind_new(path, expected_uid, &parent)
+}
+
+fn bind_new(
+    path: &Path,
+    expected_uid: u32,
+    parent: &fs::Metadata,
+) -> Result<(UnixListener, SocketGuard), SocketError> {
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(SocketError::MissingParent {
+            path: path.to_path_buf(),
+        });
+    };
+    let bind_error = |source| SocketError::Bind {
+        path: path.to_path_buf(),
+        source,
+    };
+    // Bind a name of the same byte length so the Unix socket address limit still applies.
+    let (listener, mut staged) = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(name.len())
+        .make_in(directory, |candidate| {
+            if candidate
+                .file_name()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+            {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            UnixListener::bind(candidate)
+        })
+        .map_err(bind_error)?
+        .into_parts();
+    let permissions_error = |source| SocketError::Permissions {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mode = ipc_socket_mode(parent);
+    if mode == 0o660 {
+        std::os::unix::fs::chown(&staged, None, Some(parent.gid())).map_err(permissions_error)?;
+    }
+    fs::set_permissions(&staged, fs::Permissions::from_mode(mode)).map_err(permissions_error)?;
+    let metadata = fs::symlink_metadata(&staged).map_err(|source| SocketError::Metadata {
         path: path.to_path_buf(),
         source,
     })?;
-    // Set the exact group before granting group access to shared IPC socket parents; an
-    // unprivileged broker must already belong to that group.
-    let mode = ipc_socket_mode(&parent);
-    if mode == 0o660
-        && let Err(source) = std::os::unix::fs::chown(path, None, Some(parent.gid()))
-    {
-        let _ = fs::remove_file(path);
-        return Err(SocketError::Permissions {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    if let Err(source) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-        let _ = fs::remove_file(path);
-        return Err(SocketError::Permissions {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(source) => {
-            drop(listener);
-            let _ = fs::remove_file(path);
-            return Err(SocketError::Metadata {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    if !secure_socket(&metadata, expected_uid, &parent) {
-        let _ = fs::remove_file(path);
+    if !secure_socket(&metadata, expected_uid, parent) {
         return Err(SocketError::InsecureSocket {
             path: path.to_path_buf(),
         });
     }
+    // A hard-link fallback would briefly expose two links, which clients reject.
+    renameat_with(CWD, &*staged, CWD, path, RenameFlags::NOREPLACE)
+        .map_err(|error| bind_error(error.into()))?;
+    staged.disable_cleanup(true);
     Ok((
         listener,
         SocketGuard {
@@ -329,4 +340,25 @@ pub enum SocketError {
         #[source]
         source: io::Error,
     },
+}
+
+#[tokio::test]
+async fn publication_preserves_a_socket_created_after_the_stale_check() {
+    let uid = current_uid();
+    let directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.path().join("broker.sock");
+    let parent = validate_socket_parent(&path, uid).unwrap();
+    remove_stale(&path, uid, &parent).await.unwrap();
+    let (_listener, mut guard) = bind(&path, uid).await.unwrap();
+
+    assert!(matches!(
+        bind_new(&path, uid, &parent),
+        Err(SocketError::Bind { source, .. }) if source.kind() == io::ErrorKind::AlreadyExists
+    ));
+    UnixStream::connect(&path).await.unwrap();
+    guard
+        .cleanup()
+        .expect("the first broker still owns the socket");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
