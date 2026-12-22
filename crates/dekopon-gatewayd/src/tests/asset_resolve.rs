@@ -738,6 +738,10 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
             store.pin(&access, id, Recency::Keep),
             Err(BlobError::Reclaimed)
         );
+        let listed = session
+            .list(TextReader::Absent)
+            .any(|line| line.starts_with(&format!("chat-asset:{id} —")));
+        assert_eq!(listed, expected == ChatAssetRefusal::Unavailable);
         let gate = Gate::open(b"aaa");
         let retry = self::session(&store, &access, &gate)
             .resolve_input(id)
@@ -824,6 +828,12 @@ async fn generated_intake_is_silent_and_use_names_eviction_or_oversize() {
             size: 8,
             limit: 3
         }
+    );
+    assert_eq!(
+        session.list(TextReader::Absent).collect::<Vec<_>>(),
+        [format!(
+            "chat-asset:{pressure} — input.png (image/png, 3 B)"
+        )]
     );
     let text = tokio::task::spawn_blocking(move || session.fetch(generated).unwrap_err())
         .await
@@ -1648,4 +1658,74 @@ async fn heard_audio_from_any_transport_keeps_the_eight_mib_ceiling() {
         )
     );
     assert_eq!(gate.fetches(), 1);
+}
+
+#[tokio::test]
+async fn asset_ls_uses_session_numbers_and_omits_unavailable_files_without_pinning() {
+    let store = store(3);
+    let chat = access("chat");
+    let job = access("job");
+    let gate = Gate::open(b"abc");
+    let reader = session(&store, &chat, &gate);
+    let worker = session(&store, &job, &gate);
+    let input = register(&store, &chat, Some(3));
+    drop(store.admit(&chat, input, b"aaa").unwrap());
+    let (fd, metadata) = received(b"bbb", AssetEncoding::Identity);
+    let output = worker.register(fd, &metadata, "image.draw", "one").unwrap();
+    let alias = reader.job_asset(&job, output).unwrap();
+    assert_ne!(output, alias);
+    let (fd, metadata) = received(b"oversize", AssetEncoding::Identity);
+    reader.register(fd, &metadata, "image.draw", "two").unwrap();
+    register(&store, &chat, Some(4));
+    assert!(
+        reader
+            .register_thread_attachment(PendingAsset {
+                name: "invisible".into(),
+                mime: "text/plain".into(),
+                size: None,
+                source: None,
+            })
+            .is_some()
+    );
+    let index = store.retention.lock().index_snapshot();
+    let list = || reader.list(TextReader::Absent).collect::<Vec<_>>();
+    assert_eq!(
+        list(),
+        [
+            format!("chat-asset:{alias} — image.draw output (image/png, 3 B)"),
+            format!("chat-asset:{input} — input.png (image/png, 3 B)"),
+        ]
+    );
+    assert_eq!(store.retention.lock().index_snapshot(), index);
+    worker.remove(output).unwrap();
+    assert_eq!(
+        list(),
+        [format!("chat-asset:{input} — input.png (image/png, 3 B)")]
+    );
+    chat.fence.as_ref().unwrap().deactivate();
+    assert!(list().is_empty());
+    assert_eq!(gate.fetches(), 0);
+}
+
+#[tokio::test]
+async fn asset_ls_keeps_a_restored_filename_on_one_line_and_uses_the_turns_reader() {
+    let store = store(100);
+    let chat = access("restored");
+    let file = PendingAsset {
+        name: "a\nb.py".into(),
+        mime: "text/x-python".into(),
+        size: None,
+        source: Some(AssetSourceRef::Telegram {
+            file_id: "file".into(),
+        }),
+    }
+    .registered(7, SystemTime::now());
+    store.restore(&chat, vec![file], 8, Instant::now());
+    let reader = session(&store, &chat, &Gate::open(b""));
+    assert_eq!(
+        reader.list(TextReader::AssetCat).collect::<Vec<_>>(),
+        [
+            "chat-asset:7 — a b.py (text/x-python, size unknown) — read with `asset cat chat-asset:7`"
+        ]
+    );
 }

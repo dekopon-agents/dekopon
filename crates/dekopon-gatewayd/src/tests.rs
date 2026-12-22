@@ -80,6 +80,7 @@ pub(crate) use support::*;
 mod agent_budget;
 mod agent_spawn;
 mod anthropic;
+mod asset_ls;
 mod asset_store;
 #[path = "tests/attribution.rs"]
 mod attribution;
