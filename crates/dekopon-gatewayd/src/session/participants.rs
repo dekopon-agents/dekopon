@@ -185,7 +185,7 @@ impl Mapping {
     }
 }
 
-fn chat_transport(message: &InboundMessage) -> bool {
+pub(super) fn chat_transport(message: &InboundMessage) -> bool {
     use dekopon_broker_protocol::ChatTransportKind;
     match message.transport_kind {
         ChatTransportKind::Fauxlack
@@ -196,21 +196,6 @@ fn chat_transport(message: &InboundMessage) -> bool {
         | ChatTransportKind::Local => true,
         ChatTransportKind::Github => false,
     }
-}
-
-pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
-    if message.reaction_agent().is_some() {
-        return false;
-    }
-    chat_transport(message)
-        && match message.message_id {
-            MessageId::Native(_) => true,
-            MessageId::Follow(..) => message.transport_kind == ChatTransportKind::Slack,
-            MessageId::QuestionAnswer(_)
-            | MessageId::Github(_)
-            | MessageId::Wake { .. }
-            | MessageId::Job { .. } => false,
-        }
 }
 
 impl SessionGate {
@@ -233,29 +218,6 @@ impl SessionGate {
             } else {
                 Mapping::Unmapped
             };
-            let mut remaining = VecDeque::new();
-            while let Some(mut queued) = mailbox.follow_ups.pop_front() {
-                if queued.kind == FollowUpKind::MappingPending {
-                    queued.kind = FollowUpKind::Turn;
-                    if mapped
-                        && running.participation == TurnParticipation::Ordinary
-                        && running.cancellation.running()
-                    {
-                        running.queue_request(queued.arrival, queued.message, queued.admitted_at);
-                        queued.receipts.finish(MessageOutcome::Steered);
-                        continue;
-                    }
-                    queued.message.receive_span.in_scope(|| {
-                        record_admission(&queued.message, "queued", remaining.len() + 1, None);
-                    });
-                }
-                remaining.push_back(queued);
-            }
-            mailbox.follow_ups = remaining;
-            running
-                .steers
-                .make_contiguous()
-                .sort_by_key(|(_, queued)| queued.message().received_at);
         }
     }
 }
@@ -268,15 +230,15 @@ pub(super) enum Authorized {
         handle: Option<Handle>,
     },
     Preview(InboundMessage),
+    Notice(InboundMessage),
 }
 
 pub(super) struct Ready {
     messages: Vec<Authorized>,
-    _reservation: InFlight,
 }
 
 impl Ready {
-    pub(super) fn stage(self, steers: &SessionSteers) -> Vec<Steer> {
+    pub(super) fn stage(self, steers: &SessionSteers) -> Vec<Shown> {
         steers.stage_participants(self.messages)
     }
 }
@@ -293,7 +255,7 @@ pub(super) enum DrainMode {
 }
 
 impl DrainMode {
-    fn seals(self) -> bool {
+    pub(super) fn seals(self) -> bool {
         match self {
             Self::Take => false,
             Self::SealOrTake => true,
@@ -388,17 +350,10 @@ impl Worker {
                         let Some(table) = inputs.table.as_ref() else {
                             return;
                         };
-                        let mut joined = BTreeSet::from([inputs.asker.clone()]);
+                        let mut accepted = Vec::new();
                         while let Some(request) = requests.recv().await {
-                            let batch = loop {
-                                let batch =
-                                    authorize(&inputs, table, &mut joined, request.mode).await;
-                                match &batch {
-                                    Batch::Steers(steers)
-                                        if request.mode.seals() && steers.messages.is_empty() => {}
-                                    Batch::Steers(_) | Batch::Sealed(_) => break batch,
-                                }
-                            };
+                            let batch =
+                                authorize(&inputs, table, &mut accepted, request.mode).await;
                             if request.reply.send(batch).is_err() {
                                 break;
                             }
@@ -438,138 +393,126 @@ impl Worker {
     }
 }
 
-struct InFlight {
-    gate: SessionGate,
-    key: AdmissionKey,
-    state: Arc<Mutex<SessionState>>,
-    count: usize,
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        let mut entries = self.gate.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(&self.key)
-            && let Some(running) = mailbox
-                .active
-                .iter_mut()
-                .find(|running| Arc::ptr_eq(&running.cancellation.state, &self.state))
-        {
-            running.authorizing -= self.count;
-        }
-    }
-}
-
 async fn authorize(
     inputs: &Inputs,
     table: &Arc<Mutex<Table>>,
-    joined: &mut BTreeSet<Subject>,
+    accepted: &mut Vec<Entry>,
     mode: DrainMode,
 ) -> Batch {
-    let messages = {
-        let mut entries = inputs.gate.in_flight.lock();
-        match entries.get_mut(&inputs.key) {
-            Some(Holder::Session(mailbox)) => {
-                let Some(running) = mailbox.turn(&inputs.cancellation) else {
-                    return Batch::Sealed(Seal::Stopped);
-                };
-                if running.cancellation.is_cancelled() {
-                    return Batch::Sealed(Seal::Stopped);
-                }
-                if mode.seals() && running.steers.is_empty() {
-                    return Batch::Sealed(seal_locked(&entries, &inputs.key, &inputs.cancellation));
-                }
-                let messages = running.drain_steers();
-                running.authorizing += messages.len();
-                messages
+    let taken = loop {
+        let (message, handle) = {
+            let mut entries = inputs.gate.in_flight.lock();
+            let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+                return Batch::Sealed(Seal::Stopped);
+            };
+            let Some(turn) = mailbox
+                .active
+                .iter()
+                .find(|turn| turn.owns(&inputs.cancellation))
+            else {
+                return Batch::Sealed(Seal::Stopped);
+            };
+            if !turn.cancellation.running() {
+                return Batch::Sealed(Seal::Stopped);
             }
-            Some(Holder::Probe) | None => return Batch::Sealed(Seal::Stopped),
+            let candidate = mailbox
+                .line
+                .iter()
+                .zip(turn.selections(&mailbox.line))
+                .find(|(_, choice)| *choice == Selection::Ask);
+            let Some((entry, _)) = candidate else {
+                break mailbox.take(&inputs.cancellation, mode);
+            };
+            let Some(handle) = Handle::ALL
+                .get(1 + turn.joined.len())
+                .copied()
+                .filter(|_| turn.joined.len() + turn.refused.len() < MAX_LEGS - 1)
+            else {
+                participant_admission(&entry.message, "queued", Some("participant-limit"));
+                break mailbox.take(&inputs.cancellation, mode);
+            };
+            (entry.message.clone(), handle)
+        };
+        let result = open(inputs, &message).await;
+        let leg = match result {
+            Ok(leg) if !leg.granted().is_empty() && leg.participant().is_some() => Some(leg),
+            Ok(_) => {
+                participant_admission(&message, "unauthorized", Some("empty-grant"));
+                None
+            }
+            Err(error) => {
+                participant_admission(&message, "unauthorized", Some(refusal_reason(&error)));
+                None
+            }
+        };
+        let mut entries = inputs.gate.in_flight.lock();
+        let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+            return Batch::Sealed(Seal::Stopped);
+        };
+        let waiting = mailbox.line.iter().any(|entry| {
+            entry.message.subject == message.subject
+                && entry.message.message_id == message.message_id
+                && entry.message.received_at == message.received_at
+        });
+        let Some(turn) = mailbox.turn(&inputs.cancellation) else {
+            return Batch::Sealed(Seal::Stopped);
+        };
+        let subject = message.subject.name().clone();
+        if let Some(leg) = leg.filter(|_| waiting) {
+            turn.joined.insert(subject.clone());
+            accepted.push(Entry {
+                subject,
+                handle,
+                leg: Arc::new(with_jobs(inputs, &message, handle.bind(leg), handle)),
+            });
+        } else {
+            turn.refused.insert(subject);
         }
     };
-    let reservation = InFlight {
-        gate: inputs.gate.clone(),
-        key: inputs.key.clone(),
-        state: Arc::clone(&inputs.cancellation.state),
-        count: messages.len(),
+    let taken = match taken {
+        Taken::Sealed(seal) => return Batch::Sealed(seal),
+        Taken::Steers(messages) => messages,
     };
-    let mut ready = Vec::new();
-    for queued in messages {
+    let mut messages = Vec::with_capacity(taken.len());
+    for queued in taken {
         let message = match queued {
-            Queued::Request(message, _) => message,
+            Queued::Request(message) => message,
+            Queued::Notice(notice) => {
+                messages.push(Authorized::Notice(notice));
+                continue;
+            }
             Queued::Enrichment(late) => {
-                if joined.contains(late.subject.name()) {
-                    ready.push(Authorized::Preview(late));
-                } else {
-                    late.unheld();
-                }
+                messages.push(Authorized::Preview(late));
                 continue;
             }
         };
-        let existing = table
-            .lock()
-            .entries
+        let subject = message.subject.name();
+        let mut table = table.lock();
+        let join = accepted
             .iter()
-            .find(|entry| &entry.subject == message.subject.name())
-            .map(|entry| (Arc::clone(&entry.leg), Some(entry.handle)));
-        let (leg, handle) = match existing {
-            Some(existing) => existing,
-            None => {
-                let leg = match open(inputs, &message).await {
-                    Ok(leg) if !leg.granted().is_empty() && leg.participant().is_some() => leg,
-                    Ok(_) => {
-                        participant_admission(&message, "unauthorized", Some("empty-grant"));
-                        continue;
-                    }
-                    Err(error) => {
-                        participant_admission(
-                            &message,
-                            "unauthorized",
-                            Some(refusal_reason(&error)),
-                        );
-                        continue;
-                    }
-                };
-                let mut table = table.lock();
-                match Handle::ALL.get(table.entries.len()).copied() {
-                    Some(handle) => {
-                        let leg = Arc::new(with_jobs(inputs, &message, handle.bind(leg), handle));
-                        table.entries.push(Entry {
-                            subject: message.subject.name().clone(),
-                            handle,
-                            leg: Arc::clone(&leg),
-                        });
-                        (leg, Some(handle))
-                    }
-                    None => (Arc::new(leg), None),
-                }
-            }
-        };
-        if inputs.cancellation.is_cancelled() {
+            .position(|entry| &entry.subject == subject)
+            .map(|index| {
+                let entry = accepted.swap_remove(index);
+                let join = join_line(&entry.leg);
+                table.entries.push(entry);
+                join
+            });
+        let Some(entry) = table.entries.iter().find(|entry| &entry.subject == subject) else {
+            dekopon_core::error_event!(event: "gateway_participant_leg_missing", class: "missing-leg");
+            inputs.cancellation.cancel(CancelSource::Operator);
             return Batch::Sealed(Seal::Stopped);
-        }
-        let participant = leg.participant().cloned();
-        let join = if joined.insert(message.subject.name().clone()) {
-            Some(join_line(&leg))
-        } else {
-            None
         };
-        if message.subject.name() != &inputs.asker {
-            participant_admission(
-                &message,
-                "steered",
-                handle.is_none().then_some("participant-limit"),
-            );
+        if subject != &inputs.asker {
+            participant_admission(&message, "steered", None);
         }
-        ready.push(Authorized::Request {
+        messages.push(Authorized::Request {
             message,
-            participant,
+            participant: entry.leg.participant().cloned(),
             join,
-            handle,
+            handle: Some(entry.handle),
         });
     }
-    Batch::Steers(Ready {
-        messages: ready,
-        _reservation: reservation,
-    })
+    Batch::Steers(Ready { messages })
 }
 
 fn participant_admission(message: &InboundMessage, outcome: &str, cause: Option<&str>) {
@@ -666,30 +609,7 @@ fn refusal_reason(error: &SessionError) -> &'static str {
 }
 
 pub(super) fn join_line(leg: &BrokerLeg) -> String {
-    let mut providers = BTreeMap::<String, BTreeSet<String>>::new();
-    for capability in leg.effective_capabilities() {
-        providers.entry(capability.provider).or_default().insert(
-            if capability.effect == "read-only" {
-                "read"
-            } else {
-                "write"
-            }
-            .to_owned(),
-        );
-    }
-    let grants = providers
-        .into_iter()
-        .map(|(provider, effects)| {
-            format!(
-                "{provider}: {}",
-                effects.into_iter().collect::<Vec<_>>().join(", ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    bound_inbound(&format!(
-        "[gateway: participant joined; channel-downscoped capabilities: {grants}]"
-    ))
+    bound_inbound(&arrivals::Joined(leg).words().render())
 }
 
 pub(super) fn with_join(prompt: String, join: Option<&str>) -> String {

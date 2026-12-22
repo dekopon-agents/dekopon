@@ -1852,7 +1852,7 @@ fn a_live_job_notice_without_a_ticket_still_steers_the_running_turn() {
             notice,
             crate::collection::Dispositions::new(Vec::new())
         ),
-        crate::session::Admit::Steered(_)
+        crate::session::Admit::Steered
     ));
 }
 

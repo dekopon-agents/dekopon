@@ -3681,7 +3681,7 @@ async fn a_thread_reply_recalls_its_stopped_channel_root() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_wall_clock_stop_commits_nothing() {
+async fn a_wall_clock_stop_seals_the_turn_after_recording_what_the_model_saw() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -3699,7 +3699,11 @@ async fn a_wall_clock_stop_commits_nothing() {
     finish_wall_clock_turn(&model, session).await;
     assert_eq!(driver.replies(), [crate::session::WALL_CLOCK_REPLY]);
     assert_eq!(runner.conversations.tracked(), 0);
-    assert!(!journal_path(journal.path(), &dev_stem()).exists());
+    let records = journal_records(&journal_path(journal.path(), &dev_stem()));
+    assert_eq!(records.len(), 1);
+    let body = records[0].1.to_string();
+    assert!(body.contains("summarize the report"));
+    assert!(body.contains(crate::session::WALL_CLOCK_REPLY));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3898,7 +3902,7 @@ fn operator_stop(runner: &SessionRunner, inbound: &InboundMessage) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_operator_stopped_turn_drops_its_pin_as_not_persisted() {
+async fn an_operator_stopped_turn_persists_its_completed_pin() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let journal = temporary();
@@ -3941,25 +3945,26 @@ async fn an_operator_stopped_turn_drops_its_pin_as_not_persisted() {
     stopper.await.unwrap();
     assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
     let path = journal_path(journal.path(), &dev_stem());
-    assert_eq!(journal_records(&path).len(), 1);
+    let records = journal_records(&path);
+    assert_eq!(records.len(), 2);
+    assert!(records[1].1.to_string().contains("pin it"));
     assert!(
         journal_lines(&path)
             .iter()
-            .all(|line| line.get("p").is_none())
+            .any(|line| line.get("p").is_some())
     );
-    let dropped = capture.events_where(
-        "dekopon_gatewayd",
-        &[("event", "gateway_memory_pin_dropped")],
-    );
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(
-        dropped[0].field("memory.pin.reason"),
-        Some("turn-not-persisted")
+    assert!(
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_memory_pin_dropped")]
+            )
+            .is_empty()
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_operator_stopped_first_turn_reclaims_its_downloaded_upload() {
+async fn an_operator_stopped_first_turn_keeps_its_downloaded_upload() {
     struct Upload;
     impl AssetFetcher for Upload {
         fn fetch(
@@ -4014,13 +4019,13 @@ async fn an_operator_stopped_first_turn_reclaims_its_downloaded_upload() {
     operator_stop(&runner, &inbound);
     model.release();
     session.await.unwrap();
-    assert_eq!(runner.conversations.tracked(), 0);
+    assert_eq!(runner.conversations.tracked(), 1);
     assert_eq!(
         fs::read_dir(assets.path().join("blobs")).unwrap().count(),
-        0
+        1
     );
     let index: Value =
         serde_json::from_slice(&fs::read(assets.path().join("index.json")).unwrap()).unwrap();
-    assert!(index["bindings"].as_array().unwrap().is_empty());
-    assert!(!journal_path(journal.path(), &dev_stem()).exists());
+    assert!(!index["bindings"].as_array().unwrap().is_empty());
+    assert!(journal_path(journal.path(), &dev_stem()).exists());
 }

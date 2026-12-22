@@ -32,7 +32,7 @@ fn same_conversation_steers_even_when_every_permit_is_taken() {
         let session = cancellation.signal().watch();
         assert!(matches!(
             admit(&gate, &route, message("steer")),
-            Admit::Steered(_)
+            Admit::Steered
         ));
         assert_eq!(*model.borrow(), flavor == Steering::Abort);
         assert!(!*session.borrow(), "steering never cancels the broker leg");
@@ -41,7 +41,7 @@ fn same_conversation_steers_even_when_every_permit_is_taken() {
         assert!(!*model.borrow(), "the drain rearms the model");
         assert!(matches!(
             admit(&gate, &route, message("stop drops this")),
-            Admit::Steered(_)
+            Admit::Steered
         ));
         let stopped = gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
         assert!(stopped.dropped);
@@ -65,7 +65,7 @@ fn drained_steers_exhaust_the_abort_budget_but_a_followup_gets_a_fresh_budget() 
     for index in 0..MAX_INTERRUPTS + 2 {
         assert!(matches!(
             admit(&gate, &route, message("steer")),
-            Admit::Steered(_)
+            Admit::Steered
         ));
         assert_eq!(*model.borrow(), index < MAX_INTERRUPTS);
         assert!(!cancellation.is_cancelled());
@@ -89,7 +89,7 @@ fn drained_steers_exhaust_the_abort_budget_but_a_followup_gets_a_fresh_budget() 
             &route,
             message_from("drn:tel:number::999", "new steer")
         ),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert!(*model.borrow());
     assert_eq!(gate.take_steers(&key)[0].message().text, "new steer");
@@ -111,7 +111,7 @@ fn the_item_past_capacity_is_full_counting_steers_and_followups_together() {
                 message_from("drn:tel:number::999", "followup"),
             )
         };
-        assert!(matches!(result, Admit::Steered(_) | Admit::Queued));
+        assert!(matches!(result, Admit::Steered | Admit::Queued));
     }
     assert!(matches!(
         admit(&gate, &route, message("overflow")),
@@ -274,7 +274,7 @@ fn leftover_steers_never_become_another_subjects_input() {
     let admission = held(&gate, &route);
     assert!(matches!(
         admit(&gate, &route, message("leftover")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert!(matches!(
         admit(&gate, &route, message_from("drn:tel:number::999", "other")),
@@ -305,7 +305,7 @@ fn running_turn_keeps_its_old_steering_after_route_publication() {
     new_route.steering = Steering::Abort;
     assert!(matches!(
         admit(&gate, &new_route, message("steer")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert!(
         !*admission.cancellation().model_watch().borrow(),
@@ -338,7 +338,7 @@ fn dequeued_speaker_uses_the_current_route_and_not_the_queued_route() {
             &changed,
             message_from("drn:tel:number::999", "steer")
         ),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert!(*admission.cancellation().model_watch().borrow());
 }
@@ -381,7 +381,7 @@ fn folded_leftover_steers_carry_every_grouped_message_id() {
             message_id: MessageId::Native(id.to_owned()),
             ..message(id)
         };
-        assert!(matches!(admit(&gate, &route, steer), Admit::Steered(_)));
+        assert!(matches!(admit(&gate, &route, steer), Admit::Steered));
     }
 
     let (admission, followup) = admission.next_or_release().expect("the leftover steers");
@@ -390,7 +390,9 @@ fn folded_leftover_steers_carry_every_grouped_message_id() {
         followup.message.message_id,
         MessageId::Native("n2".to_owned())
     );
-    assert_eq!(followup.message.folded, ["n3", "n4"]);
+    let key = (message("").transport, message("").conversation.key());
+    assert_eq!(gate.take_steers(&key).len(), 2);
+    assert_eq!(gate.turn_ids_for_test(&key), ["n2", "n3", "n4"]);
     assert!(admission.next_or_release().is_none());
 }
 
@@ -410,10 +412,18 @@ fn thread_replies_and_their_late_forwards_steer_a_channel_opener() {
         let mut reply = owned_slack_message("correction", false);
         reply.subject =
             dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
-        assert!(matches!(
-            admit(&gate, &route, reply.clone()),
-            Admit::Steered(_)
-        ));
+        let result = admit(&gate, &route, reply.clone());
+        if user == "u2" {
+            assert!(matches!(result, Admit::Queued));
+            assert!(gate.take_steers(&key).is_empty());
+            reply.text = "forward".into();
+            gate.enrich(Box::new(reply)).unwrap();
+            let (_admission, next) = holder.next_or_release().unwrap();
+            assert_eq!(next.message.text, "correction");
+            assert_eq!(gate.take_steers(&key)[0].message().text, "forward");
+            continue;
+        }
+        assert!(matches!(result, Admit::Steered));
         assert_eq!(
             gate.take_steers(&key)[0].message().message_id,
             reply.message_id
@@ -441,7 +451,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
     };
-    assert!(matches!(admit(&gate, &route, job), Admit::Steered(_)));
+    assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
     assert!(holder.next_or_release().is_none());
 }
@@ -494,7 +504,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
     correction.message_id = MessageId::Follow("correction".into(), 7);
     assert!(matches!(
         admit(&gate, &route, correction.clone()),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert_eq!(
         gate.take_steers(&key)[0].message().message_id,
@@ -588,7 +598,7 @@ fn unread_native_group_steers_keep_their_own_messages_and_files_after_sealing() 
     let gate = SessionGate::new(1);
     let route = route(model_config());
     let first = group_turn("u1", "first");
-    let Admit::Admitted(mut holder, _, _) = admit(&gate, &route, first.clone()) else {
+    let Admit::Admitted(holder, _, _) = admit(&gate, &route, first.clone()) else {
         panic!("first admitted")
     };
     let replies = ["second", "third"].map(|id| {
@@ -598,10 +608,7 @@ fn unread_native_group_steers_keep_their_own_messages_and_files_after_sealing() 
         reply
     });
     for msg in &replies {
-        assert!(matches!(
-            admit(&gate, &route, msg.clone()),
-            Admit::Steered(_)
-        ));
+        assert!(matches!(admit(&gate, &route, msg.clone()), Admit::Steered));
     }
     let key = (
         first.transport,
@@ -614,12 +621,16 @@ fn unread_native_group_steers_keep_their_own_messages_and_files_after_sealing() 
         gate.seal(&key, &holder.cancellation()),
         dekopon_agent::prompt::Seal::Sealed { leftover: 2 }
     );
-    for msg in replies {
-        let (next, queued) = holder.next_or_release().unwrap();
-        assert_eq!(queued.message.text, msg.text);
-        assert_eq!(queued.message.message_id, msg.message_id);
-        assert_eq!(queued.message.assets, msg.assets);
-        holder = next;
+    let (holder, queued) = holder.next_or_release().unwrap();
+    let rest = gate.take_steers(&key);
+    assert_eq!(rest.len(), 1);
+    for (actual, expected) in [&queued.message, rest[0].message()]
+        .into_iter()
+        .zip(replies)
+    {
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(actual.message_id, expected.message_id);
+        assert_eq!(actual.assets, expected.assets);
     }
     assert!(holder.next_or_release().is_none());
 }
@@ -632,7 +643,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     let active = held(&gate, &route);
     assert!(matches!(
         admit(&gate, &route, message("waiting")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     let mut job = message("finished");
     job.message_id = MessageId::Job {
@@ -640,7 +651,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
     };
-    assert!(matches!(admit(&gate, &route, job), Admit::Steered(_)));
+    assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     let stopped = gate.stop_for_shutdown();
     assert_eq!(
         active.cancellation().source(),
@@ -653,4 +664,106 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     assert!(gate.stop_for_shutdown().is_empty());
     assert_eq!(notice.cancellation().source(), None);
     assert!(notice.next_or_release().is_none());
+}
+
+#[test]
+fn no_post_overtakes_another_speakers_post_but_a_result_can() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let active = held(&gate, &route);
+    let key = (message("").transport, message("").conversation.key());
+    let other = message_from("drn:tel:number::999", "use the other repo");
+    assert!(matches!(admit(&gate, &route, other), Admit::Queued));
+    assert!(matches!(
+        admit(&gate, &route, message("yes, do that")),
+        Admit::Queued
+    ));
+    let job = jobs_e2e::notice_for(&message(""), 1);
+    assert!(matches!(admit(&gate, &route, job.clone()), Admit::Steered));
+    assert!(!*active.cancellation().model_watch().borrow());
+    let shown = gate.take_steers(&key);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].message().text, job.text);
+    let (active, first) = active.next_or_release().unwrap();
+    assert_eq!(first.message.text, "use the other repo");
+    assert!(gate.take_steers(&key).is_empty());
+    let (active, last) = active.next_or_release().unwrap();
+    assert_eq!(last.message.text, "yes, do that");
+    assert!(active.next_or_release().is_none());
+}
+
+#[test]
+fn stop_takes_back_only_the_stoppers_posts() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let active = held(&gate, &route);
+    let notice = jobs_e2e::notice_for(&message(""), 1);
+    for entry in [
+        message("never mind"),
+        notice.clone(),
+        message_from("drn:tel:number::999", "mine"),
+    ] {
+        assert!(matches!(
+            admit(&gate, &route, entry),
+            Admit::Steered | Admit::Queued
+        ));
+    }
+    let stop = gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
+    assert!(stop.dropped);
+    assert_eq!(stop.running, CancelOutcome::Cancelled);
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.message_id, notice.message_id);
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, "mine");
+    assert!(active.next_or_release().is_none());
+}
+
+#[test]
+fn a_check_shares_its_turn_with_nothing() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let active = held(&gate, &route);
+    let key = (message("").transport, message("").conversation.key());
+    for id in [1, 2] {
+        let mut check = message("scheduled");
+        check.message_id = MessageId::Wake {
+            id: dekopon_agent::wake::WakeId(id),
+            notice: String::new(),
+            origin: crate::wake::WakeOrigin::Repeat,
+        };
+        assert!(matches!(admit(&gate, &route, check), Admit::Queued));
+    }
+    let (active, _) = active.next_or_release().unwrap();
+    assert!(matches!(
+        admit(&gate, &route, message("hello")),
+        Admit::Queued
+    ));
+    assert!(gate.take_steers(&key).is_empty());
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, "scheduled");
+    assert!(gate.take_steers(&key).is_empty());
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, "hello");
+    assert!(active.next_or_release().is_none());
+}
+
+#[test]
+fn a_job_result_without_an_invitation_cannot_join_an_overheard_post() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let mut followed = message("overheard");
+    let key = (followed.transport.clone(), followed.conversation.key());
+    followed.message_id = MessageId::Follow("thread".into(), 7);
+    let Admit::Admitted(active, ..) = admit(&gate, &route, followed) else {
+        panic!("follow admitted")
+    };
+    let result = jobs_e2e::notice_for(&message(""), 1);
+    assert!(matches!(
+        admit(&gate, &route, result.clone()),
+        Admit::Queued
+    ));
+    assert!(gate.take_steers(&key).is_empty());
+    let (active, queued) = active.next_or_release().unwrap();
+    assert_eq!(queued.message.message_id, result.message_id);
+    assert!(active.next_or_release().is_none());
 }

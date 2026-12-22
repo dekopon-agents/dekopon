@@ -37,7 +37,7 @@ pub(crate) mod telegram;
 pub(crate) mod webhook;
 pub(crate) mod whatsapp;
 
-pub(crate) const MAX_INBOUND_TEXT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_INBOUND_TEXT_BYTES: usize = dekopon_agent::arrival::Shown::MAX_BYTES;
 pub(crate) const MAX_OUTBOUND_TEXT_BYTES: usize = 8 * 1024;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 const BASE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
@@ -66,7 +66,7 @@ pub(crate) struct InboundMessage {
     pub received_at: tokio::time::Instant,
     pub native_group: Option<String>,
     pub constituents: Vec<tracing::Span>,
-    pub folded: Vec<String>,
+    pub earlier: Vec<String>,
     pub tracking: crate::message_status::Tracking,
 }
 

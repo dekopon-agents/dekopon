@@ -6,6 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use dekopon_agent::arrival::{Arrival, Lands, Words};
 use dekopon_broker_protocol::{SendDecision, SendGate};
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
@@ -28,11 +29,25 @@ const QUIET: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
 
+struct Overheard<'a>(&'a mut InboundMessage);
+
+impl Arrival for Overheard<'_> {
+    fn lands(&self) -> Lands {
+        Lands::Rides
+    }
+
+    fn words(self) -> Words {
+        Words::Said {
+            by: self.0.subject.name().clone(),
+            text: std::mem::take(&mut self.0.text),
+        }
+    }
+}
+
 struct Pending {
     invitation: u64,
     message: InboundMessage,
-    speakers: Vec<dekopon_core::Subject>,
-    text: String,
+    bytes: usize,
     first: tokio::time::Instant,
     latest: tokio::time::Instant,
 }
@@ -58,25 +73,17 @@ impl Debounce {
             self.pending.remove(&key);
         }
         if let Some(pending) = self.pending.get_mut(&key) {
-            let speaker = pending
-                .speakers
-                .iter()
-                .position(|subject| subject == message.subject.name());
-            let label = speaker.unwrap_or(pending.speakers.len()) + 1;
-            if pending.text.len() < MAX_INBOUND_TEXT_BYTES {
-                if speaker.is_none() {
-                    pending.speakers.push(message.subject.name().clone());
-                }
-                pending
-                    .text
-                    .push_str(&format!("\n\n[follow speaker {label}]\n{}", message.text));
-                let end = crate::transport::floor_boundary(
-                    &pending.text,
-                    MAX_INBOUND_TEXT_BYTES.min(pending.text.len()),
-                );
-                pending.text.truncate(end);
+            let mut previous = std::mem::replace(&mut pending.message, message);
+            pending.message.earlier = std::mem::take(&mut previous.earlier);
+            if pending.bytes < MAX_INBOUND_TEXT_BYTES
+                && pending.message.earlier.len() < crate::session::MAILBOX_CAPACITY - 1
+            {
+                let line = Overheard(&mut previous).words().render();
+                let end = line
+                    .floor_char_boundary((MAX_INBOUND_TEXT_BYTES - pending.bytes).min(line.len()));
+                pending.message.earlier.push(line[..end].to_owned());
+                pending.bytes += end;
             }
-            let previous = std::mem::replace(&mut pending.message, message);
             pending.message.tracking.absorb(previous.tracking);
             pending.latest = now;
             return true;
@@ -88,11 +95,7 @@ impl Debounce {
             key,
             Pending {
                 invitation,
-                speakers: vec![message.subject.name().clone()],
-                text: crate::transport::bound_inbound(&format!(
-                    "[follow speaker 1]\n{}",
-                    message.text
-                )),
+                bytes: 0,
                 message,
                 first: now,
                 latest: now,
@@ -132,7 +135,6 @@ impl Debounce {
         keys.into_iter()
             .filter_map(|key| self.pending.remove(&key))
             .map(|mut pending| {
-                pending.message.text = pending.text;
                 if let MessageId::Native(id) = pending.message.message_id {
                     pending.message.message_id = MessageId::Follow(id, pending.invitation);
                 }

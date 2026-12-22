@@ -975,7 +975,7 @@ fn leftover_notices_and_person_steers_become_separate_followups() {
         crate::collection::Dispositions::new(Vec::new()),
     ) {
         crate::session::Admit::Admitted(admission, _, _) => admission,
-        crate::session::Admit::Steered(_)
+        crate::session::Admit::Steered
         | crate::session::Admit::Queued
         | crate::session::Admit::Full(..)
         | crate::session::Admit::Saturated(..) => panic!("original admitted"),
@@ -987,7 +987,7 @@ fn leftover_notices_and_person_steers_become_separate_followups() {
             notice,
             crate::collection::Dispositions::new(Vec::new())
         ),
-        crate::session::Admit::Steered(_)
+        crate::session::Admit::Steered
     ));
     assert!(matches!(
         gate.admit(
@@ -995,7 +995,7 @@ fn leftover_notices_and_person_steers_become_separate_followups() {
             message("person's steer"),
             crate::collection::Dispositions::new(Vec::new())
         ),
-        crate::session::Admit::Steered(_)
+        crate::session::Admit::Steered
     ));
     let (admission, first) = admission.next_or_release().expect("the notice follows");
     assert!(matches!(first.message.message_id, MessageId::Job { .. }));
@@ -1019,7 +1019,7 @@ fn another_persons_notice_queues_behind_the_running_turn() {
         crate::collection::Dispositions::new(Vec::new()),
     ) {
         crate::session::Admit::Admitted(admission, _, _) => admission,
-        crate::session::Admit::Steered(_)
+        crate::session::Admit::Steered
         | crate::session::Admit::Queued
         | crate::session::Admit::Full(..)
         | crate::session::Admit::Saturated(..) => panic!("first person admitted"),

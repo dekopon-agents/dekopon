@@ -51,6 +51,7 @@ use thiserror::Error;
 use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
+pub mod arrival;
 pub mod attachment;
 pub mod grant;
 pub mod improvement;

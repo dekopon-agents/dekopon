@@ -172,11 +172,11 @@ fn concurrent_group_steers_stops_and_late_files_stay_in_their_native_threads() {
     };
     assert!(matches!(
         admit(said("u1", "1700000000.000003", ROOT, "stop this")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     assert!(matches!(
         admit(said("u1", "1700000000.000004", other, "keep this")),
-        Admit::Steered(_)
+        Admit::Steered
     ));
     let late = upload("u1", other, other, "photo.png");
     gate.enrich(Box::new(late.clone())).unwrap();
@@ -226,7 +226,7 @@ fn pooling_active_threads_drains_the_room_in_admission_order_after_both_finish()
         assert!(matches!(admit(&threads, oldest.clone()), Admit::Queued));
         let mut steer = said("u1", "1700000000.000004", other, "unread correction");
         steer.received_at = job.received_at;
-        assert!(matches!(admit(&threads, steer.clone()), Admit::Steered(_)));
+        assert!(matches!(admit(&threads, steer.clone()), Admit::Steered));
         assert!(matches!(admit(&threads, job.clone()), Admit::Queued));
         let (first, last) = if oldest_finishes_first {
             (a, b)
@@ -391,7 +391,13 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
                         .gate
                         .enrich(Box::new(preview.clone()))
                         .unwrap();
-                    router_response(json!({"content":"draft"}), "stop")
+                    if steps == 3 {
+                        router_step(
+                            json!({"tool_calls": [router_call("call-1", "bash", "printf done")]}),
+                        )
+                    } else {
+                        router_response(json!({"content":"draft"}), "stop")
+                    }
                 }
                 _ => router_answer(),
             }
@@ -1132,7 +1138,7 @@ fn owner_grant() -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forwarded_text() {
+async fn an_addressed_group_keeps_a_job_notice_before_authored_steers_without_forwarded_text() {
     for steering in [
         crate::config::Steering::Abort,
         crate::config::Steering::Boundary,
@@ -1160,18 +1166,12 @@ async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forw
             answer("Corrected."),
             answer("Separate."),
         ]);
-        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-        let (mut route, first) = followed_room(&mut runner, "Run the lookup.");
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut route = room_route();
         route.steering = steering;
-        let MessageId::Follow(root, invitation) = &first.message_id else {
-            panic!("followed root")
-        };
-        let follow = |id: &str, thread: &str, text| {
-            let mut msg = room_message("u1", id, thread, text);
-            msg.message_id = MessageId::Follow(id.into(), *invitation);
-            msg.addressed = Some(false);
-            msg
-        };
+        let root = ROOT;
+        let first = said("u1", root, root, "Run the lookup.");
+        let follow = |id: &str, thread: &str, text| room_message("u1", id, thread, text);
         let driver = Arc::new(RoomDriver::default());
         let run = |message| {
             run_session(
@@ -1215,9 +1215,10 @@ async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forw
         assert_eq!(models.requests(), 3);
         let prompt = models.prompt(1);
         assert!(!joined(&prompt).contains(&sibling.text));
-        let preview = &prompt.last().unwrap().1;
-        assert!(preview.contains("Slack added a link preview to Slack post 1700000000.000002"));
-        assert!(preview.contains("PRIVATE-TITLE"));
+        assert!(prompt.iter().any(|(_, text)| {
+            text.contains("link preview to Slack post 1700000000.000002")
+                && text.contains("PRIVATE-TITLE")
+        }));
         let fresh = prompt
             .iter()
             .filter(|(role, text)| role == "user" && text.contains("sent while you were working"))
@@ -5737,3 +5738,58 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 
 #[path = "slack_room_journal/reasoning.rs"]
 mod reasoning;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("One."), answer("Two.")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let driver = Arc::new(RoomDriver::default());
+    let route = room_route();
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let first = said("u1", ROOT, ROOT, "First request.");
+    let active = tokio::spawn(run(first.clone()));
+    models.wait_until_entered().await;
+    run(said("u2", "1700000000.000002", ROOT, "Second request.")).await;
+    run(said("u2", "1700000000.000003", ROOT, "Second detail.")).await;
+    models.release();
+    active.await.unwrap();
+    assert_eq!(capability_listings(&mut observed), 2);
+    assert_eq!(models.requests(), 2);
+    assert!(!joined(&models.prompt(0)).contains("Second"));
+    let prompts = models.prompt(1);
+    let posts = prompts
+        .iter()
+        .filter(|(role, text)| role == "user" && text.contains("Second "))
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 2, "{prompts:?}");
+    assert!(posts[0].contains("Second request.") && posts[1].contains("Second detail."));
+    assert!(
+        posts
+            .iter()
+            .all(|text| text.contains("authenticated participant: bob"))
+    );
+    let rows = room_rows(journal.path(), &route, &first);
+    assert_eq!(rows.len(), 2);
+    let kept = rows[1].1.to_string();
+    for text in ["Second request.", "Second detail."] {
+        assert_eq!(kept.matches(text).count(), 1, "{kept}");
+    }
+}

@@ -173,15 +173,23 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
         let expected = group_turn(user, ts);
         assert_eq!(queued.message.subject, expected.subject);
         assert_eq!(queued.message.message_id, expected.message_id);
+        assert_eq!(queued.message.text, expected.text);
+        assert_eq!(queued.message.assets, expected.assets);
         if ts == "3" {
-            assert_eq!(queued.message.text, "3\nlate attachment");
-            assert_eq!(
-                queued.message.assets,
-                [expected.assets[0].clone(), pending("late", "image/png", 16)]
+            let key = (
+                expected.transport.clone(),
+                crate::transport::slack::group_scope(
+                    expected.conversation.container.as_deref().unwrap(),
+                    &expected.conversation.id,
+                ),
             );
-        } else {
-            assert_eq!(queued.message.text, expected.text);
-            assert_eq!(queued.message.assets, expected.assets);
+            let parts = gate.take_steers(&key);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].message().text, "late attachment");
+            assert_eq!(
+                parts[0].message().assets,
+                [pending("late", "image/png", 16)]
+            );
         }
         assert_eq!(queued.message.reply, expected.reply);
         assert_eq!(queued.message.conversation, expected.conversation);
@@ -237,10 +245,8 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         .try_into()
         .unwrap();
     assert_eq!(fired.subject, later.subject);
-    assert_eq!(
-        fired.text,
-        "[follow speaker 1]\nfirst\n\n[follow speaker 2]\nnewest"
-    );
+    assert_eq!(fired.earlier, ["[message from 123456789012345678]\nfirst"]);
+    assert_eq!(fired.text, "newest");
     assert!(pending.offer("key".into(), 0, later.clone(), first));
     for second in [29, 58, 87, 116] {
         assert!(pending.offer(
