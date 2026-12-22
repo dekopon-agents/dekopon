@@ -84,14 +84,14 @@ mod builtins;
 mod interp;
 mod job;
 pub use job::{
-    JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait, START_JOB_CAPABILITY,
+    JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobSeed, JobWait, START_JOB_CAPABILITY,
 };
 mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
 pub mod limits;
 mod window;
-pub use limits::{Kept, WholeOutput};
+pub use limits::{JobProgress, Kept, WholeOutput};
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;

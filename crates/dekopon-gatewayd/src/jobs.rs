@@ -15,7 +15,10 @@ use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
-use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait};
+use dekopon_shell::{
+    Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult, JobSeed,
+    JobWait,
+};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
@@ -58,7 +61,7 @@ enum Stop {
 }
 
 enum RowState {
-    Running,
+    Running(JobProgress),
     Finished {
         result: Arc<JobResult>,
         scope: Option<Arc<AssetAccess>>,
@@ -93,7 +96,7 @@ impl Row {
 
     fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
         match self.state {
-            RowState::Running => {
+            RowState::Running(_) => {
                 self.stopped_by_owner |= by_owner;
                 self.stop.get_or_insert(stop);
                 if let Some(handle) = &self.cancel {
@@ -109,7 +112,7 @@ impl Row {
         JobSummary {
             id: self.id,
             state: match &self.state {
-                RowState::Running => JobState::Running {
+                RowState::Running(_) => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
                 },
                 RowState::Finished { result, ended, .. } => JobState::Finished {
@@ -222,7 +225,7 @@ impl Jobs {
             (owner, turn_received_at),
             anchor,
             starter,
-            text,
+            (text, JobProgress::default()),
             threads,
             None,
         )
@@ -237,7 +240,7 @@ impl Jobs {
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         starter: Option<TraceParent>,
-        text: Arc<str>,
+        (text, progress): (Arc<str>, JobProgress),
         threads: &dekopon_process::ShellThreads,
         invitation: Option<&crate::follow::RunningInvitation>,
     ) -> Result<Admitted, JobRefusal> {
@@ -261,7 +264,7 @@ impl Jobs {
                     .rows
                     .iter()
                     .position(|row| match row.state {
-                        RowState::Running => false,
+                        RowState::Running(_) => false,
                         RowState::Finished { .. } => row.waiters == 0,
                     })
                     .ok_or(full)?,
@@ -284,7 +287,7 @@ impl Jobs {
             owner,
             conversation: anchor.conversation().clone(),
             text,
-            state: RowState::Running,
+            state: RowState::Running(progress),
             started: Instant::now(),
             turn_received_at,
             invitation: invitation.cloned(),
@@ -443,11 +446,17 @@ impl Jobs {
         owner: &JobOwner,
         id: JobId,
         reader: Option<&SessionAssets>,
-    ) -> Result<Arc<JobResult>, JobRefusal> {
-        let (mut result, scope) = match &self.table.lock().owned(owner, id)?.state {
-            RowState::Running => return Err(JobRefusal::Running),
+    ) -> Result<JobRead, JobRefusal> {
+        let mut table = self.table.lock();
+        let (mut result, scope) = match &table.owned(owner, id)?.state {
+            RowState::Running(progress) => {
+                let progress = progress.clone();
+                drop(table);
+                return Ok(JobRead::Running(Box::new(progress.snapshot())));
+            }
             RowState::Finished { result, scope, .. } => (Arc::clone(result), scope.clone()),
         };
+        drop(table);
         if let Some(scope) = scope {
             let answer = Arc::make_mut(&mut result);
             answer.assets.retain_mut(|number| {
@@ -468,7 +477,7 @@ impl Jobs {
                 }
             });
         }
-        Ok(result)
+        Ok(JobRead::Finished(result))
     }
 
     pub(crate) fn wait(
@@ -508,7 +517,7 @@ impl Jobs {
                             row.waited = true;
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
-                        RowState::Running => pending = true,
+                        RowState::Running(_) => pending = true,
                     },
                     Err(refusal) => *answer = Some(Err(refusal)),
                 }
@@ -584,7 +593,7 @@ impl Jobs {
         let row = table.owned(owner, id)?;
         match row.state {
             RowState::Finished { .. } => Err(JobRefusal::Finished),
-            RowState::Running => {
+            RowState::Running(_) => {
                 row.stop.get_or_insert(Stop::Killed);
                 if let Some(handle) = &row.cancel {
                     handle.cancel();
@@ -1113,7 +1122,7 @@ impl JobControl for JobContext {
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             current_trace_parent(),
-            Arc::clone(seed.text()),
+            (Arc::clone(seed.text()), seed.progress()),
             seed.tree().shell_threads(),
             self.invitation.as_ref(),
         )?;
@@ -1176,7 +1185,7 @@ impl JobControl for JobContext {
         self.jobs.wait(&self.owner, ids, keep_waiting)
     }
 
-    fn result(&self, id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
         self.jobs.result(&self.owner, id, self.assets.as_deref())
     }
 

@@ -129,7 +129,7 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
             ),
             anchor.clone(),
             None,
-            Arc::from("follow child"),
+            (Arc::from("follow child"), Default::default()),
             &threads,
             Some(&scope),
         )
@@ -156,7 +156,7 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
             ),
             anchor,
             None,
-            Arc::from("late child"),
+            (Arc::from("late child"), Default::default()),
             &threads,
             Some(&scope),
         ),

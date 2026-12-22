@@ -17,7 +17,7 @@ use super::*;
 use crate::jobs::{JobContext, JobOwner, Jobs};
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::{ExitCode, JobId, JobOutcome, JobState, JobSummary};
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, JobWait};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, JobRead, JobWait};
 
 // One fake broker conversation for a job or watch tick. The child Invoke is kept
 // unanswered so only the shared tree deadline can end it.
@@ -670,7 +670,9 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
     let outcomes = rows.iter().map(|row| finished(row).0).collect::<Vec<_>>();
     assert_eq!(outcomes, [JobOutcome::Killed, JobOutcome::Cancelled]);
     for row in rows {
-        let result = runner.jobs.result(&owner, row.id, None).unwrap();
+        let JobRead::Finished(result) = runner.jobs.result(&owner, row.id, None).unwrap() else {
+            panic!("expected a stopped job");
+        };
         assert_eq!((result.outcome, result.exit), finished(&row));
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1389,23 +1391,29 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
     let run = admitted(&jobs, "a", "work").unwrap();
     let id = JobId::new(1);
-    assert_eq!(
-        jobs.result(&owned_by("a"), id, None).unwrap_err(),
-        JobRefusal::Running
-    );
+    let JobRead::Running(output) = jobs.result(&owned_by("a"), id, None).unwrap() else {
+        panic!("expected a running job");
+    };
+    assert_eq!(output.fit(|_| true).unwrap(), (String::new(), false));
+    let mut elsewhere = from("a", "work");
+    elsewhere.conversation.id = "elsewhere".to_owned();
+    let check_owner = || {
+        for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
+            assert_eq!(
+                jobs.result(&owner, id, None).unwrap_err(),
+                JobRefusal::NotYours
+            );
+        }
+    };
+    check_owner();
     drop(run);
-    let abandoned = jobs.result(&owned_by("a"), id, None).unwrap();
+    let JobRead::Finished(abandoned) = jobs.result(&owned_by("a"), id, None).unwrap() else {
+        panic!("expected an abandoned job");
+    };
     assert_eq!(abandoned.outcome, JobOutcome::Failed);
     assert_eq!(abandoned.exit, ExitCode::FAILURE);
     assert!(!abandoned.output.fit(|_| true).unwrap().0.is_empty());
-    let mut elsewhere = from("a", "work");
-    elsewhere.conversation.id = "elsewhere".to_owned();
-    for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
-        assert_eq!(
-            jobs.result(&owner, id, None).unwrap_err(),
-            JobRefusal::NotYours
-        );
-    }
+    check_owner();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1616,6 +1624,103 @@ impl CapabilityInvoker for ProbeInvoker {
         _tree: &dekopon_process::TreeContext,
     ) -> CapabilityCallResult {
         CapabilityCallResult::Succeeded
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
+    for (script, bytes, lines, cut) in [
+        ("{ echo first; probe gate; echo second; } &", 6, 1, false),
+        (
+            r#"{ awk 'BEGIN { for (i=0; i<40; i++) printf "%01023d\n", i }'; probe gate; } &"#,
+            40960,
+            40,
+            true,
+        ),
+    ] {
+        let directory = temporary();
+        let gate = Arc::new(HeldRun::default());
+        let (broker, _observed) = scripted_broker(
+            directory.path(),
+            vec![
+                plain_response(probe_listing()),
+                plain_response(ResponseEnvelope::command_run(
+                    dekopon_broker_protocol::CommandRunOutcome::Rendered {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        status: 0,
+                    },
+                )),
+            ],
+            FIXTURE_JOB_ACTIONS,
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
+        let mut notices = jobs.take_notices();
+        let inbound = message("run");
+        let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config())).unwrap();
+        let limits = dekopon_process::Limits::default();
+        let invoker = ProbeInvoker(JobContext::for_turn(
+            Arc::clone(&jobs),
+            &inbound,
+            anchor,
+            broker,
+            limits,
+        ));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        let started = shell
+            .clone()
+            .with_tool_output(Default::default())
+            .run(script, &invoker);
+        assert_eq!(started.output, "[1]");
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .unwrap();
+        let read = || {
+            let result = shell.run("jobs --result 1", &invoker);
+            assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+            serde_json::from_str::<serde_json::Value>(&result.output).unwrap()
+        };
+        let live = read();
+        assert_eq!(read(), live);
+        assert_eq!(live["outcome"], "running");
+        assert_eq!(live.get("exit"), Some(&serde_json::Value::Null));
+        assert_eq!(live["bytes"], bytes);
+        assert_eq!(live["lines"], lines);
+        assert_eq!(live["truncated"], cut);
+        assert_eq!(live["assets"], json!([]));
+        assert_eq!(live["kept"], json!({"nowhere": "job still running"}));
+        gate.release.notify_one();
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = read();
+        assert_eq!(done["outcome"], "succeeded");
+        assert_eq!(done["exit"], 0);
+        if cut {
+            let window = |value: &serde_json::Value| {
+                value["output"]
+                    .as_str()
+                    .unwrap()
+                    .split_once("\n[incomplete:")
+                    .unwrap()
+                    .0
+                    .to_owned()
+            };
+            assert!(window(&live).contains("tokens truncated"));
+            assert!(window(&live).ends_with("39"));
+            assert_eq!(window(&live), window(&done));
+        } else {
+            assert_eq!(live["output"], "first");
+            assert!(notice.text.ends_with("first\nsecond"), "{}", notice.text);
+            assert_eq!(
+                shell.run("wait 1; wait 1", &invoker).output,
+                "first\nsecond"
+            );
+            assert_eq!(done["output"], "first\nsecond");
+        }
     }
 }
 
@@ -2199,10 +2304,13 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |first| {
         for id in [first, first + 1] {
-            let result = runner
+            let JobRead::Finished(result) = runner
                 .jobs
                 .result(&owner, JobId::new(id), None)
-                .expect(&receipt);
+                .expect(&receipt)
+            else {
+                panic!("expected a finished watch job");
+            };
             let output = &result.output;
             if id == first {
                 assert!(output.receipt.bytes > 40964 && output.receipt.lines > 41);

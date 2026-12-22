@@ -16,7 +16,7 @@ pub(crate) mod xargs;
 
 #[derive(Debug)]
 pub(crate) struct CommandResult {
-    pub job: Option<std::sync::Arc<crate::JobResult>>,
+    pub job: Option<crate::JobRead>,
     pub value: Value,
     pub status: ExitCode,
     pub suppress_newline: bool,
@@ -134,6 +134,9 @@ builtins! {
   -p          numbers only
   --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
+While a job is running, --result shows output so far with outcome running and exit null.
+Example: `sleep 5 & jobs --result \"$!\"; wait`
+Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
