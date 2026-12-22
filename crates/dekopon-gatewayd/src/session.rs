@@ -3407,11 +3407,7 @@ async fn session_turn(
     .and_then(|(reader, grant)| {
         (leg.is_granted(grant) && leg.has_command_word("chat")).then_some(reader)
     });
-    let text_reader = if leg.is_granted("asset.cat") {
-        asset::TextReader::AssetCat
-    } else {
-        asset::TextReader::Absent
-    };
+    let text_reader = leg.text_reader();
     let recorded = bound_inbound(&format!(
         "{}{}",
         message.text,
