@@ -319,13 +319,16 @@ impl Step {
     }
 }
 
+fn body_offset(head: &Head, rel_offset: u64) -> Result<u64, JournalError> {
+    head.body_at
+        .checked_add(rel_offset)
+        .ok_or(JournalError::Corrupt)
+}
+
 fn slice(file: &Arc<File>, head: &Head, rel_offset: u64, len: u64) -> Result<Text, JournalError> {
     Ok(Text::File {
         file: Arc::clone(file),
-        offset: head
-            .body_at
-            .checked_add(rel_offset)
-            .ok_or(JournalError::Corrupt)?,
+        offset: body_offset(head, rel_offset)?,
         len,
     })
 }
@@ -392,10 +395,7 @@ fn instruction_text(
     span: &Span,
     cap: usize,
 ) -> Result<String, JournalError> {
-    let offset = head
-        .body_at
-        .checked_add(span.rel_offset)
-        .ok_or(JournalError::Corrupt)?;
+    let offset = body_offset(head, span.rel_offset)?;
     escaped_text(file, offset, span.len, cap)
 }
 
@@ -467,20 +467,21 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                     step.flush(&mut out, model);
                 }
             }
-            Field::Opaque { model: stored } => {
+            Field::Opaque {
+                model: stored,
+                prefix,
+            } => {
                 if step.started() {
                     step.flush(&mut out, model);
                 }
                 if stored == model {
                     bytes = bytes.saturating_add(first.len);
                     step.reasoning.push(ReplayReasoning {
+                        prefix: *prefix,
                         model: stored.clone(),
                         value: OpaqueSource::File {
                             file: Arc::clone(file),
-                            offset: head
-                                .body_at
-                                .checked_add(first.rel_offset)
-                                .ok_or(JournalError::Corrupt)?,
+                            offset: body_offset(head, first.rel_offset)?,
                             len: first.len,
                         },
                     });
@@ -497,10 +498,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                 let mut arguments = None;
                 let mut result = None;
                 for span in group {
-                    let offset = head
-                        .body_at
-                        .checked_add(span.rel_offset)
-                        .ok_or(JournalError::Corrupt)?;
+                    let offset = body_offset(head, span.rel_offset)?;
                     match &span.field {
                         Field::CallId => id = Some(whole(file, offset, span.len)?),
                         Field::RejectedTool => name = Some(whole(file, offset, span.len)?),
@@ -968,6 +966,7 @@ mod tests {
 
     fn reasoning(value: OpaqueSource) -> ReplayReasoning {
         ReplayReasoning {
+            prefix: None,
             model: ModelKey::new(Backend::OpenRouter, "alias"),
             value,
         }

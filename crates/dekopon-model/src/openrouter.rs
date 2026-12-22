@@ -1,22 +1,27 @@
 use dekopon_model_token_governor::ModelUsage;
+mod prefix;
 pub mod settings;
+use prefix::Prefix;
+pub use prefix::ReasoningPrefix;
 
 use crate::{
+    body::{Chunk, JsonBody, OpaqueSource},
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{FailurePhase, InferenceError, ProtocolFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
-    model::{AssistantTurn, ModelKey, ModelMessage, ModelToolCall},
+    model::{AssistantTurn, ModelKey, ModelMessage, OpaqueReasoning},
     openai::{
         CacheControl, ChunkError, FinishReason, OpenAiTool, WireMessage, WireToolCall,
         complete_turn, stream_failure,
     },
+    replay::ReplayMessage,
     sse::SseEvent,
     stream::{ModelText, TurnEvent},
 };
 use dekopon_core::Redacted;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use settings::{CacheStyle, Settings};
 use std::{
@@ -95,7 +100,7 @@ impl OpenRouterClient {
         &self,
         request: GenerateRequest<'_>,
     ) -> Result<Vec<u8>, InferenceError> {
-        let chunks = self.prepare_for(request, &self.model_key()).await?;
+        let (chunks, _) = self.prepare_for(request, &self.model_key()).await?;
         crate::body::collect(&chunks)
             .await
             .map_err(|error| TransportFailure::Body(error).into())
@@ -105,7 +110,7 @@ impl OpenRouterClient {
         &self,
         request: GenerateRequest<'a>,
         identity: &ModelKey,
-    ) -> Result<Vec<crate::body::Chunk>, InferenceError> {
+    ) -> Result<(Vec<Chunk>, Prefix), InferenceError> {
         let explicit = self
             .settings
             .cache
@@ -124,34 +129,63 @@ impl OpenRouterClient {
             .stable_system()
             .filter(|stable| (1..=leading).contains(stable))
             .unwrap_or(leading);
+        let tools = request
+            .tools
+            .iter()
+            .map(|function| OpenAiTool {
+                kind: "function",
+                function,
+            })
+            .collect::<Vec<_>>();
+        let mut prefix = Prefix::default();
+        serde_json::to_writer(&mut prefix, &tools).map_err(TransportFailure::Encoding)?;
         let mut messages = Vec::with_capacity(request.messages.len());
         for (index, message) in request.messages.iter().enumerate() {
             if let ModelMessage::Journal { message } = message {
+                let mut sent = Vec::new();
+                if let ReplayMessage::Assistant { reasoning, .. } = message {
+                    for item in reasoning.iter().filter(|item| &item.model == identity) {
+                        prefix
+                            .admit(item.prefix, || item.value.clone(), &mut sent)
+                            .await?;
+                    }
+                }
+                let mut plain = JsonBody::default();
+                message
+                    .chat(&mut plain, &[], None)
+                    .map_err(TransportFailure::Encoding)?;
+                prefix.message();
+                prefix.chunks(&plain.finish()).await?;
                 messages.push(RouterMessage::Journal {
                     message,
-                    model: identity.clone(),
+                    sent,
                     cache: None,
                 });
             } else if let ModelMessage::Assistant { turn } = message {
-                if let Some(native) = turn
-                    .openrouter_replay()
-                    .filter(|_| turn.model_key().is_some_and(|key| key == identity))
+                let mut sent = Vec::new();
+                if let Some(native) = turn.openrouter_replay()
+                    && turn.model_key() == Some(identity)
                 {
-                    messages.push(RouterMessage::Native {
-                        role: "assistant",
-                        content: turn.content.as_deref(),
-                        tool_calls: &turn.tool_calls,
-                        reasoning_details: &native.reasoning,
-                    });
-                } else {
-                    messages.push(RouterMessage::PortableAssistant {
-                        role: "assistant",
-                        content: turn.content.as_deref(),
-                        tool_calls: &turn.tool_calls,
-                    });
+                    for item in &native.reasoning {
+                        prefix
+                            .admit(
+                                item.prefix(),
+                                || OpaqueSource::owned(item.bytes()),
+                                &mut sent,
+                            )
+                            .await?;
+                    }
                 }
+                let mut plain = JsonBody::default();
+                assistant(&mut plain, turn, &[]).map_err(TransportFailure::Encoding)?;
+                prefix.message();
+                prefix.chunks(&plain.finish()).await?;
+                messages.push(RouterMessage::Assistant { turn, sent });
             } else {
                 let mut wire = WireMessage::prepare(message).await?;
+                prefix.message();
+                wire.write_unmarked(&mut prefix)
+                    .map_err(TransportFailure::Encoding)?;
                 if let Some(cache) = explicit
                     && index + 1 == anchor
                 {
@@ -166,14 +200,6 @@ impl OpenRouterClient {
                 mark_newest_text(request.messages, &mut messages, leading..stable, cache.ttl);
             }
         }
-        let tools = request
-            .tools
-            .iter()
-            .map(|function| OpenAiTool {
-                kind: "function",
-                function,
-            })
-            .collect::<Vec<_>>();
         let body = RouterRequest {
             model: &self.model,
             messages,
@@ -185,7 +211,7 @@ impl OpenRouterClient {
         };
         tracing::Span::current().record("tool_choice", body.tool_choice);
         let body = body.chunks().map_err(TransportFailure::Encoding)?;
-        Ok(body)
+        Ok((body, prefix))
     }
 
     fn record_settings(&self, secrets: DiagnosticSecrets<'_>) {
@@ -244,11 +270,12 @@ impl OpenRouterClient {
     ) -> Result<AssistantTurn, InferenceError> {
         let secrets = DiagnosticSecrets::new(Some(&self.token));
         self.record_settings(secrets);
-        let body = control
+        let (body, prefix) = control
             .run(self.prepare_for(GenerateRequest { ..request }, identity))
             .await
             .and_then(|result| result)
             .inspect_err(|_| record_phase(FailurePhase::BeforeSend))?;
+        let admitted = body.iter().any(|chunk| matches!(chunk, Chunk::Opaque(_)));
         let response = self
             .http
             .send(
@@ -269,11 +296,10 @@ impl OpenRouterClient {
             .await?;
         response.require_sse(secrets)?;
         let mut state = RouterStream::new();
-        let admitted = request
-            .messages
-            .iter()
-            .any(|message| message.admits_opaque(identity));
-        let mut verified = false;
+        if !admitted && observe(StreamEvent::ModelVerified).is_break() {
+            return Err(InferenceError::Cancelled);
+        }
+        let mut verified = !admitted;
         let result = response
             .sse(control, progress, &mut |event, progress| match event {
                 SseEvent::Done => {
@@ -286,7 +312,7 @@ impl OpenRouterClient {
                     let first_model = !verified && chunk.model.is_some();
                     if first_model {
                         let reported = chunk.model.as_deref().map(|model| secrets.sanitize(model));
-                        if admitted && identity.clone().with_reported(reported) != *identity {
+                        if identity.clone().with_reported(reported) != *identity {
                             return Err(ProtocolFailure::ContinuationMismatch.into());
                         }
                         verified = true;
@@ -310,7 +336,7 @@ impl OpenRouterClient {
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
 
         let turn = state
-            .finish(identity, secrets)
+            .finish(identity, secrets, prefix)
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
         if let Some(key) = turn.model_key() {
             *self.identity.write() = key.clone();
@@ -390,32 +416,11 @@ impl RouterRequest<'_> {
             match message {
                 RouterMessage::Journal {
                     message,
-                    model,
+                    sent,
                     cache,
-                } => message.chat(&mut body, Some(model), cache.as_ref())?,
-                RouterMessage::Ordinary(_) | RouterMessage::PortableAssistant { .. } => {
-                    body.value(message)?
-                }
-                RouterMessage::Native {
-                    role,
-                    content,
-                    tool_calls,
-                    reasoning_details,
-                } => {
-                    body.raw(b"{\"role\":");
-                    body.value(role)?;
-                    body.raw(b",\"content\":");
-                    body.value(content)?;
-                    if !tool_calls.is_empty() {
-                        body.raw(b",\"tool_calls\":");
-                        body.value(tool_calls)?;
-                    }
-                    if !reasoning_details.is_empty() {
-                        body.raw(b",\"reasoning_details\":");
-                        body.opaque(reasoning_details)?;
-                    }
-                    body.raw(b"}");
-                }
+                } => message.chat(&mut body, sent, cache.as_ref())?,
+                RouterMessage::Ordinary(wire) => body.value(wire)?,
+                RouterMessage::Assistant { turn, sent } => assistant(&mut body, turn, sent)?,
             }
         }
         body.raw(b"]");
@@ -446,48 +451,43 @@ impl RouterRequest<'_> {
     }
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
 enum RouterMessage<'a> {
     Ordinary(WireMessage<'a>),
-    #[serde(skip)]
     Journal {
-        message: &'a crate::replay::ReplayMessage,
-        model: ModelKey,
+        message: &'a ReplayMessage,
+        sent: Vec<OpaqueSource>,
         cache: Option<CacheControl>,
     },
-    PortableAssistant {
-        role: &'static str,
-        content: Option<&'a str>,
-        #[serde(skip_serializing_if = "<[ModelToolCall]>::is_empty")]
-        tool_calls: &'a [ModelToolCall],
+    Assistant {
+        turn: &'a AssistantTurn,
+        sent: Vec<OpaqueSource>,
     },
-    Native {
-        role: &'static str,
-        content: Option<&'a str>,
-        #[serde(skip_serializing_if = "<[ModelToolCall]>::is_empty")]
-        tool_calls: &'a [ModelToolCall],
-        #[serde(skip_serializing_if = "<[Value]>::is_empty")]
-        reasoning_details: &'a [Value],
-    },
+}
+
+fn assistant(
+    body: &mut JsonBody,
+    turn: &AssistantTurn,
+    sent: &[OpaqueSource],
+) -> Result<(), serde_json::Error> {
+    body.raw(br#"{"role":"assistant","content":"#);
+    body.value(&turn.content)?;
+    if !turn.tool_calls.is_empty() {
+        body.raw(br#","tool_calls":"#);
+        body.value(&turn.tool_calls)?;
+    }
+    body.reasoning_details(sent);
+    body.raw(b"}");
+    Ok(())
 }
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Replay {
-    reasoning: Vec<Value>,
+    pub(crate) reasoning: Vec<OpaqueReasoning>,
 }
 
 impl Replay {
     pub(crate) fn has_reasoning(&self) -> bool {
         !self.reasoning.is_empty()
-    }
-    pub(crate) fn opaque_reasoning(
-        &self,
-    ) -> Result<Vec<crate::model::OpaqueReasoning>, serde_json::Error> {
-        self.reasoning
-            .iter()
-            .map(crate::model::OpaqueReasoning::from_value)
-            .collect()
     }
 }
 
@@ -561,7 +561,7 @@ struct Delta {
 struct RouterStream {
     content: String,
     calls: Vec<Value>,
-    replay: Replay,
+    reasoning: Vec<Value>,
     response_id: Option<String>,
     model: Option<String>,
     provider: Option<String>,
@@ -603,7 +603,7 @@ fn mark_newest_text(
                     return;
                 }
             }
-            RouterMessage::PortableAssistant { .. } | RouterMessage::Native { .. } => {}
+            RouterMessage::Assistant { .. } => {}
         }
     }
 }
@@ -617,9 +617,7 @@ impl RouterStream {
         Self {
             content: String::new(),
             calls: Vec::new(),
-            replay: Replay {
-                reasoning: Vec::new(),
-            },
+            reasoning: Vec::new(),
             response_id: None,
             model: None,
             provider: None,
@@ -697,7 +695,7 @@ impl RouterStream {
             }
             for item in details {
                 merge_reasoning(
-                    &mut self.replay.reasoning,
+                    &mut self.reasoning,
                     &mut self.reasoning_positions,
                     item,
                     secrets,
@@ -714,9 +712,10 @@ impl RouterStream {
         self,
         identity: &ModelKey,
         secrets: DiagnosticSecrets<'_>,
+        mut prefix: Prefix,
     ) -> Result<AssistantTurn, InferenceError> {
         let span = tracing::Span::current();
-        span.record("reasoning.items", self.replay.reasoning.len());
+        span.record("reasoning.items", self.reasoning.len());
         if !self.unrecognized.is_empty() {
             span.record(
                 "delta.unrecognized",
@@ -759,7 +758,13 @@ impl RouterStream {
                     .or_else(|| identity.reported())
                     .map(|model| secrets.sanitize(model)),
             ),
-            self.replay,
+            Replay {
+                reasoning: self
+                    .reasoning
+                    .iter()
+                    .map(|value| prefix.bind(value))
+                    .collect::<Result<_, _>>()?,
+            },
         ))
     }
 }

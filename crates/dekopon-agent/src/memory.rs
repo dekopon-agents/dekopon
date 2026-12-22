@@ -198,6 +198,15 @@ impl RecordBuilder {
         match turn.opaque_reasoning() {
             Ok(items) => {
                 for bytes in items {
+                    // OpenRouter does not say which thinking blocks followed text that capture cut.
+                    if bytes.prefix().is_some()
+                        && turn
+                            .content
+                            .as_ref()
+                            .is_some_and(|text| text.len() > self.cap)
+                    {
+                        continue;
+                    }
                     if bytes.bytes().len() <= 64 * 1024 {
                         self.original.push(Item::Reasoning(Reasoning::Opaque {
                             model: self.model.clone(),
