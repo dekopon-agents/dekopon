@@ -315,13 +315,146 @@ pub mod workspace {
     use wit as host;
 
     pub use wit::{
-        DirEntry, EntryKind, EntryStat, Failure, FileWrite, Listing, PoolUsage, QuotaLimit,
-        QuotaRefusal, StageFrom, StorageError,
+        DirEntry, EntryKind, EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
+        StageFrom, StorageError,
     };
+
+    #[derive(Clone, Copy)]
+    pub enum Expect<F = File> {
+        Any,
+        Absent,
+        Unchanged(F),
+    }
+
+    impl Expect {
+        #[must_use]
+        pub fn as_ref(&self) -> Expect<&File> {
+            match self {
+                Self::Any => Expect::Any,
+                Self::Absent => Expect::Absent,
+                Self::Unchanged(file) => Expect::Unchanged(file),
+            }
+        }
+    }
+
+    pub enum Op {
+        CreateDirectory(String),
+        Write {
+            path: String,
+            bytes: Vec<u8>,
+            expect: Expect,
+        },
+        Remove {
+            path: String,
+            unchanged: File,
+        },
+        RemoveAny(String),
+        PruneDirectory(String),
+    }
+
+    impl Op {
+        #[must_use]
+        pub fn remove(path: impl Into<String>, unchanged: File) -> Self {
+            Self::Remove {
+                path: path.into(),
+                unchanged,
+            }
+        }
+
+        #[must_use]
+        pub fn remove_any(path: impl Into<String>) -> Self {
+            Self::RemoveAny(path.into())
+        }
+
+        fn cost(&self) -> u64 {
+            match self {
+                Self::CreateDirectory(path)
+                | Self::PruneDirectory(path)
+                | Self::RemoveAny(path)
+                | Self::Remove { path, .. } => path.len() as u64,
+                Self::Write { path, bytes, .. } => {
+                    (path.len() as u64).saturating_add(bytes.len() as u64)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn queue_batched(ops: &[Op]) -> Result<(), StorageError> {
+        let limit = usage().max_call_bytes;
+        let mut start = 0;
+        let mut used = 0;
+        for (i, op) in ops.iter().enumerate() {
+            let cost = op.cost();
+            if cost > limit - used && i > start {
+                queue(&ops[start..i])?;
+                start = i;
+                used = 0;
+            }
+            if cost > limit {
+                if let Op::Write {
+                    path,
+                    bytes,
+                    expect,
+                } = op
+                    && path.len() as u64 <= limit
+                    && limit > 0
+                {
+                    let file = stage(path, StageFrom::Empty)?;
+                    let mut offset = 0;
+                    for chunk in bytes.chunks(usize::try_from(limit).unwrap_or(usize::MAX)) {
+                        file.write_at(offset, chunk)?;
+                        offset += chunk.len() as u64;
+                    }
+                    file.commit(expect.as_ref())?;
+                } else {
+                    queue(std::slice::from_ref(op))?;
+                }
+                start = i + 1;
+            } else {
+                used += cost;
+            }
+        }
+        if start < ops.len() {
+            queue(&ops[start..])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_directory(path: &str) -> Result<(), StorageError> {
+        let mut current = path.strip_suffix('/').unwrap_or(path);
+        let mut missing = vec![Op::CreateDirectory(path.to_owned())];
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if parent.is_empty() || stat(parent)?.is_some() {
+                break;
+            }
+            missing.push(Op::CreateDirectory(parent.to_owned()));
+            current = parent;
+        }
+        missing.reverse();
+        queue_batched(&missing)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl<'a> From<Expect<&'a File>> for wit::Expect<'a> {
+        fn from(value: Expect<&'a File>) -> Self {
+            match value {
+                Expect::Any => Self::Any,
+                Expect::Absent => Self::Absent,
+                Expect::Unchanged(file) => Self::Unchanged(&file.0),
+            }
+        }
+    }
 
     pub struct File(host::File);
 
     impl File {
+        #[cfg(not(target_arch = "wasm32"))]
+        #[doc(hidden)]
+        #[must_use]
+        pub fn native_handle(&self) -> u32 {
+            self.0.handle()
+        }
+
         pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
             self.0.read_at(offset, max_bytes)
         }
@@ -345,8 +478,15 @@ pub mod workspace {
         pub fn publish(self) -> Result<(), StorageError> {
             self.0.publish()
         }
-        pub fn commit(self) -> Result<(), StorageError> {
-            self.0.commit()
+        pub fn commit(&self, expect: Expect<&File>) -> Result<(), StorageError> {
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.0.commit(&expect.into())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.0.commit(expect)
+            }
         }
         pub fn discard(self) {
             self.0.discard();
@@ -359,8 +499,38 @@ pub mod workspace {
     pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
         host::stage(path, start).map(StagedFile)
     }
-    pub(crate) fn commit_files(files: &[FileWrite]) -> Result<(), StorageError> {
-        host::commit_files(files)
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn queue(ops: &[Op]) -> Result<(), StorageError> {
+        let ops = ops
+            .iter()
+            .map(|op| match op {
+                Op::CreateDirectory(path) => wit::Op::CreateDirectory(path.to_owned()),
+                Op::PruneDirectory(path) => wit::Op::PruneDirectory(path.to_owned()),
+                Op::Write {
+                    path,
+                    bytes,
+                    expect,
+                } => wit::Op::Write(wit::QueuedWrite {
+                    path: path.to_owned(),
+                    bytes: bytes.to_vec(),
+                    expect: expect.as_ref().into(),
+                }),
+                Op::Remove { path, unchanged } => wit::Op::Remove(wit::QueuedRemove {
+                    path: path.to_owned(),
+                    unchanged: Some(&unchanged.0),
+                }),
+                Op::RemoveAny(path) => wit::Op::Remove(wit::QueuedRemove {
+                    path: path.clone(),
+                    unchanged: None,
+                }),
+            })
+            .collect::<Vec<_>>();
+        wit::queue(&ops)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queue(ops: &[Op]) -> Result<(), StorageError> {
+        host::queue(ops)
     }
     pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
         host::stat(path)

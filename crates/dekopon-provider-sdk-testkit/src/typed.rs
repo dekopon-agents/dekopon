@@ -908,8 +908,20 @@ struct WorkspaceRoot {
 
 impl Workspace {
     pub fn new() -> Result<Self, HarnessError> {
+        Self::open(TestWorkspace::open)
+    }
+
+    pub fn with_call_limit(bytes: u64) -> Result<Self, HarnessError> {
+        Self::open(|root| TestWorkspace::with_call_limit(root, bytes))
+    }
+
+    fn open(
+        open: impl FnOnce(
+            &std::path::Path,
+        ) -> Result<TestWorkspace, dekopon_broker_host::BrokerHostError>,
+    ) -> Result<Self, HarnessError> {
         let directory = tempfile::tempdir()?;
-        let pool = TestWorkspace::open(&directory.path().canonicalize()?.join("storage"))?;
+        let pool = open(&directory.path().canonicalize()?.join("storage"))?;
         Ok(Self(Arc::new(WorkspaceRoot {
             pool,
             _directory: directory,
@@ -1074,17 +1086,26 @@ impl<P: Provider> Native<P> {
             }),
             stdout: Box::new(stdout.clone()),
         };
-        let NativeExit { status, stderr } = provider::with_port(port, || {
+        let NativeExit {
+            mut status,
+            mut stderr,
+        } = provider::with_port(port, || {
             provider::invoke_native::<P>(capability, input, stdio)
         });
         if !scripts.lock().is_empty() {
             panic!("{}", HarnessError::Fixture("expected child not run"));
         }
         let session = finished.lock().take();
-        let workspace_calls = session.map(|session| {
-            session
-                .finish(status == 0)
-                .unwrap_or_else(|error| panic!("{}", HarnessError::Host(error)))
+        let workspace_calls = session.and_then(|session| match session.finish(status == 0) {
+            Ok(calls) => Some(calls),
+            Err(error) => {
+                let Some(detail) = error.workspace_failure_detail() else {
+                    panic!("{}", HarnessError::Host(error));
+                };
+                status = 1;
+                stderr = detail.to_string();
+                None
+            }
         });
         NativeOutput {
             status,

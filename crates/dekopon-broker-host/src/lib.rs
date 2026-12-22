@@ -97,7 +97,8 @@ pub(crate) mod bindings {
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
-            "dekopon:storage/durable-files.file": crate::storage::FileResource,
+            "dekopon:storage/durable-files@0.1.3.file": crate::storage::FileResource,
+            "dekopon:storage/durable-files@0.2.0.file": crate::storage::FileResource,
             "dekopon:storage/workspace.file": crate::storage::WorkspaceFileResource,
             "dekopon:storage/workspace.staged-file": crate::storage::StagedFileResource,
             "dekopon:asset/asset.handle": crate::asset::HandleResource,
