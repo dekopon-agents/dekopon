@@ -2760,6 +2760,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn flush_buffer_diagnostics(&mut self, name: &str) -> Result<(), LimitExceeded> {
+        for index in 0..self.stderr_capture.len() {
+            let capture = &mut self.stderr_capture[index];
+            if let Destination::Buffer(target, _) = &capture.destination
+                && target == name
+            {
+                let next =
+                    StderrCapture::new(&self.limits, &self.budget, capture.destination.clone());
+                let pending = std::mem::replace(capture, next).finish();
+                self.append_buffer(name, pending)?;
+            }
+        }
+        Ok(())
+    }
+
     fn append_buffer(&mut self, name: &str, bytes: CapturedBytes) -> Result<(), LimitExceeded> {
         if bytes.is_empty() {
             return Ok(());

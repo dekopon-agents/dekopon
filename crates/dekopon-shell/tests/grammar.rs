@@ -4888,13 +4888,39 @@ fn wait_writes_stdout_to_a_merged_log_before_the_next_command() {
             (
                 "echo before; echo a & wait; echo after",
                 "cat log",
-                "before\na\nafter\n[1]",
+                "before\n[1]\na\nafter",
+            ),
+            (
+                "echo one & wait 1 2>/dev/null; echo two & wait; echo end >&2",
+                "cat log",
+                "[1]\none\n[2]\ntwo\nend",
             ),
         ] {
             let script = format!("{{ {body}; }} {redirect}; {read}");
             let outcome = shell.run(&script, &WithJobs::default());
             assert_eq!(outcome.output, expected, "{script}");
         }
+    }
+}
+
+#[test]
+fn wait_keeps_an_unterminated_line_separate_from_the_job_number() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        let script = format!("{{ printf done & wait; }} {redirect}; grep '^done$' log");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "done", "{script}");
+    }
+}
+
+#[test]
+fn wait_preserves_requested_order_across_streams_in_a_merged_log() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        let script =
+            format!("{{ echo one & {{ echo two & }} >&2; wait 2 1; }} {redirect}; cat log");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "[1]\n[2]\ntwo\none", "{script}");
     }
 }
 
@@ -5181,6 +5207,30 @@ fn repeated_job_results_cannot_extend_the_script_budget() {
     let outcome = shell.run("jobs --result 1; jobs --result 1", &invoker);
     assert!(outcome.truncated);
     assert!(outcome.whole.is_some());
+}
+
+#[test]
+fn a_wait_after_oversized_result_metadata_keeps_the_spool_contiguous() {
+    use std::io::{Read as _, Seek as _};
+
+    let invoker = WithJobs::default();
+    invoker.jobs.inline("work".into());
+    let strategy = dekopon_core::tool_output::Strategy {
+        budget: [(dekopon_core::tool_output::Unit::Bytes, 64)].into(),
+        ..Default::default()
+    };
+    let shell = Interpreter::new(Limits::default(), shell_threads())
+        .with_tool_output(std::sync::Arc::new(strategy));
+    let metadata = shell.run("jobs --result 1", &invoker).output;
+    for suffix in ["", "more"] {
+        let script = format!("jobs --result 1; wait 1; printf '{suffix}'");
+        let whole = shell.run(&script, &invoker).whole.unwrap();
+        let (mut file, _) = whole.copy().expect("spooled result");
+        file.rewind().unwrap();
+        let mut copy = String::new();
+        file.read_to_string(&mut copy).unwrap();
+        assert_eq!(copy, format!("{metadata}\n{suffix}"));
+    }
 }
 
 #[test]

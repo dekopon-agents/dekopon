@@ -231,6 +231,9 @@ impl StageOut {
             return Ok(());
         }
         if !text.is_empty() {
+            if let Destination::Buffer(name, Stream::Stdout) = &self.destination {
+                evaluator.flush_buffer_diagnostics(name)?;
+            }
             let unterminated = !text.ends_with('\n');
             if !unterminated {
                 text.pop();

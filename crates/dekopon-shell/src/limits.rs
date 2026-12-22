@@ -284,6 +284,16 @@ impl Capture {
         if self.previews.is_empty() || self.bound.is_some() {
             return None;
         }
+        // Reserved result metadata can already exceed the budget, leaving no room for previews.
+        if let Some(bound) = self.total.bound(&self.strategy.budget) {
+            return Some(Self {
+                total: self.total,
+                bound: Some(bound),
+                head: Arc::clone(&self.head),
+                tail: self.tail.clone(),
+                ..Self::new(Arc::clone(&self.strategy))
+            });
+        }
         let mut total = self.total;
         let mut full = Some(total);
         let mut order = Vec::with_capacity(self.previews.len());
@@ -661,8 +671,14 @@ impl OutputBuffer {
     }
 
     pub fn finish(&mut self) {
-        if let Some(capture) = &mut self.whole {
-            capture.lock().expand_previews();
+        if let Some(whole) = &self.whole {
+            let mut capture = whole.lock();
+            capture.expand_previews();
+            if capture.bound.is_some()
+                && let Spill::Held = self.copy
+            {
+                self.copy.spill(capture, &[], &[]);
+            }
         }
         if !self.pending.is_empty() || self.pending_truncated {
             self.flush_pending();
