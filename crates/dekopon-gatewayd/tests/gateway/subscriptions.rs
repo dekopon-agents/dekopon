@@ -218,11 +218,7 @@ async fn a_matching_synchronize_fires_exactly_once_in_the_anchored_thread_as_the
     let address = settings.address;
     let fixture = boot_subscriptions(
         &chat,
-        vec![
-            meta("reason", "wake_reason", json!({})),
-            refresh_review(),
-            final_answer("Blocking findings changed."),
-        ],
+        vec![refresh_review(), final_answer("Blocking findings changed.")],
         settings,
     )
     .await;
@@ -246,9 +242,6 @@ async fn a_matching_synchronize_fires_exactly_once_in_the_anchored_thread_as_the
     assert_eq!(decisions[0].field("participant.handle"), None);
     assert_eq!(decisions[0].field("asker.allowed"), None);
     assert_eq!(decisions[0].field("conversation.thread"), Some(root.id()));
-    let reason: Value = serde_json::from_str(&fixture.tool_result("reason")).unwrap();
-    assert_eq!(reason["trigger"], "wake");
-    assert!(reason["scheduledBy"].is_null());
     assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
     let directory = fixture.shutdown().await;
     assert_eq!(stored(directory.path()).len(), 1);

@@ -16,6 +16,46 @@ fn read_skill(name: &str) -> AssistantTurn {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
+    for message_id in [
+        message("chat").message_id,
+        MessageId::Wake {
+            id: dekopon_agent::wake::WakeId(42),
+            notice: "scheduled".into(),
+            origin: crate::wake::WakeOrigin::Scheduled,
+        },
+        MessageId::Job {
+            receipt: None,
+            id: dekopon_process::JobId::new(9),
+            agent: "reviewer".parse().unwrap(),
+        },
+    ] {
+        let directory = temporary();
+        let (broker, _observed) = host_action_responses(
+            directory.path(),
+            listings(1, &["cli-probe.upper"]),
+            &[crate::wake::DELIVER_WAKE_CAPABILITY],
+        )
+        .await;
+        let models = ModelScript::new([answer("done")]);
+        run_session(
+            runner(broker, Arc::clone(&models), 1),
+            route(model_config()),
+            InboundMessage {
+                message_id,
+                ..message("hello")
+            },
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        assert_eq!(
+            models.tool_names(0),
+            ["bash", IMPROVEMENT_TOOL_NAME, "fetch_chat_asset"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rendered_command_word_reaches_the_model_through_the_broker_leg() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;

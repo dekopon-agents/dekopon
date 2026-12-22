@@ -1199,11 +1199,6 @@ pub(crate) mod tests {
         assert_eq!(entry.repository.full_name.as_str(), "owner/repo");
         assert_eq!(entry.thread().to_string(), "7");
         assert!(eligible(&entry));
-        assert!(
-            GithubBatch::new(entry)
-                .note()
-                .starts_with("[gateway: unverified")
-        );
         let mut ignored = pr();
         ignored["action"] = json!("edited");
         assert!(!eligible(
