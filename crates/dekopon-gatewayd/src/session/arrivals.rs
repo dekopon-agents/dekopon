@@ -1,5 +1,5 @@
 use super::*;
-use dekopon_agent::arrival::{Fact, Words};
+use dekopon_agent::arrival::{Fact, Speaker, Words};
 
 struct Post {
     who: RunsAs,
@@ -18,7 +18,7 @@ impl Arrival for Post {
 
     fn words(self) -> Words {
         Words::Said {
-            by: self.who.person,
+            by: Speaker::Person(self.who.person),
             text: self.text,
         }
     }
@@ -36,10 +36,51 @@ impl Arrival for Preview {
 
     fn words(self) -> Words {
         Words::Said {
-            by: self.who.person,
+            by: Speaker::PreviewOf(self.who.person),
             text: self.text,
         }
     }
+}
+
+pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Subject) -> Shown {
+    if let Some(id) = late.message_id.native_id() {
+        steers.previews.lock().stage(id);
+    }
+    let target = if steers.opening.as_deref() == late.message_id.native_id() {
+        format!("the opening post ({})", late.message_id)
+    } else {
+        format!("Slack post {}", late.message_id)
+    };
+    let seconds = late
+        .received_at
+        .saturating_duration_since(steers.received_at)
+        .as_secs();
+    let text = bound_inbound(&format!(
+        "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
+        Speaker::PreviewOf(by).render(&late.text)
+    ));
+    let registered = steers
+        .store
+        .assets_for_access(&steers.access, late.assets, Instant::now());
+    let prompt = PromptFrame {
+        inventory: Some(&steers.inventory),
+        participant: None,
+        delivery: None,
+        stop: None,
+    }
+    .inventory_prompt(
+        &text,
+        &registered,
+        steers.native_inputs,
+        steers.text_reader,
+        0,
+    );
+    steers.raw_texts.lock().push(TakenSteer::Person {
+        room_text: None,
+        text: late.text,
+        arrived: registered.arrived,
+    });
+    Shown::new(prompt)
 }
 
 struct JobFinished {
@@ -98,9 +139,9 @@ impl Arrival for Joined<'_> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub(super) enum Voice {
-    Post,
+    Said(Speaker),
     Result,
     Fact,
 }
@@ -110,15 +151,81 @@ pub(super) struct Plan {
     pub voice: Voice,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum JobOrigin {
+    Live {
+        cause: Cause,
+        participation: TurnParticipation,
+    },
+    Restored,
+}
+
+impl JobOrigin {
+    pub(crate) fn live(route: &BoundRoute, message: &InboundMessage) -> Self {
+        Self::Live {
+            cause: cause(route, message),
+            participation: TurnParticipation::of(message),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TurnParticipation {
+    Ordinary,
+    PosterOnly,
+    SlackRoom,
+}
+
+impl TurnParticipation {
+    pub(super) fn of(message: &InboundMessage) -> Self {
+        if let MessageId::Job {
+            origin: JobOrigin::Live { participation, .. },
+            ..
+        } = &message.message_id
+        {
+            *participation
+        } else if message.trigger_instructions.is_some() {
+            Self::PosterOnly
+        } else if message.is_slack_room() {
+            Self::SlackRoom
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
+    match &message.message_id {
+        MessageId::Github(batch) => Cause::Webhook(batch.lead().actor.id),
+        MessageId::Follow(_, invitation) => Cause::Following {
+            key: route.follow_key(&message.conversation),
+            invitation: *invitation,
+        },
+        MessageId::Job {
+            origin: JobOrigin::Live { cause, .. },
+            ..
+        } => cause.clone(),
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job {
+            origin: JobOrigin::Restored,
+            ..
+        } => Cause::Asked,
+    }
+}
+
 impl Plan {
     pub(super) fn of(input: impl Arrival, body: &mut String) -> Self {
         let lands = input.lands();
         let (voice, text) = match input.words() {
-            Words::Said { text, .. } => (Voice::Post, text),
-            Words::Returned(text) => (Voice::Result, text),
-            words @ Words::Fact(_) => (Voice::Fact, words.render()),
+            Words::Said { by, text } => (Voice::Said(by), Some(text)),
+            Words::Returned(text) => (Voice::Result, Some(text)),
+            words @ Words::Fact(_) => (Voice::Fact, words.at_arrival()),
         };
-        *body = text;
+        if let Some(text) = text {
+            *body = text;
+        }
         Self { lands, voice }
     }
 
@@ -133,16 +240,16 @@ impl Plan {
         let mut who = RunsAs {
             person,
             agent,
-            cause: Cause::Asked,
+            cause: cause(route, message),
         };
         match &message.message_id {
-            MessageId::Github(batch) => {
-                who.cause = Cause::Webhook(batch.lead().actor.id);
-                Self::of(Delivery { who }, &mut message.text)
-            }
-            MessageId::Job { agent, .. } => {
+            MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
+            MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
-                if receipts.deliveries.is_empty() && !message.slack_private_follow {
+                if let JobOrigin::Live { .. } = origin
+                    && receipts.deliveries.is_empty()
+                    && !message.slack_private_follow
+                {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
@@ -156,14 +263,8 @@ impl Plan {
             }
             MessageId::Native(_) | MessageId::Follow(..) => {
                 let mut steering = route.steering;
-                if let MessageId::Follow(_, invitation) = &message.message_id {
-                    who.cause = Cause::Following {
-                        key: route.follow_key(&message.conversation),
-                        invitation: *invitation,
-                    };
-                    if steering == Steering::Abort {
-                        steering = Steering::Boundary;
-                    }
+                if who.cause.invitation().is_some() && steering == Steering::Abort {
+                    steering = Steering::Boundary;
                 }
                 if !participants::chat_transport(message) {
                     steering = Steering::Queue;
@@ -202,7 +303,28 @@ impl Plan {
     }
 
     pub(super) fn post(&self) -> bool {
-        self.voice == Voice::Post && self.starts().is_some()
+        self.speaker().is_some() && self.starts().is_some()
+    }
+
+    pub(super) fn speaker(&self) -> Option<&Subject> {
+        match &self.voice {
+            Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
+            Voice::Result | Voice::Fact => None,
+        }
+    }
+
+    pub(super) fn take(self, mut message: InboundMessage) -> Queued {
+        match self.voice {
+            Voice::Said(Speaker::Person(ref by)) if self.post() && by == message.subject.name() => {
+                Queued::Request(message)
+            }
+            Voice::Said(Speaker::PreviewOf(by)) => Queued::Enrichment(message, by),
+            Voice::Said(by) => {
+                message.text = by.render(&message.text);
+                Queued::Speech(message)
+            }
+            Voice::Result | Voice::Fact => Queued::Notice(message),
+        }
     }
 }
 
@@ -292,6 +414,38 @@ mod tests {
     }
 
     #[test]
+    fn an_overheard_rider_keeps_its_speaker_without_becoming_a_preview() {
+        let gate = SessionGate::new(1);
+        let route = route(model_config());
+        let opening = message("go");
+        let key = admission_key(&opening);
+        let Admit::Admitted(active, ..) =
+            gate.admit(&route, opening, Dispositions::new(Vec::new()))
+        else {
+            panic!("opening")
+        };
+        let mut other = crate::tests::owned_slack_message("overheard", false);
+        {
+            let mut entries = gate.in_flight.lock();
+            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+                panic!("active")
+            };
+            mailbox
+                .ride(
+                    Box::new(message("envelope")),
+                    crate::follow::Overheard(&mut other),
+                    route,
+                    None,
+                )
+                .unwrap();
+        }
+        let shown = gate.take_steers(&key);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].message().text, "[message from u9xyz]\noverheard");
+        assert!(active.next_or_release().is_none());
+    }
+
+    #[test]
     fn a_personal_fact_needs_its_owner_and_only_a_result_or_message_costs_a_step() {
         let gate = SessionGate::new(1);
         let route = route(model_config());
@@ -326,6 +480,7 @@ mod tests {
         for id in [1, 2] {
             let mut receipt = message(&format!("output {id}"));
             receipt.message_id = MessageId::Job {
+                origin: crate::session::JobOrigin::live(&route, &receipt),
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
@@ -343,7 +498,11 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            ["output 1", "output 2", &Notice(None).words().render()]
+            [
+                "output 1",
+                "output 2",
+                &Notice(None).words().at_arrival().unwrap()
+            ]
         );
         assert!(gate.take_steers(&key).is_empty());
         ride(None).unwrap();

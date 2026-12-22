@@ -34,20 +34,35 @@ pub enum Lands {
     Rides,
 }
 
+#[derive(Eq, PartialEq)]
+pub enum Speaker {
+    Person(Subject),
+    PreviewOf(Subject),
+}
+
 pub enum Words {
-    Said { by: Subject, text: String },
+    Said { by: Speaker, text: String },
     Returned(String),
     Fact(Fact),
 }
 
-impl Words {
-    pub fn render(self) -> String {
+impl Speaker {
+    pub fn render(&self, text: &str) -> String {
         match self {
-            Self::Said { by, text } => format!("[message from {}]\n{text}", by.id()),
-            Self::Returned(text) => text,
-            Self::Fact(Fact::Joined(capabilities)) => joined(capabilities),
+            Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
+            Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
+        }
+    }
+}
+
+impl Words {
+    pub fn at_arrival(self) -> Option<String> {
+        match self {
+            Self::Said { by, text } => Some(by.render(&text)),
+            Self::Returned(text) => Some(text),
+            Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
             // GitHub facts are rendered after coalescing, inside the session span.
-            Self::Fact(Fact::GithubBatch) => String::new(),
+            Self::Fact(Fact::GithubBatch) => None,
         }
     }
 }
@@ -85,6 +100,17 @@ fn joined(capabilities: Vec<crate::meta::EffectiveCapabilityView>) -> String {
 pub trait Arrival {
     fn lands(&self) -> Lands;
     fn words(self) -> Words;
+}
+
+pub fn companion(input: impl Arrival) -> Option<String> {
+    match input.lands() {
+        Lands::Rides => input.words().at_arrival().map(Shown::bounded),
+        Lands::Interrupt(_)
+        | Lands::NextStep(_)
+        | Lands::NextTurn(_)
+        | Lands::OwnTurn(_)
+        | Lands::RidesWith(_) => None,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

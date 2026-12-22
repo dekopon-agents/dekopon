@@ -16,6 +16,7 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     };
     let mut job = group_turn("u1", "a");
     job.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
@@ -42,6 +43,7 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
     };
     let mut job = group_turn("u1", "same");
     job.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&owner, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: owner.agent.clone(),
@@ -73,6 +75,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         };
         let mut job = group_turn("u2", "later");
         job.message_id = MessageId::Job {
+            origin: crate::session::JobOrigin::live(&original, &job),
             receipt: None,
             id: dekopon_process::JobId::new(1),
             agent: original.agent.clone(),
@@ -265,4 +268,31 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         assert!(pending.offer(index.to_string(), 0, later.clone(), first));
     }
     assert!(!pending.offer("overflow".into(), 0, later, first));
+}
+
+#[test]
+fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_post() {
+    let mut batch = crate::follow::Debounce::default();
+    let now = tokio::time::Instant::now();
+    let texts = [
+        "a".repeat(9000),
+        "b".repeat(9000),
+        "third".into(),
+        "🟣".repeat(5000),
+    ];
+    for text in &texts {
+        assert!(batch.offer("key".into(), 1, message(text), now));
+    }
+    for index in texts.len()..crate::session::MAILBOX_CAPACITY {
+        assert!(batch.offer("key".into(), 1, message(&index.to_string()), now));
+    }
+    assert!(!batch.offer("key".into(), 1, message("overflow"), now));
+    let [fired] = batch.due(now + Duration::from_secs(30)).try_into().unwrap();
+    assert_eq!(fired.text, "99");
+    assert_eq!(fired.earlier.len(), 99);
+    for (line, text) in fired.earlier.iter().zip(&texts[..3]) {
+        assert!(line.ends_with(text));
+    }
+    assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
 }

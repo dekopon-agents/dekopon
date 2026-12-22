@@ -84,9 +84,21 @@ async fn slack_previews_follow_intervening_people_and_identify_their_posts() {
         .into_iter()
         .filter_map(|(role, text)| (role == "user").then_some(text))
         .collect::<Vec<_>>();
-    let [opening, link, second_preview, question, first_preview] = users.as_slice() else {
+    let [
+        first_join,
+        opening,
+        second_join,
+        link,
+        second_preview,
+        question,
+        first_preview,
+    ] = users.as_slice()
+    else {
         panic!("unexpected contributions {users:?}");
     };
+    for fact in [first_join, second_join] {
+        assert!(fact.starts_with("[gateway: participant joined"));
+    }
     assert!(opening.contains("first link"));
     assert!(link.contains("bob, handle p2") && link.contains("second link"));
     assert!(link.contains("Slack post 1700000000.000002"));
@@ -94,6 +106,7 @@ async fn slack_previews_follow_intervening_people_and_identify_their_posts() {
         question.contains("one more question") && question.contains("sent while you were working")
     );
     assert!(!link.contains("second title"));
+    assert!(second_preview.contains("[preview of a message from u2xyz]\n[quoted Slack forward]"));
     assert!(second_preview.contains("second title"));
     assert!(second_preview.contains("Slack post 1700000000.000002"));
     assert!(first_preview.starts_with(
@@ -180,13 +193,18 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         .map(|(_, text)| text)
         .collect::<Vec<_>>();
     assert_eq!(ana.len(), 2);
-    assert_eq!(
-        ana.iter()
-            .filter(|text| text.contains("participant joined"))
-            .count(),
-        1
-    );
-    assert!(ana[0].contains("channel-downscoped capabilities: cli-probe: read"));
+    let users = prompt
+        .iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>();
+    assert_eq!(users.len(), 5);
+    assert!(users[0].starts_with("[gateway: participant joined"));
+    assert!(users[1].contains("asker request"));
+    assert!(users[2].starts_with("[gateway: participant joined"));
+    assert!(users[2].contains("channel-downscoped capabilities: cli-probe: read"));
+    assert_eq!(&users[3..], ana.as_slice());
+    assert!(ana.iter().all(|text| !text.contains("participant joined")));
     assert!(ana[0].contains("Ana's request"));
     assert!(ana[1].contains("Ana's followup"));
     assert!(prompt.iter().any(|(role, text)| role == "user"

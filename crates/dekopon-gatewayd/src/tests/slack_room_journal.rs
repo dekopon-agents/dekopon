@@ -1138,7 +1138,7 @@ fn owner_grant() -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_addressed_group_keeps_a_job_notice_before_authored_steers_without_forwarded_text() {
+async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forwarded_text() {
     for steering in [
         crate::config::Steering::Abort,
         crate::config::Steering::Boundary,
@@ -1166,12 +1166,18 @@ async fn an_addressed_group_keeps_a_job_notice_before_authored_steers_without_fo
             answer("Corrected."),
             answer("Separate."),
         ]);
-        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-        let mut route = room_route();
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let (mut route, first) = followed_room(&mut runner, "Run the lookup.");
         route.steering = steering;
-        let root = ROOT;
-        let first = said("u1", root, root, "Run the lookup.");
-        let follow = |id: &str, thread: &str, text| room_message("u1", id, thread, text);
+        let MessageId::Follow(root, invitation) = &first.message_id else {
+            panic!("followed root")
+        };
+        let follow = |id: &str, thread: &str, text| {
+            let mut msg = room_message("u1", id, thread, text);
+            msg.message_id = MessageId::Follow(id.into(), *invitation);
+            msg.addressed = Some(false);
+            msg
+        };
         let driver = Arc::new(RoomDriver::default());
         let run = |message| {
             run_session(
@@ -5294,6 +5300,7 @@ async fn a_group_job_wake_registers_its_file_outside_the_room() {
     let mut wake = said("u1", "1700000000.000002", ROOT, "job finished");
     wake.slack_room_text = None;
     wake.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&room.route, &wake),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: room.route.agent.clone(),
@@ -5792,4 +5799,58 @@ async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() 
     for text in ["Second request.", "Second detail."] {
         assert_eq!(kept.matches(text).count(), 1, "{kept}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_post_behind_a_job_opens_its_own_record_and_replays() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..3).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = InterruptibleModel::new([
+        answer("Job done."),
+        answer("Post reply."),
+        answer("Replay."),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let driver = Arc::new(RoomDriver::default());
+    let mut route = room_route();
+    route.steering = crate::config::Steering::Boundary;
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let post = said("u1", "1700000000.000002", ROOT, "Remember this post.");
+    let active = tokio::spawn(run(jobs_e2e::notice_for(&post, 1)));
+    models.wait_until_entered().await;
+    run(post.clone()).await;
+    models.release();
+    active.await.unwrap();
+    assert_eq!(driver.0.lock().len(), 2);
+    let [(head, body)] = room_rows(journal.path(), &route, &post).try_into().unwrap();
+    assert_eq!(
+        head["roomMessage"]["messageId"],
+        post.message_id.to_string()
+    );
+    let items = body.as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["user"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(&post.text))),
+        "{items:?}"
+    );
+    assert_eq!(items.last().unwrap()["assistant"]["text"], "Post reply.");
+    run(said("u1", "1700000000.000003", ROOT, "Recall it.")).await;
+    let replay = joined(&models.prompt(2));
+    assert!(
+        replay.contains(&post.text) && replay.contains("Post reply."),
+        "{replay}"
+    );
 }

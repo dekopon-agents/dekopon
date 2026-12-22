@@ -75,7 +75,8 @@ use crate::{
 };
 
 mod arrivals;
-use arrivals::{Plan, Voice};
+pub(crate) use arrivals::JobOrigin;
+use arrivals::{Plan, TurnParticipation, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, RunsAs};
 mod failover;
 pub(crate) use failover::Failover;
@@ -502,25 +503,6 @@ enum Holder {
     Session(Mailbox),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum TurnParticipation {
-    Ordinary,
-    PosterOnly,
-    SlackRoom,
-}
-
-impl TurnParticipation {
-    fn of(message: &InboundMessage) -> Self {
-        if message.trigger_instructions.is_some() {
-            Self::PosterOnly
-        } else if message.is_slack_room() {
-            Self::SlackRoom
-        } else {
-            Self::Ordinary
-        }
-    }
-}
-
 #[derive(Default)]
 struct Mailbox {
     active: Vec<Running>,
@@ -641,7 +623,7 @@ impl Mailbox {
             return Err(message);
         }
         let plan = Plan::of(input, &mut message.text);
-        let (index, scope) = if let Some(post) = after {
+        let (index, scope) = if let (Some(post), Lands::RidesWith(_)) = (after, &plan.lands) {
             let mut index = post + 1;
             while self
                 .line
@@ -704,14 +686,10 @@ impl Mailbox {
                 continue;
             }
             entry.receipts.finish(MessageOutcome::Steered);
-            taken.push(match entry.plan.voice {
-                Voice::Post if entry.plan.post() => {
-                    turn.remember(&entry.message);
-                    Queued::Request(entry.message)
-                }
-                Voice::Post => Queued::Enrichment(entry.message),
-                Voice::Result | Voice::Fact => Queued::Notice(entry.message),
-            });
+            if entry.plan.post() {
+                turn.remember(&entry.message);
+            }
+            taken.push(entry.plan.take(entry.message));
         }
         Taken::Steers(taken)
     }
@@ -767,14 +745,18 @@ struct TurnId {
 pub(crate) enum Queued {
     Request(InboundMessage),
     Notice(InboundMessage),
-    Enrichment(InboundMessage),
+    Enrichment(InboundMessage, Subject),
+    Speech(InboundMessage),
 }
 
 #[cfg(test)]
 impl Queued {
     pub(crate) fn message(&self) -> &InboundMessage {
         match self {
-            Self::Request(message) | Self::Notice(message) | Self::Enrichment(message) => message,
+            Self::Request(message)
+            | Self::Notice(message)
+            | Self::Enrichment(message, _)
+            | Self::Speech(message) => message,
         }
     }
 }
@@ -863,7 +845,7 @@ impl Running {
                 Lands::Rides if native => Selection::Take,
                 Lands::RidesWith(who) if native && self.has(who) => Selection::Take,
                 Lands::Interrupt(who) | Lands::NextStep(who)
-                    if compatible && self.company == Company::Open && !(post && held) =>
+                    if compatible && self.company.accepts(&part.plan.voice) && !(post && held) =>
                 {
                     if self.lead == *who || (part.scope == JoinScope::CurrentTurn && self.has(who))
                     {
@@ -895,7 +877,10 @@ impl Running {
         let lead = plan.starts()?.clone();
         let company = match plan.lands {
             Lands::OwnTurn(_) => Company::Alone,
-            Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => Company::Open,
+            Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
+                Voice::Result => Company::Results,
+                Voice::Said(_) | Voice::Fact => Company::Open,
+            },
             Lands::RidesWith(_) | Lands::Rides => return None,
         };
         Some(Self {
@@ -919,7 +904,18 @@ impl Running {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Company {
     Open,
+    Results,
     Alone,
+}
+
+impl Company {
+    fn accepts(self, voice: &Voice) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Results => *voice == Voice::Result,
+            Self::Alone => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1373,15 +1369,12 @@ impl Mailbox {
         let mut keep = true;
         self.line.retain_mut(|followup| {
             if followup.scope != JoinScope::WithPost {
-                keep = followup.plan.voice != Voice::Post
-                    || !scope.includes(
+                keep = followup.plan.speaker().is_none_or(|by| {
+                    !scope.includes(
                         followup.message.received_at.into_std(),
                         followup.plan.following(),
-                    )
-                    || !request.is_from(
-                        followup.message.subject.name(),
-                        &followup.message.conversation,
-                    );
+                    ) || !request.is_from(by, &followup.message.conversation)
+                });
             }
             if !keep {
                 followup
@@ -2554,7 +2547,8 @@ impl SessionSteers {
                 join: None,
                 handle: None,
             },
-            Queued::Enrichment(late) => participants::Authorized::Preview(late),
+            Queued::Enrichment(late, by) => participants::Authorized::Preview(late, by),
+            Queued::Speech(message) => participants::Authorized::Speech(message),
             Queued::Notice(notice) => participants::Authorized::Notice(notice),
         }))
     }
@@ -2576,14 +2570,19 @@ impl SessionSteers {
                         self.raw_texts.lock().push(TakenSteer::Notice);
                         shown.push(Shown::new(text));
                     }
-                    shown.push(self.stage_request(
-                        message,
-                        participant.as_ref(),
-                        join.as_deref(),
-                        handle,
-                    ));
+                    if let Some(fact) = join {
+                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        shown.push(Shown::new(fact));
+                    }
+                    shown.push(self.stage_request(message, participant.as_ref(), handle));
                 }
-                participants::Authorized::Preview(late) => shown.push(self.stage_preview(late)),
+                participants::Authorized::Preview(late, by) => {
+                    shown.push(arrivals::stage_preview(self, late, by))
+                }
+                participants::Authorized::Speech(message) => {
+                    self.raw_texts.lock().push(TakenSteer::Notice);
+                    shown.push(Shown::new(message.text));
+                }
                 participants::Authorized::Notice(notice) => {
                     if let MessageId::Job {
                         receipt: Some(receipt),
@@ -2600,46 +2599,10 @@ impl SessionSteers {
         shown
     }
 
-    fn stage_preview(&self, late: InboundMessage) -> Shown {
-        if let Some(id) = late.message_id.native_id() {
-            self.previews.lock().stage(id);
-        }
-        let target = if self.opening.as_deref() == late.message_id.native_id() {
-            format!("the opening post ({})", late.message_id)
-        } else {
-            format!("Slack post {}", late.message_id)
-        };
-        let seconds = late
-            .received_at
-            .saturating_duration_since(self.received_at)
-            .as_secs();
-        let text = bound_inbound(&format!(
-            "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
-            late.text
-        ));
-        let registered = self
-            .store
-            .assets_for_access(&self.access, late.assets, Instant::now());
-        let prompt = PromptFrame {
-            inventory: Some(&self.inventory),
-            participant: None,
-            delivery: None,
-            stop: None,
-        }
-        .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
-        self.raw_texts.lock().push(TakenSteer::Person {
-            room_text: None,
-            text: late.text,
-            arrived: registered.arrived,
-        });
-        Shown::new(prompt)
-    }
-
     fn stage_request(
         &self,
         steer: InboundMessage,
         participant: Option<&SessionParticipant>,
-        join: Option<&str>,
         handle: Option<participants::Handle>,
     ) -> Shown {
         let post = match &steer.message_id {
@@ -2681,7 +2644,6 @@ impl SessionSteers {
             InventoryPath::Steer,
         );
         let prompt = participants::with_handle(prompt, handle);
-        let prompt = participants::with_join(prompt, join);
         let room_text = steer
             .message_id
             .native_id()
@@ -3183,7 +3145,9 @@ async fn session_turn(
         .gate
         .resolve_mapping(&admission_key(message), &cancellation, mapped_participants);
     let asker_handle = mapped_participants.then_some(participants::Handle::ASKER);
-    let asker_join = mapped_participants.then(|| participants::join_line(&leg));
+    let asker_join = mapped_participants
+        .then(|| participants::join_line(&leg))
+        .flatten();
     let granted = space_grants.map_or(granted, |grants| {
         grants.iter().map(ToString::to_string).collect()
     });
@@ -3487,8 +3451,7 @@ async fn session_turn(
             InventoryPath::Turn
         },
     );
-    let text = participants::with_handle(text, asker_handle);
-    let mut text = participants::with_join(text, asker_join.as_deref());
+    let mut text = participants::with_handle(text, asker_handle);
     if let Some(job) = job {
         crate::jobs::fit_notice(&mut text, &job.result.output);
     }
@@ -3955,7 +3918,9 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
-    let earlier = message.earlier.clone();
+    let mut earlier = message.earlier.clone();
+    earlier.extend(asker_join);
+    let preceding = earlier.len();
     let room_record = room_message.map(|(source, authored)| {
         let text = if as_sent {
             text.clone()
@@ -4535,7 +4500,9 @@ async fn session_turn(
                     access: journal_access,
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
-                    arrivals: std::iter::once(registered.arrived)
+                    arrivals: std::iter::repeat_with(Vec::new)
+                        .take(preceding)
+                        .chain([registered.arrived])
                         .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
                             TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
                             TakenSteer::Notice => Vec::new(),

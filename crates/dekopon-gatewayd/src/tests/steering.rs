@@ -447,6 +447,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
     let mut job = owned_slack_message("finished", false);
     job.conversation.kind = ConversationKind::Channel;
     job.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
@@ -583,6 +584,7 @@ async fn busy_slack_threads_admit_follow_messages_before_debounce_can_combine_th
         task.unwrap();
     }
     assert!(dispatcher.pending.deadline().is_none());
+    assert!(!*holder.cancellation().model_watch().borrow());
     let messages = running.gate.take_steers(&key);
     assert_eq!(messages.len(), 2);
     for (queued, text) in messages.iter().zip(["second", "third"]) {
@@ -647,6 +649,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     ));
     let mut job = message("finished");
     job.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
@@ -766,4 +769,54 @@ fn a_job_result_without_an_invitation_cannot_join_an_overheard_post() {
     let (active, queued) = active.next_or_release().unwrap();
     assert_eq!(queued.message.message_id, result.message_id);
     assert!(active.next_or_release().is_none());
+}
+
+#[test]
+fn a_live_result_joins_its_webhook_follow_private_or_trigger_turn() {
+    let route = journal_route();
+    let mut webhook = message("");
+    webhook.transport_kind = dekopon_broker_protocol::ChatTransportKind::Github;
+    webhook.message_id = MessageId::Github(Box::new(dekopon_core::github::GithubBatch::new(
+        serde_json::from_value(json!({
+            "delivery":"delivery-1", "event":"push",
+            "repository":{"id":10,"fullName":"owner/repo"},
+            "actor":{"id":1}, "kind":"none", "authorSet":{"actorLogin":"author"}
+        }))
+        .unwrap(),
+    )));
+    let mut followed = owned_slack_message("follow", false);
+    followed.message_id = MessageId::Follow("thread".into(), 7);
+    let mut private = owned_slack_message("private", false);
+    private.slack_private_follow = true;
+    let mut trigger = owned_slack_message("trigger", false);
+    trigger.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
+        "trigger".into(),
+    ));
+    for opening in [webhook, followed, private, trigger] {
+        let gate = SessionGate::new(1);
+        let key = (opening.transport.clone(), opening.conversation.key());
+        let result = jobs_e2e::notice_for(&opening, 1);
+        let mut ordinary = opening.clone();
+        ordinary.message_id = MessageId::Native("addressed".into());
+        ordinary.trigger_instructions = None;
+        ordinary.slack_private_follow = false;
+        let other = jobs_e2e::notice_for(&ordinary, 2);
+        let Admit::Admitted(active, ..) = admit(&gate, &route, opening) else {
+            panic!("opening admitted")
+        };
+        assert!(matches!(
+            admit(&gate, &route, result.clone()),
+            Admit::Steered
+        ));
+        assert!(matches!(admit(&gate, &route, other.clone()), Admit::Queued));
+        assert!(!*active.cancellation().model_watch().borrow());
+        let [taken] = gate
+            .take_steers(&key)
+            .try_into()
+            .unwrap_or_else(|_| panic!("one result"));
+        assert_eq!(taken.message().message_id, result.message_id);
+        let (active, queued) = active.next_or_release().unwrap();
+        assert_eq!(queued.message.message_id, other.message_id);
+        assert!(active.next_or_release().is_none());
+    }
 }

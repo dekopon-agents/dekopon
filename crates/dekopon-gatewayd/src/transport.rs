@@ -158,6 +158,7 @@ pub(crate) enum MessageId {
         origin: WakeOrigin,
     },
     Job {
+        origin: crate::session::JobOrigin,
         receipt: Option<crate::jobs::JobNotice>,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,

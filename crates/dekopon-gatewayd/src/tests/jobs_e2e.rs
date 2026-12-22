@@ -1000,6 +1000,11 @@ fn leftover_notices_and_person_steers_become_separate_followups() {
     let (admission, first) = admission.next_or_release().expect("the notice follows");
     assert!(matches!(first.message.message_id, MessageId::Job { .. }));
     assert!(!first.message.text.contains("person's steer"));
+    let key = (
+        first.message.transport.clone(),
+        first.message.conversation.key(),
+    );
+    assert!(gate.take_steers(&key).is_empty());
     let (admission, second) = admission
         .next_or_release()
         .expect("the person follows separately");

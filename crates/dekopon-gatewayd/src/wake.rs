@@ -154,6 +154,7 @@ impl ReviewSubscriptions {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Anchor {
+    origin: crate::session::JobOrigin,
     transport: TransportId,
     kind: ChatTransportKind,
     subject: AttestedSubject,
@@ -216,6 +217,7 @@ impl Anchor {
 
     pub(crate) fn for_job(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
         Some(Self {
+            origin: crate::session::JobOrigin::live(route, message),
             transport: message.transport.parse().ok()?,
             kind: message.transport_kind,
             subject: message.subject.clone(),
@@ -277,6 +279,7 @@ impl Anchor {
     ) -> InboundMessage {
         self.inbound_message(
             MessageId::Job {
+                origin: self.origin.clone(),
                 receipt: None,
                 id,
                 agent: self.agent.clone(),

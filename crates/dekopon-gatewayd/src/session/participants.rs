@@ -229,7 +229,8 @@ pub(super) enum Authorized {
         join: Option<String>,
         handle: Option<Handle>,
     },
-    Preview(InboundMessage),
+    Preview(InboundMessage, Subject),
+    Speech(InboundMessage),
     Notice(InboundMessage),
 }
 
@@ -481,8 +482,12 @@ async fn authorize(
                 messages.push(Authorized::Notice(notice));
                 continue;
             }
-            Queued::Enrichment(late) => {
-                messages.push(Authorized::Preview(late));
+            Queued::Speech(message) => {
+                messages.push(Authorized::Speech(message));
+                continue;
+            }
+            Queued::Enrichment(late, by) => {
+                messages.push(Authorized::Preview(late, by));
                 continue;
             }
         };
@@ -491,7 +496,7 @@ async fn authorize(
         let join = accepted
             .iter()
             .position(|entry| &entry.subject == subject)
-            .map(|index| {
+            .and_then(|index| {
                 let entry = accepted.swap_remove(index);
                 let join = join_line(&entry.leg);
                 table.entries.push(entry);
@@ -608,15 +613,8 @@ fn refusal_reason(error: &SessionError) -> &'static str {
     }
 }
 
-pub(super) fn join_line(leg: &BrokerLeg) -> String {
-    bound_inbound(&arrivals::Joined(leg).words().render())
-}
-
-pub(super) fn with_join(prompt: String, join: Option<&str>) -> String {
-    match (join, prompt.split_once('\n')) {
-        (Some(join), Some((header, text))) => bound_inbound(&format!("{header}\n{join}\n{text}")),
-        (Some(_), None) | (None, _) => prompt,
-    }
+pub(super) fn join_line(leg: &BrokerLeg) -> Option<String> {
+    dekopon_agent::arrival::companion(arrivals::Joined(leg))
 }
 
 #[cfg(test)]

@@ -2237,6 +2237,9 @@ async fn stored_memory_keeps_exchanges_and_arrivals_beside_their_messages() {
         route.clone(),
         {
             let mut inbound = message("user-sentinel");
+            inbound
+                .earlier
+                .push("[message from alice]\nearlier-sentinel".into());
             inbound.assets.push(pending("first.png", "image/png", 3));
             inbound
         },
@@ -2275,9 +2278,20 @@ async fn stored_memory_keeps_exchanges_and_arrivals_beside_their_messages() {
     let body = &records[0].1;
     let arrived = head["arrived"].as_array().unwrap();
     assert_eq!(arrived.len(), 2);
-    for (asset, message_kind) in arrived.iter().zip(["user", "steer"]) {
+    assert!(
+        body[0]["user"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("earlier-sentinel")
+    );
+    for (asset, sent) in arrived.iter().zip(["user-sentinel", "steer-sentinel"]) {
         let item = asset["item"].as_u64().unwrap() as usize;
-        assert!(body[item - 1].get(message_kind).is_some());
+        assert!(
+            body[item - 1]["steer"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(sent)
+        );
         assert_eq!(body[item]["asset"], asset["number"]);
         assert_eq!(asset["summaries"], json!([]));
     }
