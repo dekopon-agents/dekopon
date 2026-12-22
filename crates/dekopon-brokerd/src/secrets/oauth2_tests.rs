@@ -213,6 +213,9 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
     let holder = dekopon_sync::FileLock::new("test.holder", Duration::ZERO, None)
         .try_acquire(file, None)
         .unwrap();
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let api = TokenApi::serving(|_| success());
     let client = reqwest::Client::new();
     let resolve = || {
@@ -238,6 +241,19 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
         })
         .await
         .expect("the resolver and its blocking thread finish with the lock still held");
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_brokerd::secrets",
+                    &[
+                        ("event", "secret_source_cause_classified"),
+                        ("category", "io"),
+                        ("cause_type", std::any::type_name::<dekopon_sync::Refused>()),
+                    ]
+                )
+                .len(),
+            1
+        );
         drop(holder);
         assert!(resolve().await.is_ok());
         assert!(api.requests().is_empty());

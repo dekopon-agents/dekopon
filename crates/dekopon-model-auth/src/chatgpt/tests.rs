@@ -951,6 +951,26 @@ async fn a_busy_refresh_returns_the_client_timeout_without_sending_a_request() {
 }
 
 #[tokio::test]
+async fn draining_stops_a_refresh_waiting_for_the_file_without_spending_the_token() {
+    let server = MockServer::start(Vec::new());
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let credential = refresh_fixture(&path, &server);
+    let _holder = hold_credential(&path);
+    let client = refresh_client();
+    let mut waiter = Box::pin(credential.current(&client));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    credential.drain().await;
+    assert!(matches!(
+        futures_util::poll!(&mut waiter),
+        std::task::Poll::Ready(Err(ChatGptError::RefreshTask(source)))
+            if source.kind() == io::ErrorKind::Other
+    ));
+    assert!(credential.tasks.lock().is_empty());
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn cancelling_lock_acquisition_leaves_no_refresh_task_or_request() {
     let server = MockServer::start(vec![rotation_response()]);
     let temp = TempDir::new().unwrap();

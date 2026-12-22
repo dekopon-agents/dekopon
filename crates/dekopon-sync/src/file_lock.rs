@@ -130,7 +130,7 @@ impl FileLock {
                 }
                 Ok(None)
             }
-            Err(error) => self.retry(file, deadline, waiter, now(), error).map(Some),
+            Err(error) => self.retry(file, deadline, waiter, now, error).map(Some),
         }
     }
 
@@ -139,7 +139,7 @@ impl FileLock {
         file: &File,
         deadline: Option<Instant>,
         waiter: &mut Option<Waiter>,
-        now: Instant,
+        now: fn() -> Instant,
         error: TryLockError,
     ) -> Result<Duration, FileLockError> {
         match error {
@@ -147,9 +147,9 @@ impl FileLock {
             TryLockError::WouldBlock => {
                 let waiter = match waiter {
                     Some(waiter) => waiter,
-                    None => waiter.insert(self.waiter(file, deadline, now)?),
+                    None => waiter.insert(self.waiter(file, deadline, now())?),
                 };
-                Ok(POLL.min(waiter.remaining(now)?))
+                Ok(POLL.min(waiter.remaining(now())?))
             }
         }
     }
@@ -182,7 +182,6 @@ impl FileLock {
             key,
             started,
             budget,
-            depth,
             primitive: self.primitive,
             span: self.primitive.wait(Some((CAPACITY, depth))),
         })
@@ -196,7 +195,6 @@ struct Waiter {
     key: FileId,
     started: Instant,
     budget: Duration,
-    depth: usize,
     primitive: Primitive,
     span: Option<Wait>,
 }
@@ -212,6 +210,7 @@ impl Waiter {
         } else {
             elapsed
         };
+        let depth = WAITERS.lock().get(&self.key).copied().unwrap_or_default();
         if let Some(span) = self.span.take() {
             span.refused(waited);
         }
@@ -219,7 +218,7 @@ impl Waiter {
             name: self.primitive.name,
             kind: self.primitive.kind,
             capacity: CAPACITY,
-            depth: self.depth,
+            depth,
             waited,
         })
     }
@@ -332,6 +331,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn refusal_counts_only_waiters_still_competing_for_the_same_file() {
+        let (file, _holder) = held();
+        let other = FileLock::new("test.other", LOCK.timeout, None);
+        let mut first = Box::pin(LOCK.acquire(file.reopen().unwrap(), None));
+        let mut second = Box::pin(other.acquire(file.reopen().unwrap(), None));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            refusal(LOCK.try_acquire(file.reopen().unwrap(), None)).depth,
+            3
+        );
+        drop(first);
+        assert_eq!(refusal(second.await).depth, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_cancelled_waiter_leaves_the_depth_and_a_zero_deadline_never_sleeps() {
         let capture = CaptureLayer::new();
         let _subscriber = tracing_subscriber::registry()
@@ -413,7 +429,7 @@ mod tests {
         let now = Instant::now();
         for deadline in [now - LOCK.timeout, now + LOCK.timeout] {
             let error = TryLockError::Error(io::ErrorKind::Unsupported.into());
-            let result = LOCK.retry(&contender, Some(deadline), &mut None, now, error);
+            let result = LOCK.retry(&contender, Some(deadline), &mut None, Instant::now, error);
             assert!(
                 matches!(result, Err(FileLockError::Io(source)) if source.kind() == io::ErrorKind::Unsupported)
             );
