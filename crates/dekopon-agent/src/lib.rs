@@ -1423,12 +1423,6 @@ impl BrokerLeg {
                 format!("dekopon-shell: {word}: command not found\n"),
                 127,
             ),
-            RunOutcome::NotGranted { capability } => render_command(
-                streams,
-                "",
-                dekopon_broker_protocol::not_granted_stderr(word, &capability),
-                127,
-            ),
             RunOutcome::Invoked {
                 capability,
                 input,
@@ -1532,7 +1526,6 @@ impl BrokerLeg {
                 ),
                 RunOutcome::Rendered { .. }
                 | RunOutcome::Refused { .. }
-                | RunOutcome::NotGranted { .. }
                 | RunOutcome::NotFound
                 | RunOutcome::Held { .. } => CapabilityCallResult::Failed {
                     error: "the broker answered a held write without its outcome".to_owned(),
@@ -2618,7 +2611,7 @@ mod tests {
             assert_exhausted_word_admission(
                 dekopon_broker_protocol::RunOutcome::Rendered {
                     stdout: String::new(),
-                    stderr: "dekopon-shell: ssh: not granted in this conversation\n".to_owned(),
+                    stderr: "dekopon-shell: ssh: nothing in ssh is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                     status: 127,
                 },
                 "ssh",
@@ -4927,8 +4920,12 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_proposal_the_script_never_invokes_finishes_failed_before_the_script_returns() {
             let directory = private_broker_directory();
-            let (leg, sink) =
-                reporting_probe_leg(directory.path(), vec![proposal_of("gh.pr-merge")]).await;
+            let refusal = ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+                stdout: String::new(),
+                stderr: "dekopon-shell: probe: http-probe.purge isn't granted in this chat. Granted here: http-probe.fetch. `probe --help` shows command syntax.\n".to_owned(),
+                status: 127,
+            });
+            let (leg, sink) = reporting_probe_leg(directory.path(), vec![refusal]).await;
             let calls = leg.calls.clone();
             let runtime = ShellRuntime {
                 invoker: crate::SessionInvoker {
@@ -4941,7 +4938,7 @@ mod tests {
             };
 
             let outcome =
-                tokio::task::spawn_blocking(move || runtime.run_script("probe merge 7", None))
+                tokio::task::spawn_blocking(move || runtime.run_script("probe purge 7", None))
                     .await
                     .expect("blocking dispatch completes");
 

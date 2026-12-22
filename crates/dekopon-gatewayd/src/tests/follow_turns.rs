@@ -169,9 +169,9 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
                 None,
                 Some("non-owner".parse().unwrap()),
             ),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "cli-probe.reverse", "input": {"text": "secret"}
-            })).unwrap()),
+            refused_command(
+                "dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax.\n",
+            ),
             upper_proposal("hello"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],

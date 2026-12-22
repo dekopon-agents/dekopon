@@ -419,7 +419,9 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
                 assert!(stdout.is_empty());
                 assert_eq!(status, 127);
                 assert!(
-                    stderr.contains("not granted in this conversation"),
+                    stderr.contains(
+                        "nothing in dekopon is granted in this chat. `cap --list` shows what is."
+                    ),
                     "{stderr}"
                 );
                 (json!({}), None)

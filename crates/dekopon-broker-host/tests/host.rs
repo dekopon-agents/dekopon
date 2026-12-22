@@ -1680,7 +1680,9 @@ async fn a_two_request_capability_over_its_call_budget_trips_the_host_call_limit
         failure.error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::HostCallLimit
+                dekopon_http_host::PolicyViolation::HostCallLimit {
+                    max_requests: Some(1)
+                }
             ),
             ..
         }
