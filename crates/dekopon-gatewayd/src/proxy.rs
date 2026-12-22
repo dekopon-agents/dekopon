@@ -588,7 +588,9 @@ pub(crate) mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.server_ca.der().clone()).unwrap();
         let (cert, key) = &pki.jail;
-        let config = rustls::ClientConfig::builder()
+        let config = rustls::ClientConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_root_certificates(roots)
             .with_client_auth_cert(
                 rustls::pki_types::pem::PemObject::pem_slice_iter(cert.as_bytes())

@@ -418,6 +418,62 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
 }
 
 #[tokio::test]
+async fn check_and_reload_name_unmounted_open_skills_without_exposing_other_catalog_errors() {
+    use dekopon_config::CatalogProblem;
+
+    let root = catalog_root();
+    let mut config = document(root.path());
+    config["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &config);
+    let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
+    let active = gateway.digest_for_test();
+    for name in ["counting", "adding"] {
+        mounted_skill(root.path(), name);
+    }
+    let reviewer = catalog_text(true, Some("reasoning"));
+    let other = reviewer.replace("name: reviewer", "name: other");
+    fs::write(
+        root.path().join("dekopon.yaml"),
+        format!(
+            "{reviewer}  skills: [counting, adding]\n  openSkills: [counting, missing]\n\
+             ---\n{other}  openSkills: [absent]\n---\nkind: unrelated-sentinel\n"
+        ),
+    )
+    .unwrap();
+    let report = crate::check(&path, None, None).await;
+    assert!(
+        matches!(
+            report.problems.as_slice(),
+            [crate::GatewaydError::Catalog(dekopon_config::ConfigError::Invalid { problems, .. })]
+                if matches!(problems.as_slice(), [
+                    CatalogProblem::UnsupportedKind { .. },
+                    CatalogProblem::UnmountedOpenSkill { .. },
+                    CatalogProblem::UnmountedOpenSkill { .. },
+                ])
+        ),
+        "{report:?}"
+    );
+    let check = dekopon_core::error_chain(&report.problems[0]);
+    let (capture, _guard) = capture_spans();
+    gateway.reconcile().await;
+    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    assert_eq!(refused.len(), 1);
+    let reload = refused[0].field("error").unwrap();
+    assert!(!reload.contains("unrelated-sentinel"), "{reload}");
+    assert_eq!(gateway.digest_for_test(), active);
+    for diagnostic in [check.as_str(), reload] {
+        for expected in [
+            r#"agent "reviewer" lists "missing" in openSkills but does not mount it. Mounted skills: ["adding", "counting"]"#,
+            r#"agent "other" lists "absent" in openSkills but does not mount it. Mounted skills: []"#,
+        ] {
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_diagnostics() {
     let root = catalog_root();
     let mut config = document(root.path());

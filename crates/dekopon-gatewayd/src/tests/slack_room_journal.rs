@@ -1132,7 +1132,7 @@ fn owner_grant() -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread_input() {
+async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forwarded_text() {
     for steering in [
         crate::config::Steering::Abort,
         crate::config::Steering::Boundary,
@@ -1185,6 +1185,9 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
             .await
             .unwrap();
+        let notice = jobs_e2e::notice_for(&first, 8);
+        let notice_text = notice.text.clone();
+        run(notice).await;
         let corrections = [
             ("1700000000.000002", "Change the month."),
             ("1700000000.000003", "Change the year."),
@@ -1242,11 +1245,13 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         assert_eq!(
             kept,
             [
+                notice_text.as_str(),
                 "[gateway: Slack supplied a link preview]\n[gateway: authenticated participant: alice]\nChange the month.",
                 "[gateway: authenticated participant: alice]\nChange the year."
             ]
         );
         let replay = joined(&models.prompt(2));
+        assert_eq!(replay.matches(&notice_text).count(), 1);
         assert_eq!(replay.matches("Slack supplied a link preview").count(), 1);
         assert!(!replay.contains("PRIVATE-TITLE"));
         for (_, text) in corrections {

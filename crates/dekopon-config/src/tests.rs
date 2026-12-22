@@ -301,6 +301,25 @@ fn agent_skills_are_loaded_relative_to_the_catalog() {
 }
 
 #[test]
+fn opening_a_skill_is_local_to_the_agent_mounting_it() {
+    let root = tempdir().unwrap();
+    write_skill(root.path(), "counting");
+    let reviewer = agent_with_skills(&["skills/counting"]);
+    let other = reviewer
+        .replace("name: reviewer", "name: other")
+        .replace("status:", "  openSkills: [counting, counting]\nstatus:");
+    let catalog = LocalCatalog::from_str(
+        root.path().join("dekopon.yaml"),
+        &format!("{reviewer}---\n{other}"),
+    )
+    .unwrap();
+    let reviewer = catalog.agent_skills(&"reviewer".parse().unwrap());
+    let other = catalog.agent_skills(&"other".parse().unwrap());
+    assert!(matches!(reviewer, [skill] if !skill.is_open()));
+    assert!(matches!(other, [skill] if skill.is_open()));
+}
+
+#[test]
 fn every_unmountable_skill_is_reported_in_one_refusal() {
     let root = tempdir().expect("temporary directory");
     write_skill(root.path(), "pull-request-review");

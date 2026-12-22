@@ -9,10 +9,7 @@ use dekopon_agent::{
     BrokerLeg, BrokerLegError, BudgetLimit, CancelSource, IdSequence, ProgressEvent, ProgressSink,
     ShellRuntime,
     attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
-    meta::{
-        Admission as TurnAdmission, AgentConfigView, MemoryConfigView, MemoryLevelView,
-        SessionConfigView, SkillView, WakeReasonView, WebhookSource,
-    },
+    meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
         CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact, MemoryNotice,
         OmissionReason, PromptError, Questions, ReplaySource, ReplyDisposition, ReviewProgress,
@@ -1050,13 +1047,7 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
-        let admission = self.start(
-            mailbox,
-            key,
-            permit,
-            (TurnAdmission::New, admitted_at),
-            (route, &message),
-        );
+        let admission = self.start(mailbox, key, permit, admitted_at, (route, &message));
         Admit::Admitted(admission, message, receipts)
     }
 
@@ -1065,7 +1056,7 @@ impl SessionGate {
         mailbox: &mut Mailbox,
         key: AdmissionKey,
         permit: OwnedSemaphorePermit,
-        (kind, admitted_at): (TurnAdmission, tokio::time::Instant),
+        admitted_at: tokio::time::Instant,
         (route, message): (&BoundRoute, &InboundMessage),
     ) -> SessionAdmission {
         let running = Running::new(route, message);
@@ -1073,7 +1064,6 @@ impl SessionGate {
         mailbox.active.push(running);
         SessionAdmission {
             admitted_at,
-            kind,
             permit,
             lease: Lease {
                 key,
@@ -1448,7 +1438,6 @@ impl SessionGate {
 struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
-    admission: TurnAdmission,
     calls: Option<TurnCalls>,
 }
 
@@ -1459,7 +1448,6 @@ pub(crate) struct Serving {
 
 pub(crate) struct SessionAdmission {
     admitted_at: tokio::time::Instant,
-    kind: TurnAdmission,
     lease: Lease,
     permit: OwnedSemaphorePermit,
 }
@@ -1579,7 +1567,7 @@ impl SessionAdmission {
                 mailbox,
                 key.clone(),
                 permit,
-                (TurnAdmission::FollowUp, next.admitted_at),
+                next.admitted_at,
                 (&next.route, &next.message),
             );
             ready.push(ResolvedFollowUp {
@@ -2422,9 +2410,6 @@ async fn run_admitted(
     mut receipts: Dispositions,
     (admission, serving): (SessionAdmission, &Serving),
 ) -> SessionAdmission {
-    if let MessageId::Github(batch) = &message.message_id {
-        message.text = batch.note();
-    }
     if matches!(message.message_id, MessageId::Github(_))
         || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
@@ -2433,25 +2418,7 @@ async fn run_admitted(
     }
     let cancellation = admission.cancellation();
     message.tracking.set(Stage::Processing);
-    let Ended {
-        outcome,
-        failure,
-        span_failure,
-        deferred,
-        delivery,
-    } = session(
-        runner,
-        route,
-        &message,
-        driver,
-        TurnStart {
-            cancellation,
-            timing: crate::progress::TurnTiming::start(admission.admitted_at),
-            admission: admission.kind,
-            calls: serving.calls.clone(),
-        },
-    )
-    .instrument(tracing::info_span!(
+    let session_span = tracing::info_span!(
         "gateway.session",
         generation.digest = serving.digest,
         agent = %route.agent,
@@ -2466,7 +2433,25 @@ async fn run_admitted(
         conversation.recall_source = tracing::field::Empty,
         conversation.recalled_turns = tracing::field::Empty,
         conversation.carried_assets = tracing::field::Empty,
-    ))
+    );
+    let Ended {
+        outcome,
+        failure,
+        span_failure,
+        deferred,
+        delivery,
+    } = session(
+        runner,
+        route,
+        &mut message,
+        driver,
+        TurnStart {
+            cancellation,
+            timing: crate::progress::TurnTiming::start(admission.admitted_at),
+            calls: serving.calls.clone(),
+        },
+    )
+    .instrument(session_span)
     .await;
     let span = tracing::Span::current();
     message
@@ -2551,10 +2536,13 @@ impl Turn {
     }
 }
 
-struct TakenSteer {
-    text: String,
-    room_text: Option<(String, String)>,
-    arrived: Vec<u64>,
+enum TakenSteer {
+    Person {
+        text: String,
+        room_text: Option<(String, String)>,
+        arrived: Vec<u64>,
+    },
+    Notice,
 }
 
 struct SessionSteers {
@@ -2669,7 +2657,7 @@ impl SessionSteers {
             stop: None,
         }
         .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
-        self.raw_texts.lock().push(TakenSteer {
+        self.raw_texts.lock().push(TakenSteer::Person {
             room_text: None,
             text: late.text,
             arrived: registered.arrived,
@@ -2689,6 +2677,7 @@ impl SessionSteers {
                 if let Some(receipt) = receipt {
                     self.spools.notice(&receipt.result.output.receipt);
                 }
+                self.raw_texts.lock().push(TakenSteer::Notice);
                 return Steer::Notice(steer.text);
             }
             MessageId::Native(id) | MessageId::Follow(id, _) => {
@@ -2744,7 +2733,7 @@ impl SessionSteers {
                     attributed_prompt(participant, room.authored()),
                 )
             });
-        self.raw_texts.lock().push(TakenSteer {
+        self.raw_texts.lock().push(TakenSteer::Person {
             room_text,
             text: steer.text,
             arrived: registered.arrived,
@@ -2755,8 +2744,13 @@ impl SessionSteers {
     fn user_text(&self, prompt: &str) -> String {
         let mut text = prompt.to_owned();
         for steer in self.raw_texts.lock().iter() {
-            text.push_str("\n\n");
-            text.push_str(&steer.text);
+            match steer {
+                TakenSteer::Person { text: raw, .. } => {
+                    text.push_str("\n\n");
+                    text.push_str(raw);
+                }
+                TakenSteer::Notice => {}
+            }
         }
         text
     }
@@ -2795,10 +2789,23 @@ fn thread_pause_note(
 async fn session(
     runner: &SessionRunner,
     route: &BoundRoute,
-    message: &InboundMessage,
+    message: &mut InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     start: TurnStart,
 ) -> Ended {
+    if let MessageId::Github(batch) = &message.message_id {
+        message.text = match batch.note() {
+            Ok(text) => text,
+            Err(error) => {
+                dekopon_core::error_event!(
+                    event: "gateway_session_failed",
+                    class: "github-facts",
+                    error: &error
+                );
+                return Ended::failed("github-facts");
+            }
+        };
+    }
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
@@ -2838,7 +2845,6 @@ async fn session_turn(
     TurnStart {
         timing,
         cancellation,
-        admission,
         calls: turn_calls,
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
@@ -3274,29 +3280,6 @@ async fn session_turn(
             ContinuityPolicy::Paranoid => Audience::Grant(grant),
         },
     };
-    let wake_reason = match &message.message_id {
-        MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..) => {
-            WakeReasonView::Chat {
-                transport_kind: message.transport_kind,
-                principal: principal.cloned(),
-                admission,
-                steers: 0,
-            }
-        }
-        MessageId::Github(batch) => WakeReasonView::Webhook {
-            source: WebhookSource::Github,
-            events: batch.events().to_vec(),
-        },
-        MessageId::Wake { id, .. } => WakeReasonView::Wake {
-            wake: *id,
-            scheduled_by: if is_space_wake {
-                None
-            } else {
-                principal.cloned()
-            },
-        },
-        MessageId::Job { id, .. } => WakeReasonView::Job { job: *id },
-    };
     let recall = Recall {
         runner,
         route,
@@ -3518,6 +3501,11 @@ async fn session_turn(
     } else {
         None
     };
+    let (inbound, facts) = if let MessageId::Github(_) = &message.message_id {
+        ("", message.text.as_str())
+    } else {
+        (message.text.as_str(), "")
+    };
     let text = PromptFrame {
         inventory: Some(&inventory),
         participant: participant.as_ref(),
@@ -3525,8 +3513,8 @@ async fn session_turn(
         stop: stop_notice.as_deref(),
     }
     .inventory(
-        job.map_or(message.text.as_str(), |job| {
-            &message.text[..message.text.floor_char_boundary(job.metadata)]
+        job.map_or(inbound, |job| {
+            &inbound[..inbound.floor_char_boundary(job.metadata)]
         }),
         &registered,
         native_inputs,
@@ -3542,7 +3530,7 @@ async fn session_turn(
     if let Some(job) = job {
         crate::jobs::fit_notice(&mut text, &job.result.output);
     }
-    let text = format!("{text}\n\n{time_reference}");
+    let text = format!("{text}{facts}\n\n{time_reference}");
     let mut pause = recalled_journal
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
@@ -4272,7 +4260,6 @@ async fn session_turn(
                 .with_system(Some(&instructions))
                 .with_skills(&skills)
                 .with_agent(&agent)
-                .wake_reason(&wake_reason)
                 .with_options(&options)
                 .with_assets(assets.as_ref())
                 .with_reply_assets(&session_attachments)
@@ -4590,13 +4577,10 @@ async fn session_turn(
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
                     arrivals: std::iter::once(registered.arrived)
-                        .chain(
-                            steers
-                                .raw_texts
-                                .lock()
-                                .iter_mut()
-                                .map(|steer| std::mem::take(&mut steer.arrived)),
-                        )
+                        .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
+                            TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
+                            TakenSteer::Notice => Vec::new(),
+                        }))
                         .collect(),
                     attachments: route
                         .memory_knobs
@@ -4792,8 +4776,6 @@ async fn session_turn(
                     | PromptError::InvalidArguments { .. }
                     | PromptError::ArgumentsNotObject { .. }
                     | PromptError::AgentConfigArgumentsNotEmpty { .. }
-                    | PromptError::WakeReasonArgumentsNotEmpty { .. }
-                    | PromptError::WakeReasonSerialization(_)
                     | PromptError::DeclineReplyArgumentsNotEmpty { .. }
                     | PromptError::InvalidBash(_)
                     | PromptError::UnknownSkill

@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::{
     improvement::{self, ImprovementSuggestion},
-    meta::{AgentConfigView, WakeReasonView},
+    meta::AgentConfigView,
     milliseconds,
     progress::{
         CancelSource, FailureClass, ProgressEvent, ProgressSink, STREAMED_TEXT_BOUND_BYTES,
@@ -54,8 +54,6 @@ pub use history::{
 pub const SCRIPT_TOOL_NAME: &str = "bash";
 
 pub const AGENT_CONFIG_TOOL_NAME: &str = "inspect_agent_config";
-
-pub const WAKE_REASON_TOOL_NAME: &str = "wake_reason";
 
 pub const ASSET_TOOL_NAME: &str = "fetch_chat_asset";
 
@@ -215,7 +213,6 @@ enum Mailbox<'a> {
 
 struct MailboxLease<'a> {
     mailbox: Mailbox<'a>,
-    staged: Vec<String>,
 }
 
 impl<'a> MailboxLease<'a> {
@@ -225,7 +222,6 @@ impl<'a> MailboxLease<'a> {
                 Some(mailbox) => Mailbox::Open(mailbox),
                 None => Mailbox::Absent,
             },
-            staged: Vec::new(),
         }
     }
 
@@ -239,6 +235,7 @@ impl<'a> MailboxLease<'a> {
     fn take(
         &mut self,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) {
@@ -246,19 +243,20 @@ impl<'a> MailboxLease<'a> {
             Mailbox::Open(mailbox) => mailbox.take(),
             Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
         };
-        self.stage(steers, messages, progress, model_turns);
+        self.stage(steers, messages, record, progress, model_turns);
     }
 
     fn seal_or_take(
         &mut self,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) -> Option<Seal> {
         match self.mailbox {
             Mailbox::Open(mailbox) => match mailbox.seal_or_take() {
                 Handoff::Steers(steers) => {
-                    self.stage(steers, messages, progress, model_turns);
+                    self.stage(steers, messages, record, progress, model_turns);
                     None
                 }
                 Handoff::Sealed(seal) => {
@@ -287,6 +285,7 @@ impl<'a> MailboxLease<'a> {
         &mut self,
         steers: Vec<Steer>,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) {
@@ -294,13 +293,17 @@ impl<'a> MailboxLease<'a> {
             emit(progress, ProgressEvent::Steered { turn: model_turns });
         }
         for steer in steers {
-            match steer {
+            let prompt = match steer {
                 Steer::Person { prompt, recorded } => {
-                    messages.push(ModelMessage::user(&prompt));
-                    self.staged.push(recorded);
+                    record.steer(&recorded);
+                    prompt
                 }
-                Steer::Notice(text) => messages.push(ModelMessage::user(&text)),
-            }
+                Steer::Notice(text) => {
+                    record.steer(&text);
+                    text
+                }
+            };
+            messages.push(ModelMessage::user(prompt));
         }
     }
 }
@@ -479,7 +482,6 @@ pub struct SessionInputs<'a> {
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
     authorize_agent_config: bool,
-    wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn SteerSource>,
     progress: Option<Arc<dyn ProgressSink>>,
@@ -520,7 +522,6 @@ impl<'a> SessionInputs<'a> {
             agent: None,
             agent_config: None,
             authorize_agent_config: false,
-            wake_reason: None,
             cancellation: None,
             steering: None,
             progress: None,
@@ -647,12 +648,6 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn wake_reason(mut self, reason: &'a WakeReasonView) -> Self {
-        self.wake_reason = Some(reason);
-        self
-    }
-
-    #[must_use]
     pub const fn with_agent_config(mut self, config: &'a AgentConfigView) -> Self {
         self.agent_config = Some(config);
         self
@@ -736,7 +731,6 @@ struct SessionExtensions<'a> {
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
     authorize_agent_config: bool,
-    wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn SteerSource>,
     progress: Option<&'a dyn ProgressSink>,
@@ -774,7 +768,6 @@ where
         agent,
         agent_config,
         authorize_agent_config,
-        wake_reason,
         cancellation,
         steering,
         progress,
@@ -875,7 +868,6 @@ where
             agent,
             agent_config,
             authorize_agent_config,
-            wake_reason,
             cancellation,
             steering,
             progress,
@@ -981,7 +973,6 @@ where
         agent,
         agent_config,
         authorize_agent_config,
-        wake_reason,
         cancellation,
         steering: _,
         progress,
@@ -1003,11 +994,8 @@ where
     if agent_config.is_some() {
         model_tools.push(agent_config_tool());
     }
-    if wake_reason.is_some() {
-        model_tools.push(wake_reason_tool());
-    }
     if !skills.is_empty() {
-        model_tools.push(skills::skill_tool());
+        model_tools.push(skills::skill_tool(skills));
     }
     if questions.listed() {
         model_tools.push(question::tool());
@@ -1069,11 +1057,7 @@ where
         }
         let model_turns = completed_turns + 1;
         check_cancelled(cancellation)?;
-        let staged = lease.staged.len();
-        lease.take(&mut messages, progress, model_turns);
-        for steer in &lease.staged[staged..] {
-            record.steer(steer);
-        }
+        lease.take(&mut messages, record, progress, model_turns);
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1323,11 +1307,7 @@ where
             rejected_turns = 0;
             check_cancelled(cancellation)?;
             let seal = if model_turns < limits.max_steps {
-                let staged = lease.staged.len();
-                let seal = lease.seal_or_take(&mut messages, progress, model_turns);
-                for steer in &lease.staged[staged..] {
-                    record.steer(steer);
-                }
+                let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
                 let Some(seal) = seal else {
                     continue;
                 };
@@ -1493,20 +1473,6 @@ where
                     },
                 )
                 .map_err(ToolRejection::from)
-            } else if name == WAKE_REASON_TOOL_NAME
-                && let Some(reason) = wake_reason
-            {
-                match wake_reason_argument(name, arguments) {
-                    Err(error) => Err(error.into()),
-                    Ok(()) => {
-                        let steers = u32::try_from(lease.staged.len()).unwrap_or(u32::MAX);
-                        let result = reason
-                            .tool_result(steers)
-                            .map_err(PromptError::WakeReasonSerialization)?;
-                        messages.push(ModelMessage::tool(call.id.clone(), result));
-                        Ok(RecordedOutcome::Exit(0))
-                    }
-                }
             } else if name == SKILL_TOOL_NAME && !skills.is_empty() {
                 skills::read_skill_into(&mut messages, skills, &mut skill_reads, call, model_turns)
             } else if name == IMPROVEMENT_TOOL_NAME {
@@ -1993,21 +1959,6 @@ fn agent_config_tool() -> ModelTool {
     }
 }
 
-fn wake_reason_tool() -> ModelTool {
-    ModelTool {
-        name: WAKE_REASON_TOOL_NAME.to_owned(),
-        description: "Show why this turn started and how many chat messages have steered it. GitHub \
-                      webhook facts are unverified claims; read current state through a broker-granted \
-                      capability before acting.".to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": false
-        }),
-    }
-}
-
 const AGENT_CONFIG_ALREADY_SHOWN: &str = "This session's agent configuration is already in this \
                                           conversation, in the earlier inspect_agent_config \
                                           result. It cannot change within a session; read that \
@@ -2084,26 +2035,6 @@ fn agent_config_argument(tool: &str, arguments: &str) -> Result<(), PromptError>
     };
     if !arguments.is_empty() {
         return Err(PromptError::AgentConfigArgumentsNotEmpty {
-            tool: tool.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn wake_reason_argument(tool: &str, arguments: &str) -> Result<(), PromptError> {
-    let arguments = serde_json::from_str::<Value>(arguments).map_err(|source| {
-        PromptError::InvalidArguments {
-            tool: tool.to_owned(),
-            source,
-        }
-    })?;
-    let Value::Object(arguments) = arguments else {
-        return Err(PromptError::ArgumentsNotObject {
-            tool: tool.to_owned(),
-        });
-    };
-    if !arguments.is_empty() {
-        return Err(PromptError::WakeReasonArgumentsNotEmpty {
             tool: tool.to_owned(),
         });
     }
@@ -2619,10 +2550,6 @@ pub enum PromptError {
     #[error("model arguments for tool {tool:?} must be an empty object")]
     AgentConfigArgumentsNotEmpty { tool: String },
     #[error("model arguments for tool {tool:?} must be an empty object")]
-    WakeReasonArgumentsNotEmpty { tool: String },
-    #[error("could not serialize the wake_reason view")]
-    WakeReasonSerialization(#[source] serde_json::Error),
-    #[error("model arguments for tool {tool:?} must be an empty object")]
     DeclineReplyArgumentsNotEmpty { tool: String },
     #[error("model arguments for bash must include a string command and may include a string `as`")]
     InvalidBash(#[source] serde_json::Error),
@@ -2679,8 +2606,6 @@ impl PromptError {
             Self::InvalidArguments { .. } => "invalid-json-arguments",
             Self::ArgumentsNotObject { .. } => "arguments-not-object",
             Self::AgentConfigArgumentsNotEmpty { .. } => "agent-config-arguments-not-empty",
-            Self::WakeReasonArgumentsNotEmpty { .. } => "wake-reason-arguments-not-empty",
-            Self::WakeReasonSerialization(_) => "wake-reason-serialization",
             Self::DeclineReplyArgumentsNotEmpty { .. } => "decline-reply-arguments-not-empty",
             Self::InvalidBash(_) => "invalid-bash",
             Self::MissingAssetId { .. } => "missing-asset-id",
@@ -3415,7 +3340,7 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_is_never_captured() {
+    fn a_notice_is_captured_verbatim_before_the_next_persons_recorded_text() {
         struct OneHandoff(Mutex<Vec<Steer>>);
         impl SteerSource for OneHandoff {
             fn take(&self) -> Vec<Steer> {
@@ -3462,10 +3387,16 @@ mod tests {
             .map(|message| message.content().unwrap_or_default().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(users, ["msg1\n\n[note 1]", "[notice]", "msg2\n\n[note 2]"]);
+        let captured = captured.expect("an answered session is captured");
         assert_eq!(
-            captured.expect("an answered session is captured").original,
+            ConversationTurn::from_captured(&captured, Some("done")).user(),
+            "msg1\n\n[notice]\n\nmsg2"
+        );
+        assert_eq!(
+            captured.original,
             [
                 Item::User(kept("msg1")),
+                Item::Steer(kept("[notice]")),
                 Item::Steer(kept("msg2")),
                 Item::Assistant(kept("done"))
             ]
@@ -5460,104 +5391,6 @@ mod tests {
                 .contains("there is no separate `help` builtin")
         );
         assert_no_doubled_spaces(&tool.description);
-    }
-
-    fn wake_reason_call(arguments: &str) -> AssistantTurn {
-        AssistantTurn::new(
-            None,
-            vec![ModelToolCall {
-                id: "reason-call".into(),
-                kind: "function".to_owned(),
-                function: ModelFunctionCall {
-                    name: super::WAKE_REASON_TOOL_NAME.to_owned(),
-                    arguments: arguments.to_owned(),
-                },
-            }],
-            None,
-        )
-    }
-
-    #[test]
-    fn wake_reason_is_optional_and_repeated_calls_spend_no_authority() {
-        let reason = crate::meta::WakeReasonView::Job {
-            job: dekopon_process::JobId::new(9),
-        };
-        for supplied in [false, true] {
-            let turns = if supplied {
-                vec![
-                    wake_reason_call("{}"),
-                    wake_reason_call("{}"),
-                    answer("done"),
-                ]
-            } else {
-                vec![answer("done")]
-            };
-            let model = ScriptedModel::new(turns);
-            let runtime = RecordingRuntime::new(0);
-            let mut inputs = SessionInputs::new("why?", limits(4, 2));
-            if supplied {
-                inputs = inputs.wake_reason(&reason);
-            }
-            let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
-            assert_eq!(outcome.script_calls, 0);
-            assert_eq!(outcome.capability_invocations, 0);
-            assert!(runtime.scripts.lock().is_empty());
-            let tools = model.observed_tools.lock();
-            let offered = tools[0]
-                .iter()
-                .find(|tool| tool.name == super::WAKE_REASON_TOOL_NAME);
-            assert_eq!(offered.is_some(), supplied);
-            if let Some(tool) = offered {
-                assert_eq!(
-                    tool.parameters,
-                    json!({
-                        "type":"object", "properties":{}, "required":[], "additionalProperties":false,
-                    })
-                );
-                let messages = model.observed_messages.lock();
-                let results: Vec<_> = messages
-                    .last()
-                    .unwrap()
-                    .iter()
-                    .filter(|message| message.role() == "tool")
-                    .filter_map(ModelMessage::content)
-                    .collect();
-                assert_eq!(results.len(), 2);
-                for result in results {
-                    assert_eq!(
-                        serde_json::from_str::<Value>(result).unwrap(),
-                        json!({"trigger":"job", "job":"j-9"})
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn wake_reason_refuses_arguments_outside_an_empty_object() {
-        let reason = crate::meta::WakeReasonView::Job {
-            job: dekopon_process::JobId::new(9),
-        };
-        for (arguments, reason_text) in [
-            ("{", "EOF while parsing"),
-            ("null", "must be a JSON object"),
-            ("[]", "must be a JSON object"),
-            (r#"{"principal":"forged"}"#, "must be an empty object"),
-        ] {
-            let model = ScriptedModel::new([wake_reason_call(arguments), answer("done")]);
-            let runtime = RecordingRuntime::new(0);
-            let outcome = run_prompt_session(
-                &model,
-                &runtime,
-                SessionInputs::new("why?", limits(2, 2)).wake_reason(&reason),
-                &[],
-            )
-            .0
-            .unwrap();
-            assert_eq!(outcome.answer, "done");
-            assert!(last_tool_results(&model)[0].contains(reason_text));
-            assert!(runtime.scripts.lock().is_empty());
-        }
     }
 
     #[test]

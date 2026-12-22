@@ -118,8 +118,8 @@ API offers on a granted model. The budget bounds the spend.
 - Dependency or compiler compromise, side channels, and denial of service from model endpoints or
   component compilation are out of scope.
 - Runner logins require helper attestation. Runner-session isolation is out of scope.
-- Gateway controls identify the calling principal and agent. Cached keys delay revocation.
-  Once caches expire, a key-list outage stops controls but leaves chat and other tools available.
+- Gateway controls identify the calling principal and agent. During an outage, each daemon
+  trusts its last key list. Revocation waits until it fetches a list without the key.
 - Agent inspection exposes gateway and broker paths across the deployment. Compare each serving
   `config` blob ID with the file’s GitHub `sha` at merge. Rendering can change the bytes.
 - Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).

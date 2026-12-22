@@ -319,7 +319,7 @@ impl Drain {
             if self.requests.send(Request { mode, reply }).await.is_err() {
                 return self.failed();
             }
-            match result.await {
+            match dekopon_sync::wait("participants.reply", result).await {
                 Ok(batch) => batch,
                 Err(_) => self.failed(),
             }

@@ -38,6 +38,7 @@ tokio.workspace = true
 wasmtime = { workspace = true, features = ["async"] }
 
 [dev-dependencies]
+dekopon-core = { workspace = true, features = ["tls"] }
 wasm-encoder = "=0.262.0"
 # Inline adversarial components exercise post-return traps and fuel cancellation, not guest builds.
 wasmtime = { workspace = true, features = ["wat"] }
@@ -50,7 +51,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls.workspace = true
 tokio-rustls = { version = "0.26.4", default-features = false }
 
 [lints]

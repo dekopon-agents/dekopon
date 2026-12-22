@@ -13,31 +13,49 @@ const SKILL_ALREADY_SHOWN: &str = "That skill text is already in this conversati
 
 const PROMPT_BLOCK_PREFIX: &str = "Skills. When a request matches one, call `read_skill` with its name before you start, and follow it.";
 
+fn ordered_skills(skills: &[Skill]) -> Vec<&Skill> {
+    let mut ordered = skills.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|skill| skill.name());
+    ordered
+}
+
 #[must_use]
 pub(crate) fn prompt_block(skills: &[Skill]) -> Option<String> {
     if skills.is_empty() {
         return None;
     }
-    let mut block = format!("{PROMPT_BLOCK_PREFIX}\n");
-    let mut ordered = skills.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| left.name().as_str().cmp(right.name().as_str()));
-    for skill in ordered {
+    let ordered = ordered_skills(skills);
+    let prefix = if skills.iter().any(Skill::is_open) {
+        "Skills. When a request matches one, follow it. If its text isn't below, call `read_skill` with its name before you start."
+    } else {
+        PROMPT_BLOCK_PREFIX
+    };
+    let mut block = format!("{prefix}\n");
+    for skill in &ordered {
         block.push_str("\n- ");
         block.push_str(skill.name().as_str());
         block.push_str(": ");
         block.push_str(skill.description());
     }
+    for skill in ordered.into_iter().filter(|skill| skill.is_open()) {
+        block.push_str("\n\n");
+        block.push_str(&render_skill(skill));
+    }
     Some(block)
 }
 
-pub(crate) fn skill_tool() -> ModelTool {
+pub(crate) fn skill_tool(skills: &[Skill]) -> ModelTool {
+    let names = ordered_skills(skills)
+        .into_iter()
+        .map(Skill::name)
+        .collect::<Vec<_>>();
     ModelTool {
         name: SKILL_TOOL_NAME.to_owned(),
         description: "Read a listed skill, or one of its files with `resource`.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "name": { "type": "string" },
+                "name": { "type": "string", "enum": names },
                 "resource": { "type": "string", "description": "A file path the skill names." }
             },
             "required": ["name"],
@@ -72,31 +90,31 @@ pub(crate) fn read_skill_into(
             format!("No skill by that name is mounted for this agent. Mounted skills: {mounted}."),
         ));
     };
-    let (result, resource_path) = match resource {
-        None => (render_skill(skill), None),
-        Some(path) => match skill.resource(&path) {
-            Some(resource) => (
-                format!("# {}/{}\n\n{}", skill.name(), resource.path, resource.text),
-                Some(resource.path.clone()),
-            ),
-            None => {
-                return Err(ToolRejection::new(
+    let resource = resource
+        .as_deref()
+        .map(|path| {
+            skill.resource(path).ok_or_else(|| {
+                ToolRejection::new(
                     PromptError::UnknownSkillResource,
                     format!(
                         "Skill `{}` has no resource by that path. {}",
                         skill.name(),
                         resource_listing(skill)
                     ),
-                ));
-            }
-        },
-    };
-    let key = (skill.name().to_string(), resource_path.clone());
+                )
+            })
+        })
+        .transpose()?;
+    let resource_path = resource.map(|resource| resource.path.as_str());
+    let key = (skill.name().to_string(), resource_path.map(str::to_owned));
     let repeated = !reads.shown.insert(key);
-    let result = if repeated {
-        SKILL_ALREADY_SHOWN.to_owned()
-    } else {
-        result
+    let result = match resource {
+        None if skill.is_open() => {
+            "This skill is already open. Read its text above in the system message.".to_owned()
+        }
+        _ if repeated => SKILL_ALREADY_SHOWN.to_owned(),
+        None => render_skill(skill),
+        Some(resource) => format!("# {}/{}\n\n{}", skill.name(), resource.path, resource.text),
     };
     tracing::info!(
         target: "dekopon_agent::audit",
@@ -105,7 +123,7 @@ pub(crate) fn read_skill_into(
             model.turn = model_turn,
             gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
             skill.name = skill.name().as_str(),
-            skill.resource = resource_path.as_deref().unwrap_or_default(),
+            skill.resource = resource_path.unwrap_or_default(),
             skill.bytes = result.len(),
             skill.repeated = repeated,
         },

@@ -738,35 +738,6 @@ impl GithubEvent {
             .as_ref()
             .map_or_else(|| name.clone(), |action| format!("{name}.{action}"))
     }
-    pub fn note(&self) -> String {
-        let mut line = format!(
-            "[gateway: unverified GitHub {} claim] repository {}; action {}; {}; delivery {}.",
-            self.label().split('.').next().unwrap_or_default(),
-            self.repository.full_name,
-            self.action.as_ref().map_or("none", GithubWord::as_str),
-            match self.thread() {
-                GithubThread::Number(n) => format!("#{n}"),
-                GithubThread::Repository => "repository".to_owned(),
-            },
-            self.delivery
-        );
-        if let Some(sha) = &self.author_set.head_sha {
-            line.push_str(&format!(" head {sha};"));
-        }
-        if let Target::Run { run } = &self.target
-            && let Some(id) = run.id
-        {
-            let association = match self.thread() {
-                GithubThread::Number(n) => format!("#{n}"),
-                GithubThread::Repository => "none".to_owned(),
-            };
-            line.push_str(&format!(" run {id}; associated PR {association};"));
-        }
-        if let Some(conclusion) = &self.author_set.conclusion {
-            line.push_str(&format!(" conclusion {conclusion};"));
-        }
-        line
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -801,11 +772,14 @@ impl GithubBatch {
         self.0.extend_from_slice(&other.0);
         true
     }
-    pub fn note(&self) -> String {
-        let mut lines = self.0.iter().map(GithubEvent::note).collect::<Vec<_>>();
-        lines.push("No associated PR means report only.".to_owned());
-        lines.push("Read current state through a broker-granted capability before acting. Call wake_reason for every fact.".to_owned());
-        lines.join("\n")
+    pub fn note(&self) -> Result<String, serde_json::Error> {
+        let mut text =
+            String::from("[gateway: GitHub sent these events. All fields are unverified.]");
+        for event in &self.0 {
+            text.push('\n');
+            text.push_str(&serde_json::to_string(event)?);
+        }
+        Ok(text)
     }
 }
 impl<'de> Deserialize<'de> for GithubBatch {
@@ -820,35 +794,6 @@ mod tests {
     use serde_json::json;
     fn event(name: &str) -> GithubEvent {
         serde_json::from_value(json!({"delivery":"delivery-1","event":name,"repository":{"id":10,"fullName":"owner/repo"},"actor":{"id":1},"number":7,"kind":"none","authorSet":{"actorLogin":"name[bot]"}})).unwrap()
-    }
-    #[test]
-    fn run_note_names_the_associated_pull_request_or_none() {
-        for (numbers, thread, association) in
-            [(vec![7], "#7", "#7"), (vec![], "repository", "none")]
-        {
-            let mut e = event("workflow_run");
-            e.target = Target::Run {
-                run: RunFacts {
-                    id: Some(GithubId::new(3).unwrap()),
-                    pull_requests: Some(
-                        BoundedVec::new(
-                            numbers
-                                .into_iter()
-                                .map(|n| GithubNumber::new(n).unwrap())
-                                .collect(),
-                        )
-                        .unwrap(),
-                    ),
-                    ..RunFacts::default()
-                },
-            };
-            assert_eq!(
-                e.note(),
-                format!(
-                    "[gateway: unverified GitHub workflow_run claim] repository owner/repo; action none; {thread}; delivery delivery-1. run 3; associated PR {association};"
-                )
-            );
-        }
     }
     #[test]
     fn every_family_keys_by_its_number_or_the_repository() {

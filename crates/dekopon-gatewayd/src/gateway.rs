@@ -1785,6 +1785,18 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
 
 fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
     match problem {
+        GatewaydError::Catalog(dekopon_config::ConfigError::Invalid { problems, .. }) => {
+            let mut entries = Vec::new();
+            for item in problems {
+                if let dekopon_config::CatalogProblem::UnmountedOpenSkill { .. } = item {
+                    entries.push(("catalog", item.to_string()));
+                }
+            }
+            if entries.len() < problems.len() {
+                entries.push(("catalog", problem.to_string()));
+            }
+            entries
+        }
         GatewaydError::Config(config::ConfigError::Invalid { path, problems }) => problems
             .iter()
             .map(|item| ("configuration", format!("{}: {}", path.display(), item)))
