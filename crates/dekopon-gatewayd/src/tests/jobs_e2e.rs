@@ -820,9 +820,9 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
         assert_eq!(turn.user(), "person said this");
 
         let live = models.prompt(2);
-        assert_eq!(live.last().unwrap(), &("user".into(), text));
         let (role, previous) = &live[live.len() - 2];
         let next = if restart {
+            assert_eq!(live.last().unwrap(), &("user".into(), text));
             assert_eq!(role, "tool");
             let result: Value = serde_json::from_str(previous.lines().next().unwrap()).unwrap();
             assert_eq!(result["output"], "finished");
@@ -831,6 +831,8 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
         } else {
             assert_eq!(role, "assistant");
             assert_eq!(previous, "draft");
+            let shown = format!("{text}\n\n{}", steering_e2e::WITHHELD);
+            assert_eq!(live.last().unwrap(), &("user".into(), shown));
             runner
         };
         run(next, message("what did the job say?")).await;

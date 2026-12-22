@@ -85,8 +85,8 @@ pub enum SlackExperience {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Steering {
-    #[default]
     Abort,
+    #[default]
     Boundary,
     Queue,
 }
