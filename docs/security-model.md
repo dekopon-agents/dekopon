@@ -120,6 +120,8 @@ API offers on a granted model. The budget bounds the spend.
 - Runner logins require helper attestation. Runner-session isolation is out of scope.
 - Gateway controls identify the calling principal and agent. Cached keys delay revocation.
   Once caches expire, a key-list outage stops controls but leaves chat and other tools available.
+- Agent inspection exposes gateway and broker paths across the deployment. Compare each serving
+  `config` blob ID with the file’s GitHub `sha` at merge. Rendering can change the bytes.
 - Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).
 - Whoever reads the telemetry store reads every conversation.
 - If something hostile already runs as root or as the broker's user, you've lost.

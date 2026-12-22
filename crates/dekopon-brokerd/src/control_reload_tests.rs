@@ -163,9 +163,13 @@ async fn assert_policy_reload(operation: Operation) {
         &root.join("policies.cedar"),
         format!("{policy}\n@id(\"deny-operation\") forbid(principal, action == Dekopon::Action::\"{}\", resource);\n", operation.capability).as_bytes(),
     );
-    let (next_digest, prepared) = owner.prepare(&old_digest, uid).await;
+    let (next_digest, prepared) =
+        crate::tests::digest_outcome(owner.prepare(&old_digest, uid).await);
     assert_eq!(prepared, GenerationOutcome::Prepared);
-    assert_eq!(owner.commit(&next_digest, uid), GenerationOutcome::Applied);
+    assert_eq!(
+        owner.commit(&next_digest, uid).outcome,
+        GenerationOutcome::Applied
+    );
 
     let fresh = inspect(
         Arc::clone(&owner.active().ready.broker),

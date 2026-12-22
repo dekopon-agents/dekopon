@@ -14,6 +14,7 @@ use dekopon_broker_protocol::{
     BrokerClient, BrokerSocketDiscovery, ChatTransportKind, ClientError, ConversationKind,
     ConversationKindMatch, ConversationMatch, ConversationMatchProblem, DEFAULT_IO_TIMEOUT,
     DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError, ResolvedBrokerSocket, RouteKind,
+    gateway_control::ConfigFile,
 };
 use dekopon_config::{Projection, ProjectionError};
 use dekopon_core::{
@@ -2343,13 +2344,54 @@ pub(crate) async fn source_snapshot(
     catalog: Option<&dekopon_config::LocalCatalog>,
     expected_uid: u32,
 ) -> Result<SourceSnapshot, ConfigError> {
+    let loaded = catalog.map(loaded_catalog_bytes).transpose()?;
+    read_snapshot(source, loaded.as_ref(), expected_uid).await
+}
+
+pub(crate) async fn serving_sources(
+    config_path: &Path,
+    catalog: &dekopon_config::LocalCatalog,
+    ca_bundles: &BTreeMap<PathBuf, RawCandidate>,
+    expected_uid: u32,
+) -> Result<(GatewaySources, Vec<ConfigFile>), ConfigError> {
+    let config = source_snapshot(config_path, None, expected_uid).await?;
+    let loaded = loaded_catalog_bytes(catalog)?;
+    let catalog = read_snapshot(catalog.source(), Some(&loaded), expected_uid).await?;
+    let mut files: Vec<_> = loaded
+        .into_values()
+        .filter_map(|entry| match entry {
+            CatalogEntry::File { path, bytes } => Some(ConfigFile::from_bytes(&path, bytes)),
+            CatalogEntry::Listing(_) => None,
+        })
+        .collect();
+    files.extend(
+        config
+            .0
+            .iter()
+            .map(|(path, bytes)| ConfigFile::at_root(path, bytes)),
+    );
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok((
+        GatewaySources {
+            config,
+            catalog,
+            ca_bundles: ca_bundles.clone(),
+        },
+        files,
+    ))
+}
+
+async fn read_snapshot(
+    source: &Path,
+    loaded: Option<&BTreeMap<PathBuf, CatalogEntry<'_>>>,
+    expected_uid: u32,
+) -> Result<SourceSnapshot, ConfigError> {
     let mut paths = if source.is_dir() {
         scan_gateway_directory(source, expected_uid)?
     } else {
         vec![source.to_path_buf()]
     };
-    let loaded = catalog.map(loaded_catalog_bytes).transpose()?;
-    if let Some(loaded) = &loaded {
+    if let Some(loaded) = loaded {
         paths.extend(loaded.keys().cloned());
     }
     paths.sort();
@@ -2363,19 +2405,40 @@ pub(crate) async fn source_snapshot(
         && !entries
             .iter()
             .map(|(path, bytes)| (path, bytes.as_slice()))
-            .eq(loaded.iter().map(|(path, bytes)| (path, bytes.as_ref())))
+            .eq(loaded.iter().map(|(path, entry)| (path, entry.bytes())))
     {
         return Err(ConfigError::ChangedDuringLoad);
     }
     Ok(SourceSnapshot(entries))
 }
 
+enum CatalogEntry<'a> {
+    File { path: PathBuf, bytes: &'a [u8] },
+    Listing(Vec<u8>),
+}
+
+impl CatalogEntry<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::File { bytes, .. } => bytes,
+            Self::Listing(bytes) => bytes,
+        }
+    }
+}
+
 fn loaded_catalog_bytes(
     catalog: &dekopon_config::LocalCatalog,
-) -> Result<BTreeMap<PathBuf, Cow<'_, [u8]>>, ConfigError> {
+) -> Result<BTreeMap<PathBuf, CatalogEntry<'_>>, ConfigError> {
     let mut loaded = BTreeMap::new();
     for (path, text) in catalog.files() {
-        record_loaded(&mut loaded, path.clone(), Cow::Borrowed(text.as_bytes()))?;
+        record_loaded(
+            &mut loaded,
+            path.clone(),
+            CatalogEntry::File {
+                path: path.file_name().ok_or(ConfigError::MissingParent)?.into(),
+                bytes: text.as_bytes(),
+            },
+        )?;
     }
     let root = catalog.source();
     let base = if root.is_dir() {
@@ -2390,7 +2453,23 @@ fn loaded_catalog_bytes(
                 .instructions
                 .as_deref()
                 .ok_or(ConfigError::ChangedDuringLoad)?;
-            record_loaded(&mut loaded, base.join(file), Cow::Borrowed(text.as_bytes()))?;
+            let path = if file.is_absolute()
+                || file
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                PathBuf::from(file.file_name().ok_or(ConfigError::MissingParent)?)
+            } else {
+                file.clone()
+            };
+            record_loaded(
+                &mut loaded,
+                base.join(file),
+                CatalogEntry::File {
+                    path,
+                    bytes: text.as_bytes(),
+                },
+            )?;
         }
         let id = agent
             .metadata
@@ -2399,23 +2478,30 @@ fn loaded_catalog_bytes(
             .map_err(|_invalid| ConfigError::InvalidCatalogAgent)?;
         for skill in catalog.agent_skills(&id) {
             let root = skill.source();
+            let relative = Path::new(skill.name().as_str());
             record_loaded(
                 &mut loaded,
                 root.join(dekopon_core::SKILL_FILE_NAME),
-                Cow::Borrowed(skill.file().as_bytes()),
+                CatalogEntry::File {
+                    path: relative.join(dekopon_core::SKILL_FILE_NAME),
+                    bytes: skill.file().as_bytes(),
+                },
             )?;
             for resource in skill.resources() {
                 record_loaded(
                     &mut loaded,
                     root.join(&resource.path),
-                    Cow::Borrowed(resource.text.as_bytes()),
+                    CatalogEntry::File {
+                        path: relative.join(&resource.path),
+                        bytes: resource.text.as_bytes(),
+                    },
                 )?;
             }
             for (directory, names) in skill.directories() {
                 record_loaded(
                     &mut loaded,
                     directory.clone(),
-                    Cow::Owned(listing_bytes(directory, names)?),
+                    CatalogEntry::Listing(listing_bytes(directory, names)?),
                 )?;
             }
         }
@@ -2424,16 +2510,20 @@ fn loaded_catalog_bytes(
 }
 
 fn record_loaded<'a>(
-    loaded: &mut BTreeMap<PathBuf, Cow<'a, [u8]>>,
+    loaded: &mut BTreeMap<PathBuf, CatalogEntry<'a>>,
     path: PathBuf,
-    bytes: Cow<'a, [u8]>,
+    bytes: CatalogEntry<'a>,
 ) -> Result<(), ConfigError> {
     match loaded.entry(path) {
         std::collections::btree_map::Entry::Vacant(entry) => {
             entry.insert(bytes);
             Ok(())
         }
-        std::collections::btree_map::Entry::Occupied(entry) if *entry.get() == bytes => Ok(()),
+        std::collections::btree_map::Entry::Occupied(entry)
+            if entry.get().bytes() == bytes.bytes() =>
+        {
+            Ok(())
+        }
         std::collections::btree_map::Entry::Occupied(_) => Err(ConfigError::ChangedDuringLoad),
     }
 }

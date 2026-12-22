@@ -168,7 +168,7 @@ pub fn openapi() -> serde_json::Value {
                     "responses": {
                         "200": {
                             "description": "Currently configured route",
-                            "content": {"application/json": {"schema": schemars::schema_for!(AgentInspection)}}
+                            "content": {"application/json": {"schema": inline_schema::<AgentInspection>()}}
                         },
                         "400": {"description": "Unexpected request input"},
                         "401": {"description": "Missing or invalid broker assertion"},
@@ -359,6 +359,7 @@ async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> R
         configured_model: route.model.name().to_owned(),
         max_steps: route.limits.max_steps,
         max_capability_calls: route.limits.max_capability_calls,
+        config: generation.config.clone(),
     })
     .into_response()
 }

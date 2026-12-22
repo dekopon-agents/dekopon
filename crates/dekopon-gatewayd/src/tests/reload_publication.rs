@@ -141,12 +141,17 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
         let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
         let initial = candidate.routes.route(&message("before")).unwrap().steering;
         let next_broker = if same_broker_digest { "b" } else { "a" }.repeat(64);
+        let policy = dekopon_broker_protocol::gateway_control::ConfigFile::at_root(
+            Path::new("policy.cedar"),
+            b"// new",
+        );
         let response = |outcome| ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
+            response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
+                files: vec![policy.clone()],
                 digest: next_broker.clone(),
                 outcome,
-            },
+            }),
         };
         let mut broker =
             BrokerFixture::answering(root.path(), [response(preparation), response(confirmation)]);
@@ -163,6 +168,12 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
         assert_eq!(
             gateway.digest_for_test() != prior_digest,
             published && (gateway_edit || !same_broker_digest)
+        );
+        let confirmed =
+            confirmation == GenerationOutcome::Applied || preparation == GenerationOutcome::Active;
+        assert_eq!(
+            gateway.generation_for_test().config.broker,
+            confirmed.then_some(policy).into_iter().collect::<Vec<_>>()
         );
         let (selected, words) = gateway.snapshot_for_test(&message("after")).unwrap();
         assert_eq!(
@@ -294,10 +305,7 @@ async fn dispatched_message_starts_on_its_captured_generation_after_route_remova
         root.path(),
         [ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
@@ -342,10 +350,11 @@ async fn refused_broker_digest_is_adopted_for_next_prepare_and_publication() {
     let current = "c".repeat(64);
     let response = |outcome| ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation {
+        response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
+            files: Vec::new(),
             digest: current.clone(),
             outcome,
-        },
+        }),
     };
     let mut broker = BrokerFixture::answering(
         root.path(),
@@ -417,10 +426,11 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
         root.path(),
         [ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
+            response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
+                files: Vec::new(),
                 digest: broker_digest.clone(),
                 outcome: GenerationOutcome::Active,
-            },
+            }),
         }],
     );
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
@@ -434,6 +444,7 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
     .with_reload(path.clone(), candidate, broker_digest)
     .unwrap();
     let before = gateway.digest_for_test();
+    let original = gateway.generation_for_test();
 
     let mut config: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path).unwrap()).unwrap();
     let root_mapping = config.as_mapping_mut().unwrap();
@@ -458,6 +469,7 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
 
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
+    assert_eq!(gateway.generation_for_test().config, original.config);
     assert_eq!(
         gateway.digest_for_test(),
         before,
@@ -490,14 +502,21 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let policy = |bytes: &[u8]| {
+        dekopon_broker_protocol::gateway_control::ConfigFile::at_root(
+            Path::new("rules.cedar"),
+            bytes,
+        )
+    };
     let mut sequence = 0;
     let mut broker = BrokerFixture::scripted(root.path(), move |_, _| {
         sequence += 1;
         let response = match sequence {
-            1 => BrokerResponse::Generation {
+            1 => BrokerResponse::Generation(dekopon_broker_protocol::Generation {
+                files: vec![policy(b"prepared")],
                 digest: "a".repeat(64),
                 outcome: GenerationOutcome::Prepared,
-            },
+            }),
             2 => BrokerResponse::Error {
                 code: dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE.into(),
                 message: "unavailable".into(),
@@ -506,14 +525,16 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
                 code: "private-code".into(),
                 message: "unavailable".into(),
             },
-            4 => BrokerResponse::Generation {
+            4 => BrokerResponse::Generation(dekopon_broker_protocol::Generation {
+                files: vec![policy(b"aborted")],
                 digest: "a".repeat(64),
                 outcome: GenerationOutcome::Aborted,
-            },
-            _ => BrokerResponse::Generation {
+            }),
+            _ => BrokerResponse::Generation(dekopon_broker_protocol::Generation {
+                files: vec![policy(b"active")],
                 digest: "a".repeat(64),
                 outcome: GenerationOutcome::Active,
-            },
+            }),
         };
         Some((
             ResponseEnvelope {
@@ -529,6 +550,7 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
     write_config(root.path(), &document);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
+    assert!(gateway.generation_for_test().config.broker.is_empty());
     assert_eq!(
         gateway
             .route_for_test(&message("still old"))
@@ -559,6 +581,7 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
     assert_eq!(refused[0].field("observation"), Some("remote-error"));
     assert!(!capture.events_text().contains("private-code"));
     gateway.reconcile().await;
+    assert!(gateway.generation_for_test().config.broker.is_empty());
     assert!(matches!(
         broker.request().await.request,
         BrokerRequest::ObserveGeneration
@@ -570,6 +593,10 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("cause"), Some("aborted"));
     gateway.reconcile().await;
+    assert_eq!(
+        gateway.generation_for_test().config.broker,
+        [policy(b"active")]
+    );
     assert_eq!(
         gateway
             .route_for_test(&message("confirmed later"))

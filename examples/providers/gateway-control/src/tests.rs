@@ -172,3 +172,52 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
         assert_eq!(result.stderr, format!("{}\n", expected.unwrap_or(reason)));
     }
 }
+
+#[test]
+fn inspect_selects_output_without_changing_the_capability_or_plain_input() {
+    for (args, expected) in [
+        (&["agent", "inspect"][..], json!({})),
+        (&["agent", "inspect", "--config"], json!({"config":true})),
+    ] {
+        assert!(matches!(propose(args, false), CommandRunOutcome::Proposed {
+            capability, input, secret_use: None
+        } if capability.as_str() == "gateway-control.agent.inspect" && input == expected));
+    }
+    let CommandRunOutcome::Rendered {
+        stdout, status: 0, ..
+    } = propose(&["agent", "inspect", "--help"], false)
+    else {
+        panic!("expected inspect help");
+    };
+    print!("{stdout}");
+    assert!(stdout.contains("thousands of tokens"));
+    assert!(stdout.contains("dekopon agent inspect --config | grep ' routes.yaml$'"));
+    assert!(stdout.contains("GitHub"));
+}
+
+#[test]
+fn inspect_keeps_plain_output_short_and_lists_one_line_per_config_file() {
+    let route =
+        r#"{"agent":"writer","configuredModel":"small","maxSteps":8,"maxCapabilityCalls":4}"#;
+    let mut view: serde_json::Value = serde_json::from_str(route).unwrap();
+    view["config"] = json!({
+        "gateway":[{"path":"routes.yaml","blob":"a"},{"path":"review/SKILL.md","blob":"b"}],
+        "broker":[{"path":"read policy\nnext.cedar","blob":"c"}]
+    });
+    let body = serde_json::to_vec(&view).unwrap();
+    for (reply, expected) in [
+        (Reply::Route, format!("{route}\n")),
+        (
+            Reply::Config,
+            "gateway a routes.yaml\ngateway b review/SKILL.md\nbroker c read policy\\nnext.cedar\n"
+                .into(),
+        ),
+    ] {
+        let mut out = Vec::new();
+        render(reply, &body, &mut out).unwrap();
+        assert_eq!(out, expected.as_bytes());
+    }
+    let error = render(Reply::Config, route.as_bytes(), &mut Vec::new()).unwrap_err();
+    assert!(matches!(error, ControlError::Inspection(_)));
+    println!("{error}");
+}

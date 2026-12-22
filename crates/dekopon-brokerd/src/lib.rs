@@ -49,7 +49,9 @@ use dekopon_broker::{
 };
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
-use dekopon_broker_protocol::ResponseEnvelope;
+use dekopon_broker_protocol::{
+    Generation, GenerationOutcome, ResponseEnvelope, gateway_control::ConfigFile,
+};
 use dekopon_capability::EffectKind;
 use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
 use dekopon_sync::offload;
@@ -566,6 +568,7 @@ enum Residents<'a> {
 
 struct Candidate {
     digest: String,
+    files: Vec<ConfigFile>,
     fingerprint: Option<PrivateFingerprint>,
     ready: Ready,
     socket_path: PathBuf,
@@ -575,6 +578,24 @@ struct Candidate {
     assets: Option<dekopon_http_host::asset::AssetDirectory>,
     locked_providers: Option<Vec<dekopon_broker_host::LockedProviderSource>>,
     snapshot: config::ConfigSnapshot,
+}
+
+impl Candidate {
+    fn generation(&self, outcome: GenerationOutcome) -> Generation {
+        Generation {
+            digest: self.digest.clone(),
+            files: self.files.clone(),
+            outcome,
+        }
+    }
+}
+
+fn refused_generation(digest: &str) -> Generation {
+    Generation {
+        digest: digest.to_owned(),
+        files: Vec::new(),
+        outcome: GenerationOutcome::Refused,
+    }
 }
 
 enum Loaded {
@@ -674,14 +695,9 @@ impl Coordination {
         self.state.lock().owned_by(uid)
     }
 
-    async fn prepare(
-        &self,
-        expected_active: &str,
-        uid: u32,
-    ) -> (String, dekopon_broker_protocol::GenerationOutcome) {
-        use dekopon_broker_protocol::GenerationOutcome;
+    async fn prepare(&self, expected_active: &str, uid: u32) -> Generation {
         let Ok(_permit) = self.loading.acquire().await else {
-            return (self.active().digest.clone(), GenerationOutcome::Refused);
+            return self.active().generation(GenerationOutcome::Refused);
         };
         let active = {
             let state = self.state.lock();
@@ -692,7 +708,7 @@ impl Coordination {
                     .as_ref()
                     .is_some_and(|(owner, _, _)| *owner != uid)
             {
-                return (state.active.digest.clone(), GenerationOutcome::Refused);
+                return state.active.generation(GenerationOutcome::Refused);
             }
             Arc::clone(&state.active)
         };
@@ -741,7 +757,7 @@ impl Coordination {
                     );
                 }
             }
-            return (active.digest.clone(), GenerationOutcome::Refused);
+            return active.generation(GenerationOutcome::Refused);
         };
         let next = {
             let mut state = self.state.lock();
@@ -752,16 +768,16 @@ impl Coordination {
                     .as_ref()
                     .is_some_and(|(owner, _, _)| *owner != uid)
             {
-                return (state.active.digest.clone(), GenerationOutcome::Refused);
+                return state.active.generation(GenerationOutcome::Refused);
             }
             state.reported = None;
             state.discard_prepared();
             match loaded {
                 Loaded::Unchanged => {
                     state.record_recovery();
-                    return (active.digest.clone(), GenerationOutcome::Active);
+                    return active.generation(GenerationOutcome::Active);
                 }
-                Loaded::Diff(_) => return (active.digest.clone(), GenerationOutcome::Refused),
+                Loaded::Diff(_) => return active.generation(GenerationOutcome::Refused),
                 Loaded::Candidate(next) => {
                     next.ready.scheduled.inherit_record_markers(
                         &active.ready.scheduled,
@@ -777,21 +793,20 @@ impl Coordination {
             .scheduled
             .inspect_records(Some(&next.digest))
             .await;
-        (next.digest.clone(), GenerationOutcome::Prepared)
+        next.generation(GenerationOutcome::Prepared)
     }
 
-    fn commit(&self, digest: &str, uid: u32) -> dekopon_broker_protocol::GenerationOutcome {
-        use dekopon_broker_protocol::GenerationOutcome;
+    fn commit(&self, digest: &str, uid: u32) -> Generation {
         let mut state = self.state.lock();
         if !state.owned_by(uid) {
-            return GenerationOutcome::Refused;
+            return refused_generation(digest);
         }
         let Some((owner, base, next)) = state.prepared.take() else {
-            return GenerationOutcome::Refused;
+            return refused_generation(digest);
         };
         if owner != uid || next.digest != digest || !Arc::ptr_eq(&base, &state.active) {
             state.prepared = Some((owner, base, next));
-            return GenerationOutcome::Refused;
+            return refused_generation(digest);
         }
         let categories = state.active.snapshot.changed_categories(&next.snapshot);
         state
@@ -820,22 +835,21 @@ impl Coordination {
             "broker.reload.applied"
         );
         state.record_recovery();
-        GenerationOutcome::Applied
+        state.active.generation(GenerationOutcome::Applied)
     }
 
-    fn abort(&self, digest: &str, uid: u32) -> dekopon_broker_protocol::GenerationOutcome {
-        use dekopon_broker_protocol::GenerationOutcome;
+    fn abort(&self, digest: &str, uid: u32) -> Generation {
         let mut state = self.state.lock();
         if state.owned_by(uid)
-            && state
-                .prepared
-                .as_ref()
-                .is_some_and(|(owner, _, next)| *owner == uid && next.digest == digest)
+            && let Some((owner, _, next)) = &state.prepared
+            && *owner == uid
+            && next.digest == digest
         {
+            let reply = next.generation(GenerationOutcome::Aborted);
             state.discard_prepared();
-            GenerationOutcome::Aborted
+            reply
         } else {
-            GenerationOutcome::Refused
+            refused_generation(digest)
         }
     }
 }
@@ -1120,6 +1134,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let assets = runtime.assets.clone();
     let fingerprint = runtime.fingerprint.take();
     let snapshot = config.snapshot.clone();
+    let files = std::mem::take(&mut config.files);
     let provider_count = config.providers.len();
     let resident_registry = match residents {
         Residents::Borrow(active) if reuse_registry => Some(active.ready.registry.clone()),
@@ -1199,6 +1214,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             (
                 Some(Loaded::Candidate(Box::new(Candidate {
                     digest,
+                    files,
                     fingerprint,
                     ready,
                     socket_path,

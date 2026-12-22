@@ -1,13 +1,10 @@
 mod spawn;
 
-use std::{
-    fmt,
-    io::{self, Write as _},
-};
+use std::{fmt, io};
 
 use dekopon_provider_sdk::{
     EffectKind, RiskLevel,
-    clap::{Parser, Subcommand},
+    clap::{Args, Parser, Subcommand},
     provider::{
         Capability, Code, Failure, Header, Http, HttpBuildError, HttpErrorCode, Proposal, Provider,
         Request, Settings, Stdout, Usage,
@@ -43,8 +40,11 @@ enum Resource {
 
 #[derive(Subcommand)]
 enum AgentOperation {
-    /// Read the configured model and limits for this agent's current route
-    Inspect,
+    /// Show this route's model and limits or check which config files are live
+    #[command(
+        after_help = "To check a merged change, pipe the long list through grep.\n  dekopon agent inspect --config | grep ' routes.yaml$'\nCompare column two with the file's sha from GitHub Contents at the merged revision."
+    )]
+    Inspect(InspectInput),
     /// Run a task on another model with optional text from stdin and print its answer
     Spawn(SpawnInput),
 }
@@ -75,8 +75,8 @@ impl Provider for Control {
                 operation: AgentOperation::Spawn(input),
             } => return Ok(Proposal::to::<Spawn>(input)),
             Resource::Agent {
-                operation: AgentOperation::Inspect,
-            } => Proposal::to::<Inspect>(Input {}),
+                operation: AgentOperation::Inspect(input),
+            } => Proposal::to::<Inspect>(input),
             Resource::Settings {
                 operation: SettingsOperation::Show,
             } => Proposal::to::<ReadSettings>(Input {}),
@@ -101,6 +101,15 @@ struct Endpoint {
     origin: Base,
 }
 
+#[derive(Args, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InspectInput {
+    /// List gateway and broker files as DAEMON BLOB PATH. This can cost thousands of tokens.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    config: bool,
+}
+
 struct Inspect;
 
 impl Capability for Inspect {
@@ -109,17 +118,26 @@ impl Capability for Inspect {
     const DESCRIPTION: &'static str = "Inspect the agent admitted for the current conversation";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
-    type Input = Input;
+    type Input = InspectInput;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;
 
     fn run(
-        _input: Input,
+        input: InspectInput,
         (http, settings): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), ControlError> {
         let request = gateway_request("GET", "/v1/agent", settings)?;
-        send(&http, request, Reply::Json, out)
+        send(
+            &http,
+            request,
+            if input.config {
+                Reply::Config
+            } else {
+                Reply::Route
+            },
+            out,
+        )
     }
 }
 
@@ -199,7 +217,35 @@ fn json_request(
         .with_body(body))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Route {
+    agent: String,
+    configured_model: String,
+    max_steps: u32,
+    max_capability_calls: u32,
+}
+
+#[derive(Deserialize)]
+struct Inspection {
+    config: ServingConfig,
+}
+
+#[derive(Deserialize)]
+struct ServingConfig {
+    gateway: Vec<ConfigFile>,
+    broker: Vec<ConfigFile>,
+}
+
+#[derive(Deserialize)]
+struct ConfigFile {
+    path: String,
+    blob: String,
+}
+
 enum Reply {
+    Route,
+    Config,
     Json,
     Answer,
 }
@@ -210,13 +256,35 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
         .map_err(|error| ControlError::Request(error.code))?;
     if response.status != 200 {
         return Err(match reply {
-            Reply::Json => ControlError::Refused(response.status),
+            Reply::Json | Reply::Route | Reply::Config => ControlError::Refused(response.status),
             Reply::Answer => spawn::refusal(response),
         });
     }
-    out.write_all(&response.body)
-        .and_then(|()| out.write_all(b"\n"))
-        .map_err(|error| ControlError::Output(error.kind()))
+    render(reply, &response.body, out)
+}
+
+fn render(reply: Reply, body: &[u8], out: &mut impl io::Write) -> Result<(), ControlError> {
+    let output = |error: io::Error| ControlError::Output(error.kind());
+    match reply {
+        Reply::Route => {
+            let route: Route = serde_json::from_slice(body).map_err(ControlError::Inspection)?;
+            let json = serde_json::to_string(&route).map_err(ControlError::Inspection)?;
+            out.write_all(json.as_bytes()).map_err(output)?;
+        }
+        Reply::Config => {
+            let Inspection { config } =
+                serde_json::from_slice(body).map_err(ControlError::Inspection)?;
+            for (daemon, files) in [("gateway", config.gateway), ("broker", config.broker)] {
+                for file in files {
+                    let path = file.path.replace('\r', "\\r").replace('\n', "\\n");
+                    writeln!(out, "{daemon} {} {path}", file.blob).map_err(output)?;
+                }
+            }
+            return Ok(());
+        }
+        Reply::Json | Reply::Answer => out.write_all(body).map_err(output)?,
+    }
+    out.write_all(b"\n").map_err(output)
 }
 
 #[derive(Debug)]
@@ -229,6 +297,7 @@ enum ControlError {
     Input(io::ErrorKind),
     TooLarge,
     Encode(serde_json::Error),
+    Inspection(serde_json::Error),
     SpawnRefused(u16, String),
     Output(io::ErrorKind),
 }
@@ -250,6 +319,10 @@ impl fmt::Display for ControlError {
                 f.write_str("the task and input exceed the gateway request size limit")
             }
             Self::Encode(error) => write!(f, "could not encode the task and input: {error}"),
+            Self::Inspection(error) => write!(
+                f,
+                "invalid inspection response: {error}. Check that the gateway and plugin versions match."
+            ),
             Self::SpawnRefused(_, reason) => f.write_str(reason),
             Self::Refused(status) => {
                 write!(f, "gateway request failed with HTTP status {status}")
@@ -270,6 +343,7 @@ impl Failure for ControlError {
                 return Code::INVALID_INPUT;
             }
             Self::Encode(_) => "encoding-failed",
+            Self::Inspection(_) => "invalid-inspection",
             Self::Refused(_) | Self::SpawnRefused(_, _) => "gateway-refused",
             Self::Output(_) => "output-failed",
         })

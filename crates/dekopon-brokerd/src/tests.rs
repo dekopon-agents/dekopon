@@ -8,6 +8,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::{config, current_uid, socket};
 
+pub(crate) fn digest_outcome(
+    reply: dekopon_broker_protocol::Generation,
+) -> (String, dekopon_broker_protocol::GenerationOutcome) {
+    (reply.digest, reply.outcome)
+}
+
 #[test]
 fn fd_budget_reports_provider_count_and_connection_bound_separately() {
     let budget = super::FdBudget::new(
@@ -2370,30 +2376,42 @@ async fn broker_generation_only_applies_on_matched_commit_and_abort_clears_prepa
     let capture = dekopon_test_support::CaptureLayer::new();
     async {
         let uid = current_uid();
-        assert_eq!(owner.commit(&next_digest, uid), GenerationOutcome::Refused);
         assert_eq!(
-            owner.prepare(&next_digest, uid).await,
+            owner.commit(&next_digest, uid).outcome,
+            GenerationOutcome::Refused
+        );
+        assert_eq!(
+            digest_outcome(owner.prepare(&next_digest, uid).await),
             (old_digest.clone(), GenerationOutcome::Refused)
         );
         assert_eq!(
-            owner.prepare(&old_digest, uid).await,
+            digest_outcome(owner.prepare(&old_digest, uid).await),
             (next_digest.clone(), GenerationOutcome::Prepared)
         );
         assert_eq!(owner.active().ready.broker.policy_digest(), old_policy);
-        assert_eq!(owner.commit(&old_digest, uid), GenerationOutcome::Refused);
         assert_eq!(
-            owner.abort(&next_digest, uid + 1),
+            owner.commit(&old_digest, uid).outcome,
             GenerationOutcome::Refused
         );
         assert_eq!(
-            owner.commit(&next_digest, uid + 1),
+            owner.abort(&next_digest, uid + 1).outcome,
             GenerationOutcome::Refused
         );
-        assert_eq!(owner.abort(&next_digest, uid), GenerationOutcome::Aborted);
-        assert_eq!(owner.commit(&next_digest, uid), GenerationOutcome::Refused);
+        assert_eq!(
+            owner.commit(&next_digest, uid + 1).outcome,
+            GenerationOutcome::Refused
+        );
+        assert_eq!(
+            owner.abort(&next_digest, uid).outcome,
+            GenerationOutcome::Aborted
+        );
+        assert_eq!(
+            owner.commit(&next_digest, uid).outcome,
+            GenerationOutcome::Refused
+        );
         assert_eq!(owner.active().digest, old_digest);
         assert_eq!(
-            owner.prepare(&old_digest, uid).await,
+            digest_outcome(owner.prepare(&old_digest, uid).await),
             (next_digest.clone(), GenerationOutcome::Prepared)
         );
         assert!(
@@ -2404,7 +2422,10 @@ async fn broker_generation_only_applies_on_matched_commit_and_abort_clears_prepa
                 )
                 .is_empty()
         );
-        assert_eq!(owner.commit(&next_digest, uid), GenerationOutcome::Applied);
+        assert_eq!(
+            owner.commit(&next_digest, uid).outcome,
+            GenerationOutcome::Applied
+        );
         assert_eq!(owner.active().digest, next_digest);
         assert_ne!(owner.active().ready.broker.policy_digest(), old_policy);
     }
@@ -2454,7 +2475,7 @@ async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
     let capture = dekopon_test_support::CaptureLayer::new();
     async {
         assert_eq!(
-            owner.prepare(&old_digest, current_uid()).await,
+            digest_outcome(owner.prepare(&old_digest, current_uid()).await),
             (old_digest.clone(), GenerationOutcome::Refused)
         );
     }
@@ -2541,7 +2562,7 @@ async fn broker_refusal_repeats_only_after_a_distinct_edit_or_repair() {
     async {
         for _ in 0..3 {
             assert_eq!(
-                owner.prepare(&old, current_uid()).await,
+                digest_outcome(owner.prepare(&old, current_uid()).await),
                 (old.clone(), GenerationOutcome::Refused)
             );
         }
@@ -2550,18 +2571,18 @@ async fn broker_refusal_repeats_only_after_a_distinct_edit_or_repair() {
         assert_eq!(refused().len(), 1);
         write_owner_only(&fixture.cedar, format!("{invalid}\n").as_bytes());
         assert_eq!(
-            owner.prepare(&old, current_uid()).await,
+            digest_outcome(owner.prepare(&old, current_uid()).await),
             (old.clone(), GenerationOutcome::Refused)
         );
         assert_eq!(refused().len(), 2);
         write_owner_only(&fixture.cedar, POLICIES.as_bytes());
         assert_eq!(
-            owner.prepare(&old, current_uid()).await,
+            digest_outcome(owner.prepare(&old, current_uid()).await),
             (old.clone(), GenerationOutcome::Active)
         );
         write_owner_only(&fixture.cedar, format!("{invalid}\n").as_bytes());
         assert_eq!(
-            owner.prepare(&old, current_uid()).await,
+            digest_outcome(owner.prepare(&old, current_uid()).await),
             (old.clone(), GenerationOutcome::Refused)
         );
         assert_eq!(refused().len(), 3);
@@ -2616,11 +2637,14 @@ async fn unchanged_private_inputs_do_not_stage_or_emit_a_broker_activation() {
     async {
         let uid = current_uid();
         assert_eq!(
-            owner.prepare(&digest, uid).await,
+            digest_outcome(owner.prepare(&digest, uid).await),
             (digest.clone(), GenerationOutcome::Active)
         );
         assert!(owner.state.lock().prepared.is_none());
-        assert_eq!(owner.commit(&digest, uid), GenerationOutcome::Refused);
+        assert_eq!(
+            owner.commit(&digest, uid).outcome,
+            GenerationOutcome::Refused
+        );
         assert_eq!(owner.active().digest, digest);
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -2643,7 +2667,7 @@ async fn rotating_only_a_github_app_key_prepares_commits_once_and_reads_it_once_
     let digest = owner.active().digest.clone();
     let uid = current_uid();
     assert_eq!(
-        owner.prepare(&digest, uid).await,
+        digest_outcome(owner.prepare(&digest, uid).await),
         (digest.clone(), GenerationOutcome::Active)
     );
     assert_eq!(reads.count(), 1, "one key read per prepare");
@@ -2651,12 +2675,15 @@ async fn rotating_only_a_github_app_key_prepares_commits_once_and_reads_it_once_
     let capture = dekopon_test_support::CaptureLayer::new();
     async {
         assert_eq!(
-            owner.prepare(&digest, uid).await,
+            digest_outcome(owner.prepare(&digest, uid).await),
             (digest.clone(), GenerationOutcome::Prepared)
         );
-        assert_eq!(owner.commit(&digest, uid), GenerationOutcome::Applied);
         assert_eq!(
-            owner.prepare(&digest, uid).await,
+            owner.commit(&digest, uid).outcome,
+            GenerationOutcome::Applied
+        );
+        assert_eq!(
+            digest_outcome(owner.prepare(&digest, uid).await),
             (digest.clone(), GenerationOutcome::Active)
         );
     }
@@ -2685,20 +2712,23 @@ async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
         let uid = current_uid();
         for _ in 0..3 {
             assert_eq!(
-                owner.prepare(&digest, uid).await,
+                digest_outcome(owner.prepare(&digest, uid).await),
                 (digest.clone(), GenerationOutcome::Refused)
             );
         }
         assert_eq!(owner.active().digest, digest);
         write_owner_only(&key, &[b"\n".as_slice(), GITHUB_APP_KEY].concat());
         assert_eq!(
-            owner.prepare(&digest, uid).await,
+            digest_outcome(owner.prepare(&digest, uid).await),
             (digest.clone(), GenerationOutcome::Prepared)
         );
         assert!(recovered().is_empty());
-        assert_eq!(owner.commit(&digest, uid), GenerationOutcome::Applied);
         assert_eq!(
-            owner.prepare(&digest, uid).await,
+            owner.commit(&digest, uid).outcome,
+            GenerationOutcome::Applied
+        );
+        assert_eq!(
+            digest_outcome(owner.prepare(&digest, uid).await),
             (digest.clone(), GenerationOutcome::Active)
         );
     }
@@ -2800,17 +2830,17 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
         let uid = current_uid();
         for _ in 0..2 {
             assert_eq!(
-                owner.prepare(&digest, uid).await,
+                digest_outcome(owner.prepare(&digest, uid).await),
                 (digest.clone(), GenerationOutcome::Active)
             );
         }
         assert_eq!(reported(), 1, "an unchanged poll does not inspect");
         write_owner_only(&bindings, map("two").as_bytes());
-        let (next, outcome) = owner.prepare(&digest, uid).await;
+        let (next, outcome) = digest_outcome(owner.prepare(&digest, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&next, uid), GenerationOutcome::Applied);
+        assert_eq!(owner.commit(&next, uid).outcome, GenerationOutcome::Applied);
         assert_eq!(
-            owner.prepare(&next, uid).await,
+            digest_outcome(owner.prepare(&next, uid).await),
             (next.clone(), GenerationOutcome::Active)
         );
         assert_eq!(reported(), 2, "a committed change reports once");
@@ -2818,9 +2848,12 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
 
         fs::remove_file(&record).unwrap();
         write_owner_only(&bindings, map("three").as_bytes());
-        let (missing, outcome) = owner.prepare(&next, uid).await;
+        let (missing, outcome) = digest_outcome(owner.prepare(&next, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&missing, uid), GenerationOutcome::Applied);
+        assert_eq!(
+            owner.commit(&missing, uid).outcome,
+            GenerationOutcome::Applied
+        );
         assert!(
             recoveries().is_empty(),
             "a missing record is not a valid record"
@@ -2828,7 +2861,7 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
 
         write_owner_only(&record, SEALED_OAUTH_RECORD);
         write_owner_only(&bindings, map("four").as_bytes());
-        let (repaired, outcome) = owner.prepare(&missing, uid).await;
+        let (repaired, outcome) = digest_outcome(owner.prepare(&missing, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
         let recovered = recoveries();
         assert_eq!(recovered.len(), 1);
@@ -2844,12 +2877,18 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
             recovered[0].field("credential.digest"),
             Some(record_digest.as_str())
         );
-        assert_eq!(owner.abort(&repaired, uid), GenerationOutcome::Aborted);
+        assert_eq!(
+            owner.abort(&repaired, uid).outcome,
+            GenerationOutcome::Aborted
+        );
 
         write_owner_only(&bindings, map("five").as_bytes());
-        let (again, outcome) = owner.prepare(&missing, uid).await;
+        let (again, outcome) = digest_outcome(owner.prepare(&missing, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&again, uid), GenerationOutcome::Applied);
+        assert_eq!(
+            owner.commit(&again, uid).outcome,
+            GenerationOutcome::Applied
+        );
         assert_eq!(recoveries().len(), 1);
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -2891,9 +2930,12 @@ async fn only_the_latest_discarded_oauth_candidate_keeps_recovery_markers() {
         for (record, name) in [(&stale, "stale"), (&record, "new")] {
             write_owner_only(record, b"{\"state\":");
             write_owner_only(&bindings, managed_oauth_map(record, name, name).as_bytes());
-            let (aborted, outcome) = owner.prepare(&active, uid).await;
+            let (aborted, outcome) = digest_outcome(owner.prepare(&active, uid).await);
             assert_eq!(outcome, GenerationOutcome::Prepared);
-            assert_eq!(owner.abort(&aborted, uid), GenerationOutcome::Aborted);
+            assert_eq!(
+                owner.abort(&aborted, uid).outcome,
+                GenerationOutcome::Aborted
+            );
             assert_eq!(
                 capture
                     .events_where(
@@ -2912,17 +2954,20 @@ async fn only_the_latest_discarded_oauth_candidate_keeps_recovery_markers() {
             &bindings,
             managed_oauth_map(&unrelated, "next", "other").as_bytes(),
         );
-        let (next, outcome) = owner.prepare(&active, uid).await;
+        let (next, outcome) = digest_outcome(owner.prepare(&active, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&next, uid), GenerationOutcome::Applied);
+        assert_eq!(owner.commit(&next, uid).outcome, GenerationOutcome::Applied);
         write_owner_only(&stale, SEALED_OAUTH_RECORD);
         write_owner_only(
             &bindings,
             managed_oauth_map(&stale, "valid-stale", "stale").as_bytes(),
         );
-        let (current, outcome) = owner.prepare(&next, uid).await;
+        let (current, outcome) = digest_outcome(owner.prepare(&next, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&current, uid), GenerationOutcome::Applied);
+        assert_eq!(
+            owner.commit(&current, uid).outcome,
+            GenerationOutcome::Applied
+        );
         assert!(recoveries().is_empty());
 
         write_owner_only(&record, SEALED_OAUTH_RECORD);
@@ -2930,9 +2975,12 @@ async fn only_the_latest_discarded_oauth_candidate_keeps_recovery_markers() {
             &bindings,
             managed_oauth_map(&record, "repaired", "new").as_bytes(),
         );
-        let (repaired, outcome) = owner.prepare(&current, uid).await;
+        let (repaired, outcome) = digest_outcome(owner.prepare(&current, uid).await);
         assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.abort(&repaired, uid), GenerationOutcome::Aborted);
+        assert_eq!(
+            owner.abort(&repaired, uid).outcome,
+            GenerationOutcome::Aborted
+        );
         let recovered = recoveries();
         assert_eq!(recovered.len(), 1);
         assert_eq!(
@@ -2941,7 +2989,7 @@ async fn only_the_latest_discarded_oauth_candidate_keeps_recovery_markers() {
         );
 
         assert_eq!(
-            owner.prepare(&current, uid).await,
+            digest_outcome(owner.prepare(&current, uid).await),
             (repaired, GenerationOutcome::Prepared)
         );
         assert_eq!(recoveries().len(), 1);
@@ -2974,7 +3022,7 @@ async fn an_unchanged_poll_keeps_the_active_generation_without_preparing_a_broke
             async {
                 for _ in 0..2 {
                     assert_eq!(
-                        owner.prepare(&digest, uid).await,
+                        digest_outcome(owner.prepare(&digest, uid).await),
                         (digest.clone(), GenerationOutcome::Active)
                     );
                 }
@@ -2984,7 +3032,7 @@ async fn an_unchanged_poll_keeps_the_active_generation_without_preparing_a_broke
                 assert!(owner.state.lock().prepared.is_none());
                 write_owner_only(&key, &[b"\n".as_slice(), GITHUB_APP_KEY].concat());
                 assert_eq!(
-                    owner.prepare(&digest, uid).await,
+                    digest_outcome(owner.prepare(&digest, uid).await),
                     (digest.clone(), GenerationOutcome::Prepared)
                 );
                 assert_eq!(prepares.load(Ordering::SeqCst), 1);
@@ -3003,7 +3051,7 @@ async fn same_byte_unmanaged_provider_made_writable_refuses_instead_of_answering
     let owner = super::Coordination::new(fixture.path.clone(), fixture.active);
     let uid = current_uid();
     assert_eq!(
-        owner.prepare(&digest, uid).await,
+        digest_outcome(owner.prepare(&digest, uid).await),
         (digest.clone(), GenerationOutcome::Active)
     );
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o666)).unwrap();
@@ -3018,12 +3066,12 @@ async fn same_byte_unmanaged_provider_made_writable_refuses_instead_of_answering
         "{report:?}"
     );
     assert_eq!(
-        owner.prepare(&digest, uid).await,
+        digest_outcome(owner.prepare(&digest, uid).await),
         (digest.clone(), GenerationOutcome::Refused)
     );
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
-        owner.prepare(&digest, uid).await,
+        digest_outcome(owner.prepare(&digest, uid).await),
         (digest.clone(), GenerationOutcome::Active)
     );
 }
@@ -3071,17 +3119,17 @@ async fn a_fragment_edit_after_unchanged_polls_prepares_and_commits() {
     let owner = super::Coordination::new(directory.clone(), active.expect("fragment boot"));
     let digest = owner.active().digest.clone();
     assert_eq!(
-        owner.prepare(&digest, uid).await,
+        digest_outcome(owner.prepare(&digest, uid).await),
         (digest.clone(), GenerationOutcome::Active)
     );
     probe["capabilities"]["cli-probe"]["constraints"]["timeoutMs"] = json!(20_000);
     write_config(&directory.join("probe.yaml"), &probe);
-    let (next, outcome) = owner.prepare(&digest, uid).await;
+    let (next, outcome) = digest_outcome(owner.prepare(&digest, uid).await);
     assert_eq!(outcome, GenerationOutcome::Prepared);
     assert_ne!(next, digest);
-    assert_eq!(owner.commit(&next, uid), GenerationOutcome::Applied);
+    assert_eq!(owner.commit(&next, uid).outcome, GenerationOutcome::Applied);
     assert_eq!(
-        owner.prepare(&next, uid).await,
+        digest_outcome(owner.prepare(&next, uid).await),
         (next.clone(), GenerationOutcome::Active)
     );
 }
@@ -3093,7 +3141,7 @@ async fn unchanged_poll_reads_the_private_file_once_before_answering_active() {
     let (_broker, key, owner) = generation_with_github_app_map().await;
     let tracked = super::private_read_witness::TrackedRead::new(&key);
     let digest = owner.active().digest.clone();
-    let prepared = owner.prepare(&digest, current_uid()).await;
+    let prepared = digest_outcome(owner.prepare(&digest, current_uid()).await);
     assert_eq!(tracked.count(), 1, "one validated private read per prepare");
     assert_eq!(prepared, (digest, GenerationOutcome::Active));
 }
@@ -3173,18 +3221,22 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     let task = broker.serve(std::future::pending());
     broker.ready(&task).await;
     let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (old, GenerationOutcome::Active) = client.observe_generation().await.unwrap() else {
+    let (old, GenerationOutcome::Active) =
+        digest_outcome(client.observe_generation().await.unwrap())
+    else {
         panic!("boot generation active");
     };
     assert!(resource.exists(), "boot retention keeps expired storage");
     document["capabilities"]["storage-probe"]["constraints"]["storage"]["retention"] =
         json!({"mode": "idle-ttl", "idleTtlMs": 60_000});
     write_config(&path, &document);
-    let (next, GenerationOutcome::Prepared) = client.prepare_generation(old).await.unwrap() else {
+    let (next, GenerationOutcome::Prepared) =
+        digest_outcome(client.prepare_generation(old).await.unwrap())
+    else {
         panic!("updated retention prepared");
     };
     assert_eq!(
-        client.commit_generation(next).await.unwrap(),
+        client.commit_generation(next).await.unwrap().outcome,
         GenerationOutcome::Applied
     );
     tokio::time::advance(std::time::Duration::from_secs(12 * 60 * 60)).await;
@@ -3243,7 +3295,7 @@ async fn preparation_uses_the_validated_private_read_for_runtime_and_digest() {
     let old = owner.active().digest.clone();
     write_owner_only(&bindings, map("b.example.test").as_bytes());
     let uid = current_uid();
-    let (digest, outcome) = owner.prepare(&old, uid).await;
+    let (digest, outcome) = digest_outcome(owner.prepare(&old, uid).await);
     assert_eq!(outcome, GenerationOutcome::Prepared);
     assert_eq!(binding_reads.count(), 1, "prepare secret map read once");
     let mut observed = owner
@@ -3264,21 +3316,29 @@ async fn preparation_uses_the_validated_private_read_for_runtime_and_digest() {
         "prepared digest comes from runtime input"
     );
     assert_ne!(digest, old);
-    assert_eq!(owner.abort(&digest, uid), GenerationOutcome::Aborted);
+    assert_eq!(
+        owner.abort(&digest, uid).outcome,
+        GenerationOutcome::Aborted
+    );
     let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
         write_owner_only(&bindings, b"not-a-secret-map");
     });
-    let (prepared, outcome) = super::AFTER_PRIVATE_READ
-        .scope(hook, owner.prepare(&old, uid))
-        .await;
+    let (prepared, outcome) = digest_outcome(
+        super::AFTER_PRIVATE_READ
+            .scope(hook, owner.prepare(&old, uid))
+            .await,
+    );
     assert_eq!(
         (prepared.clone(), outcome),
         (digest.clone(), GenerationOutcome::Prepared)
     );
-    assert_eq!(owner.commit(&prepared, uid), GenerationOutcome::Applied);
+    assert_eq!(
+        owner.commit(&prepared, uid).outcome,
+        GenerationOutcome::Applied
+    );
     assert_eq!(owner.active().digest, digest);
     assert_eq!(
-        owner.prepare(&digest, uid).await,
+        digest_outcome(owner.prepare(&digest, uid).await),
         (digest, GenerationOutcome::Refused)
     );
 }
@@ -3317,7 +3377,9 @@ async fn a_second_serve_observes_edited_configuration_without_claiming_preparati
     let first = broker.serve(std::future::pending());
     broker.ready(&first).await;
     let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (old, GenerationOutcome::Active) = client.observe_generation().await.unwrap() else {
+    let (old, GenerationOutcome::Active) =
+        digest_outcome(client.observe_generation().await.unwrap())
+    else {
         panic!("first serve has an active generation");
     };
     first.abort();
@@ -3332,7 +3394,7 @@ async fn a_second_serve_observes_edited_configuration_without_claiming_preparati
     let second = broker.serve(std::future::pending());
     broker.ready(&second).await;
     let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (prepared, outcome) = client.observe_generation().await.unwrap();
+    let (prepared, outcome) = digest_outcome(client.observe_generation().await.unwrap());
     assert_eq!(outcome, GenerationOutcome::Active);
     assert_ne!(prepared, old);
     assert_eq!(
@@ -3340,7 +3402,7 @@ async fn a_second_serve_observes_edited_configuration_without_claiming_preparati
         "second serve activates the edited candidate"
     );
     assert_eq!(
-        client.commit_generation(prepared).await.unwrap(),
+        client.commit_generation(prepared).await.unwrap().outcome,
         GenerationOutcome::Refused
     );
     second.abort();
@@ -3446,11 +3508,11 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
             .any(|item| item.capability.id.as_str() == "cli-probe.upper")
     };
     let apply = async || {
-        let (old, _) = client.observe_generation().await.unwrap();
-        let (next, outcome) = client.prepare_generation(old).await.unwrap();
+        let (old, _) = digest_outcome(client.observe_generation().await.unwrap());
+        let (next, outcome) = digest_outcome(client.prepare_generation(old).await.unwrap());
         assert_eq!(outcome, GenerationOutcome::Prepared);
         assert_eq!(
-            client.commit_generation(next).await.unwrap(),
+            client.commit_generation(next).await.unwrap().outcome,
             GenerationOutcome::Applied
         );
     };
@@ -3471,7 +3533,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     apply().await;
     assert!(!granted().await);
 
-    let (active, _) = client.observe_generation().await.unwrap();
+    let (active, _) = digest_outcome(client.observe_generation().await.unwrap());
     for (name, key, body, reason) in [
         (
             "..collision",
@@ -3500,7 +3562,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     ] {
         publish(name, &[("grant.cedar", grant), (key, body)]);
         assert_eq!(
-            client.prepare_generation(active.clone()).await.unwrap(),
+            digest_outcome(client.prepare_generation(active.clone()).await.unwrap()),
             (active.clone(), GenerationOutcome::Refused)
         );
         assert!(!granted().await);
@@ -3544,7 +3606,7 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
     fixture.ready(&task).await;
     let client =
         BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (old_digest, outcome) = client.observe_generation().await.unwrap();
+    let (old_digest, outcome) = digest_outcome(client.observe_generation().await.unwrap());
     assert_eq!(outcome, GenerationOutcome::Active);
     write_owner_only(
         &fixture.directory.path().join("policies.cedar"),
@@ -3604,15 +3666,19 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
     .unwrap();
     assert!(!old_leg.is_finished());
     assert_eq!(
-        client.prepare_generation(old_digest).await.unwrap(),
+        digest_outcome(client.prepare_generation(old_digest).await.unwrap()),
         (digest.clone(), GenerationOutcome::Prepared)
     );
     assert_eq!(
-        client.commit_generation(digest.clone()).await.unwrap(),
+        client
+            .commit_generation(digest.clone())
+            .await
+            .unwrap()
+            .outcome,
         GenerationOutcome::Applied
     );
     assert_eq!(
-        client.observe_generation().await.unwrap(),
+        digest_outcome(client.observe_generation().await.unwrap()),
         (digest, GenerationOutcome::Active)
     );
     let denied = client
@@ -3706,11 +3772,11 @@ async fn github_login_edits_leave_tools_and_broker_decisions_unchanged() {
                 entry.as_object_mut().unwrap().remove("githubLogin");
             }
             write_config(&fixture.config(), &document);
-            let (old, _) = client.observe_generation().await.unwrap();
-            let (next, prepared) = client.prepare_generation(old).await.unwrap();
+            let (old, _) = digest_outcome(client.observe_generation().await.unwrap());
+            let (next, prepared) = digest_outcome(client.prepare_generation(old).await.unwrap());
             assert_eq!(prepared, GenerationOutcome::Prepared);
             assert_eq!(
-                client.commit_generation(next).await.unwrap(),
+                client.commit_generation(next).await.unwrap().outcome,
                 GenerationOutcome::Applied
             );
         }
@@ -3774,7 +3840,9 @@ async fn peer_identity_edit_is_published_with_the_broker_generation() {
         BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
     let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
     client.session_surface(Some(claim.clone())).await.unwrap();
-    let (old, GenerationOutcome::Active) = client.observe_generation().await.unwrap() else {
+    let (old, GenerationOutcome::Active) =
+        digest_outcome(client.observe_generation().await.unwrap())
+    else {
         panic!("boot generation must be active");
     };
     let mut document: serde_json::Value =
@@ -3786,15 +3854,19 @@ async fn peer_identity_edit_is_published_with_the_broker_generation() {
     assert!(report.problems.is_empty(), "{report:?}");
     let digest = next.unwrap().digest;
     assert_eq!(
-        client.prepare_generation(old).await.unwrap(),
+        digest_outcome(client.prepare_generation(old).await.unwrap()),
         (digest.clone(), GenerationOutcome::Prepared)
     );
     assert_eq!(
-        client.commit_generation(digest.clone()).await.unwrap(),
+        client
+            .commit_generation(digest.clone())
+            .await
+            .unwrap()
+            .outcome,
         GenerationOutcome::Applied
     );
     assert_eq!(
-        client.observe_generation().await.unwrap(),
+        digest_outcome(client.observe_generation().await.unwrap()),
         (digest, GenerationOutcome::Active)
     );
     assert!(matches!(client.session_surface(Some(claim)).await,
@@ -4829,8 +4901,17 @@ async fn socket_generation_handshake_observes_only_confirmed_activation() {
     let task = broker.serve(std::future::pending());
     broker.ready(&task).await;
     let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (old, outcome) = client.observe_generation().await.unwrap();
-    assert_eq!(outcome, GenerationOutcome::Active);
+    let observed = client.observe_generation().await.unwrap();
+    assert_eq!(observed.outcome, GenerationOutcome::Active);
+    assert_eq!(
+        observed
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["broker.yaml", "policies.cedar"]
+    );
+    let old = observed.digest;
     write_owner_only(
         &broker.directory.path().join("policies.cedar"),
         format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
@@ -4841,43 +4922,59 @@ async fn socket_generation_handshake_observes_only_confirmed_activation() {
     let digest = next.unwrap().digest;
     assert_ne!(old, digest);
     assert_eq!(
-        client.commit_generation(digest.clone()).await.unwrap(),
+        client
+            .commit_generation(digest.clone())
+            .await
+            .unwrap()
+            .outcome,
         GenerationOutcome::Refused
     );
     assert_eq!(
-        client.prepare_generation(digest.clone()).await.unwrap(),
+        digest_outcome(client.prepare_generation(digest.clone()).await.unwrap()),
         (old.clone(), GenerationOutcome::Refused)
     );
     assert_eq!(
-        client.prepare_generation(old.clone()).await.unwrap(),
+        digest_outcome(client.prepare_generation(old.clone()).await.unwrap()),
         (digest.clone(), GenerationOutcome::Prepared)
     );
     assert_eq!(
-        client.observe_generation().await.unwrap(),
+        digest_outcome(client.observe_generation().await.unwrap()),
         (old.clone(), GenerationOutcome::Active)
     );
     assert_eq!(
-        client.commit_generation(old.clone()).await.unwrap(),
+        client.commit_generation(old.clone()).await.unwrap().outcome,
         GenerationOutcome::Refused
     );
     assert_eq!(
-        client.abort_generation(digest.clone()).await.unwrap(),
+        client
+            .abort_generation(digest.clone())
+            .await
+            .unwrap()
+            .outcome,
         GenerationOutcome::Aborted
     );
     assert_eq!(
-        client.commit_generation(digest.clone()).await.unwrap(),
+        client
+            .commit_generation(digest.clone())
+            .await
+            .unwrap()
+            .outcome,
         GenerationOutcome::Refused
     );
     assert_eq!(
-        client.prepare_generation(old.clone()).await.unwrap(),
+        digest_outcome(client.prepare_generation(old.clone()).await.unwrap()),
         (digest.clone(), GenerationOutcome::Prepared)
     );
     assert_eq!(
-        client.commit_generation(digest.clone()).await.unwrap(),
+        client
+            .commit_generation(digest.clone())
+            .await
+            .unwrap()
+            .outcome,
         GenerationOutcome::Applied
     );
     assert_eq!(
-        client.observe_generation().await.unwrap(),
+        digest_outcome(client.observe_generation().await.unwrap()),
         (digest, GenerationOutcome::Active)
     );
     task.abort();

@@ -3476,10 +3476,11 @@ async fn serve_one_generation_reply(
     private_socket(&socket);
     let reply = ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha3,
-        response: super::BrokerResponse::Generation {
+        response: super::BrokerResponse::Generation(super::Generation {
+            files: Vec::new(),
             digest: digest.to_owned(),
             outcome: super::GenerationOutcome::Applied,
-        },
+        }),
     };
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept client fixture");
@@ -3505,7 +3506,8 @@ async fn a_generation_reply_for_the_expected_digest_returns_its_outcome() {
         client
             .commit_generation(digest)
             .await
-            .expect("matching reply"),
+            .expect("matching reply")
+            .outcome,
         GenerationOutcome::Applied
     );
     server.await.expect("server fixture");
