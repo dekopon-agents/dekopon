@@ -2515,6 +2515,37 @@ async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_wait_keeps_its_deadline_when_a_finished_job_overflows_a_buffer() {
+    let directory = temporary();
+    let (broker, _) = host_stub_broker(directory.path(), Vec::new()).await;
+    let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
+    let mut inbound = message("deadline");
+    inbound.subject = dekopon_core::AttestedSubject::one(subject_named("a")).unwrap();
+    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+    let held = admitted(&jobs, "a", "held").unwrap();
+    let limits = dekopon_process::Limits {
+        timeout: Duration::from_millis(250),
+        max_value_bytes: 4096,
+        ..Default::default()
+    };
+    let invoker = ProbeInvoker(JobContext::for_turn(jobs, &inbound, anchor, broker, limits));
+    let script = format!(
+        "{{ {{ for i in 1 2 3 4 5 6; do echo {}; done; }} & }} >log; echo visible & wait 1 2 3",
+        "x".repeat(800)
+    );
+    let outcome = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads())
+        .run(&script, &invoker);
+    drop(held);
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT, "{outcome:?}");
+    assert!(
+        outcome
+            .output
+            .ends_with("[3]\nvisible\ndekopon-shell: script exceeded its 250ms deadline"),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn job_refusals_name_the_command_to_try() {
     let directory = temporary();
     let (broker, _observed) =

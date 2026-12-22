@@ -4913,6 +4913,39 @@ fn a_plain_command_limit_prints_finished_jobs_once_before_the_error() {
 }
 
 #[test]
+fn a_producer_limit_sends_finished_jobs_through_the_pipe_once() {
+    let calls = "probe upper --text one & probe upper --text two & probe upper --text three";
+    for (end, filter, prefix) in [
+        ("; wait", "cat", ""),
+        (" & wait", "{ sed -E 's/^/got:/'; wait 1 2; }", "got:"),
+    ] {
+        let script = format!("{{ {calls}{end}; }} | {filter}");
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_capability_calls: 2,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}: {outcome:?}");
+        let lines: Vec<_> = outcome
+            .output
+            .lines()
+            .filter(|line| line.contains("text") || line.starts_with("dekopon-shell:"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("{prefix}{{\"text\":\"ONE\"}}"),
+                format!("{prefix}{{\"text\":\"TWO\"}}"),
+                "dekopon-shell: the turn's capability-call budget of 2 is spent".to_owned(),
+            ],
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn a_job_output_limit_preserves_the_original_error_and_later_results() {
     let jobs = format!(
         "{{ {{ for i in 1 2 3 4 5 6; do echo {}; done; }} & }} >log; echo visible &",

@@ -283,9 +283,8 @@ impl Builtin {
             }
             Self::Wait => {
                 let executed = evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
-                for waited in std::mem::take(&mut evaluator.jobs.ready) {
-                    evaluator.collect_job(waited)?;
-                }
+                let ready = std::mem::take(&mut evaluator.jobs.ready);
+                evaluator.collect_waited(ready, executed.as_ref().err())?;
                 return executed;
             }
             Self::Kill => {
@@ -860,7 +859,8 @@ fn conclude(
                 script.record("outcome", telemetry::fatal_outcome(&fatal));
                 if let FatalError::Limit(error) = &fatal {
                     limit = Some(*error);
-                    evaluator.collect_finished_jobs();
+                    let targets = std::mem::take(&mut evaluator.jobs.targets);
+                    evaluator.collect_finished_jobs(targets);
                 }
                 match (execution, limit) {
                     (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
@@ -1959,9 +1959,6 @@ impl<'a> Evaluator<'a> {
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
-                    for waited in outcome.forwarded {
-                        self.collect_job(waited)?;
-                    }
                     match outcome.status {
                         Ok(status) => {
                             if index == 0
@@ -1977,6 +1974,8 @@ impl<'a> Evaluator<'a> {
                             stages.push(ExitCode::FAILURE);
                         }
                     }
+                    let pending = fatal.as_ref().or(executed.as_ref().err());
+                    self.collect_waited(outcome.forwarded, pending)?;
                 }
                 Err(StageFailure::Refused(message)) => {
                     self.write_line(&message);
@@ -1984,11 +1983,12 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        for waited in deferred.into_iter().flatten() {
-            self.collect_job(waited)?;
+        let executed = fatal.map_or(executed, Err);
+        if let Some(ready) = deferred {
+            self.collect_waited(ready, executed.as_ref().err())?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
-        let executed = fatal.map_or(executed, Err).inspect_err(|error| {
+        let executed = executed.inspect_err(|error| {
             // A fatal stage abandons the write without sending a settlement frame.
             if let TailHold::Held(held) = &tail {
                 let status = telemetry::fatal_exit_code(error);
@@ -2097,6 +2097,12 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 })();
+                let mut targets = std::mem::take(&mut stage.jobs.targets);
+                if let Err(FatalError::Limit(_)) = &status {
+                    stage.collect_finished_jobs(
+                        targets.extract_if(.., |_, job| job.output == Some(Destination::Pipe)),
+                    );
+                }
                 stage.stdout = None;
                 let enclosing = if inherited { stage.stdin.pop() } else { None };
                 let diagnostics = stage
@@ -2104,7 +2110,7 @@ impl<'a> Evaluator<'a> {
                     .pop()
                     .map(StderrCapture::finish)
                     .unwrap_or_default();
-                stage.jobs.targets.retain(|_, target| {
+                targets.retain(|_, target| {
                     if let Some(output) = &mut target.output {
                         output.close_pipe();
                         true
@@ -2114,7 +2120,7 @@ impl<'a> Evaluator<'a> {
                 });
                 StageOutcome {
                     forwarded: stage.jobs.forwarded.unwrap_or_default(),
-                    targets: stage.jobs.targets,
+                    targets,
                     status,
                     diagnostics,
                     enclosing,
@@ -2365,8 +2371,8 @@ impl<'a> Evaluator<'a> {
         Ok((id, limit))
     }
 
-    fn collect_finished_jobs(&mut self) {
-        for (id, job) in std::mem::take(&mut self.jobs.targets) {
+    fn collect_finished_jobs(&mut self, targets: impl IntoIterator<Item = (JobId, Started)>) {
+        for (id, job) in targets {
             if let Some(output) = job.output
                 && let Some(result) = job.completion.finished()
                 && let Err(error) = self.collect_local(id, job.files, output, Some(result))
@@ -2374,6 +2380,23 @@ impl<'a> Evaluator<'a> {
                 tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
             }
         }
+    }
+
+    fn collect_waited(
+        &mut self,
+        ready: Vec<crate::job::Waited>,
+        pending: Option<&FatalError>,
+    ) -> Result<(), FatalError> {
+        for (id, collection) in ready {
+            if let Err(error) = self.collect_job((id, collection)) {
+                if let Some(FatalError::Limit(_)) = pending {
+                    tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
