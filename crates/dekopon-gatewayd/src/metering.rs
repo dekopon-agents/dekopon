@@ -753,7 +753,9 @@ mod tests {
             };
             assert!(decode("reasoning: {effort: high}").is_err(), "{kind}");
             let plain = decode("").unwrap();
-            let configured = decode("effort: high").unwrap();
+            assert_eq!(plain.description(), None);
+            let configured = decode("effort: high\ndescription: quick lookups").unwrap();
+            assert_eq!(configured.description(), Some("quick lookups"));
             assert_eq!(configured.effort(), Some(Effort::High));
             let client = factory
                 .construct_with(&configured, |_| Some("synthetic".into()))

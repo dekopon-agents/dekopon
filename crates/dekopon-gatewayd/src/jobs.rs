@@ -1137,8 +1137,12 @@ impl JobControl for JobContext {
             conversation.id = %self.anchor.conversation().key(),
             subject = %self.anchor.subject().canonical(),
         }, "job.started");
+        let mut context = self.clone();
+        if let Some((calls, _)) = &mut context.calls {
+            calls.freeze_for_job();
+        }
         let started = Started {
-            context: self.clone(),
+            context,
             run,
             seed,
             tree,
@@ -1403,6 +1407,7 @@ pub(crate) mod tests {
         let (attestation, invocation) = job.run();
         let parent = job.parent(&attestation, &invocation);
 
+        assert_eq!(parent.model.name(), "second-model");
         let claim = parent.claim.as_ref().unwrap();
         assert!(attestation == claim.bound_to(invocation.clone()));
         let chat = claim.scope.as_ref().unwrap();
@@ -1423,6 +1428,25 @@ pub(crate) mod tests {
             .await;
         assert_eq!(answer.unwrap(), "child answer");
         assert_eq!(admitted.load(Ordering::SeqCst), 2);
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_keeps_the_model_at_launch_across_later_failovers() {
+        let routes = routes().await;
+        let mut turn = None;
+        let job = Job::start(quiet(), |mut context| {
+            let (calls, route) = context.calls.as_mut().unwrap();
+            let current = calls.track(&route.model);
+            current.send_replace(Arc::clone(&routes.models["local-qwen"]));
+            turn = Some(current);
+            context
+        })
+        .await;
+        let (attestation, invocation) = job.run();
+        let parent = job.parent(&attestation, &invocation);
+        assert_eq!(parent.model.name(), "local-qwen");
+        assert!(turn.unwrap().is_closed(), "the job still follows the turn");
         job.stop().await;
     }
 

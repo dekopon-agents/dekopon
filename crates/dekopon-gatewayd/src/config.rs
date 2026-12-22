@@ -714,6 +714,7 @@ pub enum ModelConfig {
         name: String,
         region: String,
         model: String,
+        description: Option<String>,
         effort: Option<dekopon_core::Effort>,
         api_key_env: Option<String>,
         timeout_ms: u64,
@@ -726,6 +727,7 @@ pub enum ModelConfig {
         name: String,
         endpoint: String,
         model: String,
+        description: Option<String>,
         effort: Option<dekopon_core::Effort>,
         #[serde(default)]
         api_key_env: Option<String>,
@@ -743,6 +745,7 @@ pub enum ModelConfig {
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
         name: String,
         model: String,
+        description: Option<String>,
         effort: Option<dekopon_core::Effort>,
         api_key_env: String,
         timeout_ms: u64,
@@ -759,6 +762,7 @@ pub enum ModelConfig {
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
         name: String,
         model: String,
+        description: Option<String>,
         effort: Option<dekopon_core::Effort>,
         #[serde(default)]
         auth_file: Option<PathBuf>,
@@ -773,6 +777,7 @@ pub enum ModelConfig {
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
         name: String,
         model: String,
+        description: Option<String>,
         effort: Option<dekopon_core::Effort>,
         api_key_env: String,
     },
@@ -810,7 +815,21 @@ pub enum ImageModality {
     Image,
 }
 
+pub(crate) const LINE_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
 impl ModelConfig {
+    pub(crate) fn description(&self) -> Option<&str> {
+        match self {
+            Self::OpenaiCompatible { description, .. }
+            | Self::ChatgptSubscription { description, .. }
+            | Self::Bedrock { description, .. }
+            | Self::Openrouter { description, .. }
+            | Self::Anthropic { description, .. } => description.as_deref(),
+        }
+    }
+
     pub(crate) const fn effort(&self) -> Option<dekopon_core::Effort> {
         match self {
             Self::OpenaiCompatible { effort, .. }
@@ -2928,6 +2947,12 @@ fn resolve_with_service(
     let mut model_names = BTreeSet::new();
     for model in &config.models {
         let name = model.name().to_owned();
+        if model
+            .description()
+            .is_some_and(|text| text.contains(LINE_BREAKS))
+        {
+            problems.push(ConfigProblem::MultilineModelDescription { name: name.clone() });
+        }
         if name.trim().is_empty() {
             problems.push(ConfigProblem::UnnamedModel);
             models_incomplete = true;
@@ -4023,6 +4048,8 @@ pub enum ConfigProblem {
     DuplicateModel { name: String },
     #[error("model {name:?} must have a timeout greater than zero")]
     InvalidModelTimeout { name: String },
+    #[error("model {name:?} description must be one line")]
+    MultilineModelDescription { name: String },
     #[error("routes[{route}] cannot use indicators.{surface}: {reason}")]
     UnsupportedRouteIndicator {
         route: usize,
@@ -5825,12 +5852,15 @@ routes:
     }
 
     #[test]
-    fn bedrock_collects_invalid_region_model_timeout_and_credential_reference() {
+    fn bedrock_reports_a_multiline_description_alongside_other_model_errors() {
         use super::ConfigProblem;
-        let document = router_document("bedrock", "    region: 'bad/region'\n")
-            .replace("any/model", "''")
-            .replace("1000", "0")
-            .replace("OPENROUTER_API_KEY", "bad key");
+        let document = router_document(
+            "bedrock",
+            "    region: 'bad/region'\n    description: |\n      one\n      two\n",
+        )
+        .replace("any/model", "''")
+        .replace("1000", "0")
+        .replace("OPENROUTER_API_KEY", "bad key");
         let error = resolve(
             super::decode(document.as_bytes()).unwrap(),
             PathBuf::from("/tmp/gateway.yaml"),
@@ -5845,6 +5875,7 @@ routes:
         assert!(matches!(
             problems.as_slice(),
             [
+                ConfigProblem::MultilineModelDescription { .. },
                 ConfigProblem::InvalidModelTimeout { .. },
                 ConfigProblem::InvalidBedrockRegion { .. },
                 ConfigProblem::EmptyModelId { .. },

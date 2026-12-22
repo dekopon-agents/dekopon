@@ -24,6 +24,7 @@ pub const SETTINGS_READ_OPERATION: &str = "settings.read";
 pub const SETTINGS_PATCH_OPERATION: &str = "settings.patch";
 pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const SUBAGENTS_PATH: &str = "/v1/subagents";
+pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
@@ -93,6 +94,22 @@ pub struct AgentInspection {
     pub configured_model: String,
     pub max_steps: u32,
     pub max_capability_calls: u32,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentListing<'a> {
+    pub you: Option<&'a str>,
+    pub models: Vec<SubagentModel<'a>>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentModel<'a> {
+    pub name: &'a str,
+    pub upstream: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]

@@ -107,7 +107,7 @@ pub(super) fn refusal(response: Response) -> ControlError {
         }
         _ => return ControlError::Refused(status),
     };
-    ControlError::SpawnRefused(status, reason)
+    ControlError::OperationRefused(status, reason)
 }
 
 #[cfg(test)]

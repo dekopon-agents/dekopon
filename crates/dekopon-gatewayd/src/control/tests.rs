@@ -17,7 +17,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
     gateway_control::{
-        ConfirmedKey, ControlKey, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
+        ConfirmedKey, ControlKey, MODELS_OPERATION, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
+        Scope, thumbprint,
     },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
@@ -853,6 +854,101 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
+    use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
+    let now = UnixMillis::now();
+    let agent = "reviewer".parse::<dekopon_core::AgentId>().unwrap();
+    let budget = Budget::new(
+        agent,
+        Some(["second-model".to_owned()].into()),
+        &[MeterSpec::Rolling {
+            limit: Tokens(1_000_000),
+            period: Duration::from_secs(5 * 3600),
+        }],
+        now,
+    );
+    let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let reviewer = fixture.register(&local_claim("reviewer"), &tree, None);
+    let scope = parent_scope("reviewer", &reviewer);
+    let url = format!("{}{SUBAGENTS_PATH}", listener.origin);
+    let request = |method, operation: &str, hash| {
+        let now = unix_seconds();
+        let signed = listener
+            .signer
+            .sign_http(&listener.origin, operation, &scope, now..now + 15, hash)
+            .unwrap();
+        listener
+            .client
+            .request(method, &url)
+            .bearer_auth(signed.expose())
+    };
+    let get = || request(Method::GET, MODELS_OPERATION, None);
+    for (request, expected) in [
+        (
+            request(Method::GET, SPAWN_OPERATION, None),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            request(Method::GET, MODELS_OPERATION, Some([1; 32])),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            request(Method::POST, MODELS_OPERATION, None),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            request(Method::HEAD, MODELS_OPERATION, None),
+            StatusCode::BAD_REQUEST,
+        ),
+        (get().body("unexpected"), StatusCode::BAD_REQUEST),
+        (get().query(&[("foo", "bar")]), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), expected);
+    }
+    let response = get().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listing: serde_json::Value =
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        listing,
+        json!({"you": null, "models": [
+            {"name":"second-model","upstream":"qwen3","description":"quick lookups"}
+        ]})
+    );
+    for name in ["local-qwen", "missing-model"] {
+        let (status, reason) = listener.spawn(scope.clone(), name, "say hi").await;
+        let (expected, prefix) = if name == "local-qwen" {
+            (409, "unbudgeted")
+        } else {
+            (404, "unknown")
+        };
+        assert_eq!(status, expected);
+        assert_eq!(
+            reason,
+            format!("{prefix} model {name}; you can use second-model")
+        );
+    }
+    for model in listing["models"].as_array().unwrap() {
+        assert_eq!(
+            listener
+                .spawn(scope.clone(), model["name"].as_str().unwrap(), "say hi")
+                .await,
+            (200, "child answer".to_owned())
+        );
+    }
+    assert!(openapi()["paths"][SUBAGENTS_PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["models"].is_object());
+    drop(reviewer);
+    let missing = get().send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing.text().await.unwrap(),
+        "list models from a turn or a job"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() {
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens};
 
@@ -880,10 +976,16 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
             .await,
         (200, "child answer".to_owned())
     );
-    for model in ["missing-model", "local%2Dqwen"] {
+    for (model, reason) in [
+        (
+            "missing-model",
+            "unknown model missing-model; you can use local-qwen, second-model",
+        ),
+        ("local%2Dqwen", "unknown model; run `dekopon agent models`"),
+    ] {
         assert_eq!(
             subagents.spawn(writer_scope.clone(), model, "say hi").await,
-            (404, "unknown model".to_owned())
+            (404, reason.to_owned())
         );
     }
     let unregistered = Scope {
@@ -923,7 +1025,7 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
     ] {
         assert_eq!(
             subagents.spawn(scope, "local-qwen", "say hi").await,
-            (404, "no parent call".to_owned())
+            (404, "spawn a subagent from a turn or a job".to_owned())
         );
     }
     assert_eq!(
@@ -934,7 +1036,10 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
                 "say hi"
             )
             .await,
-        (409, "unbudgeted model second-model".to_owned())
+        (
+            409,
+            "unbudgeted model second-model; you can use local-qwen".to_owned()
+        )
     );
     let (status, over_budget) = subagents
         .spawn(parent_scope("reviewer", &reviewer), "local-qwen", "say hi")
