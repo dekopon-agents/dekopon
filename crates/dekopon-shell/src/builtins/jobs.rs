@@ -158,7 +158,12 @@ pub(crate) fn wait(
                 context.jobs.ready.push((id, Collection::Exited(result)));
             }
             Ok(JobWait::Interrupted) => interrupted = true,
-            Err(error) => refusal = Some(error),
+            Err(error) => {
+                if error == crate::JobRefusal::NotYours {
+                    context.jobs.ready.push((id, Collection::Evicted));
+                }
+                refusal = Some(error);
+            }
         }
     }
     if interrupted {

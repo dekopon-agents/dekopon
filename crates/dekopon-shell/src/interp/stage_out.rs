@@ -160,7 +160,6 @@ impl StageOut {
         } else if let Some(strategy) = strategy {
             let mut total = crate::window::Counts::default();
             total.push(text.as_bytes());
-            total.push(b"\n");
             total.bound(&strategy.budget).is_none()
         } else {
             true
@@ -170,33 +169,38 @@ impl StageOut {
     pub(super) fn wait_output(
         &self,
         evaluator: &mut Evaluator<'_>,
-        started: Option<JobId>,
+        id: JobId,
         result: &Arc<crate::JobResult>,
     ) -> Result<(), FatalError> {
         if self.terminal()
             && let Some(bytes) = evaluator
                 .output
-                .reserve_preview(result, &evaluator.budget)?
+                .reserve_preview(id, result, &evaluator.budget)?
         {
             telemetry::stage_write(bytes, true, &None);
             return Ok(());
         }
         let job = &result.output;
         let strategy = evaluator.budget.strategy().map(Arc::as_ref);
-        let (text, cut) = match job.fit(|text| self.fits_job(text, &evaluator.output, strategy)) {
-            Ok(fitted) => fitted,
+        let mut text = match job.fit_for(Some(id), |text| {
+            self.fits_job(text, &evaluator.output, strategy)
+        }) {
+            Ok((text, _)) => text,
             Err(error) => {
                 if self.terminal() {
-                    evaluator.output.fit_job_metadata(error.minimum.len() + 1);
+                    evaluator.output.fit_job_metadata(error.minimum.len());
                 }
-                (error.minimum, true)
+                error.minimum
             }
         };
-        if !text.is_empty() || (!cut && job.receipt.bytes > 0) {
-            let unterminated = !cut && job.receipt.bytes == text.len() as u64;
+        if !text.is_empty() {
+            let unterminated = !text.ends_with('\n');
+            if !unterminated {
+                text.pop();
+            }
             let mut result = CommandResult::value(Value::String(text));
             result.suppress_newline = unterminated;
-            if let (Destination::Capture, Some(id)) = (&self.destination, started) {
+            if let Destination::Capture = self.destination {
                 if let Some(capture) = evaluator.captures.iter_mut().find(|c| c.jobs.contains(&id))
                 {
                     retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
@@ -218,7 +222,9 @@ impl StageOut {
     ) {
         let fitted = job.fit(|text| {
             value["output"] = Value::String(text.into());
-            self.fits_job(&display(value), output, strategy)
+            let mut line = display(value);
+            line.push('\n');
+            self.fits_job(&line, output, strategy)
         });
         match fitted {
             Ok((text, cut)) => {

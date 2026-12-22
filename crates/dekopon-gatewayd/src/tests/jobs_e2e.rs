@@ -1271,6 +1271,36 @@ async fn a_job_reports_an_unretained_image_without_offering_it_as_input() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wait_releases_an_evicted_job_after_publishing_its_files() {
+    let directory = temporary();
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        script_call(
+            "echo first > x & sleep 1; jobs --result 1 > j; echo second & wait; cat x; wait; echo status=$?",
+        ),
+        answer("done"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        message("eviction"),
+    )
+    .await;
+    assert_eq!(
+        output.matches("no job of this person has that id").count(),
+        1,
+        "{output}"
+    );
+    assert!(
+        output.ends_with("second\nfirst\nstatus=0\n[exit code: 0]"),
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
     let directory = temporary();
     let (broker, _observed) =

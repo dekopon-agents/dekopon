@@ -341,7 +341,7 @@ async fn with_output(
     let mut route = route(model_config());
     route.tool_output = strategy;
     run_session(
-        runner(broker, Arc::clone(&models), 4),
+        super::jobs_e2e::runner_with_jobs(broker, Arc::clone(&models), 4, 6),
         route,
         message("run it"),
         Arc::new(RecordingDriver::default()),
@@ -901,6 +901,57 @@ fn job_json(tool: &str) -> Value {
         .expect("successful result");
     assert!(object.len() < 40_000);
     serde_json::from_str(object).expect("one complete job result")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_shares_room_between_inline_results_and_keeps_short_jobs_whole() {
+    let job = |label, lines| {
+        format!(r#"awk 'BEGIN {{ for (i=0; i<{lines}; i++) printf "{label}%060d\n", i }}' &"#)
+    };
+    for (lines, rest) in [
+        (480, "echo small & wait".to_owned()),
+        (480, "wait; echo small & wait".to_owned()),
+        (330, format!("{} wait", job('c', 330))),
+    ] {
+        let script = format!("{} {} {rest}", job('a', lines), job('b', lines));
+        let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+        assert!(spools.is_empty(), "{script}");
+        let labels = if lines == 330 { "abc" } else { "ab" };
+        for (index, label) in labels.chars().enumerate() {
+            assert!(tool.contains(&format!("{label}{:060}\n", 0)), "{script}");
+            assert!(
+                tool.contains(&format!("jobs --result {}", index + 1)),
+                "{script}"
+            );
+        }
+        if lines == 480 {
+            assert!(tool.ends_with("\nsmall\n[exit code: 0]"), "{script}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_shares_room_between_inline_and_saved_output() {
+    let script =
+        format!(r#"awk 'BEGIN {{ for (i=0; i<399; i++) printf "%099d\n", i }}' & {BIG_JOB} wait"#);
+    let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+    assert_eq!(spools.len(), 1);
+    assert!(tool.contains(&format!("spool/{}", spools[0].name)));
+    assert!(tool.contains("jobs --result 1"));
+    assert!(tool.contains(&format!("{:099}\n", 1)));
+    assert!(tool.contains(&format!("{:061}\n", 1)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_prints_unequal_jobs_whole_when_they_fit_together() {
+    let script = r#"awk 'BEGIN { for (i=0; i<300; i++) printf "%099d\n", i }' & awk 'BEGIN { for (i=0; i<50; i++) printf "%099d\n", i }' & wait"#;
+    let (tool, spools) = one_turn(Workspace::Writes, script).await;
+    let expected = (0..300)
+        .chain(0..50)
+        .map(|n| format!("{n:099}\n"))
+        .collect::<String>();
+    assert!(spools.is_empty());
+    assert_eq!(tool, format!("[1]\n[2]\n{expected}[exit code: 0]"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -787,6 +787,15 @@ fn discarded_compound_cat_never_emits_stdin() {
 }
 
 #[test]
+fn bare_cat_consumes_input_under_compound_redirection() {
+    assert_eq!(output("echo a | { cat; } >&2"), "a");
+    assert_eq!(
+        output("echo a | { cat; read x; } >/dev/null; echo x=$x"),
+        "x="
+    );
+}
+
+#[test]
 fn xargs_refuses_expanded_argv_before_allocating_it() {
     let outcome = run_with(
         "s=x; i=0; while [ \"$i\" -lt 20 ]; do s=\"$s$s\"; i=$((i+1)); done; printf '%s\\n' \"$s\" | xargs -I x echo \"$s\"",
@@ -4912,6 +4921,35 @@ fn a_pipeline_returns_pending_and_waited_files() {
 }
 
 #[test]
+fn a_last_stage_wait_collects_the_producers_files_at_join() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, count) in [
+        (
+            r#"{ echo first > x & wait; echo $!; } | { read n; wait "$n"; }; cat x"#,
+            2,
+        ),
+        (
+            r#"{ echo first > x & echo $!; } | { read n; wait "$n"; }; wait; cat x"#,
+            1,
+        ),
+    ] {
+        let invoker = WithJobs::default();
+        let outcome = shell.run(script, &invoker);
+        assert_eq!(outcome.output, "[1]\nfirst", "{script}");
+        assert_eq!(*invoker.jobs.waited.lock(), vec![JobId::new(1); count]);
+    }
+}
+
+#[test]
+fn a_last_stage_wait_never_replays_output_already_sent_down_the_pipe() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"{ echo first & wait; echo $!; } | { read line; read n; wait "$n"; echo "$line"; }"#,
+        &WithJobs::default(),
+    );
+    assert_eq!(outcome.output, "first\n[1]");
+}
+
+#[test]
 fn a_pipeline_returns_pending_wait_state_without_replaying_output() {
     let shell = Interpreter::new(Limits::default(), shell_threads());
     for (script, expected) in [
@@ -4932,6 +4970,34 @@ fn inspecting_a_result_does_not_remove_the_job_from_bare_wait() {
         let outcome = shell.run(&script, &WithJobs::default());
         assert_eq!(outcome.output, "[1]\na", "{script}");
     }
+}
+
+#[test]
+fn waiting_for_an_unknown_number_does_not_silence_a_future_job() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads())
+        .run("wait 1; echo later & wait", &WithJobs::default());
+    assert_eq!(
+        outcome.output,
+        "no job of this person has that id\n[1]\nlater"
+    );
+}
+
+#[test]
+fn wait_preserves_line_endings_and_the_scripts_remaining_room() {
+    let shell =
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
+    for (script, expected) in [
+        ("printf a & echo b & wait", "[1]\n[2]\nab"),
+        ("echo & true & wait; echo end", "[1]\n[2]\n\nend"),
+    ] {
+        assert_eq!(shell.run(script, &WithJobs::default()).output, expected);
+    }
+    let outcome = shell.run(
+        r#"echo longoutputthatwillnotfit & wait; awk 'BEGIN { for(i=0;i<39;i++) printf "%01000d", i; printf "%0986d", 0 }'"#,
+        &WithJobs::default(),
+    );
+    assert!(outcome.whole.is_none());
+    assert!(outcome.output.ends_with(&format!("{:0986}", 0)));
 }
 
 #[test]
@@ -4982,8 +5048,9 @@ fn child_jobs_inherit_the_route_without_cutting_child_stdout() {
     assert!(!outcome.truncated && outcome.whole.is_none());
     let preview = invoker.jobs.output();
     assert!(preview.starts_with("Warning: truncated output (original token count: 75000)"));
-    assert!(outcome.output.starts_with(&format!("[1]\n{preview}\n")));
-    assert_eq!(outcome.output.len(), 50005 + preview.len());
+    let prefix = format!("[1]\n{preview}\n[see jobs --result 1]\n");
+    assert!(outcome.output.starts_with(&prefix));
+    assert_eq!(outcome.output.len(), 50000 + prefix.len());
     assert_eq!(
         invoker.jobs.outputs.lock()[0].receipt.copy,
         CopyStatus::NotKept {

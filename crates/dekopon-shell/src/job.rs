@@ -65,22 +65,50 @@ impl JobOutput {
         }
     }
 
-    pub(crate) fn minimum(&self) -> Option<(String, u64)> {
+    pub(crate) fn retained_bytes(&self) -> usize {
         match &self.text {
-            JobText::Inline(..) => None,
-            JobText::Cut(window) => {
-                let (text, bytes) = window.minimum(crate::limits::path(&self.receipt).as_deref());
-                Some((format!("{text}\n{}", self.receipt), bytes))
-            }
+            JobText::Inline(text, _) => text.len(),
+            JobText::Cut(window) => window.retained_bytes(),
         }
     }
 
-    pub fn fit(&self, mut fits: impl FnMut(&str) -> bool) -> Result<(String, bool), crate::NoRoom> {
+    pub(crate) fn inline_size(&self) -> Option<crate::window::Counts> {
+        match &self.text {
+            JobText::Inline(text, _) => {
+                let mut size = crate::window::Counts::default();
+                size.push(text.as_bytes());
+                if self.terminated(text) {
+                    size.push(b"\n");
+                }
+                Some(size)
+            }
+            JobText::Cut(_) => None,
+        }
+    }
+
+    fn terminated(&self, text: &str) -> bool {
+        self.receipt.bytes > text.len() as u64
+    }
+
+    pub fn fit(&self, fits: impl FnMut(&str) -> bool) -> Result<(String, bool), crate::NoRoom> {
+        self.fit_for(None, fits)
+    }
+
+    pub(crate) fn fit_for(
+        &self,
+        wait: Option<JobId>,
+        mut fits: impl FnMut(&str) -> bool,
+    ) -> Result<(String, bool), crate::NoRoom> {
         let fallback;
         let window = match &self.text {
             JobText::Cut(window) => window,
             JobText::Inline(text, strategy) => {
-                if fits(text) {
+                if wait.is_some() && self.terminated(text) {
+                    let line = format!("{text}\n");
+                    if fits(&line) {
+                        return Ok((line, false));
+                    }
+                } else if fits(text) {
                     return Ok((text.clone(), false));
                 }
                 let mut total = crate::window::Counts::default();
@@ -99,10 +127,19 @@ impl JobOutput {
             }
         };
         let path = crate::limits::path(&self.receipt);
-        let receipt = match &self.text {
-            JobText::Inline(_, None) => String::new(),
-            JobText::Cut(_) | JobText::Inline(_, Some(_)) => format!("\n{}", self.receipt),
+        let mut receipt = match (&self.text, wait) {
+            (JobText::Inline(..), Some(id)) => format!("\n[see jobs --result {id}]"),
+            (JobText::Inline(_, None), None) => String::new(),
+            (JobText::Cut(_), Some(id)) if self.receipt.spool().is_none() => {
+                format!("\n{}\n[see jobs --result {id}]", self.receipt)
+            }
+            (JobText::Cut(_), _) | (JobText::Inline(_, Some(_)), None) => {
+                format!("\n{}", self.receipt)
+            }
         };
+        if wait.is_some() {
+            receipt.push('\n');
+        }
         match window.fit(path.as_deref(), |s| fits(&format!("{s}{receipt}"))) {
             Ok(mut text) => {
                 text.push_str(&receipt);
@@ -200,6 +237,7 @@ impl Started {
 
 pub(crate) enum Collection {
     Exited(Arc<JobResult>),
+    Evicted,
     Printed(Arc<ReturnedFiles>),
 }
 
@@ -209,8 +247,9 @@ pub(crate) type Waited = (JobId, Collection);
 pub(crate) struct ScriptJobs {
     pub(crate) last: Option<JobId>,
     pub(crate) targets: BTreeMap<JobId, Started>,
-    pub(crate) waited: BTreeSet<JobId>,
+    pub(crate) printed: BTreeSet<JobId>,
     pub(crate) ready: Vec<Waited>,
+    pub(crate) at_join: Option<Vec<Waited>>,
     pub(crate) forwarded: Option<Vec<Waited>>,
     pub(crate) written: BTreeSet<String>,
     pub(crate) published: BTreeMap<String, JobId>,

@@ -1816,6 +1816,7 @@ impl<'a> Evaluator<'a> {
             .shell_threads()
             .reserve_many(producers.len())?;
         let pipeline_id = telemetry::next_pipeline();
+        let parent_join = (!producers.is_empty()).then(|| self.jobs.at_join.replace(Vec::new()));
         let meters = (0..pipeline.commands.len())
             .map(|_| Arc::new(telemetry::StageMeter::default()))
             .collect::<Vec<_>>();
@@ -1886,6 +1887,8 @@ impl<'a> Evaluator<'a> {
         });
         self.shared_charges.clear();
         let tail = std::mem::take(&mut self.tail);
+        let deferred =
+            parent_join.and_then(|parent| std::mem::replace(&mut self.jobs.at_join, parent));
 
         let mut stages = Vec::with_capacity(pipeline.commands.len());
         let mut fatal = None;
@@ -1920,6 +1923,9 @@ impl<'a> Evaluator<'a> {
                     stages.push(ExitCode::FAILURE);
                 }
             }
+        }
+        for waited in deferred.into_iter().flatten() {
+            self.collect_job(waited)?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
         let executed = fatal.map_or(executed, Err).inspect_err(|error| {
@@ -2142,7 +2148,7 @@ impl<'a> Evaluator<'a> {
                     .map(|(&id, started)| (id, started.inherited()))
                     .collect(),
                 published: self.jobs.published.clone(),
-                waited: self.jobs.waited.clone(),
+                printed: self.jobs.printed.clone(),
                 last: self.jobs.last,
                 forwarded: Some(Vec::new()),
                 ..Default::default()
@@ -2224,37 +2230,58 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
-        if !self.jobs.waited.insert(id) {
-            return Ok(());
+        if let Collection::Printed(files) = collection {
+            self.jobs.printed.insert(id);
+            return self.return_job_files(id, files);
         }
-        let (files, output) = match collection {
-            Collection::Printed(files) => (files, None),
-            Collection::Exited(result) => match self.jobs.targets.remove(&id) {
-                Some(Started {
-                    output: Some(output),
-                    files,
-                }) => (files, Some((output, result))),
-                inherited => {
-                    if let Some(forwarded) = &mut self.jobs.forwarded {
-                        forwarded.push((id, Collection::Exited(result)));
-                    } else {
-                        StageOut::new(self, &Sink::Value, OutputMode::Value)
-                            .wait_output(self, None, &result)?;
+        let started = self.jobs.targets.remove(&id);
+        if started.is_none() {
+            if self.jobs.printed.contains(&id) {
+                return Ok(());
+            }
+            if let Some(deferred) = &mut self.jobs.at_join {
+                deferred.push((id, collection));
+                return Ok(());
+            }
+        }
+        let output = match started {
+            Some(Started {
+                output: Some(output),
+                files,
+            }) => {
+                self.return_job_files(id, files)?;
+                output
+            }
+            inherited => {
+                if let Some(started) = inherited {
+                    self.publish_job_files(id, started.files)?;
+                }
+                if let Some(forwarded) = &mut self.jobs.forwarded {
+                    if let Collection::Exited(_) = collection {
+                        self.jobs.printed.insert(id);
                     }
-                    if let Some(started) = inherited {
-                        self.publish_job_files(id, started.files)?;
-                    }
+                    forwarded.push((id, collection));
                     return Ok(());
                 }
-            },
+                if let Some(capture) = self.captures.last_mut() {
+                    capture.jobs.insert(id);
+                }
+                StageOut::new(self, &Sink::Value, OutputMode::Value)
+            }
         };
+        if let Collection::Exited(result) = collection
+            && self.jobs.printed.insert(id)
+        {
+            output.wait_output(self, id, &result)?;
+        }
+        Ok(())
+    }
+
+    fn return_job_files(&mut self, id: JobId, files: Arc<ReturnedFiles>) -> Result<(), FatalError> {
         if let Some(forwarded) = &mut self.jobs.forwarded {
             forwarded.push((id, Collection::Printed(Arc::clone(&files))));
         }
         self.publish_job_files(id, files)?;
-        if let Some((output, result)) = output {
-            output.wait_output(self, Some(id), &result)?;
-        }
         Ok(())
     }
 
@@ -2847,15 +2874,6 @@ impl<'a> Evaluator<'a> {
                 return Ok(Executed::Result(CommandResult::status(ExitCode::FAILURE)));
             }
             ParsedStream::Cat([]) => {
-                if self.captures.is_empty()
-                    && self.stdout_redirected
-                    && self.active_buffer_name().is_none()
-                    && stdout_sink != &Sink::Diagnostics
-                {
-                    return Ok(Executed::Result(
-                        CommandResult::value(Value::Null).without_newline(),
-                    ));
-                }
                 let outcome = self.copy_stdin(input, stdout_sink);
                 return self.completed(outcome);
             }

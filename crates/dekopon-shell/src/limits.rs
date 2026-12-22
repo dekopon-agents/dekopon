@@ -9,7 +9,7 @@ use std::{
 use crate::window::{Counts, Window, ceiling};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
-use dekopon_process::{LimitExceeded, Limits, RetainedBytes, TreeContext};
+use dekopon_process::{JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
 
 #[derive(Clone, Copy, Debug)]
 enum Audience {
@@ -161,7 +161,8 @@ struct Capture {
 
 #[derive(Debug)]
 struct JobPreview {
-    range: std::ops::Range<usize>,
+    at: usize,
+    id: JobId,
     result: Arc<crate::JobResult>,
     _charge: RetainedBytes,
 }
@@ -227,10 +228,18 @@ impl Capture {
         if bytes.is_empty() {
             return;
         }
-        self.total.push(bytes);
-        if self.bound.is_none() && self.total.bytes > self.reserved as u64 {
-            self.bound = self.total.bound(&self.strategy.budget);
+        let mut total = self.total;
+        total.push(bytes);
+        if self.bound.is_none() && total.bytes > self.reserved as u64 {
+            let bound = total.bound(&self.strategy.budget);
+            if bound.is_some() && !self.previews.is_empty() {
+                self.expand_previews();
+                self.push(bytes);
+                return;
+            }
+            self.bound = bound;
         }
+        self.total = total;
         if !self.strategy.keep.tail.is_empty() {
             let limits = if self.strategy.keep.head.is_empty() && self.strategy.budget.len() > 1 {
                 &self.strategy.budget
@@ -268,38 +277,67 @@ impl Capture {
         if self.previews.is_empty() || self.bound.is_some() {
             return;
         }
-        let mut remaining = self.previews.len() as u64;
         let mut total = self.total;
-        let mut cursor = 0;
-        let previous = std::mem::replace(self, Self::new(Arc::clone(&self.strategy)));
-        let original = previous.head;
-        for preview in previous.previews {
-            let mut minimum = Counts::default();
-            minimum.push(&original[preview.range.clone()]);
-            let cost = |text: &str, copies: u64| {
+        let mut full = Some(total);
+        let mut order = Vec::with_capacity(self.previews.len());
+        for (index, preview) in self.previews.iter().enumerate() {
+            let size = preview.result.output.inline_size();
+            full = full.zip(size).map(|(mut sum, size)| {
+                sum.append(size);
+                sum
+            });
+            order.push((index, size));
+        }
+        let bound = full.and_then(|sum| sum.bound(&self.strategy.budget));
+        let shared = full.is_none() || bound.is_some();
+        if shared {
+            order.sort_by_key(|(_, size)| {
+                size.map_or(u64::MAX, |size| match bound {
+                    Some(Unit::Lines) => size.lines(),
+                    Some(Unit::Chars) => size.chars,
+                    Some(Unit::Bytes | Unit::Tokens) | None => size.bytes,
+                })
+            });
+        }
+        let mut rendered = vec![String::new(); order.len()];
+        for (position, (index, _)) in order.into_iter().enumerate() {
+            let preview = &self.previews[index];
+            let output = &preview.result.output;
+            let copies = if shared {
+                (self.previews.len() - position) as u64
+            } else {
+                1
+            };
+            let fits = |text: &str| {
                 let mut size = Counts::default();
                 size.push(text.as_bytes());
                 let mut next = total;
-                next.bytes += copies * size.bytes.saturating_sub(minimum.bytes);
-                next.chars += copies * size.chars.saturating_sub(minimum.chars);
-                next.newlines += copies * size.newlines.saturating_sub(minimum.newlines);
-                next
+                next.bytes += copies * size.bytes;
+                next.chars += copies * size.chars;
+                next.newlines += copies * size.newlines;
+                next.open |= size.open;
+                next.bound(&self.strategy.budget).is_none()
             };
-            let text = match preview
-                .result
-                .output
-                .fit(|text| cost(text, remaining).bound(&self.strategy.budget).is_none())
-            {
+            let text = match output.fit_for(Some(preview.id), fits) {
                 Ok((text, _)) => text,
-                Err(error) => error.minimum,
+                Err(crate::NoRoom { .. }) => {
+                    let hint = format!("[see jobs --result {}]\n", preview.id);
+                    if fits(&hint) { hint } else { String::new() }
+                }
             };
-            total = cost(&text, 1);
-            remaining -= 1;
-            self.push(&original[cursor..preview.range.start]);
-            self.push(text.as_bytes());
-            cursor = preview.range.end;
+            let open = total.open;
+            total.push(text.as_bytes());
+            total.open |= open;
+            rendered[index] = text;
         }
-        self.push(&original[cursor..]);
+        let previous = std::mem::replace(self, Self::new(Arc::clone(&self.strategy)));
+        let mut cursor = 0;
+        for (preview, text) in previous.previews.into_iter().zip(rendered) {
+            self.push(&previous.head[cursor..preview.at]);
+            self.push(text.as_bytes());
+            cursor = preview.at;
+        }
+        self.push(&previous.head[cursor..]);
     }
 
     fn window(&self, bound: Unit) -> Window {
@@ -454,25 +492,24 @@ impl OutputBuffer {
 
     pub(crate) fn reserve_preview(
         &mut self,
+        id: JobId,
         result: &Arc<crate::JobResult>,
         budget: &Budget,
     ) -> Result<Option<usize>, LimitExceeded> {
         let Some(capture) = &mut self.whole else {
             return Ok(None);
         };
-        let Some((minimum, bytes)) = result.output.minimum() else {
+        if capture.bound.is_some() || result.output.receipt.bytes == 0 {
             return Ok(None);
-        };
-        if capture.bound.is_none() {
-            let start = capture.head.len();
-            capture.previews.push(JobPreview {
-                range: start..start + minimum.len(),
-                result: Arc::clone(result),
-                _charge: budget.charge_value_bytes(bytes)?,
-            });
         }
-        self.push_block(&minimum);
-        Ok(Some(minimum.len() + 1))
+        let bytes = result.output.retained_bytes();
+        capture.previews.push(JobPreview {
+            at: capture.head.len(),
+            id,
+            result: Arc::clone(result),
+            _charge: budget.charge_value_bytes(bytes as u64)?,
+        });
+        Ok(Some(bytes))
     }
 
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
@@ -496,10 +533,9 @@ impl OutputBuffer {
             Some(capture) => {
                 let mut total = capture.total;
                 total.push(text.as_bytes());
-                total.push(b"\n");
                 total.bound(&capture.strategy.budget).is_none()
             }
-            None => text.len() < self.job_room(),
+            None => text.len() <= self.job_room(),
         }
     }
 

@@ -291,11 +291,8 @@ impl Window {
         }
     }
 
-    pub(crate) fn minimum(&self, path: Option<&str>) -> (String, u64) {
-        (
-            self.render_at(path, 0),
-            (self.head.len() + self.tail.len()) as u64,
-        )
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.head.len() + self.tail.len()
     }
 
     fn render_at(&self, path: Option<&str>, width: usize) -> String {
