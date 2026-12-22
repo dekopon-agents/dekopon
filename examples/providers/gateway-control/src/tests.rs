@@ -233,6 +233,12 @@ fn native_listing_aligns_names_and_marks_only_a_listed_current_model() {
     };
     let page = "kimi  moonshotai/kimi-k3.1-pro\nluna  gpt-6-luna: quick lookups and sorting\nsol   gpt-6.2-sol: writing and checking code";
     assert_eq!(format(response.clone()), format!("{page} [you]\n"));
+    response["models"][2]["upstream"] = json!("gpt\n6.2\u{2028}sol");
+    assert_eq!(
+        format(response.clone()),
+        format!("{} [you]\n", page.replace("gpt-6.2-sol", "gpt 6.2 sol"))
+    );
+    response["models"][2]["upstream"] = json!("gpt-6.2-sol");
     response["you"] = json!(null);
     assert_eq!(format(response.clone()), format!("{page}\n"));
     response["models"] = json!([]);

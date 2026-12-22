@@ -32,7 +32,7 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the agent or delegate a task. Run `dekopon agent models` for names (one read)
+    /// Inspect the agent or delegate a task. `dekopon agent models` lists names in one gateway request
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,

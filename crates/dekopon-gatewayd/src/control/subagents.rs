@@ -271,7 +271,7 @@ pub(super) fn openapi() -> serde_json::Value {
                 "200": plain("The child's final answer"),
                 "400": plain("The request body is too large or not a task and input"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "404": plain("unknown model, or no parent call for the assertion's invocation"),
+                "404": plain("Unknown model or spawn requested outside a turn or job"),
                 "409": plain("The model is outside the root agent's budgets"),
                 "429": plain("No thread is free for the child"),
                 "502": plain("The child ended without an answer"),

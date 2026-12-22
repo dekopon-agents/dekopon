@@ -707,7 +707,7 @@ pub(crate) mod tests {
         pub(crate) children: Arc<Children>,
         pub(crate) script: Arc<Script>,
         pub(crate) metering: Arc<Metering>,
-        owner: Arc<Owner>,
+        pub(crate) owner: Arc<Owner>,
         pub(crate) broker: Broker,
         routes: Arc<RoutingTable>,
         threads: ShellThreads,

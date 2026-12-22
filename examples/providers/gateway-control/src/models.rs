@@ -47,7 +47,13 @@ impl fmt::Display for Listing {
             writeln!(f, "No models available, so do the work yourself.")?;
         }
         for row in &self.models {
-            write!(f, "{:width$}  {}", row.name, row.upstream)?;
+            let upstream = row.upstream.replace(
+                [
+                    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+                ],
+                " ",
+            );
+            write!(f, "{:width$}  {upstream}", row.name)?;
             if let Some(description) = &row.description {
                 write!(f, ": {description}")?;
             }

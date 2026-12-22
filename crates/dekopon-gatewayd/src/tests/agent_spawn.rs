@@ -143,6 +143,10 @@ impl Serving {
 
 impl Mounted {
     async fn new(root: &Path) -> Self {
+        Self::with_policy(root, &control_policy()).await
+    }
+
+    async fn with_policy(root: &Path, policy: &str) -> Self {
         let root = root.canonicalize().unwrap();
         let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert = write(&root, "cert.pem", tls.cert.pem().as_bytes());
@@ -157,8 +161,7 @@ impl Mounted {
         let jwks = key_list(&root);
         let config = broker_config(&root, &authority, &cert, &jwks);
         let (stop_broker, stopped) = tokio::sync::oneshot::channel();
-        let (broker, broker_task) =
-            start_chat_broker(&root, &control_policy(), config, stopped).await;
+        let (broker, broker_task) = start_chat_broker(&root, policy, config, stopped).await;
         Self {
             broker,
             listener,
@@ -206,6 +209,62 @@ impl Mounted {
             received,
         }
     }
+}
+
+#[tokio::test]
+async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once() {
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let mut refusals = Vec::new();
+    for deny in [
+        format!(
+            r#"@id("deny-use") forbid(principal, action == Dekopon::Action::"secret.use", resource)
+            when {{ context.capability == "{ACTION}" }};"#
+        ),
+        format!(
+            r#"@id("deny-spawn") forbid(principal, action == Dekopon::Action::"{ACTION}", resource);"#
+        ),
+    ] {
+        let directory = temporary();
+        let mounted =
+            Mounted::with_policy(directory.path(), &format!("{}\n{deny}", control_policy())).await;
+        let writer = ModelScript::new([
+            script_call("dekopon agent spawn --model local-qwen 'review this'"),
+            script_call("dekopon agent models"),
+            answer("Done."),
+        ]);
+        let runner = runner(mounted.broker.clone(), Arc::clone(&writer), 1);
+        let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+        let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
+        let mut inbound = message_from(SUBJECT, "Review this");
+        inbound.conversation = direct("second");
+        run_session_serving(
+            Arc::clone(&runner),
+            route(&routes, "writer"),
+            inbound,
+            Arc::new(RecordingDriver::default()),
+            (generation.load().serving(Some(&fixture.live)), None, None),
+            |_, _| None,
+        )
+        .await;
+        serving.finish(&[("GET", SUBAGENTS_PATH)]).await;
+        runner.thread_owner.drain().await;
+        assert_eq!(
+            tool_message(&writer, 2),
+            "local-qwen    qwen3\nsecond-model  qwen3: quick lookups [you]\n[exit code: 0]"
+        );
+        refusals.push(tool_message(&writer, 1));
+    }
+    let hint = "run `dekopon agent models` to see what you can use";
+    assert_eq!(
+        refusals,
+        [
+            format!("{ACTION}: denied: secret-denied\n{hint}\n[exit code: 126]"),
+            format!(
+                "dekopon-shell: dekopon: requires capability {ACTION}, which is not granted in this session\n{hint}\n[exit code: 127]"
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -489,6 +548,7 @@ async fn a_followed_turn_lists_and_spawns_and_a_stop_ends_child_inference_and_co
         }
         turn.await;
         runner.thread_owner.drain().await;
+        fixture.owner.drain().await;
         assert!(tool_message(&writer, 1).contains("quick lookups [you]"));
         assert_eq!(writer.requests(), 2);
         assert!(driver.replies().is_empty());
