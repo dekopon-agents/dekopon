@@ -891,7 +891,7 @@ async fn handle(
             None => crate::refused_generation(&digest),
         }),
         BrokerRequest::ObserveGeneration => generation_response(match coordination {
-            Some(owner) => owner.active().generation(GenerationOutcome::Active),
+            Some(owner) => owner.state.lock().generation(GenerationOutcome::Active),
             None => crate::refused_generation(""),
         }),
         BrokerRequest::UpcallResult { .. } | BrokerRequest::Settle { .. } => {

@@ -2022,14 +2022,20 @@ impl ReloadState {
         refreshed_proxy: Option<Arc<ModelProxy>>,
     ) {
         let broker_digest = broker.digest;
+        let config = ServingConfig {
+            gateway: candidate.files,
+            broker: broker.files,
+        };
         self.pending = None;
         let repaired = self.unsettled.take().is_some();
         if digest == self.gateway_digest {
             let serving = self.active.load();
-            if serving.config.broker != broker.files {
-                let mut refreshed = (**serving).clone();
-                refreshed.config.broker = broker.files;
-                self.active.store(Arc::new(refreshed));
+            if serving.config != config {
+                self.sources = candidate.sources;
+                self.active.store(Arc::new(ServingGeneration {
+                    config,
+                    ..(**serving).clone()
+                }));
             }
             self.broker_digest = broker_digest;
             if repaired {
@@ -2055,10 +2061,7 @@ impl ReloadState {
             routes: Arc::new(candidate.routes),
             stop_words: Arc::new(candidate.config.stop_words.clone()),
             proxy,
-            config: ServingConfig {
-                gateway: candidate.files,
-                broker: broker.files,
-            },
+            config,
             _digest: digest.clone(),
             _broker_digest: broker_digest.clone(),
         }));

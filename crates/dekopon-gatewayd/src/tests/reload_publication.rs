@@ -469,7 +469,12 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
 
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
-    assert_eq!(gateway.generation_for_test().config, original.config);
+    let refreshed = gateway.generation_for_test();
+    assert!(Arc::ptr_eq(&refreshed.routes, &original.routes));
+    assert_eq!(
+        refreshed.config.gateway,
+        ["dekopon.yaml", "gateway.yaml"].map(|name| agent_spawn::git_file(root.path(), name))
+    );
     assert_eq!(
         gateway.digest_for_test(),
         before,

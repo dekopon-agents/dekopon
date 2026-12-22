@@ -315,7 +315,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
     })
 }
 
-fn git_file(directory: &Path, path: &str) -> ConfigFile {
+pub(super) fn git_file(directory: &Path, path: &str) -> ConfigFile {
     let output = std::process::Command::new("git")
         .args(["hash-object", "--no-filters"])
         .arg(directory.join(path))
@@ -452,9 +452,34 @@ async fn inspect_reports_git_blobs_only_for_the_serving_generation() {
     expected.gateway[6] = changed;
     assert_eq!(inspect().await, expected);
 
+    let serving = gateway.generation_for_test();
+    for file in ["gateway/settings.yaml", "broker/peers.yaml"] {
+        let mut bytes = fs::read(root.join(file)).unwrap();
+        bytes.extend_from_slice(b"\n# explain why\n");
+        write(&root, file, &bytes);
+    }
+    let policy = fs::read(root.join("broker/extra.cedar")).unwrap();
     write(&root, "broker/extra.cedar", b"invalid policy");
     gateway.reconcile().await;
     assert_eq!(inspect().await, expected);
+    assert_eq!(
+        client.observe_generation().await.unwrap().files,
+        expected.broker
+    );
+
+    write(&root, "broker/extra.cedar", &policy);
+    gateway.reconcile().await;
+    expected.gateway[6] = git_file(&path, "settings.yaml");
+    expected.broker[1] = git_file(&root.join("broker"), "peers.yaml");
+    let observed = client.observe_generation().await.unwrap();
+    assert_eq!(observed.digest, digest);
+    assert_eq!(observed.files, expected.broker);
+    assert_eq!(inspect().await, expected);
+    assert!(Arc::ptr_eq(
+        &gateway.generation_for_test().routes,
+        &serving.routes
+    ));
+
     write(
         &root,
         "broker/extra.cedar",

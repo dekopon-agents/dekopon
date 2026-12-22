@@ -208,7 +208,7 @@ where
     }
     let candidate = match candidate {
         Some(Loaded::Candidate(candidate)) => *candidate,
-        Some(Loaded::Unchanged | Loaded::Diff(_)) | None => {
+        Some(Loaded::Unchanged(_) | Loaded::Diff(_)) | None => {
             return Err(BrokerdError::from_problems(report.problems));
         }
     };
@@ -479,7 +479,7 @@ pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
         Some(Loaded::Diff(snapshot)) if snapshot.managed_set_validation_skipped => {
             Err(BrokerdError::MissingProviderArtifacts)
         }
-        Some(Loaded::Diff(_) | Loaded::Unchanged) | None => Err(BrokerdError::DiffIncomplete {
+        Some(Loaded::Diff(_) | Loaded::Unchanged(_)) | None => Err(BrokerdError::DiffIncomplete {
             path: path.to_path_buf(),
         }),
     }
@@ -568,7 +568,7 @@ enum Residents<'a> {
 
 struct Candidate {
     digest: String,
-    files: Vec<ConfigFile>,
+    files: Arc<[ConfigFile]>,
     fingerprint: Option<PrivateFingerprint>,
     ready: Ready,
     socket_path: PathBuf,
@@ -581,10 +581,10 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn generation(&self, outcome: GenerationOutcome) -> Generation {
+    fn generation(&self, outcome: GenerationOutcome, files: &[ConfigFile]) -> Generation {
         Generation {
             digest: self.digest.clone(),
-            files: self.files.clone(),
+            files: files.to_vec(),
             outcome,
         }
     }
@@ -600,7 +600,7 @@ fn refused_generation(digest: &str) -> Generation {
 
 enum Loaded {
     Candidate(Box<Candidate>),
-    Unchanged,
+    Unchanged(Vec<ConfigFile>),
     Diff(DiffSnapshot),
 }
 
@@ -612,6 +612,7 @@ struct Coordination {
 
 struct GenerationState {
     active: Arc<Candidate>,
+    active_files: Arc<[ConfigFile]>,
     prepared: Option<(u32, Arc<Candidate>, Arc<Candidate>)>,
     discarded_record_markers: secrets::DiscardedRecordMarkers,
     reported: Option<RawCandidate>,
@@ -620,6 +621,10 @@ struct GenerationState {
 }
 
 impl GenerationState {
+    fn generation(&self, outcome: GenerationOutcome) -> Generation {
+        self.active.generation(outcome, &self.active_files)
+    }
+
     fn discard_prepared(&mut self) {
         if let Some((_, _, previous)) = self.prepared.take() {
             previous
@@ -660,6 +665,7 @@ impl Coordination {
             config_path,
             loading: tokio::sync::Semaphore::new(1),
             state: parking_lot::Mutex::new(GenerationState {
+                active_files: Arc::clone(&active.files),
                 active: Arc::new(active),
                 prepared: None,
                 discarded_record_markers: secrets::DiscardedRecordMarkers::default(),
@@ -697,7 +703,7 @@ impl Coordination {
 
     async fn prepare(&self, expected_active: &str, uid: u32) -> Generation {
         let Ok(_permit) = self.loading.acquire().await else {
-            return self.active().generation(GenerationOutcome::Refused);
+            return self.state.lock().generation(GenerationOutcome::Refused);
         };
         let active = {
             let state = self.state.lock();
@@ -708,7 +714,7 @@ impl Coordination {
                     .as_ref()
                     .is_some_and(|(owner, _, _)| *owner != uid)
             {
-                return state.active.generation(GenerationOutcome::Refused);
+                return state.generation(GenerationOutcome::Refused);
             }
             Arc::clone(&state.active)
         };
@@ -757,7 +763,7 @@ impl Coordination {
                     );
                 }
             }
-            return active.generation(GenerationOutcome::Refused);
+            return state.generation(GenerationOutcome::Refused);
         };
         let next = {
             let mut state = self.state.lock();
@@ -768,16 +774,19 @@ impl Coordination {
                     .as_ref()
                     .is_some_and(|(owner, _, _)| *owner != uid)
             {
-                return state.active.generation(GenerationOutcome::Refused);
+                return state.generation(GenerationOutcome::Refused);
             }
             state.reported = None;
             state.discard_prepared();
             match loaded {
-                Loaded::Unchanged => {
+                Loaded::Unchanged(files) => {
+                    if *state.active_files != files {
+                        state.active_files = files.into();
+                    }
                     state.record_recovery();
-                    return active.generation(GenerationOutcome::Active);
+                    return state.generation(GenerationOutcome::Active);
                 }
-                Loaded::Diff(_) => return active.generation(GenerationOutcome::Refused),
+                Loaded::Diff(_) => return state.generation(GenerationOutcome::Refused),
                 Loaded::Candidate(next) => {
                     next.ready.scheduled.inherit_record_markers(
                         &active.ready.scheduled,
@@ -793,7 +802,7 @@ impl Coordination {
             .scheduled
             .inspect_records(Some(&next.digest))
             .await;
-        next.generation(GenerationOutcome::Prepared)
+        next.generation(GenerationOutcome::Prepared, &next.files)
     }
 
     fn commit(&self, digest: &str, uid: u32) -> Generation {
@@ -820,6 +829,7 @@ impl Coordination {
             .map(Arc::downgrade)
             .collect();
         state.retired_credentials.extend(retired);
+        state.active_files = Arc::clone(&next.files);
         state.active = next;
         state
             .active
@@ -835,7 +845,7 @@ impl Coordination {
             "broker.reload.applied"
         );
         state.record_recovery();
-        state.active.generation(GenerationOutcome::Applied)
+        state.generation(GenerationOutcome::Applied)
     }
 
     fn abort(&self, digest: &str, uid: u32) -> Generation {
@@ -845,7 +855,7 @@ impl Coordination {
             && *owner == uid
             && next.digest == digest
         {
-            let reply = next.generation(GenerationOutcome::Aborted);
+            let reply = next.generation(GenerationOutcome::Aborted, &next.files);
             state.discard_prepared();
             reply
         } else {
@@ -1111,7 +1121,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         {
             // A provider's ownership and mode are not in the digest, so same bytes still recheck them.
             return match validate_unmanaged_providers(&config, Some(&active.ready.registry), uid) {
-                Ok(()) => (Some(Loaded::Unchanged), report),
+                Ok(()) => (Some(Loaded::Unchanged(config.files)), report),
                 Err(error) => {
                     report.problems.push(error);
                     (None, report)
@@ -1214,7 +1224,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             (
                 Some(Loaded::Candidate(Box::new(Candidate {
                     digest,
-                    files,
+                    files: files.into(),
                     fingerprint,
                     ready,
                     socket_path,
