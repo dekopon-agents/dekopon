@@ -67,6 +67,11 @@ fn finish(reason: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn retained_opening_instructions_stay_with_their_turns() {
+    crate::mock::assert_turn_instructions(async |request| request::encode(request).unwrap()).await;
+}
+
+#[tokio::test]
 async fn bedrock_tool_calls_with_absent_or_empty_input_return_an_empty_object() {
     for delta in [
         Vec::new(),

@@ -1136,6 +1136,7 @@ async fn build_request_body<'a>(
 ) -> Result<ResponsesRequest<'a>, InferenceError> {
     let instructions = messages
         .iter()
+        .take(options.instruction_prefix())
         .filter(|message| message.role() == "system")
         .filter_map(ModelMessage::content)
         .collect::<Vec<_>>()
@@ -1147,7 +1148,7 @@ async fn build_request_body<'a>(
         instructions
     };
     let mut input = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message {
             ModelMessage::Journal { message } => {
                 if !message.is_empty_for(identity) {
@@ -1157,12 +1158,14 @@ async fn build_request_body<'a>(
                     });
                 }
             }
-            ModelMessage::System { .. } => {}
-            ModelMessage::User { .. } => input.push(ResponsesItem::Message(ResponsesMessage {
-                kind: "message",
-                role: "user",
-                content: responses_content(message).await?,
-            })),
+            ModelMessage::System { .. } if index < options.instruction_prefix() => {}
+            ModelMessage::System { .. } | ModelMessage::User { .. } => {
+                input.push(ResponsesItem::Message(ResponsesMessage {
+                    kind: "message",
+                    role: "user",
+                    content: responses_content(message).await?,
+                }));
+            }
             ModelMessage::Assistant { turn } => {
                 if let Some(items) = turn.codex_items().filter(|items| {
                     !items.is_empty() && turn.model_key().is_some_and(|key| key == identity)

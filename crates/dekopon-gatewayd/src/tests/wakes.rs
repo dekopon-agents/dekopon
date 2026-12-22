@@ -707,13 +707,22 @@ async fn failed_pr_checks_resume_the_dm_with_the_request_and_promised_follow_up(
     )
     .await;
     let prompt = models.prompt(2);
-    let [.., (user, original), (assistant, reply), (wake, result)] = prompt.as_slice() else {
+    let [
+        ..,
+        (user, original),
+        (assistant, reply),
+        (system, notice),
+        (wake, result),
+    ] = prompt.as_slice()
+    else {
         panic!("missing DM history: {prompt:?}");
     };
     assert_eq!(user, "user");
     assert!(original.ends_with(request), "{original}");
     assert_eq!(assistant, "assistant");
     assert_eq!(reply, promise);
+    assert_eq!(system, "system");
+    assert_eq!(notice, FIDELITY_NOTICE);
     assert_eq!(wake, "user");
     assert!(
         result.ends_with("Report checks on PR 42\n[gateway: the probe printed:]\nfail"),
