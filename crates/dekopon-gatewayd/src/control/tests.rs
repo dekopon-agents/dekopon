@@ -69,11 +69,12 @@ pub(crate) fn verifier(path: &Path, audience: &str) -> Verifier {
     )
 }
 
-pub(super) fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
+pub(super) async fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
     let path = key_list(root);
-    let keys = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let keys = PublishedKeys::new(Location::File(path.clone()), reqwest::Client::new());
     let signer = Arc::new(ControlKey::new(rsa(), ISSUER.to_owned()))
         .confirmed(&keys)
+        .await
         .unwrap();
     (signer, verifier(&path, audience))
 }
@@ -165,7 +166,7 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
 #[tokio::test]
 async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authorization() {
     let directory = tempfile::tempdir().unwrap();
-    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let now = unix_seconds();
     let router = router(
         routes().await,
@@ -577,7 +578,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let authority = format!("control.test:{}", address.port());
     let origin = format!("https://{authority}");
 
-    let (signer, verifier) = signing_fixture(directory.path(), &origin);
+    let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
     let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -777,7 +778,7 @@ impl Subagents {
         .unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("https://control.test:{}", address.port());
-        let (signer, verifier) = signing_fixture(directory.path(), &origin);
+        let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
         let router = router(
             routes().await,
             verifier,
@@ -1077,10 +1078,12 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
 }
 
 #[tokio::test(start_paused = true)]
-async fn verification_refreshes_unknown_keys_at_most_once_a_minute_and_never_uses_a_stale_set() {
+async fn verification_keeps_the_last_list_through_outages_and_honors_removal() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let (signer, verifier) = signing_fixture(root, AUDIENCE);
+    let (signer, gateway) = signing_fixture(root, AUDIENCE).await;
     let path = root.join("jwks.json");
     let now = unix_seconds();
     let token = signer
@@ -1092,25 +1095,64 @@ async fn verification_refreshes_unknown_keys_at_most_once_a_minute_and_never_use
             None,
         )
         .unwrap();
-    let verify = || verifier.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
+    let verify = || gateway.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
     std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
     key_list(root);
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(verify().await.unwrap().expires_at, now + 15);
-    std::fs::rename(&path, root.join("offline")).unwrap();
+    let offline = root.join("offline");
+    std::fs::rename(&path, &offline).unwrap();
+    assert_eq!(
+        verifier(&path, AUDIENCE)
+            .verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty)
+            .await
+            .err(),
+        Some(Refusal::Unreachable)
+    );
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let events = |name: &str| {
+        capture.events_where(
+            "dekopon_broker_protocol::gateway_control::jwks",
+            &[("event", name)],
+        )
+    };
+    tokio::time::advance(Duration::from_secs(299)).await;
     assert!(verify().await.is_ok());
-    tokio::time::advance(Duration::from_secs(300)).await;
-    assert_eq!(verify().await.err(), Some(Refusal::Unreachable));
+    assert!(events("gateway_control_jwks_outage").is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(verify().await.is_ok());
+    let outage = events("gateway_control_jwks_outage");
+    assert_eq!(outage.len(), 1);
+    assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
+    assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
+
     std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(verify().await.is_ok());
+    assert!(events("gateway_control_jwks_recovered").is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    std::fs::rename(&path, root.join("removed")).unwrap();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
+    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
+    std::fs::rename(offline, &path).unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(verify().await.is_ok());
+    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
 }
 
 #[tokio::test]
 async fn verification_distinguishes_bad_signatures_issuers_times_and_digests() {
     let directory = tempfile::tempdir().unwrap();
-    let (key, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (key, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let now = unix_seconds();
     let token = key
         .sign_http(
