@@ -17,13 +17,15 @@ offload-tracing = []
 
 [dependencies]
 dekopon-core.workspace = true
-parking_lot.workspace = true
+parking_lot = { workspace = true, features = ["arc_lock"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 dekopon-test-support = { path = "../dekopon-test-support" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 
 [lints]

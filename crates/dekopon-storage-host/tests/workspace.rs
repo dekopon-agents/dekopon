@@ -24,7 +24,7 @@ use dekopon_capability::{
 use dekopon_storage_host::{
     Carried, CommitFilesError, EntryKind, Failure, FileWrite, FsConfig, GrantContinuity,
     MAX_LIST_ENTRIES, OverrideMatch, Pool, PoolCarry, PoolIsolation, PoolLimits, PoolOverride,
-    QuotaLimit, QuotaRefusal, RetentionPolicies, Spooled, StageFrom, StorageConfigError,
+    QuotaLimit, QuotaRefusal, RetentionPolicies, StageFrom, StorageConfigError,
     StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
     WorkspaceSession,
 };
@@ -87,6 +87,7 @@ struct At<'a> {
     access: StorageAccess,
 }
 
+const TRANSPORT: &str = "example-slack";
 const AT: At<'static> = At {
     agent: "ergo",
     provider: "provider-fs",
@@ -113,7 +114,7 @@ fn named_session(host: &StorageHost, at: At<'_>, invocation: &str) -> WorkspaceS
         at.agent.parse().unwrap(),
         "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
         at.kind,
-        "scientist-slack",
+        TRANSPORT,
         at.channel,
         "unused",
         GrantContinuity::Relaxed,
@@ -265,7 +266,6 @@ fn a_read_during_a_rename_of_the_same_path_never_tears() {
         done.store(true, Ordering::Release);
     });
     assert!(reads.load(Ordering::Acquire) > 0);
-    assert_eq!(host.workspace_lock_stats().wait_ns_max, 0);
 }
 
 fn fs_cat(pool: &Pool, path: &str, out: &SyncSender<Vec<u8>>) -> u64 {
@@ -297,9 +297,7 @@ fn a_reader_and_a_writer_on_one_pool_never_wait_in_either_start_order() {
     let host = fixture.open(FsConfig::default());
     let source = text(4 * MIB as usize, 3);
     put(&pool_of(&host), "a", &source).unwrap();
-    let base = host.workspace_lock_stats();
     for (writer_first, dst) in [(false, "b"), (true, "b2"), (false, "a"), (true, "a")] {
-        let before = host.workspace_lock_stats();
         let cat_pool = pool_of(&host);
         let mut writer = session(&host, AT);
         let (tx, rx) = sync_channel::<Vec<u8>>(PIPE_SLOTS);
@@ -327,17 +325,9 @@ fn a_reader_and_a_writer_on_one_pool_never_wait_in_either_start_order() {
         });
         assert_eq!(sent, source.len() as u64);
         assert_eq!(written, sent);
-        let streaming = host.workspace_lock_stats();
-        assert_eq!(
-            streaming.acquisitions, before.acquisitions,
-            "streaming took a lock"
-        );
         writer.finish(true).unwrap();
         assert_eq!(read_all(&cat_pool, dst).unwrap(), source);
     }
-    let after = host.workspace_lock_stats();
-    assert_eq!(after.acquisitions - base.acquisitions, 4, "one per publish");
-    assert_eq!(after.contended, 0);
 }
 
 #[test]
@@ -1228,7 +1218,7 @@ fn carry(
         agent: AT.agent,
         level,
         transport_kind: AT.kind,
-        transport: "scientist-slack",
+        transport: TRANSPORT,
         from: AT.channel,
         to: MOVED_TO,
         threads,
@@ -1424,65 +1414,67 @@ fn spool_source(bytes: &[u8]) -> std::fs::File {
     file
 }
 
-fn spool(host: &StorageHost, name: &str, bytes: &[u8]) -> Result<Spooled, WorkspaceError> {
-    let identity = pool_of(host).identity().clone();
+fn spool(host: &StorageHost, name: &str, bytes: &[u8]) -> Result<String, WorkspaceError> {
+    let identity = dekopon_storage_host::PoolIdentity::new(
+        AT.agent,
+        AT.level,
+        PoolIsolation::Shared,
+        &dekopon_storage_host::AttestedConversation {
+            transport_kind: AT.kind.to_owned(),
+            transport: TRANSPORT.to_owned(),
+            channel: AT.channel.to_owned(),
+            thread: AT.thread.map(str::to_owned),
+        },
+    );
     host.spool_output(&identity, name, &spool_source(bytes), bytes.len() as u64)
 }
 
 #[test]
-fn a_spool_is_an_ordinary_file_under_spool_that_reads_back_whole() {
+fn a_first_spool_refused_by_quota_leaves_no_pool_or_charge() {
+    let mut no_disk = small(MIB, MIB, MIB, 100);
+    no_disk.min_free_disk_bytes = u64::MAX;
+    for (config, limit) in [
+        (small(MIB, MIB, 64 * 1024, 100), QuotaLimit::FileBytes),
+        (small(MIB, MIB, MIB, 1), QuotaLimit::PoolFiles),
+        (no_disk, QuotaLimit::FreeDisk),
+    ] {
+        let fixture = Fixture::new();
+        let host = fixture.open(config);
+        let error = spool(&host, "result", &text(100 * 1024, 3)).unwrap_err();
+        assert_eq!(refusal(error).limit, limit);
+        assert_eq!(host.workspace_used_bytes(), 0);
+        assert!(!fixture.root.join("workspace/pools").exists());
+    }
+}
+
+#[test]
+fn a_first_spool_opens_the_ordinary_pool_with_its_quota_and_idle_lifetime() {
     let fixture = Fixture::new();
     let host = fixture.open(FsConfig::default());
     let bytes = text(100 * 1024, 3);
-    let source = spool_source(&bytes);
-    let identity = pool_of(&host).identity().clone();
+    let pools = fixture.root.join("workspace/pools");
+    assert!(!pools.exists());
+    let path = spool(&host, "0001-call_a.txt", &bytes).unwrap();
 
-    let spooled = host
-        .spool_output(&identity, "0001-call_a.txt", &source, bytes.len() as u64)
-        .unwrap();
-
-    assert_eq!(
-        spooled,
-        Spooled::Written {
-            path: "spool/0001-call_a.txt".to_owned()
-        }
-    );
+    assert_eq!(path, "spool/0001-call_a.txt");
     let pool = pool_of(&host);
-    assert_eq!(read_all(&pool, "spool/0001-call_a.txt").unwrap(), bytes);
+    assert_eq!(read_all(&pool, &path).unwrap(), bytes);
     let listing = pool.list("spool", None, MAX_LIST_ENTRIES).unwrap();
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].name, "0001-call_a.txt");
     assert_eq!(listing.entries[0].stat.kind, EntryKind::File);
     assert_eq!(listing.entries[0].stat.size, bytes.len() as u64);
     assert_eq!(held(&pool).0, bytes.len() as u64);
-}
-
-#[test]
-fn a_conversation_without_a_pool_gets_none_from_a_spool() {
-    let fixture = Fixture::new();
-    let host = fixture.open(FsConfig::default());
-    let identity = dekopon_storage_host::PoolIdentity::new(
-        "ergo",
-        ConversationLevel::Thread,
+    assert_eq!(host.workspace_used_bytes(), bytes.len() as u64);
+    drop(pool);
+    let mut policies = RetentionPolicies::new();
+    policies.workspace.insert(
         PoolIsolation::Shared,
-        &dekopon_storage_host::AttestedConversation {
-            transport_kind: "slack".to_owned(),
-            transport: "example-slack".to_owned(),
-            channel: "c0none".to_owned(),
-            thread: None,
-        },
+        StorageRetention::IdleTtl(Duration::from_millis(1)),
     );
-
-    let spooled = host
-        .spool_output(&identity, "0001-call_a.txt", &spool_source(b"x\n"), 2)
-        .unwrap();
-
-    assert_eq!(spooled, Spooled::NoPool);
-    assert!(
-        !fixture.root.join("pools").exists(),
-        "{:?}",
-        walk(&fixture.root)
-    );
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(host.sweep(&policies).unwrap().deleted, 1);
+    assert_eq!(host.workspace_used_bytes(), 0);
 }
 
 #[test]

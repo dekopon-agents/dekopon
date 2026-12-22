@@ -1252,7 +1252,7 @@ async fn held_listener() -> (
 
 pub(crate) fn live_resources(journal: Arc<Journal>, endpoint: &str, timeout_ms: u64) -> Resources {
     let mut routes = RoutingTable::default();
-    routes.models.insert("summary".to_owned(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":endpoint,"model":"fixture","modalities":["image"],"timeoutMs":timeout_ms})).unwrap()));
+    routes.models.insert("summary".to_owned(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":endpoint,"model":"fixture","effort":"none","modalities":["image"],"timeoutMs":timeout_ms})).unwrap()));
     Resources {
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
         journal,
@@ -1559,6 +1559,7 @@ async fn a_transport_content_filter_refusal_stops_the_summary_chain_after_one_ca
             assert!(!headers.to_ascii_lowercase().contains("authorization:"));
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["model"], "fixture");
+            assert_eq!(body["reasoning_effort"], "none");
             assert_eq!(body["stream"], true);
             counted.fetch_add(1, Ordering::Relaxed);
             let body = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";

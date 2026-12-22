@@ -25,6 +25,9 @@ use crate::{
     },
 };
 
+#[path = "wake_dispatch.rs"]
+mod wake_dispatch;
+
 const HOLDER: &str = "DEKOPON_TEST_STORE_HOLDER";
 
 fn settings(path: &Path) -> DurableSettings {

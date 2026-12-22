@@ -106,6 +106,7 @@ async fn a_vm_meter_record_and_its_launching_execution_export_the_same_session()
     let proxy = Arc::new(
         ModelProxy::new(
             vec![ProxyModel {
+                effort: None,
                 name: "glm-flash".to_owned(),
                 wire_model: "z-ai/glm-4.5-air".to_owned(),
                 backend: "openrouter",

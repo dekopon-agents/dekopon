@@ -1,17 +1,65 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use dekopon_core::Backoff;
 use futures_util::future::BoxFuture;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep, timeout};
 
 use super::{
     AssetFetcher, ChatDriver, ChatTransport, RECONNECT_JITTER_MS, ThreadOwnership, TransportError,
     TransportEvent, TransportIdentity, jitter_below, reconnect_backoff,
 };
 
-const MAX_FAILURES: u32 = 10;
+const DOWN_AFTER: u32 = 10;
+const DOWN_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTHY_RESET: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) struct Down {
+    name: String,
+    sibling: Option<String>,
+    since: SystemTime,
+    reports: Interval,
+}
+
+impl Down {
+    pub(crate) fn new(transport: &dyn ChatTransport) -> Self {
+        let mut reports = interval(DOWN_REPORT_INTERVAL);
+        reports.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Self {
+            name: transport.name().to_owned(),
+            sibling: transport.sibling_driver().map(|(name, _)| name),
+            since: SystemTime::now(),
+            reports,
+        }
+    }
+
+    fn names(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.name).chain(&self.sibling)
+    }
+
+    pub(crate) async fn report(&mut self, error: &TransportError) -> ! {
+        let cause = if let TransportError::RecoveryExhausted { source, .. } = error {
+            source.as_ref()
+        } else {
+            error
+        };
+        loop {
+            self.reports.tick().await;
+            for transport in self.names() {
+                dekopon_core::error_event!(
+                    event: "gateway_transport_down",
+                    class: cause.category(),
+                    error: error,
+                    transport = %transport,
+                    since = %humantime::format_rfc3339_seconds(self.since)
+                );
+            }
+        }
+    }
+}
 
 pub(crate) struct RecoveringTransport {
     inner: Box<dyn ChatTransport>,
@@ -32,29 +80,7 @@ impl RecoveringTransport {
         }
     }
 
-    async fn failed(&mut self, error: TransportError) -> Result<(), TransportError> {
-        let category = error.category();
-        let cause = dekopon_core::cause_chain(&error);
-        let delay = self.retry_delay(error, || {
-            Duration::from_millis(jitter_below(RECONNECT_JITTER_MS))
-        })?;
-        dekopon_core::warn_event!(
-            event: "gateway_transport_recovering",
-            class: category,
-            transport = self.name(),
-            failure = self.failures,
-            delay_ms = delay.as_millis() as u64,
-            error = cause
-        );
-        sleep(delay).await;
-        Ok(())
-    }
-
-    fn retry_delay(
-        &mut self,
-        error: TransportError,
-        jitter: impl FnOnce() -> Duration,
-    ) -> Result<Duration, TransportError> {
+    fn retry_delay(&mut self, jitter: Duration) -> Duration {
         if self
             .connected_since
             .take()
@@ -64,51 +90,94 @@ impl RecoveringTransport {
             self.backoff.reset();
         }
         self.failures = self.failures.saturating_add(1);
-        if !self.inner.retryable(&error) {
-            let _delay = self.backoff.next_delay(Duration::ZERO);
-            return Err(error);
-        }
-        if self.failures >= MAX_FAILURES {
-            return Err(TransportError::RecoveryExhausted {
-                failures: self.failures,
-                source: Box::new(error),
-            });
-        }
-        Ok(self.backoff.next_delay(jitter()))
+        self.backoff.next_delay(jitter)
     }
 
-    async fn open(&mut self) -> Result<TransportIdentity, TransportError> {
-        loop {
-            let attempt = if self.identity.is_some() {
-                self.inner.reconnect()
+    async fn attempt(&mut self) -> Result<TransportIdentity, TransportError> {
+        let attempt = if self.identity.is_some() {
+            self.inner.reconnect()
+        } else {
+            self.inner.connect()
+        };
+        match timeout(CONNECT_TIMEOUT, attempt).await {
+            Ok(result) => result,
+            Err(_) => Err(TransportError::ConnectTimeout),
+        }
+    }
+
+    async fn open(
+        &mut self,
+        failure: Option<TransportError>,
+    ) -> Result<TransportIdentity, TransportError> {
+        let disconnected = Instant::now();
+        let mut down = None;
+        let mut result = match failure {
+            Some(error) => Err(error),
+            None => self.attempt().await,
+        };
+        let identity = loop {
+            let error = match result {
+                Ok(identity) => break identity,
+                Err(error) => error,
+            };
+            if !self.inner.retryable(&error) {
+                return Err(error);
+            }
+            let delay = self.retry_delay(Duration::from_millis(jitter_below(RECONNECT_JITTER_MS)));
+            if self.failures < DOWN_AFTER {
+                dekopon_core::warn_event!(
+                    event: "gateway_transport_recovering",
+                    class: error.category(),
+                    transport = self.name(),
+                    failure = self.failures,
+                    delay_ms = delay.as_millis() as u64,
+                    error = dekopon_core::cause_chain(&error)
+                );
+                sleep(delay).await;
+                result = self.attempt().await;
             } else {
-                self.inner.connect()
-            };
-            let result = match timeout(CONNECT_TIMEOUT, attempt).await {
-                Ok(result) => result,
-                Err(_) => Err(TransportError::ConnectTimeout),
-            };
-            match result {
-                Ok(identity) => {
-                    if self
-                        .identity
-                        .as_ref()
-                        .is_some_and(|previous| previous != &identity)
-                    {
-                        return Err(TransportError::IdentityChanged);
-                    }
-                    self.identity = Some(identity.clone());
-                    self.connected_since = Some(Instant::now());
-                    tracing::info!(
-                        event = "gateway_transport_connected",
-                        transport = self.name(),
-                        "gateway.transport.connected"
-                    );
-                    return Ok(identity);
+                let exhausted = TransportError::RecoveryExhausted {
+                    failures: self.failures,
+                    source: Box::new(error),
+                };
+                if self.identity.is_none() {
+                    return Err(exhausted);
                 }
-                Err(error) => self.failed(error).await?,
+                let outage = down.get_or_insert_with(|| Down::new(self));
+                result = tokio::select! {
+                    never = outage.report(&exhausted) => never,
+                    result = async {
+                        sleep(delay).await;
+                        self.attempt().await
+                    } => result,
+                };
+            }
+        };
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|previous| previous != &identity)
+        {
+            return Err(TransportError::IdentityChanged);
+        }
+        self.identity = Some(identity.clone());
+        self.connected_since = Some(Instant::now());
+        tracing::info!(
+            event = "gateway_transport_connected",
+            transport = self.name(),
+            "gateway.transport.connected"
+        );
+        if let Some(outage) = down {
+            for transport in outage.names() {
+                tracing::info!(
+                    event = "gateway_transport_recovered",
+                    transport = %transport,
+                    downtime_secs = disconnected.elapsed().as_secs(),
+                    "gateway.transport.recovered"
+                );
             }
         }
+        Ok(identity)
     }
 }
 
@@ -126,11 +195,11 @@ impl ChatTransport for RecoveringTransport {
     }
 
     fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
-        Box::pin(self.open())
+        Box::pin(self.open(None))
     }
 
     fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
-        Box::pin(self.open())
+        Box::pin(self.open(None))
     }
 
     fn retryable(&self, error: &TransportError) -> bool {
@@ -143,8 +212,7 @@ impl ChatTransport for RecoveringTransport {
                 match self.inner.next().await {
                     Ok(event) => return Ok(event),
                     Err(error) => {
-                        self.failed(error).await?;
-                        self.open().await?;
+                        self.open(Some(error)).await?;
                     }
                 }
             }
@@ -289,20 +357,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn flapping_connections_exhaust_even_when_every_reconnect_succeeds() {
-        let mut transport = scripted(
-            vec![(Duration::ZERO, true); 10],
-            vec![Duration::from_secs(1); 10],
-        );
+    async fn flapping_connections_keep_the_capped_backoff_after_ten_failures() {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let mut transport = RecoveringTransport::new(Box::new(Scripted {
+            opens: vec![(Duration::ZERO, true); 13].into(),
+            reads: vec![Duration::from_secs(1); 12].into(),
+            attempts: Arc::clone(&attempts),
+            driver: Arc::new(NoWrites),
+        }));
         transport.connect().await.expect("initial connection");
-        let error = transport
-            .next()
+        timeout(Duration::from_secs(400), transport.next())
             .await
-            .expect_err("flapping must not reset the budget");
-        assert!(matches!(
-            error,
-            TransportError::RecoveryExhausted { failures: 10, .. }
-        ));
+            .expect_err("the reader is still connected");
+        let attempts = attempts.lock();
+        assert_eq!(attempts.len(), 13);
+        for pair in attempts[9..].windows(2) {
+            let delay = pair[1] - pair[0] - Duration::from_secs(1);
+            assert!((Duration::from_secs(60)..Duration::from_millis(60254)).contains(&delay));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -310,9 +382,7 @@ mod tests {
         let mut transport = scripted([(Duration::ZERO, false), (Duration::ZERO, true)], vec![]);
         transport.connect().await.expect("recovered");
         tokio::time::advance(HEALTHY_RESET).await;
-        let delay = transport
-            .retry_delay(TransportError::Closed, || Duration::ZERO)
-            .expect("new episode");
+        let delay = transport.retry_delay(Duration::ZERO);
         assert_eq!(delay, Duration::from_millis(500));
         assert_eq!(
             transport.failures, 1,
@@ -384,14 +454,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn services_that_give_up_repeat_why_every_five_minutes_and_keep_the_gateway_up() {
+    async fn down_services_repeat_why_every_five_minutes_while_reconnecting() {
         let (capture, _guard) = crate::tests::capture_spans();
         let (sender, _events) = tokio::sync::mpsc::channel(4);
         let mut readers = tokio::task::JoinSet::new();
         readers.spawn(crate::read_transport(
             Box::new(scripted(
-                vec![(Duration::ZERO, true); 10],
-                vec![Duration::from_secs(1); 10],
+                [(Duration::ZERO, true)]
+                    .into_iter()
+                    .chain([(Duration::ZERO, false); 9]),
+                vec![Duration::from_secs(1)],
             )),
             sender,
         ));
@@ -406,11 +478,6 @@ mod tests {
                     &[
                         ("event", "gateway_transport_down"),
                         ("transport", transport),
-                        ("error.type", "closed"),
-                        (
-                            "error",
-                            "chat transport recovery exhausted after 10 failures: chat socket closed",
-                        ),
                     ],
                 )
                 .iter()
@@ -419,12 +486,34 @@ mod tests {
         };
         let mut waited = 0;
         while down("scripted").is_empty() {
-            assert!(waited < 600, "the service gives up: {}", capture.text());
+            assert!(
+                waited < 600,
+                "the service reports the outage: {}",
+                capture.text()
+            );
             waited += 1;
             timeout(Duration::from_secs(1), &mut supervision)
                 .await
                 .expect_err("the gateway stays up while the service retries");
         }
+        let warnings = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_transport_recovering")],
+        );
+        assert_eq!(warnings.len(), 9);
+        assert_eq!(warnings.last().unwrap().field("failure"), Some("9"));
+        let first = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_transport_down"),
+                ("error.type", "closed"),
+                (
+                    "error",
+                    "chat transport recovery exhausted after 10 failures: chat socket closed",
+                ),
+            ],
+        );
+        assert_eq!(first.len(), 2);
         let since = down("scripted").remove(0);
         humantime::parse_rfc3339(&since).expect("the start time is a timestamp");
         for (wait, lines) in [(0, 1), (298, 1), (2, 2), (298, 2), (2, 3)] {
@@ -435,6 +524,14 @@ mod tests {
                 assert_eq!(down(transport), vec![since.clone(); lines], "{transport}");
             }
         }
+        let reminders = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_transport_down"),
+                ("error.type", "connect-timeout"),
+            ],
+        );
+        assert_eq!(reminders.len(), 4, "reminders carry the latest failure");
     }
 
     #[tokio::test(start_paused = true)]
@@ -451,16 +548,30 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn a_changed_identity_is_terminal_instead_of_using_stale_routing_metadata() {
-        let mut transport = scripted([(Duration::ZERO, true)], vec![]);
+        let (capture, _guard) = crate::tests::capture_spans();
+        let mut transport = scripted(
+            [(Duration::ZERO, false); 9]
+                .into_iter()
+                .chain([(Duration::ZERO, true)]),
+            vec![Duration::ZERO],
+        );
         transport.identity = Some(TransportIdentity {
             user_id: Some("previous-bot".to_owned()),
             handle: None,
         });
         let error = transport
-            .open()
+            .next()
             .await
             .expect_err("adapter returned a different identity");
         assert!(matches!(error, TransportError::IdentityChanged));
-        assert_eq!(transport.failures, 0, "identity change is never retried");
+        assert_eq!(transport.failures, 10, "identity change is never retried");
+        assert!(
+            capture
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("event", "gateway_transport_recovered")]
+                )
+                .is_empty()
+        );
     }
 }

@@ -153,7 +153,11 @@ impl<S: Subscription> LockedStore<S> for CredentialMemory<S> {
         }
     }
 
-    async fn acquire_lock(&self, _permit: &Arc<OwnedSemaphorePermit>) -> Result<(), Failure> {
+    async fn acquire_lock(
+        &self,
+        _permit: &Arc<OwnedSemaphorePermit>,
+        _timeout: Duration,
+    ) -> Result<(), Failure> {
         Ok(())
     }
 

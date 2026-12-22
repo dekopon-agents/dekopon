@@ -623,3 +623,34 @@ fn unread_native_group_steers_keep_their_own_messages_and_files_after_sealing() 
     }
     assert!(holder.next_or_release().is_none());
 }
+
+#[test]
+fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alone() {
+    let gate = SessionGate::new(1);
+    let mut route = route(model_config());
+    route.steering = Steering::Boundary;
+    let active = held(&gate, &route);
+    assert!(matches!(
+        admit(&gate, &route, message("waiting")),
+        Admit::Steered(_)
+    ));
+    let mut job = message("finished");
+    job.message_id = MessageId::Job {
+        receipt: None,
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    assert!(matches!(admit(&gate, &route, job), Admit::Steered(_)));
+    let stopped = gate.stop_for_shutdown();
+    assert_eq!(
+        active.cancellation().source(),
+        Some(dekopon_agent::CancelSource::Operator)
+    );
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].message.text, "waiting");
+    let (notice, queued) = active.next_or_release().unwrap();
+    assert_eq!(queued.message.text, "finished");
+    assert!(gate.stop_for_shutdown().is_empty());
+    assert_eq!(notice.cancellation().source(), None);
+    assert!(notice.next_or_release().is_none());
+}

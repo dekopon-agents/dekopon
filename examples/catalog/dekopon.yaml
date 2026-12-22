@@ -14,10 +14,12 @@ spec:
     Read the pull request, summarize the risky changes, and leave one review comment.
     Never claim to have approved anything.
   # Skill directories, resolved relative to this file. Each holds a SKILL.md whose name and
-  # description the model sees in its instructions; it reads the rest on demand. Skill text is
-  # untrusted model text exactly as `instructions` is, and grants nothing.
+  # description the model sees in its instructions. Skill text is untrusted and grants nothing.
   skills:
     - skills/pull-request-review
+  # Open a skill most turns need. This saves a model call each time it's needed and adds its
+  # text to every request, mostly at the cached price. Other skills open on demand.
+  # openSkills: [pull-request-review]
   modelClass: reasoning
 status: Ready
 ---

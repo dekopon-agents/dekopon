@@ -619,6 +619,7 @@ mod tests {
                     agent: agent(),
                     model: "astra".to_owned(),
                     backend: "codex",
+                    effort: None,
                     via: dekopon_model_token_governor::Via::Agent,
                 },
                 dekopon_model_token_governor::Estimate {

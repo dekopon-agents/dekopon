@@ -77,6 +77,15 @@ fn subscription(root: &str, repository: &str, id: u32) -> Value {
 }
 
 async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Settings) -> Fixture {
+    boot_subscriptions_with(chat, responses, settings, Timing::default()).await
+}
+
+async fn boot_subscriptions_with(
+    chat: &Fauxlack,
+    responses: Vec<Value>,
+    settings: Settings,
+    timing: Timing,
+) -> Fixture {
     let address = settings.address;
     let fixture = boot_with(
         temporary(),
@@ -87,7 +96,7 @@ async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Se
             fauxlack: Some(chat.clone()),
             fauxlack_servers: vec!["acme".into()],
             subscriptions: Some(settings),
-            ..Timing::default()
+            ..timing
         },
     )
     .await;
@@ -344,7 +353,7 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
         .await
         .unwrap();
     let settings = Settings::new(vec![subscription(root.id(), "acme/widget", 1)], None);
-    let fixture = boot_subscriptions(
+    let fixture = boot_subscriptions_with(
         &chat,
         vec![
             meta("list", "wake", json!({"action":"listSubscriptions"})),
@@ -364,6 +373,10 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
             final_answer("Cancelled."),
         ],
         settings,
+        Timing {
+            max_concurrent_sessions: Some(3),
+            ..Timing::default()
+        },
     )
     .await;
     let listed = server

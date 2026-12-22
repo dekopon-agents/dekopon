@@ -213,7 +213,6 @@ enum Mailbox<'a> {
 
 struct MailboxLease<'a> {
     mailbox: Mailbox<'a>,
-    staged: Vec<String>,
 }
 
 impl<'a> MailboxLease<'a> {
@@ -223,7 +222,6 @@ impl<'a> MailboxLease<'a> {
                 Some(mailbox) => Mailbox::Open(mailbox),
                 None => Mailbox::Absent,
             },
-            staged: Vec::new(),
         }
     }
 
@@ -237,6 +235,7 @@ impl<'a> MailboxLease<'a> {
     fn take(
         &mut self,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) {
@@ -244,19 +243,20 @@ impl<'a> MailboxLease<'a> {
             Mailbox::Open(mailbox) => mailbox.take(),
             Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
         };
-        self.stage(steers, messages, progress, model_turns);
+        self.stage(steers, messages, record, progress, model_turns);
     }
 
     fn seal_or_take(
         &mut self,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) -> Option<Seal> {
         match self.mailbox {
             Mailbox::Open(mailbox) => match mailbox.seal_or_take() {
                 Handoff::Steers(steers) => {
-                    self.stage(steers, messages, progress, model_turns);
+                    self.stage(steers, messages, record, progress, model_turns);
                     None
                 }
                 Handoff::Sealed(seal) => {
@@ -285,6 +285,7 @@ impl<'a> MailboxLease<'a> {
         &mut self,
         steers: Vec<Steer>,
         messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
         model_turns: u32,
     ) {
@@ -292,13 +293,17 @@ impl<'a> MailboxLease<'a> {
             emit(progress, ProgressEvent::Steered { turn: model_turns });
         }
         for steer in steers {
-            match steer {
+            let prompt = match steer {
                 Steer::Person { prompt, recorded } => {
-                    messages.push(ModelMessage::user(&prompt));
-                    self.staged.push(recorded);
+                    record.steer(&recorded);
+                    prompt
                 }
-                Steer::Notice(text) => messages.push(ModelMessage::user(&text)),
-            }
+                Steer::Notice(text) => {
+                    record.steer(&text);
+                    text
+                }
+            };
+            messages.push(ModelMessage::user(prompt));
         }
     }
 }
@@ -990,7 +995,7 @@ where
         model_tools.push(agent_config_tool());
     }
     if !skills.is_empty() {
-        model_tools.push(skills::skill_tool());
+        model_tools.push(skills::skill_tool(skills));
     }
     if questions.listed() {
         model_tools.push(question::tool());
@@ -1052,11 +1057,7 @@ where
         }
         let model_turns = completed_turns + 1;
         check_cancelled(cancellation)?;
-        let staged = lease.staged.len();
-        lease.take(&mut messages, progress, model_turns);
-        for steer in &lease.staged[staged..] {
-            record.steer(steer);
-        }
+        lease.take(&mut messages, record, progress, model_turns);
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1306,11 +1307,7 @@ where
             rejected_turns = 0;
             check_cancelled(cancellation)?;
             let seal = if model_turns < limits.max_steps {
-                let staged = lease.staged.len();
-                let seal = lease.seal_or_take(&mut messages, progress, model_turns);
-                for steer in &lease.staged[staged..] {
-                    record.steer(steer);
-                }
+                let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
                 let Some(seal) = seal else {
                     continue;
                 };
@@ -3343,7 +3340,7 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_is_never_captured() {
+    fn a_notice_is_captured_verbatim_before_the_next_persons_recorded_text() {
         struct OneHandoff(Mutex<Vec<Steer>>);
         impl SteerSource for OneHandoff {
             fn take(&self) -> Vec<Steer> {
@@ -3390,10 +3387,16 @@ mod tests {
             .map(|message| message.content().unwrap_or_default().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(users, ["msg1\n\n[note 1]", "[notice]", "msg2\n\n[note 2]"]);
+        let captured = captured.expect("an answered session is captured");
         assert_eq!(
-            captured.expect("an answered session is captured").original,
+            ConversationTurn::from_captured(&captured, Some("done")).user(),
+            "msg1\n\n[notice]\n\nmsg2"
+        );
+        assert_eq!(
+            captured.original,
             [
                 Item::User(kept("msg1")),
+                Item::Steer(kept("[notice]")),
                 Item::Steer(kept("msg2")),
                 Item::Assistant(kept("done"))
             ]

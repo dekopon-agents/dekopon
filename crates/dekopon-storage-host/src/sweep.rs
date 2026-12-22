@@ -1,7 +1,11 @@
-use std::{collections::BTreeMap, fs::TryLockError, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 use dekopon_capability::{StorageRetention, StorageScope};
 use dekopon_core::ProviderId;
+use dekopon_sync::{FileLock, FileLockError};
 
 use crate::{
     PoolIsolation, StorageHost, StorageHostError,
@@ -90,17 +94,21 @@ impl StorageHost {
         if !eligible(&base, token, policies, now)? {
             return Ok(false);
         }
-        let mutex = crate::namespace_lock(&self.inner.namespace_locks, token);
-        let _guard = match mutex.try_lock() {
-            Some(guard) => guard,
-            None => return Ok(false),
+        let Ok(_guard) = self.inner.namespace_locks.try_lock([token.to_owned()]) else {
+            return Ok(false);
         };
         let lease = base.open_private("base.lock", false)?;
-        match lease.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Error(source)) => return Err(base.io_error(source)),
-        }
+        let _lease = match FileLock::new(
+            "storage.sweep_lease",
+            Duration::ZERO,
+            FileLock::HOLD_THRESHOLD,
+        )
+        .try_acquire(lease, None)
+        {
+            Ok(guard) => guard,
+            Err(FileLockError::Refused(_)) => return Ok(false),
+            Err(FileLockError::Io(source)) => return Err(base.io_error(source)),
+        };
         if !namespaces.retains_child(token, &base)? {
             return Err(StorageHostError::Busy);
         }

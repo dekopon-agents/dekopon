@@ -515,8 +515,7 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let call = request("digest", "probe upper --text waiting | jq -r .text");
-    let fixture = boot_digests(
-        &chat,
+    let fixture = boot_with(
         temporary(),
         vec![
             meta("dm", "wake", call.clone()),
@@ -526,8 +525,15 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
             meta("second", "wake", call),
             final_answer("Already set."),
         ],
-        vec![],
-        None,
+        "plain",
+        false,
+        &Timing {
+            fauxlack: Some(chat.clone()),
+            fauxlack_servers: vec!["acme".into()],
+            wakes: Some(vec![]),
+            max_concurrent_sessions: Some(3),
+            ..Timing::default()
+        },
     )
     .await;
     let server = chat.server("acme");

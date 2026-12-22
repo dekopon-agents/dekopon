@@ -67,6 +67,8 @@ pub struct AgentSpec {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +111,7 @@ mod tests {
                 enabled: true,
                 instructions: Some("Review the diff and comment; never approve.".to_owned()),
                 skills: vec!["skills/pull-request-review".into()],
+                open_skills: vec!["pull-request-review".into()],
                 instructions_file: None,
                 model_class: Some("reasoning".to_owned()),
             },
@@ -130,15 +133,18 @@ mod tests {
         assert!(yaml.contains("apiVersion: dekopon.dev/v1alpha1"));
         assert!(yaml.contains("instructions:"));
         assert!(yaml.contains("skills:"), "{yaml}");
+        assert!(yaml.contains("openSkills:"), "{yaml}");
     }
 
     #[test]
     fn absent_skills_stay_absent_through_a_round_trip() {
         let mut original = agent();
         original.spec.skills = Vec::new();
+        original.spec.open_skills = Vec::new();
 
         let value = serde_json::to_value(&original).expect("agent serializes");
         assert!(value["spec"].get("skills").is_none(), "{value}");
+        assert!(value["spec"].get("openSkills").is_none(), "{value}");
         let yaml = serde_yaml::to_string(&original).expect("agent serializes as YAML");
         assert!(!yaml.contains("skills"), "{yaml}");
         let decoded = serde_yaml::from_str::<Agent>(&yaml).expect("agent parses as YAML");

@@ -1,9 +1,28 @@
 use super::*;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+
+type ServiceInput = Result<InboundMessage, Instant>;
 
 struct FakeTransport {
     name: String,
-    inbound: mpsc::UnboundedReceiver<InboundMessage>,
+    inbound: mpsc::Receiver<ServiceInput>,
+    offline_until: Option<Instant>,
     driver: Arc<RecordingDriver>,
+}
+
+impl FakeTransport {
+    fn new(name: &str) -> (mpsc::Sender<ServiceInput>, Self) {
+        let (people, inbound) = mpsc::channel(4);
+        (
+            people,
+            Self {
+                name: name.to_owned(),
+                inbound,
+                offline_until: None,
+                driver: Arc::new(RecordingDriver::default()),
+            },
+        )
+    }
 }
 
 impl ChatTransport for FakeTransport {
@@ -15,14 +34,27 @@ impl ChatTransport for FakeTransport {
         Box::pin(async move { Ok(TransportIdentity::default()) })
     }
 
+    fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
+        Box::pin(async move {
+            if self
+                .offline_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return Err(TransportError::Closed);
+            }
+            self.connect().await
+        })
+    }
+
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async move {
-            self.inbound
-                .recv()
-                .await
-                .map(Box::new)
-                .map(TransportEvent::Message)
-                .ok_or(TransportError::Closed)
+            match self.inbound.recv().await.ok_or(TransportError::Closed)? {
+                Ok(message) => Ok(TransportEvent::Message(Box::new(message))),
+                Err(until) => {
+                    self.offline_until = Some(until);
+                    Err(TransportError::Closed)
+                }
+            }
         })
     }
 
@@ -33,17 +65,12 @@ impl ChatTransport for FakeTransport {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transport_reader_forwards_messages() {
-    let (sender, inbound) = mpsc::unbounded_channel();
-    let transport = FakeTransport {
-        name: "dev".to_owned(),
-        inbound,
-        driver: Arc::new(RecordingDriver::default()),
-    };
+    let (sender, transport) = FakeTransport::new("dev");
     let (routed, mut received) = mpsc::channel(4);
     let reader = tokio::spawn(crate::read_transport(Box::new(transport), routed));
 
     sender
-        .send(message("first"))
+        .try_send(Ok(message("first")))
         .expect("fixture accepts a message");
     assert!(matches!(
         received.recv().await,
@@ -60,12 +87,7 @@ async fn a_transport_reader_forwards_messages() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport() {
-    let (sender, inbound) = mpsc::unbounded_channel();
-    let transport = FakeTransport {
-        name: "dev".to_owned(),
-        inbound,
-        driver: Arc::new(RecordingDriver::default()),
-    };
+    let (sender, transport) = FakeTransport::new("dev");
     let (routed, mut received) = mpsc::channel(1);
     let reader = tokio::spawn(crate::read_transport(Box::new(transport), routed));
 
@@ -75,7 +97,7 @@ async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport(
     ));
     drop(received);
     sender
-        .send(message("nobody is listening"))
+        .try_send(Ok(message("nobody is listening")))
         .expect("fixture accepts a message");
     reader
         .await
@@ -199,6 +221,10 @@ impl ChatTransport for RevokedTransport {
         Box::pin(async { Ok(TransportIdentity::default()) })
     }
 
+    fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
+        panic!("a revoked service cannot reconnect")
+    }
+
     fn retryable(&self, _: &TransportError) -> bool {
         false
     }
@@ -216,32 +242,75 @@ impl ChatTransport for RevokedTransport {
     }
 }
 
-#[tokio::test]
-async fn a_service_that_gives_up_leaves_the_others_answering() {
+async fn wait_for_reply(driver: &RecordingDriver, count: usize) {
+    timeout(Duration::from_secs(61), async {
+        while driver.replies().len() < count {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("message answered");
+}
+
+async fn exercise_outage(
+    people: &mpsc::Sender<ServiceInput>,
+    driver: &RecordingDriver,
+    others: &mpsc::Sender<ServiceInput>,
+    healthy: &RecordingDriver,
+) {
+    people.try_send(Ok(message("hello"))).expect("sent");
+    wait_for_reply(driver, 1).await;
+    let outage = Duration::from_secs(5 * 3600);
+    let online = Instant::now() + outage;
+    people.try_send(Err(online)).expect("disconnected");
+    for (index, remaining) in [4 * 3600, 60].into_iter().enumerate() {
+        sleep_until(online - Duration::from_secs(remaining)).await;
+        let mut request = message("anyone there?");
+        request.transport = "peer".into();
+        others.try_send(Ok(request)).expect("sent");
+        wait_for_reply(healthy, index + 1).await;
+    }
+    sleep_until(online).await;
+    people.try_send(Ok(message("back?"))).expect("sent");
+    wait_for_reply(driver, 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_service_stays_down()
+{
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let config = resolved(directory.path(), &document(directory.path())).await;
+    let mut config = document(directory.path());
+    config["transports"].as_array_mut().unwrap().push(
+        json!({"name":"peer","kind":"local","socketPath":directory.path().join("peer.sock")}),
+    );
+    let mut route = config["routes"][0].clone();
+    route["transport"] = json!("peer");
+    config["routes"].as_array_mut().unwrap().push(route);
+    let config = resolved(directory.path(), &config).await;
     let routes =
         Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("routes"));
     let (broker, _observed) =
-        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let runner = runner(broker, ModelScript::new([answer("still here")]), 4);
-    let driver = Arc::new(RecordingDriver::default());
-    let drivers = Arc::new(BTreeMap::from([(
-        "dev".to_owned(),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )]));
-    let (people, inbound) = mpsc::unbounded_channel();
-    let healthy = FakeTransport {
-        name: "dev".to_owned(),
-        inbound,
-        driver: Arc::clone(&driver),
-    };
+        stub_broker(directory.path(), listings(8, &["cli-probe.upper"])).await;
+    let runner = runner(
+        broker,
+        ModelScript::new(["before", "early", "late", "after"].map(answer)),
+        4,
+    );
+    let (people, dev) = FakeTransport::new("dev");
+    let (others, peer) = FakeTransport::new("peer");
+    let driver = Arc::clone(&dev.driver);
+    let healthy = Arc::clone(&peer.driver);
+    let drivers = Arc::new(BTreeMap::from([
+        (dev.name.clone(), dev.driver()),
+        (peer.name.clone(), peer.driver()),
+    ]));
     let (sender, receiver) = mpsc::channel(4);
     let mut readers = tokio::task::JoinSet::new();
     for transport in [
         Box::new(RevokedTransport) as Box<dyn ChatTransport>,
-        Box::new(healthy),
+        Box::new(dev),
+        Box::new(peer),
     ] {
         readers.spawn(crate::read_transport(
             Box::new(crate::transport::recovery::RecoveringTransport::new(
@@ -269,33 +338,50 @@ async fn a_service_that_gives_up_leaves_the_others_answering() {
         crate::collection::Collector::new(&[], 4),
     );
     let asking = async {
-        let down = [
-            ("event", "gateway_transport_down"),
-            ("transport", "revoked"),
-            ("error.type", "service"),
-            (
-                "error",
-                "chat service returned an error: gateway-close-4004",
-            ),
-        ];
-        while capture.events_where("dekopon_gatewayd", &down).is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        people.send(message("anyone there?")).expect("sent");
-        while driver.replies().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        exercise_outage(&people, &driver, &others, &healthy).await;
         stop.send(()).expect("still serving after the answer");
     };
-    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(serving, asking)
-    })
-    .await
-    .expect("the healthy service answers");
+    let (outcome, ()) = tokio::join!(serving, asking);
     assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
-    terminal.expect("a service that gave up does not fail the gateway");
-    assert_eq!(driver.replies(), ["still here"]);
+    terminal.expect("an outage does not fail the gateway");
+    assert_eq!(healthy.replies(), ["early", "late"]);
+    assert_eq!(driver.replies(), ["before", "after"]);
     readers.shutdown().await;
+    assert_outage_reports(&capture);
+}
+
+fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
+    let down = |transport| {
+        capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_transport_down"),
+                ("transport", transport),
+            ],
+        )
+    };
+    assert_eq!(down("dev").len(), 60);
+    let revoked = down("revoked");
+    assert_eq!(revoked.len(), 61);
+    assert!(
+        revoked
+            .iter()
+            .all(|line| line.field("error.type") == Some("service")
+                && line.field("error")
+                    == Some("chat service returned an error: gateway-close-4004"))
+    );
+    let recovered = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_transport_recovered")],
+    );
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].field("transport"), Some("dev"));
+    let seconds: u64 = recovered[0]
+        .field("downtime_secs")
+        .expect("duration")
+        .parse()
+        .expect("seconds");
+    assert!((18000..=18060).contains(&seconds));
 }
 
 #[test]

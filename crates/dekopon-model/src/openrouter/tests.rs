@@ -40,12 +40,21 @@ async fn generate(
     client: &OpenRouterClient,
     messages: &[ModelMessage],
 ) -> Result<AssistantTurn, InferenceError> {
+    generate_with_effort(client, messages, None).await
+}
+async fn generate_with_effort(
+    client: &OpenRouterClient,
+    messages: &[ModelMessage],
+    effort: Option<dekopon_core::Effort>,
+) -> Result<AssistantTurn, InferenceError> {
     client
         .generate(
             GenerateRequest {
                 messages,
                 tools: &[tool()],
-                options: &CompletionOptions::default().with_prompt_cache_key("conversation-7"),
+                options: &CompletionOptions::default()
+                    .with_prompt_cache_key("conversation-7")
+                    .with_effort(effort),
             },
             &mut |_| ControlFlow::Continue(()),
             &control(),
@@ -206,6 +215,60 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
 }
 
 #[tokio::test]
+async fn native_reasoning_requires_the_same_tools_and_text_across_content_shapes() {
+    use crate::model::ContentPart;
+
+    let server = MockServer::start(vec![MockResponse::sse(TOOL)]);
+    let client = client(&server, Settings::default());
+    let first = generate(
+        &client,
+        &[ModelMessage::user_with_parts(vec![ContentPart::Text(
+            "go".into(),
+        )])],
+    )
+    .await
+    .unwrap();
+    let mut changed = tool();
+    changed.description.push('!');
+    for (text, definition, expected) in [
+        ("go", tool(), true),
+        ("go", changed, false),
+        ("other", tool(), false),
+    ] {
+        let body = client
+            .prepare(GenerateRequest {
+                messages: &[ModelMessage::user(text), assistant_message(&first)],
+                tools: &[definition],
+                options: &CompletionOptions::default(),
+            })
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let message = &body["messages"][1];
+        assert_eq!(message.get("reasoning_details").is_some(), expected);
+        assert_eq!(message["tool_calls"][0]["id"], "call-1");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_prefix_slice_fails_before_sending() {
+    let server = MockServer::start(Vec::new());
+    let client = client(&server, Settings::default());
+    let message = ModelMessage::Journal {
+        message: ReplayMessage::User(vec![crate::text::Text::File {
+            file: std::sync::Arc::new(tempfile::tempfile().unwrap()),
+            offset: 0,
+            len: 1,
+        }]),
+    };
+    let result = generate(&client, &[message]).await;
+    assert!(
+        matches!(result, Err(InferenceError::Transport(TransportFailure::Body(error))) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn text_only_assistant_replay_omits_empty_tool_calls() {
     let server = MockServer::start(vec![MockResponse::sse(ANSWER)]);
     let client = client(&server, Settings::default());
@@ -256,12 +319,17 @@ fn a_large_indexed_stream_completes_with_all_reasoning_and_calls() {
             )
             .unwrap();
     }
-    let turn = stream.finish(&ModelKey::fixture(), secrets).unwrap();
+    let turn = stream
+        .finish(&ModelKey::fixture(), secrets, Prefix::default())
+        .unwrap();
     assert_eq!(turn.tool_calls.len(), count);
     let replay = turn.openrouter_replay().unwrap();
     assert_eq!(replay.reasoning.len(), count);
     for (index, item) in replay.reasoning.iter().enumerate() {
-        assert_eq!(item, &json!({"index":index,"text":"{}"}));
+        assert_eq!(
+            serde_json::to_value(item).unwrap(),
+            json!({"index":index,"text":"{}"})
+        );
         assert_eq!(turn.tool_calls[index].function.arguments, "{}");
     }
 }
@@ -294,16 +362,18 @@ fn indexed_merges_preserve_first_seen_order_and_unindexed_reasoning() {
             secrets,
         )
         .unwrap();
-    let turn = stream.finish(&ModelKey::fixture(), secrets).unwrap();
+    let turn = stream
+        .finish(&ModelKey::fixture(), secrets, Prefix::default())
+        .unwrap();
     let replay = turn.openrouter_replay().unwrap();
     assert_eq!(
-        replay.reasoning,
-        vec![
-            json!({"index":9,"text":"aA","summary":"sS","data":"dD","signature":"first"}),
-            json!({"text":"unindexed"}),
-            json!({"index":2,"text":"bB"}),
-            json!({"index":null,"text":"also unindexed"}),
-        ]
+        serde_json::to_value(&replay.reasoning).unwrap(),
+        json!([
+            {"index":9,"text":"aA","summary":"sS","data":"dD","signature":"first"},
+            {"text":"unindexed"},
+            {"index":2,"text":"bB"},
+            {"index":null,"text":"also unindexed"},
+        ])
     );
     assert_eq!(
         turn.tool_calls
@@ -329,9 +399,6 @@ async fn omitted_optional_controls_stay_absent_and_authored_controls_map_exactly
                 temperature: Some(0.0),
                 top_p: Some(1.0),
             }),
-            reasoning: Some(settings::Reasoning {
-                effort: settings::Effort::Xhigh,
-            }),
             routing: Some(settings::Routing {
                 allow_fallbacks: Some(false),
                 require_parameters: Some(true),
@@ -342,9 +409,13 @@ async fn omitted_optional_controls_stay_absent_and_authored_controls_map_exactly
     ] {
         let authored = settings.generation.is_some();
         let server = MockServer::start(vec![MockResponse::sse(ANSWER)]);
-        generate(&client(&server, settings), &[ModelMessage::user("go")])
-            .await
-            .unwrap();
+        generate_with_effort(
+            &client(&server, settings),
+            &[ModelMessage::user("go")],
+            authored.then_some(dekopon_core::Effort::Xhigh),
+        )
+        .await
+        .unwrap();
         let body = request_json(&server.requests()[0]);
         for absent in [
             "parallel_tool_calls",
@@ -653,7 +724,7 @@ async fn a_changed_provider_is_accepted_and_reasoning_is_still_forwarded() {
     for request in &requests[1..] {
         assert_eq!(
             request_json(request)["messages"][0]["reasoning_details"],
-            Value::Array(first.openrouter_replay().unwrap().reasoning.clone())
+            serde_json::to_value(&first.openrouter_replay().unwrap().reasoning).unwrap()
         );
     }
     requests_have_only_the_authored_headers(&server);
@@ -676,8 +747,8 @@ async fn unknown_fields_and_types_in_the_stream_are_tolerated() {
         .unwrap();
     assert_eq!(turn.content.as_deref(), Some("ok"));
     assert_eq!(
-        turn.openrouter_replay().unwrap().reasoning,
-        vec![json!({"type":"reasoning.future","index":0,"blob":{"a":1}})]
+        serde_json::to_value(&turn.openrouter_replay().unwrap().reasoning).unwrap(),
+        json!([{"type":"reasoning.future","index":0,"blob":{"a":1}}])
     );
 }
 
@@ -979,7 +1050,6 @@ fn routing_cache_and_sampling_problems_are_collected_without_clamping() {
             style: CacheStyle::Automatic,
             ttl: Some(settings::Ttl::OneHour),
         }),
-        ..Default::default()
     };
     assert_eq!(settings.problems().len(), 5);
     let empty = Settings {
@@ -1078,9 +1148,6 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
                 temperature: Some(0.5),
                 top_p: Some(0.8),
             }),
-            reasoning: Some(settings::Reasoning {
-                effort: settings::Effort::High,
-            }),
             routing: Some(settings::Routing {
                 only: Some(vec!["alpha".into()]),
                 allow_fallbacks: Some(false),
@@ -1093,10 +1160,14 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
         };
         let client = client(&server, settings).with_name("router-trace");
         let capture = crate::trace_capture::TraceCapture::default();
-        let turn = generate(&client, &[ModelMessage::system("rules")])
-            .with_subscriber(capture.subscriber())
-            .await
-            .unwrap();
+        let turn = generate_with_effort(
+            &client,
+            &[ModelMessage::system("rules")],
+            Some(dekopon_core::Effort::High),
+        )
+        .with_subscriber(capture.subscriber())
+        .await
+        .unwrap();
         capture.assert_exchange("openrouter", "chat-completions");
         for (field, value) in [
             ("model.name", "\"router-trace\""),
@@ -1104,7 +1175,7 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
             ("generation.max_output_tokens", "7"),
             ("generation.temperature", "0.5"),
             ("generation.top_p", "0.8"),
-            ("reasoning.effort", "\"high\""),
+            ("model.effort", "\"high\""),
             ("routing.only", "\"alpha\""),
             ("routing.allow_fallbacks", "false"),
             ("routing.require_parameters", "true"),
@@ -1414,7 +1485,9 @@ async fn unequal_reported_models_under_one_alias_strip_opaque_reasoning() {
 
 #[tokio::test]
 async fn a_reported_model_drift_retries_once_without_opaque_reasoning() {
-    let changed = format!("data: {{\"model\":\"reported-b\"}}\n\n{ANSWER}");
+    let details = json!([{"index":0,"type":"reasoning.text","text":"new"}]);
+    let chunk = json!({"model":"reported-b","choices":[{"delta":{"reasoning_details":details}}]});
+    let changed = format!("data: {chunk}\n\n{ANSWER}");
     let server = MockServer::start(vec![
         MockResponse::sse(TOOL),
         MockResponse::sse(&changed),
@@ -1429,7 +1502,7 @@ async fn a_reported_model_drift_retries_once_without_opaque_reasoning() {
         .generate(
             GenerateRequest {
                 messages: &[assistant_message(&turn)],
-                tools: &[],
+                tools: &[tool()],
                 options: &CompletionOptions::default(),
             },
             &mut |event| {
@@ -1451,6 +1524,17 @@ async fn a_reported_model_drift_retries_once_without_opaque_reasoning() {
         retry["messages"][0]["tool_calls"][0]["function"]["arguments"],
         turn.tool_calls[0].function.arguments
     );
+    let follow_up = client
+        .prepare(GenerateRequest {
+            messages: &[assistant_message(&turn), assistant_message(&answer)],
+            tools: &[tool()],
+            options: &CompletionOptions::default(),
+        })
+        .await
+        .unwrap();
+    let follow_up: Value = serde_json::from_slice(&follow_up).unwrap();
+    assert_eq!(follow_up["messages"][0], retry["messages"][0]);
+    assert_eq!(follow_up["messages"][1]["reasoning_details"], details);
     let text: String = events
         .iter()
         .map(|event| match event {
@@ -1484,7 +1568,7 @@ async fn replayed_reasoning_flushes_pre_model_text_and_streams_before_the_termin
                         assistant_message(&first),
                         ModelMessage::tool(first.tool_calls[0].id.clone(), "done"),
                     ],
-                    tools: &[],
+                    tools: &[tool()],
                     options: &CompletionOptions::default(),
                 },
                 &mut |event| {

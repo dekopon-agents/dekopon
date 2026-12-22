@@ -1,18 +1,27 @@
 use super::*;
 
 fn read_skill(name: &str) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: format!("skill-{name}").into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: SKILL_TOOL_NAME.to_owned(),
-                arguments: json!({"name": name}).to_string(),
-            },
-        }],
-        None,
+    tool_call(
+        &format!("skill-{name}"),
+        SKILL_TOOL_NAME,
+        json!({"name": name}),
     )
+}
+
+fn assert_skill_tool(models: &ModelScript, names: &[&str]) {
+    let requests = models.tools.lock();
+    let mut tools = requests.iter().map(|tools| {
+        tools
+            .iter()
+            .find(|tool| tool.name == SKILL_TOOL_NAME)
+            .unwrap()
+    });
+    let first = tools.next().unwrap();
+    assert_eq!(first.parameters["properties"]["name"]["enum"], json!(names));
+    let bytes = serde_json::to_vec(first).unwrap();
+    for tool in tools {
+        assert_eq!(serde_json::to_vec(tool).unwrap(), bytes);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -175,46 +184,102 @@ async fn a_final_turn_decline_after_capability_work_warns_against_blind_retry() 
     );
 }
 
-#[tokio::test]
-async fn a_bound_route_carries_the_skills_its_agent_mounts() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_route_opens_only_selected_skills_and_keeps_their_files_readable() {
     let directory = temporary();
-    let _skill = mounted_skill(&directory.path().join("skills"), "counting");
+    let skills = directory.path().join("skills");
+    mounted_skill(&skills, "counting");
+    fs::create_dir(skills.join("adding")).unwrap();
+    fs::write(
+        skills.join("adding/SKILL.md"),
+        "---\nname: adding\ndescription: Adds numbers.\n---\nCheck the sum.",
+    )
+    .unwrap();
     let text = format!(
-        "{}  skills:\n    - skills/counting\n",
+        "{}  skills: [skills/counting, skills/adding]\n  openSkills: [counting]\n",
         catalog_text(true, Some("reasoning"))
     );
-    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text)
-        .expect("catalog with a skill parses");
-    let resolved = load(directory.path(), &document(directory.path()))
-        .await
-        .expect("configuration resolves");
+    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
+    let resolved = resolved(directory.path(), &document(directory.path())).await;
+    let routes = RoutingTable::bind(&resolved, &catalog).unwrap();
+    let request = message("count the posts");
+    let route = routes.route(&request).unwrap();
+    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let models = ModelScript::new([
+        read_skill("counting"),
+        tool_call(
+            "table",
+            SKILL_TOOL_NAME,
+            json!({"name": "counting", "resource": "references/table.md"}),
+        ),
+        read_skill("adding"),
+        answer("Done."),
+    ]);
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route.clone(),
+        request,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
 
-    let routes = RoutingTable::bind(&resolved, &catalog).expect("route binds");
-    let route = routes
-        .route(&routed("dev", ConversationKind::DirectMessage, "dev"))
-        .expect("route matches");
-
-    assert_eq!(route.skills.len(), 1);
-    assert_eq!(route.skills[0].name().as_str(), "counting");
+    assert_eq!(driver.replies(), ["Done."]);
+    assert_eq!(models.requests(), 4);
+    let system = |index| {
+        models
+            .prompt(index)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "system").then_some(text))
+            .collect::<Vec<_>>()
+    };
+    let first = system(0);
+    let listing = first
+        .iter()
+        .find(|text| text.starts_with("Skills."))
+        .unwrap();
+    assert_eq!(
+        listing,
+        "Skills. When a request matches one, follow it. If its text isn't below, call `read_skill` with its name before you start.\n\n\
+         - adding: Adds numbers.\n- counting: Counts things carefully.\n\n\
+         # Skill: counting\nCounts things carefully.\n\n# Counting\n\nAlways count twice.\n\n\
+         Resource files (read one with read_skill, giving this skill's name and the path): references/table.md"
+    );
+    assert!(!first.iter().any(|text| text.contains("Check the sum.")));
+    for index in 1..models.requests() {
+        assert_eq!(system(index), first);
+    }
+    assert_eq!(
+        tool_message(&models, 1),
+        "This skill is already open. Read its text above in the system message."
+    );
+    assert_eq!(
+        tool_message(&models, 2),
+        "# counting/references/table.md\n\none two three\n"
+    );
+    assert!(tool_message(&models, 3).contains("Check the sum."));
+    assert_skill_tool(&models, &["adding", "counting"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
     let directory = temporary();
     let skill = mounted_skill(directory.path(), "counting");
+    let other = mounted_skill(directory.path(), "adding");
     let (broker, _observed) = stub_broker(
         directory.path(),
         inspection_responses(InvocationOutcome::Succeeded),
     )
     .await;
     let models = ModelScript::new([
+        read_skill("missing"),
         read_skill("counting"),
         inspect_agent_config(),
         answer("Counted twice."),
     ]);
     let driver = Arc::new(RecordingDriver::default());
     let route = crate::routes::BoundRoute {
-        skills: Arc::from(vec![skill]),
+        skills: Arc::from([skill, other]),
         ..route(model_config())
     };
 
@@ -227,7 +292,7 @@ async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
     .await;
 
     assert_eq!(driver.replies(), vec!["Counted twice.".to_owned()]);
-    assert_eq!(models.requests(), 3);
+    assert_eq!(models.requests(), 4);
     let tools = models.tool_names(0);
     assert!(tools.contains(&SKILL_TOOL_NAME.to_owned()), "{tools:?}");
     assert!(
@@ -241,21 +306,26 @@ async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
         .map(|(_, content)| content)
         .find(|content| content.contains("- counting: Counts things carefully."))
         .expect("the skills listing is a system message");
-    assert!(listing.contains("counting"), "{listing}");
-    assert!(listing.contains("Counts things carefully."), "{listing}");
-    assert!(
-        !listing.contains("Always count twice."),
-        "the body is read on demand, not listed: {listing}"
+    assert_eq!(
+        listing,
+        "Skills. When a request matches one, call `read_skill` with its name before you start, and follow it.\n\n\
+         - adding: Counts things carefully.\n- counting: Counts things carefully."
     );
-    let body = tool_message(&models, 1);
+    assert_skill_tool(&models, &["adding", "counting"]);
+    assert_eq!(
+        tool_message(&models, 1),
+        "No skill by that name is mounted for this agent. Mounted skills: counting, adding."
+    );
+    let body = tool_message(&models, 2);
     assert!(body.contains("Always count twice."), "{body}");
 
     let view: Value =
-        serde_json::from_str(&tool_message(&models, 2)).expect("the meta result is JSON");
-    assert_eq!(view["skills"][0]["name"], "counting");
-    assert_eq!(view["skills"][0]["description"], "Counts things carefully.");
+        serde_json::from_str(&tool_message(&models, 3)).expect("the meta result is JSON");
+    assert_eq!(view["skills"][0]["name"], "adding");
+    assert_eq!(view["skills"][1]["name"], "counting");
+    assert_eq!(view["skills"][1]["description"], "Counts things carefully.");
     assert_eq!(
-        view["skills"][0]["resources"],
+        view["skills"][1]["resources"],
         json!(["references/table.md"])
     );
     assert!(!view.to_string().contains("Always count twice."));

@@ -555,7 +555,12 @@ impl ModelKey {
 }
 
 #[derive(Clone, Serialize)]
-pub struct OpaqueReasoning(Box<serde_json::value::RawValue>);
+#[serde(transparent)]
+pub struct OpaqueReasoning {
+    raw: Box<serde_json::value::RawValue>,
+    #[serde(skip)]
+    pub(crate) prefix: Option<crate::openrouter::ReasoningPrefix>,
+}
 
 impl<'de> Deserialize<'de> for OpaqueReasoning {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -568,7 +573,7 @@ impl Eq for OpaqueReasoning {}
 
 impl PartialEq for OpaqueReasoning {
     fn eq(&self, other: &Self) -> bool {
-        self.0.get() == other.0.get()
+        self.raw.get() == other.raw.get() && self.prefix == other.prefix
     }
 }
 
@@ -583,11 +588,18 @@ impl fmt::Debug for OpaqueReasoning {
 
 impl OpaqueReasoning {
     pub fn from_value(value: &Value) -> Result<Self, serde_json::Error> {
-        serde_json::value::to_raw_value(value).map(Self)
+        Ok(Self {
+            raw: serde_json::value::to_raw_value(value)?,
+            prefix: None,
+        })
+    }
+
+    pub fn prefix(&self) -> Option<crate::openrouter::ReasoningPrefix> {
+        self.prefix
     }
 
     pub fn bytes(&self) -> &[u8] {
-        self.0.get().as_bytes()
+        self.raw.get().as_bytes()
     }
 }
 
@@ -652,7 +664,7 @@ impl AssistantTurn {
             Continuation::Codex { items, .. } => {
                 items.iter().map(OpaqueReasoning::from_value).collect()
             }
-            Continuation::OpenRouter { state, .. } => state.opaque_reasoning(),
+            Continuation::OpenRouter { state, .. } => Ok(state.reasoning.clone()),
         }
     }
 
@@ -701,6 +713,7 @@ impl fmt::Debug for AssistantTurn {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletionOptions {
+    pub effort: Option<dekopon_core::Effort>,
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
@@ -722,6 +735,12 @@ pub struct SessionConversation {
 }
 
 impl CompletionOptions {
+    #[must_use]
+    pub const fn with_effort(mut self, effort: Option<dekopon_core::Effort>) -> Self {
+        self.effort = effort;
+        self
+    }
+
     #[must_use]
     pub fn with_session(mut self, agent: AgentId, conversation: SessionConversation) -> Self {
         self.session = Some(CompletionSession {
@@ -777,7 +796,7 @@ pub trait ChatModel: Send + Sync {
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
-        let admission = budget.admit()?;
+        let admission = budget.admit(request.options)?;
         let result = self.complete(
             request.messages,
             request.tools,

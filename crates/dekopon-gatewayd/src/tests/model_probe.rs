@@ -462,6 +462,7 @@ async fn canary_result(model: &str, passes: bool) {
     let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!([openrouter_model("router", model, 5_000)]);
+    document["models"][0]["effort"] = json!("xhigh");
     document["routes"][0]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::Every, &vendor).await;
@@ -476,6 +477,7 @@ async fn canary_result(model: &str, passes: bool) {
         let diagnostic = crate::gateway::reload_problem(&report.problems[0]);
         assert!(diagnostic.contains("router"), "{diagnostic}");
         assert!(diagnostic.contains("dev:reviewer"), "{diagnostic}");
+        assert!(diagnostic.contains("effort xhigh"), "{diagnostic}");
         assert!(
             diagnostic.contains(if model == "vendor/image-refused" {
                 "400"
@@ -503,6 +505,10 @@ async fn canary_result(model: &str, passes: bool) {
     assert_eq!(vendor.asked.lock().as_slice(), [model]);
     assert_eq!(vendor.requests.lock().len(), 1);
     assert_canary_request(&vendor.requests.lock()[0], 1);
+    assert_eq!(
+        vendor.requests.lock()[0]["reasoning"],
+        json!({"effort":"xhigh"})
+    );
     assert_eq!(vendor.requests.lock()[0]["max_tokens"], 1024);
 }
 

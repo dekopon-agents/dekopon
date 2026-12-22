@@ -313,7 +313,6 @@ impl ConfiguredModels {
                 api_key_env,
                 timeout_ms,
                 generation,
-                reasoning,
                 routing,
                 cache,
                 ..
@@ -321,7 +320,6 @@ impl ConfiguredModels {
                 let token = model_credential(name, api_key_env, resolve(api_key_env))?;
                 let settings = dekopon_model::openrouter::settings::Settings {
                     generation: generation.clone(),
-                    reasoning: reasoning.clone(),
                     routing: routing.clone(),
                     cache: cache.clone(),
                 };
@@ -607,10 +605,10 @@ impl Mailbox {
             && running.cancellation.running()
         {
             let same_sender = message.subject.name() == &running.subject;
-            let chat = running.steering != Steering::Queue
+            let chat = running.route.steering != Steering::Queue
                 && route.steering != Steering::Queue
-                && running.route_index == route.route_index
-                && running.agent == route.agent
+                && running.route.route_index == route.route_index
+                && running.route.agent == route.agent
                 && running.participation == TurnParticipation::of(&message)
                 && participants::steerable_chat(&message)
                 && running.follow_invitation == turn_invitation(route, &message);
@@ -625,7 +623,7 @@ impl Mailbox {
             let notice = match &message.message_id {
                 MessageId::Job { agent, .. } => {
                     receipts.deliveries.is_empty()
-                        && agent == &running.agent
+                        && agent == &running.route.agent
                         && !message.slack_private_follow
                 }
                 MessageId::Native(_)
@@ -637,7 +635,10 @@ impl Mailbox {
             if same_sender && (chat || notice) && (!message.is_slack_room() || waiting == 0) {
                 record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
                 running.queue_request(self.arrival, message, admitted_at);
-                if running.steering == Steering::Abort && chat && running.aborts < MAX_INTERRUPTS {
+                if running.route.steering == Steering::Abort
+                    && chat
+                    && running.aborts < MAX_INTERRUPTS
+                {
                     running.aborts += 1;
                     running.cancellation.interrupt_model();
                 }
@@ -670,15 +671,32 @@ fn independent(route: &BoundRoute, message: &InboundMessage) -> bool {
             .is_some_and(|window| window.level == MemoryLevel::Thread)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Attendance {
+    Person,
+    Unattended,
+}
+
+impl Attendance {
+    const fn of(message: &InboundMessage) -> Self {
+        match message.message_id {
+            MessageId::Native(_) | MessageId::QuestionAnswer(_) => Self::Person,
+            MessageId::Github(_)
+            | MessageId::Wake { .. }
+            | MessageId::Job { .. }
+            | MessageId::Follow(..) => Self::Unattended,
+        }
+    }
+}
+
 struct Running {
-    agent: dekopon_core::AgentId,
+    route: Box<BoundRoute>,
+    attendance: Attendance,
     participation: TurnParticipation,
-    route_index: usize,
     native_conversation: Conversation,
     subject: dekopon_core::Subject,
     follow_invitation: Option<(String, u64)>,
     cancellation: SessionCancellation,
-    steering: Steering,
     aborts: u8,
     received_at: tokio::time::Instant,
     mapping: participants::Mapping,
@@ -788,13 +806,12 @@ impl Running {
 
     fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self {
-            agent: route.agent.clone(),
+            route: Box::new(route.clone()),
+            attendance: Attendance::of(message),
             subject: message.subject.name().clone(),
             follow_invitation: turn_invitation(route, message),
-            route_index: route.route_index,
             native_conversation: message.conversation.clone(),
             cancellation: SessionCancellation::new(),
-            steering: route.steering,
             aborts: 0,
             received_at: message.received_at,
             mapping: participants::Mapping::for_turn(message),
@@ -819,6 +836,45 @@ pub(crate) struct FollowUp {
     pub route: BoundRoute,
     pub message: InboundMessage,
     pub receipts: Dispositions,
+}
+
+impl FollowUp {
+    fn from_steer(
+        route: &BoundRoute,
+        arrival: Arrival,
+        admitted_at: tokio::time::Instant,
+        message: InboundMessage,
+    ) -> Self {
+        Self {
+            arrival,
+            admitted_at,
+            kind: FollowUpKind::Turn,
+            route: route.clone(),
+            receipts: Dispositions::new(message.constituents.clone()),
+            message,
+        }
+    }
+
+    pub(crate) async fn stopped(self, driver: Arc<dyn ChatDriver>) {
+        let text = stopped_reply(Some(&self.route), &self.message);
+        let outcome = if answer(&driver, &self.message, text).await {
+            reply_delivered(MessageOutcome::Cancelled);
+            MessageOutcome::Cancelled
+        } else {
+            MessageOutcome::ReplyFailed
+        };
+        self.message.tracking.set(Stage::Finished(outcome));
+        self.receipts.finish(outcome);
+    }
+}
+
+pub(crate) fn stopped_reply<'a>(
+    route: Option<&'a BoundRoute>,
+    message: &InboundMessage,
+) -> &'a str {
+    route
+        .and_then(|route| route.indicators.get(&message.conversation.kind))
+        .map_or(STOPPED_REPLY, |resolved| resolved.templates.stopped())
 }
 
 pub(crate) enum Admit {
@@ -1014,7 +1070,6 @@ impl SessionGate {
                 gate: self.clone(),
                 cancellation,
             },
-            route: Box::new(route.clone()),
         }
     }
 
@@ -1102,7 +1157,7 @@ impl SessionGate {
         running
             .steers
             .push_back((mailbox.arrival, Queued::Enrichment(*late)));
-        if running.steering == Steering::Abort && running.aborts < MAX_INTERRUPTS {
+        if running.route.steering == Steering::Abort && running.aborts < MAX_INTERRUPTS {
             running.aborts += 1;
             running.cancellation.interrupt_model();
         }
@@ -1159,6 +1214,46 @@ impl SessionGate {
 
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
         self.cancel_owner_work(request, crate::transport::OwnerStop::All)
+    }
+
+    pub(crate) fn stop_for_shutdown(&self) -> Vec<FollowUp> {
+        let mut stopped = Vec::new();
+        // After inbound dispatch ends, only promotion and requeue under this lock can start another person's turn.
+        for holder in self.in_flight.lock().values_mut() {
+            let mailbox = match holder {
+                Holder::Session(mailbox) => mailbox,
+                Holder::Probe => continue,
+            };
+            for running in &mut mailbox.active {
+                if running.attendance == Attendance::Person {
+                    running.cancellation.cancel(CancelSource::Operator);
+                }
+                for (arrival, queued) in std::mem::take(&mut running.steers) {
+                    match queued {
+                        Queued::Request(message, at)
+                            if Attendance::of(&message) == Attendance::Person =>
+                        {
+                            stopped.push(FollowUp::from_steer(
+                                &running.route,
+                                arrival,
+                                at,
+                                message,
+                            ));
+                        }
+                        other @ (Queued::Request(..) | Queued::Enrichment(_)) => {
+                            running.steers.push_back((arrival, other))
+                        }
+                    }
+                }
+            }
+            for queued in std::mem::take(&mut mailbox.follow_ups) {
+                match Attendance::of(&queued.message) {
+                    Attendance::Person => stopped.push(queued),
+                    Attendance::Unattended => mailbox.follow_ups.push_back(queued),
+                }
+            }
+        }
+        stopped
     }
 
     pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
@@ -1355,7 +1450,6 @@ pub(crate) struct SessionAdmission {
     admitted_at: tokio::time::Instant,
     lease: Lease,
     permit: OwnedSemaphorePermit,
-    route: Box<BoundRoute>,
 }
 
 struct Lease {
@@ -1407,7 +1501,7 @@ impl SessionAdmission {
         let Some(running) = mailbox.remove(&self.lease.cancellation) else {
             return Vec::new();
         };
-        mailbox.requeue(running, &self.route);
+        mailbox.requeue(running);
         let mut held = Some(self.permit);
         let mut ready = Vec::new();
         let mut index = 0;
@@ -1498,7 +1592,7 @@ impl Mailbox {
         Some(self.active.swap_remove(index))
     }
 
-    fn requeue(&mut self, running: Running, route: &BoundRoute) {
+    fn requeue(&mut self, running: Running) {
         if running.steers.is_empty() {
             return;
         }
@@ -1533,14 +1627,12 @@ impl Mailbox {
                 }
                 fold(&mut message, grouped);
             }
-            leftovers.push(FollowUp {
+            leftovers.push(FollowUp::from_steer(
+                &running.route,
                 arrival,
                 admitted_at,
-                kind: FollowUpKind::Turn,
-                route: route.clone(),
-                receipts: crate::collection::Dispositions::new(message.constituents.clone()),
                 message,
-            });
+            ));
         }
 
         if leftovers
@@ -2174,7 +2266,7 @@ struct Admitting {
     admitted: Admit,
     liveness: Option<crate::transport::LivenessTarget>,
     message_kind: dekopon_broker_protocol::ConversationKind,
-    is_unattended: bool,
+    attendance: Attendance,
     notice: Option<crate::jobs::Notice>,
 }
 
@@ -2190,13 +2282,7 @@ fn admit(
     }
     let liveness = message.liveness.clone();
     let message_kind = message.conversation.kind;
-    let is_unattended = match message.message_id {
-        MessageId::Native(_) | MessageId::QuestionAnswer(_) => false,
-        MessageId::Github(_)
-        | MessageId::Wake { .. }
-        | MessageId::Job { .. }
-        | MessageId::Follow(..) => true,
-    };
+    let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
     let admitted = runner.gate.admit(route, message, receipts);
     if let Some(ticket) = ticket {
@@ -2212,7 +2298,7 @@ fn admit(
         admitted,
         liveness,
         message_kind,
-        is_unattended,
+        attendance,
         notice,
     }
 }
@@ -2224,7 +2310,7 @@ async fn execute(
         admitted,
         liveness,
         message_kind,
-        is_unattended,
+        attendance,
         notice,
     }: Admitting,
     driver: &Arc<dyn ChatDriver>,
@@ -2261,7 +2347,7 @@ async fn execute(
                 notice.record("queued");
             }
             tracing::Span::current().record("outcome", MessageOutcome::Queued.label());
-            if !is_unattended {
+            if attendance == Attendance::Person {
                 acknowledge_steer(driver.as_ref(), liveness.as_ref(), route, message_kind).await;
             }
             None
@@ -2450,10 +2536,13 @@ impl Turn {
     }
 }
 
-struct TakenSteer {
-    text: String,
-    room_text: Option<(String, String)>,
-    arrived: Vec<u64>,
+enum TakenSteer {
+    Person {
+        text: String,
+        room_text: Option<(String, String)>,
+        arrived: Vec<u64>,
+    },
+    Notice,
 }
 
 struct SessionSteers {
@@ -2568,7 +2657,7 @@ impl SessionSteers {
             stop: None,
         }
         .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
-        self.raw_texts.lock().push(TakenSteer {
+        self.raw_texts.lock().push(TakenSteer::Person {
             room_text: None,
             text: late.text,
             arrived: registered.arrived,
@@ -2588,6 +2677,7 @@ impl SessionSteers {
                 if let Some(receipt) = receipt {
                     self.spools.notice(&receipt.result.output.receipt);
                 }
+                self.raw_texts.lock().push(TakenSteer::Notice);
                 return Steer::Notice(steer.text);
             }
             MessageId::Native(id) | MessageId::Follow(id, _) => {
@@ -2643,7 +2733,7 @@ impl SessionSteers {
                     attributed_prompt(participant, room.authored()),
                 )
             });
-        self.raw_texts.lock().push(TakenSteer {
+        self.raw_texts.lock().push(TakenSteer::Person {
             room_text,
             text: steer.text,
             arrived: registered.arrived,
@@ -2654,8 +2744,13 @@ impl SessionSteers {
     fn user_text(&self, prompt: &str) -> String {
         let mut text = prompt.to_owned();
         for steer in self.raw_texts.lock().iter() {
-            text.push_str("\n\n");
-            text.push_str(&steer.text);
+            match steer {
+                TakenSteer::Person { text: raw, .. } => {
+                    text.push_str("\n\n");
+                    text.push_str(raw);
+                }
+                TakenSteer::Notice => {}
+            }
         }
         text
     }
@@ -3383,11 +3478,7 @@ async fn session_turn(
     .and_then(|(reader, grant)| {
         (leg.is_granted(grant) && leg.has_command_word("chat")).then_some(reader)
     });
-    let text_reader = if leg.is_granted("asset.cat") {
-        asset::TextReader::AssetCat
-    } else {
-        asset::TextReader::Absent
-    };
+    let text_reader = leg.text_reader();
     let recorded = bound_inbound(&format!(
         "{}{}",
         message.text,
@@ -4486,13 +4577,10 @@ async fn session_turn(
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
                     arrivals: std::iter::once(registered.arrived)
-                        .chain(
-                            steers
-                                .raw_texts
-                                .lock()
-                                .iter_mut()
-                                .map(|steer| std::mem::take(&mut steer.arrived)),
-                        )
+                        .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
+                            TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
+                            TakenSteer::Notice => Vec::new(),
+                        }))
                         .collect(),
                     attachments: route
                         .memory_knobs

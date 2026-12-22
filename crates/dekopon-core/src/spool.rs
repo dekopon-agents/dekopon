@@ -41,7 +41,12 @@ impl std::fmt::Display for Receipt {
             grouped(self.lines)
         )?;
         let id = match &self.copy {
-            CopyStatus::NotKept { reason } => return write!(f, "not kept: {reason}]"),
+            CopyStatus::NotKept { reason } => {
+                return write!(
+                    f,
+                    "not kept: {reason}; for a read, the missing part comes back by running it again through grep, head or tail]"
+                );
+            }
             CopyStatus::Whole { id } => {
                 write!(f, "the whole output is in spool/{id}; read it")?;
                 id

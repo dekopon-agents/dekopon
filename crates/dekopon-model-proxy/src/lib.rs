@@ -116,6 +116,7 @@ impl Upstream {
 pub struct ProxyModel {
     pub name: String,
     pub wire_model: String,
+    pub effort: Option<dekopon_core::Effort>,
     pub backend: &'static str,
     pub reserve: Tokens,
     pub upstream: Upstream,
@@ -184,6 +185,30 @@ impl ModelProxy {
     fn with_timing(mut self, ping: Duration, idle: Duration) -> Self {
         self.timing = Timing { ping, idle };
         self
+    }
+
+    fn peek(
+        &self,
+        grant: &Granted,
+        dialect: Dialect,
+        body: &[u8],
+    ) -> Result<RequestPeek, PeekError> {
+        match (grant, dialect) {
+            (Granted::Inherited(name), Dialect::Messages)
+                if self
+                    .models
+                    .get(name)
+                    .is_some_and(|model| model.effort.is_some()) =>
+            {
+                RequestPeek::messages(body)
+            }
+            (Granted::Listed(_), _) | (Granted::Inherited(_), Dialect::Messages) => {
+                RequestPeek::of(body)
+            }
+            (Granted::Inherited(_), Dialect::CountTokens | Dialect::Responses | Dialect::Chat) => {
+                RequestPeek::with_settings(body)
+            }
+        }
     }
 
     fn model_rule(&self, grant: &Grant, dialect: Dialect) -> String {
@@ -269,6 +294,8 @@ impl CallSpan {
                 vm.session = session.as_ref().map_or("", VmSession::as_str),
                 agent = Empty,
                 model.name = Empty,
+                model.effort = Empty,
+                http.status = Empty,
                 usage.input_tokens = Empty,
                 usage.output_tokens = Empty,
                 outcome = Empty,
@@ -387,15 +414,7 @@ async fn call(
             ));
         }
     };
-    let peeked = match (&grant.models, dialect) {
-        (Granted::Listed(_), _) | (Granted::Inherited(_), Dialect::Messages) => {
-            RequestPeek::of(&body)
-        }
-        (Granted::Inherited(_), Dialect::CountTokens | Dialect::Responses | Dialect::Chat) => {
-            RequestPeek::with_settings(&body)
-        }
-    };
-    let peek = match peeked {
+    let peek = match proxy.peek(&grant.models, dialect, &body) {
         Ok(peek) => peek,
         Err(error) => {
             return span.refused(dialect.sandbox(Problem::Invalid, &peek_rule(&error, grant)));
@@ -427,35 +446,46 @@ async fn call(
     };
     span.inner.record("model.name", model.name.as_str());
     let wire_model = serde_json::Value::from(model.wire_model.as_str()).to_string();
-    let rewritten = match (&model.upstream, &grant.models) {
+    let mut replacements = vec![(Field::Model, wire_model.as_str())];
+    match (&model.upstream, &grant.models) {
         (Upstream::Codex { .. }, _) if peek.stream != Some(true) => {
             return span.refused(dialect.sandbox(
                 Problem::Invalid,
                 "this model is served only as a stream. Set `stream` to true.",
             ));
         }
-        (Upstream::Codex { .. }, _) => peek.rewrite(
-            &body,
-            &[(Field::Model, &wire_model), (Field::Store, "false")],
-        ),
+        (Upstream::Codex { .. }, _) => replacements.push((Field::Store, "false")),
         (Upstream::OpenRouter { .. }, _) if peek.has(Field::Models) || peek.has(Field::Route) => {
             return span.refused(dialect.sandbox(
                 Problem::Invalid,
                 "OpenRouter fallback routing (`models` / `route`) is not allowed; the sandbox pins each call to one configured model. Remove the field.",
             ));
         }
-        (Upstream::OpenRouter { .. }, _) if dialect == Dialect::Messages => {
-            peek.rewrite(&body, &[(Field::Model, &wire_model)])
-        }
         (Upstream::OpenRouter { settings, .. }, Granted::Inherited(_)) => {
-            let mut replacements = vec![(Field::Model, wire_model.as_str())];
-            replacements.extend(settings.iter().map(|(field, raw)| (*field, raw.as_str())));
-            peek.rewrite(&body, &replacements)
+            if dialect == Dialect::Chat {
+                replacements.extend(settings.iter().map(|(field, raw)| (*field, raw.as_str())));
+            }
         }
-        (Upstream::Anthropic { .. }, _) | (Upstream::OpenRouter { .. }, Granted::Listed(_)) => {
-            peek.rewrite(&body, &[(Field::Model, &wire_model)])
+        (Upstream::Anthropic { .. }, _) | (Upstream::OpenRouter { .. }, Granted::Listed(_)) => {}
+    }
+    let effort = match (&grant.models, dialect) {
+        (Granted::Listed(_), _) | (_, Dialect::CountTokens) => None,
+        (Granted::Inherited(_), Dialect::Messages) => {
+            model.effort.map(|level| (Field::OutputConfig, level))
+        }
+        (Granted::Inherited(_), Dialect::Chat | Dialect::Responses) => {
+            model.effort.map(|level| (Field::Reasoning, level))
         }
     };
+    let rewritten = match peek.rewrite(&body, &replacements, effort) {
+        Ok(body) => body,
+        Err(error) => {
+            return span.refused(dialect.sandbox(Problem::Invalid, &peek_rule(&error, grant)));
+        }
+    };
+    let effort = effort.map(|(_, level)| level);
+    span.inner
+        .record("model.effort", effort.map(dekopon_core::Effort::label));
     drop(body);
     let admission = if dialect == Dialect::CountTokens {
         None
@@ -464,6 +494,7 @@ async fn call(
             agent: grant.agent.clone(),
             model: model.name.clone(),
             backend: model.backend,
+            effort,
             via: Via::Proxy {
                 session: span.session,
             },
@@ -607,6 +638,7 @@ async fn respond(
     mut span: CallSpan,
 ) -> Response {
     let status = upstream.status();
+    span.inner.record("http.status", status.as_u16());
     let mut headers = HeaderMap::new();
     for name in RETURNED_HEADERS {
         if let Some(value) = upstream.headers().get(name) {
@@ -661,6 +693,12 @@ fn peek_rule(error: &PeekError, grant: &Grant) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        PeekError::NotSettingsObject(field) => {
+            format!("the request field `{field}` must be a JSON object.")
+        }
+        PeekError::Duplicate(Field::Effort) => {
+            "the request repeats `effort`. Send it once.".to_owned()
+        }
         PeekError::Duplicate(field) => {
             format!("the request repeats the top-level key `{field}`; send it once.")
         }

@@ -78,6 +78,8 @@ pub(crate) enum Field {
     },
     Opaque {
         model: ModelKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<dekopon_model::openrouter::ReasoningPrefix>,
     },
     CallId,
     RejectedTool,
@@ -418,6 +420,7 @@ impl<W: Write> BodyWriter<W> {
                     item: index,
                     field: Field::Opaque {
                         model: model.clone(),
+                        prefix: bytes.prefix(),
                     },
                     kind: Kind::Raw,
                     rel_offset: start,

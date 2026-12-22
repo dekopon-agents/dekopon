@@ -135,6 +135,7 @@ impl OpenAiClient {
                     tools: &tools,
                     tool_choice: tool_choice(&tools),
                     output_limit: self.output_limit,
+                    reasoning_effort: request.options.effort,
                     prompt_cache_key: request.options.prompt_cache_key(),
                     stream: self.stream.then_some(true),
                     stream_options: self.stream.then_some(StreamOptions {
@@ -374,6 +375,8 @@ struct ChatRequest<'a> {
     #[serde(flatten)]
     output_limit: Option<OutputLimit>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<dekopon_core::Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
@@ -411,6 +414,10 @@ impl ChatRequest<'_> {
             tracing::Span::current().record("generation.max_output_tokens", limit);
             body.raw(field);
             body.value(&limit)?;
+        }
+        if let Some(effort) = self.reasoning_effort {
+            body.raw(br#","reasoning_effort":"#);
+            body.value(&effort)?;
         }
         if let Some(key) = self.prompt_cache_key {
             body.raw(b",\"prompt_cache_key\":");
@@ -512,8 +519,27 @@ impl CacheControl {
 impl<'a> WireMessage<'a> {
     pub(crate) fn chunks(&self, body: &mut crate::body::JsonBody) -> Result<(), serde_json::Error> {
         match self.replay {
-            Some(message) => message.chat(body, None, None),
+            Some(message) => message.chat(body, &[], None),
             None => body.value(self),
+        }
+    }
+
+    pub(crate) fn write_unmarked(
+        &self,
+        writer: impl std::io::Write,
+    ) -> Result<(), serde_json::Error> {
+        if let Some(WireContent::Parts(parts)) = &self.content
+            && let [WirePart::Text { text, .. }] = parts.as_slice()
+        {
+            serde_json::to_writer(
+                writer,
+                &WireMessage {
+                    content: Some(WireContent::Text(text)),
+                    ..*self
+                },
+            )
+        } else {
+            serde_json::to_writer(writer, self)
         }
     }
 
@@ -1064,6 +1090,7 @@ pub(crate) async fn request_body_json(messages: &[ModelMessage]) -> serde_json::
         tools: &[],
         tool_choice: Some("auto"),
         output_limit: None,
+        reasoning_effort: None,
         prompt_cache_key: None,
         stream: None,
         stream_options: None,
@@ -2323,6 +2350,7 @@ mod tests {
                     tools: &tools,
                     tool_choice: Some("auto"),
                     output_limit: None,
+                    reasoning_effort: None,
                     prompt_cache_key: None,
                     stream: Some(true),
                     stream_options: Some(StreamOptions {
@@ -2394,6 +2422,7 @@ mod tests {
                 tools: &tools,
                 tool_choice: Some("auto"),
                 output_limit: None,
+                reasoning_effort: None,
                 prompt_cache_key,
                 stream: Some(true),
                 stream_options: Some(StreamOptions {
