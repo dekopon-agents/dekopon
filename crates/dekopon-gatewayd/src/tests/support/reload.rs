@@ -1,5 +1,15 @@
 use crate::tests::*;
 
+pub(crate) fn broker_generation(
+    outcome: dekopon_broker_protocol::GenerationOutcome,
+) -> dekopon_broker_protocol::Generation {
+    dekopon_broker_protocol::Generation {
+        digest: "b".repeat(64),
+        outcome,
+        files: Vec::new(),
+    }
+}
+
 pub(crate) fn catalog_root() -> tempfile::TempDir {
     let root = temporary();
     fs::write(

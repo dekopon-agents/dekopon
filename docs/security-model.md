@@ -120,6 +120,7 @@ API offers on a granted model. The budget bounds the spend.
 - Runner logins require helper attestation. Runner-session isolation is out of scope.
 - Gateway controls identify the calling principal and agent. During an outage, each daemon
   trusts its last key list. Revocation waits until it fetches a list without the key.
+- Agent inspection exposes deployment-wide `config` paths. Rendering can change Git blob IDs.
 - Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).
 - Whoever reads the telemetry store reads every conversation.
 - If something hostile already runs as root or as the broker's user, you've lost.

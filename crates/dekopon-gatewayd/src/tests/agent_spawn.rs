@@ -11,8 +11,7 @@ use crate::{
 };
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MODELS_OPERATION, SPAWN_OPERATION,
-    SUBAGENTS_PATH,
+    ConfigFile, INSPECT_OPERATION, INSPECT_PATH, MODELS_OPERATION, SPAWN_OPERATION, SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{ModelUsage, Tokens};
@@ -364,10 +363,11 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         )
     );
     let inspection = tool_message(&writer, 4);
-    let view: AgentInspection =
+    let view: Value =
         serde_json::from_str(inspection.strip_suffix("\n[exit code: 0]").unwrap()).unwrap();
-    assert_eq!(view.agent.as_str(), "writer");
-    assert_eq!(view.configured_model, "second-model");
+    assert_eq!(view["agent"], "writer");
+    assert_eq!(view["configuredModel"], "second-model");
+    assert!(view.get("config").is_none());
     assert_eq!(reviewer.requests(), 2);
     assert!(reviewer.prompt(0).iter().any(|(role, text)| role == "user"
         && text.contains("review this\n\n[gateway: input]\nchanged line")));
@@ -651,4 +651,196 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
             "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}},
         }},
     })
+}
+
+pub(super) fn git_file(directory: &Path, path: &str) -> ConfigFile {
+    let output = std::process::Command::new("git")
+        .args(["hash-object", "--no-filters"])
+        .arg(directory.join(path))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    ConfigFile {
+        path: path.into(),
+        blob: String::from_utf8(output.stdout).unwrap().trim().into(),
+    }
+}
+
+fn inspect_directories(root: &Path) {
+    for name in ["gateway", "catalog", "broker"] {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = write(root, "cert.pem", tls.cert.pem().as_bytes());
+    let mut host = broker_config(root, "localhost:8443", &cert, &key_list(root));
+    host["apiVersion"] = json!(dekopon_brokerd::CONFIG_API_VERSION);
+    host["socketPath"] = json!(root.join("broker.sock"));
+    write(
+        root,
+        "broker/host.yaml",
+        &serde_json::to_vec(&host).unwrap(),
+    );
+    let peers = json!({
+        "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
+        "identities":[{"uid":crate::current_uid(),"principal":"dekopon-gatewayd",
+            "actor":{"type":"service","principal":"dekopon-gatewayd"},"attestor":{}}]
+    });
+    write(
+        root,
+        "broker/peers.yaml",
+        &serde_json::to_vec(&peers).unwrap(),
+    );
+    write(root, "broker/control.cedar", control_policy().as_bytes());
+    write(root, "broker/extra.cedar", b"// policy fragment");
+    let skill = mounted_skill(&root.join("skills"), "review");
+    let agent = catalog_text(true, Some("reasoning")).replace(
+        "instructions: Answer briefly and never claim authority.",
+        "instructionsFile: prompt.md",
+    );
+    let agent = format!("{agent}  skills:\n    - {}\n", skill.source().display());
+    write(root, "catalog/agent.yaml", agent.as_bytes());
+    write(
+        root,
+        "catalog/second.yaml",
+        agent.replace("name: reviewer", "name: writer").as_bytes(),
+    );
+    write(root, "catalog/prompt.md", "Review changes.\r\n✓".as_bytes());
+    let mut gateway = document(root);
+    gateway["broker"]["serverUid"] = json!(crate::current_uid());
+    gateway["catalogPath"] = json!(root.join("catalog"));
+    gateway["extraCABundles"] = json!([cert]);
+    write(
+        root,
+        "gateway/routes.yaml",
+        &serde_json::to_vec(&gateway).unwrap(),
+    );
+    let settings = json!({"apiVersion":config::CONFIG_API_VERSION,"stopWords":["halt"]});
+    write(
+        root,
+        "gateway/settings.yaml",
+        &serde_json::to_vec(&settings).unwrap(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_reports_git_blobs_only_for_the_serving_generation() {
+    use crate::gateway::{Gateway, ResidentModels};
+    use dekopon_broker_protocol::{
+        BrokerClient, GenerationOutcome, gateway_control::ServingConfig,
+    };
+
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    inspect_directories(&root);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) =
+        serve_chat_broker(root.join("broker"), root.join("broker.sock"), stopped).await;
+    let client = BrokerClient::new(&broker.socket_path, broker.server_uid, broker.frame).unwrap();
+    let active = client.observe_generation().await.unwrap();
+    let digest = active.digest.clone();
+    let path = root.join("gateway");
+    let (candidate, prepared) = crate::boot_candidate(&path).await.unwrap();
+    let generation = prepared.generation;
+    let mut gateway = Gateway::serving(
+        runner(broker, ModelScript::forbidden(), 4),
+        generation.clone(),
+        Arc::default(),
+        Arc::default(),
+    )
+    .with_reload_owners(
+        path.clone(),
+        candidate,
+        active,
+        ResidentModels {
+            credentials: Arc::default(),
+            proxy: None,
+        },
+    )
+    .unwrap();
+    let inspect = || crate::control::tests::inspect_config(&root, generation.clone());
+    let catalog = root.join("catalog");
+    let skills = root.join("skills");
+    let mut expected = ServingConfig {
+        gateway: vec![
+            git_file(&catalog, "agent.yaml"),
+            git_file(&catalog, "prompt.md"),
+            git_file(&skills, "review/SKILL.md"),
+            git_file(&skills, "review/references/table.md"),
+            git_file(&path, "routes.yaml"),
+            git_file(&catalog, "second.yaml"),
+            git_file(&path, "settings.yaml"),
+        ],
+        broker: ["host.yaml", "peers.yaml", "control.cedar", "extra.cedar"]
+            .map(|name| git_file(&root.join("broker"), name))
+            .into(),
+    };
+    assert_eq!(inspect().await, expected);
+    let settings = json!({"apiVersion":config::CONFIG_API_VERSION,"stopWords":["pause"]});
+    write(
+        &path,
+        "settings.yaml",
+        &serde_json::to_vec(&settings).unwrap(),
+    );
+    assert_eq!(inspect().await, expected);
+    gateway.reconcile().await;
+    let changed = git_file(&path, "settings.yaml");
+    assert_ne!(expected.gateway[6], changed);
+    expected.gateway[6] = changed;
+    assert_eq!(inspect().await, expected);
+
+    let serving = gateway.generation_for_test();
+    for file in ["gateway/settings.yaml", "broker/peers.yaml"] {
+        let mut bytes = fs::read(root.join(file)).unwrap();
+        bytes.extend_from_slice(b"\n# explain why\n");
+        write(&root, file, &bytes);
+    }
+    let policy = fs::read(root.join("broker/extra.cedar")).unwrap();
+    write(&root, "broker/extra.cedar", b"invalid policy");
+    gateway.reconcile().await;
+    assert_eq!(inspect().await, expected);
+    assert_eq!(
+        client.observe_generation().await.unwrap().files,
+        expected.broker
+    );
+
+    write(&root, "broker/extra.cedar", &policy);
+    gateway.reconcile().await;
+    expected.gateway[6] = git_file(&path, "settings.yaml");
+    expected.broker[1] = git_file(&root.join("broker"), "peers.yaml");
+    let observed = client.observe_generation().await.unwrap();
+    assert_eq!(observed.digest, digest);
+    assert_eq!(observed.files, expected.broker);
+    assert_eq!(inspect().await, expected);
+    assert!(Arc::ptr_eq(
+        &gateway.generation_for_test().routes,
+        &serving.routes
+    ));
+
+    write(
+        &root,
+        "broker/extra.cedar",
+        br#"@id("extra") forbid(principal, action, resource);"#,
+    );
+    let next = client.prepare_generation(digest).await.unwrap();
+    assert_eq!(next.outcome, GenerationOutcome::Prepared);
+    let changed = git_file(&root.join("broker"), "extra.cedar");
+    assert_ne!(expected.broker[3], changed);
+    assert_eq!(next.files[3], changed);
+    assert_eq!(inspect().await, expected);
+    assert_eq!(
+        client.observe_generation().await.unwrap().files,
+        expected.broker
+    );
+    assert_eq!(
+        client.abort_generation(next.digest).await.unwrap().outcome,
+        GenerationOutcome::Aborted
+    );
+    assert_eq!(inspect().await, expected);
+    gateway.reconcile().await;
+    expected.broker[3] = changed;
+    assert_eq!(inspect().await, expected);
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }
