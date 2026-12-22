@@ -18,8 +18,8 @@ use axum::{
     routing::{get, post},
 };
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, Refusal, RequestBody, SETTINGS_PATH,
-    SUBAGENTS_PATH, VerifiedAssertion, Verifier,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MESSAGE_PATH, Refusal, RequestBody,
+    SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
@@ -159,6 +159,7 @@ pub fn openapi() -> serde_json::Value {
         },
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
+            (format!("{MESSAGE_PATH}/{{job}}")): subagents::message_openapi(),
             (SUBAGENTS_PATH): {
                 "get": {
                     "operationId": "listSubagentModels",
@@ -255,6 +256,7 @@ pub(crate) fn router(
 ) -> Router {
     Router::new()
         .route(INSPECT_PATH, get(inspect))
+        .route(&format!("{MESSAGE_PATH}/{{job}}"), post(subagents::message))
         .route(SUBAGENTS_PATH, get(subagents::models))
         .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))
         .route(

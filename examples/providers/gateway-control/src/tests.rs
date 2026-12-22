@@ -39,6 +39,7 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
     for args in [
         &["agent", "inspect"][..],
         &["agent", "models"],
+        &["agent", "message", "3", "wrap it up"],
         &["settings", "show"],
         &["settings", "patch", "--json", "{}"],
     ] {
@@ -104,6 +105,26 @@ impl Port for Gateway {
             assert_eq!(request.uri, "https://gateway.example/control/v1/subagents");
             assert!(request.headers.is_empty());
             assert!(request.body.is_empty());
+        } else if request.uri.ends_with("/message/3") {
+            assert_eq!(request.method, "POST");
+            assert_eq!(
+                request.uri,
+                "https://gateway.example/control/v1/arrivals/message/3"
+            );
+            assert_eq!(
+                request.headers,
+                [Header::text("content-type", "application/json").unwrap()]
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                json!({"text":"wrap it up","steer":false})
+            );
+            if self.status == 0 {
+                return Err(HttpError {
+                    code: HttpErrorCode::Timeout,
+                    message: "lost response".to_owned(),
+                });
+            }
         } else {
             assert_eq!(request.method, "POST");
             assert_eq!(
@@ -268,4 +289,73 @@ fn native_models_passes_on_the_gateway_hint_outside_a_turn_or_job() {
     );
     assert_eq!(result.status, 1);
     assert_eq!(result.stderr, format!("{reason}\n"));
+}
+
+#[test]
+fn message_help_explains_the_cost_and_its_example_queues_by_default() {
+    for (args, wanted) in [
+        (&["--help"][..], "message a running subagent"),
+        (&["agent", "spawn", "--help"], "Start it with &"),
+        (
+            &["agent", "message", "--help"],
+            "that reply's tokens are lost",
+        ),
+    ] {
+        let CommandRunOutcome::Rendered {
+            stdout, status: 0, ..
+        } = propose(args, false)
+        else {
+            panic!("no help for {args:?}")
+        };
+        println!("{stdout}");
+        assert!(stdout.contains(wanted), "{stdout}");
+    }
+    let mut args = vec!["agent", "message", "3", "wrap it up"];
+    for steer in [false, true] {
+        if steer {
+            args.push("--steer");
+        }
+        let CommandRunOutcome::Proposed {
+            capability,
+            input,
+            secret_use,
+        } = propose(&args, false)
+        else {
+            panic!("no message proposal")
+        };
+        assert_eq!(capability.as_str(), "gateway-control.agent.message");
+        assert_eq!(input, json!({"job":3,"text":"wrap it up","steer":steer}));
+        assert!(secret_use.is_none());
+    }
+    for job in ["0", "-1", "3/a", "3?"] {
+        assert!(matches!(
+            propose(&["agent", "message", job, "hi"], false),
+            CommandRunOutcome::Rendered { status: 2, .. }
+        ));
+    }
+}
+
+#[test]
+fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
+    let reason = "job 3 has finished; read it with jobs --result 3";
+    for (status, expected) in [
+        (409, reason),
+        (
+            0,
+            "the message may or may not have been sent: timeout; check jobs before sending again",
+        ),
+    ] {
+        let result = provider::with_port(Gateway { status, reason }, || {
+            provider::invoke_native::<Control>(
+                "gateway-control.agent.message",
+                r#"{"job":3,"text":"wrap it up"}"#,
+                NativeStdio {
+                    stdin: None,
+                    stdout: Box::new(io::sink()),
+                },
+            )
+        });
+        assert_eq!(result.status, 1);
+        assert_eq!(result.stderr, format!("{expected}\n"));
+    }
 }

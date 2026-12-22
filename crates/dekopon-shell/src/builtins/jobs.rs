@@ -111,7 +111,15 @@ pub(crate) fn jobs(
             };
             match row.state {
                 JobState::Running { elapsed } => {
-                    format!("[{}] running {}s {text}", row.id, elapsed.as_secs())
+                    let mut line = format!("[{}] running {}s", row.id, elapsed.as_secs());
+                    for child in row.subagents {
+                        line.push_str(&format!(
+                            " [subagent {} {}s left]",
+                            child.model,
+                            child.remaining.as_secs()
+                        ));
+                    }
+                    format!("{line} {text}")
                 }
                 JobState::Finished {
                     outcome,

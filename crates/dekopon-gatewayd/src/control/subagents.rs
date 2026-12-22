@@ -1,19 +1,26 @@
 use std::{sync::Arc, time::Duration};
 
+use crate::{
+    calls::Caller,
+    jobs::{MessageRefusal, Reached},
+    session::{FromParent, When},
+};
 use axum::{
     body::Body,
     extract::State,
     http::{Request, StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse as _, Response},
+    response::{IntoResponse, Response},
 };
+use dekopon_agent::arrival::{Cause, RunsAs};
 use dekopon_broker_protocol::{
     TraceParent,
     gateway_control::{
-        MODELS_OPERATION, Refusal, RequestBody, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
-        SUBAGENTS_PATH, SubagentListing, SubagentModel,
+        MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, Refusal, RequestBody, SPAWN_OPERATION,
+        SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH, Scope, SubagentListing, SubagentModel,
     },
 };
 use dekopon_core::strict_json;
+use dekopon_process::JobId;
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
@@ -60,22 +67,144 @@ struct Spawn {
     input: String,
 }
 
-pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
-    let assertion = match verify(
-        &state,
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    let fields = strict_json::object(bytes).map_err(serde::de::Error::custom)?;
+    serde_json::from_value(serde_json::Value::Object(fields))
+}
+
+async fn signed_body(
+    state: &Control,
+    request: Request<Body>,
+    operation: &str,
+    limit: usize,
+) -> Result<(Scope, axum::body::Bytes), Response> {
+    let assertion = verify(
+        state,
         request.uri(),
         request.headers(),
-        SPAWN_OPERATION,
+        operation,
         RequestBody::Sha256,
     )
     .await
-    {
-        Ok(assertion) => assertion,
-        Err(status) => return status.into_response(),
-    };
+    .map_err(IntoResponse::into_response)?;
     let Some(expected_body) = assertion.body_sha256 else {
-        return refuse(Refused::Assertion(Refusal::DigestMissing)).into_response();
+        return Err(refuse(Refused::Assertion(Refusal::DigestMissing)).into_response());
     };
+    let Ok(now) = clock() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    let remaining = Duration::from_secs(assertion.expires_at).saturating_sub(now);
+    let bytes = match tokio::time::timeout(
+        remaining,
+        axum::body::to_bytes(request.into_body(), limit),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            dekopon_core::warn_event!(event: "gateway_control_body_failed", class: "body", error: &error);
+            return Err(usage("the request body is too large"));
+        }
+        Err(_elapsed) => {
+            return Err(refuse(Refused::Assertion(Refusal::Expired)).into_response());
+        }
+    };
+    match clock() {
+        Ok(now) if now.as_secs() < assertion.expires_at => {}
+        Ok(_) => return Err(refuse(Refused::Assertion(Refusal::Expired)).into_response()),
+        Err(status) => return Err(status.into_response()),
+    }
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected_body {
+        return Err(refuse(Refused::DigestMismatch).into_response());
+    }
+    Ok((assertion.scope, bytes))
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    text: String,
+    #[serde(default)]
+    steer: When,
+}
+
+impl Message {
+    const MAX_JSON_BYTES: usize = 8 * 1024;
+}
+
+pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let job = request
+        .uri()
+        .path()
+        .strip_prefix(MESSAGE_PATH)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|id| !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse::<u64>().ok())
+        .map(JobId::new);
+    let (scope, bytes) = match signed_body(&state, request, MESSAGE_OPERATION, 16 * 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Some(job) = job else {
+        return usage("use a positive job number from jobs");
+    };
+    match state.calls.parent(&scope).map(|call| call.origin.caller) {
+        Some(Caller::Subagent(_)) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                "a subagent has no jobs of its own; put this in your final answer".to_owned(),
+            );
+        }
+        Some(Caller::Turn | Caller::Job(_)) | None => {}
+    }
+    let message = match decode::<Message>(&bytes) {
+        Ok(message) => message,
+        Err(error) => {
+            tracing::debug!(%error, "gateway.message.invalid");
+            return usage(r#"send {"text": string} with an optional boolean "steer""#);
+        }
+    };
+    if serde_json::json!(&message.text).to_string().len() > Message::MAX_JSON_BYTES {
+        return usage("the message is over 8192 bytes as JSON; shorten it");
+    }
+    let arrival = FromParent {
+        who: RunsAs {
+            person: scope.subject.clone(),
+            agent: scope.agent.clone(),
+            cause: Cause::Asked,
+        },
+        text: message.text,
+        when: message.steer,
+    };
+    match state.children.jobs.message(&scope, job, arrival) {
+        Ok(Reached { accepted, full }) => {
+            let report = if full > 0 {
+                format!(
+                    "job {job}: {accepted} of {} running subagents accepted the message; {full} had no room",
+                    accepted + full
+                )
+            } else if accepted == 1 {
+                format!("job {job}: 1 subagent accepted the message")
+            } else {
+                format!("job {job}: {accepted} subagents accepted the message")
+            };
+            text(StatusCode::OK, report)
+        }
+        Err(reason) => {
+            let status = match reason {
+                MessageRefusal::NotYours(..) => StatusCode::NOT_FOUND,
+                MessageRefusal::JobEnded(_)
+                | MessageRefusal::NotStarted(_)
+                | MessageRefusal::SubagentEnded(_) => StatusCode::CONFLICT,
+                MessageRefusal::Full(_) => StatusCode::TOO_MANY_REQUESTS,
+                MessageRefusal::MissingText => StatusCode::BAD_REQUEST,
+            };
+            text(status, reason.to_string())
+        }
+    }
+}
+
+pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
     let model = request
         .uri()
         .path()
@@ -88,41 +217,20 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<TraceParent>().ok());
-    let Ok(now) = clock() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let remaining = Duration::from_secs(assertion.expires_at).saturating_sub(now);
-    let bytes = match tokio::time::timeout(
-        remaining,
-        axum::body::to_bytes(request.into_body(), SUBAGENT_MAX_REQUEST_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_error)) => return usage("the request body is too large"),
-        Err(_elapsed) => return refuse(Refused::Assertion(Refusal::Expired)).into_response(),
-    };
-    match clock() {
-        Ok(now) if now.as_secs() < assertion.expires_at => {}
-        Ok(_) => return refuse(Refused::Assertion(Refusal::Expired)).into_response(),
-        Err(status) => return status.into_response(),
-    }
-    if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected_body {
-        return refuse(Refused::DigestMismatch).into_response();
-    }
+    let (scope, bytes) =
+        match signed_body(&state, request, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES).await {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
     let Some(model) = model else {
         return text(
             StatusCode::NOT_FOUND,
             "unknown model; run `dekopon agent models`".to_owned(),
         );
     };
-    let Some(Spawn { task, input }) = strict_json::object(&bytes)
-        .ok()
-        .and_then(|fields| serde_json::from_value(serde_json::Value::Object(fields)).ok())
-    else {
+    let Ok(Spawn { task, input }) = decode(&bytes) else {
         return usage("the body must be {\"task\": string, \"input\": string}");
     };
-    let scope = assertion.scope;
     let Some(parent) = state.calls.parent(&scope) else {
         return text(
             StatusCode::NOT_FOUND,
@@ -245,13 +353,43 @@ fn text(status: StatusCode, body: String) -> Response {
     (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
+fn plain(description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "description": description,
+        "content": {"text/plain": {"schema": {"type": "string"}}}
+    })
+}
+
+pub(super) fn message_openapi() -> serde_json::Value {
+    serde_json::json!({
+        "post": {
+            "operationId": "messageSubagents",
+            "summary": "Message every running subagent of your job at its next step",
+            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a model reply. Scripts finish first.", Message::MAX_JSON_BYTES),
+            "security": [{"brokerAssertion": []}],
+            "parameters": [{
+                "name": "job", "in": "path", "required": true,
+                "schema": {"type": "integer", "minimum": 1, "maximum": u64::MAX}
+            }],
+            "requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": super::inline_schema::<Message>()}}
+            },
+            "responses": {
+                "200": plain("Count accepted and any partial refusal"),
+                "400": plain("Invalid job number or message"),
+                "401": {"description": "Missing, invalid, or mismatched broker assertion"},
+                "403": plain("Subagents cannot message jobs"),
+                "404": plain("No such job for this person and conversation"),
+                "409": plain("The job or its subagent is not running"),
+                "429": plain("All running subagents have full queues"),
+                "503": {"description": "The verifier clock is unavailable"}
+            }
+        }
+    })
+}
+
 pub(super) fn openapi() -> serde_json::Value {
-    let plain = |description: &str| {
-        serde_json::json!({
-            "description": description,
-            "content": {"text/plain": {"schema": {"type": "string"}}}
-        })
-    };
     serde_json::json!({
         "post": {
             "operationId": "spawnSubagent",

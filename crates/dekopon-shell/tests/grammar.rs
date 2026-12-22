@@ -4698,6 +4698,7 @@ impl JobControl for StubJobs {
                     }
                 };
                 JobSummary {
+                    subagents: Vec::new(),
                     id,
                     state,
                     text: text.clone().into(),

@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
 use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
 use dekopon_core::{InvocationId, PrincipalId};
-use dekopon_process::TreeContext;
+use dekopon_process::{JobId, TreeContext};
 use parking_lot::Mutex;
 
 use crate::{
@@ -27,7 +27,26 @@ impl LiveCalls {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Caller {
+    Turn,
+    Job(JobId),
+    Subagent(Option<JobId>),
+}
+
+impl Caller {
+    pub(crate) const fn job(self) -> Option<JobId> {
+        match self {
+            Self::Turn => None,
+            Self::Job(id) => Some(id),
+            Self::Subagent(job) => job,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Origin {
+    pub(crate) caller: Caller,
     pub(crate) identifiers: IdSequence,
     pub(crate) route: BoundRoute,
     pub(crate) routes: Arc<RoutingTable>,
@@ -147,6 +166,7 @@ pub(crate) struct TurnCalls {
     live: Arc<LiveCalls>,
     routes: Arc<RoutingTable>,
     running: Running,
+    caller: Caller,
 }
 
 impl TurnCalls {
@@ -155,6 +175,7 @@ impl TurnCalls {
             live,
             routes,
             running: Running::Configured,
+            caller: Caller::Turn,
         }
     }
 
@@ -171,7 +192,8 @@ impl TurnCalls {
         sender
     }
 
-    pub(crate) fn freeze_for_job(&mut self) {
+    pub(crate) fn freeze_for_job(&mut self, id: JobId) {
+        self.caller = Caller::Job(id);
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);
@@ -188,6 +210,7 @@ impl TurnCalls {
             calls: Arc::clone(&self.live),
             running: self.running.clone(),
             origin: Arc::new(Origin {
+                caller: self.caller,
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),

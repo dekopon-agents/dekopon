@@ -1,3 +1,4 @@
+mod message;
 mod models;
 mod spawn;
 
@@ -15,6 +16,7 @@ use dekopon_provider_sdk::{
         endpoint::{Base, InvalidBase},
     },
 };
+use message::{Message, MessageInput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spawn::{Spawn, SpawnInput};
@@ -32,7 +34,7 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the agent or delegate a task. `dekopon agent models` lists names in one gateway request
+    /// Inspect the agent, delegate a task or message a running subagent. `dekopon agent models` lists names in one gateway request
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,
@@ -51,8 +53,13 @@ enum AgentOperation {
     /// List models you can spawn and mark the current model with [you]
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
-    #[command(after_help = MODELS_HINT)]
+    #[command(after_help = format!("Start it with & to message it while it runs. Use jobs to find its job number.\n{MODELS_HINT}"))]
     Spawn(SpawnInput),
+    /// Send a message to a running subagent
+    #[command(
+        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\n\nExample: dekopon agent message 3 \"wrap it up\""
+    )]
+    Message(MessageInput),
 }
 
 #[derive(Subcommand)]
@@ -71,15 +78,25 @@ impl Provider for Control {
     const ID: &'static str = "gateway-control";
     const COMMAND_WORDS: &'static [&'static str] = &["dekopon"];
     const DESCRIPTION: &'static str =
-        "Inspect the agent, delegate tasks and manage personal settings";
+        "Inspect the agent, delegate tasks, message subagents and manage personal settings";
     type Args = Command;
-    type Capabilities = (Inspect, ReadSettings, PatchSettings, Spawn, models::Models);
+    type Capabilities = (
+        Inspect,
+        ReadSettings,
+        PatchSettings,
+        Spawn,
+        models::Models,
+        Message,
+    );
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         let proposal = match args.resource {
             Resource::Agent {
                 operation: AgentOperation::Spawn(input),
             } => return Ok(Proposal::to::<Spawn>(input)),
+            Resource::Agent {
+                operation: AgentOperation::Message(input),
+            } => Proposal::to::<Message>(input),
             Resource::Agent {
                 operation: AgentOperation::Models,
             } => Proposal::to::<models::Models>(Input {}),
@@ -211,6 +228,7 @@ fn json_request(
 enum Reply {
     Json,
     Answer,
+    Message,
     Models,
 }
 
@@ -218,13 +236,21 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
     let response = http
         .send(request)
         .map_err(|error| match (&reply, error.code) {
+            (
+                Reply::Message,
+                code @ (HttpErrorCode::Timeout
+                | HttpErrorCode::Protocol
+                | HttpErrorCode::ResponseTooLarge
+                | HttpErrorCode::Internal),
+            ) => ControlError::Uncertain(code),
             (Reply::Answer, HttpErrorCode::Denied) => ControlError::SpawnDenied,
-            _ => ControlError::Request(error.code),
+            (Reply::Message, HttpErrorCode::Denied) => ControlError::MessageDenied,
+            (_, code) => ControlError::Request(code),
         })?;
     if response.status != 200 {
         return Err(match reply {
             Reply::Json => ControlError::Refused(response.status),
-            Reply::Answer | Reply::Models => spawn::refusal(response),
+            Reply::Answer | Reply::Message | Reply::Models => spawn::refusal(response),
         });
     }
     match reply {
@@ -233,7 +259,7 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
                 .map_err(ControlError::Listing)?;
             write!(out, "{listing}")
         }
-        Reply::Json | Reply::Answer => out
+        Reply::Json | Reply::Message | Reply::Answer => out
             .write_all(&response.body)
             .and_then(|()| out.write_all(b"\n")),
     }
@@ -248,10 +274,14 @@ enum ControlError {
     Refused(u16),
     InvalidModel,
     SpawnDenied,
+    MessageDenied,
     Listing(serde_json::Error),
     Input(io::ErrorKind),
     TooLarge,
     Encode(serde_json::Error),
+    EmptyMessage,
+    LongMessage,
+    Uncertain(HttpErrorCode),
     OperationRefused(u16, String),
     Output(io::ErrorKind),
 }
@@ -266,6 +296,9 @@ impl fmt::Display for ControlError {
                 "the broker could not send the gateway control request: {code}"
             ),
             Self::SpawnDenied => f.write_str(MODELS_HINT),
+            Self::MessageDenied => {
+                f.write_str("use jobs to check progress while you wait for the answer")
+            }
             Self::Listing(error) => write!(f, "could not read the gateway model list: {error}"),
             Self::InvalidModel => {
                 f.write_str("model must match [a-z0-9][a-z0-9._-]* and be at most 64 bytes")
@@ -274,7 +307,15 @@ impl fmt::Display for ControlError {
             Self::TooLarge => {
                 f.write_str("the task and input exceed the gateway request size limit")
             }
-            Self::Encode(error) => write!(f, "could not encode the task and input: {error}"),
+            Self::Encode(error) => write!(f, "could not encode the gateway request: {error}"),
+            Self::EmptyMessage => {
+                f.write_str("the message is empty; include text after the job number")
+            }
+            Self::LongMessage => f.write_str("the message is over 8192 bytes as JSON; shorten it"),
+            Self::Uncertain(code) => write!(
+                f,
+                "the message may or may not have been sent: {code}; check jobs before sending again"
+            ),
             Self::OperationRefused(_, reason) => f.write_str(reason),
             Self::Refused(status) => {
                 write!(f, "gateway request failed with HTTP status {status}")
@@ -290,10 +331,14 @@ impl Failure for ControlError {
     fn code(&self) -> Code {
         Code::new(match self {
             Self::Endpoint(_) | Self::Build(_) => "invalid-endpoint",
-            Self::Request(_) | Self::SpawnDenied => "http-failed",
+            Self::Uncertain(_) | Self::Request(_) | Self::SpawnDenied | Self::MessageDenied => {
+                "http-failed"
+            }
             Self::Listing(_) => "invalid-response",
             Self::InvalidModel
             | Self::Input(_)
+            | Self::EmptyMessage
+            | Self::LongMessage
             | Self::TooLarge
             | Self::OperationRefused(400, _) => {
                 return Code::INVALID_INPUT;

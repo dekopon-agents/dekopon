@@ -11,21 +11,22 @@ use crate::{
 };
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MODELS_OPERATION, SPAWN_OPERATION,
-    SUBAGENTS_PATH,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MESSAGE_OPERATION, MESSAGE_PATH,
+    MODELS_OPERATION, SPAWN_OPERATION, SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{ModelUsage, Tokens};
 use dekopon_test_support::{provider_fixture, shutdown_on};
 
 const INSPECT: &str = "gateway-control.agent.inspect";
+const MESSAGE: &str = "gateway-control.agent.message";
 const MODELS: &str = "gateway-control.agent.models";
 const ACTION: &str = "gateway-control.agent.spawn";
 const SECRET: &str = "drn:secret:control/assertion";
 
 struct Models {
     writer: Arc<ModelScript>,
-    reviewer: Arc<ModelScript>,
+    reviewer: Arc<dyn ModelFactory>,
 }
 
 impl ModelFactory for Models {
@@ -36,8 +37,8 @@ impl ModelFactory for Models {
         cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<SharedModel, SessionError> {
         match model.name() {
-            "second-model" => &self.writer,
-            "local-qwen" => &self.reviewer,
+            "second-model" => &self.writer as &dyn ModelFactory,
+            "local-qwen" => self.reviewer.as_ref(),
             name => panic!("unexpected model {name}"),
         }
         .build_bound(model, runtime, cancel)
@@ -62,7 +63,8 @@ fn control_policy() -> String {
             when {{ context.agent == "writer" }};
         @id("spawn") permit(principal, action == Dekopon::Action::"{ACTION}", resource)
             when {{ context.agent == "writer" }};
-        @id("assertion") permit(principal, action == Dekopon::Action::"secret.use", resource);
+        @id("assertion") permit(principal, action == Dekopon::Action::"secret.use", resource)
+            unless {{ context.capability == "{MESSAGE}" }};
         @id("review-model") forbid(principal, action == Dekopon::Action::"{ACTION}", resource)
             when {{ context has request }}
             unless {{ context.request.url.path == "{SUBAGENTS_PATH}/local-qwen" }};
@@ -297,18 +299,11 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     ]);
     let models = Arc::new(Models {
         writer: Arc::clone(&writer),
-        reviewer: Arc::clone(&reviewer),
+        reviewer: Arc::new(Arc::clone(&reviewer)),
     });
     let runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
     let calls = Arc::new(LiveCalls::default());
-    let children = Arc::new(Children::new(
-        Arc::clone(&calls),
-        runner.broker.clone(),
-        Arc::clone(&runner.models),
-        Arc::clone(&runner.metering),
-        Arc::clone(&runner.thread_owner),
-        runner.shell_threads.clone(),
-    ));
+    let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
     let routes = routes().await;
     let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
     let serving = mounted.serve(&generation, &calls, children);
@@ -421,7 +416,7 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
         broker,
         Arc::new(Models {
             writer: Arc::clone(&writer),
-            reviewer: Arc::clone(&reviewer),
+            reviewer: Arc::new(Arc::clone(&reviewer)),
         }),
         1,
     ))
@@ -591,7 +586,10 @@ async fn assert_spawn_ungranted(broker: &ResolvedBroker) {
     let page = &ungranted.command_word_help["dekopon"];
     assert!(
         page.contains("dekopon agent models")
-            && page.contains("not granted in this chat: gateway-control.agent.models"),
+            && page.contains("message a running subagent")
+            && page
+                .split_once("not granted in this chat: ")
+                .is_some_and(|(_, denied)| denied.contains(MESSAGE) && denied.contains(MODELS)),
         "{page}"
     );
     assert!(
@@ -611,6 +609,12 @@ fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 
 fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Value {
     let audience = format!("https://{authority}");
+    let mut binding: Value = serde_yaml::from_str(include_str!(
+        "../../../../examples/providers/gateway-control/message-binding.yaml"
+    ))
+    .unwrap();
+    binding["allowedHosts"] = json!([authority]);
+    assert_eq!(binding["operation"], MESSAGE_OPERATION);
     let secrets = json!({
         "apiVersion": dekopon_brokerd::SECRET_MAP_API_VERSION,
         "mapRevision": "spawn-fixture",
@@ -629,7 +633,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
                 "id": "spawn", "operation": SPAWN_OPERATION, "capabilities": [ACTION], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["POST"],
                 "allowedPaths": [{"match": "segmentPrefix", "path": SUBAGENTS_PATH}],
-            }, {
+            }, binding, {
                 "id": "inspect", "operation": INSPECT_OPERATION, "capabilities": [INSPECT], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["GET"],
                 "allowedPaths": [{"match": "exact", "path": INSPECT_PATH}],
@@ -637,18 +641,169 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         }],
     });
     json!({
-        "providers": [provider_fixture("gateway-control-provider.wasm")],
+        "providers": [provider_fixture("gateway-control-provider.wasm"), provider_fixture("gateway-actions-provider.wasm")],
         "providerSettings": {"gateway-control": {"origin": audience}},
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
         "principals": {"alice": {"subjects": [SUBJECT]}},
         "agents": {"writer": {"credentials": {"gateway-control": [SECRET]}}},
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
-        "capabilities": {"gateway-control": {
+        "capabilities": {"gateway-actions": {
+            "constraints": {"timeoutMs": 2000},
+            "capabilities": {"gateway-actions.start-job": {}, "gateway-actions.list-jobs": {}}
+        }, "gateway-control": {
             "constraints": {"timeoutMs": 30000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
-                "maxRequestBytes": 4096, "maxResponseBytes": 4096, "propagateTrace": true,
+                "maxRequestBytes": 16384, "maxResponseBytes": 4096, "propagateTrace": true,
             }},
-            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}},
+            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}, (MESSAGE): {}},
         }},
     })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
+    for granted in [false, true] {
+        let directory = temporary();
+        let mut policy = control_policy();
+        policy.push_str(
+            r#"
+            @id("jobs") permit(principal, action in [Dekopon::Action::"gateway-actions.start-job",
+                Dekopon::Action::"gateway-actions.list-jobs"], resource);
+        "#,
+        );
+        if granted {
+            policy.push_str(include_str!(
+                "../../../../examples/providers/gateway-control/message.cedar"
+            ));
+            policy.push_str(&format!(r#"
+                @id("job") forbid(principal, action == Dekopon::Action::"{MESSAGE}", resource)
+                    when {{ context has request }} unless {{ context.request.url.path == "{MESSAGE_PATH}/1" }};
+            "#));
+        }
+        let mounted = Mounted::with_policy(directory.path(), &policy).await;
+        let writer = ModelScript::new([
+            script_call("dekopon agent spawn --model local-qwen review &"),
+            answer("Started."),
+            script_call("jobs"),
+            script_call("dekopon agent message 2 'check again'"),
+            script_call("dekopon agent message 1 'wrap it up' --steer"),
+            answer("Checked."),
+            script_call("jobs"),
+            answer("Done."),
+        ]);
+        let reviewer = InterruptibleModel::new(if granted {
+            vec![
+                script_call("dekopon agent message 1 sibling"),
+                answer("wrapped"),
+            ]
+        } else {
+            vec![answer("wrapped")]
+        });
+        let runner = metered_runner(
+            mounted.broker.clone(),
+            Arc::new(Models {
+                writer: Arc::clone(&writer),
+                reviewer: Arc::new(Arc::clone(&reviewer)),
+            }),
+            "writer",
+            1_000_000,
+        );
+        let calls = Arc::new(LiveCalls::default());
+        let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+        let routes = routes().await;
+        let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+        let serving = mounted.serve(&generation, &calls, children);
+        let mut inbound = message("review");
+        inbound.subject = dekopon_core::AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap();
+        inbound.conversation = direct("second");
+        let owner = crate::jobs::JobOwner::of(&inbound);
+        let run = |id: &str| {
+            let mut inbound = inbound.clone();
+            inbound.message_id = crate::transport::MessageId::Native(id.to_owned());
+            let generation = generation.clone();
+            let calls = Arc::clone(&calls);
+            run_session_serving(
+                Arc::clone(&runner),
+                route(&routes, "writer"),
+                inbound,
+                Arc::new(RecordingDriver::default()),
+                (generation.load().serving(Some(&calls)), None, None),
+                move |_, queued| Some((queued.clone(), generation.load().serving(Some(&calls)))),
+            )
+        };
+        run("start").await;
+        assert_eq!(
+            runner.jobs.list(&owner).len(),
+            1,
+            "{}",
+            tool_message(&writer, 1)
+        );
+        reviewer.wait_until_entered().await;
+        run("message").await;
+        let listing = tool_message(&writer, 3);
+        let (_, left) = listing
+            .split_once("[subagent local-qwen ")
+            .unwrap_or_else(|| panic!("{listing}"));
+        assert!(
+            left.split_once("s left]")
+                .unwrap()
+                .0
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        let hint = "use jobs to check progress while you wait for the answer";
+        let result = tool_message(&writer, 5);
+        if granted {
+            assert_eq!(
+                tool_message(&writer, 4),
+                format!(
+                    "{MESSAGE}: denied: a rule here refuses POST /v1/arrivals/message/2\n{hint}\n[exit code: 126]"
+                )
+            );
+            assert_eq!(
+                result,
+                "job 1: 1 subagent accepted the message\n[exit code: 0]"
+            );
+        } else {
+            assert_eq!(
+                result,
+                format!(
+                    "dekopon-shell: dekopon: requires capability {MESSAGE}, which is not granted in this session\n{hint}\n[exit code: 127]"
+                )
+            );
+            reviewer.release();
+        }
+        runner.thread_owner.drain().await;
+        assert_eq!(
+            reviewer.interrupted.load(Ordering::SeqCst),
+            usize::from(granted)
+        );
+        assert_eq!(reviewer.requests(), if granted { 3 } else { 1 });
+        if granted {
+            assert!(
+                reviewer
+                    .prompt(1)
+                    .iter()
+                    .any(|(_, text)| text.contains("[message from your parent agent]\nwrap it up"))
+            );
+        }
+        run("finished").await;
+        let listing = tool_message(&writer, 7);
+        assert!(
+            listing.contains("[1] succeeded") && !listing.contains("[subagent"),
+            "{listing}"
+        );
+        let mut requests = vec![("POST", "/v1/subagents/local-qwen")];
+        if granted {
+            assert!(reviewer.prompt(2).iter().any(|(role, text)| {
+                role == "tool"
+                    && text.contains(
+                        "a subagent has no jobs of its own; put this in your final answer",
+                    )
+            }));
+            requests.extend([("POST", "/v1/arrivals/message/1"); 2]);
+        }
+        serving.finish(&requests).await;
+    }
 }
