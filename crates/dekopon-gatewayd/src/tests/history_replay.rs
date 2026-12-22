@@ -35,12 +35,12 @@ async fn missing_replayed_suggestion_receipts_do_not_imply_the_calls_did_not_run
         models.prompt(3),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\nsend two suggestions"
             ),
             ("assistant", "I sent two suggestions."),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\ndid you send them?"
@@ -91,9 +91,9 @@ async fn a_persistent_route_replays_the_previous_exchange_into_the_next_prompt()
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", "[gateway: unmapped participant]\nwhat broke?"),
             ("assistant", "Two things broke."),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\nand the second one?"
@@ -246,8 +246,7 @@ async fn a_narrowed_grant_drops_the_history_it_was_built_under() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_carries_the_inventory()
- {
+async fn resident_history_keeps_the_arrival_marker_without_listing_the_file_again() {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -275,7 +274,7 @@ async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_
     );
     let second = models.prompt(1);
     assert_eq!(
-        second[2],
+        second[1],
         (
             "user".to_owned(),
             "[gateway: unmapped participant]\nwhat is this?\n[gateway: attached chat-asset:1 — shot.png]".to_owned()
@@ -283,17 +282,10 @@ async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_
         "the recorded turn keeps the arrival and drops the inventory note"
     );
     assert_eq!(
-        second[3],
+        second[2],
         ("assistant".to_owned(), "A screenshot.".to_owned())
     );
-    assert!(second[4].1.starts_with(
-        "[gateway: unmapped participant]\nand now?\n\n[gateway: files in this conversation"
-    ));
-    assert!(second[4].1.contains("shot.png"), "{second:?}");
-    assert!(
-        !second[4].1.contains("attached to this message"),
-        "{second:?}"
-    );
+    assert_eq!(second[4].1, "[gateway: unmapped participant]\nand now?");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -380,8 +372,8 @@ async fn a_failed_session_records_the_question_it_could_not_answer() {
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", "[gateway: unmapped participant]\nwhat broke?"),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\n[gateway: the previous turn stopped before answering: the model call failed (protocol). Capability calls already made were not undone.]\ntry again"

@@ -103,20 +103,13 @@ impl UndeliveredAnswer {
         }
     }
 
-    pub(crate) fn notice(&self) -> String {
-        let answer = if self.rest {
-            "The rest of your previous answer"
-        } else {
-            "Your previous answer"
-        };
-        let said = &self.said;
+    pub(crate) fn notice(&self) -> dekopon_agent::arrival::PreviousTurn {
+        use dekopon_agent::arrival::PreviousTurn;
+        let rest = self.rest;
+        let said = self.said.clone();
         match self.fate {
-            PostFate::Refused => format!(
-                "[gateway: {answer} was not delivered ({said}). The person has not seen it.]"
-            ),
-            PostFate::Unconfirmed => format!(
-                "[gateway: {answer} may not have been delivered ({said}). The person may have seen it.]"
-            ),
+            PostFate::Refused => PreviousTurn::Refused { rest, said },
+            PostFate::Unconfirmed => PreviousTurn::Unconfirmed { rest, said },
         }
     }
 }
@@ -196,7 +189,7 @@ impl StopCause {
 }
 
 impl StopCause {
-    pub(crate) fn notice(self) -> String {
+    pub(crate) fn notice(self) -> dekopon_agent::arrival::PreviousTurn {
         let reason = match self {
             Self::Cancelled(CancelSource::User { .. }) => "the person stopped it".to_owned(),
             Self::Cancelled(CancelSource::Operator) => "the gateway stopped it".to_owned(),
@@ -208,8 +201,6 @@ impl StopCause {
             Self::MaxSteps => "it reached its step limit".to_owned(),
             Self::SessionTask => "the gateway lost its task".to_owned(),
         };
-        format!(
-            "[gateway: the previous turn stopped before answering: {reason}. Capability calls already made were not undone.]"
-        )
+        dekopon_agent::arrival::PreviousTurn::Stopped { reason }
     }
 }

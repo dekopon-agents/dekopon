@@ -77,7 +77,7 @@ use crate::{
 mod arrivals;
 pub(crate) use arrivals::JobOrigin;
 use arrivals::{Plan, TurnParticipation, Voice};
-use dekopon_agent::arrival::{Arrival, Cause, Lands, RunsAs};
+use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
 pub(crate) use failover::Failover;
 mod learned;
@@ -1819,27 +1819,13 @@ impl CancelOutcome {
     }
 }
 
-pub(crate) enum PendingNotice {
-    Stopped(StopCause),
-    Undelivered(crate::progress::UndeliveredAnswer),
-}
-
-impl PendingNotice {
-    fn text(&self) -> String {
-        match self {
-            Self::Stopped(cause) => cause.notice(),
-            Self::Undelivered(answer) => answer.notice(),
-        }
-    }
-}
-
 pub(crate) struct SessionRunner {
     pub broker: ResolvedBroker,
     pub models: Arc<ModelCache>,
     pub gate: SessionGate,
     pub reply_on_busy: bool,
     pub conversations: ConversationStore,
-    pub pending_notices: Mutex<HashMap<ConversationKey, PendingNotice>>,
+    pub pending_notices: Mutex<HashMap<ConversationKey, PreviousTurn>>,
     pub sealed_conversations: Mutex<HashMap<ConversationKey, SealedConversation>>,
     pub journal: Option<Arc<Journal>>,
     pub summaries: Option<crate::memory::engine::Sender>,
@@ -2496,7 +2482,8 @@ struct SessionSteers {
     access: AssetAccess,
     native_inputs: asset::NativeInputs,
     text_reader: asset::TextReader,
-    delivery_notice: Option<&'static str>,
+    listing: asset::Listing,
+    delivery_notice: Option<String>,
     stop_notice: Option<String>,
     participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
@@ -2629,11 +2616,12 @@ impl SessionSteers {
         ));
         let registered = self
             .store
-            .assets_for_access(&self.access, steer.assets, Instant::now());
+            .assets_for_access(&self.access, steer.assets, Instant::now())
+            .for_prompt(self.listing);
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
             participant,
-            delivery: self.delivery_notice,
+            delivery: self.delivery_notice.as_deref(),
             stop: self.stop_notice.as_deref(),
         }
         .inventory(
@@ -2685,12 +2673,7 @@ fn task_time_reference(
 ) -> Result<String, time::error::Error> {
     let timestamp = time::OffsetDateTime::from_unix_timestamp(now.0.div_euclid(1_000))?
         .format(&time::format_description::well_known::Rfc3339)?;
-    Ok(format!(
-        "[gateway: Dekopon runtime time reference, sampled for this task: {timestamp} (UTC). \
-         This is a fixed sample, not a continuously advancing clock. UTC does not establish \
-         your timezone. For time-sensitive work much later, obtain a newer reading through \
-         an already-authorized clock if available; otherwise state the sample's age limitation.]"
-    ))
+    Ok(timestamp)
 }
 
 fn thread_pause_note(
@@ -2703,11 +2686,7 @@ fn thread_pause_note(
         return None;
     }
     let hours = elapsed.saturating_add(HOUR_MS / 2) / HOUR_MS;
-    let unit = if hours == 1 { "hour" } else { "hours" };
-    Some(format!(
-        "[gateway: This thread resumed after about {hours} {unit}. \
-         Recheck any live state you're relying on before acting.]"
-    ))
+    companion(Opening::Resumed { hours })
 }
 
 async fn session(
@@ -2744,8 +2723,13 @@ async fn session(
 
 fn leads_history(fact: &MemoryFact) -> bool {
     match fact {
-        MemoryFact::Fidelity { .. } => true,
-        MemoryFact::WindowOmission { .. }
+        MemoryFact::Fidelity {
+            source: ReplaySource::RoomJournal,
+        } => true,
+        MemoryFact::Fidelity {
+            source: ReplaySource::Journal | ReplaySource::Conversation,
+        }
+        | MemoryFact::WindowOmission { .. }
         | MemoryFact::Omitted { .. }
         | MemoryFact::Replaced { .. }
         | MemoryFact::GrantBoundary
@@ -3377,12 +3361,17 @@ async fn session_turn(
     let access = asset_access.clone();
     let arriving = message.assets.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+    let listing = if shared_room {
+        asset::Listing::Conversation
+    } else {
+        asset::Listing::Arrivals
+    };
     let registered = match offload(move || {
         trace.in_scope(|| store.assets_for_access(&access, arriving, Instant::now()))
     })
     .await
     {
-        Ok(registered) => registered,
+        Ok(registered) => registered.for_prompt(listing),
         Err(error) => {
             dekopon_core::error_event!(
                 event: "gateway_session_failed",
@@ -3416,7 +3405,11 @@ async fn session_turn(
         .pending_notices
         .lock()
         .remove(&key)
-        .map(|notice| notice.text());
+        .or_else(|| {
+            let snapshot = recalled_journal.as_ref().filter(|_| !shared_room)?;
+            snapshot.records.last()?.header.next_notice.clone()
+        })
+        .and_then(|notice| companion(Opening::Previous(notice)));
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
     let job = if let MessageId::Job {
         receipt: Some(job), ..
@@ -3435,7 +3428,7 @@ async fn session_turn(
     let text = PromptFrame {
         inventory: Some(&inventory),
         participant: participant.as_ref(),
-        delivery: delivery_notice,
+        delivery: delivery_notice.as_deref(),
         stop: stop_notice.as_deref(),
     }
     .inventory(
@@ -3455,7 +3448,11 @@ async fn session_turn(
     if let Some(job) = job {
         crate::jobs::fit_notice(&mut text, &job.result.output);
     }
-    let text = format!("{text}{facts}\n\n{time_reference}");
+    text.push_str(facts);
+    if let Some(time) = companion(Opening::Time(time_reference)) {
+        text.push_str("\n\n");
+        text.push_str(&time);
+    }
     let mut pause = recalled_journal
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
@@ -3466,8 +3463,11 @@ async fn session_turn(
             None => notice,
         });
     }
-    let as_sent = (registered.inventory.is_empty()
-        || message.conversation.kind == ConversationKind::DirectMessage)
+    if !shared_room && let Some(note) = pause.take() {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    let as_sent = (!shared_room || registered.inventory.is_empty())
         && window.is_some()
         && runner.journal.is_some()
         && room_message
@@ -3512,6 +3512,7 @@ async fn session_turn(
         access: asset_access,
         native_inputs,
         text_reader,
+        listing,
         delivery_notice,
         stop_notice,
         participant: participant.clone(),
@@ -4148,7 +4149,8 @@ async fn session_turn(
             let (head_facts, turn_facts): (Vec<_>, Vec<_>) =
                 memory_facts.into_iter().partition(leads_history);
             let memory_notice = MemoryNotice::new(&head_facts, None);
-            let turn_notice = MemoryNotice::new(&turn_facts, None);
+            let turn_notice = MemoryNotice::new(&turn_facts, None)
+                .filter(|notice| shared_room || !notice.repeats(&prior));
             let notices = [turn_notice.as_ref(), memory_notice.as_ref()];
             let mut kinds = Vec::new();
             for (kind, leads) in order {
@@ -4191,7 +4193,7 @@ async fn session_turn(
                 .with_live_note(pause.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
-                .with_turn_notice(turn_notice.as_ref())
+                .with_turn_notice(turn_notice)
                 .with_system(Some(&instructions))
                 .with_skills(&skills)
                 .with_agent(&agent)
@@ -4259,13 +4261,7 @@ async fn session_turn(
                 inputs = inputs.with_capture_cap(cap);
             }
             if let Some(recorded) = recorded.as_deref() {
-                let gap = turn_notice.as_ref().filter(|_| {
-                    memory_journal.is_some()
-                        && !shared_room
-                        && reply_to.is_some()
-                        && prior.is_empty()
-                });
-                inputs = inputs.with_recorded_prompt(recorded, gap);
+                inputs = inputs.with_recorded_prompt(recorded);
             }
             // Withholding the view hides the dump, not the system prompt it shows.
             if inspect_agent_config {
@@ -4507,6 +4503,11 @@ async fn session_turn(
                     access: journal_access,
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
+                    next_notice: if shared_room {
+                        None
+                    } else {
+                        runner.pending_notices.lock().get(&key).cloned()
+                    },
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
                         .chain([registered.arrived])
@@ -4767,7 +4768,7 @@ async fn session_turn(
         runner
             .pending_notices
             .lock()
-            .insert(key.clone(), PendingNotice::Undelivered(answer.clone()));
+            .insert(key.clone(), answer.notice());
     }
     let delivered = delivery.accepted();
     if delivered {
@@ -5093,7 +5094,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     runner
         .pending_notices
         .lock()
-        .insert(key.clone(), PendingNotice::Stopped(cause));
+        .insert(key.clone(), cause.notice());
     Terminal::Stopped(cause)
 }
 
@@ -6157,7 +6158,7 @@ mod inventory_prompt_tests {
             github_login: None,
         };
         let delivery = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
-        let stop = StopCause::MaxSteps.notice();
+        let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();
         let text = if empty {
             String::new()
         } else {

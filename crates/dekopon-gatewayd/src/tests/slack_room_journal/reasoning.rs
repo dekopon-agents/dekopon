@@ -345,13 +345,16 @@ async fn drive(case: Case) -> Vec<Vec<usize>> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn temporary_notes_keep_only_blocks_with_unchanged_prefixes() {
-    let paused = drive(Case::Pause).await;
-    assert_eq!(paused[6], [0, 1, 2, 3]);
-    assert_eq!(paused[8], [0, 1, 2, 3, 6, 7]);
-    let files = drive(Case::ChannelFile).await;
-    assert_eq!(files[6], [0, 1, 2, 3]);
-    assert_eq!(files[8], [0, 1, 2, 3]);
+async fn a_pause_and_channel_file_preserve_every_thinking_block_through_the_next_tool_step() {
+    for case in [Case::Pause, Case::ChannelFile] {
+        for (index, blocks) in drive(case).await.into_iter().enumerate() {
+            assert_eq!(
+                blocks,
+                (0..index).collect::<Vec<_>>(),
+                "{case:?} step {index}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

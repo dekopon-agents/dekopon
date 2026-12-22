@@ -90,12 +90,34 @@ pub struct MemoryNotice {
 }
 
 impl MemoryNotice {
+    pub fn repeats(&self, history: &[dekopon_model::model::ModelMessage]) -> bool {
+        history
+            .iter()
+            .rev()
+            .find_map(|message| {
+                if let dekopon_model::model::ModelMessage::System { content } = message
+                    && content.starts_with(Self::HEADER)
+                {
+                    // The reply instruction may follow the last newline of a memory notice.
+                    return Some(
+                        content
+                            .rsplit_once('\n')
+                            .is_some_and(|(notice, _)| notice == self.text.trim_end_matches('\n')),
+                    );
+                }
+                None
+            })
+            .unwrap_or(false)
+    }
+
+    const HEADER: &str = "[gateway: memory]\n";
+
     pub fn new(facts: &[MemoryFact], first_shown: Option<u64>) -> Option<Self> {
         if facts.is_empty() {
             return None;
         }
         let mut notice = Self {
-            text: "[gateway: memory]\n".into(),
+            text: Self::HEADER.into(),
             kinds: Vec::new(),
             first_shown,
             omitted: 0,

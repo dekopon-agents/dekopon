@@ -1155,7 +1155,23 @@ pub(crate) struct Registered {
     pub arrived: Vec<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Listing {
+    Arrivals,
+    Conversation,
+}
+
 impl Registered {
+    pub(crate) fn for_prompt(mut self, listing: Listing) -> Self {
+        match listing {
+            Listing::Arrivals => self
+                .inventory
+                .retain(|asset| self.arrived.contains(&asset.id)),
+            Listing::Conversation => {}
+        }
+        self
+    }
+
     fn empty() -> Self {
         Self {
             inventory: Vec::new(),
@@ -2691,12 +2707,16 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
     }
 }
 impl AssetStore {
-    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<&'static str> {
-        access.with_active(|key| {
-            let mut entries = self.entries.lock();
-            let entry = entries.get_mut(key)?;
-            std::mem::take(&mut entry.delivery_failed).then_some("[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]")
-        }).flatten()
+    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<String> {
+        access
+            .with_active(|key| {
+                let mut entries = self.entries.lock();
+                let entry = entries.get_mut(key)?;
+                std::mem::take(&mut entry.delivery_failed)
+                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed)
+            })
+            .flatten()
+            .and_then(dekopon_agent::arrival::companion)
     }
 }
 

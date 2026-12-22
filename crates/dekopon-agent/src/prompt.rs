@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     fmt,
     ops::ControlFlow,
@@ -24,6 +23,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
+    arrival::{Opening, companion},
     improvement::{self, ImprovementSuggestion},
     meta::AgentConfigView,
     milliseconds,
@@ -460,7 +460,7 @@ pub struct SessionInputs<'a> {
     prompt: &'a str,
     earlier: &'a [String],
     live_note: Option<&'a str>,
-    recorded: Option<(&'a str, Option<&'a MemoryNotice>)>,
+    recorded: Option<&'a str>,
     system: Option<&'a str>,
     limits: PromptLimits,
     options: Option<&'a CompletionOptions>,
@@ -484,7 +484,7 @@ pub struct SessionInputs<'a> {
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
-    turn_notice: Option<&'a MemoryNotice>,
+    turn_notice: Option<MemoryNotice>,
     native_asset_bytes: usize,
 }
 
@@ -537,7 +537,7 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_turn_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
+    pub fn with_turn_notice(mut self, notice: Option<MemoryNotice>) -> Self {
         self.turn_notice = notice;
         self
     }
@@ -564,12 +564,8 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_recorded_prompt(
-        mut self,
-        recorded: &'a str,
-        notice: Option<&'a MemoryNotice>,
-    ) -> Self {
-        self.recorded = Some((recorded, notice));
+    pub const fn with_recorded_prompt(mut self, recorded: &'a str) -> Self {
+        self.recorded = Some(recorded);
         self
     }
 
@@ -810,29 +806,37 @@ where
             "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
         ),
     };
-    let trailing = match (turn_notice, instruction) {
-        (Some(notice), Some(instruction)) => {
-            Some(Cow::Owned(format!("{}{instruction}", notice.text())))
-        }
-        (Some(notice), None) => Some(Cow::Borrowed(notice.text())),
-        (None, instruction) => instruction.map(Cow::Borrowed),
-    };
-    let trailing = if messages.is_empty() && memory_notice.is_none() {
-        messages.extend(trailing.map(ModelMessage::system));
-        None
-    } else {
-        trailing
-    };
+    let mut trailing = turn_notice.and_then(|notice| companion(Opening::Memory(notice)));
+    if let Some(reply) = instruction.and_then(|text| companion(Opening::Reply(text))) {
+        trailing.get_or_insert_default().push_str(&reply);
+    }
     let stable_system = messages.len();
     if let Some(notice) = memory_notice {
         messages.push(ModelMessage::system(notice.text()));
     }
+    let history_start = messages.len();
     messages.extend_from_slice(prior);
     let options = options
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
     messages.extend(trailing.as_deref().map(ModelMessage::system));
+    let key = model.model_key();
+    if memory_notice.is_none()
+        && [
+            dekopon_model::model::Backend::Bedrock,
+            dekopon_model::model::Backend::Codex,
+            dekopon_model::model::Backend::Anthropic,
+        ]
+        .into_iter()
+        .any(|backend| key.is_for(backend, key.upstream()))
+    {
+        for message in &mut messages[history_start..] {
+            if let ModelMessage::System { content } = message {
+                *message = ModelMessage::user(std::mem::take(content));
+            }
+        }
+    }
     messages.extend(earlier.iter().cloned().map(ModelMessage::user));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
@@ -840,14 +844,14 @@ where
     });
 
     let (user, instruction) = match recorded {
-        Some((recorded, notice)) => (recorded, notice.map(MemoryNotice::text)),
+        Some(recorded) => (recorded, None),
         None => (prompt, trailing.as_deref()),
     };
     let mut opening = earlier.iter().map(String::as_str).chain([user]);
     let mut record = RecordBuilder::new(
         instruction,
         opening.next().unwrap_or(user),
-        model.model_key(),
+        key,
         capture_cap,
     );
     for text in opening {
@@ -2980,18 +2984,18 @@ mod tests {
             None,
         )
         .expect("notice");
+        let expected = format!("{}{}", notice.text(), super::OPTIONAL_REPLY_INSTRUCTION);
         let (result, captured) = run_prompt_session(
             &model,
             &RecordingRuntime::new(0),
             SessionInputs::new("msg", limits(1, 1))
                 .with_system(Some("rules"))
-                .with_turn_notice(Some(&notice))
+                .with_turn_notice(Some(notice))
                 .with_optional_reply(),
             &[],
         );
         result.expect("answered");
 
-        let expected = format!("{}{}", notice.text(), super::OPTIONAL_REPLY_INSTRUCTION);
         let request = model.first_request();
         assert_eq!(request[1].role(), "system");
         assert_eq!(request[1].content(), Some(expected.as_str()));
@@ -3368,7 +3372,7 @@ mod tests {
             &model,
             &RecordingRuntime::new(0),
             SessionInputs::new("msg1\n\n[note 1]", limits(1, 4))
-                .with_recorded_prompt("msg1", None)
+                .with_recorded_prompt("msg1")
                 .with_steering(&steer),
             &[],
         );
@@ -6332,9 +6336,8 @@ mod tests {
         .0
         .expect("answered");
         assert_eq!(
-            model.first_roles()[0],
-            ("system", OPTIONAL_REPLY_INSTRUCTION.to_owned()),
-            "with nothing else leading, the instruction stays first"
+            model.first_roles()[prior.len()],
+            ("system", OPTIONAL_REPLY_INSTRUCTION.to_owned())
         );
     }
 

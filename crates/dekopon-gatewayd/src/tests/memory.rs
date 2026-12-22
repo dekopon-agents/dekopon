@@ -602,14 +602,10 @@ async fn no_reply_waits_on_a_summary() {
     .await;
     let prompt = models.prompt(0);
     assert_eq!(
-        prompt[1],
-        ("system".to_owned(), JOURNAL_FIDELITY_NOTICE.to_owned())
-    );
-    assert_eq!(
         prompt[prompt.len() - 2],
         (
             "system".to_owned(),
-            "[gateway: memory]\nOmitted window-fit: 1.\n".to_owned()
+            format!("{JOURNAL_FIDELITY_NOTICE}Omitted window-fit: 1.\n")
         )
     );
     assert_eq!(record_slots(&journal, &stem).len(), 1);
@@ -1194,7 +1190,14 @@ async fn a_failed_turn_keeps_its_record() {
     let (_header, body) = &records[0];
     assert_eq!(
         body_kinds(body),
-        ["user", "step", "exchange", "step", "exchange"]
+        [
+            "instruction",
+            "user",
+            "step",
+            "exchange",
+            "step",
+            "exchange"
+        ]
     );
     let bytes = fs::read_to_string(&path).unwrap();
     assert!(bytes.contains("first-exchange") && bytes.contains("second-exchange"));
@@ -2279,7 +2282,7 @@ async fn stored_memory_keeps_exchanges_and_arrivals_beside_their_messages() {
     let arrived = head["arrived"].as_array().unwrap();
     assert_eq!(arrived.len(), 2);
     assert!(
-        body[0]["user"]["text"]
+        body[1]["user"]["text"]
             .as_str()
             .unwrap()
             .contains("earlier-sentinel")

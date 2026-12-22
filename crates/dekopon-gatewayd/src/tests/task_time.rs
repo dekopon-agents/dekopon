@@ -8,13 +8,13 @@ const BEFORE_MIDNIGHT: i64 = 1_793_491_199_987;
 const AFTER_MIDNIGHT: i64 = 1_793_491_200_123;
 const OCTOBER: &str = "2026-10-31T23:59:59Z";
 const NOVEMBER: &str = "2026-11-01T00:00:00Z";
-const REFERENCE: &str = "[gateway: Dekopon runtime time reference, sampled for this task: ";
+const REFERENCE: &str = "[gateway: time ";
 
 pub(super) fn payload_message(message: &ModelMessage) -> (String, String) {
     let (role, text) = message_text(message);
     let payload = if role == "user" {
         text.rsplit_once(&format!("\n\n{REFERENCE}"))
-            .filter(|(_, sample)| sample.ends_with("otherwise state the sample's age limitation.]"))
+            .filter(|(_, sample)| sample.ends_with(']'))
             .map_or(text.as_str(), |(payload, _)| payload)
     } else {
         &text
@@ -40,21 +40,18 @@ fn reference(text: &str) -> &str {
 
 pub(super) fn assert_pause(prompt: &[ModelMessage], duration: Option<&str>) {
     const PAUSE: &str = "[gateway: This thread resumed after about ";
-    let (current, history) = prompt.split_last().unwrap();
-    for message in history {
-        assert!(!message_text(message).1.contains(PAUSE));
-    }
+    let current = prompt.last().unwrap();
     let text = current.content().unwrap();
     assert_eq!(text.matches(PAUSE).count(), usize::from(duration.is_some()));
     if let Some(duration) = duration {
         assert!(reference(text).ends_with(&format!(
-            "age limitation.]\n\n{PAUSE}{duration}. Recheck any live state you're relying on before acting.]"
+            "]\n\n{PAUSE}{duration}. Recheck any live state you're relying on before acting.]"
         )));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_pause_counts_from_the_last_activity_and_is_never_replayed() {
+async fn a_thread_pause_counts_from_the_last_activity_and_replays_as_sent() {
     let directory = temporary();
     let journal = temporary();
     let grants = ["cli-probe.upper"];
@@ -105,18 +102,14 @@ async fn a_thread_pause_counts_from_the_last_activity_and_is_never_replayed() {
     }
     let prompts = models.prompts.lock();
     let resumed = prompts[2].last().unwrap().content().unwrap();
-    let recorded = resumed
-        .split_once("\n\n[gateway: This thread resumed")
-        .unwrap()
-        .0;
     assert!(
         prompts[3]
             .iter()
-            .any(|message| message_text(message).1 == recorded)
+            .any(|message| message_text(message).1 == resumed)
     );
     let rows = journal_records(&path);
     assert_eq!(rows.len(), 5);
-    assert!(!rows[3].1.to_string().contains("This thread resumed"));
+    assert!(rows[3].1.to_string().contains("This thread resumed"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -157,14 +150,11 @@ async fn a_running_task_keeps_its_sample_and_the_next_task_refreshes_across_utc_
     assert_eq!(prompts.len(), 3);
     let first = prompts[0].last().unwrap().content().unwrap();
     let sample = reference(first);
-    assert_eq!(sample.split_once(" (UTC).").unwrap().0, OCTOBER);
-    assert!(sample.ends_with("otherwise state the sample's age limitation.]"));
-    assert!(sample.contains("fixed sample, not a continuously advancing clock"));
-    assert!(sample.contains("UTC does not establish your timezone"));
+    assert_eq!(sample, format!("{OCTOBER}]"));
     assert_eq!(&prompts[1][..prompts[0].len()], &prompts[0]);
     assert_eq!(
         reference(prompts[2].last().unwrap().content().unwrap())
-            .split_once(" (UTC).")
+            .split_once(']')
             .unwrap()
             .0,
         "2026-11-01T01:00:00Z"
@@ -172,7 +162,7 @@ async fn a_running_task_keeps_its_sample_and_the_next_task_refreshes_across_utc_
     assert_pause(&prompts[2], None);
     assert_eq!(prompts[0][0], prompts[2][0]);
     assert_eq!(
-        prompts[2][2].content(),
+        prompts[2][1].content(),
         Some("[gateway: unmapped participant]\nfirst")
     );
     assert_eq!(driver.replies(), ["done", "next"]);
@@ -368,7 +358,7 @@ async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
                     let text = input.last().unwrap()["content"][0]["text"]
                         .as_str()
                         .unwrap();
-                    assert_eq!(reference(text).split_once(" (UTC).").unwrap().0, expected);
+                    assert_eq!(reference(text).split_once(']').unwrap().0, expected);
                     if index == 1 {
                         assert_eq!(
                             input[0]["content"][0]["text"],
@@ -392,9 +382,9 @@ async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
                     let text = content
                         .as_str()
                         .unwrap_or_else(|| content[0]["text"].as_str().unwrap());
-                    assert_eq!(reference(text).split_once(" (UTC).").unwrap().0, expected);
+                    assert_eq!(reference(text).split_once(']').unwrap().0, expected);
                     if index == 1 {
-                        let prior = &messages[2]["content"];
+                        let prior = &messages[1]["content"];
                         assert_eq!(
                             prior
                                 .as_str()
@@ -408,11 +398,11 @@ async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
                             "ephemeral"
                         );
                         if index == 1 {
-                            assert_eq!(messages[1]["role"], "system");
+                            assert_eq!(messages[3]["role"], "system");
                             assert!(
-                                text_of(&messages[1]["content"]).starts_with("[gateway: memory]")
+                                text_of(&messages[3]["content"]).starts_with("[gateway: memory]")
                             );
-                            assert!(messages[1]["content"][0]["cache_control"].is_null());
+                            assert!(messages[3]["content"][0]["cache_control"].is_null());
                         }
                         assert_eq!(
                             messages.last().unwrap()["content"][0]["cache_control"]["type"],
@@ -420,7 +410,7 @@ async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
                         );
                         if index == 1 {
                             assert_eq!(
-                                messages[2]["content"][0]["cache_control"]["type"],
+                                messages[1]["content"][0]["cache_control"]["type"],
                                 "ephemeral"
                             );
                         }

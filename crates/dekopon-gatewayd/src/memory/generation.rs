@@ -24,6 +24,7 @@ pub(crate) struct PostReply {
     pub access: AssetAccess,
     pub publication: Option<crate::asset::Publication>,
     pub captured: CapturedTurn,
+    pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
     pub arrivals: Vec<Vec<u64>>,
     pub attachments: crate::config::memory::AttachmentSummaries,
     pub room_message: Option<RoomMessage>,
@@ -163,6 +164,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 access,
                 publication,
                 captured,
+                next_notice,
                 arrivals,
                 attachments,
                 room_message,
@@ -184,9 +186,10 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();
-            let appended = journal.append_with_jobs(
+            let appended = journal.append_turn(
                 &stem,
                 spools.take_jobs(),
+                next_notice,
                 &journal::Entry {
                     at: SystemTime::now(),
                     grant: &grant,

@@ -61,7 +61,8 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
     ));
     let registered = steers
         .store
-        .assets_for_access(&steers.access, late.assets, Instant::now());
+        .assets_for_access(&steers.access, late.assets, Instant::now())
+        .for_prompt(steers.listing);
     let prompt = PromptFrame {
         inventory: Some(&steers.inventory),
         participant: None,

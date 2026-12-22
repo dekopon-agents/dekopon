@@ -113,12 +113,6 @@ impl Fixture {
         .await;
     }
 
-    fn head(&self, request: usize) -> String {
-        let prompt = self.models.prompt(request);
-        assert_eq!(prompt[1].0, "system");
-        prompt[1].1.clone()
-    }
-
     fn turn_notice(&self, request: usize) -> String {
         let prompt = self.models.prompt(request);
         let [.., (role, notice), (user, _)] = prompt.as_slice() else {
@@ -140,8 +134,8 @@ async fn a_window_that_omits_older_records_tells_the_model_the_first_record_show
         fixture.append(&["cli-probe.upper"], "old question");
     }
     fixture.run().await;
-    assert_eq!(fixture.head(0), JOURNAL_FIDELITY_NOTICE);
     let notice = fixture.turn_notice(0);
+    assert!(notice.contains("Replayed turns keep"));
     assert!(notice.contains("Turns before record 2 are not shown: maxTurns=12, maxBytes=65536"));
     assert!(notice.contains("read_memory_record"));
     assert!(notice.contains("Omitted window-fit: 13 records"));
@@ -154,10 +148,7 @@ async fn a_window_that_omits_older_records_tells_the_model_the_first_record_show
     );
     assert_eq!(events[0]["memory.record.first_shown"], json!(2_u64));
     assert_eq!(events[0]["memory.records.omitted"], json!(13_u64));
-    assert_eq!(
-        events[0]["memory.notice.bytes"],
-        json!((JOURNAL_FIDELITY_NOTICE.len() + notice.len()) as u64)
-    );
+    assert_eq!(events[0]["memory.notice.bytes"], json!(notice.len() as u64));
 }
 
 #[tokio::test]
@@ -222,7 +213,7 @@ async fn a_revived_thread_records_the_granted_reader_on_both_turns() {
         assert!(first.contains("none are in your memory"));
         assert!(second.contains("Some earlier messages"));
         assert!(!second.contains("none are in your memory"));
-        assert_eq!(fixture.head(1), JOURNAL_FIDELITY_NOTICE);
+        assert_eq!(fixture.models.prompt(1)[1].1, first);
         assert!(
             fixture
                 .models
@@ -347,7 +338,7 @@ async fn a_whole_window_carries_no_omission_fact() {
     let fixture = Fixture::new(&["cli-probe.upper"]).await;
     fixture.append(&["cli-probe.upper"], "whole conversation");
     fixture.run().await;
-    let head = fixture.head(0);
+    let head = fixture.turn_notice(0);
     assert_eq!(head, JOURNAL_FIDELITY_NOTICE);
     assert!(head.len() <= 1024);
     assert_eq!(
@@ -384,7 +375,7 @@ async fn a_thread_starter_with_no_history_gets_only_the_replay_note() {
     fixture.inbound.message_id = MessageId::Native("thread-start".into());
     fixture.inbound.conversation.thread = Some("thread-start".into());
     fixture.run().await;
-    assert_eq!(fixture.head(0), JOURNAL_FIDELITY_NOTICE);
+    assert_eq!(fixture.turn_notice(0), JOURNAL_FIDELITY_NOTICE);
     assert_eq!(
         fixture
             .models
@@ -430,7 +421,7 @@ async fn a_bash_turn_followed_by_resident_replay_reports_that_bash_is_not_kept()
             .any(|(role, text)| role == "tool" && text.contains("resident-bash-sentinel"))
     );
     fixture.run().await;
-    assert_eq!(fixture.head(2), FIDELITY_NOTICE);
+    assert_eq!(fixture.turn_notice(2), FIDELITY_NOTICE);
     assert!(
         !fixture
             .models
