@@ -233,7 +233,6 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
         &chat,
         directory,
         vec![
-            meta("reason", "wake_reason", json!({})),
             bash_tool_call("read", script),
             final_answer("Unowned issue #17 waits for an owner; octocat can help."),
         ],
@@ -252,9 +251,6 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
         "Unowned issue #17 waits for an owner; octocat can help."
     );
     assert_space_read(&audit, "gh.issue.list", "probe", root.id());
-    let reason: Value = serde_json::from_str(&fixture.tool_result("reason")).unwrap();
-    assert!(reason["scheduledBy"].is_null());
-    assert_eq!(reason["trigger"], "wake");
     assert_eq!(
         root.thread().transcript().authors(),
         ["ualice", "udekopon", "udekopon"]

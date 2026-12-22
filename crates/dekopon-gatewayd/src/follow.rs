@@ -520,7 +520,7 @@ impl FollowTable {
                 };
                 pending.subscribe()
             };
-            let _decision = waiting.changed().await;
+            let _decision = dekopon_sync::wait("follow.group_stop", waiting.changed()).await;
         }
     }
 

@@ -1247,7 +1247,11 @@ impl Upcaller<'_> {
             .await
             .map_err(UpcallError::Frame)?;
         drop(streams);
-        let read = stream.read_frame_when_ready::<RequestEnvelope>(self.limits);
+        let read = dekopon_sync::wait(
+            "broker.upcall_reply",
+            stream.read_frame_when_ready::<RequestEnvelope>(self.limits),
+        )
+        .instrument(self.span.clone());
         tokio::pin!(read);
         let received = loop {
             tokio::select! {

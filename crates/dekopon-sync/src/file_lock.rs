@@ -225,6 +225,7 @@ impl Waiter {
             span.refused(waited);
         }
         Err(Refused {
+            key: (),
             name: self.primitive.name,
             kind: self.primitive.kind,
             capacity: CAPACITY,

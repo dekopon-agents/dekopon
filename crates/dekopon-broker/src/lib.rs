@@ -5763,6 +5763,7 @@ fn execution_event(
 )]
 fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDetail> {
     match error {
+        BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
         }

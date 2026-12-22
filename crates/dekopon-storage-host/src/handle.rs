@@ -106,6 +106,7 @@ pub struct StorageHandle {
     lease: Option<FileLockGuard>,
     finalized: bool,
     failed: bool,
+    _writer_lock: Arc<dekopon_sync::FileLockGuard>,
 }
 
 impl std::fmt::Debug for StorageHandle {
@@ -118,6 +119,7 @@ impl StorageHandle {
     pub(crate) fn begin(
         grant: StorageGrant,
         ledger: Arc<QuotaLedger>,
+        writer_lock: Arc<dekopon_sync::FileLockGuard>,
     ) -> Result<Self, StorageHostError> {
         let crate::GrantTarget::Namespace(namespace) = grant.target else {
             return Err(StorageHostError::InvalidArgument);
@@ -137,6 +139,7 @@ impl StorageHandle {
             usage,
         )?;
         Ok(Self {
+            _writer_lock: writer_lock,
             interface: grant.interface,
             access: grant.access,
             namespace,

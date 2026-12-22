@@ -755,7 +755,9 @@ mod tests {
     #[tokio::test]
     async fn an_untrusted_certificate_names_the_certificate_problem_in_the_error_and_span_status() {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],

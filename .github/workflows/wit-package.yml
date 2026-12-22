@@ -47,7 +47,7 @@ env:
   STDIO_WIT_PACKAGE: dekopon:stdio@0.1.0
   HTTP_WIT_PACKAGE: dekopon:http@1.1.0
   SIGNED_DOWNLOAD_WIT_PACKAGE: dekopon:http@0.1.0
-  STORAGE_WIT_PACKAGE: dekopon:storage@0.1.3
+  STORAGE_WIT_PACKAGE: dekopon:storage@0.2.0
   CLOCK_WIT_PACKAGE: dekopon:clock@1.1.0
   RANDOM_WIT_PACKAGE: dekopon:random@0.1.0
   SPAWN_WIT_PACKAGE: dekopon:spawn@0.2.0
@@ -155,7 +155,7 @@ jobs:
               gateway-control) expected+=$'\ndekopon:http/client@1.1.0\ndekopon:settings/config@0.1.0' ;;
               http-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0\ndekopon:http/signed-download@0.1.0' ;;
               http-raw-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0' ;;
-              storage-probe) expected+=$'\ndekopon:storage/durable-files@0.1.3' ;;
+              storage-probe) expected+=$'\ndekopon:storage/durable-files@0.2.0' ;;
             esac
             imports="target/wit-package/provider-inspection/$provider.core-imports.txt"
             test -s "$imports"
@@ -514,26 +514,26 @@ jobs:
               },
               {
                 "name":"workspace",
-                "types":{"quota-limit":20,"quota-refusal":21,"failure":22,"storage-error":23,"entry-kind":24,"entry-stat":25,"dir-entry":26,"listing":29,"stage-from":30,"file-write":32,"pool-usage":33,"file":34,"staged-file":35},
+                "types":{"quota-limit":20,"quota-refusal":21,"failure":22,"storage-error":23,"entry-kind":24,"entry-stat":25,"dir-entry":26,"listing":29,"stage-from":30,"pool-usage":31,"file":32,"expect":34,"queued-write":36,"queued-remove":38,"op":39,"staged-file":40},
                 "package":0,
                 "functions": {
-                  "[method]file.read-at":{"kind":{"method":34},"params":[{"name":"self","type":36},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":37},
-                  "[method]file.stat":{"kind":{"method":34},"params":[{"name":"self","type":36}],"result":38},
-                  "[method]staged-file.write-at":{"kind":{"method":35},"params":[{"name":"self","type":39},{"name":"offset","type":"u64"},{"name":"bytes","type":31}],"result":40},
-                  "[method]staged-file.read-at":{"kind":{"method":35},"params":[{"name":"self","type":39},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":37},
-                  "[method]staged-file.stat":{"kind":{"method":35},"params":[{"name":"self","type":39}],"result":38},
-                  "[method]staged-file.publish":{"kind":{"method":35},"params":[{"name":"self","type":39}],"result":40},
-                  "[method]staged-file.commit":{"kind":{"method":35},"params":[{"name":"self","type":39}],"result":40},
-                  "[method]staged-file.discard":{"kind":{"method":35},"params":[{"name":"self","type":39}],"result":null},
-                  "open":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":42},
-                  "stage":{"kind":"freestanding","params":[{"name":"path","type":"string"},{"name":"start","type":30}],"result":44},
-                  "commit-files":{"kind":"freestanding","params":[{"name":"files","type":45}],"result":40},
-                  "stat":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":47},
-                  "list":{"kind":"freestanding","params":[{"name":"dir","type":"string"},{"name":"cursor","type":28},{"name":"max-entries","type":"u32"}],"result":48},
-                  "create-directory":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":40},
-                  "remove":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":40},
-                  "rename":{"kind":"freestanding","params":[{"name":"from","type":"string"},{"name":"to","type":"string"}],"result":40},
-                  "usage":{"kind":"freestanding","params":[],"result":33}
+                  "[method]file.read-at":{"kind":{"method":32},"params":[{"name":"self","type":33},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":41},
+                  "[method]file.stat":{"kind":{"method":32},"params":[{"name":"self","type":33}],"result":42},
+                  "[method]staged-file.write-at":{"kind":{"method":40},"params":[{"name":"self","type":43},{"name":"offset","type":"u64"},{"name":"bytes","type":35}],"result":44},
+                  "[method]staged-file.read-at":{"kind":{"method":40},"params":[{"name":"self","type":43},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":41},
+                  "[method]staged-file.stat":{"kind":{"method":40},"params":[{"name":"self","type":43}],"result":42},
+                  "[method]staged-file.publish":{"kind":{"method":40},"params":[{"name":"self","type":43}],"result":44},
+                  "[method]staged-file.commit":{"kind":{"method":40},"params":[{"name":"self","type":43},{"name":"expect","type":34}],"result":44},
+                  "[method]staged-file.discard":{"kind":{"method":40},"params":[{"name":"self","type":43}],"result":null},
+                  "queue":{"kind":"freestanding","params":[{"name":"ops","type":45}],"result":44},
+                  "open":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":47},
+                  "stage":{"kind":"freestanding","params":[{"name":"path","type":"string"},{"name":"start","type":30}],"result":49},
+                  "stat":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":51},
+                  "list":{"kind":"freestanding","params":[{"name":"dir","type":"string"},{"name":"cursor","type":28},{"name":"max-entries","type":"u32"}],"result":52},
+                  "create-directory":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":44},
+                  "remove":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":44},
+                  "rename":{"kind":"freestanding","params":[{"name":"from","type":"string"},{"name":"to","type":"string"}],"result":44},
+                  "usage":{"kind":"freestanding","params":[],"result":31}
                 }
               }
             ]) and
@@ -560,7 +560,7 @@ jobs:
               {"name":null,"kind":{"result":{"ok":18,"err":8}},"owner":null},
               {"name":"quota-limit","kind":{"enum":{"cases":[{"name":"file-bytes"},{"name":"pool-bytes"},{"name":"pool-files"},{"name":"total-bytes"},{"name":"free-disk"}]}},"owner":{"interface":2}},
               {"name":"quota-refusal","kind":{"record":{"fields":[{"name":"limit","type":20},{"name":"used","type":"u64"},{"name":"cap","type":"u64"},{"name":"requested","type":"u64"}]}},"owner":{"interface":2}},
-              {"name":"failure","kind":{"variant":{"cases":[{"name":"not-found","type":null},{"name":"already-exists","type":null},{"name":"invalid-path","type":null},{"name":"name-too-long","type":null},{"name":"not-a-directory","type":null},{"name":"is-a-directory","type":null},{"name":"not-empty","type":null},{"name":"permission-denied","type":null},{"name":"quota-exceeded","type":21},{"name":"closed","type":null},{"name":"io","type":null}]}},"owner":{"interface":2}},
+              {"name":"failure","kind":{"variant":{"cases":[{"name":"not-found","type":null},{"name":"already-exists","type":null},{"name":"invalid-path","type":null},{"name":"name-too-long","type":null},{"name":"not-a-directory","type":null},{"name":"is-a-directory","type":null},{"name":"not-empty","type":null},{"name":"permission-denied","type":null},{"name":"quota-exceeded","type":21},{"name":"closed","type":null},{"name":"io","type":null},{"name":"changed","type":null}]}},"owner":{"interface":2}},
               {"name":"storage-error","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"failure","type":22}]}},"owner":{"interface":2}},
               {"name":"entry-kind","kind":{"enum":{"cases":[{"name":"file"},{"name":"directory"}]}},"owner":{"interface":2}},
               {"name":"entry-stat","kind":{"record":{"fields":[{"name":"kind","type":24},{"name":"size","type":"u64"},{"name":"modified-ms","type":"u64"}]}},"owner":{"interface":2}},
@@ -569,23 +569,27 @@ jobs:
               {"name":null,"kind":{"option":"string"},"owner":null},
               {"name":"listing","kind":{"record":{"fields":[{"name":"entries","type":27},{"name":"next-cursor","type":28}]}},"owner":{"interface":2}},
               {"name":"stage-from","kind":{"enum":{"cases":[{"name":"empty"},{"name":"current"}]}},"owner":{"interface":2}},
-              {"name":null,"kind":{"list":"u8"},"owner":null},
-              {"name":"file-write","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"bytes","type":31}]}},"owner":{"interface":2}},
-              {"name":"pool-usage","kind":{"record":{"fields":[{"name":"used-bytes","type":"u64"},{"name":"max-bytes","type":"u64"},{"name":"files","type":"u64"},{"name":"max-files","type":"u64"},{"name":"max-file-bytes","type":"u64"},{"name":"broker-headroom-bytes","type":"u64"},{"name":"headroom-bytes","type":"u64"},{"name":"limiting","type":20}]}},"owner":{"interface":2}},
+              {"name":"pool-usage","kind":{"record":{"fields":[{"name":"used-bytes","type":"u64"},{"name":"max-bytes","type":"u64"},{"name":"files","type":"u64"},{"name":"max-files","type":"u64"},{"name":"max-file-bytes","type":"u64"},{"name":"broker-headroom-bytes","type":"u64"},{"name":"headroom-bytes","type":"u64"},{"name":"limiting","type":20},{"name":"max-call-bytes","type":"u64"}]}},"owner":{"interface":2}},
               {"name":"file","kind":"resource","owner":{"interface":2}},
+              {"name":null,"kind":{"handle":{"borrow":32}},"owner":null},
+              {"name":"expect","kind":{"variant":{"cases":[{"name":"any","type":null},{"name":"absent","type":null},{"name":"unchanged","type":33}]}},"owner":{"interface":2}},
+              {"name":null,"kind":{"list":"u8"},"owner":null},
+              {"name":"queued-write","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"bytes","type":35},{"name":"expect","type":34}]}},"owner":{"interface":2}},
+              {"name":null,"kind":{"option":33},"owner":null},
+              {"name":"queued-remove","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"unchanged","type":37}]}},"owner":{"interface":2}},
+              {"name":"op","kind":{"variant":{"cases":[{"name":"create-directory","type":"string"},{"name":"write","type":36},{"name":"remove","type":38},{"name":"prune-directory","type":"string"}]}},"owner":{"interface":2}},
               {"name":"staged-file","kind":"resource","owner":{"interface":2}},
-              {"name":null,"kind":{"handle":{"borrow":34}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":31,"err":23}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":35,"err":23}},"owner":null},
               {"name":null,"kind":{"result":{"ok":25,"err":23}},"owner":null},
-              {"name":null,"kind":{"handle":{"borrow":35}},"owner":null},
+              {"name":null,"kind":{"handle":{"borrow":40}},"owner":null},
               {"name":null,"kind":{"result":{"ok":null,"err":23}},"owner":null},
-              {"name":null,"kind":{"handle":{"own":34}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":41,"err":23}},"owner":null},
-              {"name":null,"kind":{"handle":{"own":35}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":43,"err":23}},"owner":null},
-              {"name":null,"kind":{"list":32},"owner":null},
-              {"name":null,"kind":{"option":25},"owner":null},
+              {"name":null,"kind":{"list":39},"owner":null},
+              {"name":null,"kind":{"handle":{"own":32}},"owner":null},
               {"name":null,"kind":{"result":{"ok":46,"err":23}},"owner":null},
+              {"name":null,"kind":{"handle":{"own":40}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":48,"err":23}},"owner":null},
+              {"name":null,"kind":{"option":25},"owner":null},
+              {"name":null,"kind":{"result":{"ok":50,"err":23}},"owner":null},
               {"name":null,"kind":{"result":{"ok":29,"err":23}},"owner":null}
             ])
           ' target/wit-package/dekopon-storage.json

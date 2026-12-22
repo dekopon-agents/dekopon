@@ -466,7 +466,9 @@ impl LocalDriver {
                 .send(LocalWrite { line, ack })
                 .await
                 .map_err(|_| TransportError::Closed)?;
-            received.await.map_err(|_| TransportError::Closed)
+            dekopon_sync::wait("local.write_ack", received)
+                .await
+                .map_err(|_| TransportError::Closed)
         })
         .await;
         match written {

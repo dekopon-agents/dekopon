@@ -8,7 +8,9 @@ world provider {
     import dekopon:http/client@1.1.0;
     import dekopon:storage/jsonl@0.1.3;
     import dekopon:storage/durable-files@0.1.3;
-    import dekopon:storage/workspace@0.1.3;
+    import dekopon:storage/jsonl@0.2.0;
+    import dekopon:storage/durable-files@0.2.0;
+    import dekopon:storage/workspace@0.2.0;
     import dekopon:clock/wall@1.1.0;
     import dekopon:clock/monotonic@1.1.0;
     import dekopon:random/source@0.1.0;

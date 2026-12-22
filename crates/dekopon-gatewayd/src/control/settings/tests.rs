@@ -62,7 +62,7 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     )
     .unwrap();
     let store = acquired.store;
-    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let router = router(
         routes().await,
         verifier,
@@ -349,7 +349,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     )
     .unwrap()
     .store;
-    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let router = router(
         routes_with_authored_prompt(AUTHORED, true).await,
         verifier,
@@ -444,7 +444,7 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
     )
     .unwrap()
     .store;
-    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE);
+    let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
     let generation = routes_with_authored_prompt(AUTHORED, false).await;
     let enabled = Arc::clone(
         &routes_with_authored_prompt(AUTHORED, true)

@@ -548,19 +548,22 @@ async fn wait_for_blocked_send(table: &FollowTable, key: &str) {
     .expect("a send subscribed to the pending decision");
 }
 
-fn gated_client(path: &Path) -> (dekopon_broker_protocol::BrokerClient, Arc<FollowTable>, u64) {
+fn gated_client(
+    path: &Path,
+    key: &str,
+) -> (dekopon_broker_protocol::BrokerClient, Arc<FollowTable>, u64) {
     let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
     table
-        .stay_and_write(ROOM, FollowHome::Memory, SystemTime::now())
+        .stay_and_write(key, FollowHome::Memory, SystemTime::now())
         .unwrap();
-    let id = invitation(&table, ROOM);
+    let id = invitation(&table, key);
     let mut client = dekopon_broker_protocol::BrokerClient::new(
         path,
         crate::current_uid(),
         FrameLimits::default(),
     )
     .unwrap();
-    client.set_send_gate(table.running_invitation(ROOM.to_owned(), id).unwrap().gate);
+    client.set_send_gate(table.running_invitation(key.to_owned(), id).unwrap().gate);
     (client, table, id)
 }
 
@@ -568,6 +571,69 @@ fn listen(path: &Path) -> UnixListener {
     let listener = UnixListener::bind(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     listener
+}
+
+#[tokio::test]
+async fn a_group_stop_releases_the_traced_send_and_turn_waits() {
+    use dekopon_broker_protocol::{ClientError, InvocationRequest};
+
+    let directory = temporary();
+    let (_, routes) = room_config(directory.path(), false).await;
+    let route = &routes.routes()[0];
+    let message = native_message(BOB, NEXT, SECOND, "Next turn.");
+    let key = route.follow_key(&message.conversation);
+    let path = directory.path().join("broker.sock");
+    let _listener = listen(&path);
+    let (client, table, id) = gated_client(&path, &key);
+    let broker = ResolvedBroker {
+        socket_path: path,
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    };
+    let mut running = runner(broker, ModelScript::new([]), 1);
+    Arc::get_mut(&mut running).unwrap().follow = Some(Arc::clone(&table));
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    let stop = table.begin_group_stop(&key, id, SystemTime::now()).unwrap();
+    let ids = dekopon_agent::IdSequence::for_session();
+    let request = InvocationRequest {
+        id: ids.next_invocation(),
+        trace_parent: ids.trace_parent(),
+        capability: "cli-probe.upper".parse().unwrap(),
+        secret_use: None,
+        input: json!({}),
+    };
+    let send = client.invoke(None, request, Default::default(), async |_| unreachable!());
+    tokio::pin!(send);
+    tokio::select! {
+        _ = &mut send => panic!("send ended before the stop"),
+        () = wait_for_blocked_send(&table, &key) => {}
+    }
+    let turn = run_settled(
+        running,
+        route.clone(),
+        followed(message, id),
+        Arc::new(RecordingDriver::default()),
+    );
+    tokio::pin!(turn);
+    tokio::time::pause();
+    assert!(futures_util::poll!(&mut turn).is_pending());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    drop(stop.suspend(&table, &key).await.unwrap());
+    table.finish_group_stop(&key, id).unwrap();
+    drop(stop);
+    assert!(matches!(send.await, Err(ClientError::AdmissionEnded)));
+    tokio::time::timeout(TIMEOUT, turn).await.unwrap();
+    for name in ["room.send_pending", "follow.group_stop"] {
+        assert!(
+            spans
+                .find(
+                    "sync.wait",
+                    &[("sync.name", name), ("sync.outcome", "acquired")]
+                )
+                .is_some(),
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -580,7 +646,7 @@ async fn a_connected_run_or_invoke_waiting_at_stop_sends_no_bytes_after_reinvita
     for run in [true, false] {
         let dir = temporary();
         let path = dir.path().join("broker.sock");
-        let (client, table, id) = gated_client(&path);
+        let (client, table, id) = gated_client(&path, ROOM);
         let ids = dekopon_agent::IdSequence::for_session();
         let call = async {
             if run {
@@ -651,7 +717,7 @@ async fn stop_waits_for_the_complete_request_frame_and_finishes_before_the_reply
     let dir = temporary();
     let path = dir.path().join("broker.sock");
     let listener = listen(&path);
-    let (client, table, id) = gated_client(&path);
+    let (client, table, id) = gated_client(&path, ROOM);
     let ids = dekopon_agent::IdSequence::for_session();
     let payload = "a".repeat(FrameLimits::default().max_frame_bytes / 2);
     let request = InvocationRequest {

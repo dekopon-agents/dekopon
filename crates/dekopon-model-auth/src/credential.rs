@@ -569,7 +569,7 @@ where
                 .with_current_subscriber(),
             );
         }
-        let (credentials, outcome) = wait
+        let (credentials, outcome) = dekopon_sync::wait("credential.refresh_reply", wait)
             .await
             .map_err(|source| Failure::Task(io::Error::other(source)))??;
         Ok(S::resolved(credentials, Some(outcome)))
