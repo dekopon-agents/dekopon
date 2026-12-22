@@ -1729,8 +1729,9 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
             };
             let status = status.map_or_else(String::new, |status| format!("; HTTP {status}"));
             format!(
-                "model {} probe failed ({kind}{status}), routes {}",
+                "model {}{} probe failed ({kind}{status}), routes {}",
                 probe.model,
+                probe.effort_label(),
                 probe.routes.join(", ")
             )
         }
@@ -2105,6 +2106,7 @@ mod snapshot_tests {
 
         const SENTINEL: &str = "configured-vendor-model-secret-sentinel";
         let problem = GatewaydError::Probe(Box::new(ProbeProblem {
+            effort: None,
             model: "router".to_owned(),
             vendor_model: SENTINEL.to_owned(),
             file: "gateway.yaml".into(),
@@ -2143,6 +2145,7 @@ mod snapshot_tests {
             Arc::new(
                 ModelProxy::new(
                     vec![ProxyModel {
+                        effort: None,
                         name: "fixture".into(),
                         wire_model: "upstream".into(),
                         backend: "openrouter",

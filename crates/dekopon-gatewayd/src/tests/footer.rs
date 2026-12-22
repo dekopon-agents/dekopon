@@ -589,6 +589,10 @@ async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTranspo
         stream.write_all(response.as_bytes()).await.unwrap();
     }
     assert_eq!(requests[1], requests[2]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1]).unwrap()["reasoning_effort"],
+        "minimal"
+    );
     assert!(requests[1].contains("queued"));
     assert_eq!(
         requests[1].contains("Slack DM only"),
@@ -646,7 +650,7 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
         let model = serde_json::from_value(json!({
             "kind": "openaiCompatible", "name": "local", "model": "fixture",
             "endpoint": format!("http://{}/v1", listener.local_addr().unwrap()),
-            "stream": false, "timeoutMs": 300_000
+            "stream": false, "timeoutMs": 300_000, "effort": "minimal"
         }))
         .unwrap();
         let mut route = route(model);
@@ -707,7 +711,7 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
             .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(posts.len(), 3, "{posts:?}");
-        let line = "queue 180 s · 10 s · retries 1 · failed 1 · retry wait 2 s · ? (retry ☃️) · ? tokens · effort ?";
+        let line = "queue 180 s · 10 s · retries 1 · failed 1 · retry wait 2 s · ? (retry ☃️) · ? tokens · effort minimal";
         if kind == ChatTransportKind::Slack {
             assert_eq!(
                 posts[1]["blocks"][1]["elements"][0]["text"],

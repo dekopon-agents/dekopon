@@ -7,7 +7,6 @@ use crate::{model::DEFAULT_MAX_OUTPUT_TOKENS, wire::Field};
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     pub generation: Option<Generation>,
-    pub reasoning: Option<Reasoning>,
     pub routing: Option<Routing>,
     pub cache: Option<Cache>,
 }
@@ -26,39 +25,6 @@ impl Generation {
         generation
             .and_then(|settings| settings.max_output_tokens)
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Reasoning {
-    pub effort: Effort,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Effort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-impl Effort {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-            Self::Max => "max",
-        }
     }
 }
 
@@ -128,9 +94,6 @@ impl Settings {
         }
         if let Some(value) = generation.and_then(|settings| settings.top_p) {
             fields.push((Field::TopP, serde_json::to_string(&value)?));
-        }
-        if let Some(value) = &self.reasoning {
-            fields.push((Field::Reasoning, serde_json::to_string(value)?));
         }
         if let Some(routing) = &self.routing {
             let provider = Provider {

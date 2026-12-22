@@ -180,6 +180,7 @@ impl OpenRouterClient {
             tool_choice: crate::openai::tool_choice(&tools),
             tools,
             settings: &self.settings,
+            effort: request.options.effort,
             session_id: request.options.prompt_cache_key(),
         };
         tracing::Span::current().record("tool_choice", body.tool_choice);
@@ -200,9 +201,6 @@ impl OpenRouterClient {
             if let Some(value) = generation.top_p {
                 span.record("generation.top_p", value);
             }
-        }
-        if let Some(reasoning) = &self.settings.reasoning {
-            span.record("reasoning.effort", reasoning.effort.label());
         }
         if let Some(routing) = &self.settings.routing {
             if let Some(value) = routing.allow_fallbacks {
@@ -375,6 +373,7 @@ struct RouterRequest<'a> {
     tools: Vec<OpenAiTool<'a>>,
     tool_choice: Option<&'static str>,
     settings: &'a Settings,
+    effort: Option<dekopon_core::Effort>,
     session_id: Option<&'a str>,
 }
 
@@ -432,6 +431,11 @@ impl RouterRequest<'_> {
             body.raw(field.name().as_bytes());
             body.raw(b"\":");
             body.raw(raw.as_bytes());
+        }
+        if let Some(effort) = self.effort {
+            body.raw(br#","reasoning":{"effort":"#);
+            body.value(&effort)?;
+            body.raw(b"}");
         }
         if let Some(value) = self.session_id {
             body.raw(b",\"session_id\":");

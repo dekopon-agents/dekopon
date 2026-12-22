@@ -45,6 +45,7 @@ fn chat_fits(metering: &Arc<Metering>, tokens: u64) -> bool {
                 agent: AGENT.parse().unwrap(),
                 model: MODEL.to_owned(),
                 backend: "codex",
+                effort: None,
                 via: Via::Agent,
             },
             Estimate {

@@ -33,9 +33,15 @@ pub enum AttemptOutcome {
 }
 
 impl CallBudget<'_> {
-    pub(crate) fn admit(&self) -> Result<Admission, InferenceError> {
+    pub(crate) fn admit(&self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
         self.metering
-            .admit(self.call.clone(), self.estimate)
+            .admit(
+                Call {
+                    effort: options.effort,
+                    ..self.call.clone()
+                },
+                self.estimate,
+            )
             .map_err(InferenceError::OverBudget)
     }
 }
@@ -287,7 +293,10 @@ impl ModelClient {
         let mut retry: Option<Retry> = None;
         loop {
             let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
-            let admission = budget.as_ref().map(CallBudget::admit).transpose()?;
+            let admission = budget
+                .as_ref()
+                .map(|budget| budget.admit(request.options))
+                .transpose()?;
             let mut emitted_text = false;
             let mut forward = |event: TurnEvent| {
                 match &event {

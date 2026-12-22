@@ -40,12 +40,21 @@ async fn generate(
     client: &OpenRouterClient,
     messages: &[ModelMessage],
 ) -> Result<AssistantTurn, InferenceError> {
+    generate_with_effort(client, messages, None).await
+}
+async fn generate_with_effort(
+    client: &OpenRouterClient,
+    messages: &[ModelMessage],
+    effort: Option<dekopon_core::Effort>,
+) -> Result<AssistantTurn, InferenceError> {
     client
         .generate(
             GenerateRequest {
                 messages,
                 tools: &[tool()],
-                options: &CompletionOptions::default().with_prompt_cache_key("conversation-7"),
+                options: &CompletionOptions::default()
+                    .with_prompt_cache_key("conversation-7")
+                    .with_effort(effort),
             },
             &mut |_| ControlFlow::Continue(()),
             &control(),
@@ -329,9 +338,6 @@ async fn omitted_optional_controls_stay_absent_and_authored_controls_map_exactly
                 temperature: Some(0.0),
                 top_p: Some(1.0),
             }),
-            reasoning: Some(settings::Reasoning {
-                effort: settings::Effort::Xhigh,
-            }),
             routing: Some(settings::Routing {
                 allow_fallbacks: Some(false),
                 require_parameters: Some(true),
@@ -342,9 +348,13 @@ async fn omitted_optional_controls_stay_absent_and_authored_controls_map_exactly
     ] {
         let authored = settings.generation.is_some();
         let server = MockServer::start(vec![MockResponse::sse(ANSWER)]);
-        generate(&client(&server, settings), &[ModelMessage::user("go")])
-            .await
-            .unwrap();
+        generate_with_effort(
+            &client(&server, settings),
+            &[ModelMessage::user("go")],
+            authored.then_some(dekopon_core::Effort::Xhigh),
+        )
+        .await
+        .unwrap();
         let body = request_json(&server.requests()[0]);
         for absent in [
             "parallel_tool_calls",
@@ -979,7 +989,6 @@ fn routing_cache_and_sampling_problems_are_collected_without_clamping() {
             style: CacheStyle::Automatic,
             ttl: Some(settings::Ttl::OneHour),
         }),
-        ..Default::default()
     };
     assert_eq!(settings.problems().len(), 5);
     let empty = Settings {
@@ -1078,9 +1087,6 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
                 temperature: Some(0.5),
                 top_p: Some(0.8),
             }),
-            reasoning: Some(settings::Reasoning {
-                effort: settings::Effort::High,
-            }),
             routing: Some(settings::Routing {
                 only: Some(vec!["alpha".into()]),
                 allow_fallbacks: Some(false),
@@ -1093,10 +1099,14 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
         };
         let client = client(&server, settings).with_name("router-trace");
         let capture = crate::trace_capture::TraceCapture::default();
-        let turn = generate(&client, &[ModelMessage::system("rules")])
-            .with_subscriber(capture.subscriber())
-            .await
-            .unwrap();
+        let turn = generate_with_effort(
+            &client,
+            &[ModelMessage::system("rules")],
+            Some(dekopon_core::Effort::High),
+        )
+        .with_subscriber(capture.subscriber())
+        .await
+        .unwrap();
         capture.assert_exchange("openrouter", "chat-completions");
         for (field, value) in [
             ("model.name", "\"router-trace\""),
@@ -1104,7 +1114,7 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
             ("generation.max_output_tokens", "7"),
             ("generation.temperature", "0.5"),
             ("generation.top_p", "0.8"),
-            ("reasoning.effort", "\"high\""),
+            ("model.effort", "\"high\""),
             ("routing.only", "\"alpha\""),
             ("routing.allow_fallbacks", "false"),
             ("routing.require_parameters", "true"),

@@ -714,6 +714,7 @@ pub enum ModelConfig {
         name: String,
         region: String,
         model: String,
+        effort: Option<dekopon_core::Effort>,
         api_key_env: Option<String>,
         timeout_ms: u64,
         #[serde(default)]
@@ -725,6 +726,7 @@ pub enum ModelConfig {
         name: String,
         endpoint: String,
         model: String,
+        effort: Option<dekopon_core::Effort>,
         #[serde(default)]
         api_key_env: Option<String>,
         timeout_ms: u64,
@@ -741,6 +743,7 @@ pub enum ModelConfig {
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
         name: String,
         model: String,
+        effort: Option<dekopon_core::Effort>,
         api_key_env: String,
         timeout_ms: u64,
         #[serde(default)]
@@ -748,7 +751,6 @@ pub enum ModelConfig {
         #[serde(default)]
         modalities: Vec<Modality>,
         generation: Option<dekopon_model::openrouter::settings::Generation>,
-        reasoning: Option<dekopon_model::openrouter::settings::Reasoning>,
         routing: Option<dekopon_model::openrouter::settings::Routing>,
         cache: Option<dekopon_model::openrouter::settings::Cache>,
     },
@@ -757,6 +759,7 @@ pub enum ModelConfig {
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
         name: String,
         model: String,
+        effort: Option<dekopon_core::Effort>,
         #[serde(default)]
         auth_file: Option<PathBuf>,
         timeout_ms: u64,
@@ -770,6 +773,7 @@ pub enum ModelConfig {
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
         name: String,
         model: String,
+        effort: Option<dekopon_core::Effort>,
         api_key_env: String,
     },
 }
@@ -807,6 +811,16 @@ pub enum ImageModality {
 }
 
 impl ModelConfig {
+    pub(crate) const fn effort(&self) -> Option<dekopon_core::Effort> {
+        match self {
+            Self::OpenaiCompatible { effort, .. }
+            | Self::ChatgptSubscription { effort, .. }
+            | Self::Bedrock { effort, .. }
+            | Self::Openrouter { effort, .. }
+            | Self::Anthropic { effort, .. } => *effort,
+        }
+    }
+
     pub(crate) fn ca_bundles(&self) -> &[dekopon_core::Redacted<String>] {
         match self {
             Self::OpenaiCompatible { ca_bundles, .. }
@@ -2940,7 +2954,6 @@ fn resolve_with_service(
         }
         if let ModelConfig::Openrouter {
             generation,
-            reasoning,
             routing,
             cache,
             ..
@@ -2948,7 +2961,6 @@ fn resolve_with_service(
         {
             let settings = dekopon_model::openrouter::settings::Settings {
                 generation: generation.clone(),
-                reasoning: reasoning.clone(),
                 routing: routing.clone(),
                 cache: cache.clone(),
             };
@@ -5876,9 +5888,9 @@ routes:
     fn openrouter_defaults_and_every_authored_block_decode_without_new_legacy_keys() {
         let default = super::decode(router_document("openrouter", "").as_bytes()).unwrap();
         assert!(
-            matches!(&default.models[0], ModelConfig::Openrouter { classes, modalities, generation: None, reasoning: None, routing: None, cache: None, .. } if classes.is_empty() && modalities.is_empty())
+            matches!(&default.models[0], ModelConfig::Openrouter { classes, modalities, generation: None, effort: None, routing: None, cache: None, .. } if classes.is_empty() && modalities.is_empty())
         );
-        let authored = super::decode(router_document("openrouter", "    classes: [general]\n    modalities: [image]\n    generation: {maxOutputTokens: 4096, temperature: 2.0, topP: 1.0}\n    reasoning: {effort: max}\n    routing: {allowFallbacks: false, requireParameters: true, only: [alpha]}\n    cache: {style: explicitPrefix, ttl: 1h}\n").as_bytes()).unwrap();
+        let authored = super::decode(router_document("openrouter", "    classes: [general]\n    modalities: [image]\n    generation: {maxOutputTokens: 4096, temperature: 2.0, topP: 1.0}\n    effort: max\n    routing: {allowFallbacks: false, requireParameters: true, only: [alpha]}\n    cache: {style: explicitPrefix, ttl: 1h}\n").as_bytes()).unwrap();
         assert!(authored.models[0].accepts_images());
         assert_eq!(authored.models[0].classes(), &["general"]);
         assert!(
@@ -5905,7 +5917,7 @@ routes:
             "cache: {style: automatic, extra: 1}",
             "reasoning: {}",
             "cache: {}",
-            "reasoning: {effort: extreme}",
+            "effort: extreme",
             "cache: {style: explicitPrefix, ttl: 2h}",
             "generation: {maxOutputTokens: -1}",
             "generation: {maxOutputTokens: 0}",
