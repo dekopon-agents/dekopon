@@ -735,7 +735,7 @@ async fn a_notice_with_a_large_output_is_bounded_to_sixteen_kibibytes() {
     assert!(notice.text.len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
     assert!(notice.text.contains(" tokens truncated…"));
     assert!(notice.text.ends_with(
-        "[incomplete: 113,400 bytes, 1,800 lines; not kept: this agent can't read the workspace]"
+        "[incomplete: 113,400 bytes, 1,800 lines; not kept: this agent can't read the workspace; for a read, the missing part comes back by running it again through grep, head or tail]"
     ));
 }
 

@@ -80,9 +80,9 @@ use dekopon_policy::{
 pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
     AttestedConversation, ContinuityPolicy, Failure, GrantContinuity, MemoryContinuity, PoolCarry,
-    PoolIdentity, PoolIsolation, QuotaLimit, QuotaRefusal, RetentionPolicies, Spooled,
-    StorageEvidence, StorageFailureClass, StorageGrantPreparation, StorageGrantRequest,
-    StorageScopeCommitment, WorkspaceError,
+    PoolIdentity, PoolIsolation, QuotaLimit, QuotaRefusal, RetentionPolicies, StorageEvidence,
+    StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
+    WorkspaceError,
 };
 use dekopon_sync::offload;
 use serde::{Deserialize, Serialize};
@@ -3087,8 +3087,7 @@ impl Broker {
                 .await
                 .map_err(|source| SpoolError::Task(dekopon_core::TaskOutcome::from(source)))?;
         match spooled {
-            Ok(Spooled::Written { path }) => Ok(path),
-            Ok(Spooled::NoPool) => Err(SpoolError::Absent),
+            Ok(path) => Ok(path),
             Err(WorkspaceError {
                 failure: Failure::QuotaExceeded(refusal),
                 ..

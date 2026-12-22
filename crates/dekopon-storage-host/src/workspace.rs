@@ -203,12 +203,6 @@ pub struct Carried {
     pub present: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Spooled {
-    Written { path: String },
-    NoPool,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSweep {
     pub(crate) examined: u64,
@@ -374,20 +368,50 @@ impl Workspace {
         result.map(|()| carried)
     }
 
-    // A conversation that never opened its workspace gets no pool from a spool.
     pub(crate) fn spool(
         &self,
         identity: &PoolIdentity,
         name: &str,
         source: &File,
         len: u64,
-    ) -> Result<Spooled, WorkspaceError> {
-        let Some(pool) = self.pools.lock().get(identity).map(Arc::clone) else {
-            return Ok(Spooled::NoPool);
+    ) -> Result<String, WorkspaceError> {
+        let raw = format!("{SPOOL_DIR}/{name}");
+        if name.is_empty() || name.contains(['/', '\n', '\r']) {
+            return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
+        }
+        let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
+        if !self.pools.lock().contains_key(identity) {
+            if let Some(root) = self.pools_root.parent() {
+                private_dir(root).map_err(host_failure(&path))?;
+            }
+            self.shared
+                .ledger
+                .check_first_spool(&self.config, identity.agent(), 0..len, allocation(len))
+                .map_err(|cause| WorkspaceError::new(&path, Failure::QuotaExceeded(cause)))?;
+        }
+        let pool = self.pool(identity).map_err(|error| {
+            error.trace_io_failure();
+            WorkspaceError::new(&path, Failure::Io)
+        })?;
+        pool.touch();
+        if !pool.make_parents(&path)? {
+            return Err(WorkspaceError::new(&path, Failure::NotADirectory));
+        }
+        let staged = loop {
+            let attempt = pool.stage(&raw, StageFrom::Empty).and_then(|mut staged| {
+                staged.staging.copy_range(source, len)?;
+                Ok(staged)
+            });
+            match attempt {
+                Ok(staged) => break staged,
+                Err(error) if evictable(&error) && pool.remove_recorded(None)? => {}
+                Err(error) => return Err(error),
+            }
         };
-        Pool::handle(pool)
-            .spool(name, source, len)
-            .map(|path| Spooled::Written { path })
+        if !pool.publish_spool(name.to_owned(), path.clone(), staged)? {
+            return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
+        }
+        Ok(raw)
     }
 
     pub(crate) fn list_spools(
@@ -861,38 +885,6 @@ impl Pool {
             state,
             placed: Mutex::default(),
         })
-    }
-
-    fn spool(
-        self: &Arc<Self>,
-        name: &str,
-        source: &File,
-        len: u64,
-    ) -> Result<String, WorkspaceError> {
-        let raw = format!("{SPOOL_DIR}/{name}");
-        if name.is_empty() || name.contains(['/', '\n', '\r']) {
-            return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
-        }
-        let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
-        self.touch();
-        if !self.make_parents(&path)? {
-            return Err(WorkspaceError::new(&path, Failure::NotADirectory));
-        }
-        let staged = loop {
-            let attempt = self.stage(&raw, StageFrom::Empty).and_then(|mut staged| {
-                staged.staging.copy_range(source, len)?;
-                Ok(staged)
-            });
-            match attempt {
-                Ok(staged) => break staged,
-                Err(error) if evictable(&error) && self.remove_recorded(None)? => {}
-                Err(error) => return Err(error),
-            }
-        };
-        if !self.publish_spool(name.to_owned(), path.clone(), staged)? {
-            return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
-        }
-        Ok(raw)
     }
 
     fn publish_spool(
@@ -1389,27 +1381,19 @@ struct Staging {
     published: bool,
 }
 
+const fn allocation(end: u64) -> u64 {
+    end.div_ceil(BLOCK).saturating_mul(BLOCK)
+}
+
 impl Staging {
     fn grow_to(&mut self, end: u64) -> Result<(), WorkspaceError> {
         if end <= self.reserved {
             return Ok(());
         }
-        let limits = self.pool.ledger.limits;
-        if end > limits.max_file_bytes {
-            return Err(self.pool.refuse(
-                &self.path,
-                QuotaRefusal {
-                    limit: QuotaLimit::FileBytes,
-                    used: self.reserved,
-                    cap: limits.max_file_bytes,
-                    requested: end - self.reserved,
-                },
-            ));
-        }
         self.pool
             .shared
             .ledger
-            .reserve_bytes(&self.pool.ledger, end - self.reserved)
+            .reserve_growth(&self.pool.ledger, self.reserved..end)
             .map_err(|refusal| self.pool.refuse(&self.path, refusal))?;
         self.reserved = end;
         Ok(())
@@ -1420,7 +1404,7 @@ impl Staging {
     fn reserve_write(&mut self, offset: u64, end: u64) -> Result<DiskHold, WorkspaceError> {
         let start = offset.min(self.reserved) / BLOCK * BLOCK;
         self.grow_to(end)?;
-        let bytes = end.div_ceil(BLOCK) * BLOCK - start;
+        let bytes = allocation(end) - start;
         let shared = Arc::clone(&self.pool.shared);
         if let Err(refusal) = shared.ledger.hold_disk(bytes) {
             self.reconcile()?;

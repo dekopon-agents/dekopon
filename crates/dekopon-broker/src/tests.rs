@@ -6037,7 +6037,7 @@ fn only_a_carry_failure_that_can_clear_may_pass() {
 }
 
 #[tokio::test]
-async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_already_opened() {
+async fn only_an_attested_chat_with_shared_workspace_read_can_open_a_pool_by_spooling() {
     use dekopon_broker_protocol::{Attestation, ChatTransportKind, ConversationKind, Trigger};
     use std::io::Write as _;
 
@@ -6069,7 +6069,6 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
         .get(&"storage-probe.run".parse().unwrap())
         .unwrap()
         .clone();
-    broker.constraints.sets.insert(read.clone(), shared.clone());
     let mut scope = chat_scope(
         ChatTransportKind::Slack,
         ConversationKind::Thread,
@@ -6103,19 +6102,31 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
     };
     let grant = Some(super::AttestorGrant { namespaces: None });
 
-    let absent = broker
+    let pools = root.path().join("storage/workspace/pools");
+    assert!(!pools.exists());
+    assert!(matches!(
+        broker
+            .spool_output(&gateway, grant.as_ref(), &claim, spool())
+            .await,
+        Err(super::SpoolError::Unreadable)
+    ));
+    broker.constraints.sets.insert(read.clone(), shared.clone());
+    assert!(matches!(
+        broker.spool_output(&gateway, None, &claim, spool()).await,
+        Err(super::SpoolError::AttestationRefused)
+    ));
+    let unscoped = Attestation::for_subject(claim.subjects.clone(), claim.agent.clone());
+    assert!(matches!(
+        broker
+            .spool_output(&gateway, grant.as_ref(), &unscoped, spool())
+            .await,
+        Err(super::SpoolError::NotAnAgentChat)
+    ));
+    assert!(!pools.exists(), "refusals must precede pool creation");
+    let path = broker
         .spool_output(&gateway, grant.as_ref(), &claim, spool())
-        .await;
-    let pools = root
-        .path()
-        .canonicalize()
-        .expect("root")
-        .join("storage/workspace/pools");
-    assert!(
-        matches!(absent, Err(super::SpoolError::Absent)),
-        "{absent:?}"
-    );
-    assert!(!pools.exists(), "a spool creates no pool");
+        .await
+        .expect("spooled");
 
     let request = invocation_with_capability(
         "invoke-storage-grant",
@@ -6142,11 +6153,6 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
             .pool()
     };
     let workspace = open(&broker, SESSION_MEMBER, scope.clone());
-    let path = broker
-        .spool_output(&gateway, grant.as_ref(), &claim, spool())
-        .await
-        .expect("spooled");
-
     assert_eq!(path, "spool/20261216T101530.123Z-call_1.txt");
     let file = workspace.open(&path).expect("the grant's pool holds it");
     assert_eq!(file.read_at(0, 1 << 20).expect("read"), printed.as_bytes());

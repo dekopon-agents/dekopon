@@ -79,8 +79,7 @@ pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 pub use workspace::{
     Carried, CommitFilesError, DirEntry, EntryKind, EntryStat, Failure, FileWrite, Listing,
-    MAX_LIST_ENTRIES, Pool, Spooled, StageFrom, StagedFile, WorkspaceError, WorkspaceFile,
-    WorkspaceSession,
+    MAX_LIST_ENTRIES, Pool, StageFrom, StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
 };
 
 use key::{
@@ -859,7 +858,7 @@ impl StorageHost {
         name: &str,
         source: &std::fs::File,
         len: u64,
-    ) -> Result<Spooled, WorkspaceError> {
+    ) -> Result<String, WorkspaceError> {
         self.inner.workspace.spool(identity, name, source, len)
     }
 

@@ -239,7 +239,39 @@ impl BrokerLedger {
             .unwrap_or(0)
     }
 
-    pub(crate) fn reserve_bytes(&self, pool: &PoolLedger, bytes: u64) -> Result<(), QuotaRefusal> {
+    pub(crate) fn check_first_spool(
+        &self,
+        config: &FsConfig,
+        agent: &str,
+        growth: std::ops::Range<u64>,
+        allocation: u64,
+    ) -> Result<(), QuotaRefusal> {
+        let pool = PoolLedger::new(config.limits_for(agent), 0, 1);
+        Self::reserve_entry(&pool)?;
+        let snapshot = Self {
+            in_flight: AtomicU64::new(self.in_flight.load(Ordering::Acquire)),
+            #[cfg(test)]
+            fake_free: AtomicU64::new(self.fake_free.load(Ordering::Acquire)),
+            ..Self::new(config, self.volume.clone(), self.used())
+        };
+        snapshot.reserve_growth(&pool, growth)?;
+        snapshot.hold_disk(allocation)
+    }
+
+    pub(crate) fn reserve_growth(
+        &self,
+        pool: &PoolLedger,
+        growth: std::ops::Range<u64>,
+    ) -> Result<(), QuotaRefusal> {
+        let bytes = growth.end.saturating_sub(growth.start);
+        if growth.end > pool.limits.max_file_bytes {
+            return Err(QuotaRefusal {
+                limit: QuotaLimit::FileBytes,
+                used: growth.start,
+                cap: pool.limits.max_file_bytes,
+                requested: bytes,
+            });
+        }
         if bytes == 0 {
             return Ok(());
         }

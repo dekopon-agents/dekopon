@@ -62,5 +62,5 @@ Preview (first 2KB):
 00000
 ...
 </persisted-output>
-[incomplete: 102,400 bytes, 3,000 lines; not kept: this conversation has no workspace]
+[incomplete: 102,400 bytes, 3,000 lines; not kept: this conversation has no workspace; for a read, the missing part comes back by running it again through grep, head or tail]
 [exit code: 0]
