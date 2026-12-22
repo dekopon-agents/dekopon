@@ -1200,9 +1200,22 @@ async fn the_notice_record_owns_the_job_spool_across_restart() {
     let journal = restarted.journal.as_ref().unwrap();
     journal.attach_spools(broker.leg_client().unwrap());
     assert!(journal.marked_spools().unwrap().contains(&spool.name));
+    let name = &journal_files(dir.path(), &route)[0];
+    let records = journal_records(&dir.path().join(route.agent.as_str()).join(name));
+    assert_eq!(records.len(), 2);
+    let items = records[1].1.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0]["user"]["text"]
+            .as_str()
+            .unwrap()
+            .matches(&marker)
+            .count(),
+        1
+    );
+    assert_eq!(items[1]["assistant"]["text"], "noticed");
     forget_first(journal, dir.path(), &route);
     assert!(files.lock().removed.is_empty());
-    let name = &journal_files(dir.path(), &route)[0];
     let stem = format!("{}/{}", route.agent, name.trim_end_matches(".jsonl"));
     tokio::task::block_in_place(|| {
         journal.maintain(

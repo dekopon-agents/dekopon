@@ -739,7 +739,7 @@ async fn a_notice_with_a_large_output_is_bounded_to_sixteen_kibibytes() {
     ));
 }
 
-fn notice_for(inbound: &InboundMessage, id: u64) -> InboundMessage {
+pub(super) fn notice_for(inbound: &InboundMessage, id: u64) -> InboundMessage {
     let anchor = crate::wake::Anchor::for_job(inbound, &journal_route()).unwrap();
     anchor.job_inbound(
         JobId::new(id),
@@ -749,115 +749,99 @@ fn notice_for(inbound: &InboundMessage, id: u64) -> InboundMessage {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_notice_steers_without_aborting_and_keeps_its_words_out_of_recorded_user_text() {
-    let directory = temporary();
-    let journal = temporary();
-    let delivered = || {
-        [
+async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
+    for (step, restart) in [
+        (answer("draft"), false),
+        (script_call("jobs --result 1"), true),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let delivered = [
             memory_surface_response(),
-            ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Succeeded, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        ]
-    };
-    let (broker, mut observed) = host_stub_broker(
-        directory.path(),
-        delivered().into_iter().cycle().take(6).collect(),
-    )
-    .await;
-    let models = InterruptibleModel::new(vec![
-        answer("draft"),
-        answer("finished"),
-        answer("remembered"),
-        answer("recalled"),
-    ]);
-    let factory = || Arc::new(Arc::clone(&models)) as Arc<dyn ModelFactory>;
-    let runner = journaled_runner(broker.clone(), factory(), journal.path());
-    let driver = Arc::new(RecordingDriver::default());
-    let mut route = crate::routes::BoundRoute {
-        background_job_max_runtime: Duration::from_secs(10),
-        ..persistent_route(model_config(), window())
-    };
-    route.steering = crate::config::Steering::Abort;
-    let held = tokio::spawn(run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        message("person said this"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    ));
-    models.wait_until_entered().await;
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        notice_for(&message("start"), 8),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(
-        models.interrupted.load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
-    models.release();
-    held.await.unwrap();
-    assert!(models.prompt(1).iter().any(|(role, text)| role == "user"
-        && text.starts_with("[gateway: job 8 finished")
-        && !text.contains("sent while you were working")));
-    assert_eq!(driver.replies(), ["finished"]);
-    assert!(matches!(
-        observed.recv().await.expect("surface request").request,
-        BrokerRequest::Capabilities { .. }
-    ));
-    let record = observed.recv().await.expect("the delivered turn's record");
-    let BrokerRequest::RecordDeliveredTurn { turn, .. } = record.request else {
-        panic!("expected a delivered turn: {record:?}");
-    };
-    assert_eq!(turn.user(), "person said this");
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+        ];
+        let (broker, mut observed) = host_stub_broker(
+            directory.path(),
+            std::iter::once(memory_surface_response())
+                .chain(delivered.into_iter().cycle().take(4))
+                .collect(),
+        )
+        .await;
+        let models = InterruptibleModel::at_request(
+            [
+                script_call("echo finished &"),
+                step,
+                answer("finished"),
+                answer("remembered"),
+            ],
+            2,
+        );
+        let factory = || Arc::new(Arc::clone(&models)) as Arc<dyn ModelFactory>;
+        let runner = journaled_runner(broker.clone(), factory(), journal.path());
+        let mut notices = runner.jobs.take_notices();
+        let driver = Arc::new(RecordingDriver::default());
+        let route = journal_route();
+        let run = |runner, inbound| {
+            run_session(
+                runner,
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        let held = tokio::spawn(run(Arc::clone(&runner), message("person said this")));
+        models.wait_until_entered().await;
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .expect("job finishes")
+            .expect("job notice");
+        let text = notice.text.clone();
+        assert!(text.contains("echo finished\nfinished"), "{text}");
+        run(Arc::clone(&runner), notice).await;
+        models.release();
+        held.await.unwrap();
+        assert_eq!(
+            models.interrupted.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(driver.replies(), ["finished"]);
+        for _ in 0..2 {
+            assert!(matches!(
+                observed.recv().await.expect("surface request").request,
+                BrokerRequest::Capabilities { .. }
+            ));
+        }
+        let record = observed.recv().await.expect("the delivered turn's record");
+        let BrokerRequest::RecordDeliveredTurn { turn, .. } = record.request else {
+            panic!("expected a delivered turn: {record:?}");
+        };
+        assert_eq!(turn.user(), "person said this");
 
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        message("what did I say?"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    let restarted = journaled_runner(broker, factory(), journal.path());
-    run_session(
-        restarted,
-        route,
-        message("and before that?"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    let window = |index: usize| models.prompt(index)[2..].to_vec();
-    let turns = |pairs: &[(&str, &str)]| {
-        pairs
-            .iter()
-            .map(|(role, text)| ((*role).to_owned(), (*text).to_owned()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        window(2),
-        turns(&[
-            ("user", "[gateway: unmapped participant]\nperson said this"),
-            ("assistant", "draft"),
+        let live = models.prompt(2);
+        assert_eq!(live.last().unwrap(), &("user".into(), text));
+        let (role, previous) = &live[live.len() - 2];
+        let next = if restart {
+            assert_eq!(role, "tool");
+            let result: Value = serde_json::from_str(previous.lines().next().unwrap()).unwrap();
+            assert_eq!(result["output"], "finished");
+            drop(runner);
+            journaled_runner(broker, factory(), journal.path())
+        } else {
+            assert_eq!(role, "assistant");
+            assert_eq!(previous, "draft");
+            runner
+        };
+        run(next, message("what did the job say?")).await;
+        let mut expected = live[2..].to_vec();
+        expected.extend(transcript(&[
             ("assistant", "finished"),
-            ("user", "[gateway: unmapped participant]\nwhat did I say?"),
-        ])
-    );
-    assert_eq!(
-        window(3),
-        turns(&[
-            ("user", "[gateway: unmapped participant]\nperson said this"),
-            ("assistant", "draft"),
-            ("assistant", "finished"),
-            ("user", "[gateway: unmapped participant]\nwhat did I say?"),
-            ("assistant", "remembered"),
-            ("user", "[gateway: unmapped participant]\nand before that?"),
-        ])
-    );
+            (
+                "user",
+                "[gateway: unmapped participant]\nwhat did the job say?",
+            ),
+        ]));
+        assert_eq!(models.prompt(3)[2..], expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

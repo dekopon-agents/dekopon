@@ -204,6 +204,13 @@ async fn wake_reason_counts_consumed_person_steers() {
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         ));
         models.wait_until_entered().await;
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            jobs_e2e::notice_for(&message("first"), 1),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
         run_session(runner, route, message("also this"), driver).await;
         if steering == config::Steering::Boundary {
             models.release();
