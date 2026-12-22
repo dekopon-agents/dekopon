@@ -25,6 +25,10 @@ use crate::{
     workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
 
+mod queue;
+pub use queue::{CommitRefusal, Expect, Op};
+use queue::{Location, Pending, Roots, apply, resolve};
+
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
 const SPOOL_DIR: &str = "spool";
@@ -42,12 +46,14 @@ pub enum Failure {
     NotEmpty,
     PermissionDenied,
     QuotaExceeded(QuotaRefusal),
+    Changed,
     Closed,
     Io,
 }
 
 impl Failure {
-    const fn label(self) -> &'static str {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
             Self::NotFound => "not-found",
             Self::AlreadyExists => "already-exists",
@@ -58,6 +64,7 @@ impl Failure {
             Self::NotEmpty => "not-empty",
             Self::PermissionDenied => "permission-denied",
             Self::QuotaExceeded(refusal) => refusal.limit.label(),
+            Self::Changed => "changed",
             Self::Closed => "closed",
             Self::Io => "io",
         }
@@ -123,6 +130,7 @@ impl fmt::Display for WorkspaceError {
             | Failure::IsADirectory
             | Failure::NotEmpty
             | Failure::PermissionDenied
+            | Failure::Changed
             | Failure::Closed
             | Failure::Io => write!(f, "{}: {:?}", self.path, self.failure),
         }
@@ -178,8 +186,10 @@ pub enum StageFrom {
 
 #[derive(Debug)]
 struct Shared {
+    writer_lock: Arc<dekopon_sync::FileLockGuard>,
     ledger: BrokerLedger,
     lock_timeout: Duration,
+    max_call_bytes: u64,
     stage_seq: AtomicU64,
 }
 
@@ -214,8 +224,11 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 impl Workspace {
-    // Stage files were never committed, so boot deletes them.
-    pub(crate) fn boot(root: &Path, limits: &StorageLimits) -> Result<Self, StorageHostError> {
+    pub(crate) fn boot(
+        root: &Path,
+        limits: &StorageLimits,
+        writer_lock: Arc<dekopon_sync::FileLockGuard>,
+    ) -> Result<Self, StorageHostError> {
         let config = limits.fs.clone();
         let io_error = |path: &Path| {
             let path = path.to_owned();
@@ -242,7 +255,15 @@ impl Workspace {
             private_dir(&stage).map_err(io_error(&stage))?;
             for file in fs::read_dir(&stage).map_err(io_error(&stage))? {
                 let path = file.map_err(io_error(&stage))?.path();
-                fs::remove_file(&path).map_err(io_error(&path))?;
+                if fs::symlink_metadata(&path)
+                    .map_err(io_error(&path))?
+                    .is_dir()
+                {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                }
+                .map_err(io_error(&path))?;
                 stale += 1;
             }
             let tree = dir.join("tree");
@@ -253,7 +274,9 @@ impl Workspace {
             counted.push((identity, dir, bytes, files));
         }
         let shared = Arc::new(Shared {
+            writer_lock,
             ledger: BrokerLedger::new(&config, root.to_owned(), total),
+            max_call_bytes: limits.max_write_bytes_per_call,
             lock_timeout: Duration::from_millis(limits.lock_timeout_ms),
             stage_seq: AtomicU64::new(0),
         });
@@ -660,7 +683,10 @@ fn carry_file(
         carried.newer += 1;
         return Ok(());
     }
-    if !into.make_parents(&path)? || into.stat(raw)?.is_some() {
+    if !into.make_parents(&path)? || {
+        let _guard = into.lock_paths(&[&path])?;
+        into.stat(raw)?.is_some()
+    } {
         carried.present += 1;
         return Ok(());
     }
@@ -724,7 +750,7 @@ struct SpoolRecord {
     version: FileVersion,
 }
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FileVersion {
     ino: u64,
     len: u64,
@@ -842,6 +868,7 @@ const fn evictable(error: &WorkspaceError) -> bool {
         | Failure::IsADirectory
         | Failure::NotEmpty
         | Failure::PermissionDenied
+        | Failure::Changed
         | Failure::Closed
         | Failure::Io => false,
     }
@@ -896,7 +923,11 @@ impl Pool {
             .metadata()
             .map_err(host_failure(&path))?;
         let mut spools = self.spools.lock();
-        spools.retain(|record| record.live(&self.tree));
+        {
+            let paths = spools.iter().map(|record| &record.path).collect::<Vec<_>>();
+            let _guard = self.lock_paths(&paths)?;
+            spools.retain(|record| record.live(&self.tree));
+        }
         spools.push_back(SpoolRecord::of(id, path, &meta));
         let published = self.persist_spools(&spools).and_then(|()| {
             #[cfg(test)]
@@ -1055,17 +1086,32 @@ impl PoolState {
     // Lock-free: the handle pins the opened file, so later commits, renames and removes don't
     // change what it reads.
     pub fn open(&self, raw: &str) -> Result<WorkspaceFile, WorkspaceError> {
+        self.open_in(&Roots::new(), raw)
+    }
+
+    fn open_in(&self, roots: &Roots, raw: &str) -> Result<WorkspaceFile, WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
-        let file = File::open(self.host_path(&path)).map_err(host_failure(&path))?;
+        let file = resolve(self, roots, &path)?
+            .open()
+            .map_err(host_failure(&path))?;
         if file.metadata().map_err(host_failure(&path))?.is_dir() {
             return Err(WorkspaceError::new(&path, Failure::IsADirectory));
         }
-        Ok(WorkspaceFile { path, file })
+        Ok(WorkspaceFile {
+            path,
+            held: Mutex::default(),
+            file,
+            _writer_lock: Arc::clone(&self.shared.writer_lock),
+        })
     }
 
     pub fn stat(&self, raw: &str) -> Result<Option<EntryStat>, WorkspaceError> {
+        self.stat_in(&Roots::new(), raw)
+    }
+
+    fn stat_in(&self, roots: &Roots, raw: &str) -> Result<Option<EntryStat>, WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
-        match fs::symlink_metadata(self.host_path(&path)) {
+        match resolve(self, roots, &path)?.metadata() {
             Ok(meta) => Ok(Some(entry_stat(&meta))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(WorkspaceError::io(&path, &error)),
@@ -1078,14 +1124,29 @@ impl PoolState {
         cursor: Option<&str>,
         max_entries: u32,
     ) -> Result<Listing, WorkspaceError> {
+        self.list_in(&Roots::new(), raw, cursor, max_entries)
+    }
+
+    fn list_in(
+        &self,
+        roots: &Roots,
+        raw: &str,
+        cursor: Option<&str>,
+        max_entries: u32,
+    ) -> Result<Listing, WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
-        let dir = self.host_path(&path);
+        let dir = resolve(self, roots, &path)?;
         let max = usize::try_from(max_entries.clamp(1, MAX_LIST_ENTRIES)).unwrap_or(1);
         // The page plus one, to learn whether more follow; memory stays bounded by the page.
         let mut smallest = BinaryHeap::with_capacity(max + 2);
-        for entry in fs::read_dir(&dir).map_err(host_failure(&path))? {
-            let Ok(entry) = entry else { continue };
-            let Some(host) = entry.file_name().to_str().map(str::to_owned) else {
+        let _guard = (!path.is_root() && queue::edge(roots, &path).is_none())
+            .then(|| self.lock_paths(&[&path]))
+            .transpose()?;
+        let opened = dir.open().map_err(host_failure(&path))?;
+        let failure = |err: rustix::io::Errno| WorkspaceError::io(&path, &err.into());
+        for entry in rustix::fs::Dir::read_from(&opened).map_err(failure)? {
+            let entry = entry.map_err(failure)?;
+            let Some(host) = entry.file_name().to_str().ok().map(str::to_owned) else {
                 continue;
             };
             let Some(name) = decode_component(&host) else {
@@ -1102,19 +1163,28 @@ impl PoolState {
         let mut names = smallest.into_sorted_vec();
         let more = names.len() > max;
         names.truncate(max);
-        let entries = names
-            .into_iter()
-            .filter_map(|(name, host)| {
-                let meta = fs::symlink_metadata(dir.join(host)).ok()?;
-                Some(DirEntry {
-                    name,
-                    stat: entry_stat(&meta),
-                })
-            })
-            .collect::<Vec<_>>();
-        let next_cursor = more
-            .then(|| entries.last().map(|entry| entry.name.clone()))
-            .flatten();
+        let next_cursor = names.last().filter(|_| more).map(|(name, _)| name.clone());
+        #[cfg(test)]
+        tests::LIST_GAP.with_borrow_mut(|hook| {
+            if let Some(run) = hook.take() {
+                run();
+            }
+        });
+        let mut entries = Vec::with_capacity(names.len());
+        for (name, host) in names {
+            use rustix::fs::{AtFlags, statat};
+            let stat = match statat(&opened, host.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(meta) => EntryStat::from_unix(
+                    rustix::fs::FileType::from_raw_mode(meta.st_mode),
+                    u64::try_from(meta.st_size).unwrap_or(0),
+                    meta.st_mtime,
+                    i128::from(meta.st_mtime_nsec),
+                ),
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(error) => return Err(failure(error)),
+            };
+            entries.push(DirEntry { name, stat });
+        }
         Ok(Listing {
             entries,
             next_cursor,
@@ -1128,20 +1198,36 @@ impl Pool {
         raw: &str,
         from: StageFrom,
     ) -> Result<StagedFile, WorkspaceError> {
+        self.stage_in(&Roots::new(), raw, from)
+    }
+
+    fn stage_in(
+        self: &Arc<Self>,
+        roots: &Roots,
+        raw: &str,
+        from: StageFrom,
+    ) -> Result<StagedFile, WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         if path.is_root() {
-            return Err(WorkspaceError::new(&path, Failure::IsADirectory));
+            return Err(WorkspaceError::new(&path, Failure::InvalidPath));
         }
-        let dest = self.host_path(&path);
-        match dest.parent().map(fs::metadata) {
-            Some(Ok(meta)) if meta.is_dir() => {}
-            Some(Ok(_)) => return Err(WorkspaceError::new(&path, Failure::NotADirectory)),
-            Some(Err(error)) => return Err(WorkspaceError::io(&path, &error)),
-            None => return Err(WorkspaceError::new(&path, Failure::InvalidPath)),
+        let dest = resolve(self, roots, &path)?;
+        if !roots.contains_key(&path) {
+            dest.check_parent(&path)?;
         }
-        if dest.is_dir() {
-            return Err(WorkspaceError::new(&path, Failure::IsADirectory));
-        }
+        self.stage_file(
+            path,
+            raw.len(),
+            (from == StageFrom::Current).then_some(dest),
+        )
+    }
+
+    fn stage_file(
+        self: &Arc<Self>,
+        path: WsPath,
+        path_bytes: usize,
+        current: Option<Location>,
+    ) -> Result<StagedFile, WorkspaceError> {
         BrokerLedger::reserve_entry(&self.ledger).map_err(|refusal| self.refuse(&path, refusal))?;
         let temp = self.stage_name();
         let file = match OpenOptions::new()
@@ -1160,15 +1246,19 @@ impl Pool {
         let mut staging = Staging {
             pool: Arc::clone(self),
             path,
+            path_bytes,
             file,
             temp,
             reserved: 0,
             published: false,
         };
-        if from == StageFrom::Current {
+        if let Some(dest) = current {
             staging.copy_from(&dest)?;
         }
-        Ok(StagedFile { staging })
+        Ok(StagedFile {
+            staging,
+            owner: None,
+        })
     }
 }
 
@@ -1179,26 +1269,42 @@ impl PoolState {
     }
 
     pub fn create_directory(&self, raw: &str) -> Result<(), WorkspaceError> {
+        self.create_directory_in(&Roots::new(), raw)
+    }
+
+    fn create_directory_in(&self, roots: &Roots, raw: &str) -> Result<(), WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         if path.is_root() {
+            return Err(WorkspaceError::new(&path, Failure::InvalidPath));
+        }
+        if roots.contains_key(&path) {
             return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
         }
+        let dest = resolve(self, roots, &path)?;
         let _guard = self.lock_paths(&[&path])?;
         BrokerLedger::reserve_entry(&self.ledger).map_err(|refusal| self.refuse(&path, refusal))?;
-        DirBuilder::new()
-            .mode(0o700)
-            .create(self.host_path(&path))
-            .map_err(|error| {
-                BrokerLedger::release_entry(&self.ledger);
-                WorkspaceError::io(&path, &error)
-            })
+        dest.mkdir().map_err(|error| {
+            BrokerLedger::release_entry(&self.ledger);
+            WorkspaceError::io(&path, &error)
+        })?;
+        queue::account(
+            roots,
+            &path,
+            queue::Counts::one(0),
+            queue::Counts::default(),
+        );
+        Ok(())
     }
 
     fn make_parents(&self, path: &WsPath) -> Result<bool, WorkspaceError> {
         let mut ancestors = path.with_ancestors().collect::<Vec<_>>();
         ancestors.pop();
         for ancestor in ancestors {
-            match self.stat(&ancestor.to_string())? {
+            let present = {
+                let _guard = self.lock_paths(&[&ancestor])?;
+                self.stat(&ancestor.to_string())?
+            };
+            match present {
                 Some(EntryStat {
                     kind: EntryKind::Directory,
                     ..
@@ -1221,32 +1327,51 @@ impl PoolState {
     }
 
     pub fn remove(&self, raw: &str) -> Result<(), WorkspaceError> {
+        self.remove_in(&Roots::new(), raw)
+    }
+
+    fn remove_in(&self, roots: &Roots, raw: &str) -> Result<(), WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
-        if path.is_root() {
+        if path.is_root() || roots.contains_key(&path) {
             return Err(WorkspaceError::new(&path, Failure::InvalidPath));
         }
-        let host = self.host_path(&path);
+        let host = resolve(self, roots, &path)?;
         let _guard = self.lock_paths(&[&path])?;
-        let meta = fs::symlink_metadata(&host).map_err(host_failure(&path))?;
-        if meta.is_dir() {
-            fs::remove_dir(&host).map_err(host_failure(&path))?;
-        } else {
-            fs::remove_file(&host).map_err(host_failure(&path))?;
+        let meta = host.metadata().map_err(host_failure(&path))?;
+        host.unlink(entry_stat(&meta).kind)
+            .map_err(host_failure(&path))?;
+        if !meta.is_dir() {
             self.shared.ledger.release_bytes(&self.ledger, meta.len());
         }
         BrokerLedger::release_entry(&self.ledger);
+        queue::account(
+            roots,
+            &path,
+            queue::Counts::default(),
+            queue::Counts::one(entry_stat(&meta).size),
+        );
         Ok(())
     }
 
     pub fn rename(&self, from_raw: &str, to_raw: &str) -> Result<(), WorkspaceError> {
+        self.rename_in(&Roots::new(), from_raw, to_raw)
+    }
+
+    fn rename_in(&self, roots: &Roots, from_raw: &str, to_raw: &str) -> Result<(), WorkspaceError> {
         let from =
             WsPath::parse(from_raw).map_err(|failure| WorkspaceError::at(from_raw, failure))?;
         let to = WsPath::parse(to_raw).map_err(|failure| WorkspaceError::at(to_raw, failure))?;
-        if from.is_root() || to.is_root() {
+        if from.is_root()
+            || to.is_root()
+            || roots.contains_key(&from)
+            || roots.contains_key(&to)
+            || queue::edge(roots, &from) != queue::edge(roots, &to)
+        {
             return Err(WorkspaceError::new(&from, Failure::InvalidPath));
         }
         if from == to {
-            return fs::symlink_metadata(self.host_path(&from))
+            return resolve(self, roots, &from)?
+                .metadata()
                 .map(drop)
                 .map_err(host_failure(&from));
         }
@@ -1254,10 +1379,10 @@ impl PoolState {
             return Err(WorkspaceError::new(&to, Failure::InvalidPath));
         }
         let _guard = self.lock_paths(&[&from, &to])?;
-        let source_path = self.host_path(&from);
-        let destination = self.host_path(&to);
-        let source = fs::symlink_metadata(&source_path).map_err(host_failure(&from))?;
-        let replaced = match fs::symlink_metadata(&destination) {
+        let source_path = resolve(self, roots, &from)?;
+        let destination = resolve(self, roots, &to)?;
+        let source = source_path.metadata().map_err(host_failure(&from))?;
+        let replaced = match destination.metadata() {
             Ok(meta) if meta.is_dir() && !source.is_dir() => {
                 return Err(WorkspaceError::new(&to, Failure::IsADirectory));
             }
@@ -1268,15 +1393,20 @@ impl PoolState {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(WorkspaceError::io(&to, &error)),
         };
-        let growth = destination
-            .as_os_str()
-            .len()
-            .saturating_sub(source_path.as_os_str().len());
-        if source.is_dir() && growth > 0 {
-            check_moved_paths(&source_path, growth).map_err(host_failure(&to))?;
+        let visible = self.host_path(&to).as_os_str().len();
+        if source.is_dir() && visible > self.host_path(&from).as_os_str().len() {
+            check_moved_paths(source_path.clone(), visible).map_err(host_failure(&to))?;
         }
-        fs::rename(source_path, destination).map_err(host_failure(&to))?;
+        source_path
+            .rename(&destination)
+            .map_err(host_failure(&to))?;
         if let Some(meta) = replaced {
+            queue::account(
+                roots,
+                &to,
+                queue::Counts::default(),
+                queue::Counts::one(entry_stat(&meta).size),
+            );
             if !meta.is_dir() {
                 self.shared.ledger.release_bytes(&self.ledger, meta.len());
             }
@@ -1287,57 +1417,76 @@ impl PoolState {
 
     #[must_use]
     pub fn usage(&self) -> PoolUsage {
-        self.shared.ledger.usage(&self.ledger)
+        self.shared
+            .ledger
+            .usage(&self.ledger, self.shared.max_call_bytes)
     }
 }
 
-fn check_moved_paths(source: &Path, growth: usize) -> io::Result<()> {
-    let children = |dir: &Path| -> io::Result<Vec<_>> {
-        let prefix = dir.as_os_str().len() + growth + 1;
+fn check_moved_paths(mut dir: Location, visible: usize) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let base = dir.name.as_os_str().len();
+    let children = |dir: &Location| -> io::Result<Vec<_>> {
+        let opened = dir.open()?;
+        let prefix = visible + (dir.name.as_os_str().len() - base) + 1;
         let mut directories = Vec::new();
-        for entry in fs::read_dir(dir)? {
+        for entry in Location::children(&opened)? {
             let entry = entry?;
-            let name = entry.file_name();
+            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
             if prefix + name.len() > MAX_HOST_PATH_BYTES {
                 return Err(io::ErrorKind::InvalidFilename.into());
             }
-            if entry.file_type()?.is_dir() {
-                directories.push(name);
+            if rustix::fs::FileType::from_raw_mode(
+                rustix::fs::statat(&opened, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+            ) == rustix::fs::FileType::Directory
+            {
+                directories.push(name.to_owned());
             }
         }
         Ok(directories)
     };
-    let mut dir = source.to_owned();
     let mut stack = vec![children(&dir)?];
     while let Some(siblings) = stack.last_mut() {
         if let Some(child) = siblings.pop() {
-            dir.push(child);
+            dir.name.push(child);
             stack.push(children(&dir)?);
         } else {
             stack.pop();
-            dir.pop();
+            dir.name.pop();
         }
     }
     Ok(())
 }
 
-fn entry_stat(meta: &fs::Metadata) -> EntryStat {
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
-    EntryStat {
-        kind: if meta.is_dir() {
-            EntryKind::Directory
-        } else {
-            EntryKind::File
-        },
-        size: if meta.is_dir() { 0 } else { meta.len() },
-        modified_ms,
+impl EntryStat {
+    fn from_unix(kind: rustix::fs::FileType, len: u64, seconds: i64, nanos: i128) -> Self {
+        use rustix::fs::FileType;
+
+        let directory = kind == FileType::Directory;
+        let millis = i128::from(seconds) * 1000 + nanos / 1_000_000;
+        Self {
+            kind: if directory {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            size: if directory { 0 } else { len },
+            modified_ms: u64::try_from(millis.max(0)).unwrap_or(u64::MAX),
+        }
     }
+}
+
+fn entry_stat(meta: &fs::Metadata) -> EntryStat {
+    EntryStat::from_unix(
+        if meta.is_dir() {
+            rustix::fs::FileType::Directory
+        } else {
+            rustix::fs::FileType::RegularFile
+        },
+        meta.len(),
+        meta.mtime(),
+        i128::from(meta.mtime_nsec()),
+    )
 }
 
 fn read_at(
@@ -1365,8 +1514,10 @@ fn read_at(
 
 #[derive(Debug)]
 pub struct WorkspaceFile {
+    held: Mutex<std::sync::Weak<File>>,
     path: WsPath,
     file: File,
+    _writer_lock: Arc<dekopon_sync::FileLockGuard>,
 }
 
 impl WorkspaceFile {
@@ -1385,6 +1536,7 @@ impl WorkspaceFile {
 // and an abandoned handle all end here.
 #[derive(Debug)]
 struct Staging {
+    path_bytes: usize,
     pool: Arc<Pool>,
     path: WsPath,
     file: File,
@@ -1397,32 +1549,44 @@ const fn allocation(end: u64) -> u64 {
     end.div_ceil(BLOCK).saturating_mul(BLOCK)
 }
 
-impl Staging {
-    fn grow_to(&mut self, end: u64) -> Result<(), WorkspaceError> {
-        if end <= self.reserved {
+impl PoolState {
+    fn reserve_growth(&self, path: &WsPath, reserved: u64, end: u64) -> Result<(), WorkspaceError> {
+        if end <= reserved {
             return Ok(());
         }
-        self.pool
-            .shared
+        self.shared
             .ledger
-            .reserve_growth(&self.pool.ledger, self.reserved..end)
-            .map_err(|refusal| self.pool.refuse(&self.path, refusal))?;
-        self.reserved = end;
-        Ok(())
+            .reserve_growth(&self.ledger, reserved..end)
+            .map_err(|refusal| self.refuse(path, refusal))
     }
 
+    fn hold_write(&self, path: &WsPath, start: u64, end: u64) -> Result<DiskHold, WorkspaceError> {
+        let bytes = allocation(end) - start;
+        self.shared
+            .ledger
+            .hold_disk(bytes)
+            .map_err(|refusal| self.refuse(path, refusal))?;
+        Ok(DiskHold {
+            shared: Arc::clone(&self.shared),
+            bytes,
+        })
+    }
+}
+
+impl Staging {
     // Admission counts allocation, not length: filling a hole allocates without growing the file,
     // and the filesystem allocates whole blocks.
     fn reserve_write(&mut self, offset: u64, end: u64) -> Result<DiskHold, WorkspaceError> {
         let start = offset.min(self.reserved) / BLOCK * BLOCK;
-        self.grow_to(end)?;
-        let bytes = allocation(end) - start;
-        let shared = Arc::clone(&self.pool.shared);
-        if let Err(refusal) = shared.ledger.hold_disk(bytes) {
-            self.reconcile()?;
-            return Err(self.pool.refuse(&self.path, refusal));
+        self.pool.reserve_growth(&self.path, self.reserved, end)?;
+        self.reserved = self.reserved.max(end);
+        match self.pool.hold_write(&self.path, start, end) {
+            Ok(hold) => Ok(hold),
+            Err(error) => {
+                self.reconcile()?;
+                Err(error)
+            }
         }
-        Ok(DiskHold { shared, bytes })
     }
 
     fn reconcile(&mut self) -> Result<FileVersion, WorkspaceError> {
@@ -1438,8 +1602,8 @@ impl Staging {
         Ok(FileVersion::of(&meta))
     }
 
-    fn copy_from(&mut self, dest: &Path) -> Result<(), WorkspaceError> {
-        match File::open(dest) {
+    fn copy_from(&mut self, dest: &Location) -> Result<(), WorkspaceError> {
+        match dest.open() {
             Ok(mut source) => self.copy_open(&mut source),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(WorkspaceError::io(&self.path, &error)),
@@ -1486,6 +1650,7 @@ impl Staging {
     }
 }
 
+#[derive(Debug)]
 struct DiskHold {
     shared: Arc<Shared>,
     bytes: u64,
@@ -1495,101 +1660,6 @@ impl Drop for DiskHold {
     fn drop(&mut self) {
         self.shared.ledger.settle_disk(self.bytes);
     }
-}
-
-struct Swap {
-    dest: PathBuf,
-    backup: Option<(PathBuf, fs::Metadata)>,
-}
-
-impl Swap {
-    fn undo(self) {
-        let undone = match &self.backup {
-            Some((backup, _)) => fs::rename(backup, &self.dest),
-            None => fs::remove_file(&self.dest),
-        };
-        if let Err(error) = undone {
-            dekopon_core::error_event!(
-                event: "storage_fs_publish_undo_failed",
-                class: error.kind(),
-                error: &error,
-                storage.fs.check = "publish-undo"
-            );
-        }
-    }
-}
-
-// Each replaced file is hard-linked aside under the per-path lock before its rename, so an
-// error renames earlier swaps back and two publishes can't both credit the same replaced bytes.
-fn publish_all(
-    pool: &Pool,
-    mut writes: Vec<Staging>,
-    deferred: Option<&Invocation>,
-) -> Result<(), WorkspaceError> {
-    let versions = writes
-        .iter_mut()
-        .map(Staging::reconcile)
-        .collect::<Result<Vec<_>, _>>()?;
-    let paths = writes
-        .iter()
-        .map(|staging| &staging.path)
-        .collect::<Vec<_>>();
-    let _guard = pool.lock_paths(&paths)?;
-    let mut swaps = Vec::with_capacity(writes.len());
-    for staging in &writes {
-        match swap_in(pool, staging) {
-            Ok(swap) => swaps.push(swap),
-            Err(error) => {
-                for swap in swaps.into_iter().rev() {
-                    swap.undo();
-                }
-                return Err(error);
-            }
-        }
-    }
-    for ((staging, swap), version) in writes.iter_mut().zip(swaps).zip(versions) {
-        staging.published = true;
-        if let Some((backup, meta)) = swap.backup {
-            remove_stage_file(&backup);
-            pool.shared.ledger.release_bytes(&pool.ledger, meta.len());
-            BrokerLedger::release_entry(&pool.ledger);
-            if let Some(invocation) = deferred
-                && invocation.changed_since_start(&meta)
-                && !pool.placed.lock().contains(&FileVersion::of(&meta))
-            {
-                dekopon_core::warn_event!(
-                    event: "storage_fs_commit_replaced_newer",
-                    class: "replaced-newer",
-                    storage.fs.path = %staging.path,
-                    invocation.id = %invocation.id
-                );
-            }
-        }
-        pool.placed.lock().insert(version);
-    }
-    Ok(())
-}
-
-fn swap_in(pool: &Pool, staging: &Staging) -> Result<Swap, WorkspaceError> {
-    let path = &staging.path;
-    let dest = pool.host_path(path);
-    let backup = match fs::symlink_metadata(&dest) {
-        Ok(meta) if meta.is_dir() => return Err(WorkspaceError::new(path, Failure::IsADirectory)),
-        Ok(meta) => {
-            let backup = pool.stage_name();
-            fs::hard_link(&dest, &backup).map_err(host_failure(path))?;
-            Some((backup, meta))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(WorkspaceError::io(path, &error)),
-    };
-    if let Err(error) = fs::rename(&staging.temp, &dest) {
-        if let Some((backup, _)) = &backup {
-            remove_stage_file(backup);
-        }
-        return Err(WorkspaceError::io(path, &error));
-    }
-    Ok(Swap { dest, backup })
 }
 
 impl Drop for Staging {
@@ -1622,6 +1692,7 @@ fn remove_stage_file(path: &Path) {
 #[derive(Debug)]
 pub struct StagedFile {
     staging: Staging,
+    owner: Option<std::sync::Weak<Mutex<SessionRoots>>>,
 }
 
 impl StagedFile {
@@ -1655,8 +1726,24 @@ impl StagedFile {
     }
 
     pub fn publish(self) -> Result<(), WorkspaceError> {
+        let Some(owner) = &self.owner else {
+            return self.publish_in(&Roots::new());
+        };
+        let owner = owner
+            .upgrade()
+            .ok_or_else(|| WorkspaceError::new(&self.staging.path, Failure::Closed))?;
+        let state = owner.lock();
+        if state.closed {
+            return Err(WorkspaceError::new(&self.staging.path, Failure::Closed));
+        }
+        self.publish_in(&state.roots)
+    }
+
+    fn publish_in(mut self, roots: &Roots) -> Result<(), WorkspaceError> {
         let pool = Arc::clone(&self.staging.pool);
-        publish_all(&pool, vec![self.staging], None)
+        let write = Pending::write(&mut self.staging, Expect::Any)?;
+        let _guard = pool.lock_paths(&[&write.path])?;
+        apply(&pool, roots, &mut [write], None).map(drop)
     }
 
     // Under the path lock every publisher takes, so nothing lands between the check and the rename.
@@ -1685,16 +1772,13 @@ impl StagedFile {
     pub fn discard(self) {}
 }
 
-#[derive(Debug)]
-pub struct FileWrite {
-    pub path: String,
-    pub bytes: Vec<u8>,
-}
-
 #[derive(Debug, thiserror::Error)]
-pub enum CommitFilesError {
-    #[error("the files exceed this invocation's storage limits")]
-    Limit(#[source] StorageHostError),
+pub enum QueueError {
+    #[error("operation at {path} exceeds this invocation's storage limits")]
+    Limit {
+        path: String,
+        source: StorageHostError,
+    },
     #[error(transparent)]
     Entry(#[from] WorkspaceError),
 }
@@ -1717,17 +1801,31 @@ impl Invocation {
 }
 
 #[derive(Debug)]
+struct SessionRoots {
+    roots: Roots,
+    closed: bool,
+}
+
+#[derive(Debug)]
 pub struct WorkspaceSession {
     pool: Arc<Pool>,
     invocation: Invocation,
     access: StorageAccess,
     base_token: String,
     limits: StorageLimits,
-    committed: Vec<Staging>,
+    pending: Vec<Pending>,
+    private_conditions: HashMap<std::os::fd::RawFd, Arc<File>>,
+    roots: Arc<Mutex<SessionRoots>>,
     pub(crate) operations: u64,
     pub(crate) read_bytes: u64,
     pub(crate) write_bytes: u64,
     pub(crate) quota_denials: u64,
+}
+
+impl Drop for WorkspaceSession {
+    fn drop(&mut self) {
+        self.roots.lock().closed = true;
+    }
 }
 
 impl WorkspaceSession {
@@ -1749,7 +1847,12 @@ impl WorkspaceSession {
             access,
             base_token,
             limits,
-            committed: Vec::new(),
+            pending: Vec::new(),
+            private_conditions: HashMap::new(),
+            roots: Arc::new(Mutex::new(SessionRoots {
+                roots: Roots::new(),
+                closed: false,
+            })),
             operations: 0,
             read_bytes: 0,
             write_bytes: 0,
@@ -1791,14 +1894,19 @@ impl WorkspaceSession {
     pub fn charge_write(&mut self, bytes: usize) -> Result<(), StorageHostError> {
         self.charge_call()?;
         let bytes = bytes as u64;
-        let total = self.write_bytes.saturating_add(bytes);
-        if bytes > self.limits.max_write_bytes_per_call
-            || total > self.limits.max_write_bytes_per_invocation
-        {
+        if bytes > self.write_allowance() {
             return Err(StorageHostError::QuotaExceeded);
         }
-        self.write_bytes = total;
+        self.write_bytes += bytes;
         Ok(())
+    }
+
+    fn write_allowance(&self) -> u64 {
+        self.limits.max_write_bytes_per_call.min(
+            self.limits
+                .max_write_bytes_per_invocation
+                .saturating_sub(self.write_bytes),
+        )
     }
 
     pub fn charge_call(&mut self) -> Result<(), StorageHostError> {
@@ -1815,44 +1923,37 @@ impl WorkspaceSession {
         }
     }
 
-    pub fn commit(&mut self, staged: StagedFile) {
-        self.committed.push(staged.staging);
-    }
-
-    pub fn commit_files(&mut self, files: &[FileWrite]) -> Result<(), CommitFilesError> {
-        self.writable(files.first().map_or("", |file| file.path.as_str()))?;
-        let bytes = files
-            .iter()
-            .fold(0_usize, |sum, file| sum.saturating_add(file.bytes.len()));
-        self.charge_write(bytes).map_err(CommitFilesError::Limit)?;
-        let staged = files
-            .iter()
-            .map(|file| {
-                let mut staged = self.pool.stage(&file.path, StageFrom::Empty)?;
-                staged.write_at(0, &file.bytes)?;
-                Ok(staged.staging)
-            })
-            .collect::<Result<Vec<_>, WorkspaceError>>()?;
-        self.committed.extend(staged);
-        Ok(())
-    }
-
     #[must_use]
     pub fn has_commits(&self) -> bool {
-        !self.committed.is_empty()
+        !self.pending.is_empty()
     }
 
     // All or none on error only: a crash between renames leaves the earlier ones published.
-    pub fn finish(self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
-        let committed = self.committed.len() as u64;
-        let published =
-            succeeded.then(|| publish_all(&self.pool, self.committed, Some(&self.invocation)));
-        if let Some(Err(error)) = &published {
-            dekopon_core::warn_event!(
-                event: "storage_fs_publish_failed",
-                class: error.failure.label(),
-                error: error
-            );
+    pub fn finish(mut self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
+        self.roots.lock().closed = true;
+        let committed = self.pending.len() as u64;
+        if succeeded && !self.pending.is_empty() {
+            let paths = self.pending.iter().map(|op| &op.path).collect::<Vec<_>>();
+            self.pool
+                .lock_paths(&paths)
+                .and_then(|_guard| {
+                    apply(
+                        &self.pool,
+                        &Roots::new(),
+                        &mut self.pending,
+                        Some(&self.invocation),
+                    )
+                })
+                .map_err(|error| {
+                    dekopon_core::warn_event!(
+                        event: "storage_fs_publish_failed",
+                        class: error.failure.label(),
+                        error: &error,
+                        storage.fs.path = %error.path,
+                        invocation.id = %self.invocation.id
+                    );
+                    StorageHostError::QueueRefused(error)
+                })?;
         }
         let counters = [
             self.operations,
@@ -1872,9 +1973,6 @@ impl WorkspaceSession {
             write_bytes: self.write_bytes,
             evidence_commitment: commitment(DOMAIN_DECISION_EVIDENCE, &fields),
         };
-        if matches!(published, Some(Err(_))) {
-            return Err(StorageHostError::Io);
-        }
         Ok(evidence)
     }
 }
@@ -1890,6 +1988,8 @@ mod tests {
     const FLOOR: u64 = 1024 * MIB;
 
     thread_local! {
+        pub(super) static LIST_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static APPLY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static CARRY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
@@ -1920,7 +2020,7 @@ mod tests {
             lock_timeout_ms: 20,
             ..StorageLimits::default()
         };
-        let workspace = Workspace::boot(dir.path(), &limits).unwrap();
+        let workspace = Workspace::boot(dir.path(), &limits, writer_lock()).unwrap();
         let pool = pool(&workspace);
         put(&pool, "file", b"old");
         let held = pool
@@ -1986,7 +2086,7 @@ mod tests {
             lock_timeout_ms: 10,
             ..StorageLimits::default()
         };
-        let workspace = Workspace::boot(dir.path(), &limits).unwrap();
+        let workspace = Workspace::boot(dir.path(), &limits, writer_lock()).unwrap();
         let pool = channel_pool(&workspace, "first");
         let other = channel_pool(&workspace, "second");
         pool.create_directory("dir").unwrap();
@@ -2008,10 +2108,49 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_lock_deadline_leaves_every_path_and_reservation_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = StorageLimits {
+            lock_timeout_ms: 10,
+            ..StorageLimits::default()
+        };
+        let workspace = Workspace::boot(dir.path(), &limits, writer_lock()).unwrap();
+        let pool = pool(&workspace);
+        let mut call = WorkspaceSession::begin(
+            Arc::clone(&pool),
+            "queue".parse().unwrap(),
+            StorageAccess::ReadWrite,
+            String::new(),
+            limits,
+        );
+        call.queue(&[
+            Op::CreateDirectory("a"),
+            Op::Write {
+                path: "z",
+                bytes: b"new",
+                expect: Expect::Any,
+            },
+        ])
+        .unwrap();
+        let _held = pool.lock_paths(&[&WsPath::parse("z").unwrap()]).unwrap();
+        assert!(matches!(
+            call.finish(true),
+            Err(StorageHostError::QueueRefused(WorkspaceError {
+                failure: Failure::Io,
+                ..
+            }))
+        ));
+        assert_eq!(pool.stat("a").unwrap(), None);
+        assert_eq!(pool.stat("z").unwrap(), None);
+        assert_eq!(pool.usage().files, 0);
+        assert_eq!(pool.usage().used_bytes, 0);
+    }
+
+    #[test]
     fn a_directory_rename_counts_encoded_bytes_through_the_last_empty_directory() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let workspace = Workspace::boot(&root, &StorageLimits::default()).unwrap();
+        let workspace = Workspace::boot(&root, &StorageLimits::default(), writer_lock()).unwrap();
         let pool = pool(&workspace);
         pool.create_directory("d").unwrap();
         let mut suffix = String::new();
@@ -2038,6 +2177,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let file = WorkspaceFile {
+            held: Mutex::default(),
+            _writer_lock: writer_lock(),
             path: WsPath::parse("/private-name").unwrap(),
             file: File::create(dir.path().join("write-only")).unwrap(),
         };
@@ -2053,6 +2194,332 @@ mod tests {
         let errno = rustix::io::Errno::BADF.raw_os_error().to_string();
         assert_eq!(events[0].field("error.errno"), Some(errno.as_str()));
         assert!(!capture.text().contains("private-name"));
+    }
+
+    fn writer_lock() -> Arc<dekopon_sync::FileLockGuard> {
+        Arc::new(
+            dekopon_sync::FileLock::new("test", Duration::ZERO, None)
+                .try_acquire(tempfile::tempfile().unwrap(), None)
+                .unwrap(),
+        )
+    }
+
+    fn writer() -> (tempfile::TempDir, WorkspaceSession) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+        (
+            root,
+            WorkspaceSession::begin(
+                pool(&workspace),
+                "writer".parse().unwrap(),
+                StorageAccess::ReadWrite,
+                String::new(),
+                StorageLimits::default(),
+            ),
+        )
+    }
+
+    fn list_during_write(pool: &Arc<Pool>, write: impl FnOnce() + Send) -> Listing {
+        use std::sync::mpsc::sync_channel;
+
+        let reader = WorkspaceSession::begin(
+            Arc::clone(pool),
+            "reader".parse().unwrap(),
+            StorageAccess::ReadOnly,
+            String::new(),
+            StorageLimits::default(),
+        );
+        let (start, ready) = sync_channel(0);
+        let (blocked, waiting) = sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(pool.locks.try_lock([WsPath::parse("d").unwrap()]).is_err());
+                blocked.send(()).unwrap();
+                write();
+            });
+            LIST_GAP.set(Some(Box::new(move || {
+                start.send(()).unwrap();
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            })));
+            reader.list("d", None, 10).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_queued_directory_replacement_waits_for_the_whole_listing() {
+        let (_root, mut call) = writer();
+        let pool = call.pool();
+        pool.create_directory("d").unwrap();
+        put(&pool, "d/x", b"old");
+        let before = pool.list("d", None, 10).unwrap();
+        call.queue(&[
+            Op::Remove {
+                path: "d/x",
+                unchanged: None,
+            },
+            Op::Remove {
+                path: "d",
+                unchanged: None,
+            },
+            Op::CreateDirectory("d"),
+            Op::Write {
+                path: "d/x",
+                bytes: b"longer",
+                expect: Expect::Any,
+            },
+        ])
+        .unwrap();
+        let listing = list_during_write(&pool, move || {
+            call.finish(true).unwrap();
+        });
+        assert_eq!(listing, before);
+        assert_eq!(listing.entries[0].stat.size, 3);
+        assert_eq!(pool.stat("d/x").unwrap().unwrap().size, 6);
+    }
+
+    #[test]
+    fn another_session_removing_a_child_waits_for_the_whole_listing() {
+        let (_root, mut call) = writer();
+        let pool = call.pool();
+        pool.create_directory("d").unwrap();
+        put(&pool, "d/x", b"old");
+        put(&pool, "d/y", b"kept");
+        let before = pool.list("d", None, 10).unwrap();
+        let listing = list_during_write(&pool, move || call.remove("d/x").unwrap());
+        assert_eq!(listing, before);
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(pool.stat("d/x").unwrap(), None);
+    }
+
+    #[test]
+    fn a_root_listing_skips_a_vanished_entry_and_can_resume() {
+        let (_root, mut call) = writer();
+        let pool = call.pool();
+        put(&pool, "x", b"old");
+        put(&pool, "y", b"kept");
+        LIST_GAP.set(Some(Box::new(move || call.remove("x").unwrap())));
+        let page = pool.list("/", None, 1).unwrap();
+        assert!(page.entries.is_empty());
+        assert_eq!(page.next_cursor.as_deref(), Some("x"));
+        let rest = pool.list("/", page.next_cursor.as_deref(), 1).unwrap();
+        assert_eq!(rest.entries[0].name, "y");
+    }
+
+    #[test]
+    fn listing_stats_a_dangling_link_without_following_it() {
+        let (_root, call) = writer();
+        let pool = call.pool();
+        std::os::unix::fs::symlink("missing", host(&pool, "link")).unwrap();
+        let listing = call.list("/", None, 10).unwrap();
+        assert_eq!(listing.entries[0].stat, call.stat("link").unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_reader_between_apply_steps_never_sees_a_missing_replaced_child_or_cancelled_write() {
+        let (_root, mut call) = writer();
+        let pool = call.pool();
+        pool.create_directory("d").unwrap();
+        put(&pool, "d/x", b"old");
+        let remove = |path| Op::Remove {
+            path,
+            unchanged: None,
+        };
+        let write = |path| Op::Write {
+            path,
+            bytes: b"new",
+            expect: Expect::Any,
+        };
+        call.queue(&[
+            remove("d/x"),
+            remove("d"),
+            Op::CreateDirectory("d"),
+            write("d/x"),
+            write("x"),
+            remove("x"),
+            write("z"),
+        ])
+        .unwrap();
+        let reader = WorkspaceSession::begin(
+            pool,
+            "observer".parse().unwrap(),
+            StorageAccess::ReadOnly,
+            String::new(),
+            StorageLimits::default(),
+        );
+        let steps = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&steps);
+        APPLY_GAP.set(Some(Box::new(move || {
+            assert_eq!(reader.open("d/x").unwrap().read_at(0, 4).unwrap(), b"new");
+            assert_eq!(reader.stat("x").unwrap(), None);
+            assert_eq!(
+                reader.stat("z").unwrap().is_some(),
+                seen.fetch_add(1, Ordering::Relaxed) != 0
+            );
+        })));
+        call.finish(true).unwrap();
+        APPLY_GAP.set(None);
+        assert_eq!(steps.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_process_exit_between_steps_leaves_whole_trees_and_boot_discards_staging() {
+        const ROOT: &str = "DEKOPON_TEST_WORKSPACE_EXIT_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let workspace =
+                Workspace::boot(Path::new(&root), &StorageLimits::default(), writer_lock())
+                    .unwrap();
+            let pool = pool(&workspace);
+            pool.create_directory("a").unwrap();
+            let mut call = WorkspaceSession::begin(
+                pool,
+                "interrupted".parse().unwrap(),
+                StorageAccess::ReadWrite,
+                String::new(),
+                StorageLimits::default(),
+            );
+            for (dir, path) in [("a", "a/file"), ("b", "b/file")] {
+                call.queue(&[
+                    Op::CreateDirectory(dir),
+                    Op::Write {
+                        path,
+                        bytes: b"whole",
+                        expect: Expect::Absent,
+                    },
+                ])
+                .unwrap();
+            }
+            APPLY_GAP.set(Some(Box::new(|| std::process::exit(86))));
+            call.finish(true).unwrap();
+            panic!("missing interruption");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "workspace::tests::a_process_exit_between_steps_leaves_whole_trees_and_boot_discards_staging"])
+            .env(ROOT, root.path()).status().unwrap();
+        assert_eq!(status.code(), Some(86));
+        for _ in 0..2 {
+            let workspace =
+                Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+            let pool = pool(&workspace);
+            assert_eq!(
+                pool.open("a/file").unwrap().read_at(0, 10).unwrap(),
+                b"whole"
+            );
+            assert_eq!(pool.stat("b").unwrap(), None);
+            assert_eq!(fs::read_dir(&pool.stage).unwrap().count(), 0);
+            assert_eq!((pool.usage().files, pool.usage().used_bytes), (2, 5));
+        }
+    }
+
+    #[test]
+    fn private_writes_create_in_place_and_undo_partial_creation() {
+        let (_root, mut call) = writer();
+        call.queue(&[Op::CreateDirectory("d")]).unwrap();
+        let pool = call.pool();
+        let seq = pool.shared.stage_seq.load(Ordering::Relaxed);
+        let write = |path| Op::Write {
+            path,
+            bytes: b"new",
+            expect: Expect::Any,
+        };
+        call.queue(&[Op::CreateDirectory("d/sub"), write("d/sub/x")])
+            .unwrap();
+        assert_eq!(pool.shared.stage_seq.load(Ordering::Relaxed), seq);
+        let before = pool.usage();
+        let private = fs::read_dir(&pool.stage)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let obstacle = private.join("z");
+        let blocker = obstacle.clone();
+        APPLY_GAP.set(Some(Box::new(move || {
+            File::create(&blocker).unwrap();
+        })));
+        assert!(call.queue(&[write("d/a"), write("d/z")]).is_err());
+        APPLY_GAP.set(None);
+        fs::remove_file(obstacle).unwrap();
+        assert_eq!(call.stat("d/a").unwrap(), None);
+        assert_eq!(pool.usage().files, before.files);
+        assert_eq!(pool.usage().used_bytes, before.used_bytes);
+    }
+
+    #[test]
+    fn dropping_a_private_tree_releases_only_the_reservations_it_made() {
+        let (_root, mut call) = writer();
+        let pool = call.pool();
+        let write = |path| Op::Write {
+            path,
+            bytes: b"new",
+            expect: Expect::Any,
+        };
+        call.queue(&[
+            Op::CreateDirectory("d"),
+            Op::CreateDirectory("d/sub"),
+            write("d/sub/x"),
+        ])
+        .unwrap();
+        let private = fs::read_dir(&pool.stage)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        call.rename("d/sub/x", "d/y").unwrap();
+        call.remove("d/sub").unwrap();
+        call.create_directory("d/sub").unwrap();
+        call.queue(&[write("d/sub/x"), write("d/y")]).unwrap();
+        call.rename("d/y", "d/sub/x").unwrap();
+        fs::write(private.join("unaccounted"), b"foreign").unwrap();
+        drop(call);
+        assert_eq!(pool.usage().files, 0);
+        assert_eq!(pool.usage().used_bytes, 0);
+    }
+
+    #[test]
+    fn a_private_call_reserves_the_whole_batch_before_creating_any_entry() {
+        let (_root, mut call) = writer();
+        call.queue(&[Op::CreateDirectory("d")]).unwrap();
+        let pool = call.pool();
+        pool.shared.ledger.fake_free.store(
+            FsConfig::default().min_free_disk_bytes + BLOCK,
+            Ordering::Release,
+        );
+        let write = |path| Op::Write {
+            path,
+            bytes: b"x",
+            expect: Expect::Any,
+        };
+        APPLY_GAP.set(Some(Box::new(|| panic!("acted before admission"))));
+        let result = call.queue(&[write("d/a"), write("d/b")]);
+        APPLY_GAP.set(None);
+        let Err(QueueError::Entry(error)) = result else {
+            panic!("expected a disk refusal")
+        };
+        assert_eq!(refused(error).limit, QuotaLimit::FreeDisk);
+        assert_eq!(pool.usage().files, 1);
+        assert_eq!(pool.usage().used_bytes, 0);
+        call.queue(&[write("d/b")]).unwrap();
+    }
+
+    #[test]
+    fn repeated_conditions_share_one_duplicate_until_the_queue_drops() {
+        let (_root, mut call) = writer();
+        put(&call.pool(), "x", b"old");
+        let file = call.open("x").unwrap();
+        for _ in 0..64 {
+            call.queue(&[Op::Remove {
+                path: "x",
+                unchanged: Some(&file),
+            }])
+            .unwrap();
+        }
+        assert_eq!(file.held.lock().strong_count(), 64);
+        drop(call);
+        assert_eq!(file.held.lock().strong_count(), 0);
     }
 
     fn refused(error: WorkspaceError) -> QuotaRefusal {
@@ -2075,6 +2542,7 @@ mod tests {
                 fs: config,
                 ..StorageLimits::default()
             },
+            writer_lock(),
         )
         .unwrap();
         let headroom = |bytes| {
@@ -2125,7 +2593,8 @@ mod tests {
     #[test]
     fn a_failed_record_write_never_publishes_a_spool() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
+        let workspace =
+            Workspace::boot(dir.path(), &StorageLimits::default(), writer_lock()).unwrap();
         let pool = pool(&workspace);
         let source = tempfile::tempfile().unwrap();
         source.write_all_at(b"abc", 0).unwrap();
@@ -2138,7 +2607,8 @@ mod tests {
     #[test]
     fn a_restart_between_record_and_publish_discards_the_unpublished_spool() {
         let dir = tempfile::tempdir().unwrap();
-        let boot = || Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
+        let boot =
+            || Workspace::boot(dir.path(), &StorageLimits::default(), writer_lock()).unwrap();
         let workspace = boot();
         let source = tempfile::tempfile().unwrap();
         source.write_all_at(b"abc", 0).unwrap();
@@ -2207,7 +2677,8 @@ mod tests {
     #[test]
     fn a_carry_copies_the_bytes_of_the_source_file_whose_mtime_it_checked() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
+        let workspace =
+            Workspace::boot(dir.path(), &StorageLimits::default(), writer_lock()).unwrap();
         let source = channel_pool(&workspace, "c");
         put(&source, "plan.md", b"before the move");
         let checked = fs::metadata(host(&source, "plan.md"))
@@ -2241,7 +2712,8 @@ mod tests {
     #[test]
     fn a_destination_file_published_after_the_carry_checked_its_path_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
+        let workspace =
+            Workspace::boot(dir.path(), &StorageLimits::default(), writer_lock()).unwrap();
         put(&channel_pool(&workspace, "c"), "plan.md", b"source copy");
         let destination = channel_pool(&workspace, "moved");
         let publishing = Arc::clone(&destination);

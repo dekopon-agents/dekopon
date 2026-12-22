@@ -6,7 +6,7 @@ use std::{
 
 use dekopon_core::CallUsage;
 use dekopon_storage_host::{
-    CommitFilesError, Durability, FileStat, FileWrite, OpenOptions, Pool, QuotaLimit, StagedFile,
+    Durability, Expect, FileStat, Op, OpenOptions, QueueError, QuotaLimit, StagedFile,
     StorageEvidence, StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile,
     WorkspaceSession,
 };
@@ -15,7 +15,25 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::{StorageRejection, StoreState, bindings};
 
-use bindings::dekopon::storage::{durable_files as durable, jsonl, workspace as ws};
+use bindings::dekopon::storage0_2_0::workspace as ws;
+
+impl crate::BrokerHostError {
+    #[must_use]
+    pub fn workspace_failure_detail(&self) -> Option<dekopon_core::ProviderFailureDetail> {
+        if let Self::Storage {
+            source: StorageHostError::QueueRefused(error),
+        } = self
+        {
+            let reason = error.failure.label();
+            Some(dekopon_core::ProviderFailureDetail::new(
+                reason,
+                &error.path,
+            ))
+        } else {
+            None
+        }
+    }
+}
 
 #[doc(hidden)]
 #[derive(Debug)]
@@ -278,7 +296,7 @@ impl StorageState {
         }
     }
 
-    fn charge(&mut self, path: &str, charge: Charge) -> Result<(Arc<Pool>, u32), ws::StorageError> {
+    fn charge(&mut self, path: &str, charge: Charge) -> Result<u32, ws::StorageError> {
         let (session, violation) = match self {
             Self::Workspace {
                 session: Some(session),
@@ -303,7 +321,7 @@ impl StorageState {
             Charge::Mutate | Charge::Call => session.charge_call().map(|()| 0),
         };
         match charged {
-            Ok(allowed) => Ok((session.pool(), allowed)),
+            Ok(allowed) => Ok(allowed),
             Err(error) => {
                 *violation = Some(StorageRejection::Class(error.class()));
                 Err(ws_failure(path, ws::Failure::Io))
@@ -313,7 +331,10 @@ impl StorageState {
 
     // The session leaves its slot for the blocking work and returns to it after; a worker panic
     // leaves the slot empty, so `finish` fails the invocation instead of publishing.
-    async fn commit_files(&mut self, files: Vec<FileWrite>) -> Result<(), ws::StorageError> {
+    async fn workspace<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut WorkspaceSession) -> Result<T, QueueError> + Send + 'static,
+    ) -> Result<T, ws::StorageError> {
         let (slot, violation) = match self {
             Self::Workspace {
                 session, violation, ..
@@ -331,31 +352,52 @@ impl StorageState {
             *violation = Some(StorageRejection::Interface);
             return Err(ws_failure("", ws::Failure::PermissionDenied));
         };
-        let (mut session, result) = offload_storage(move || {
-            let result = session.commit_files(&files);
+        let (session, result) = offload_storage(move || {
+            let result = work(&mut session);
             (session, result)
         })
         .await
         .map_err(|error| {
             dekopon_core::warn_event!(
-                event: "storage_commit_files_worker_failed",
+                event: "storage_workspace_worker_failed",
                 class: dekopon_core::TaskOutcome::from(error).category()
             );
             ws_failure("", ws::Failure::Io)
         })?;
-        let result = match result {
-            Ok(()) => Ok(()),
-            Err(CommitFilesError::Limit(error)) => {
-                *violation = Some(StorageRejection::Class(error.class()));
-                Err(ws_failure("", ws::Failure::Io))
-            }
-            Err(CommitFilesError::Entry(error)) => {
-                session.note_failure(&error);
-                Err(ws_error(error))
-            }
-        };
         *slot = Some(session);
-        result
+        result.map_err(|error| self.workspace_error(error))
+    }
+
+    fn workspace_error(&mut self, error: QueueError) -> ws::StorageError {
+        match error {
+            QueueError::Limit { path, source } => {
+                if let Self::Workspace { violation, .. } = self {
+                    *violation = Some(StorageRejection::Class(source.class()));
+                }
+                ws_failure(&path, ws::Failure::Io)
+            }
+            QueueError::Entry(error) => {
+                if let Self::Workspace {
+                    session: Some(session),
+                    ..
+                } = self
+                {
+                    session.note_failure(&error);
+                }
+                ws_error(error)
+            }
+        }
+    }
+
+    async fn path_call<T: Send + 'static>(
+        &mut self,
+        path: String,
+        charge: Charge,
+        work: impl FnOnce(&mut WorkspaceSession, &str) -> Result<T, WorkspaceError> + Send + 'static,
+    ) -> Result<T, ws::StorageError> {
+        self.charge(&path, charge)?;
+        self.workspace(move |session| work(session, &path).map_err(Into::into))
+            .await
     }
 
     fn settle<T>(
@@ -401,6 +443,7 @@ fn ws_error(error: WorkspaceError) -> ws::StorageError {
         failure: match error.failure {
             Failure::NotFound => ws::Failure::NotFound,
             Failure::AlreadyExists => ws::Failure::AlreadyExists,
+            Failure::Changed => ws::Failure::Changed,
             Failure::InvalidPath => ws::Failure::InvalidPath,
             Failure::NameTooLong => ws::Failure::NameTooLong,
             Failure::NotADirectory => ws::Failure::NotADirectory,
@@ -455,7 +498,7 @@ impl ws::HostFile for StoreState {
     ) -> wasmtime::Result<Result<Vec<u8>, ws::StorageError>> {
         let file = Arc::clone(&self.table.get(&file)?.file);
         let allowed = match self.storage.charge("", Charge::Read(max_bytes)) {
-            Ok((_, allowed)) => allowed,
+            Ok(allowed) => allowed,
             Err(error) => return Ok(Err(error)),
         };
         let read = blocking("", move || file.read_at(offset, allowed)).await;
@@ -480,7 +523,58 @@ impl ws::HostFile for StoreState {
     }
 }
 
+enum Held {
+    Any,
+    Absent,
+    Unchanged(Arc<WorkspaceFile>),
+}
+
+impl Held {
+    fn borrow(&self) -> Expect<'_> {
+        match self {
+            Self::Any => Expect::Any,
+            Self::Absent => Expect::Absent,
+            Self::Unchanged(file) => Expect::Unchanged(file),
+        }
+    }
+}
+
+enum Request {
+    Directory(String),
+    Write(String, Vec<u8>, Held),
+    Remove(String, Option<Arc<WorkspaceFile>>),
+    Prune(String),
+}
+
+impl Request {
+    fn borrow(&self) -> Op<'_> {
+        match self {
+            Self::Directory(path) => Op::CreateDirectory(path),
+            Self::Write(path, bytes, expect) => Op::Write {
+                path,
+                bytes,
+                expect: expect.borrow(),
+            },
+            Self::Remove(path, unchanged) => Op::Remove {
+                path,
+                unchanged: unchanged.as_deref(),
+            },
+            Self::Prune(path) => Op::PruneDirectory(path),
+        }
+    }
+}
+
 impl StoreState {
+    fn held(&self, expect: ws::Expect) -> wasmtime::Result<Held> {
+        Ok(match expect {
+            ws::Expect::Any => Held::Any,
+            ws::Expect::Absent => Held::Absent,
+            ws::Expect::Unchanged(file) => {
+                Held::Unchanged(Arc::clone(&self.table.get(&file)?.file))
+            }
+        })
+    }
+
     fn take_staged(
         &mut self,
         staged: &Resource<StagedFileResource>,
@@ -514,7 +608,7 @@ impl StoreState {
             Err(error) => return Ok(Err(error)),
         };
         let allowed = match self.storage.charge("", charge) {
-            Ok((_, allowed)) => allowed,
+            Ok(allowed) => allowed,
             Err(error) => {
                 self.return_staged(resource, staged)?;
                 return Ok(Err(error));
@@ -587,30 +681,34 @@ impl ws::HostStagedFile for StoreState {
             drop(offload(move || drop(file)).await);
             return Ok(Err(error));
         }
-        let published = blocking("", move || file.publish()).await;
-        Ok(self.storage.settle(published, |()| 0))
+        Ok(self
+            .storage
+            .workspace(move |session| session.publish(file).map_err(Into::into))
+            .await)
     }
 
     async fn commit(
         &mut self,
         staged: Resource<StagedFileResource>,
+        expect: ws::Expect,
     ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let held = self.held(expect)?;
         let file = match self.take_staged(&staged)? {
             Ok(file) => file,
             Err(error) => return Ok(Err(error)),
         };
-        if let Err(error) = self.storage.charge("", Charge::Mutate) {
-            drop(offload(move || drop(file)).await);
-            return Ok(Err(error));
-        }
-        if let StorageState::Workspace {
-            session: Some(session),
-            ..
-        } = &mut self.storage
+        match self
+            .storage
+            .workspace(move |session| Ok(session.commit(file, held.borrow())))
+            .await
         {
-            session.commit(file);
+            Err(error) => Ok(Err(error)),
+            Ok(Ok(())) => Ok(Ok(())),
+            Ok(Err(refused)) => {
+                self.return_staged(&staged, refused.file)?;
+                Ok(Err(self.storage.workspace_error(refused.error)))
+            }
         }
-        Ok(Ok(()))
     }
 
     async fn discard(&mut self, staged: Resource<StagedFileResource>) -> wasmtime::Result<()> {
@@ -633,13 +731,10 @@ impl ws::Host for StoreState {
         &mut self,
         path: String,
     ) -> wasmtime::Result<Result<Resource<WorkspaceFileResource>, ws::StorageError>> {
-        let pool = match self.storage.charge(&path, Charge::Call) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
-        let at = path.clone();
-        let opened = blocking(&at, move || pool.open(&path)).await;
-        let opened = self.storage.settle(opened, |_| 0);
+        let opened = self
+            .storage
+            .path_call(path, Charge::Call, |session, path| session.open(path))
+            .await;
         Ok(match opened {
             Ok(file) => Ok(self.table.push(WorkspaceFileResource {
                 file: Arc::new(file),
@@ -653,17 +748,17 @@ impl ws::Host for StoreState {
         path: String,
         start: ws::StageFrom,
     ) -> wasmtime::Result<Result<Resource<StagedFileResource>, ws::StorageError>> {
-        let pool = match self.storage.charge(&path, Charge::Mutate) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
         let from = match start {
             ws::StageFrom::Empty => dekopon_storage_host::StageFrom::Empty,
             ws::StageFrom::Current => dekopon_storage_host::StageFrom::Current,
         };
-        let at = path.clone();
-        let staged = blocking(&at, move || pool.stage(&path, from)).await;
-        Ok(match self.storage.settle(staged, |_| 0) {
+        let staged = self
+            .storage
+            .path_call(path, Charge::Mutate, move |session, path| {
+                session.stage(path, from)
+            })
+            .await;
+        Ok(match staged {
             Ok(staged) => Ok(self.table.push(StagedFileResource {
                 staged: Some(staged),
             })?),
@@ -671,33 +766,40 @@ impl ws::Host for StoreState {
         })
     }
 
-    async fn commit_files(
-        &mut self,
-        files: Vec<ws::FileWrite>,
-    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
-        let files = files
-            .into_iter()
-            .map(|file| FileWrite {
-                path: file.path,
-                bytes: file.bytes,
+    async fn queue(&mut self, ops: Vec<ws::Op>) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let mut requests = Vec::with_capacity(ops.len());
+        for op in ops {
+            requests.push(match op {
+                ws::Op::CreateDirectory(path) => Request::Directory(path),
+                ws::Op::Write(write) => {
+                    Request::Write(write.path, write.bytes, self.held(write.expect)?)
+                }
+                ws::Op::Remove(remove) => Request::Remove(
+                    remove.path,
+                    match remove.unchanged {
+                        Some(file) => Some(Arc::clone(&self.table.get(&file)?.file)),
+                        None => None,
+                    },
+                ),
+                ws::Op::PruneDirectory(path) => Request::Prune(path),
+            });
+        }
+        Ok(self
+            .storage
+            .workspace(move |session| {
+                session.queue(&requests.iter().map(Request::borrow).collect::<Vec<_>>())
             })
-            .collect();
-        Ok(self.storage.commit_files(files).await)
+            .await)
     }
 
     async fn stat(
         &mut self,
         path: String,
     ) -> wasmtime::Result<Result<Option<ws::EntryStat>, ws::StorageError>> {
-        let pool = match self.storage.charge(&path, Charge::Call) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
-        let at = path.clone();
-        let stat = blocking(&at, move || pool.stat(&path)).await;
         Ok(self
             .storage
-            .settle(stat, |_| 0)
+            .path_call(path, Charge::Call, |session, path| session.stat(path))
+            .await
             .map(|stat| stat.map(ws_stat)))
     }
 
@@ -707,15 +809,12 @@ impl ws::Host for StoreState {
         cursor: Option<String>,
         max_entries: u32,
     ) -> wasmtime::Result<Result<ws::Listing, ws::StorageError>> {
-        let pool = match self.storage.charge(&dir, Charge::Call) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
-        let at = dir.clone();
-        let listing = blocking(&at, move || pool.list(&dir, cursor.as_deref(), max_entries)).await;
         Ok(self
             .storage
-            .settle(listing, |_| 0)
+            .path_call(dir, Charge::Call, move |session, dir| {
+                session.list(dir, cursor.as_deref(), max_entries)
+            })
+            .await
             .map(|listing| ws::Listing {
                 entries: listing
                     .entries
@@ -733,23 +832,21 @@ impl ws::Host for StoreState {
         &mut self,
         path: String,
     ) -> wasmtime::Result<Result<(), ws::StorageError>> {
-        let pool = match self.storage.charge(&path, Charge::Mutate) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
-        let at = path.clone();
-        let created = blocking(&at, move || pool.create_directory(&path)).await;
-        Ok(self.storage.settle(created, |()| 0))
+        Ok(self
+            .storage
+            .path_call(path, Charge::Mutate, move |session, path| {
+                session.create_directory(path)
+            })
+            .await)
     }
 
     async fn remove(&mut self, path: String) -> wasmtime::Result<Result<(), ws::StorageError>> {
-        let pool = match self.storage.charge(&path, Charge::Mutate) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
-        let at = path.clone();
-        let removed = blocking(&at, move || pool.remove(&path)).await;
-        Ok(self.storage.settle(removed, |()| 0))
+        Ok(self
+            .storage
+            .path_call(path, Charge::Mutate, move |session, path| {
+                session.remove(path)
+            })
+            .await)
     }
 
     async fn rename(
@@ -757,25 +854,22 @@ impl ws::Host for StoreState {
         from: String,
         to: String,
     ) -> wasmtime::Result<Result<(), ws::StorageError>> {
-        let pool = match self.storage.charge(&from, Charge::Mutate) {
-            Ok((pool, _)) => pool,
-            Err(error) => return Ok(Err(error)),
-        };
-        let at = from.clone();
-        let renamed = blocking(&at, move || pool.rename(&from, &to)).await;
-        Ok(self.storage.settle(renamed, |()| 0))
+        Ok(self
+            .storage
+            .path_call(from, Charge::Mutate, move |session, from| {
+                session.rename(from, &to)
+            })
+            .await)
     }
 
     async fn usage(&mut self) -> wasmtime::Result<ws::PoolUsage> {
-        let pool = self
+        let usage = self
             .storage
-            .charge("", Charge::Call)
-            .ok()
-            .map(|(pool, _)| pool);
-        let usage = match pool {
-            Some(pool) => offload(move || pool.usage()).await.ok(),
-            None => None,
-        };
+            .path_call(String::new(), Charge::Call, |session, _| {
+                Ok(session.pool().usage())
+            })
+            .await
+            .ok();
         Ok(usage.map_or(
             ws::PoolUsage {
                 used_bytes: 0,
@@ -783,6 +877,7 @@ impl ws::Host for StoreState {
                 files: 0,
                 max_files: 0,
                 max_file_bytes: 0,
+                max_call_bytes: 0,
                 broker_headroom_bytes: 0,
                 headroom_bytes: 0,
                 limiting: ws::QuotaLimit::PoolBytes,
@@ -793,6 +888,7 @@ impl ws::Host for StoreState {
                 files: usage.files,
                 max_files: usage.max_files,
                 max_file_bytes: usage.max_file_bytes,
+                max_call_bytes: usage.max_call_bytes,
                 broker_headroom_bytes: usage.broker_headroom_bytes,
                 headroom_bytes: usage.headroom_bytes,
                 limiting: ws_limit(usage.limiting),
@@ -801,300 +897,18 @@ impl ws::Host for StoreState {
     }
 }
 
-impl jsonl::Host for StoreState {
-    async fn size(&mut self, name: String) -> wasmtime::Result<Result<u64, jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_size(&name))
-            .await
-            .map_err(map_jsonl_error))
-    }
-
-    async fn read_chunk(
-        &mut self,
-        name: String,
-        offset: u64,
-        max_bytes: u32,
-    ) -> wasmtime::Result<Result<jsonl::Chunk, jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_read_chunk(&name, offset, max_bytes))
-            .await
-            .map(|chunk| jsonl::Chunk {
-                bytes: chunk.bytes,
-                next_offset: chunk.next_offset,
-                eof: chunk.eof,
-            })
-            .map_err(map_jsonl_error))
-    }
-
-    async fn append(
-        &mut self,
-        name: String,
-        expected_size: u64,
-        record: Vec<u8>,
-    ) -> wasmtime::Result<Result<u64, jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_append(&name, expected_size, &record))
-            .await
-            .map_err(map_jsonl_error))
-    }
-
-    async fn replace(
-        &mut self,
-        name: String,
-        expected_size: u64,
-        contents: Vec<u8>,
-    ) -> wasmtime::Result<Result<(), jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_replace(&name, expected_size, &contents))
-            .await
-            .map_err(map_jsonl_error))
-    }
-}
-
-impl durable::HostFile for StoreState {
-    async fn read_at(
-        &mut self,
-        file: Resource<FileResource>,
-        offset: u64,
-        max_bytes: u32,
-    ) -> wasmtime::Result<Result<Vec<u8>, durable::StorageError>> {
-        let handle = self.table.get(&file)?.handle;
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_read_at(handle, offset, max_bytes))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn write_at(
-        &mut self,
-        file: Resource<FileResource>,
-        offset: u64,
-        bytes: Vec<u8>,
-    ) -> wasmtime::Result<Result<(), durable::StorageError>> {
-        let handle = self.table.get(&file)?.handle;
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_write_at(handle, offset, &bytes))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn size(
-        &mut self,
-        file: Resource<FileResource>,
-    ) -> wasmtime::Result<Result<u64, durable::StorageError>> {
-        let handle = self.table.get(&file)?.handle;
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_size(handle))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn truncate(
-        &mut self,
-        file: Resource<FileResource>,
-        size: u64,
-    ) -> wasmtime::Result<Result<(), durable::StorageError>> {
-        let handle = self.table.get(&file)?.handle;
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_truncate(handle, size))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn sync(
-        &mut self,
-        file: Resource<FileResource>,
-        mode: durable::Durability,
-    ) -> wasmtime::Result<Result<(), durable::StorageError>> {
-        let handle = self.table.get(&file)?.handle;
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_sync(handle, map_durability(mode)))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn drop(&mut self, file: Resource<FileResource>) -> wasmtime::Result<()> {
-        let resource = self.table.delete(file)?;
-        self.storage
-            .call(move |tx| tx.vfs_close(resource.handle))
-            .await
-            .map_err(wasmtime::Error::new)
-    }
-}
-
-impl durable::Host for StoreState {
-    async fn open(
-        &mut self,
-        name: String,
-        flags: durable::OpenFlags,
-    ) -> wasmtime::Result<Result<Resource<FileResource>, durable::StorageError>> {
-        let options = OpenOptions {
-            read: flags.contains(durable::OpenFlags::READ),
-            write: flags.contains(durable::OpenFlags::WRITE),
-            create: flags.contains(durable::OpenFlags::CREATE),
-            create_new: flags.contains(durable::OpenFlags::CREATE_NEW),
-            delete_on_close: flags.contains(durable::OpenFlags::DELETE_ON_CLOSE),
-        };
-        let opened = self
-            .storage
-            .call(move |tx| tx.vfs_open(&name, options))
-            .await;
-        Ok(match opened {
-            #[allow(
-                clippy::map_err_ignore,
-                reason = "`ResourceTable::push` fails only with `ResourceTableError::Full`, so the \
-                          discarded value is single-valued and adds nothing to the guest's `Io`"
-            )]
-            Ok(handle) => self
-                .table
-                .push(FileResource { handle })
-                .map_err(wasmtime::Error::new)
-                .map_err(|_| durable::StorageError::Io),
-            Err(error) => Err(map_durable_error(error)),
-        })
-    }
-
-    async fn stat(
-        &mut self,
-        name: String,
-    ) -> wasmtime::Result<Result<Option<durable::FileStat>, durable::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_stat(&name))
-            .await
-            .map(|value| value.map(map_stat))
-            .map_err(map_durable_error))
-    }
-
-    async fn remove(
-        &mut self,
-        name: String,
-        mode: durable::Durability,
-    ) -> wasmtime::Result<Result<(), durable::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_remove(&name, map_durability(mode)))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn rename_atomic(
-        &mut self,
-        from: String,
-        to: String,
-        replace: bool,
-        mode: durable::Durability,
-    ) -> wasmtime::Result<Result<(), durable::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_rename_atomic(&from, &to, replace, map_durability(mode)))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn random_bytes(
-        &mut self,
-        length: u32,
-    ) -> wasmtime::Result<Result<Vec<u8>, durable::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.vfs_random_bytes(length))
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn monotonic_time_ns(&mut self) -> wasmtime::Result<Result<u64, durable::StorageError>> {
-        Ok(self
-            .storage
-            .call(StorageHandle::vfs_monotonic_time_ns)
-            .await
-            .map_err(map_durable_error))
-    }
-
-    async fn wall_time_ms(&mut self) -> wasmtime::Result<Result<u64, durable::StorageError>> {
-        Ok(self
-            .storage
-            .call(StorageHandle::vfs_wall_time_ms)
-            .await
-            .map_err(map_durable_error))
-    }
-}
-
 pub(crate) fn new_table() -> ResourceTable {
     ResourceTable::new()
 }
 
-fn map_stat(stat: FileStat) -> durable::FileStat {
-    durable::FileStat {
-        size: stat.size,
-        identity: stat.identity,
-    }
+mod current {
+    use crate::bindings::dekopon::storage0_2_0::{durable_files as durable, jsonl};
+    include!("storage/namespace.rs");
 }
-fn map_durability(value: durable::Durability) -> Durability {
-    match value {
-        durable::Durability::Data => Durability::Data,
-        durable::Durability::DataAndMetadata => Durability::DataAndMetadata,
-        durable::Durability::Full => Durability::Full,
-    }
-}
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-fn map_jsonl_error(error: StorageHostError) -> jsonl::StorageError {
-    match error {
-        StorageHostError::NotFound => jsonl::StorageError::NotFound,
-        StorageHostError::AlreadyExists => jsonl::StorageError::AlreadyExists,
-        StorageHostError::InvalidName => jsonl::StorageError::InvalidName,
-        StorageHostError::InvalidArgument => jsonl::StorageError::InvalidArgument,
-        StorageHostError::PermissionDenied | StorageHostError::GrantHostMismatch => {
-            jsonl::StorageError::PermissionDenied
-        }
-        StorageHostError::QuotaExceeded | StorageHostError::Arithmetic => {
-            jsonl::StorageError::QuotaExceeded
-        }
-        StorageHostError::Busy => jsonl::StorageError::Busy,
-        StorageHostError::Timeout => jsonl::StorageError::Timeout,
-        StorageHostError::Unsupported => jsonl::StorageError::Unsupported,
-        StorageHostError::Corrupt { .. } | StorageHostError::CorruptLayout { .. } => {
-            jsonl::StorageError::Corrupt
-        }
-        _ => jsonl::StorageError::Io,
-    }
-}
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-fn map_durable_error(error: StorageHostError) -> durable::StorageError {
-    match error {
-        StorageHostError::NotFound => durable::StorageError::NotFound,
-        StorageHostError::AlreadyExists => durable::StorageError::AlreadyExists,
-        StorageHostError::InvalidName => durable::StorageError::InvalidName,
-        StorageHostError::InvalidArgument => durable::StorageError::InvalidArgument,
-        StorageHostError::PermissionDenied | StorageHostError::GrantHostMismatch => {
-            durable::StorageError::PermissionDenied
-        }
-        StorageHostError::QuotaExceeded | StorageHostError::Arithmetic => {
-            durable::StorageError::QuotaExceeded
-        }
-        StorageHostError::Busy => durable::StorageError::Busy,
-        StorageHostError::Timeout => durable::StorageError::Timeout,
-        StorageHostError::Unsupported => durable::StorageError::Unsupported,
-        StorageHostError::Corrupt { .. } | StorageHostError::CorruptLayout { .. } => {
-            durable::StorageError::Corrupt
-        }
-        _ => durable::StorageError::Io,
-    }
+
+mod legacy {
+    use crate::bindings::dekopon::storage0_1_3::{durable_files as durable, jsonl};
+    include!("storage/namespace.rs");
 }
 
 fn terminal(error: &StorageHostError) -> bool {
@@ -1330,7 +1144,8 @@ mod workspace_tests {
     use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageHost, StorageLimits};
     use wasmtime::component::Resource;
 
-    use super::{CommitHold, Settled, StorageState, Transaction, jsonl, ws};
+    use super::{CommitHold, Settled, StorageState, Transaction, ws};
+    use crate::bindings::dekopon::storage0_2_0::jsonl;
     use crate::{
         BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
         clock::ClockState, http::HttpState, settings::SettingsState,
@@ -1451,7 +1266,11 @@ mod workspace_tests {
 
     async fn commit(state: &mut StoreState, path: &str, bytes: &[u8]) {
         let staged = stage(state, path, bytes).await;
-        state.commit(staged).await.expect("host").expect("commit");
+        state
+            .commit(staged, ws::Expect::Any)
+            .await
+            .expect("host")
+            .expect("commit");
     }
 
     #[tokio::test]
@@ -1512,6 +1331,12 @@ mod workspace_tests {
                 .await
                 .expect("host")
                 .map(drop)
+        ));
+        assert!(denied(
+            reader
+                .queue(vec![ws::Op::CreateDirectory("d".to_owned())])
+                .await
+                .expect("host")
         ));
         assert!(denied(reader.remove("f".to_owned()).await.expect("host")));
         assert!(denied(

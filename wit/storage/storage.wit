@@ -1,4 +1,4 @@
-package dekopon:storage@0.1.3;
+package dekopon:storage@0.2.0;
 
 interface jsonl {
     enum storage-error {
@@ -103,8 +103,9 @@ interface durable-files {
 /// `..` and NUL are `invalid-path`. A component is at most 255 bytes once encoded: a byte in
 /// `[a-z0-9._-]` counts one, any other byte three. A longer one is `name-too-long`.
 ///
-/// Nothing here waits on a lock. Reads take none, writes stream into a private staged file,
-/// and only the final rename of a commit takes a short per-path lock. Last rename wins.
+/// Writers lock the affected paths while checking and applying the queue. Listings lock the
+/// directory except at the root. Other reads take no locks and can see different paths at
+/// different stages of publication. Each path changes in one step.
 interface workspace {
     /// The `storage.fs` limit a write would cross. Each names its broker config key.
     enum quota-limit {
@@ -146,6 +147,8 @@ interface workspace {
         /// A call on a staged file already committed, published or discarded.
         closed,
         io,
+        /// The path no longer holds the file the caller opened.
+        changed,
     }
 
     /// Every error names the path it is about.
@@ -181,16 +184,11 @@ interface workspace {
 
     /// Where a staged write starts.
     enum stage-from {
-        /// An empty file: the commit replaces whatever is at the path.
+        /// An empty file.
         empty,
-        /// A copy of the committed file, for appending or patching in place. A missing file
-        /// starts empty.
+        /// A copy of the file at the path when stage is called. A missing file
+        /// starts empty. To patch a particular version, read through its open handle.
         current,
-    }
-
-    record file-write {
-        path: string,
-        bytes: list<u8>,
     }
 
     record pool-usage {
@@ -206,6 +204,8 @@ interface workspace {
         headroom-bytes: u64,
         /// Which limit sets `headroom-bytes`.
         limiting: quota-limit,
+        /// The most one call may write. In queue each path counts beside its bytes.
+        max-call-bytes: u64,
     }
 
     /// A committed file opened for reading. It keeps reading the bytes it opened, even if the
@@ -216,8 +216,54 @@ interface workspace {
         stat: func() -> result<entry-stat, storage-error>;
     }
 
-    /// A write in progress. Its bytes are private until it is published, or committed and the
-    /// invocation finishes successfully; dropping it unfinished discards it.
+    /// What must be at a path when a queued write applies.
+    variant expect {
+        /// Any file, or nothing. A directory refuses the write.
+        any,
+        /// Nothing.
+        absent,
+        /// The file this handle opened: the same file, not one with equal bytes. The host keeps
+        /// that file open until the invocation ends, so the handle can be dropped after the call.
+        unchanged(borrow<file>),
+    }
+
+    record queued-write  { path: string, bytes: list<u8>, expect: expect }
+    record queued-remove { path: string, unchanged: option<borrow<file>> }
+
+    variant op {
+        /// A new directory, private to this invocation until the queue applies. The parent must
+        /// be a visible directory when queued and when applied. At apply the path must hold
+        /// nothing or an empty directory, which the new one replaces.
+        create-directory(string),
+        write(queued-write),
+        /// A file, or a directory empty after earlier ops. Without a handle, remove whatever
+        /// file is there. A missing path is fine.
+        remove(queued-remove),
+        /// Removes the directory if it is empty when the queue applies. Leaves anything else alone.
+        prune-directory(string),
+    }
+
+    /// Queues `ops` behind everything this invocation has queued. The call takes all of `ops` or
+    /// none of them. When the invocation finishes successfully the queue applies: every condition
+    /// holds and every op applies, or nothing changes and the invocation fails naming the first
+    /// path that refused and why. A failed invocation discards its queue. Immediate
+    /// changes outside private directories survive failure.
+    ///
+    /// A condition is checked against what the path holds after this queue's earlier ops, so
+    /// `remove x` then `write x` expecting `absent` replaces `x`.
+    ///
+    /// A directory this invocation queues is private to it until then. Its own calls see the
+    /// directory at its path and act inside it at once, queued ops included. Directories created
+    /// inside it are ordinary directories. No other invocation sees the private directory, and
+    /// it is absent from its parent's listing. The private directory itself can't be removed
+    /// or renamed, and nothing can be renamed into or out of it. Other queued changes are
+    /// invisible to every invocation, this one included, until the queue applies.
+    ///
+    /// No op may name the root. A failed absent condition reports already-exists. A failed
+    /// unchanged condition reports changed. Reopen the path before retrying.
+    queue: func(ops: list<op>) -> result<_, storage-error>;
+
+    /// Dropping an unfinished write discards it.
     resource staged-file {
         /// Quota is reserved as the file grows. A staged file counts beside the committed one it
         /// replaces until it publishes, so rewriting a file needs headroom for both.
@@ -226,14 +272,11 @@ interface workspace {
         read-at: func(offset: u64, max-bytes: u32) -> result<list<u8>, storage-error>;
         /// The staged size and last write.
         stat: func() -> result<entry-stat, storage-error>;
-        /// Replaces the path atomically now and reports failure here; later calls see the new
-        /// file. A failed invocation does not undo it.
+        /// Replaces the path atomically now. Outside private directories this survives failure.
         publish: func() -> result<_, storage-error>;
-        /// Marks the bytes for publication. They replace the path atomically when this
-        /// invocation finishes successfully; a failed invocation publishes nothing and keeps the
-        /// old file. Reads in this invocation still see the old file. `remove` and `rename` are
-        /// not deferred with it: order a delete after a write with `publish`.
-        commit: func() -> result<_, storage-error>;
+        /// Queues the staged bytes as a write of the staged path. A refused call leaves the
+        /// staged file open. The path counts against the write budget.
+        commit: func(expect: expect) -> result<_, storage-error>;
         /// Drops the bytes now and returns their quota. The file at the path is untouched.
         discard: func();
     }
@@ -241,13 +284,10 @@ interface workspace {
     open: func(path: string) -> result<file, storage-error>;
     /// The parent directory must exist.
     stage: func(path: string, start: stage-from) -> result<staged-file, storage-error>;
-    /// Each entry is `stage(path, empty)`, one write of `bytes`, then `commit`, in one host call.
-    /// The whole list is staged or none of it is, and the error names the path that failed.
-    /// Like `commit`, the files publish when the invocation finishes successfully and not otherwise.
-    commit-files: func(files: list<file-write>) -> result<_, storage-error>;
     /// `none` when nothing is at the path.
     stat: func(path: string) -> result<option<entry-stat>, storage-error>;
-    /// At most `max-entries`, capped by the host, after `cursor`.
+    /// At most `max-entries`, capped by the host, after `cursor`. An empty root page can still
+    /// carry a cursor if entries disappeared during the listing.
     %list: func(dir: string, cursor: option<string>, max-entries: u32)
         -> result<listing, storage-error>;
     /// The parent must exist; one entry of quota.

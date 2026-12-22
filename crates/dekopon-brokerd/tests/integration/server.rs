@@ -3264,7 +3264,10 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
     use workspace_component::Writes;
     dekopon_broker_host::enable_test_component_memoization();
-    for (writes, files) in [(Writes::Staged, 1), (Writes::Batch, 2)] {
+    for (writes, files) in [
+        (Writes::Staged, 1),
+        (Writes::Queue(workspace_component::BATCH_INVOKE), 2),
+    ] {
         check_pipeline_commit(writes, files).await;
     }
 }

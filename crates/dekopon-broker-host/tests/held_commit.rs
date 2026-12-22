@@ -290,7 +290,7 @@ async fn a_commit_that_cannot_publish_fails_the_invocation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_on_commit() {
-    let host = Host::new(Writes::Batch).await;
+    let host = Host::new(Writes::Queue(workspace_component::BATCH_INVOKE)).await;
     let put = host.put("old", 30_000, None).await.unwrap();
     let evidence = put.storage.unwrap();
     assert_eq!(evidence.operations, 1);
@@ -313,11 +313,11 @@ async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_entry_quota_denial_reaches_the_guest_but_a_write_limit_rejects_the_call() {
     let mut limits = StorageLimits {
-        max_write_bytes_per_call: 32,
+        max_write_bytes_per_call: 36,
         ..StorageLimits::default()
     };
     limits.fs.per_pool.max_files = 1;
-    let host = Host::with_limits(Writes::Batch, limits).await;
+    let host = Host::with_limits(Writes::Queue(workspace_component::BATCH_INVOKE), limits).await;
     let denied = host.put("a", 30_000, None).await.unwrap_err();
     assert!(matches!(
         *denied.error,
@@ -334,3 +334,106 @@ async fn a_batch_entry_quota_denial_reaches_the_guest_but_a_write_limit_rejects_
     ));
     assert_eq!(host.workspace().pool().usage().files, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_reads_its_private_file_before_the_directory_lands() {
+    let host = Host::new(Writes::Queue(QUEUE_INVOKE)).await;
+    let observer = host.workspace();
+    let (hold, signal, write) = hold();
+    let (put, ()) = tokio::join!(host.put("private", 30_000, Some(hold)), async {
+        signal.await.unwrap();
+        assert_eq!(observer.stat(PATH).unwrap(), None);
+        assert_eq!(observer.stat("out/x").unwrap(), None);
+        write.send(HeldWrite::Commit).unwrap();
+    });
+    assert_eq!(put.unwrap().storage.unwrap().operations, 3);
+    let listing = observer.list(PATH, None, 10).unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "x");
+    assert_eq!(
+        observer.open("out/x").unwrap().read_at(0, 1024).unwrap(),
+        written("private").unwrap().as_bytes()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_condition_refused_at_finish_names_the_changed_path() {
+    let host = Host::new(Writes::Queue(CONDITIONAL_INVOKE)).await;
+    let other = host.workspace();
+    let replace = || {
+        let mut file = other
+            .stage(PATH, dekopon_storage_host::StageFrom::Empty)
+            .unwrap();
+        file.write_at(0, b"same").unwrap();
+        file.publish().unwrap();
+    };
+    replace();
+    let (hold, signal, write) = hold();
+    let (put, ()) = tokio::join!(host.put("conditional", 30_000, Some(hold)), async {
+        signal.await.unwrap();
+        replace();
+        write.send(HeldWrite::Commit).unwrap();
+    });
+    let failure = put.unwrap_err();
+    assert_eq!(
+        failure.error.workspace_failure_detail(),
+        Some(dekopon_core::ProviderFailureDetail::new("changed", "/out"))
+    );
+    assert_eq!(host.read().as_deref(), Some("same"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_workspace_component_is_refused_at_load() {
+    let mut component = tempfile::NamedTempFile::new().unwrap();
+    let legacy = workspace_component::wat(Writes::Staged)
+        .replace("workspace@0.2.0", "workspace@0.1.3")
+        .replace(" (case \"changed\")", "")
+        .replace(" (param \"expect\" $expect)", "")
+        .replace("$commit (param i32 i32 i32 i32)", "$commit (param i32 i32)")
+        .replace("i32.const 0 i32.const 0 i32.const 2176", "i32.const 2176");
+    let legacy = legacy
+        .lines()
+        .filter(|line| !line.contains("$ex") && !line.contains("$file"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    component.write_all(legacy.as_bytes()).unwrap();
+    assert!(matches!(
+        BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default()).await,
+        Err(BrokerHostError::Instantiate { .. })
+    ));
+}
+
+const QUEUE_INVOKE: &str = r#"            (local $i i32)
+            i32.const 2308 i32.const 1024 i32.store
+            i32.const 2312 i32.const {path_len} i32.store
+            i32.const 2332 i32.const 1 i32.store8
+            i32.const 2336 i32.const 1056 i32.store
+            i32.const 2340 i32.const 5 i32.store
+            i32.const 2344 local.get 2 i32.store
+            i32.const 2348 local.get 3 i32.store
+            i32.const 2352 i32.const 1 i32.store8
+            i32.const 2304 i32.const 2 i32.const 2112 call $queue
+            i32.const 2112 i32.load8_u if i32.const 8 call $failed return end
+            i32.const 1056 i32.const 5 i32.const 2048 call $open
+            i32.const 2048 i32.load8_u if i32.const 9 call $failed return end
+            i32.const 2056 i32.load i64.const 0 i32.const 1024 i32.const 2240 call $read
+            i32.const 2240 i32.load8_u if i32.const 10 call $failed return end
+            i32.const 2252 i32.load local.get 3 i32.ne if i32.const 11 call $failed return end
+            loop $compare
+                i32.const 2248 i32.load local.get $i i32.add i32.load8_u
+                local.get 2 local.get $i i32.add i32.load8_u
+                i32.ne if i32.const 12 call $failed return end
+                local.get $i i32.const 1 i32.add local.tee $i local.get 3 i32.lt_u br_if $compare
+            end"#;
+
+const CONDITIONAL_INVOKE: &str = r#"            i32.const 1024 i32.const {path_len} i32.const 2048 call $open
+            i32.const 2048 i32.load8_u if i32.const 9 call $failed return end
+            i32.const 2304 i32.const 1 i32.store8
+            i32.const 2308 i32.const 1024 i32.store
+            i32.const 2312 i32.const {path_len} i32.store
+            i32.const 2316 local.get 2 i32.store
+            i32.const 2320 local.get 3 i32.store
+            i32.const 2324 i32.const 2 i32.store8
+            i32.const 2328 i32.const 2056 i32.load i32.store
+            i32.const 2304 i32.const 1 i32.const 2112 call $queue
+            i32.const 2112 i32.load8_u if i32.const 8 call $failed return end"#;

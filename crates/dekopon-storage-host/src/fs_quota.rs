@@ -338,7 +338,7 @@ impl BrokerLedger {
         pool.files.fetch_sub(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn usage(&self, pool: &PoolLedger) -> PoolUsage {
+    pub(crate) fn usage(&self, pool: &PoolLedger, max_call_bytes: u64) -> PoolUsage {
         let used = pool.used();
         let broker_headroom_bytes = self.max_total_bytes.saturating_sub(self.used());
         let (limiting, headroom_bytes) = [
@@ -358,6 +358,7 @@ impl BrokerLedger {
         .min_by_key(|(_, headroom)| *headroom)
         .unwrap_or((QuotaLimit::PoolBytes, 0));
         PoolUsage {
+            max_call_bytes,
             used_bytes: used,
             max_bytes: pool.limits.max_bytes,
             files: pool.files(),
@@ -372,6 +373,7 @@ impl BrokerLedger {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PoolUsage {
+    pub max_call_bytes: u64,
     pub used_bytes: u64,
     pub max_bytes: u64,
     pub files: u64,
@@ -404,7 +406,7 @@ mod tests {
             (QuotaLimit::FreeDisk, GIB + chunk / 2, chunk)
         );
         let pool = PoolLedger::new(PoolLimits::default(), 0, 0);
-        assert_eq!(ledger.usage(&pool).limiting, QuotaLimit::FreeDisk);
+        assert_eq!(ledger.usage(&pool, 1024).limiting, QuotaLimit::FreeDisk);
         ledger.settle_disk(chunk);
         ledger.hold_disk(chunk).unwrap();
     }
