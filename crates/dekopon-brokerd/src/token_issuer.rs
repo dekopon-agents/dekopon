@@ -85,7 +85,7 @@ impl JwtSource {
                 }
                 let signing = Signing::open(
                     &config.private_key,
-                    Location::parse(&config.jwks_uri),
+                    Location::parse(&config.jwks_uri).ok_or(SignedJwtConfigError::JwksUri),
                     uid,
                     digest,
                     errors,
@@ -159,6 +159,8 @@ pub enum SignedJwtConfigError {
     KidRemoved,
     #[error("signedJwt jwksUri must be HTTPS, loopback HTTP or an absolute local file")]
     JwksUri,
+    #[error("signedJwt jwksUri for a VM login must be HTTPS or loopback HTTP")]
+    VmJwksUri,
     #[error("signedJwt JWKS HTTP client could not be built")]
     JwksClient,
     #[error("remove signedJwt helper and use vmPrecondition")]
@@ -302,7 +304,8 @@ impl SelfSignedIssuer {
         let Signing { key, publication } = Signing::open(
             &config.private_key,
             Location::parse(&config.jwks_uri)
-                .filter(|location| matches!(location, Location::Remote(_))),
+                .filter(|location| matches!(location, Location::Remote(_)))
+                .ok_or(SignedJwtConfigError::VmJwksUri),
             uid,
             digest,
             errors,
@@ -365,14 +368,18 @@ impl SelfSignedIssuer {
 impl Signing {
     fn open(
         private_key: &Path,
-        location: Option<Location>,
+        location: Result<Location, SignedJwtConfigError>,
         uid: u32,
         digest: &mut Sha256,
         mut errors: Vec<SignedJwtConfigError>,
     ) -> Result<Self, Vec<SignedJwtConfigError>> {
-        if location.is_none() {
-            errors.push(SignedJwtConfigError::JwksUri);
-        }
+        let location = match location {
+            Ok(location) => Some(location),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        };
         if !private_key.is_absolute() {
             errors.push(SignedJwtConfigError::KeyPath);
             return Err(errors);

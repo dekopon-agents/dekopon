@@ -426,7 +426,7 @@ async fn an_unusable_jwks_uri_is_a_typed_config_error() {
         assert!(
             jwt_problems
                 .iter()
-                .any(|problem| matches!(problem.source, SignedJwtConfigError::JwksUri))
+                .any(|problem| matches!(problem.source, SignedJwtConfigError::VmJwksUri))
         );
     }
 }
@@ -584,6 +584,15 @@ const SECOND_RUNNER: &str = "drn:secret:login/other-runner";
 const SECOND_BEARER: &str = "other-fixture-bearer";
 
 async fn vm_broker(directory: &Path, jwks_uri: &str, policy_suffix: &str) -> (Broker, Transport) {
+    vm_broker_with(directory, jwks_uri, policy_suffix, |_| {}).await
+}
+
+async fn vm_broker_with(
+    directory: &Path,
+    jwks_uri: &str,
+    policy_suffix: &str,
+    configure: impl FnOnce(&mut Value),
+) -> (Broker, Transport) {
     let map = secret_map_with(
         directory,
         300,
@@ -596,6 +605,7 @@ async fn vm_broker(directory: &Path, jwks_uri: &str, policy_suffix: &str) -> (Br
     write(&other, SECOND_BEARER.as_bytes()).await;
     let mut document: Value =
         serde_yaml::from_slice(&tokio::fs::read(&map).await.unwrap()).unwrap();
+    configure(&mut document["secrets"]);
     let mut binding = document["secrets"][0].clone();
     binding["drn"] = json!(SECOND_RUNNER);
     binding["source"]["path"] = json!(other);
@@ -669,7 +679,7 @@ async fn vm_broker(directory: &Path, jwks_uri: &str, policy_suffix: &str) -> (Br
                 risk: RiskLevel::High,
                 constraints: ExecutionConstraints {
                     http: Some(HttpConstraints {
-                        allowed_hosts: vec![RUNNER.to_owned()],
+                        allowed_hosts: vec![RUNNER.to_owned(), "other.example.test".into()],
                         allowed_methods: vec!["POST".to_owned()],
                         max_requests: 2,
                         max_request_bytes: 64 * 1024,
@@ -986,10 +996,18 @@ async fn two_callers_boot_with_their_own_bearers_and_the_same_two_logins() {
             exec.guest
         );
         assert!(!seen.contains(encoded) && !seen.contains(bearer));
-        for (entry, (name, aud, iss)) in entries.iter().zip([
-            ("site", "https://alpha.example.test", ISSUER),
-            ("admin", "https://beta.example.test", SECOND_ISSUER),
+        for (entry, (name, aud, iss, drn)) in entries.iter().zip([
+            ("site", "https://alpha.example.test", ISSUER, PERSONA),
+            (
+                "admin",
+                "https://beta.example.test",
+                SECOND_ISSUER,
+                SECOND_PERSONA,
+            ),
         ]) {
+            assert!(captured.records().iter().any(|record| {
+                record.field("slot") == Some(name) && record.field("secret") == Some(drn)
+            }));
             assert_eq!(entry.as_object().unwrap().len(), 5);
             assert_eq!(entry["name"], name);
             assert_eq!(entry["kind"], "jwt");
@@ -1004,6 +1022,123 @@ async fn two_callers_boot_with_their_own_bearers_and_the_same_two_logins() {
         }
     }
     assert_eq!(server.recorded().len(), 4);
+    server.join();
+}
+
+#[tokio::test]
+async fn disjoint_login_scopes_stop_before_reserving_a_session() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::once(&http_json(&jwks));
+    for (field, scope, names) in [
+        ("allowedHosts", json!(["other.example.test"]), "admin"),
+        (
+            "allowedPaths",
+            json!([{"match":"segmentPrefix","path":"/prefix/v1/sessions-other"}]),
+            "admin",
+        ),
+        (
+            "allowedPaths",
+            json!([{"match":"exact","path":"/prefix/v1/sessions"}]),
+            "admin",
+        ),
+        (
+            "allowedPaths",
+            json!([{"match":"exact","path":"/prefix/v1/sessions/another/exec"}]),
+            "site, admin",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (broker, transport) = vm_broker_with(
+            directory.path(),
+            &format!("{}/jwks", server.url()),
+            "",
+            |secrets| {
+                let admin = &mut secrets[2];
+                if field == "allowedHosts" {
+                    admin["destinations"] = scope.clone();
+                }
+                admin["bindings"][0][field] = scope;
+            },
+        )
+        .await;
+        let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+        assert!(transport.requests().is_empty(), "{field}");
+        assert!(server.recorded().is_empty());
+        assert!(stdout.is_empty());
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(
+            result.detail.unwrap().message,
+            format!("{names}: no shared exec scope with runner bearer (retryable=false)")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_slow_second_key_lookup_names_only_the_expired_login() {
+    let (_, jwks) = published();
+    for (second_keys, expected) in [
+        (
+            jwks.clone(),
+            "site: login expired before exec (retryable=true)",
+        ),
+        (
+            json!({"keys":[]}),
+            "admin: jwks-kid-not-served (retryable=false); site: login expired before exec (retryable=true)",
+        ),
+    ] {
+        let mut first = Some(http_json(&jwks));
+        let server = LoopbackServer::answering(2, move |_| {
+            first.take().unwrap_or_else(|| {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                http_json(&second_keys)
+            })
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let (broker, transport) = vm_broker_with(
+            directory.path(),
+            &format!("{}/jwks", server.url()),
+            "",
+            |secrets| {
+                secrets[1]["source"]["ttl"] = json!(1);
+            },
+        )
+        .await;
+        let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+        assert!(transport.requests().is_empty());
+        assert!(stdout.is_empty());
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.detail.unwrap().message, expected);
+        server.join();
+    }
+}
+
+#[tokio::test]
+async fn exec_names_only_the_login_outside_the_actual_session() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::serving(&http_json(&jwks), 2);
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker_with(
+        directory.path(),
+        &format!("{}/jwks", server.url()),
+        "",
+        |secrets| {
+            secrets[1]["bindings"][0]["allowedPaths"] =
+                json!([{"match":"segmentPrefix","path":"/prefix/v1/sessions"}]);
+            secrets[2]["bindings"][0]["allowedPaths"][0]["path"] =
+                json!("/prefix/v1/sessions/another/exec");
+        },
+    )
+    .await;
+    let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+    assert_eq!(transport.requests().len(), 1);
+    assert!(stdout.is_empty());
+    assert_eq!(result.outcome, InvocationOutcome::Denied);
+    assert_eq!(
+        result.detail.unwrap().message,
+        format!(
+            "POST /prefix/v1/sessions/{SESSION}/exec: admin: exec outside login binding (retryable=false)"
+        )
+    );
     server.join();
 }
 
@@ -1033,9 +1168,9 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     );
     let (long, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
         slots.clear();
-        for letter in ["a", "b", "c", "d"] {
+        for index in 1..=200 {
             slots.push(dekopon_core::VmPrecondition {
-                name: letter.repeat(255),
+                name: format!("admin-{index}"),
                 secret: SECOND_PERSONA.parse().unwrap(),
             });
         }
@@ -1043,7 +1178,7 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     .await;
     assert_eq!(
         long.detail.unwrap().message,
-        "#1, #2, #3, #4: secret-denied (retryable=false)"
+        "secret-denied (retryable=false): #1-#200"
     );
     assert!(transport.requests().is_empty());
     assert!(server.recorded().is_empty());

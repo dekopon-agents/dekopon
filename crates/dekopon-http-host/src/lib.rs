@@ -21,6 +21,7 @@ pub use stream::{
     CHUNK_BYTES, FilePart, Part, Representation, StreamedRequest, StreamedResponse, read_decoded,
 };
 pub use usage::{HttpUsage, UsageFormat};
+pub use vm_preconditions::{VmLogin, VmLoginRefusal, vm_login_message};
 
 use std::{
     borrow::Cow,
@@ -1350,8 +1351,6 @@ impl BufferedHttpClient {
                 }
             }
             if let Some(error) = failure {
-                // Recording the error reason is safe only because every message this crate produces
-                // is a static, pre-sanitized string; that property must be preserved.
                 span.record("error.code", tracing::field::debug(error.code));
                 span.record("error.message", error.message.as_str());
             }
@@ -2387,9 +2386,13 @@ fn is_forbidden_response_header(name: &HeaderName) -> bool {
 }
 
 fn is_vm_exec(request: &PreparedRequest) -> bool {
-    let mut segments = request.url.path().rsplit('/');
-    request.method == reqwest::Method::POST
-        && segments.next() == Some("exec")
+    request.method == reqwest::Method::POST && is_vm_exec_path(request.url.path())
+}
+
+#[must_use]
+pub fn is_vm_exec_path(path: &str) -> bool {
+    let mut segments = path.rsplit('/');
+    segments.next() == Some("exec")
         && segments.next().is_some_and(|session| !session.is_empty())
         && segments.next() == Some("sessions")
         && segments.next() == Some("v1")
@@ -3828,12 +3831,20 @@ mod tests {
         };
         let logins = secrets[1..]
             .iter()
-            .map(|value| {
+            .zip(["site", "admin"])
+            .map(|(value, name)| {
                 let grant = SecretUseGrant {
                     allowed_methods: vec!["POST".into()],
                     ..secret_grant(authority, SecretSinkKind::VmPrecondition, None, EXEC)
                 };
-                (grant, SecretBytes::new(value.as_bytes().to_vec()))
+                (
+                    super::VmLogin {
+                        name: name.into(),
+                        grant,
+                        expires_at: if name == "site" { expires_at } else { u64::MAX },
+                    },
+                    SecretBytes::new(value.as_bytes().to_vec()),
+                )
             })
             .collect();
         let credential = BoundCredential::secret_bearer(
@@ -3841,11 +3852,7 @@ mod tests {
             &bearer,
         )
         .unwrap()
-        .with_vm_preconditions(
-            SecretBytes::new(header.as_bytes().to_vec()),
-            logins,
-            expires_at,
-        )
+        .with_vm_preconditions(SecretBytes::new(header.as_bytes().to_vec()), logins)
         .unwrap();
         BufferedHttpClient::authorized_with_secret_credential(
             grant(authority.to_owned(), "POST"),
@@ -3916,20 +3923,24 @@ mod tests {
         let secrets = ["runner", "site", "admin"].map(generated);
         let header = generated("v1.header");
         let authority = "127.0.0.1:9";
-        for (path, expires_at, code) in [
-            ("/v1/sessions/other/exec", u64::MAX, ErrorCode::Denied),
-            (EXEC, 0, ErrorCode::Protocol),
+        for (path, expires_at, expected) in [
+            (
+                "/v1/sessions/other/exec",
+                u64::MAX,
+                "site, admin: exec outside login binding (retryable=false)",
+            ),
+            (EXEC, 0, "site: login expired before exec (retryable=true)"),
+            (
+                "/v1/sessions/other/exec",
+                0,
+                "site: login expired before exec (retryable=true); site, admin: exec outside login binding (retryable=false)",
+            ),
         ] {
             let mut client = vm_client(authority, &header, &secrets, expires_at);
             for _ in 0..2 {
-                assert_eq!(
-                    client
-                        .send(vm_request(authority, path))
-                        .await
-                        .unwrap_err()
-                        .code,
-                    code
-                );
+                let error = client.send(vm_request(authority, path)).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied);
+                assert_eq!(error.message, expected);
             }
         }
     }

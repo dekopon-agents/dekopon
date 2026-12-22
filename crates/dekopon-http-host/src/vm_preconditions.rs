@@ -1,4 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    fmt::Display,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use dekopon_capability::SecretUseGrant;
 use dekopon_core::{SecretBytes, SecretSinkKind};
@@ -12,12 +16,81 @@ use super::{
 pub(super) const VM_PRECONDITION_HEADER: &str = "x-dekopon-vm-precondition";
 
 #[derive(Clone)]
+pub struct VmLogin {
+    pub name: String,
+    pub grant: SecretUseGrant,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VmLoginRefusal {
+    #[error("login expired before exec (retryable=true)")]
+    Expired,
+    #[error("exec outside login binding (retryable=false)")]
+    Outside,
+}
+
+impl VmLogin {
+    pub fn check_expiry(&self, now: u64) -> Result<(), VmLoginRefusal> {
+        if now >= self.expires_at {
+            return Err(VmLoginRefusal::Expired);
+        }
+        Ok(())
+    }
+}
+
+pub fn vm_login_message<'a, P: Display>(
+    problems: &BTreeMap<P, Vec<usize>>,
+    name: impl Fn(&P, usize) -> Option<&'a str>,
+    budget: usize,
+) -> String {
+    let render = |by_position: bool| {
+        problems
+            .iter()
+            .map(|(problem, positions)| {
+                if positions.is_empty() {
+                    return problem.to_string();
+                }
+                if by_position {
+                    let ranges = positions
+                        .chunk_by(|a, b| *b == *a + 1)
+                        .map(|run| {
+                            let first = run[0] + 1;
+                            if run.len() == 1 {
+                                format!("#{first}")
+                            } else {
+                                format!("#{first}-#{}", first + run.len() - 1)
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    return format!("{problem}: {}", ranges.join(", "));
+                }
+                let labels = positions
+                    .iter()
+                    .map(|&index| {
+                        name(problem, index)
+                            .map_or_else(|| format!("#{}", index + 1), str::to_owned)
+                    })
+                    .collect::<Vec<_>>();
+                format!("{}: {problem}", labels.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let message = render(false);
+    if message.len() > budget {
+        render(true)
+    } else {
+        message
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum VmPreconditions {
     Ready {
         header: HeaderValue,
-        grants: Vec<SecretUseGrant>,
+        logins: Vec<VmLogin>,
         echoes: Vec<SecretBytes>,
-        expires_at: u64,
     },
     Sent(Vec<SecretBytes>),
 }
@@ -35,8 +108,7 @@ impl BoundCredential {
     pub fn with_vm_preconditions(
         mut self,
         header: SecretBytes,
-        logins: Vec<(SecretUseGrant, SecretBytes)>,
-        expires_at: u64,
+        logins: Vec<(VmLogin, SecretBytes)>,
     ) -> Result<Self, ConfigurationError> {
         if self.assertion.is_some()
             || self
@@ -44,7 +116,8 @@ impl BoundCredential {
                 .as_ref()
                 .is_none_or(|binding| binding.grant.sink != SecretSinkKind::HttpBearer)
             || logins.is_empty()
-            || logins.iter().any(|(grant, _)| {
+            || logins.iter().any(|(login, _)| {
+                let grant = &login.grant;
                 grant.sink != SecretSinkKind::VmPrecondition
                     || grant.allow_query
                     || grant.max_injections != 1
@@ -59,13 +132,12 @@ impl BoundCredential {
             ConfigurationError::InvalidCredential { reason: "invalid VM precondition header" }
         })?;
         value.set_sensitive(true);
-        let (grants, mut echoes): (Vec<_>, Vec<_>) = logins.into_iter().unzip();
+        let (logins, mut echoes): (Vec<_>, Vec<_>) = logins.into_iter().unzip();
         echoes.push(header);
         self.vm_preconditions = Some(VmPreconditions::Ready {
             header: value,
-            grants,
+            logins,
             echoes,
-            expires_at,
         });
         Ok(self)
     }
@@ -79,30 +151,35 @@ impl BoundCredential {
             Some(VmPreconditions::Sent(_)) => self.vm_preconditions = None,
             Some(VmPreconditions::Ready {
                 header,
-                grants,
+                logins,
                 echoes,
-                expires_at,
             }) => {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|source| http_error(ErrorCode::Internal, source.to_string()))?;
-                if now.as_secs() >= *expires_at {
-                    return Err(http_error(
-                        ErrorCode::Protocol,
-                        "VM login expired before exec. Retry with fresh logins",
-                    ));
+                let exec = is_vm_exec(request);
+                let mut problems = BTreeMap::<_, Vec<_>>::new();
+                for (index, login) in logins.iter().enumerate() {
+                    if let Err(reason) = login.check_expiry(now.as_secs()) {
+                        problems.entry(reason).or_default().push(index);
+                    }
+                    if exec && !secret_allows_request(&login.grant, request) {
+                        problems
+                            .entry(VmLoginRefusal::Outside)
+                            .or_default()
+                            .push(index);
+                    }
                 }
-                if !is_vm_exec(request) {
+                if !problems.is_empty() {
+                    let message = vm_login_message(
+                        &problems,
+                        |_, index| Some(&logins[index].name),
+                        super::MAX_ERROR_MESSAGE_BYTES,
+                    );
+                    return Err(http_error(ErrorCode::Denied, message));
+                }
+                if !exec {
                     return Ok(());
-                }
-                if grants
-                    .iter()
-                    .any(|grant| !secret_allows_request(grant, request))
-                {
-                    return Err(http_error(
-                        ErrorCode::Denied,
-                        "exec is outside the VM login bindings",
-                    ));
                 }
                 request
                     .headers
