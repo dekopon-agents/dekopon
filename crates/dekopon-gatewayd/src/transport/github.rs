@@ -328,7 +328,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     record_conversation(&receipt, &message.conversation);
     // A closed receiver can drop the ticket synchronously, and its Drop reacquires accepted.
     permit.send(TransportEvent::Delivery(Box::new(message), ticket));
-    match receiver.await {
+    match dekopon_sync::wait("github.admission", receiver).await {
         Ok(Acked::Admitted | Acked::Queued | Acked::Ignored) => {
             webhook::content_free(StatusCode::OK)
         }

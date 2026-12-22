@@ -1385,6 +1385,7 @@ dependencies = [
  "dekopon-capability",
  "dekopon-core",
  "dekopon-provider-sdk",
+ "dekopon-sync",
  "reqwest",
  "ring",
  "rustix",
