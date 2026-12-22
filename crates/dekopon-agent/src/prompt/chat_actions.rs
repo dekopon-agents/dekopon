@@ -60,7 +60,7 @@ impl WakeRegistrar for Chat {
         Err(WakeRefusal::NotFound)
     }
 
-    fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal> {
+    fn schedule(&self, request: WakeRequest, _: &TreeContext) -> Result<WakeSummary, WakeRefusal> {
         let (note, after) = match request {
             WakeRequest::Once { note, after } => (note, after),
             WakeRequest::Repeat { .. } | WakeRequest::Watch { .. } | WakeRequest::Digest { .. } => {
@@ -275,4 +275,29 @@ fn a_second_question_cannot_replace_the_first() {
         runtime.invoker.questions.take().unwrap().choices,
         ["November", "December so far"]
     );
+}
+
+#[test]
+fn spending_the_last_call_does_not_turn_a_grant_into_a_denial() {
+    use super::ScriptRuntime as _;
+    for command in ["ask Decide Yes No", "wake list"] {
+        let mut runtime = runtime();
+        runtime.calls = CallBudget::new(1);
+        let result = runtime.run_script(&format!("wake list; {command}"), None);
+        assert_eq!(
+            result.exit_code,
+            dekopon_process::ExitCode::SYNTAX,
+            "{result:?}"
+        );
+        assert!(
+            result
+                .output
+                .contains("capability-call budget of 1 is spent")
+        );
+        assert_eq!(
+            *runtime.invoker.invoked.lock(),
+            ["gateway-actions.list-wakes"]
+        );
+        assert!(runtime.invoker.questions.take().is_none());
+    }
 }

@@ -989,13 +989,17 @@ impl JobContext {
         identifiers: IdSequence,
         work: &Arc<WorkScope>,
     ) -> Ended {
-        let mut signals = vec![signal.clone()];
-        signals.extend(
-            self.invitation
-                .iter()
-                .map(|invitation| invitation.signal.clone()),
-        );
-        let mut tree = tree.clone().with_cancel(signals).with_script_timer(None);
+        let mut tree = if self.trigger() == Trigger::Probe {
+            tree.clone().with_parent_cancel(signal.clone())
+        } else {
+            let mut signals = vec![signal.clone()];
+            signals.extend(
+                self.invitation
+                    .iter()
+                    .map(|invitation| invitation.signal.clone()),
+            );
+            tree.clone().with_cancel(signals).with_script_timer(None)
+        };
         tree.tool_output = seed.tree().tool_output.clone();
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");

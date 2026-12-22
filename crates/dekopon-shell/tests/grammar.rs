@@ -508,13 +508,13 @@ fn a_previous_output_is_visible_as_prev_and_absent_otherwise() {
     );
     assert_eq!(
         interpreter
-            .run_probe(script, Some("green"), &fixture)
+            .run_probe(script, dekopon_shell::ProbeRun::Tick("green"), &fixture)
             .exit_code,
         ExitCode::FAILURE
     );
     assert_eq!(
         interpreter
-            .run_probe(script, Some("red"), &fixture)
+            .run_probe(script, dekopon_shell::ProbeRun::Tick("red"), &fixture)
             .exit_code,
         ExitCode::SUCCESS
     );

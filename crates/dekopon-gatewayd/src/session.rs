@@ -3760,11 +3760,6 @@ async fn session_turn(
     let prompt_cancellation = cancellation.clone();
     let accept_questions = driver.slack().is_some()
         && matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        )
-        && message.trigger_instructions.is_none()
-        && matches!(
             message.liveness,
             Some(crate::transport::LivenessTarget::Slack { .. })
         );

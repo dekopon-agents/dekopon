@@ -5586,6 +5586,55 @@ fn json_value_bytes(text: &str) -> Option<u64> {
     Some(total)
 }
 
+pub(crate) fn check_host_action(
+    invoker: &dyn crate::CapabilityInvoker,
+    capability: &str,
+    input: Value,
+    tree: &dekopon_process::TreeContext,
+) -> Result<(), CommandFailure> {
+    tree.check_active()?;
+    let denied = |reason: &str| CommandFailure::Status {
+        message: format!("Not authorized: {capability}.{reason} Report this in your reply."),
+        status: ExitCode::DENIED,
+    };
+    if !invoker.is_granted(capability) {
+        return Err(denied(""));
+    }
+    let (sink, stdout) =
+        crate::Streams::socket_pair().map_err(|error| unopened(capability, &error))?;
+    // These capabilities do not return data. Do not let an unexpected writer block.
+    sink.shutdown(std::net::Shutdown::Read)
+        .map_err(|error| unopened(capability, &error))?;
+    tree.calls().charge()?;
+    let result = invoker.invoke(
+        crate::CommandProposal::new(capability, input, None),
+        crate::Streams {
+            stdin: None,
+            stdout: stdout.into(),
+        },
+        tree,
+    );
+    tree.check_active()?;
+    let status = ExitCode::from(&result);
+    let message = match result {
+        CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
+            return Ok(());
+        }
+        CapabilityCallResult::Denied { reason } => return Err(denied(&format!(" {reason}"))),
+        CapabilityCallResult::Exited { stderr, .. } => {
+            format!("{capability}: exited {}: {stderr}", status.get())
+        }
+        CapabilityCallResult::Failed { error, detail } => {
+            call_failed(capability, &error, detail.as_ref())
+        }
+        CapabilityCallResult::NotFound => call_not_found(capability),
+    };
+    Err(CommandFailure::Status {
+        message: format!("{message}\nReport this in your reply."),
+        status,
+    })
+}
+
 fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {
     crate::Streams::open_failed(error);
     CommandFailure::failed(format!(

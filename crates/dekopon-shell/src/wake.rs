@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
 use std::{fmt, num::NonZeroU32, time::Duration};
 use thiserror::Error;
@@ -47,7 +48,7 @@ impl fmt::Display for WakeId {
 pub enum WakeRequest {
     #[command(name = "every")]
     Repeat {
-        #[arg(value_parser = repeat_interval)]
+        #[arg(value_name = "T", value_parser = repeat_interval)]
         every_seconds: NonZeroU32,
         note: String,
         #[arg(long)]
@@ -55,24 +56,24 @@ pub enum WakeRequest {
     },
     Digest {
         script: String,
-        #[arg(long, value_parser = duration)]
+        #[arg(long, value_name = "T", value_parser = duration)]
         every: Duration,
-        #[arg(long = "for", value_parser = duration)]
+        #[arg(long = "for", value_name = "T", value_parser = duration)]
         until: Duration,
         note: String,
     },
     #[command(name = "at")]
     Once {
-        #[arg(value_parser = delay)]
+        #[arg(value_name = "WHEN", value_parser = delay)]
         after: Duration,
         note: String,
     },
     #[command(name = "when")]
     Watch {
         script: String,
-        #[arg(long, value_parser = duration)]
+        #[arg(long, value_name = "T", value_parser = duration)]
         every: Duration,
-        #[arg(long = "for", value_parser = duration)]
+        #[arg(long = "for", value_name = "T", value_parser = duration)]
         until: Duration,
         note: String,
     },
@@ -130,6 +131,8 @@ pub enum WakeRefusal {
     NotFound,
     #[error("the gateway could not reach the broker to run the probe")]
     Unavailable,
+    #[error("the script stopped before scheduling the wake ({0:?})")]
+    Interrupted(LimitExceeded),
     #[error("the gateway could not save the wake")]
     Store,
 }
@@ -151,6 +154,7 @@ impl WakeRefusal {
             Self::Broken { .. } => "broken-probe",
             Self::NotFound => "not-found",
             Self::Unavailable => "unavailable",
+            Self::Interrupted(_) => "interrupted",
             Self::Store => "store",
         }
     }
@@ -160,7 +164,11 @@ pub trait WakeRegistrar: Send + Sync {
     fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal>;
 
     fn cancel_subscription(&self, id: WakeId) -> Result<(), WakeRefusal>;
-    fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal>;
+    fn schedule(
+        &self,
+        request: WakeRequest,
+        tree: &TreeContext,
+    ) -> Result<WakeSummary, WakeRefusal>;
 
     fn list(&self) -> Vec<WakeSummary>;
 
@@ -244,7 +252,7 @@ impl WakeCall {
         }
     }
 
-    fn run(self, registrar: &dyn WakeRegistrar) -> Result<String, WakeRefusal> {
+    fn run(self, registrar: &dyn WakeRegistrar, tree: &TreeContext) -> Result<String, WakeRefusal> {
         match self {
             Self::Schedule(request) => {
                 let status = match &request {
@@ -255,7 +263,7 @@ impl WakeCall {
                         "Daily digest registered. Request it again after expiry or cancellation to renew."
                     }
                 };
-                let summary = registrar.schedule(request)?;
+                let summary = registrar.schedule(request, tree)?;
                 Ok(format!("{status}\n{}", render(&summary)))
             }
             Self::Subscriptions { action: None } => {
@@ -311,10 +319,16 @@ pub(crate) fn wake(
             "wake: {capability} is unavailable here. Schedule from a chat with wakes enabled."
         ))
     })?;
-    context.authorize(capability).inspect_err(|_| {
-        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason = "not-authorized", capability }, "agent.wake.refused");
+    context.authorize(capability).inspect_err(|failure| {
+        let reason = match failure {
+            CommandFailure::Fatal(error) => crate::interp::telemetry::fatal_outcome(error),
+            CommandFailure::Status { status: ExitCode::DENIED, .. } => "not-authorized",
+            CommandFailure::Status { .. } => "authorization-failed",
+        };
+        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason, capability }, "agent.wake.refused");
     })?;
-    let text = match action.run(registrar) {
+    let text = match action.run(registrar, context.budget.tree()) {
+        Err(WakeRefusal::Interrupted(limit)) => return Err(limit.into()),
         Ok(text) => text,
         Err(ready @ WakeRefusal::AlreadyReady { .. }) => ready.to_string(),
         Err(refusal) => {

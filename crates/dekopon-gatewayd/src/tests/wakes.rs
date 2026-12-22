@@ -48,17 +48,18 @@ pub(super) fn wake_store(directory: &Path) -> Arc<WakeStore> {
 }
 
 pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Arc<WakeStore> {
-    restored_wakes(
-        directory,
-        WakeBounds {
-            max_per_subject: 4,
-            max_subscriptions_per_agent: 64,
-            subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
-            min_interval: Duration::from_secs(1),
-            watch_probe_max_runtime: Duration::from_secs(1),
-            max_horizon: horizon,
-        },
-    )
+    restored_wakes(directory, wake_bounds(horizon))
+}
+
+fn wake_bounds(horizon: Duration) -> WakeBounds {
+    WakeBounds {
+        max_per_subject: 4,
+        max_subscriptions_per_agent: 64,
+        subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
+        min_interval: Duration::from_secs(1),
+        watch_probe_max_runtime: Duration::from_secs(1),
+        max_horizon: horizon,
+    }
 }
 
 pub(super) fn restored_wakes(directory: &Path, bounds: WakeBounds) -> Arc<WakeStore> {
@@ -131,6 +132,15 @@ fn runner_with_wakes(
     let mut runner = Arc::into_inner(runner(broker, models, 4)).expect("sole owner");
     runner.wakes = Some(Arc::clone(store));
     Arc::new(runner)
+}
+
+fn probe_tree() -> dekopon_process::TreeContext {
+    let limits = dekopon_process::Limits::default();
+    dekopon_process::TreeContext::new(
+        limits,
+        dekopon_process::CallBudget::new(limits.max_capability_calls),
+        dekopon_test_support::shell_threads(),
+    )
 }
 
 fn checks_script() -> String {
@@ -237,7 +247,14 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
     let script =
         |lines| format!("awk 'BEGIN {{ for(i=0;i<{lines};i++) print 1 }}'; test -n \"$PREV\"");
     for lines in [401, 2100] {
-        let probe = Probe::baseline(Baseline::Watch, script(lines), &NoProviders, &shell).unwrap();
+        let probe = Probe::baseline(
+            Baseline::Watch,
+            &probe_tree(),
+            script(lines),
+            &NoProviders,
+            &shell,
+        )
+        .unwrap();
         assert_eq!(
             probe.tick(&NoProviders, &shell),
             Verdict::Fire {
@@ -246,7 +263,13 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
         );
     }
     assert!(matches!(
-        Probe::baseline(Baseline::Watch, script(4097), &NoProviders, &shell),
+        Probe::baseline(
+            Baseline::Watch,
+            &probe_tree(),
+            script(4097),
+            &NoProviders,
+            &shell
+        ),
         Err(WakeRefusal::Broken { .. })
     ));
 }
@@ -260,6 +283,7 @@ fn recurring_checks_baseline_success_and_refuse_broken_scripts() {
     assert!(
         Probe::baseline(
             Baseline::Recurring,
+            &probe_tree(),
             "echo green; exit 0".to_owned(),
             &NoProviders,
             limits
@@ -270,6 +294,7 @@ fn recurring_checks_baseline_success_and_refuse_broken_scripts() {
     assert!(matches!(
         Probe::baseline(
             Baseline::Recurring,
+            &probe_tree(),
             "exit 2".to_owned(),
             &NoProviders,
             limits
@@ -279,6 +304,7 @@ fn recurring_checks_baseline_success_and_refuse_broken_scripts() {
     assert!(matches!(
         Probe::baseline(
             Baseline::Recurring,
+            &probe_tree(),
             "no-such-word".to_owned(),
             &NoProviders,
             limits
@@ -338,6 +364,7 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
     let baseline = |status| {
         Probe::baseline(
             Baseline::Watch,
+            &probe_tree(),
             checks_script(),
             &ChecksStatus(status),
             shell,
@@ -434,12 +461,15 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
         None,
     );
     let refused = tokio::task::spawn_blocking(move || {
-        wakes.schedule(WakeRequest::Watch {
-            note: "check".to_owned(),
-            script: "exit 1".to_owned(),
-            every: Duration::from_secs(u64::MAX),
-            until: Duration::from_secs(60),
-        })
+        wakes.schedule(
+            WakeRequest::Watch {
+                note: "check".to_owned(),
+                script: "exit 1".to_owned(),
+                every: Duration::from_secs(u64::MAX),
+                until: Duration::from_secs(60),
+            },
+            &probe_tree(),
+        )
     })
     .await
     .expect("joined");
@@ -453,6 +483,7 @@ fn a_due_watch_is_leased_once_and_a_cancel_mid_tick_never_fires() {
     let now = SystemTime::now();
     let probe = Probe::baseline(
         Baseline::Watch,
+        &probe_tree(),
         "echo waiting; exit 1".to_owned(),
         &NoProviders,
         &dekopon_shell::Interpreter::new(
@@ -574,6 +605,7 @@ fn a_pending_watch_restarts_with_its_probe_and_original_chat_anchor() {
                 Schedule::Watch {
                     probe: Probe::baseline(
                         Baseline::Watch,
+                        &probe_tree(),
                         "echo pass; test -n \"$PREV\"".to_owned(),
                         &NoProviders,
                         &dekopon_shell::Interpreter::new(
@@ -1228,8 +1260,14 @@ fn a_repeat_wakes_again_for_the_same_finding_only_after_it_clears() {
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     );
-    let probe =
-        Probe::baseline(Baseline::Recurring, "echo red".into(), &NoProviders, &shell).unwrap();
+    let probe = Probe::baseline(
+        Baseline::Recurring,
+        &probe_tree(),
+        "echo red".into(),
+        &NoProviders,
+        &shell,
+    )
+    .unwrap();
     wake_store(directory.path())
         .register(
             anchor(),
@@ -1322,7 +1360,7 @@ async fn watch_permission_alone_refuses_repeats_and_preserves_the_watch_horizon(
 #[test]
 fn repeats_require_durable_storage_and_respect_the_minimum_interval_and_whatsapp_window() {
     let directory = temporary();
-    let mut bounds = wake_store(directory.path()).bounds();
+    let mut bounds = wake_bounds(Duration::from_secs(3600));
     bounds.min_interval = Duration::from_secs(60);
     let store = restored_wakes(directory.path(), bounds);
     let schedule = |store: &WakeStore, anchor, seconds: u32| {
@@ -1590,4 +1628,156 @@ async fn each_ungranted_wake_names_its_own_capability() {
     }
     assert_eq!(triggers(&mut observed), [Trigger::Message]);
     assert!(store.next_at().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_probes_spend_the_turns_remaining_calls() {
+    for command in [
+        "wake when 'probe upper --text first' --every 5m --for 1h report",
+        "wake digest 'probe upper --text first' --every 1d --for 2d report",
+        "wake every 5m report --script 'probe upper --text first'",
+    ] {
+        let directory = temporary();
+        let (broker, mut observed) = host_stub_broker(
+            directory.path(),
+            vec![
+                probe_listing().with_space(Some(vec!["cli-probe.upper".parse().unwrap()])),
+                probe_listing(),
+                upper_proposal("first"),
+                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            ],
+        )
+        .await;
+        let store = wake_store_with_horizon(directory.path(), Duration::from_secs(2 * 86400));
+        let models = ModelScript::new([script_call(command), answer("done")]);
+        let mut route = journal_route();
+        route.limits.max_capability_calls = 1;
+        run_session(
+            runner_with_wakes(broker, Arc::clone(&models), &store),
+            route,
+            owned_slack_message("check", false),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result = tool_message(&models, 1);
+        assert!(
+            result.contains("capability-call budget of 1 is spent"),
+            "{command}: {result}"
+        );
+        assert_eq!(
+            super::jobs_e2e::attested(&mut observed),
+            (vec![Trigger::Message, Trigger::Probe], vec![])
+        );
+        assert!(stored_wakes(&store).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_script_cannot_leave_a_watch_behind() {
+    let directory = temporary();
+    let (broker, mut observed) =
+        host_stub_broker(directory.path(), vec![probe_listing(), probe_listing()]).await;
+    let mut bounds = wake_bounds(Duration::from_secs(3600));
+    bounds.watch_probe_max_runtime = Duration::from_secs(10);
+    let store = restored_wakes(directory.path(), bounds);
+    let models = ModelScript::new([
+        script_call(
+            "wake when 'sleep 1; probe upper --text late; exit 1' --every 5m --for 1h report; echo after",
+        ),
+        answer("done"),
+    ]);
+    let mut route = journal_route();
+    route.script_timeout = Duration::from_millis(400);
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        route,
+        slack_message("check"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        super::jobs_e2e::attested(&mut observed),
+        (vec![Trigger::Message, Trigger::Probe], vec![])
+    );
+    let result = tool_message(&models, 1);
+    assert!(result.ends_with("[exit code: 124]"), "{result}");
+    assert!(!result.contains("after"), "{result}");
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_during_the_first_probe_prevents_registration() {
+    let directory = temporary();
+    let held = Arc::new(HeldRun::default());
+    let (broker, _) = scripted_broker(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("first")),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![],
+            )),
+        ],
+        FIXTURE_WAKE_ACTIONS,
+        Some(Arc::clone(&held)),
+    )
+    .await;
+    let store = wake_store(directory.path());
+    let models = ModelScript::new([
+        script_call("wake when 'probe upper --text first; exit 1' --every 5m --for 1h report"),
+        answer("done"),
+    ]);
+    let runner = runner_with_wakes(broker, models, &store);
+    let inbound = slack_message("check");
+    let stop = crate::transport::CancelRequest::of(&inbound);
+    let turn = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        journal_route(),
+        inbound,
+        Arc::new(RecordingDriver::default()),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), held.reached.notified())
+        .await
+        .unwrap();
+    let stopped = runner.gate.cancel(&stop);
+    held.release.notify_one();
+    assert_eq!(stopped.running, crate::session::CancelOutcome::Cancelled);
+    turn.await.unwrap();
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_wake_authorization_reports_the_broker_error_without_scheduling() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            listings(1, &["gateway-actions.schedule-wake"]).remove(0),
+            ResponseEnvelope::invocation(
+                record_result(InvocationOutcome::Failed, Some("provider trapped")),
+                vec![],
+                vec![],
+                vec![],
+            ),
+        ],
+    )
+    .await;
+    let store = wake_store(directory.path());
+    let models = ModelScript::new([script_call("wake at 5m later"), answer("failed")]);
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        slack_message("schedule"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        tool_message(&models, 1),
+        "gateway-actions.schedule-wake: failed: provider trapped\nReport this in your reply.\n[exit code: 1]"
+    );
+    assert!(stored_wakes(&store).is_empty());
 }

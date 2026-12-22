@@ -112,19 +112,12 @@ pub(crate) struct BuiltinContext<'a> {
 
 impl BuiltinContext<'_> {
     pub(crate) fn authorize(&self, capability: &str) -> Result<(), CommandFailure> {
-        if crate::authorize_host_action(
+        crate::interp::check_host_action(
             self.invoker,
             capability,
             serde_json::json!({}),
             self.budget.tree(),
-        ) {
-            Ok(())
-        } else {
-            Err(CommandFailure::Status {
-                message: format!("Not authorized: {capability}. Report this in your reply."),
-                status: ExitCode::DENIED,
-            })
-        }
+        )
     }
 }
 

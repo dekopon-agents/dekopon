@@ -1537,7 +1537,6 @@ where
         {
             drop(questions.and_then(Questions::take));
             let notice = "[gateway: ask refused. Send the queued attachments in a regular reply.]";
-            record.steer(notice);
             messages.push(ModelMessage::user(notice));
             continue;
         }
