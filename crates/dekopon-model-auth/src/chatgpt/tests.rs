@@ -3,7 +3,7 @@ use std::{fs, io, path::Path, sync::Arc, time::Duration};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_core::{
     Redacted,
-    private_file::{PrivateFileLock, lock_path as credential_lock_path},
+    private_file::{lock_path as credential_lock_path, open_lock_file},
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -887,14 +887,96 @@ async fn concurrent_callers_spend_one_refresh_token() {
     );
 }
 
+fn hold_credential(path: &Path) -> dekopon_sync::FileLockGuard {
+    dekopon_sync::FileLock::new("test.holder", Duration::ZERO, None)
+        .try_acquire(open_lock_file(path).unwrap().0, None)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_busy_publish_preserves_the_old_login_and_reports_the_refusal() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    save_credentials(&path, &credential_fixture("acct-old", "refresh-old", 0)).unwrap();
+    let holder = hold_credential(&path);
+    let publish = dekopon_sync::offload({
+        let path = path.clone();
+        move || {
+            credential::publish::<ChatGpt>(&path, &credential_fixture("acct-new", "refresh-new", 0))
+        }
+    });
+    let result = tokio::time::timeout(
+        super::LOGIN_REQUEST_TIMEOUT + Duration::from_secs(10),
+        publish,
+    )
+    .await
+    .expect("publish must give up while the sibling is held")
+    .unwrap();
+    assert!(
+        matches!(result, Err(ChatGptError::LockAuth { path: sibling, source })
+        if sibling == credential_lock_path(&path).unwrap()
+            && source.kind() == io::ErrorKind::TimedOut
+            && source.get_ref().and_then(|error| error.downcast_ref::<dekopon_sync::Refused>())
+                .is_some_and(|refused| refused.name == "credential.publish" && refused.waited >= super::LOGIN_REQUEST_TIMEOUT))
+    );
+    assert_eq!(
+        load_credentials(&path).unwrap().refresh.expose(),
+        "refresh-old"
+    );
+    drop(holder);
+    credential::publish::<ChatGpt>(&path, &credential_fixture("acct-new", "refresh-new", 0))
+        .unwrap();
+    assert_eq!(
+        load_credentials(&path).unwrap().refresh.expose(),
+        "refresh-new"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_refresh_returns_the_client_timeout_without_sending_a_request() {
+    let server = MockServer::start(Vec::new());
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let credential = refresh_fixture(&path, &server);
+    let _holder = hold_credential(&path);
+    let client = refresh_client();
+    let started = tokio::time::Instant::now();
+    let result = credential.current(&client).await;
+    assert!(matches!(result, Err(ChatGptError::RefreshTask(source))
+        if source.kind() == io::ErrorKind::TimedOut && source.get_ref()
+            .is_some_and(|error| error.is::<dekopon_sync::Refused>())));
+    assert_eq!(started.elapsed(), client.timeout);
+    assert!(credential.tasks.lock().is_empty());
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn draining_stops_a_refresh_waiting_for_the_file_without_spending_the_token() {
+    let server = MockServer::start(Vec::new());
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let credential = refresh_fixture(&path, &server);
+    let _holder = hold_credential(&path);
+    let client = refresh_client();
+    let mut waiter = Box::pin(credential.current(&client));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    credential.drain().await;
+    assert!(matches!(
+        futures_util::poll!(&mut waiter),
+        std::task::Poll::Ready(Err(ChatGptError::RefreshTask(source)))
+            if source.kind() == io::ErrorKind::Other
+    ));
+    assert!(credential.tasks.lock().is_empty());
+    assert!(server.requests().is_empty());
+}
+
 #[tokio::test]
 async fn cancelling_lock_acquisition_leaves_no_refresh_task_or_request() {
     let server = MockServer::start(vec![rotation_response()]);
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("auth.json");
     let credential = refresh_fixture(&path, &server);
-    let lock = PrivateFileLock::acquire(&path).unwrap();
-    assert!(PrivateFileLock::try_acquire(&path).unwrap().is_none());
+    let lock = hold_credential(&path);
     let client = refresh_client();
     let mut waiter = Box::pin(credential.current(&client));
     assert!(futures_util::poll!(&mut waiter).is_pending());

@@ -525,6 +525,7 @@ fn call(model: &str) -> Call {
         agent: agent(),
         model: model.to_owned(),
         backend: "codex",
+        effort: None,
         via: Via::Agent,
     }
 }

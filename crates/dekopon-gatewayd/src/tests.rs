@@ -80,6 +80,7 @@ pub(crate) use support::*;
 mod agent_budget;
 mod agent_spawn;
 mod anthropic;
+mod asset_ls;
 mod asset_store;
 #[path = "tests/attribution.rs"]
 mod attribution;
@@ -116,6 +117,7 @@ mod github_webhook;
 #[path = "tests/grant_holds.rs"]
 mod grant_holds;
 mod group_turns;
+mod help;
 mod history_replay;
 #[path = "tests/jobs_burn_in.rs"]
 mod jobs_burn_in;

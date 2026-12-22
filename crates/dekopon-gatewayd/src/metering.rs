@@ -444,7 +444,6 @@ pub(crate) struct ChatProviderGovernor {
     hint: InputHint,
     seen: AtomicUsize,
     progress: Option<Arc<crate::progress::ProgressAdapter>>,
-    effort: Option<dekopon_model::openrouter::settings::Effort>,
 }
 
 impl ChatProviderGovernor {
@@ -458,19 +457,13 @@ impl ChatProviderGovernor {
         Arc::new(Self {
             inner,
             progress,
-            effort: match model {
-                ModelConfig::Openrouter { reasoning, .. } => reasoning.as_ref().map(|r| r.effort),
-                ModelConfig::OpenaiCompatible { .. }
-                | ModelConfig::Bedrock { .. }
-                | ModelConfig::ChatgptSubscription { .. }
-                | ModelConfig::Anthropic { .. } => None,
-            },
             metering: Arc::clone(metering),
             call: Call {
                 agent: agent.clone(),
                 model: model.name().to_owned(),
                 backend: model.backend(),
                 via: Via::Agent,
+                effort: model.effort(),
             },
             reserve: model.output_reserve(),
             hint: InputHint::default(),
@@ -507,6 +500,13 @@ impl ChatModel for ChatProviderGovernor {
             )),
             self.reserve,
         );
+        let resolved;
+        let options = if options.effort.is_none() && self.call.effort.is_some() {
+            resolved = options.clone().with_effort(self.call.effort);
+            &resolved
+        } else {
+            options
+        };
         let result = self.inner.complete_metered(
             GenerateRequest {
                 messages,
@@ -520,7 +520,7 @@ impl ChatModel for ChatProviderGovernor {
                 estimate,
                 report: &|outcome, wait| {
                     if let Some(progress) = &self.progress {
-                        progress.attempt(outcome, wait, self.effort);
+                        progress.attempt(outcome, wait, options.effort);
                     }
                 },
             },
@@ -659,6 +659,174 @@ mod tests {
             &CompletionOptions::default(),
             &mut |_| ControlFlow::Continue(()),
         )
+    }
+
+    fn assert_refusal_effort(capture: &CaptureLayer, kind: &str, expected: Option<&str>) {
+        use dekopon_test_support::Record;
+        let records = capture.records();
+        let span = records
+            .iter()
+            .find(|record| {
+                matches!(
+                    record,
+                    Record::Span {
+                        name: "model.complete",
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let charges = capture.events_where("meter", &[("message", "model call charged")]);
+        assert_eq!(charges.len(), 1);
+        for record in [span, &charges[0]] {
+            assert_eq!(record.field("model.name"), Some("local"), "{kind}");
+            assert_eq!(record.field("model.effort"), expected, "{kind}");
+        }
+        assert!(
+            records
+                .iter()
+                .any(|r| r.field("provider.code") == Some("invalid_effort"))
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| r.field("reasoning.effort").is_none())
+        );
+    }
+
+    #[test]
+    fn every_model_sends_and_reports_the_request_effort_or_its_configured_default() {
+        use dekopon_core::Effort;
+        use dekopon_model::{blocking::BlockingModel, inference::ModelClient};
+        use dekopon_test_support::LoopbackServer;
+        use serde_json::{Value, json};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let factory = crate::session::ConfiguredModels::default();
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("auth.json");
+        std::fs::write(&path, r#"{"version":1,"access":"synthetic","refresh":"synthetic","expiresAt":18446744073709551615,"accountId":"synthetic"}"#).unwrap();
+        let refusal = br#"{"error":{"code":"invalid_effort","message":"unsupported level"}}"#;
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            refusal.len()
+        );
+        for (kind, fields, key, baseline) in [
+            (
+                "anthropic",
+                "apiKeyEnv: TEST_KEY".to_owned(),
+                "output_config",
+                r#"{"model":"fixture","stream":true,"max_tokens":32768,"messages":[]}"#,
+            ),
+            (
+                "bedrock",
+                "region: us-east-1\napiKeyEnv: TEST_KEY\ntimeoutMs: 5000".into(),
+                "outputConfig",
+                r#"{"messages":[]}"#,
+            ),
+            (
+                "chatgptSubscription",
+                format!("authFile: {}\ntimeoutMs: 5000", path.display()),
+                "reasoning",
+                r#"{"model":"fixture","store":false,"stream":true,"instructions":"You are a helpful assistant. Use only the supplied function tools when a tool is needed.","input":[],"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"text":{"verbosity":"low"}}"#,
+            ),
+            (
+                "openaiCompatible",
+                "endpoint: ENDPOINT\ntimeoutMs: 5000".into(),
+                "reasoning_effort",
+                r#"{"model":"fixture","messages":[],"max_tokens":32768,"stream":true,"stream_options":{"include_usage":true}}"#,
+            ),
+            (
+                "openrouter",
+                "apiKeyEnv: TEST_KEY\ntimeoutMs: 5000".into(),
+                "reasoning",
+                r#"{"model":"fixture","messages":[],"stream":true,"max_tokens":32768}"#,
+            ),
+        ] {
+            let server = LoopbackServer::serving(&[response.as_bytes(), refusal].concat(), 3);
+            let url = server.url();
+            let decode = |extra: &str| {
+                serde_yaml::from_str::<ModelConfig>(&format!(
+                    "kind: {kind}\nname: local\nmodel: fixture\n{}\n{extra}",
+                    fields.replace("ENDPOINT", &url)
+                ))
+            };
+            assert!(decode("reasoning: {effort: high}").is_err(), "{kind}");
+            let plain = decode("").unwrap();
+            let configured = decode("effort: high").unwrap();
+            assert_eq!(configured.effort(), Some(Effort::High));
+            let client = factory
+                .construct_with(&configured, |_| Some("synthetic".into()))
+                .unwrap();
+            let client = match Arc::into_inner(client).unwrap() {
+                ModelClient::Anthropic(c) => {
+                    ModelClient::Anthropic(c.with_loopback_endpoint(&url).unwrap())
+                }
+                ModelClient::Bedrock(c) => {
+                    ModelClient::Bedrock(c.with_loopback_endpoint(&url).unwrap())
+                }
+                ModelClient::Codex(c) => {
+                    ModelClient::Codex(c.with_loopback_endpoint(&url).unwrap())
+                }
+                ModelClient::OpenRouter(c) => {
+                    ModelClient::OpenRouter(c.with_loopback_endpoint(&url).unwrap())
+                }
+                c @ ModelClient::OpenAiCompatible(_) => c,
+            };
+            let client: SharedModel = Arc::new(BlockingModel::new(
+                Arc::new(client),
+                runtime.handle().clone(),
+                tokio::sync::watch::channel(false).1,
+                Duration::from_secs(5),
+            ));
+            for (config, requested, expected) in [
+                (&plain, None, None),
+                (&configured, None, Some("high")),
+                (&configured, Some(Effort::Max), Some("max")),
+            ] {
+                let capture = CaptureLayer::new();
+                let _guard = tracing_subscriber::registry()
+                    .with(capture.clone())
+                    .set_default();
+                let model = ChatProviderGovernor::wrap(
+                    Arc::clone(&client),
+                    &metering(LIMIT),
+                    &"reviewer".parse().unwrap(),
+                    config,
+                    None,
+                );
+                let result = model.complete(
+                    &[],
+                    &[],
+                    &CompletionOptions::default().with_effort(requested),
+                    &mut |_| ControlFlow::Continue(()),
+                );
+                assert!(
+                    matches!(&result, Err(InferenceError::Provider(failure))
+                    if failure.status == Some(400) && failure.code.as_deref() == Some("invalid_effort") && failure.diagnostic.as_str() == "unsupported level"),
+                    "{kind}: {result:?}"
+                );
+                let request = server.request_text();
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                if let Some(level) = expected {
+                    let mut wanted: Value = serde_json::from_str(baseline).unwrap();
+                    wanted[key] = if key == "reasoning_effort" {
+                        json!(level)
+                    } else {
+                        json!({"effort":level})
+                    };
+                    assert_eq!(
+                        serde_json::from_str::<Value>(body).unwrap(),
+                        wanted,
+                        "{kind}"
+                    );
+                } else {
+                    assert_eq!(body, baseline, "{kind}");
+                }
+                assert_refusal_effort(&capture, kind, expected);
+            }
+            server.join();
+        }
     }
 
     #[test]

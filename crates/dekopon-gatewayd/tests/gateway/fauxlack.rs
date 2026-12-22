@@ -574,6 +574,7 @@ fn config_problems(
             | dekopon_gatewayd::GatewaydError::Proxy(_)
             | dekopon_gatewayd::GatewaydError::ControlApi(_)
             | dekopon_gatewayd::GatewaydError::MessageStatus(_)
+            | dekopon_gatewayd::GatewaydError::WakeQueryTask(_)
             | dekopon_gatewayd::GatewaydError::ReloadTask(_)
             | dekopon_gatewayd::GatewaydError::Probe(_) => Vec::new(),
         })

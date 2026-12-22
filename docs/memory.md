@@ -29,24 +29,26 @@ the gateway steps down attachments, then older records, aiming to leave a quarte
 Hot records can use the full budget. The gateway drops them oldest first until they fit.
 If the newest record alone is too large, it trims tool results before dropping that record.
 
-To preserve cached prefixes, older records stay byte-identical between repacks. Late summaries wait. The memory notice before the history describes the route's replay and
-is the same on every turn. Notes about a turn's own memory sit just before its message and replay
-with that turn when it was recorded as sent and replays natively on OpenRouter.
+To preserve cached prefixes, older records stay byte-identical between repacks. Late summaries
+wait. The route's memory notice stays fixed before history. Native OpenRouter replay of a turn
+recorded as sent keeps its memory notes just before its message.
 
-On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
-models default to `explicitPrefix`), a turn whose record reached the journal as sent, with no
-steer, job notice or natively shown fetched file, replays its instruction, message and each tool
-step as sent. The next turn's first request then begins with that turn's last request, byte for
-byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
-step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit
-or [withheld](#reading-back-and-pinning), and that last request was not a retry without reasoning.
-In shared Slack history, removing forwarded text or a file list drops the turn's reasoning. An
-unsent draft breaks the match at its step.
-`explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
-so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
-replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
-lets the model provider link a conversation's turns. Every participant's room turns in a Slack room
-thread send one key.
+Some models reject thinking after a context change. Dekopon's OpenRouter client returns each
+block only to the same model, and only if its saved digest matches the tools, preceding messages
+and earlier thinking, including blocks in the same reply. It ignores cache markers, treats a
+string and a single text part alike and skips blocks without digests.
+
+With OpenRouter's `cache.style: automatic` (the default except for `anthropic/` models, which
+use `explicitPrefix` by default), the next turn's first request can start with the last request
+byte for byte, including instructions and tool steps. This requires unchanged model, tools,
+leading system messages and cache key, and a turn recorded as sent. Steers, job notices, natively
+shown fetched files, repacks, rung changes, cuts, [withholding](#reading-back-and-pinning),
+omissions or retries without reasoning break that guarantee. In shared Slack history, removing
+forwarded text or file lists drops the turn's reasoning. Unsent drafts break replay at their step.
+
+`explicitPrefix` moves cache markers as history grows, changing earlier bytes. Other backends
+replay messages without that guarantee and omit instructions. The cache key helps routing and
+lets the provider link turns. It offers no isolation. Everyone in a Slack room thread shares it.
 
 ## Reading back and pinning
 

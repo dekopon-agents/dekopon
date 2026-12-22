@@ -95,6 +95,7 @@ use crate::{
     },
 };
 
+pub const OTEL_LOG_FILTER: &str = "dekopon_=warn,model=warn,job=debug,meter=info,sync=trace";
 pub const OTEL_TRACE_FILTER: &str = "dekopon_gatewayd=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off,tungstenite=off,tokio_tungstenite=off";
 
 const EGRESS_USER_AGENT: &str = concat!("dekopon-gatewayd/", env!("CARGO_PKG_VERSION"));
@@ -523,6 +524,14 @@ where
                 error: &failure
             );
             Err(GatewaydError::ReloadTask(failure))
+        }
+        ServeOutcome::WakeQueryFailed(failure) => {
+            dekopon_core::error_event!(
+                event: "gateway_stopped",
+                class: "wake-query-task-failed",
+                error: &failure
+            );
+            Err(GatewaydError::WakeQueryTask(failure))
         }
         ServeOutcome::StoreFailed(cause) => {
             dekopon_core::error_event!(
@@ -1178,6 +1187,7 @@ enum ServeOutcome {
     TransportsLost,
     ReloadStopped(Box<GatewaydError>),
     ReloadPanicked(dekopon_core::TaskOutcome),
+    WakeQueryFailed(dekopon_core::TaskOutcome),
     StoreFailed(StoreError),
 }
 
@@ -1188,6 +1198,7 @@ impl ServeOutcome {
             Self::TransportsLost
             | Self::ReloadStopped(_)
             | Self::ReloadPanicked(_)
+            | Self::WakeQueryFailed(_)
             | Self::StoreFailed(_) => false,
         }
     }
@@ -1362,8 +1373,6 @@ fn register_transport(
     transport
 }
 
-const DOWN_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
-
 async fn read_transport(
     mut transport: Box<dyn ChatTransport>,
     sender: mpsc::Sender<TransportEvent>,
@@ -1379,10 +1388,7 @@ async fn read_transport(
         }
     };
     if sender
-        .send(TransportEvent::Connected {
-            name: name.clone(),
-            identity,
-        })
+        .send(TransportEvent::Connected { name, identity })
         .await
         .is_err()
     {
@@ -1398,26 +1404,9 @@ async fn read_transport(
             Err(error) => break error,
         }
     };
-    let since = humantime::format_rfc3339_seconds(SystemTime::now());
-    let sibling = transport.sibling_driver().map(|(sibling, _)| sibling);
+    let mut down = transport::recovery::Down::new(transport.as_ref());
     drop(transport);
-    let cause = if let TransportError::RecoveryExhausted { source, .. } = &error {
-        source.as_ref()
-    } else {
-        &error
-    };
-    loop {
-        for transport in std::iter::once(&name).chain(&sibling) {
-            dekopon_core::error_event!(
-                event: "gateway_transport_down",
-                class: cause.category(),
-                error: &error,
-                transport = %transport,
-                since = %since
-            );
-        }
-        tokio::time::sleep(DOWN_REPORT_INTERVAL).await;
-    }
+    down.report(&error).await
 }
 
 async fn supervise_transports<F>(
@@ -1465,7 +1454,7 @@ mod openrouter_startup_tests {
             classes: Vec::new(),
             modalities: Vec::new(),
             generation: None,
-            reasoning: None,
+            effort: None,
             routing: None,
             cache: None,
         };
@@ -1773,6 +1762,8 @@ pub enum GatewaydError {
     Probe(Box<ProbeProblem>),
     #[error("{}", render_problems(.problems))]
     Problems { problems: Vec<GatewaydError> },
+    #[error("wake query task failed")]
+    WakeQueryTask(#[source] dekopon_core::TaskOutcome),
     #[error("configuration reload task failed")]
     ReloadTask(#[source] dekopon_core::TaskOutcome),
 }

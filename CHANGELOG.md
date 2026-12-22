@@ -7,6 +7,80 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.127.0] - 2026-12-22
+
+### Added
+
+- `model.complete` records the request body size, when the connection started taking the body and when it had taken all of it, so a slow call shows whether it waited for a connection, the upload or the provider.
+- Gatewayd and brokerd trace waits for a blocking thread, including queue depth, elapsed time and whether the job started or was cancelled.
+- ChatGPT and Claude LoginDocument and CredentialMemory support fileless subscription login and caller-managed refresh persistence.
+- Deferred workspace commits warn with the workspace path and invocation ID when they overwrite another writer's newer file.
+- `dekopon_model_auth::claude` supports native subscription login with PKCE and refresh.
+- the broker logs, and `dekopon-brokerd check` prints, who may hold each credential; `check` accepts a secret map with templated sources and refuses the binding shapes boot refuses
+- `dekopon:storage` 0.1.3 adds `workspace.commit-files` and SDK `Storage<Workspace>::commit_files` to stage multiple files in one host call and publish them on invocation success.
+- Read buffers and workspace files with `jq FILTER PATH`.
+- Search fixed strings, limit selected lines and print individual matches with `grep -F`, `-m` and `-o`.
+- Select bytes with `tail -c` and number lines with `cat -n`.
+- `memory.forgetting: on` on a route lets the agent find the records in a conversation's memory that mention a topic and remove the ones it judges to be about it, for every thread sharing that memory.
+
+### Changed
+
+- Breaking: Set `effort` at the top level on all model kinds. OpenRouter models with a `reasoning` block now fail to load.
+- Breaking: The model span attribute `reasoning.effort` is now `model.effort`.
+- Unsaved tool results suggest how to recover a read, and broker spool spans distinguish saves from refusals.
+- A second OAuth2 refresh or login publish gives up waiting for the lock at its request timeout instead of waiting indefinitely.
+- Choose named tool output strategies globally or per route with Codex as the default. Replace limits.spoolOverBytes with limits.toolOutput.
+- An invocation's final asset drain ends at the invocation's deadline.
+- Background jobs report output totals and storage status in result JSON and completion notices. Large output goes to the conversation workspace except for read-only watch jobs.
+- ChatGPT login moved to `dekopon_model_auth::chatgpt`. Login and refresh take a caller-built HTTP client.
+- Script receipts report the saved prefix, whole file or refusal and survive preview trimming. Scripts report how many bytes a consumer would miss, and diagnostics after a cut stay visible.
+- Shared spools are removed with the last stored receipt. An age sweep collects orphans and protects live turns.
+- Upgrade brokerd before gatewayd. The first stored receipt makes that journal incompatible with older gateways, which can delete the entire file, including unrelated turns. Before rollback, stop gatewayd, preserve the upgraded journals separately and point the old gateway at a compatible pre-upgrade snapshot or a fresh directory.
+- **Breaking:** each agent lists the credentials it may use under `agents.<id>.credentials.<provider>`, as `default`, `pick` and `egress`; ship the new image and config together
+- **Breaking:** `context.selection` is `runner` for a derived runner token and `egress` for an egress push, and each needs its own `secret.use` permit
+- Workspace file writes are no longer synced to disk one file at a time. The broker syncs them when it shuts down cleanly, and a power loss or kernel crash before that can lose recently written workspace files or leave them empty.
+
+### Removed
+
+- **Breaking:** `defaultSecretUse`, `agents.<id>.secrets` and `egressProfile.agents` are refused, naming the file and key to move
+
+### Fixed
+
+- OpenRouter chats keep answering after history changes while reusing thinking blocks whose prefixes still match.
+- Large tool results can be saved before a conversation first uses its workspace.
+- Chat services now reconnect automatically after long outages.
+- Gateway warnings and errors now reach the OTLP log exporter.
+- Slack thread replies sent through a connector now reach the bot when only the attribution mentions another user.
+- Retry the Bedrock server error returned inside HTTP 200 before answer text.
+- In a Slack thread that mixes mentions with follow-ups, wakes or jobs, `ask_question` no longer comes and goes from the tool list, which made the model re-read the whole conversation uncached. It is listed on every Slack turn and refused where buttons can't be shown.
+- Workspace directory renames now refuse overlong descendant paths before moving anything, keeping files readable and the broker able to restart.
+- ChatGPT login, logout and refresh respect completed changes even when a replacement expires sooner.
+- ChatGPT token and device-login errors without an OAuth error code no longer include the response body.
+
+### Security
+
+- a broad `secret.use` permit no longer lends an agent a credential its config does not list
+
+## [dekopon-chart-0.99.16] - 2026-12-22
+
+### Added
+
+- the broker logs, and `dekopon-brokerd check` prints, who may hold each credential; `check` accepts a secret map with templated sources and refuses the binding shapes boot refuses
+
+### Changed
+
+- Chart 0.99.16 targets core v0.127.0 and renders the `v0.127.0` image tag.
+- **Breaking:** each agent lists the credentials it may use under `agents.<id>.credentials.<provider>`, as `default`, `pick` and `egress`; ship the new image and config together
+- **Breaking:** `context.selection` is `runner` for a derived runner token and `egress` for an egress push, and each needs its own `secret.use` permit
+
+### Removed
+
+- **Breaking:** `defaultSecretUse`, `agents.<id>.secrets` and `egressProfile.agents` are refused, naming the file and key to move
+
+### Security
+
+- a broad `secret.use` permit no longer lends an agent a credential its config does not list
+
 ## [0.126.0] - 2026-12-18
 
 ### Added

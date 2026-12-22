@@ -152,6 +152,11 @@ pub(super) fn encode(request: GenerateRequest<'_>) -> Result<Vec<Chunk>, Error> 
         body.raw(br#","system":"#);
         body.value(&system)?;
     }
+    if let Some(effort) = request.options.effort {
+        body.raw(br#","outputConfig":{"effort":"#);
+        body.value(&effort)?;
+        body.raw(b"}");
+    }
     if !request.tools.is_empty() {
         body.raw(br#","toolConfig":{"tools":["#);
         for (index, tool) in request.tools.iter().enumerate() {

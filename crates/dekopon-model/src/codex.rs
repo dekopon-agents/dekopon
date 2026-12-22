@@ -946,6 +946,13 @@ struct ResponsesRequest<'a> {
     text: ResponsesText,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ResponsesReasoning>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResponsesReasoning {
+    effort: dekopon_core::Effort,
 }
 
 impl ResponsesRequest<'_> {
@@ -982,6 +989,10 @@ impl ResponsesRequest<'_> {
         body.value(&self.include)?;
         body.raw(b",\"text\":");
         body.value(&self.text)?;
+        if let Some(reasoning) = &self.reasoning {
+            body.raw(br#","reasoning":"#);
+            body.value(reasoning)?;
+        }
         if let Some(key) = self.prompt_cache_key {
             body.raw(b",\"prompt_cache_key\":");
             body.value(key)?;
@@ -1208,6 +1219,7 @@ async fn build_request_body<'a>(
         include: ["reasoning.encrypted_content"],
         text: ResponsesText { verbosity: "low" },
         prompt_cache_key: options.prompt_cache_key(),
+        reasoning: options.effort.map(|effort| ResponsesReasoning { effort }),
     })
 }
 

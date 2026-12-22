@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, os::fd::OwnedFd};
 
 use dekopon_agent::attachment::{
-    ChatAssetRefusal, ChatAssetSource, GeneratedAssetStore, GeneratedImage, ResolveFuture,
-    ResolvedInput,
+    AssetLines, ChatAssetRefusal, ChatAssetSource, GeneratedAssetStore, GeneratedImage,
+    ResolveFuture, ResolvedInput, TextReader,
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, NewAsset};
 use dekopon_core::base64::{Engine as _, STANDARD};
@@ -103,6 +103,26 @@ impl ConsoleAssets {
 }
 
 impl ChatAssetSource for ConsoleAssets {
+    fn list(&self, _: TextReader) -> AssetLines {
+        let lines: Vec<_> = self
+            .0
+            .lock()
+            .items
+            .values()
+            .rev()
+            .map(|(row, blob)| {
+                format!(
+                    "chat-asset:{} — {} ({}, {} B)",
+                    row.id,
+                    row.origin,
+                    row.content_type,
+                    blob.len()
+                )
+            })
+            .collect();
+        Box::new(lines.into_iter())
+    }
+
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
         Box::pin(async move {
             let inventory = self.0.lock();
@@ -192,6 +212,13 @@ mod tests {
                 .read()
                 .unwrap(),
             b"returned"
+        );
+        assert_eq!(
+            store.list(TextReader::Absent).collect::<Vec<_>>(),
+            [
+                "chat-asset:2 — provider (image/png, 8 B)",
+                "chat-asset:1 — console (image/heic, 4 B)",
+            ]
         );
         let inputs = ChatAssetInputs::new(std::sync::Arc::<ConsoleAssets>::clone(&store));
         let PreparedRun {

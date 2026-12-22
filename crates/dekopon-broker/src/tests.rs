@@ -3456,6 +3456,10 @@ async fn the_capability_ceiling_lists_each_available_capability_with_its_words_a
         words.iter().collect::<std::collections::BTreeSet<_>>()
     );
     assert!(help.values().all(|page| !page.is_empty()));
+    assert_eq!(
+        help["smokerecent"],
+        broker.registry.command_word_help()["smokerecent"]
+    );
 
     assert_eq!(
         broker.principal_ceiling(),
@@ -3696,11 +3700,11 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
                         assert_eq!(CAPABILITY_CHECKS.get(), 0);
                     }
                     let expected = if words.iter().any(|candidate| candidate == word) {
-                        broker
-                            .registry
-                            .run_command(word, &argv, false)
-                            .await
-                            .unwrap()
+                        CommandRunOutcome::Rendered {
+                            stdout: broker.command_word_help(&context)[word].clone(),
+                            stderr: String::new(),
+                            status: 0,
+                        }
                     } else {
                         CommandRunOutcome::Rendered {
                             stdout: String::new(),
@@ -3713,6 +3717,60 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
                     assert_eq!(outcome, expected, "{context:?} {word}");
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn help_names_forbidden_and_unconfigured_capabilities_in_order() {
+    use dekopon_broker_host::CommandRunOutcome;
+
+    let set = cli_probe_set(
+        dekopon_capability::EffectKind::ReadOnly,
+        dekopon_core::RiskLevel::Low,
+    );
+    let broker = command_broker(
+        &[("cli-probe.upper", set.clone()), ("cli-probe.reverse", set)],
+        r#"@id("all") permit(principal, action, resource);
+           @id("no-upper") forbid(principal, action == Dekopon::Action::"cli-probe.upper", resource);"#,
+        None,
+    ).await;
+    let context = member_context();
+    let line = "In this plugin but not granted in this chat: cli-probe.count, cli-probe.upper.";
+    CAPABILITY_CHECKS.set(0);
+    let (_, _, pages) = broker.capability_view(&context);
+    assert_eq!(CAPABILITY_CHECKS.get(), 2);
+    assert_eq!(pages["probe"].lines().last(), Some(line));
+    assert_eq!(broker.command_word_help(&context), pages);
+    assert_eq!(
+        broker.capability_ceiling().2["probe"].lines().last(),
+        Some(
+            "In this plugin but not granted in this chat: cli-probe.count, cli-probe.reverse, cli-probe.upper."
+        )
+    );
+    for args in ["--help", "upper --help", "-h", "help", "help upper"] {
+        let argv = args
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        CAPABILITY_CHECKS.set(0);
+        let outcome = broker
+            .run_command(&context, None, None, "probe", &argv, false)
+            .await
+            .unwrap();
+        let CommandRunOutcome::Rendered {
+            stdout,
+            stderr,
+            status: 0,
+        } = outcome
+        else {
+            panic!("{args}: {outcome:?}");
+        };
+        assert_eq!(CAPABILITY_CHECKS.get(), 2);
+        assert!(stderr.is_empty());
+        assert_eq!(stdout.lines().last(), Some(line), "{args}");
+        if args == "--help" {
+            assert_eq!(stdout, pages["probe"]);
         }
     }
 }
@@ -3747,17 +3805,25 @@ async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_prov
         CAPABILITY_CHECKS.set(0);
         assert_eq!(broker.command_words(&context), ["probe"]);
         assert_eq!(CAPABILITY_CHECKS.get(), entries.len());
-        for _ in 0..2 {
+        for args in ["upper --text help", "bogus", "--version"] {
+            let argv = args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             CAPABILITY_CHECKS.set(0);
             let result = broker
-                .run_command(&context, None, None, "probe", &["--help".to_owned()], false)
+                .run_command(&context, None, None, "probe", &argv, false)
                 .await
                 .unwrap();
-            assert!(matches!(
-                result,
-                dekopon_broker_host::CommandRunOutcome::Rendered { status: 0, .. }
-            ));
             assert_eq!(CAPABILITY_CHECKS.get(), 1);
+            assert_eq!(
+                result,
+                broker
+                    .registry
+                    .run_command("probe", &argv, false)
+                    .await
+                    .unwrap()
+            );
         }
     }
 }
@@ -3873,6 +3939,10 @@ async fn an_alias_is_offered_and_run_exactly_where_its_command_is_granted() {
         assert_eq!(outcomes[0], outcomes[1], "granted: {granted}");
         if granted {
             assert_eq!(words, ["fs", "ls"]);
+            assert_eq!(
+                broker.capability_ceiling().2["ls"].lines().last(),
+                Some("In this plugin but not granted in this chat: fs.list.")
+            );
             assert!(
                 broker.command_word_help(&context)["ls"].starts_with("`ls` runs `fs ls`."),
                 "{:?}",
@@ -6037,7 +6107,7 @@ fn only_a_carry_failure_that_can_clear_may_pass() {
 }
 
 #[tokio::test]
-async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_already_opened() {
+async fn only_an_attested_chat_with_shared_workspace_read_can_open_a_pool_by_spooling() {
     use dekopon_broker_protocol::{Attestation, ChatTransportKind, ConversationKind, Trigger};
     use std::io::Write as _;
 
@@ -6069,7 +6139,6 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
         .get(&"storage-probe.run".parse().unwrap())
         .unwrap()
         .clone();
-    broker.constraints.sets.insert(read.clone(), shared.clone());
     let mut scope = chat_scope(
         ChatTransportKind::Slack,
         ConversationKind::Thread,
@@ -6103,19 +6172,31 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
     };
     let grant = Some(super::AttestorGrant { namespaces: None });
 
-    let absent = broker
+    let pools = root.path().join("storage/workspace/pools");
+    assert!(!pools.exists());
+    assert!(matches!(
+        broker
+            .spool_output(&gateway, grant.as_ref(), &claim, spool())
+            .await,
+        Err(super::SpoolError::Unreadable)
+    ));
+    broker.constraints.sets.insert(read.clone(), shared.clone());
+    assert!(matches!(
+        broker.spool_output(&gateway, None, &claim, spool()).await,
+        Err(super::SpoolError::AttestationRefused)
+    ));
+    let unscoped = Attestation::for_subject(claim.subjects.clone(), claim.agent.clone());
+    assert!(matches!(
+        broker
+            .spool_output(&gateway, grant.as_ref(), &unscoped, spool())
+            .await,
+        Err(super::SpoolError::NotAnAgentChat)
+    ));
+    assert!(!pools.exists(), "refusals must precede pool creation");
+    let path = broker
         .spool_output(&gateway, grant.as_ref(), &claim, spool())
-        .await;
-    let pools = root
-        .path()
-        .canonicalize()
-        .expect("root")
-        .join("storage/workspace/pools");
-    assert!(
-        matches!(absent, Err(super::SpoolError::Absent)),
-        "{absent:?}"
-    );
-    assert!(!pools.exists(), "a spool creates no pool");
+        .await
+        .expect("spooled");
 
     let request = invocation_with_capability(
         "invoke-storage-grant",
@@ -6142,11 +6223,6 @@ async fn a_spool_lands_only_in_the_pool_the_conversations_workspace_grant_alread
             .pool()
     };
     let workspace = open(&broker, SESSION_MEMBER, scope.clone());
-    let path = broker
-        .spool_output(&gateway, grant.as_ref(), &claim, spool())
-        .await
-        .expect("spooled");
-
     assert_eq!(path, "spool/20261216T101530.123Z-call_1.txt");
     let file = workspace.open(&path).expect("the grant's pool holds it");
     assert_eq!(file.read_at(0, 1 << 20).expect("read"), printed.as_bytes());

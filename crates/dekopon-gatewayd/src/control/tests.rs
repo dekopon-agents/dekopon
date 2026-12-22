@@ -507,7 +507,7 @@ fn assert_inspect_outcome(
             );
             assert_eq!(records.len(), 1, "{records:?}");
             assert_eq!(records[0].field("policy.ids"), Some("inspect-request"));
-            (InvocationOutcome::Failed, Some("denied"))
+            (InvocationOutcome::Denied, Some("denied"))
         }
         Expected::BindingDenied => (InvocationOutcome::Failed, Some("secret-authorization")),
         Expected::Redirect => {
@@ -521,7 +521,7 @@ fn assert_inspect_outcome(
         }
         Expected::Echo => {
             assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
-            (InvocationOutcome::Failed, Some("denied"))
+            (InvocationOutcome::Denied, Some("denied"))
         }
     };
     assert_eq!(result.outcome, outcome, "{result:?}");

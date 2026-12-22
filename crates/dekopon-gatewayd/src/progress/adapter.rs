@@ -107,7 +107,7 @@ impl ProgressAdapter {
         &self,
         outcome: dekopon_model::inference::AttemptOutcome,
         wait: Option<std::time::Duration>,
-        effort: Option<dekopon_model::openrouter::settings::Effort>,
+        effort: Option<dekopon_core::Effort>,
     ) {
         if let Some(custom) = &mut self.models.lock().custom {
             custom.attempt(outcome, wait, effort);

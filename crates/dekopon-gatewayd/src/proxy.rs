@@ -322,7 +322,6 @@ fn build_with(
                 name,
                 api_key_env,
                 generation,
-                reasoning,
                 routing,
                 cache,
                 ..
@@ -331,7 +330,6 @@ fn build_with(
                 api_key: Redacted::new(model_credential(name, api_key_env, resolve(api_key_env))?),
                 settings: dekopon_model::openrouter::settings::Settings {
                     generation: generation.clone(),
-                    reasoning: reasoning.clone(),
                     routing: routing.clone(),
                     cache: cache.clone(),
                 }
@@ -366,6 +364,7 @@ fn build_with(
             ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. } => continue,
         };
         upstreams.push(ProxyModel {
+            effort: model.effort(),
             name: model.name().to_owned(),
             wire_model: model.vendor_model().to_owned(),
             backend: model.backend(),

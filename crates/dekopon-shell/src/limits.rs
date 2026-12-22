@@ -1086,7 +1086,9 @@ mod tests {
             assert_eq!(preview, cut);
             assert_eq!(
                 receipt.to_string(),
-                format!("[incomplete: 102,000 bytes, 3,000 lines; not kept: {reason}]")
+                format!(
+                    "[incomplete: 102,000 bytes, 3,000 lines; not kept: {reason}; for a read, the missing part comes back by running it again through grep, head or tail]"
+                )
             );
         }
     }

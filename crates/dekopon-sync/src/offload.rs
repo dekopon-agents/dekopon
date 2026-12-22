@@ -3,6 +3,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use dekopon_core::TaskOutcome;
@@ -109,16 +110,17 @@ impl Pool {
             counts.queued += 1;
             (counts.outstanding > self.capacity).then_some(counts.queued)
         };
-        let primitive = self.primitive;
+        let take = self.primitive.take(Instant::now);
         let mut job = Job {
             counts: Arc::clone(&self.counts),
-            state: State::Queued(
-                depth.and_then(|depth| primitive.wait(Some((self.capacity, depth)))),
-            ),
+            state: State::Queued(depth.map(|depth| {
+                let mut wait = take.wait(Some((self.capacity, depth)), Instant::now());
+                wait.open(Duration::ZERO);
+                wait
+            })),
         };
         spawn(move || {
-            job.start();
-            let _hold = primitive.hold();
+            let _hold = take.hold(job.start());
             work()
         })
     }
@@ -135,15 +137,13 @@ enum State {
 }
 
 impl Job {
-    fn start(&mut self) {
+    fn start(&mut self) -> Option<Duration> {
         match std::mem::replace(&mut self.state, State::Running) {
             State::Queued(wait) => {
                 self.counts.lock().queued -= 1;
-                if let Some(wait) = wait {
-                    wait.acquired();
-                }
+                wait.map(Wait::acquired)
             }
-            State::Running => {}
+            State::Running => None,
         }
     }
 }
@@ -265,6 +265,7 @@ mod tests {
         with_pool(async |pool, capture| {
             let (first, release) = occupy(&pool).await;
             let observer = capture.clone();
+            let site = format!("{}:{}", file!(), line!() + 1);
             let queued = pool.offload(move || observer.records());
             let submitted = Instant::now();
             let opened = capture.records();
@@ -288,6 +289,7 @@ mod tests {
             for (key, value) in [
                 ("sync.name", "test.blocking"),
                 ("sync.kind", "pool"),
+                ("sync.site", site.as_str()),
                 ("sync.capacity", "1"),
                 ("sync.depth", "1"),
             ] {

@@ -3879,7 +3879,16 @@ fn user_mentions(raw: &str) -> impl Iterator<Item = &str> {
 }
 
 fn mentions_another_user(raw: &str, bot: Option<&str>) -> bool {
-    user_mentions(raw).any(|id| Some(id) != bot)
+    let body = if let Some((body, footer)) = raw.trim_end().rsplit_once('\n')
+        && let Some(mention) = footer.strip_prefix("*Sent using* <@")
+        && let Some(inner) = mention.strip_suffix('>')
+        && !inner.contains(['<', '>'])
+    {
+        body
+    } else {
+        raw
+    };
+    user_mentions(body).any(|id| Some(id) != bot)
 }
 
 fn push_decoded(text: &mut String, literal: &str) {
@@ -7857,6 +7866,19 @@ mod driver_tests {
             ("<!subteam^S0123|@reviewers> look", Some((false, true))),
             ("see <#C0999|ops>", Some((false, true))),
             ("&lt;@UOTHER&gt; typed", Some((false, true))),
+            (
+                "done\n\n*Sent using* <@UAPP|connector>",
+                Some((false, true)),
+            ),
+            ("thanks <@UOTHER>\n*Sent using* <@UAPP|connector>", None),
+            (
+                "<@UBOT123> done\n*Sent using* <@UAPP|connector>",
+                Some((true, false)),
+            ),
+            ("done\nthanks <@UOTHER>", None),
+            ("ask <@UAPP>\n*Sent using* <@UAPP|connector>", None),
+            ("done\n*Sent using* <@UAPP|connector> <@UOTHER>", None),
+            ("*Sent using* <@UOTHER|other>\nplease review", None),
         ];
         for (index, (text, expected)) in rows.into_iter().enumerate() {
             let event = json!({

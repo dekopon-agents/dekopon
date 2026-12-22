@@ -17,6 +17,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 parking_lot.workspace = true
 dekopon-capability.workspace = true
 dekopon-core.workspace = true
+dekopon-sync.workspace = true
 getrandom.workspace = true
 libc.workspace = true
 rustix.workspace = true

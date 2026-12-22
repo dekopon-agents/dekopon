@@ -162,6 +162,11 @@ pub(super) async fn encode(
     body.raw(br#","stream":true,"max_tokens":"#);
     body.value(&DEFAULT_MAX_OUTPUT_TOKENS)
         .map_err(TransportFailure::Encoding)?;
+    if let Some(effort) = request.options.effort {
+        body.raw(br#","output_config":{"effort":"#);
+        body.value(&effort).map_err(TransportFailure::Encoding)?;
+        body.raw(b"}");
+    }
     if !request.tools.is_empty() {
         body.raw(br#","tools":["#);
         for (index, tool) in request.tools.iter().enumerate() {

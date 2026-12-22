@@ -23,14 +23,13 @@ use crate::{
 };
 
 pub use crate::credential::{
-    AuthStatus as ChatGptAuthStatus, CredentialExport as ChatGptCredentialExport, MemoryStatus,
-    RefreshClient, RefreshOutcome,
+    AuthStatus as ChatGptAuthStatus, CredentialExport as ChatGptCredentialExport,
+    LOGIN_REQUEST_TIMEOUT, MemoryStatus, RefreshClient, RefreshOutcome,
 };
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH_BASE_URL: &str = "https://auth.openai.com";
 const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
-pub const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const AUTH_VERSION: u32 = 1;
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";

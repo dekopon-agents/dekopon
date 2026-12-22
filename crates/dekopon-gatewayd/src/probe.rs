@@ -66,17 +66,27 @@ impl std::fmt::Display for NotProbed {
 
 #[derive(Debug, Error)]
 #[error(
-    "model {model} ({vendor_model}) in {}, {}, failed its vendor probe",
+    "model {model} ({vendor_model}){} in {}, {}, failed its vendor probe",
+    self.effort_label(),
     .file.display(),
     render_routes(.routes)
 )]
 pub struct ProbeProblem {
     pub model: String,
     pub vendor_model: String,
+    pub effort: Option<dekopon_core::Effort>,
     pub file: PathBuf,
     pub routes: Vec<String>,
     #[source]
     pub source: ProbeError,
+}
+
+impl ProbeProblem {
+    pub(crate) fn effort_label(&self) -> String {
+        self.effort.map_or_else(String::new, |effort| {
+            format!(" at effort {}", effort.label())
+        })
+    }
 }
 
 #[derive(Debug, Error)]
@@ -186,6 +196,7 @@ pub(crate) async fn probe(
                     .push(GatewaydError::Probe(Box::new(ProbeProblem {
                         model: name.to_owned(),
                         vendor_model: model.vendor_model().to_owned(),
+                        effort: model.effort(),
                         file: config
                             .model_files
                             .get(name)
@@ -211,7 +222,6 @@ async fn probe_model(
             api_key_env,
             timeout_ms,
             generation,
-            reasoning,
             routing,
             cache,
             ..
@@ -221,7 +231,6 @@ async fn probe_model(
                     max_output_tokens: Some(max_output_tokens),
                     ..generation.clone().unwrap_or_default()
                 }),
-                reasoning: reasoning.clone(),
                 routing: routing.clone(),
                 cache: cache.clone(),
             };
@@ -282,12 +291,13 @@ async fn probe_openrouter(
         description: "Confirm the canary turn can be received.".to_owned(),
         parameters: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
     }];
+    let options = CompletionOptions::default().with_effort(model.effort());
     let turn = client
         .generate(
             GenerateRequest {
                 messages: &messages,
                 tools: &tools,
-                options: &CompletionOptions::default(),
+                options: &options,
             },
             &mut |_| ControlFlow::Continue(()),
             &control,

@@ -48,6 +48,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
         agent: "reviewer".parse().unwrap(),
         model: "local-qwen".into(),
         backend: "openai-compatible",
+        effort: None,
         via: Via::Agent,
     };
     let admit = |n| {

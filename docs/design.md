@@ -96,6 +96,20 @@ A `telemetry` block in each daemon's configuration turns the export on
 The model's prompt lands in `agent.model.prompt` records and its reply in
 `agent.model.answer` ([`prompt.rs`](../crates/dekopon-agent/src/prompt.rs)).
 
+## Model effort
+
+Set `effort: high` beside `model` or omit it for the vendor default.
+Dekopon sends and records the requested level unchanged.
+
+- `anthropic` → `output_config.effort`
+- `chatgptSubscription` → `reasoning.effort`
+- `openaiCompatible` → `reasoning_effort`
+- `openrouter` → `reasoning.effort`
+- `bedrock` → `outputConfig.effort`
+
+OpenRouter may translate levels. Bedrock caps effort at `high` with extended thinking off.
+Inherited proxy calls follow the incoming API, including `output_config.effort` for OpenRouter Messages.
+
 ## Keyless model access for outside VMs
 
 Coding agents in Firecracker VMs, such as `claude`, `pi` and `codex`, need a model. A key inside the

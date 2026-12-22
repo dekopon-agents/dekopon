@@ -3883,7 +3883,8 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
 
 #[test]
 fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries() {
-    use dekopon_model::{inference::AttemptOutcome, openrouter::settings::Effort};
+    use dekopon_core::Effort;
+    use dekopon_model::inference::AttemptOutcome;
     use dekopon_model_token_governor::ModelUsage;
 
     let usage = |cached, total| {

@@ -628,6 +628,8 @@ pub(crate) struct WakeStore {
     bounds: WakeBounds,
     state: Mutex<State>,
     me: Weak<Self>,
+    #[cfg(test)]
+    pub(crate) on_take_due: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl WakeStore {
@@ -688,6 +690,8 @@ impl WakeStore {
                 next_id,
             }),
             me: Weak::clone(me),
+            #[cfg(test)]
+            on_take_due: Default::default(),
         });
         let replay = {
             let state = store.state.lock();
@@ -1157,6 +1161,10 @@ impl WakeStore {
         let (fired, ticks) = self.mutate(
             |_| WakeOperation::Expired,
             |wakes| {
+                #[cfg(test)]
+                if let Some(started) = self.on_take_due.get() {
+                    started();
+                }
                 let mut fired = Vec::new();
                 let mut ticks = Vec::new();
                 wakes.retain_mut(|wake| {

@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::{
-    credential::{self, Failure, Report, Subscription},
+    credential::{self, Failure, LOGIN_REQUEST_TIMEOUT, Report, Subscription},
     diagnostic::DiagnosticSecrets,
     http::token_answer,
 };
@@ -30,7 +30,6 @@ const CLAUDE_CODE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const PASTE_CODE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
-const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_VERSION: u32 = 1;
 const RANDOM_BYTES: usize = 32;
 

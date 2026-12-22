@@ -57,6 +57,7 @@ pub struct Call {
     pub model: String,
     pub backend: &'static str,
     pub via: Via,
+    pub effort: Option<dekopon_core::Effort>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -486,6 +487,7 @@ fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&
         agent = call.agent.as_str(),
         model.name = call.model.as_str(),
         model.backend = call.backend,
+        model.effort = call.effort.map(dekopon_core::Effort::label),
         meter.via = call.via.as_str(),
         vm.session = call.via.session().map(VmSession::as_str),
         usage.input_tokens = int(charge.input),

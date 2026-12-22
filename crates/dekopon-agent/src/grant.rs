@@ -54,6 +54,7 @@ impl SessionGrants {
                     agent: self.agent.clone(),
                     model: model.to_owned(),
                     backend: GRANT_BACKEND,
+                    effort: None,
                     via: Via::Proxy {
                         session: Some(session),
                     },

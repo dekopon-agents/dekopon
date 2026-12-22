@@ -38,9 +38,6 @@ use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[cfg(unix)]
-const OTEL_LOG_FILTER: &str = "job=debug,meter=info";
-
-#[cfg(unix)]
 const BLOCKING_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
@@ -379,6 +376,7 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::MessageStatus(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. }
+        | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_) => error_chain(problem),
     }
 }
@@ -552,7 +550,7 @@ async fn serve(
         dekopon_gatewayd::OTEL_TRACE_FILTER,
     );
     if let Some(provider) = logger_provider {
-        install = install.with_logs(provider, OTEL_LOG_FILTER);
+        install = install.with_logs(provider, dekopon_gatewayd::OTEL_LOG_FILTER);
     }
     let telemetry = match install.install() {
         Ok(guard) => guard,
@@ -562,7 +560,17 @@ async fn serve(
         }
     };
 
-    let code = match execute(config, shell_threads).await {
+    let serving = execute(config, shell_threads);
+    let result = if settings.is_some() {
+        tokio::select! {
+            biased;
+            result = serving => result,
+            never = dekopon_sync::report() => match never {},
+        }
+    } else {
+        serving.await
+    };
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             dekopon_core::error_event!(

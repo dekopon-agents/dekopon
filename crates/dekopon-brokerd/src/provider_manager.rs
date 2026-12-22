@@ -27,7 +27,7 @@ use dekopon_core::{
     read_trusted_file,
     yaml::{self, YamlError},
 };
-use dekopon_sync::offload;
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard, offload};
 use futures_util::{StreamExt as _, stream};
 use http_auth::parser::ChallengeParser;
 use reqwest::{
@@ -2097,7 +2097,7 @@ impl ProviderStore {
         })
     }
 
-    fn lock(&self) -> Result<ProviderOperationLock, ProviderManagerError> {
+    fn lock(&self) -> Result<FileLockGuard, ProviderManagerError> {
         open_operation_lock(&self.root.join(".provider-manager.lock"), self.uid)
     }
 
@@ -2360,14 +2360,10 @@ fn warn_blob_not_removed(path: &Path, error: &(dyn std::error::Error + 'static))
     );
 }
 
-struct ProviderOperationLock {
-    _file: fs::File,
-}
-
 fn lock_activation(
     lock_file: &Path,
     expected_uid: u32,
-) -> Result<ProviderOperationLock, ProviderManagerError> {
+) -> Result<FileLockGuard, ProviderManagerError> {
     let lock_file = absolute(lock_file)?;
     validate_file_parent(&lock_file, expected_uid)?;
     open_operation_lock(&lock_file.with_extension("manager.lock"), expected_uid)
@@ -2376,7 +2372,7 @@ fn lock_activation(
 fn open_operation_lock(
     path: &Path,
     expected_uid: u32,
-) -> Result<ProviderOperationLock, ProviderManagerError> {
+) -> Result<FileLockGuard, ProviderManagerError> {
     let mut options = fs::OpenOptions::new();
     options
         .read(true)
@@ -2395,15 +2391,20 @@ fn open_operation_lock(
         expected_uid,
         true,
     )?;
-    file.try_lock().map_err(|source| match source {
-        fs::TryLockError::WouldBlock => ProviderManagerError::OperationInProgress {
+    FileLock::new(
+        "provider.operation",
+        Duration::ZERO,
+        FileLock::HOLD_THRESHOLD,
+    )
+    .try_acquire(file, None)
+    .map_err(|error| match error {
+        FileLockError::Refused(_) => ProviderManagerError::OperationInProgress {
             path: path.to_path_buf(),
         },
-        fs::TryLockError::Error(source) => {
+        FileLockError::Io(source) => {
             ProviderManagerError::io_at(LOCK_STORE_OPERATION, path, source)
         }
-    })?;
-    Ok(ProviderOperationLock { _file: file })
+    })
 }
 
 async fn verify_blob(
@@ -5652,7 +5653,8 @@ providers:
             Err(ProviderManagerError::OperationInProgress { .. })
         ));
         drop(first);
-        lock_activation(&lock_file, socket::current_uid()).expect("lock releases on close");
+        let _next =
+            lock_activation(&lock_file, socket::current_uid()).expect("lock releases on close");
     }
 
     #[tokio::test]
