@@ -511,12 +511,19 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                 install = install.with_logs(provider, OTEL_LOG_FILTER);
             }
             let deadline = dekopon_brokerd::ShutdownDeadline::default();
-            observed(
-                install,
-                execute_server(config, deadline.clone()),
-                Some(deadline),
-            )
-            .await
+            let serving = execute_server(config, deadline.clone());
+            let work = async {
+                if exporter.is_some() {
+                    tokio::select! {
+                        biased;
+                        result = serving => result,
+                        never = dekopon_sync::report() => match never {},
+                    }
+                } else {
+                    serving.await
+                }
+            };
+            observed(install, work, Some(deadline)).await
         }
     }
 }

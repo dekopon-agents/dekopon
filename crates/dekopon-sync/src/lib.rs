@@ -12,7 +12,7 @@ pub use offload::{Offload, OffloadError, Pool, offload};
 pub use wait::wait;
 
 pub use file_lock::{FileLock, FileLockError, FileLockGuard};
-pub use record::Kind;
+pub use record::{Kind, report};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{name} ({kind:?}) refused after {waited:?} at depth {depth}, capacity {capacity}")]

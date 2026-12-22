@@ -19,8 +19,12 @@ impl LogExporter for Logs {
     }
 }
 
-#[test]
-fn gateway_logs_export_warnings_and_errors_with_causes_alongside_audits_jobs_and_meters() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "owner: test harness; bound: one paused runtime until the test returns"
+)]
+#[tokio::test(start_paused = true)]
+async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
     let logs = Logs::default();
     let guard = Install::new(Console {
         format: ConsoleFormat::Json,
@@ -50,6 +54,13 @@ fn gateway_logs_export_warnings_and_errors_with_causes_alongside_audits_jobs_and
     });
     tracing::debug!(target: "job", "job.started");
     tracing::info!(target: "meter", "meter");
+    let report = dekopon_sync::report();
+    dekopon_sync::wait("test.gateway", std::future::ready(())).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3601), report)
+            .await
+            .is_err()
+    );
     guard.shutdown().expect("exporters flushed");
 
     let records = logs.0.lock();
@@ -66,8 +77,16 @@ fn gateway_logs_export_warnings_and_errors_with_causes_alongside_audits_jobs_and
             "dekopon_agent",
             "dekopon_gatewayd::audit",
             "job",
-            "meter"
+            "meter",
+            "sync"
         ]
+    );
+    let row = records.last().expect("sync site");
+    assert_eq!(row.body(), Some(&AnyValue::from("sync.site")));
+    assert_eq!(row.severity_number(), Some(Severity::Trace));
+    assert!(
+        row.attributes_iter()
+            .any(|(key, value)| key.as_str() == "sync.acquired" && value == &AnyValue::Int(1))
     );
     for (record, (level, event)) in records.iter().zip([
         (Severity::Warn, "gateway_transport_recovering"),

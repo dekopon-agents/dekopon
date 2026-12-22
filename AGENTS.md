@@ -342,8 +342,9 @@ apply [Delete before adding](#proportionate-remedies).
 `#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the registry,
 and rustc fails an expectation that stops firing. Raw Tokio blocking spawns are confined to
 `dekopon_sync::offload`. Tests are exempt at each crate root.
-Concurrency waits and holds emit `sync.wait` and `sync.hold` spans at `TRACE`, which a
-`max_level_debug` build removes.
+With telemetry, every take is counted by call site. Waits and holds of 1 ms or more emit
+`sync.wait` and `sync.hold` spans at `TRACE`. A helper that only takes a lock and returns its
+guard carries `#[track_caller]`. A `max_level_debug` build removes both counts and spans.
 
 - Yes: a file lock through `dekopon_sync::FileLock`, with its deadline.
 - Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `parking_lot::Mutex` for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_sync::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.

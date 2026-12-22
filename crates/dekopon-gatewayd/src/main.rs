@@ -556,7 +556,17 @@ async fn serve(
         }
     };
 
-    let code = match execute(config, shell_threads).await {
+    let serving = execute(config, shell_threads);
+    let result = if settings.is_some() {
+        tokio::select! {
+            biased;
+            result = serving => result,
+            never = dekopon_sync::report() => match never {},
+        }
+    } else {
+        serving.await
+    };
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             dekopon_core::error_event!(
