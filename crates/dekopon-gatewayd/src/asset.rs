@@ -521,6 +521,16 @@ impl AssetStore {
         arriving: Vec<PendingAsset>,
         now: Instant,
     ) -> Registered {
+        self.register_assets(access, arriving, now, Listing::Conversation)
+    }
+
+    pub(crate) fn register_assets(
+        &self,
+        access: &AssetAccess,
+        arriving: Vec<PendingAsset>,
+        now: Instant,
+        listing: Listing,
+    ) -> Registered {
         access
             .with_active(|state_key| {
                 let mut entries = self.entries.lock();
@@ -548,7 +558,14 @@ impl AssetStore {
 
                 let inventory = entries.get_mut(state_key).map_or_else(Vec::new, |entry| {
                     entry.touched = now;
-                    entry.assets.iter().map(|row| row.asset.clone()).collect()
+                    let start = match listing {
+                        Listing::Arrivals => entry.assets.len() - arrived.len(),
+                        Listing::Conversation => 0,
+                    };
+                    entry.assets[start..]
+                        .iter()
+                        .map(|row| row.asset.clone())
+                        .collect()
                 });
                 Registered { inventory, arrived }
             })
@@ -1153,6 +1170,12 @@ fn kibibytes(size: u64) -> String {
 pub(crate) struct Registered {
     pub inventory: Vec<AssetRef>,
     pub arrived: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Listing {
+    Arrivals,
+    Conversation,
 }
 
 impl Registered {
@@ -2691,12 +2714,16 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
     }
 }
 impl AssetStore {
-    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<&'static str> {
-        access.with_active(|key| {
-            let mut entries = self.entries.lock();
-            let entry = entries.get_mut(key)?;
-            std::mem::take(&mut entry.delivery_failed).then_some("[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]")
-        }).flatten()
+    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<String> {
+        access
+            .with_active(|key| {
+                let mut entries = self.entries.lock();
+                let entry = entries.get_mut(key)?;
+                std::mem::take(&mut entry.delivery_failed)
+                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed)
+            })
+            .flatten()
+            .and_then(dekopon_agent::arrival::companion)
     }
 }
 

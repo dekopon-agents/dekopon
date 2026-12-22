@@ -96,6 +96,8 @@ impl From<LimitExceeded> for FatalError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FatalError {
+    // Flow::Exit stops at a pipeline stage or command substitution, but ask must end the script.
+    Asked,
     Limit(LimitExceeded),
     Unsupported(String),
     Assertion(String),
@@ -106,6 +108,17 @@ pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
     pub jobs: &'a mut crate::job::ScriptJobs,
+}
+
+impl BuiltinContext<'_> {
+    pub(crate) fn authorize(&self, capability: &str) -> Result<(), CommandFailure> {
+        crate::interp::check_host_action(
+            self.invoker,
+            capability,
+            serde_json::json!({}),
+            self.budget.tree(),
+        )
+    }
 }
 
 macro_rules! builtins {
@@ -127,6 +140,8 @@ builtins! {
     TestBracket => "[", misc::TEST_HELP;
     True => "true", "";
     False => "false", "";
+    Ask => "ask", crate::question::HELP;
+    Wake => "wake", crate::wake::HELP;
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
@@ -134,7 +149,10 @@ builtins! {
   -p          numbers only
   --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
-Start one with `command &`, for example `sleep 2 & echo ready; wait`. `$!` is its number, and `wait` prints what it wrote.
+While a job is running, --result shows output so far with outcome running and exit null.
+Example: `sleep 5 & jobs --result \"$!\"; wait`
+Reading leaves the output for `wait` and does not cancel the completion notice.
+Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
 Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
@@ -190,6 +208,8 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Ask
+            | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Jobs
@@ -509,6 +529,7 @@ mod tests {
     fn the_registry_covers_every_documented_builtin() {
         let expected = [
             "[",
+            "ask",
             "awk",
             "base64",
             "cap",
@@ -531,6 +552,7 @@ mod tests {
             "true",
             "uniq",
             "wait",
+            "wake",
             "wc",
             xargs::NAME,
         ];
@@ -839,6 +861,8 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Ask
+            | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Cat
@@ -887,6 +911,8 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Ask
+            | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Cat

@@ -19,8 +19,6 @@ pub enum JobRefusal {
     Full { maximum: usize },
     #[error("no job {0} of yours in this chat. `jobs` lists them.")]
     NotYours(JobId),
-    #[error("job {0} is still running. `wait {0}` prints its output when it ends.")]
-    Running(JobId),
     #[error("job {0} already finished. `jobs --result {0}` has its output.")]
     Finished(JobId),
     #[error("background jobs are unavailable")]
@@ -41,7 +39,7 @@ impl JobRefusal {
             Self::Full { .. } => Some(self.to_string()),
             Self::Limit(LimitExceeded::ShellThreads { .. }) => Some("no thread is free".to_owned()),
             Self::Off => Some("the gateway is shutting down".to_owned()),
-            Self::Limit(_) | Self::NotYours(_) | Self::Running(_) | Self::Finished(_) => None,
+            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) => None,
         }
     }
 }
@@ -194,6 +192,21 @@ pub struct JobResult {
     pub asset_errors: Vec<String>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum JobRead {
+    Running(Box<JobOutput>),
+    Finished(Arc<JobResult>),
+}
+
+impl JobRead {
+    pub(crate) fn output(&self) -> &JobOutput {
+        match self {
+            Self::Running(output) => output,
+            Self::Finished(result) => &result.output,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JobWait {
     Exited(Arc<JobResult>),
@@ -245,7 +258,7 @@ pub trait JobControl: Send + Sync {
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>>;
 
-    fn result(&self, id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
         Err(JobRefusal::NotYours(id))
     }
 
@@ -307,11 +320,11 @@ impl JobControl for LocalJobs {
             .collect()
     }
 
-    fn result(&self, id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
         self.rows
             .lock()
             .get(&id)
-            .map(|(_, result)| Arc::clone(result))
+            .map(|(_, result)| JobRead::Finished(Arc::clone(result)))
             .ok_or(JobRefusal::NotYours(id))
     }
 
@@ -336,6 +349,7 @@ impl JobCompletion {
 
 pub struct JobSeed {
     pub completion: JobCompletion,
+    pub(crate) progress: crate::JobProgress,
     pub(crate) statement: Arc<Statement>,
     pub(crate) text: Arc<str>,
     pub(crate) scope: JobScope,
@@ -343,6 +357,11 @@ pub struct JobSeed {
 }
 
 impl JobSeed {
+    #[must_use]
+    pub fn progress(&self) -> crate::JobProgress {
+        self.progress.clone()
+    }
+
     #[must_use]
     pub fn text(&self) -> &Arc<str> {
         &self.text

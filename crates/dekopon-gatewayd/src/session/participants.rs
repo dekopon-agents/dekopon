@@ -104,6 +104,10 @@ impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.asker.questions()
+    }
+
     fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
         self.asker.authorize_host_action(capability, input)
     }

@@ -54,6 +54,14 @@ data: {"type":"message_stop"}
 "#;
 
 #[tokio::test]
+async fn retained_opening_instructions_stay_with_their_turns() {
+    crate::mock::assert_turn_instructions(async |request| {
+        request::encode("chat", request).await.unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn anthropic_streams_before_stop_and_counts_cache_tokens_once() {
     let image = vec![7; 100_001];
     let (response, _, release) =
