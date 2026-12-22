@@ -18,8 +18,6 @@ pub enum JobRefusal {
     Full { maximum: usize },
     #[error("no job of this person has that id")]
     NotYours,
-    #[error("the job is still running")]
-    Running,
     #[error("no such job")]
     Finished,
     #[error("{}", JOBS_OFF)]
@@ -166,6 +164,21 @@ pub struct JobResult {
     pub asset_errors: Vec<String>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum JobRead {
+    Running(Box<JobOutput>),
+    Finished(Arc<JobResult>),
+}
+
+impl JobRead {
+    pub(crate) fn output(&self) -> &JobOutput {
+        match self {
+            Self::Running(output) => output,
+            Self::Finished(result) => &result.output,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JobWait {
     Exited(Arc<JobResult>),
@@ -192,7 +205,7 @@ pub trait JobControl: Send + Sync {
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>>;
 
-    fn result(&self, _id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
+    fn result(&self, _id: JobId) -> Result<JobRead, JobRefusal> {
         Err(JobRefusal::Off)
     }
 
@@ -200,6 +213,7 @@ pub trait JobControl: Send + Sync {
 }
 
 pub struct JobSeed {
+    pub(crate) progress: crate::JobProgress,
     pub(crate) statement: Arc<Statement>,
     pub(crate) text: Arc<str>,
     pub(crate) scope: JobScope,
@@ -207,6 +221,11 @@ pub struct JobSeed {
 }
 
 impl JobSeed {
+    #[must_use]
+    pub fn progress(&self) -> crate::JobProgress {
+        self.progress.clone()
+    }
+
     #[must_use]
     pub fn text(&self) -> &Arc<str> {
         &self.text

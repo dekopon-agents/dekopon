@@ -1399,9 +1399,9 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
     let mut follow_up = fixture.prompt(1);
     let (_, current) = follow_up.last_mut().expect("current user context");
     let (payload, sample) = current
-        .rsplit_once("\n\n[gateway: Dekopon runtime time reference, sampled for this task: ")
+        .rsplit_once("\n\n[gateway: time ")
         .expect("gateway time reference follows the current payload");
-    assert!(sample.ends_with("otherwise state the sample's age limitation.]"));
+    assert!(sample.ends_with("Z]") && !sample.contains('\n'));
     *current = payload.to_owned();
     assert_eq!(
         follow_up
@@ -1416,12 +1416,12 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
                     "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
                 )
             ),
-            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: authenticated participant: cpetersen]\nwhat broke?"
             ),
             ("assistant", "Two things broke."),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: authenticated participant: cpetersen]\nand the second one?"
@@ -1478,9 +1478,9 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
     let mut follow_up = fixture.prompt(1);
     let (_, current) = follow_up.last_mut().expect("current user context");
     let (payload, sample) = current
-        .rsplit_once("\n\n[gateway: Dekopon runtime time reference, sampled for this task: ")
+        .rsplit_once("\n\n[gateway: time ")
         .expect("gateway time reference follows the current payload");
-    assert!(sample.ends_with("otherwise state the sample's age limitation.]"));
+    assert!(sample.ends_with("Z]") && !sample.contains('\n'));
     *current = payload.to_owned();
     assert_eq!(
         follow_up,
@@ -1493,9 +1493,9 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
                 )
                 .to_owned(),
             ),
-            ("system".to_owned(), FIDELITY_NOTICE.to_owned()),
             ("user".to_owned(), first_prompt),
             ("assistant".to_owned(), "Two things broke.".to_owned()),
+            ("system".to_owned(), FIDELITY_NOTICE.to_owned()),
             ("user".to_owned(), second_prompt),
         ],
         "the second authenticated principal receives one shared, provenance-labelled transcript"

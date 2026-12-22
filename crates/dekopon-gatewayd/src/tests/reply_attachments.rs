@@ -1504,3 +1504,80 @@ async fn a_permalink_stays_inside_this_conversation() {
         "{tool}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_queued_beside_ask_requires_a_regular_reply() {
+    let slack = SlackStandIn::start(None);
+    let directory = temporary();
+    let (broker, _) = stub_with_host_actions(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("chart")),
+            asset_response(b"<svg/>", "image/svg+xml"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![1]),
+            plain_response(probe_listing()),
+        ],
+        &["gateway-actions.ask"],
+    )
+    .await;
+    let mut batch = tool_call("question", "bash", json!({"command":"ask 'Send?' Yes No"}));
+    batch
+        .tool_calls
+        .extend(script_call("probe upper --text send").tool_calls);
+    let models = ModelScript::new([
+        script_call("probe upper --text chart"),
+        batch,
+        answer("Chart attached."),
+        answer("Done."),
+    ]);
+    let mut inbound = slack_inbound();
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "d0123abc".into(),
+        thread_ts: "1712345678.000100".into(),
+        message_ts: "1712345678.000100".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let driver = crate::tests::slack(&slack.mock.base).driver();
+    run_session(
+        Arc::clone(&runner),
+        journal_route(),
+        inbound,
+        Arc::clone(&driver),
+    )
+    .await;
+    let prompt = models.prompt(2);
+    assert!(
+        prompt
+            .iter()
+            .any(|(_, text)| text.contains("Send the queued attachments in a regular reply")),
+        "{prompt:?}"
+    );
+    let mut next = slack_inbound();
+    next.text = "Thank you".into();
+    next.message_id = MessageId::Native("1712345678.000102".into());
+    run_session(runner, journal_route(), next, driver).await;
+    let replay = models.prompt(3);
+    assert!(
+        replay
+            .iter()
+            .any(|(_, text)| text.contains("draw five kittens")),
+        "{replay:?}"
+    );
+    assert!(
+        replay.iter().all(|(_, text)| !text.contains("ask refused")),
+        "{replay:?}"
+    );
+    assert_eq!(slack.completions().len(), 1);
+    for endpoint in ["/api/chat.postMessage", "/api/chat.update"] {
+        assert!(
+            slack
+                .calls_to(endpoint)
+                .iter()
+                .all(|body| !body.contains("dekopon-answer-"))
+        );
+    }
+}

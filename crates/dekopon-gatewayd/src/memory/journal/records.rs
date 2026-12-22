@@ -31,6 +31,8 @@ pub(crate) struct Header {
     pub grant: GrantDigest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_message: Option<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
     pub model: ModelKey,
     pub summaries: Vec<Slot>,
     pub plan: Option<SummaryPlan>,
@@ -551,6 +553,7 @@ pub(super) fn encode_record(
         at_ms: record.at_ms,
         grant: record.grant.clone(),
         room_message: record.room_message.clone(),
+        next_notice: record.next_notice.clone(),
         model: record.model.clone(),
         summaries: record.summaries.clone(),
         plan: record.plan.clone(),

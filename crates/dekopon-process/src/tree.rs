@@ -122,6 +122,17 @@ impl TreeContext {
         }
     }
 
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(deadline) = Instant::now().checked_add(timeout)
+            && deadline < self.deadline
+        {
+            self.deadline = deadline;
+            self.limits.timeout = timeout;
+        }
+        self
+    }
+
     pub fn with_usage(mut self, usage: UsageMeter) -> Self {
         self.usage = usage;
         self
@@ -214,6 +225,13 @@ impl TreeContext {
         self.retained.load(Ordering::Relaxed)
     }
 
+    pub fn check_active(&self) -> Result<(), LimitExceeded> {
+        if self.is_cancelled() {
+            return Err(LimitExceeded::Cancelled);
+        }
+        self.check_deadline()
+    }
+
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
         if Instant::now() >= self.deadline || self.script_timer_elapsed() {
             Err(LimitExceeded::Deadline {
@@ -237,14 +255,14 @@ impl TreeContext {
 
     #[must_use]
     pub fn remaining(&self) -> Duration {
-        self.cancel_deadline.as_ref().map_or_else(
-            || self.deadline.saturating_duration_since(Instant::now()),
-            |timer| {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        self.cancel_deadline.as_ref().map_or(remaining, |timer| {
+            remaining.min(
                 timer
                     .deadline()
-                    .saturating_duration_since(tokio::time::Instant::now())
-            },
-        )
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            )
+        })
     }
 
     #[must_use]

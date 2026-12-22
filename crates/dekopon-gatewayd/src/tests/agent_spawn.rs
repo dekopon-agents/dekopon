@@ -292,6 +292,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     ]);
     let reviewer = ModelScript::new([
         charged(script_call("dekopon agent models"), 10, 2),
+        charged(script_call("wake list; ask Proceed? Yes No"), 10, 2),
         charged(answer("No issues found."), 1000, 234),
     ]);
     let models = Arc::new(Models {
@@ -368,10 +369,19 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     assert_eq!(view["agent"], "writer");
     assert_eq!(view["configuredModel"], "second-model");
     assert!(view.get("config").is_none());
-    assert_eq!(reviewer.requests(), 2);
+    assert_eq!(reviewer.requests(), 3);
+    let refused = tool_message(&reviewer, 2);
+    assert!(
+        refused.contains("gateway-actions.list-wakes is unavailable here"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("this turn cannot show buttons"),
+        "{refused}"
+    );
     assert!(reviewer.prompt(0).iter().any(|(role, text)| role == "user"
         && text.contains("review this\n\n[gateway: input]\nchanged line")));
-    assert_eq!(used(), Tokens(6 * 12 + 1234));
+    assert_eq!(used(), Tokens(7 * 12 + 1234));
     let denials = capture.events_where(
         "dekopon_broker::audit",
         &[

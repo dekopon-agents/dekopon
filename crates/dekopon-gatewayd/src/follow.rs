@@ -755,6 +755,8 @@ impl LeaveTarget {
 }
 
 pub(crate) struct FollowInvoker<I> {
+    wakes: Option<crate::wake::SessionWakes>,
+    questions: Option<dekopon_shell::Questions>,
     inner: I,
     ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
     admission: Option<u64>,
@@ -774,8 +776,20 @@ impl<I> FollowInvoker<I> {
             admission: None,
             leave: Arc::default(),
             pending: PendingFollows::default(),
+            wakes: None,
+            questions: None,
             subscriptions: None,
         }
+    }
+
+    pub(crate) fn with_chat_actions(
+        mut self,
+        wakes: Option<crate::wake::SessionWakes>,
+        questions: Option<dekopon_shell::Questions>,
+    ) -> Self {
+        self.wakes = wakes;
+        self.questions = questions;
+        self
     }
 
     pub(crate) fn with_subscriptions(
@@ -923,6 +937,16 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn script_finished(&self) {
         self.inner.script_finished();
     }
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.questions.as_ref()
+    }
+
+    fn wakes(&self) -> Option<&dyn dekopon_shell::wake::WakeRegistrar> {
+        self.wakes
+            .as_ref()
+            .map(|wakes| wakes as &dyn dekopon_shell::wake::WakeRegistrar)
+    }
+
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.inner.job_control()
     }

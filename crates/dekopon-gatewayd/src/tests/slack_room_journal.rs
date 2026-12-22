@@ -1873,7 +1873,7 @@ async fn a_thread_pause_survives_restart_and_a_change_of_room_speaker() {
     assert_eq!(rows.len(), 2);
     let body = rows[1].1.to_string();
     assert!(body.contains("second question"));
-    assert!(body.contains("runtime time reference"));
+    assert!(body.contains("[gateway: time "));
     assert!(!body.contains("This thread resumed"));
 }
 
@@ -2131,7 +2131,13 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         })
         .collect::<Vec<_>>();
     assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
-    assert!(tools[1].iter().any(|tool| tool.name == "ask_question"));
+    assert!(
+        tools[1]
+            .iter()
+            .all(|tool| tool.name != "ask_question" && tool.name != "wake")
+    );
+    let bash = tools[1].iter().find(|tool| tool.name == "bash").unwrap();
+    assert!(bash.description.contains("`wake`, `ask`"));
     for measured in 2..=3 {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
@@ -2145,6 +2151,10 @@ fn router_answer() -> Vec<u8> {
 }
 
 fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
+    automatic_model(&server.url(), ROUTER_MODEL)
+}
+
+fn automatic_model(url: &str, model: &str) -> Arc<dyn ModelFactory> {
     use dekopon_model::{
         inference::ModelClient,
         openrouter::{
@@ -2153,7 +2163,7 @@ fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
         },
     };
     let client = OpenRouterClient::new(
-        ROUTER_MODEL,
+        model,
         "synthetic-key".into(),
         Duration::from_secs(5),
         Settings {
@@ -2166,7 +2176,7 @@ fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
         &[],
     )
     .unwrap()
-    .with_loopback_endpoint(&format!("{}/router/chat/completions", server.url()))
+    .with_loopback_endpoint(&format!("{url}/router/chat/completions"))
     .unwrap();
     Arc::new(super::task_time::WireModels(Arc::new(
         ModelClient::OpenRouter(client),
@@ -2175,6 +2185,7 @@ fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
 
 #[derive(serde::Deserialize)]
 struct WireRequest {
+    model: String,
     messages: Vec<Box<serde_json::value::RawValue>>,
     tools: Box<serde_json::value::RawValue>,
 }
@@ -2210,6 +2221,167 @@ fn assert_each_turn_starts_with_the_last(measured: &[WireRequest]) {
                 "message {index} of turn {turn}"
             );
         }
+    }
+}
+
+struct AutomaticModels(String);
+
+impl ModelFactory for AutomaticModels {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        automatic_model(&self.0, model.vendor_model()).build_bound(model, runtime, cancel)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failover() {
+    use std::sync::atomic::AtomicI64;
+
+    for restart in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let server = LoopbackServer::sequence([
+            router_answer(),
+            router_answer(),
+            super::failover::response(400, json!({})),
+            router_response(json!({"content":"unsent draft"}), "stop"),
+            router_answer(),
+            super::failover::response(402, json!({})),
+            router_answer(),
+            router_answer(),
+            router_answer(),
+        ]);
+        let (broker, _) = stub_broker(directory.path(), listings(8, &["cli-probe.upper"])).await;
+        let clock = Arc::new(AtomicI64::new(0));
+        let build = || {
+            super::task_time::clocked(
+                journaled_runner(
+                    broker.clone(),
+                    Arc::new(AutomaticModels(server.url().to_owned())),
+                    journal.path(),
+                ),
+                &clock,
+            )
+        };
+        let mut runner = build();
+        let configured = |id: &str| {
+            let mut config = model_config();
+            if let ModelConfig::OpenaiCompatible { name, model, .. } = &mut config {
+                *name = id.into();
+                *model = id.into();
+            }
+            config
+        };
+        let mut route = persistent_route(configured("first"), window());
+        route.failover = Some(Arc::new(crate::session::Failover::new(
+            vec![Arc::clone(&route.model), Arc::new(configured("second"))],
+            Some(crate::config::FailoverSticky::Conversation),
+            1,
+        )));
+        let mut file = message("describe");
+        file.assets = vec![pending("new.png", "image/png", 12)];
+        let mut job = message("job finished");
+        job.message_id = MessageId::Job {
+            origin: crate::session::JobOrigin::live(&route, &job),
+            receipt: None,
+            id: dekopon_process::JobId::new(1),
+            agent: route.agent.clone(),
+        };
+        let api = serve_http(|_, _, body| {
+            let response = if body.contains("unsent draft") {
+                json!({"ok":false,"error":"msg_too_long"})
+            } else {
+                json!({"ok":true,"channel":"D1","ts":"1700000000.000001"})
+            };
+            super::failover::response(200, response)
+        });
+        let driver = slack(&api).driver();
+        for (turn, mut inbound) in [
+            file,
+            job,
+            message("stop here"),
+            message("retry"),
+            message("resume"),
+            message("switch"),
+            message("continue"),
+            message("finish"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if restart && matches!(turn, 3 | 4) {
+                drop(runner);
+                runner = build();
+            }
+            let now = crate::journal::millis(SystemTime::now());
+            clock.store(
+                i64::try_from(now).unwrap() + if turn == 4 { 3_600_000 } else { 0 },
+                Ordering::SeqCst,
+            );
+            inbound.reply = ReplyTarget::Slack {
+                channel: "D1".into(),
+                thread_ts: None,
+            };
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver),
+            )
+            .await;
+        }
+        let mut requests = wire_requests(server);
+        assert_eq!(requests.len(), 9);
+        let retry = requests.remove(5);
+        assert_eq!(retry.model, "first");
+        assert_eq!(requests[5].model, "second");
+        assert_eq!(requests[6].model, "second");
+        assert_eq!(retry.tools.get(), requests[5].tools.get());
+        assert!(
+            retry
+                .messages
+                .iter()
+                .map(|m| m.get())
+                .eq(requests[5].messages.iter().map(|m| m.get()))
+        );
+        assert_each_turn_starts_with_the_last(&requests);
+        for (turn, note) in [
+            (0, "new.png"),
+            (1, "job finished"),
+            (3, "the previous turn stopped before answering"),
+            (4, "Your previous answer was not delivered"),
+            (4, "resumed after about 1 hour"),
+            (6, "second (switched from first)"),
+        ] {
+            assert!(
+                requests[turn].messages.last().unwrap().get().contains(note),
+                "{turn} {note}"
+            );
+        }
+        let last = &requests[7].messages;
+        for note in [
+            "new.png",
+            "Replayed turns keep",
+            "the previous turn stopped",
+            "Your previous answer",
+            "resumed after",
+        ] {
+            assert_eq!(
+                last.iter()
+                    .filter(|message| message.get().contains(note))
+                    .count(),
+                1,
+                "{note}"
+            );
+        }
+        assert!(
+            last.iter()
+                .all(|message| !message.get().contains("unsent draft"))
+        );
     }
 }
 
@@ -2302,7 +2474,7 @@ enum Between {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_direct_message_follow_up_to_a_file_starts_with_the_file_turns_request() {
+async fn a_file_is_listed_once_and_its_request_replays_in_dms_and_channels() {
     let cases = [ConversationKind::DirectMessage, ConversationKind::Channel]
         .into_iter()
         .flat_map(|kind| {
@@ -2361,26 +2533,18 @@ async fn only_a_direct_message_follow_up_to_a_file_starts_with_the_file_turns_re
             "{kind:?} {between:?}: {with_file}"
         );
         assert!(
-            follow_up.contains("files in this conversation")
-                && follow_up.contains("shot.png")
-                && !follow_up.contains("attached to this message"),
+            !follow_up.contains("shot.png"),
             "{kind:?} {between:?}: {follow_up}"
         );
-        match kind {
-            ConversationKind::DirectMessage => {
-                assert_each_turn_starts_with_the_last(&requests[1..])
-            }
-            ConversationKind::GroupDirectMessage
-            | ConversationKind::Thread
-            | ConversationKind::Channel => {
-                let replayed = requests[2].messages[requests[1].messages.len() - 1].get();
-                assert_ne!(replayed, with_file, "{between:?}");
-                assert!(
-                    replayed.contains("what is this?"),
-                    "{between:?}: {replayed}"
-                );
-            }
-        }
+        assert_each_turn_starts_with_the_last(&requests);
+        assert_eq!(
+            requests[3]
+                .messages
+                .iter()
+                .filter(|m| m.get().contains("shot.png"))
+                .count(),
+            1
+        );
     }
 }
 
@@ -2410,20 +2574,29 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
     ] {
         let directory = temporary();
         let journal = temporary();
-        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 4));
         let (broker, _) = stub_broker(
             directory.path(),
-            vec![super::memory_notice::chat_listing(grant, "alice"); 3],
+            vec![super::memory_notice::chat_listing(grant, "alice"); 4],
         )
         .await;
         let runner = journaled_runner(broker, automatic_router(&server), journal.path());
         let route = persistent_route(model_config(), window());
         let driver = Arc::new(RecordingDriver::default());
-        for id in ["101", "102", "103"] {
+        for id in ["101", "102", "103", "job"] {
             let mut inbound = message(id);
             inbound.transport_kind = kind;
             inbound.conversation.thread = Some("100".into());
-            inbound.message_id = MessageId::Native(id.into());
+            inbound.message_id = if id == "job" {
+                MessageId::Job {
+                    origin: crate::session::JobOrigin::live(&route, &inbound),
+                    receipt: None,
+                    id: dekopon_process::JobId::new(1),
+                    agent: route.agent.clone(),
+                }
+            } else {
+                MessageId::Native(id.into())
+            };
             run_session(
                 Arc::clone(&runner),
                 route.clone(),
@@ -2433,8 +2606,14 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
             .await;
         }
         let requests = wire_requests(server);
-        assert_eq!(requests.len(), 3);
-        for request in &requests {
+        assert_eq!(requests.len(), 4);
+        assert!(
+            !before_the_message(&requests[2]).1["content"]
+                .as_str()
+                .unwrap()
+                .contains(command)
+        );
+        for request in &requests[..2] {
             assert!(
                 before_the_message(request).1["content"]
                     .as_str()
@@ -5745,6 +5924,50 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 
 #[path = "slack_room_journal/reasoning.rs"]
 mod reasoning;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn granted_questions_post_buttons_on_follows_and_trigger_matches() {
+    let mut posted = Vec::new();
+    for trigger in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = host_action_responses(
+            directory.path(),
+            vec![mapped("alice", "cli-probe.upper")],
+            &["gateway-actions.ask"],
+        )
+        .await;
+        let models = ModelScript::new([script_call("ask Decide Yes No"), answer("no buttons")]);
+        let mut runner = journaled_runner(broker, Arc::new(models), journal.path());
+        let (route, mut inbound) = followed_room(&mut runner, "Decide");
+        let root = inbound.conversation.thread.clone().unwrap();
+        if trigger {
+            inbound.message_id = MessageId::Native(root.clone());
+            inbound.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
+                "trigger".into(),
+            ));
+        }
+        inbound.liveness = Some(LivenessTarget::Slack {
+            channel_id: "GROOM".into(),
+            thread_ts: root.clone(),
+            message_ts: root,
+            initiator_user_id: "U1".into(),
+            conversation_id: inbound.conversation.key(),
+        });
+        let http =
+            spawn_http_mock(|_, _| json!({"ok":true, "channel":"GROOM", "ts":"1700000000.000009"}));
+        run_session(runner, route, inbound, slack(&http.base).driver()).await;
+        posted.push(
+            http.calls()
+                .iter()
+                .filter(|(_, body)| {
+                    body.contains("dekopon-answer-0") && body.contains("dekopon-answer-1")
+                })
+                .count(),
+        );
+    }
+    assert_eq!(posted, [1, 1]);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() {
