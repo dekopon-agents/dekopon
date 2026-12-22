@@ -105,7 +105,7 @@ async fn a_late_forward_for_an_admitted_turn_not_yet_polled_reaches_that_turn_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_late_forward_for_a_turn_queued_behind_another_is_merged_into_it() {
+async fn a_late_preview_goes_with_the_post_it_belongs_to() {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -144,17 +144,21 @@ async fn a_late_forward_for_a_turn_queued_behind_another_is_merged_into_it() {
     assert_eq!(models.requests(), 2);
     let queued = models.prompt(1);
     let user = &queued.last().expect("question").1;
-    assert!(user.contains(&format!("what is this?\n{BLOCK}")), "{user}");
+    let users = queued
+        .iter()
+        .filter(|(role, _)| role == "user")
+        .collect::<Vec<_>>();
+    assert_eq!(users.len(), 2);
+    assert!(users[0].1.contains("what is this?") && !users[0].1.contains(BLOCK));
+    assert!(user.contains("link preview to the opening post"));
     assert_eq!(user.matches(BLOCK).count(), 1, "{user}");
     assert_eq!(blocks(&models), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_forward_for_a_running_turn_is_taken_into_it_under_either_steering_mode() {
-    for (flavor, turns) in [
-        (Steering::Abort, vec![answer("seen")]),
-        (Steering::Boundary, vec![answer("draft"), answer("seen")]),
-    ] {
+    for flavor in [Steering::Abort, Steering::Boundary] {
+        let turns = [script_call("printf ready"), answer("seen")];
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -182,17 +186,12 @@ async fn a_late_forward_for_a_running_turn_is_taken_into_it_under_either_steerin
             .gate
             .enrich(late)
             .expect("the running turn holds the message");
-        if flavor == Steering::Boundary {
-            models.release();
-        }
+        models.release();
         finish(held).await;
 
         assert_eq!(driver.replies(), ["seen"], "{flavor:?}");
         assert_eq!(models.requests(), 2, "{flavor:?}");
-        assert_eq!(
-            models.interrupted.load(Ordering::SeqCst),
-            usize::from(flavor == Steering::Abort)
-        );
+        assert_eq!(models.interrupted.load(Ordering::SeqCst), 0);
         assert_eq!(blocks(&models), 1, "{flavor:?}");
         assert!(
             models
@@ -214,8 +213,8 @@ async fn a_late_forward_arriving_during_the_final_call_is_dropped_without_anothe
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
     let driver = Arc::new(RecordingDriver::default());
     let mut route = route(model_config());
-    route.steering = Steering::Boundary;
-    route.limits.max_steps = 1;
+    route.steering = Steering::Abort;
+    route.limits.max_steps = 3;
     let first = original("what is this?");
     let late = late_for(&first);
     let held = tokio::spawn(
@@ -238,6 +237,7 @@ async fn a_late_forward_arriving_during_the_final_call_is_dropped_without_anothe
 
     assert_eq!(driver.replies(), ["answered"]);
     assert_eq!(models.requests(), 1);
+    assert_eq!(models.interrupted.load(Ordering::SeqCst), 0);
     assert_eq!(blocks(&models), 0);
     assert_eq!(unheld(&capture), 1);
 }
@@ -563,7 +563,7 @@ fn a_turn_remembers_at_most_a_mailbox_of_ids_and_the_next_turn_starts_over() {
                 steer,
                 crate::collection::Dispositions::new(Vec::new())
             ),
-            crate::session::Admit::Steered(_)
+            crate::session::Admit::Steered
         ));
         gate.take_steers(&key);
     }

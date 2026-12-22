@@ -118,9 +118,9 @@ async fn dm_message_steer_and_follow_keep_authenticated_attribution_in_prompt_an
         assert!(users[0].contains(&format!(
             "\n\n{prefix}[gateway: sent while you were working, +"
         )));
-        assert!(users[0].contains("\nalso this\n[gateway: attached chat-asset:2 — steer.png]"));
+        assert!(users[0].ends_with(&steered));
         assert_eq!(users[1], format!("{prefix}one more"));
-        assert!(users.iter().all(|user| !user.contains("[gateway: files")));
+        assert!(!users[1].contains("[gateway: files"));
     }
 }
 

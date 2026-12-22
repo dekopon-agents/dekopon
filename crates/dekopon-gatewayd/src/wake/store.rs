@@ -349,6 +349,7 @@ impl Wake {
 impl Anchor {
     pub(crate) fn restored(row: AnchorRow) -> Option<Self> {
         Some(Self {
+            origin: crate::session::JobOrigin::Restored,
             transport: row.transport,
             reply: match row.reply {
                 ReplyTarget::Local { .. } | ReplyTarget::Check => return None,

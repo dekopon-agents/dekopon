@@ -57,8 +57,12 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = InterruptibleModel::new([answer("The forward is a picture.")]);
+    let models = InterruptibleModel::new([
+        script_call("printf ready"),
+        answer("The forward is a picture."),
+    ]);
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let gate = runner.gate.clone();
     let driver = Arc::new(RecordingDriver::default());
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     drivers.insert(
@@ -86,8 +90,19 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
     sender.send(original).await.expect("gateway receives");
     models.wait_until_entered().await;
     let late = transport.next().await.expect("the unfurl");
-    assert!(matches!(late, TransportEvent::LateForward(_)));
+    let TransportEvent::LateForward(post) = &late else {
+        panic!("expected preview")
+    };
+    let post = post.clone();
     sender.send(late).await.expect("gateway receives");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.has_waiting(&post) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("gateway received the preview");
+    models.release();
     tokio::time::timeout(Duration::from_secs(10), async {
         while driver.replies().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -99,7 +114,7 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
     serving.await.expect("gateway stops");
 
     assert_eq!(driver.replies(), ["The forward is a picture."]);
-    assert_eq!(models.interrupted.load(Ordering::SeqCst), 1);
+    assert_eq!(models.interrupted.load(Ordering::SeqCst), 0);
     assert_eq!(models.requests(), 2);
     let answered = models
         .prompt(1)

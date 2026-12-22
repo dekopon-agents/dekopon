@@ -4,7 +4,7 @@
 
 With storage configured, the gateway appends one record per persistent turn after replying.
 It keeps the message as received by the model, answer, reasoning, tool calls and results.
-Outside direct messages, messages listing conversation files retain only text and arrival markers.
+Outside DMs, opening posts omit file lists. Mid-turn messages may retain them.
 Slack room records keep authored text, delivered replies, tool exchanges and room notices.
 They exclude unsent drafts and keep messages as sent only without forwarded text.
 Records are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
