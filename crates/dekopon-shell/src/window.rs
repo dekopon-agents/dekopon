@@ -291,6 +291,13 @@ impl Window {
         }
     }
 
+    pub(crate) fn minimum(&self, path: Option<&str>) -> (String, u64) {
+        (
+            self.render_at(path, 0),
+            (self.head.len() + self.tail.len()) as u64,
+        )
+    }
+
     fn render_at(&self, path: Option<&str>, width: usize) -> String {
         let shrink = |side: Side, s: &str| {
             let n = (s.len() as u64 * width as u64) / self.width().max(1) as u64;

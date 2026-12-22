@@ -904,6 +904,40 @@ fn job_json(tool: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wait_leaves_room_for_later_output_even_across_separate_waits() {
+    for rest in [
+        "echo small & wait",
+        "echo small & wait 1; wait 2",
+        "wait; echo small",
+    ] {
+        let (tool, spools) = one_turn(Workspace::Writes, &format!("{BIG_JOB} {rest}")).await;
+        assert!(tool.ends_with("\nsmall\n[exit code: 0]"), "{rest}: {tool}");
+        assert_eq!(spools.len(), 1);
+        assert_eq!(spools[0].bytes.len(), 307_200);
+        assert_eq!(tool.matches("[incomplete:").count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_shares_the_window_between_large_jobs() {
+    for waits in ["wait", "wait 1; echo between; wait 2"] {
+        let script = format!("{BIG_JOB} {BIG_JOB} {waits}");
+        let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+        assert_eq!(spools.len(), 2, "{waits}");
+        for spool in spools {
+            assert_eq!(spool.bytes.len(), 307_200);
+            assert!(tool.contains(&format!("spool/{}", spool.name)));
+        }
+        assert_eq!(tool.matches("[incomplete:").count(), 2);
+        assert_eq!(tool.matches(&format!("{:061}\n", 1)).count(), 2);
+        assert_eq!(tool.matches(&format!("{:060}\n", 4999)).count(), 2);
+        if waits != "wait" {
+            assert!(tool.contains("\nbetween\nWarning:"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wait_fits_the_job_in_the_remaining_output_with_one_receipt_and_one_file() {
     let script = format!("echo before; {BIG_JOB} wait; wait 1");
     let (tool, spools) = one_turn(Workspace::Writes, &script).await;

@@ -1785,7 +1785,7 @@ fn a_finished_job_keeps_its_row_while_a_wait_is_reading_it() {
             table.wait(owner, &[id], &|| {
                 parked.send(()).ok();
                 on_release.recv().ok();
-                true
+                false
             })
         });
         on_park.recv().expect("the wait parks");
@@ -2291,15 +2291,15 @@ async fn wait_reports_the_exit_status_a_job_ended_with() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wait_ends_at_the_scripts_deadline_while_the_job_runs_on() {
+async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
     let directory = temporary();
     let (broker, _observed) =
-        host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
-        script_call("sleep 30 & wait %1; echo after=$?"),
+        script_call("echo first & sleep 30 & echo last & wait; echo after=$?"),
         answer("done"),
     ]);
-    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 3);
     let started = Instant::now();
     let output = tool_output_of(
         &runner,
@@ -2309,7 +2309,10 @@ async fn wait_ends_at_the_scripts_deadline_while_the_job_runs_on() {
     )
     .await;
     assert!(started.elapsed() < Duration::from_secs(5), "{output}");
-    assert!(!output.contains("after="), "{output}");
+    assert_eq!(
+        output,
+        "[1]\n[2]\n[3]\nfirst\nlast\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+    );
     assert!(running(
         &runner.jobs.list(&JobOwner::of(&message("deadline")))
     ));

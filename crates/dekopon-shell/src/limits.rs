@@ -152,10 +152,18 @@ struct Capture {
     total: Counts,
     bound: Option<Unit>,
     reserved: usize,
+    previews: Vec<JobPreview>,
     head: Vec<u8>,
     tail: Vec<u8>,
     copy: Spill,
     gap: bool,
+}
+
+#[derive(Debug)]
+struct JobPreview {
+    range: std::ops::Range<usize>,
+    result: Arc<crate::JobResult>,
+    _charge: RetainedBytes,
 }
 
 // Held in memory until the output passes the spool size, so a short result never opens a file.
@@ -195,6 +203,7 @@ impl Capture {
             total: Counts::default(),
             bound: None,
             reserved: 0,
+            previews: Vec::new(),
             head: Vec::new(),
             tail: Vec::new(),
             copy: Spill::Held,
@@ -253,6 +262,44 @@ impl Capture {
                 self.spill(&bytes[n..]);
             }
         }
+    }
+
+    fn expand_previews(&mut self) {
+        if self.previews.is_empty() || self.bound.is_some() {
+            return;
+        }
+        let mut remaining = self.previews.len() as u64;
+        let mut total = self.total;
+        let mut cursor = 0;
+        let previous = std::mem::replace(self, Self::new(Arc::clone(&self.strategy)));
+        let original = previous.head;
+        for preview in previous.previews {
+            let mut minimum = Counts::default();
+            minimum.push(&original[preview.range.clone()]);
+            let cost = |text: &str, copies: u64| {
+                let mut size = Counts::default();
+                size.push(text.as_bytes());
+                let mut next = total;
+                next.bytes += copies * size.bytes.saturating_sub(minimum.bytes);
+                next.chars += copies * size.chars.saturating_sub(minimum.chars);
+                next.newlines += copies * size.newlines.saturating_sub(minimum.newlines);
+                next
+            };
+            let text = match preview
+                .result
+                .output
+                .fit(|text| cost(text, remaining).bound(&self.strategy.budget).is_none())
+            {
+                Ok((text, _)) => text,
+                Err(error) => error.minimum,
+            };
+            total = cost(&text, 1);
+            remaining -= 1;
+            self.push(&original[cursor..preview.range.start]);
+            self.push(text.as_bytes());
+            cursor = preview.range.end;
+        }
+        self.push(&original[cursor..]);
     }
 
     fn window(&self, bound: Unit) -> Window {
@@ -405,6 +452,29 @@ impl OutputBuffer {
         (self.max_bytes / 2).max(1)
     }
 
+    pub(crate) fn reserve_preview(
+        &mut self,
+        result: &Arc<crate::JobResult>,
+        budget: &Budget,
+    ) -> Result<Option<usize>, LimitExceeded> {
+        let Some(capture) = &mut self.whole else {
+            return Ok(None);
+        };
+        let Some((minimum, bytes)) = result.output.minimum() else {
+            return Ok(None);
+        };
+        if capture.bound.is_none() {
+            let start = capture.head.len();
+            capture.previews.push(JobPreview {
+                range: start..start + minimum.len(),
+                result: Arc::clone(result),
+                _charge: budget.charge_value_bytes(bytes)?,
+            });
+        }
+        self.push_block(&minimum);
+        Ok(Some(minimum.len() + 1))
+    }
+
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
         if let Some(capture) = &mut self.whole {
             if capture.total.bytes == 0 {
@@ -500,6 +570,9 @@ impl OutputBuffer {
     }
 
     pub fn finish(&mut self) {
+        if let Some(capture) = &mut self.whole {
+            capture.expand_previews();
+        }
         if !self.pending.is_empty() || self.pending_truncated {
             self.flush_pending();
         }

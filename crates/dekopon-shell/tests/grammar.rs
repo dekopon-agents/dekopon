@@ -4874,6 +4874,67 @@ fn wait_publishes_only_the_named_jobs_writes_and_the_later_start_wins() {
 }
 
 #[test]
+fn a_pipeline_wait_publishes_inherited_files_before_returning_and_at_join() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        (
+            "echo old > x; echo new > x & { wait; cat x; } | cat; cat x",
+            "[1]\nnew\nnew",
+        ),
+        (
+            "echo new > x & { { wait; cat x; } | cat; } | cat; cat x",
+            "[1]\nnew\nnew",
+        ),
+        (
+            "echo old > x & echo new > x & wait 2; { wait 1; cat x; } | cat; cat x",
+            "[1]\n[2]\nnew\nnew",
+        ),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_pipeline_returns_pending_and_waited_files() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        ("{ echo a > x & } | cat; wait 1; cat x", "[1]\na"),
+        ("{ echo a > x & } | cat; wait; cat x", "[1]\na"),
+        (
+            "{ echo a > x & wait; cat x; } | cat; wait 1; cat x",
+            "a\n[1]\na",
+        ),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_pipeline_returns_pending_wait_state_without_replaying_output() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        ("{ echo a & wait; } | cat; wait 1", "a\n[1]"),
+        ("{ echo a & wait > other; } | cat", "a\n[1]"),
+        ("{ echo a & { wait; } > other; } | cat", "a\n[1]"),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn inspecting_a_result_does_not_remove_the_job_from_bare_wait() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for read in ["jobs --result 1 > j", "jobs --result 1 | cat > j"] {
+        let script = format!("echo a > x & {read}; wait; cat x");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "[1]\na", "{script}");
+    }
+}
+
+#[test]
 fn job_help_explains_collection_and_cost() {
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));

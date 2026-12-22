@@ -1,4 +1,4 @@
-use crate::JobWait;
+use crate::{JobWait, job::Collection};
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
@@ -58,7 +58,6 @@ pub(crate) fn jobs(
             let result = control
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
-            context.jobs.started.retain(|started| *started != id);
             use dekopon_core::spool::CopyStatus;
             let kept = match &result.output.receipt.copy {
                 CopyStatus::Whole { id } => {
@@ -142,14 +141,11 @@ pub(crate) fn wait(
         .collect::<Result<Vec<_>, _>>()?;
     authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
     let ids = if arguments.is_empty() {
-        std::mem::take(&mut context.jobs.started)
+        context.jobs.targets.keys().copied().collect()
     } else {
-        context
-            .jobs
-            .started
-            .retain(|started| !ids.contains(started));
         ids
     };
+    let mut interrupted = false;
     let mut status = ExitCode::SUCCESS;
     let mut refusal = None;
     let answers = control.wait(&ids, &|| {
@@ -159,14 +155,14 @@ pub(crate) fn wait(
         match answer {
             Ok(JobWait::Exited(result)) => {
                 status = result.exit;
-                context.jobs.ready.push((id, result));
+                context.jobs.ready.push((id, Collection::Exited(result)));
             }
-            Ok(JobWait::Interrupted) => {
-                context.budget.charge_step()?;
-                return Ok(CommandResult::status(status));
-            }
+            Ok(JobWait::Interrupted) => interrupted = true,
             Err(error) => refusal = Some(error),
         }
+    }
+    if interrupted {
+        context.budget.charge_step()?;
     }
     if let Some(error) = refusal {
         return Err(CommandFailure::failed(error.to_string()));

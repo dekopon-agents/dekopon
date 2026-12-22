@@ -90,7 +90,10 @@ impl StageOut {
                     Destination::Buffer(name.to_owned())
                 } else if diagnostics {
                     Destination::Diagnostics
-                } else if evaluator.stdout.is_some() && (!captured || mode == OutputMode::Named) {
+                } else if evaluator.stdout.is_some()
+                    && !evaluator.stdout_redirected
+                    && (!captured || mode == OutputMode::Named)
+                {
                     Destination::Pipe
                 } else if captured {
                     Destination::Capture
@@ -129,6 +132,12 @@ impl StageOut {
         }
     }
 
+    pub(super) fn close_pipe(&mut self) {
+        if let Destination::Pipe = self.destination {
+            self.destination = Destination::Discard;
+        }
+    }
+
     fn terminal(&self) -> bool {
         match self.destination {
             Destination::Terminal => true,
@@ -162,8 +171,17 @@ impl StageOut {
         &self,
         evaluator: &mut Evaluator<'_>,
         started: Option<JobId>,
-        job: &crate::JobOutput,
+        result: &Arc<crate::JobResult>,
     ) -> Result<(), FatalError> {
+        if self.terminal()
+            && let Some(bytes) = evaluator
+                .output
+                .reserve_preview(result, &evaluator.budget)?
+        {
+            telemetry::stage_write(bytes, true, &None);
+            return Ok(());
+        }
+        let job = &result.output;
         let strategy = evaluator.budget.strategy().map(Arc::as_ref);
         let (text, cut) = match job.fit(|text| self.fits_job(text, &evaluator.output, strategy)) {
             Ok(fitted) => fitted,

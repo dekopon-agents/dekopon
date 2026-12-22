@@ -65,6 +65,16 @@ impl JobOutput {
         }
     }
 
+    pub(crate) fn minimum(&self) -> Option<(String, u64)> {
+        match &self.text {
+            JobText::Inline(..) => None,
+            JobText::Cut(window) => {
+                let (text, bytes) = window.minimum(crate::limits::path(&self.receipt).as_deref());
+                Some((format!("{text}\n{}", self.receipt), bytes))
+            }
+        }
+    }
+
     pub fn fit(&self, mut fits: impl FnMut(&str) -> bool) -> Result<(String, bool), crate::NoRoom> {
         let fallback;
         let window = match &self.text {
@@ -172,18 +182,31 @@ impl JobSeed {
 }
 
 type Files = BTreeMap<String, (crate::interp::CapturedBytes, dekopon_process::RetainedBytes)>;
-pub(crate) type ReturnedFiles = parking_lot::Mutex<Option<Result<Files, LimitExceeded>>>;
+pub(crate) type ReturnedFiles = std::sync::OnceLock<Result<Files, LimitExceeded>>;
 
 pub(crate) struct Started {
-    pub(crate) output: crate::interp::stage_out::StageOut,
+    pub(crate) output: Option<crate::interp::stage_out::StageOut>,
     pub(crate) files: Arc<ReturnedFiles>,
 }
 
-pub(crate) type Waited = (JobId, Arc<JobResult>);
+impl Started {
+    pub(crate) fn inherited(&self) -> Self {
+        Self {
+            output: None,
+            files: Arc::clone(&self.files),
+        }
+    }
+}
+
+pub(crate) enum Collection {
+    Exited(Arc<JobResult>),
+    Printed(Arc<ReturnedFiles>),
+}
+
+pub(crate) type Waited = (JobId, Collection);
 
 #[derive(Default)]
 pub(crate) struct ScriptJobs {
-    pub(crate) started: Vec<JobId>,
     pub(crate) last: Option<JobId>,
     pub(crate) targets: BTreeMap<JobId, Started>,
     pub(crate) waited: BTreeSet<JobId>,
