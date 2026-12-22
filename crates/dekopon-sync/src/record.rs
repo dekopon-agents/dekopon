@@ -24,6 +24,7 @@ const SLICE: Duration = Duration::from_secs(1);
 const HOUR: Duration = Duration::from_secs(3600);
 const SPACING: Duration = Duration::from_micros(1_000_000 / 32);
 const SLOTS: usize = 4096;
+const ROW_COUNT: usize = if TRACE_COMPILED_IN { SLOTS } else { 0 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -64,7 +65,7 @@ impl fmt::Display for Site {
 }
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
-static ROWS: [OnceLock<Box<Row>>; SLOTS] = [const { OnceLock::new() }; SLOTS];
+static ROWS: [OnceLock<Box<Row>>; ROW_COUNT] = [const { OnceLock::new() }; ROW_COUNT];
 
 struct Row {
     site: Site,
@@ -109,14 +110,14 @@ impl Site {
         let Some(row) = self.row() else { return };
         // The low bit selects the hour so a take and its durations cannot straddle a report.
         let counts = &row.counts[(row.writers.fetch_add(2, Acquire) & 1) as usize];
-        match outcome {
-            Outcome::Acquired => {
+        match (outcome, self.kind) {
+            (Outcome::Acquired, _) | (Outcome::Cancelled, Kind::Wait) => {
                 counts.acquired.fetch_add(1, Relaxed);
             }
-            Outcome::Refused => {
+            (Outcome::Refused, _) => {
                 counts.refused.fetch_add(1, Relaxed);
             }
-            Outcome::Cancelled => {}
+            (Outcome::Cancelled, Kind::FileLock | Kind::Pool) => {}
         }
         if let Some(waited) = waited {
             counts.contended.fetch_add(1, Relaxed);
@@ -439,6 +440,13 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_site_table_takes_no_space_without_trace() {
+        if !TRACE_COMPILED_IN {
+            assert_eq!(std::mem::size_of_val(&ROWS), 0);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn slices_preserve_one_wait_and_end_on_completion_or_cancellation() {
         let (capture, _guard) = capture();
@@ -483,9 +491,33 @@ mod tests {
             ["waiting", "cancelled"]
         );
         let cancelled = row(&capture, "test.cancel").await;
-        assert_eq!(cancelled.field("sync.acquired"), Some("0"));
+        assert_eq!(cancelled.field("sync.acquired"), Some("1"));
         assert_eq!(cancelled.field("sync.contended"), Some("1"));
         assert_eq!(cancelled.field("sync.wait_us"), Some("1500000"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_standalone_wait_counts_as_a_take_when_cancelled_before_the_floor() {
+        let (capture, _guard) = capture();
+        for (kind, acquired) in [(Kind::FileLock, "0"), (Kind::Pool, "0"), (Kind::Wait, "1")] {
+            let primitive = Primitive {
+                name: "test.cancel.short",
+                kind,
+                hold_threshold: None,
+            };
+            let waiting = primitive.take(async_now).wait(None, async_now());
+            time::advance(Duration::from_micros(250)).await;
+            drop(waiting);
+            assert!(capture.spans().is_empty());
+            if TRACE_COMPILED_IN {
+                let event = row(&capture, primitive.name).await;
+                assert_eq!(event.field("sync.acquired"), Some(acquired));
+                assert_eq!(event.field("sync.contended"), Some("1"));
+                assert_eq!(event.field("sync.wait_us"), Some("250"));
+                assert_eq!(event.field("sync.refused"), Some("0"));
+                capture.clear();
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
