@@ -218,6 +218,38 @@ fn only_exit_zero_fires_only_exit_one_waits_and_oversized_output_is_a_failure() 
 }
 
 #[test]
+fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
+    use dekopon_core::tool_output::{Keep, Strategy, Unit};
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .with_tool_output(Arc::new(Strategy {
+        budget: [(Unit::Lines, 400)].into(),
+        keep: Keep {
+            head: [(Unit::Lines, 100)].into(),
+            tail: [(Unit::Lines, 200)].into(),
+        },
+        whole_lines: true,
+        ..Default::default()
+    }));
+    let script = |lines| format!("awk 'BEGIN {{ for(i=0;i<{lines};i++) print 1 }}'");
+    for lines in [401, 2100] {
+        let probe = Probe::baseline(script(lines), &NoProviders, &shell).unwrap();
+        assert_eq!(
+            probe.tick(&NoProviders, &shell),
+            Verdict::Fire {
+                output: "1\n".repeat(lines).trim_end().into()
+            }
+        );
+    }
+    assert!(matches!(
+        Probe::baseline(script(4097), &NoProviders, &shell),
+        Err(WakeRefusal::Broken { .. })
+    ));
+}
+
+#[test]
 fn a_baseline_never_fires_and_a_broken_probe_is_never_stored() {
     let limits = &dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),

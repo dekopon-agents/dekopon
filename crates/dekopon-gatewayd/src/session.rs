@@ -2601,7 +2601,7 @@ impl SessionSteers {
         let post = match &steer.message_id {
             MessageId::Job { receipt, .. } => {
                 if let Some(receipt) = receipt {
-                    self.spools.notice(receipt);
+                    self.spools.notice(&receipt.result.output.receipt);
                 }
                 return Steer::Notice(steer.text);
             }
@@ -3427,6 +3427,15 @@ async fn session_turn(
         .remove(&key)
         .map(|notice| notice.text());
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
+    let job = if let MessageId::Job {
+        receipt: Some(job), ..
+    } = &message.message_id
+    {
+        deferred.spools.notice(&job.result.output.receipt);
+        Some(job)
+    } else {
+        None
+    };
     let text = PromptFrame {
         inventory: Some(&inventory),
         participant: participant.as_ref(),
@@ -3434,7 +3443,9 @@ async fn session_turn(
         stop: stop_notice.as_deref(),
     }
     .inventory(
-        &message.text,
+        job.map_or(message.text.as_str(), |job| {
+            &message.text[..message.text.floor_char_boundary(job.metadata)]
+        }),
         &registered,
         native_inputs,
         text_reader,
@@ -3446,15 +3457,8 @@ async fn session_turn(
     );
     let text = participants::with_handle(text, asker_handle);
     let mut text = participants::with_join(text, asker_join.as_deref());
-    if let MessageId::Job {
-        receipt: Some(receipt),
-        ..
-    } = &message.message_id
-    {
-        deferred.spools.notice(receipt);
-        if text.len() > crate::transport::MAX_INBOUND_TEXT_BYTES {
-            crate::jobs::fit_notice(&mut text, receipt);
-        }
+    if let Some(job) = job {
+        crate::jobs::fit_notice(&mut text, &job.result.output);
     }
     let text = format!("{text}\n\n{time_reference}");
     let mut pause = recalled_journal
@@ -3764,7 +3768,8 @@ async fn session_turn(
                         ..shell
                     },
                     runner.shell_threads.clone(),
-                ),
+                )
+                .with_tool_output(Arc::clone(&route.tool_output)),
                 Some((Arc::clone(&runner.jobs), route.job_limits())),
             )
             .with_invitation(invitation.clone())
@@ -3798,7 +3803,7 @@ async fn session_turn(
     let leg = Arc::new(leg);
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
-    let spool_over_bytes = route.spool_over_bytes;
+    let tool_output = Arc::clone(&route.tool_output);
     let notes = (message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
@@ -3948,13 +3953,11 @@ async fn session_turn(
             };
             let model_key = model.model_key();
             let runtime = participants::Runtime {
+                tool_output,
                 tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
-                    limits: ShellLimits {
-                        spool_over_bytes: Some(spool_over_bytes),
-                        ..shell
-                    },
+                    limits: shell,
                     calls,
                     threads,
                 },
@@ -3987,7 +3990,7 @@ async fn session_turn(
                         )
                         .map(|choice| (record.header.turn, choice));
                     }
-                    match crate::memory::project::project(
+                    match crate::memory::project::project_with_strategy(
                         &crate::memory::project::ProjectionInput {
                             thread_reader: reply_to.as_deref().zip(thread_reader),
                             projection: knobs.journal_projection,
@@ -4005,6 +4008,7 @@ async fn session_turn(
                                 }
                             },
                         },
+                        &runtime.tool_output,
                     )
                     .and_then(|projected| {
                         if needs_tool_objects {
