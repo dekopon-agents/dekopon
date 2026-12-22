@@ -1,8 +1,5 @@
 # Memory
 
-An agent remembers a conversation by replaying its transcript into the next prompt. The gateway
-keeps replayed history stable so the provider's prompt cache keeps matching.
-
 ## The journal and its summaries
 
 With storage configured, the gateway appends one record per persistent turn after replying.
@@ -20,27 +17,19 @@ Summary calls are metered outside the agent's token budget.
 
 ## The ladder
 
-The newest records, the hot window, replay as originals. An older record replays at one rung.
-The ladder descends from the original through summaries of decreasing detail to a metadata line.
+Hot records replay as originals. Older records descend through summaries to metadata.
 Summary and metadata rungs are text in one leading `[gateway: earlier conversation]` message, never
 executable tool calls.
 
-An older record starts at its pin, else the decider's choice, else its fullest summary, else the
-original. It changes rung only when:
-
-- a repack runs;
-- it leaves the hot window;
-- the model changes its pin.
+Older records start at their pin, decider choice, fullest summary or original, in that order.
+Only repacks, leaving the hot window and pin changes move them.
 
 A repack starts with the newest `maxTurns` records. If they exceed their shared byte budget,
 the gateway steps down attachments, then older records, aiming to leave a quarter free.
 Hot records can use the full budget. The gateway drops them oldest first until they fit.
 If the newest record alone is too large, it trims tool results before dropping that record.
 
-**Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
-summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
-than the hot edge is byte-identical from one request to the next, and a summary that finishes late
-waits for the next repack. The memory notice before the history describes the route's replay and
+To preserve cached prefixes, older records stay byte-identical between repacks. Late summaries wait. The memory notice before the history describes the route's replay and
 is the same on every turn. Notes about a turn's own memory sit just before its message and replay
 with that turn when it was recorded as sent and replays natively on OpenRouter.
 
@@ -124,12 +113,10 @@ turns share one. `relaxed` never rotates.
 
 ## Big script results
 
-Receipts count all bytes and lines, identify the whole output or saved prefix in `spool/ID`,
-or explain why nothing was kept. Readers of the agent's shared conversation workspace can read it.
-
-Trimming replay preserves the file. Dropping the last stored receipt deletes it. Pool limits
-can evict it sooner. Sweeps delete orphans after `sessions.memory.retention.spoolSweepAfterMs`
-from last modification. Live turns protect pending files.
+[Tool output](../crates/dekopon-gatewayd/README.md#tool-output) windows and receipts replay, never
+the hidden bytes. Text attachments use the stored asset. Workspace readers share spooled files.
+Capture can drop the receipt. Removing the last stored marker releases the file. Trimming replay
+leaves it alone. Pool limits can evict it sooner. Sweeps spare live turns.
 
 ## Memory never grants authority
 

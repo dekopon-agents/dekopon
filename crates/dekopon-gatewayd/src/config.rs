@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, io,
     net::SocketAddr,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +28,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 pub(crate) mod memory;
+mod tool_output;
 use memory::{
     CaptureConfig, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig, SummariesConfig,
     resolve_knobs, resolve_settings,
@@ -329,9 +330,10 @@ where
 }
 
 // A map read straight into a BTreeMap keeps the last of two equal keys; a YAML value refuses them.
-fn by_agent<'de, D, T>(deserializer: D) -> Result<BTreeMap<AgentId, T>, D::Error>
+fn unique_map<'de, D, K, T>(deserializer: D) -> Result<BTreeMap<K, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    K: Ord + serde::de::DeserializeOwned,
     T: serde::de::DeserializeOwned,
 {
     let value = serde_yaml::Value::deserialize(deserializer)?;
@@ -365,14 +367,16 @@ impl Default for ResolvedLiveness {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GatewaydConfig {
+    #[serde(default)]
+    tool_output: tool_output::Config,
     pub api_version: ConfigApiVersion,
     pub catalog_path: PathBuf,
     pub system_instructions: Option<String>,
     #[serde(default)]
     pub private_prompt_overrides: bool,
-    #[serde(default, deserialize_with = "by_agent")]
+    #[serde(default, deserialize_with = "unique_map")]
     pub private_thread_models: BTreeMap<AgentId, Vec<String>>,
-    #[serde(default, deserialize_with = "by_agent")]
+    #[serde(default, deserialize_with = "unique_map")]
     pub listen_models: BTreeMap<AgentId, String>,
     #[serde(default)]
     pub broker: BrokerConfig,
@@ -943,7 +947,7 @@ impl ConversationMatchConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteLimits {
     #[serde(default = "default_max_steps")]
@@ -956,8 +960,8 @@ pub struct RouteLimits {
     pub script_timeout_ms: Option<u64>,
     #[serde(default)]
     pub background_job_max_runtime_ms: Option<u64>,
-    #[serde(default = "default_spool_over_bytes")]
-    pub spool_over_bytes: NonZeroUsize,
+    tool_output: Option<serde_yaml::Value>,
+    spool_over_bytes: Option<serde_yaml::Value>,
     #[serde(
         default,
         rename = "jobTimeoutMs",
@@ -974,21 +978,22 @@ impl Default for RouteLimits {
             max_duration_ms: None,
             script_timeout_ms: None,
             background_job_max_runtime_ms: None,
-            spool_over_bytes: default_spool_over_bytes(),
+            tool_output: None,
+            spool_over_bytes: None,
             _retired_job_timeout: (),
         }
     }
 }
 
 impl RouteLimits {
-    pub(crate) const fn max_duration(self) -> Duration {
+    pub(crate) const fn max_duration(&self) -> Duration {
         match self.max_duration_ms {
             Some(milliseconds) => Duration::from_millis(milliseconds),
             None => DEFAULT_MAX_DURATION,
         }
     }
 
-    pub(crate) const fn background_job_max_runtime(self) -> Duration {
+    pub(crate) const fn background_job_max_runtime(&self) -> Duration {
         Duration::from_millis(match self.background_job_max_runtime_ms {
             Some(milliseconds) => milliseconds,
             None => 300_000,
@@ -996,16 +1001,12 @@ impl RouteLimits {
     }
 
     #[must_use]
-    pub const fn script_timeout(self) -> Duration {
+    pub const fn script_timeout(&self) -> Duration {
         Duration::from_millis(match self.script_timeout_ms {
             Some(milliseconds) => milliseconds,
             None => DEFAULT_SCRIPT_TIMEOUT_MS,
         })
     }
-}
-
-const fn default_spool_over_bytes() -> NonZeroUsize {
-    NonZeroUsize::MIN.saturating_add(16 * 1024 - 1)
 }
 
 const fn default_max_steps() -> u32 {
@@ -1300,6 +1301,7 @@ impl MemoryPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
+    pub tool_output: Arc<dekopon_core::tool_output::Strategy>,
     pub(crate) wake_on_thumbs_up: bool,
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
@@ -1997,6 +1999,7 @@ impl GatewaySources {
             ("models", "models"),
             ("extraCABundles", "extraCABundles"),
             ("routes", "routes"),
+            ("toolOutput", "routes"),
             ("systemInstructions", "routes"),
             ("privatePromptOverrides", "routes"),
             ("privateThreadModels", "routes"),
@@ -3076,6 +3079,7 @@ fn resolve_with_service(
             problem: problem.clone(),
         });
     }
+    let strategies = config.tool_output.resolve(&mut problems);
     let mut routes = Vec::with_capacity(config.routes.len());
     for (index, mut route) in config.routes.into_iter().enumerate() {
         if !transports_incomplete && !transport_names.contains(&route.transport) {
@@ -3228,12 +3232,7 @@ fn resolve_with_service(
                 agent: route.agent.to_string(),
             });
         }
-        if route.limits.spool_over_bytes.get() as u64 > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES {
-            problems.push(ConfigProblem::SpoolOverCeiling {
-                agent: route.agent.to_string(),
-                spool_over_bytes: route.limits.spool_over_bytes,
-            });
-        }
+        let tool_output = strategies.route(index, &mut route.limits, &mut problems);
         if route.limits.script_timeout_ms == Some(0) {
             problems.push(ConfigProblem::InvalidScriptTimeout {
                 agent: route.agent.to_string(),
@@ -3375,6 +3374,7 @@ fn resolve_with_service(
             .cloned()
             .unwrap_or_default();
         routes.push(ResolvedRoute {
+            tool_output,
             thread_models,
             listen_model: config.listen_models.get(&route.agent).cloned(),
             wake_on_thumbs_up: route.wake_on_thumbs_up,
@@ -4125,13 +4125,12 @@ pub enum ConfigProblem {
     FailoverStickyWithoutFailover { route: usize },
     #[error("route for agent {agent:?} must allow at least one step and one capability call")]
     InvalidRouteLimits { agent: String },
-    #[error(
-        "route for agent {agent:?} sets limits.spoolOverBytes to {spool_over_bytes}, above the {} bytes one spooled file can hold",
-        dekopon_core::MAX_SPOOLED_OUTPUT_BYTES
-    )]
-    SpoolOverCeiling {
-        agent: String,
-        spool_over_bytes: NonZeroUsize,
+    #[error("{}toolOutput strategy {strategy:?} field {field}: {problem}", route.map_or_else(String::new, |index| format!("route {index} limits.")))]
+    ToolOutput {
+        route: Option<usize>,
+        strategy: String,
+        field: String,
+        problem: tool_output::Problem,
     },
     #[error("session bounds must be greater than zero")]
     InvalidSessionLimits,
@@ -4795,6 +4794,183 @@ routes:
             super::decode(old.as_bytes()),
             Err(ConfigError::Decode { .. })
         ));
+    }
+
+    fn output_config(settings: &str, limits: &str) -> Result<super::ResolvedConfig, ConfigError> {
+        resolved(&format!(
+            "{settings}\ntransports: [{{name: dev, kind: local, socketPath: dev.sock}}]\nroutes:\n  - transport: dev\n    conversation: {{kind: [directMessage]}}\n    agent: reviewer\n    limits: {{{limits}}}\n"
+        ))
+    }
+
+    #[test]
+    fn tool_output_defaults_and_overrides_resolve_before_binding() {
+        let builtins = dekopon_core::tool_output::builtins();
+        for (settings, route, expected) in [
+            ("", "", "codex"),
+            ("toolOutput: {default: pi}", "", "pi"),
+            ("toolOutput: {default: pi}", "toolOutput: claude", "claude"),
+            (
+                "toolOutput: {strategies: {mine: {from: pi}}, default: mine}",
+                "",
+                "pi",
+            ),
+        ] {
+            let config = output_config(settings, route).unwrap();
+            assert_eq!(*config.routes[0].tool_output, builtins[expected]);
+        }
+    }
+
+    #[test]
+    fn tool_output_refuses_duplicate_strategy_names_in_either_order() {
+        for (first, second) in [("pi", "bad"), ("bad", "pi")] {
+            let input = format!(
+                "{PREAMBLE}toolOutput: {{strategies: {{x: {{from: {first}}}, x: {{from: {second}}}}}}}\n{TAIL}"
+            );
+            assert!(matches!(
+                super::decode(input.as_bytes()),
+                Err(ConfigError::Decode { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn tool_output_reports_nested_form_typos_alongside_independent_faults() {
+        let error = output_config("", "toolOutput: {strategy: pi, budget: {lines: 0}, text: {footer: {whole: ok, otherwise: ok, typo: bad}, header: '{oops}'}}").unwrap_err();
+        let ConfigError::Invalid { problems, .. } = &error else {
+            panic!("{error}")
+        };
+        for field in ["text.footer.typo", "text.header", "budget.lines"] {
+            assert!(
+                problems.iter().any(|problem| matches!(problem,
+                    super::ConfigProblem::ToolOutput { strategy, route: Some(0), field: name, .. }
+                        if strategy == "pi" && name == field
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_output_rejects_notices_that_leave_no_room_for_the_receipt() {
+        let large = "x".repeat(9000);
+        let pair = format!(
+            "toolOutput: {{strategy: claude, text: {{header: {{whole: '{large}', otherwise: ok}}, footer: {{whole: ok, otherwise: '{large}'}}}}}}"
+        );
+        assert!(output_config("", &pair).is_ok());
+        let together = format!(
+            "toolOutput: {{strategies: {{big: {{from: claude, text: {{header: '{large}', footer: '{large}'}}}}}}}}"
+        );
+        assert!(matches!(
+            output_config(&together, ""),
+            Err(ConfigError::Invalid { .. })
+        ));
+        for (name, field, text) in [
+            ("codex", "header", "x".repeat(16400)),
+            ("codex", "elision", "x".repeat(16300)),
+            ("pi", "bytesBound", "{byteLimit}".repeat(4000)),
+            ("pi", "longLine", "{lineNumber}".repeat(1000)),
+            (
+                "claude",
+                "footer",
+                "{whole: '".to_owned() + &"{path}".repeat(500) + "', otherwise: ok}",
+            ),
+        ] {
+            let template = if name == "claude" {
+                text
+            } else {
+                format!("'{text}'")
+            };
+            let result = output_config(
+                "",
+                &format!("toolOutput: {{strategy: {name}, text: {{{field}: {template}}}}}"),
+            );
+            let Err(ConfigError::Invalid { problems, .. }) = result else {
+                panic!("accepted {field}")
+            };
+            assert!(problems.iter().any(|p| matches!(p, super::ConfigProblem::ToolOutput { route:Some(0), strategy, field:key, .. } if strategy == name && key == &format!("text.{field}"))));
+        }
+    }
+
+    #[test]
+    fn tool_output_reports_the_strategy_route_field_and_all_conflicts() {
+        use super::ConfigProblem::ToolOutput;
+        for (name, params, field) in [
+            ("gemini", "", "strategy"),
+            ("codex", ", missing: true", "strategy"),
+            ("codex", ", budget: {}", "budget"),
+            ("codex", ", budget: {tokens: 0}", "budget.tokens"),
+            ("codex", ", keep: {head: {chars: 3}}", "keep.head.chars"),
+            (
+                "codex",
+                ", keep: {head: {tokens: 6000}, tail: {tokens: 5000}}",
+                "keep.tokens",
+            ),
+            ("codex", ", budget: {tokens: 4194305}", "budget.tokens"),
+            ("claude", ", budget: {chars: 4194305}", "budget.chars"),
+            (
+                "pi",
+                ", budget: {bytes: 16777217, lines: 2000}",
+                "budget.bytes",
+            ),
+            ("pi", ", keep: {tail: {lines: 0}}", "keep.tail.lines"),
+            ("codex", ", text: {header: '{bad}'}", "text.header"),
+            ("codex", ", text: {header: '{path}'}", "text.header"),
+            (
+                "pi",
+                ", text: {footer: {whole: ok, otherwise: '{path}'}}",
+                "text.footer",
+            ),
+            ("pi", ", text: {footer: '{byteLimit}'}", "text.footer"),
+            (
+                "pi",
+                ", text: {bytesBound: '{bytesBound}'}",
+                "text.bytesBound",
+            ),
+            ("pi", ", text: {elision: cut}", "text.elision"),
+            ("codex", ", text: {longLine: cut}", "text.longLine"),
+        ] {
+            let error = output_config("", &format!("toolOutput: {{strategy: {name}{params}}}"))
+                .unwrap_err();
+            let ConfigError::Invalid { problems, .. } = &error else {
+                panic!("{error}")
+            };
+            assert!(problems.iter().any(|p|matches!(p,ToolOutput{route:Some(0),strategy,field:key,..} if strategy==name && key==field)),"{error}");
+            if name == "gemini" {
+                for known in ["codex", "pi", "claude"] {
+                    assert!(error.to_string().contains(known));
+                }
+            }
+            if params.contains("missing") {
+                assert!(error.to_string().contains("missing"));
+            }
+        }
+        for (settings, name, field) in [
+            ("default: unknown", "unknown", "default"),
+            ("strategies: {codex: {from: pi}}", "codex", "strategies"),
+            ("strategies: {mine: {from: other}}", "mine", "from"),
+            (
+                "strategies: {base: {from: pi}, mine: {from: base}}",
+                "mine",
+                "from",
+            ),
+            (
+                "strategies: {mine: {from: pi, text: {footer: '{no}'}}}",
+                "mine",
+                "text.footer",
+            ),
+        ] {
+            let error = output_config(&format!("toolOutput: {{{settings}}}"), "").unwrap_err();
+            let ConfigError::Invalid { problems, .. } = &error else {
+                panic!("{error}")
+            };
+            assert!(problems.iter().any(|p|matches!(p,ToolOutput{route:None,strategy,field:key,..} if strategy==name && key==field)),"{error}");
+        }
+        let error = output_config("","spoolOverBytes: 10, toolOutput: {strategy: codex, text: {footer: '{oops}', longLine: cut}}").unwrap_err();
+        let ConfigError::Invalid { problems, .. } = &error else {
+            panic!("{error}")
+        };
+        assert_eq!(problems.len(), 3);
+        assert!(error.to_string().contains("limits.toolOutput"));
     }
 
     fn resolved(document: &str) -> Result<super::ResolvedConfig, ConfigError> {
@@ -6039,29 +6215,6 @@ routes:
                 "both problems are reported at once; {expected:?} is missing from:\n{rendered}"
             );
         }
-    }
-
-    #[test]
-    fn a_spool_size_over_what_one_spooled_file_holds_is_refused() {
-        let error = resolved(
-            "transports:\n\
-             \x20 - name: dev\n\
-             \x20   kind: local\n\
-             \x20   socketPath: dev.sock\n\
-             routes:\n\
-             \x20 - transport: dev\n\
-             \x20   conversation: { kind: [directMessage] }\n\
-             \x20   agent: reviewer\n\
-             \x20   limits: { spoolOverBytes: 17825792 }\n",
-        )
-        .expect_err("a threshold no spooled file can reach");
-
-        assert!(
-            error
-                .to_string()
-                .contains("sets limits.spoolOverBytes to 17825792, above the 16777216 bytes"),
-            "{error}"
-        );
     }
 
     const FAILOVER_MODELS: &str = "\x20 - {name: sol, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\

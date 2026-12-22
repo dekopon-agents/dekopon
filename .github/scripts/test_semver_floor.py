@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for semver_floor.py using only the Python standard library."""
 
+import json
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -371,9 +373,42 @@ class SemverFloorTests(unittest.TestCase):
             ],
         )
 
-    LOG = textwrap.dedent(
+    # cargo-semver-checks 0.52.0 --workspace --release-type patch --color never
+    BUILDS = textwrap.dedent(
         """\
+            Building dekopon-core v0.9.0 (current)
+               Built [   1.044s] (current)
+             Parsing dekopon-core v0.9.0 (current)
+              Parsed [   0.001s] (current)
+            Building dekopon-core v0.9.0 (baseline)
+               Built [   0.557s] (baseline)
+             Parsing dekopon-core v0.9.0 (baseline)
+              Parsed [   0.001s] (baseline)
             Checking dekopon-core v0.9.0 -> v0.9.0 (assume patch change)
+        """
+    )
+    PASS = BUILDS + textwrap.dedent(
+        """\
+             Checked [   0.007s] 235 checks: 235 pass, 44 skip
+             Summary no semver update required
+            Finished [   6.945s] dekopon-core
+        """
+    )
+    REMOVED = BUILDS + textwrap.dedent(
+        """\
+             Checked [   0.006s] 235 checks: 234 pass, 1 fail, 0 warn, 44 skip
+
+        --- failure function_missing: pub fn removed or renamed ---
+
+        Failed in:
+          function dekopon_core::greet, previously in file /home/you/repo/crates/dekopon-core/src/lib.rs:1
+
+             Summary semver requires new major version: 1 major and 0 minor checks failed
+            Finished [   5.359s] dekopon-core
+        """
+    )
+    LOG = BUILDS + textwrap.dedent(
+        """\
              Checked [   0.010s] 279 checks: 277 pass, 2 fail, 0 warn, 0 skip
 
         --- failure function_missing: pub fn removed or renamed ---
@@ -390,16 +425,15 @@ class SemverFloorTests(unittest.TestCase):
 
         Failed in:
           type Thing in /home/you/repo/crates/dekopon-core/src/lib.rs:9
-            Checking dekopon-model v0.9.0 -> v0.9.0 (assume patch change)
-          type Other in /home/you/repo/crates/dekopon-core/src/lib.rs:12
              Summary semver requires new major version: 1 major and 1 minor checks failed
-        exit 100
+          type Other in /home/you/repo/crates/dekopon-core/src/lib.rs:12
+            Finished [   5.359s] dekopon-core
         """
     )
 
     def test_rust_breaking_change_is_minor_before_1_0(self) -> None:
         levels = {"function_missing": "major", "auto_trait_impl_added": "minor"}
-        reasons, error = floor.rust_reasons(self.LOG, 1, levels, pre_1_0=True)
+        reasons, error = floor.rust_reasons(self.LOG, 100, levels, pre_1_0=True)
         self.assertIsNone(error)
         self.assertEqual(
             [(r["level"], r["text"]) for r in reasons],
@@ -424,11 +458,12 @@ class SemverFloorTests(unittest.TestCase):
 
     def test_rust_levels_hold_from_1_0(self) -> None:
         levels = {"function_missing": "major", "auto_trait_impl_added": "minor"}
-        reasons, _ = floor.rust_reasons(self.LOG, 1, levels, pre_1_0=False)
+        reasons, _ = floor.rust_reasons(self.LOG, 100, levels, pre_1_0=False)
         self.assertEqual([r["level"] for r in reasons], ["major", "minor", "minor"])
 
     def test_rust_lint_without_a_listed_level_is_an_error(self) -> None:
-        _, error = floor.rust_reasons(self.LOG, 100, {"function_missing": "major"}, True)
+        reasons, error = floor.rust_reasons(self.LOG, 100, {"function_missing": "major"}, True)
+        self.assertEqual(len(reasons), 1)
         self.assertEqual(error, "no level listed for lint auto_trait_impl_added")
 
     def test_rust_failure_without_a_lint_is_an_error(self) -> None:
@@ -439,24 +474,44 @@ class SemverFloorTests(unittest.TestCase):
         _, error = floor.rust_reasons("", 0, {}, True)
         self.assertEqual(error, "cargo-semver-checks checked no crate")
 
-    def test_rust_check_stopped_partway_is_an_error(self) -> None:
-        levels = {"function_missing": "major", "auto_trait_impl_added": "minor"}
-        crates = (
-            "    Building dekopon-core v0.9.0 (current)\n"
-            "    Building dekopon-core v0.9.0 (baseline)\n"
-            "    Finished [   1.000s] dekopon-core\n"
+    def test_each_crate_needs_both_builds_and_a_completed_check(self) -> None:
+        levels = {"function_missing": "major"}
+        for crate in ("dekopon-core", "dekopon-model"):
+            second = self.PASS.replace("dekopon-core", crate)
+            _, error = floor.rust_reasons(self.REMOVED + second, 100, levels, True)
+            self.assertIsNone(error)
+            for incomplete in (
+                second.splitlines()[0],
+                second.replace("(baseline)", "(current)"),
+                second.replace("Built [   0.557s] (baseline)", ""),
+                second.replace("Parsed [   0.001s] (current)", ""),
+                second.replace("Summary no semver update required", ""),
+                second.split("Finished")[0],
+            ):
+                with self.subTest(incomplete=incomplete):
+                    found, error = floor.rust_reasons(self.REMOVED + incomplete, 100, levels, True)
+                    self.assertEqual(len(found), 1)
+                    self.assertIsNotNone(error)
+                    self.assertIn(crate, error)
+
+    def test_lint_exit_does_not_cover_a_crash_or_missing_finding(self) -> None:
+        levels = {"function_missing": "major"}
+        for status, log in ((101, self.REMOVED), (100, self.REMOVED.replace("1 fail", "2 fail"))):
+            found, error = floor.rust_reasons(log, status, levels, True)
+            self.assertEqual(len(found), 1)
+            self.assertIsNotNone(error)
+            self.assertIn(f"exited {status}", error)
+
+    def test_baseline_lookup_can_fail_between_crates(self) -> None:
+        log = self.REMOVED + self.PASS.replace("dekopon-core", "dekopon-model") + (
+            "error: failed to retrieve local crate data from git revision\n"
+            "    2: package `dekopon-model-auth` not found in /home/you/repo/target/semver-checks/git\n"
         )
-        reasons, error = floor.rust_reasons(crates + self.LOG, 1, levels, True)
-        self.assertEqual(len(reasons), 3)
-        self.assertIsNone(error)
-        stopped = crates + self.LOG + (
-            "    Building dekopon-model v0.9.0 (current)\n"
-            "error: could not compile `dekopon-model`\n"
-        )
-        reasons, error = floor.rust_reasons(stopped, 101, levels, True)
-        self.assertEqual(len(reasons), 3)
+        reasons, error = floor.rust_reasons(log, 101, {"function_missing": "major"}, True)
+        self.assertEqual(len(reasons), 1)
         self.assertEqual(
-            error, "cargo-semver-checks exited 101 before finishing dekopon-model"
+            error,
+            "cargo-semver-checks exited 101 after 2 crate comparisons: dekopon-model-auth absent from baseline",
         )
 
     def test_lint_levels_from_the_listing(self) -> None:
@@ -469,6 +524,94 @@ class SemverFloorTests(unittest.TestCase):
             floor.lint_levels(listing),
             {"enum_missing": "major", "auto_trait_impl_added": "minor"},
         )
+
+    def run_report(self, log, status, *, lint_status="0", base="v0.9.0", listing="function_missing major"):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            phases = ["checkout", "toolchain", "registry_restore", "checker_download", "checker_verify"]
+            if log is not None:
+                (out / "log").write_text(log)
+                (out / "lints").write_text(listing)
+                phases += ["checker_extract", "lint_list", "rust"]
+            (out / "times").write_text("".join(f"{name} {n * 100}\n" for n, name in enumerate(phases)))
+            sha = self.repo.git("rev-parse", base).strip() if base else ""
+            result = subprocess.run(
+                [
+                    sys.executable, "-B", floor.__file__, "report",
+                    "--base", base, "--base-sha", sha,
+                    "--checker-version", "0.52.0", "--registry-mode", "partial",
+                    "--timings", out / "times", "--rust-log", out / "log",
+                    "--rust-lints", out / "lints", "--rust-status", status,
+                    "--lint-status", lint_status, "--json", out / "floor.json",
+                    "--summary", out / "summary",
+                ],
+                cwd=self.repo.root, capture_output=True, text=True,
+            )
+            self.assertTrue((out / "floor.json").is_file(), result.stderr)
+            report = json.loads((out / "floor.json").read_text())
+            self.assertEqual(result.returncode, int(bool(report["errors"])), result.stderr)
+            self.assertEqual(report["base"], base)
+            self.assertEqual(report["base_sha"], sha)
+            self.assertEqual(report["head"], self.repo.git("rev-parse", "HEAD").strip())
+            self.assertEqual(report["checker_version"], "0.52.0")
+            self.assertEqual(report["registry_mode"], "partial")
+            times = report["timings_ms"]
+            self.assertEqual(list(times), phases + ["report", "total"])
+            self.assertEqual(times["registry_restore"], 100)
+            self.assertEqual(times["total"], sum(times[p] for p in phases + ["report"]))
+            summary = (out / "summary").read_text()
+            self.assertIn(report["head"], summary)
+            self.assertIn(sha, summary)
+            state = "complete" if report["rust_complete"] else "incomplete"
+            self.assertIn(f"cargo-semver-checks 0.52.0 {state}", summary)
+            return report
+
+    def test_each_report_identifies_its_own_checkout_and_floor(self) -> None:
+        self.repo.write(floor.STORE_SCHEMA, "4\n")
+        self.repo.commit()
+        unchanged = self.run_report(self.PASS, "0")
+        self.assertTrue(unchanged["rust_complete"])
+        self.assertEqual(unchanged["errors"], [])
+        self.assertEqual(unchanged["floor"], "patch")
+        self.repo.commit()
+        removed = self.run_report(self.REMOVED, "100")
+        self.assertNotEqual(unchanged["head"], removed["head"])
+        self.assertTrue(removed["rust_complete"])
+        self.assertEqual(removed["errors"], [])
+        self.assertEqual(removed["floor"], "minor")
+        self.assertEqual(removed["reasons"][0]["surface"], "rust")
+        self.assertIn("function_missing", removed["reasons"][0]["text"])
+
+    def test_interrupted_repeat_or_partial_lint_list_keeps_the_finding(self) -> None:
+        self.repo.write(floor.STORE_SCHEMA, "4\n")
+        self.repo.commit()
+        for tail, lint_status, cause in (
+            ("    Building dekopon-core v0.9.0 (current)\n", "0", "dekopon-core"),
+            ("", "2", "--list exited 2"),
+        ):
+            report = self.run_report(self.REMOVED + tail, "100", lint_status=lint_status)
+            self.assertFalse(report["rust_complete"])
+            self.assertIn(cause, report["errors"][0])
+            self.assertEqual(report["floor"], "minor")
+            self.assertIn("function_missing", report["reasons"][0]["text"])
+
+    def test_failed_setup_or_empty_listing_preserves_other_surfaces(self) -> None:
+        self.repo.write(floor.STORE_SCHEMA, "5\n")
+        self.repo.commit()
+        for log, status, cause in ((None, "", "checker_verify"), (self.PASS, "0", "listed no lints")):
+            report = self.run_report(log, status, listing="")
+            self.assertFalse(report["rust_complete"])
+            self.assertIn(cause, report["errors"][0])
+            self.assertEqual(report["reasons"][0]["surface"], "store-schema")
+            self.assertEqual(report["floor"], "minor")
+
+    def test_no_release_cannot_report_patch(self) -> None:
+        self.repo.git("tag", "-d", "v0.9.0")
+        self.assertIsNone(floor.newest_tag(self.repo.root))
+        report = self.run_report(None, "", base="")
+        self.assertFalse(report["rust_complete"])
+        self.assertIsNone(report["floor"])
+        self.assertIn("release tag", report["errors"][0])
 
     def test_summary_names_each_reason_above_patch(self) -> None:
         self.repo.write(floor.STORE_SCHEMA, "5\n")
@@ -502,6 +645,13 @@ class SemverFloorTests(unittest.TestCase):
         concurrency = text[text.index("concurrency:") :].split("\n\n")[0]
         self.assertIn("github.event_name == 'pull_request' && github.ref || github.sha", concurrency)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", concurrency)
+        self.assertIn('test "$head" = "$GITHUB_SHA"', text)
+        self.assertIn('git rev-parse --verify "refs/tags/$tag^{commit}"', text)
+        self.assertIn('--baseline-rev "$BASE_SHA"', text)
+        self.assertIn('--base-sha "$BASE_SHA" --head "$HEAD_SHA"', text)
+        self.assertEqual(text.count("!cancelled() && steps.checkout.outcome == 'success'"), 2)
+        self.assertIn('--json "$RUNNER_TEMP/semver-floor.json"', text)
+        self.assertIn("name: semver-floor\n          path: ${{ runner.temp }}/semver-floor.json", text)
 
     def test_summary_names_what_could_not_be_checked(self) -> None:
         self.repo.write(floor.STORE_SCHEMA, "4\n")

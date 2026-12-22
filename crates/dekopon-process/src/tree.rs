@@ -63,6 +63,7 @@ pub struct TreeContext {
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
+    pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
 }
 
 #[derive(Debug)]
@@ -117,6 +118,7 @@ impl TreeContext {
             limits,
             threads,
             usage: UsageMeter::default(),
+            tool_output: None,
         }
     }
 

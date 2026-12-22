@@ -1471,6 +1471,7 @@ impl AssetSource for SessionAssets {
         }
         let data = self.open(&asset).map_err(|failure| failure.for_model(id))?;
         Ok(FetchedAsset {
+            encoding: asset.encoding,
             name: asset.name,
             mime: asset.mime,
             data,

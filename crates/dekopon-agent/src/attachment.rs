@@ -166,6 +166,19 @@ impl fmt::Debug for GeneratedImage {
             .finish()
     }
 }
+pub(crate) fn copy_decoded(
+    blob: &DiskBlob,
+    encoding: AssetEncoding,
+    target: &mut impl std::io::Write,
+) -> Result<(), BlobError> {
+    let mut source = BlobReader { blob, offset: 0 };
+    match encoding {
+        AssetEncoding::Identity => std::io::copy(&mut source, target)?,
+        AssetEncoding::Base64 => std::io::copy(&mut DecoderReader::new(source, &STANDARD), target)?,
+    };
+    Ok(())
+}
+
 struct BlobReader<'a> {
     blob: &'a DiskBlob,
     offset: usize,

@@ -1,4 +1,7 @@
 # dekopon-shell
 
-Sandboxed Bash subset. `jobs --result N` JSON pairs an `output` window with total `bytes`/`lines`.
-Read shared `kept.spool` via `fs cat` (check `kept.whole`). Otherwise `kept.nowhere` explains why.
+## Output
+
+[Route strategies](../dekopon-gatewayd/README.md#tool-output) fit script and job output.
+`jobs --result N` reserves JSON metadata and the receipt before shrinking both ends proportionally.
+Check `kept.whole` before reading `kept.spool`.
