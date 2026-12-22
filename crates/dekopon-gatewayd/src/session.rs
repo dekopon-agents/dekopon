@@ -15,8 +15,8 @@ use dekopon_agent::{
     },
     prompt::{
         CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact, MemoryNotice,
-        OmissionReason, PromptError, Questions, ReplaySource, ReplyDisposition, ReviewProgress,
-        Seal, SessionInputs, Steer, SteerSource, ThreadReader, ThreadRoot, run_prompt_session,
+        OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress, Seal,
+        SessionInputs, Steer, SteerSource, ThreadReader, ThreadRoot, run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -3758,8 +3758,7 @@ async fn session_turn(
     // on a runtime worker would stall every other session in the process.
     let blocking_span = span.clone();
     let prompt_cancellation = cancellation.clone();
-    let list_questions = driver.slack().is_some();
-    let accept_questions = list_questions
+    let accept_questions = driver.slack().is_some()
         && matches!(
             message.message_id,
             MessageId::Native(_) | MessageId::QuestionAnswer(_)
@@ -3841,11 +3840,9 @@ async fn session_turn(
     } else {
         None
     };
-    let wakes = dekopon_agent::wake::WAKE_CAPABILITIES
-        .iter()
-        .any(|capability| leg.is_granted(capability))
-        .then_some(runner.wakes.as_ref())
-        .flatten()
+    let wakes = runner
+        .wakes
+        .as_ref()
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
@@ -3952,7 +3949,11 @@ async fn session_turn(
         },
     )
     .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions);
+    .with_subscriptions(subscriptions)
+    .with_chat_actions(
+        wakes,
+        accept_questions.then(dekopon_shell::Questions::default),
+    );
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -4358,14 +4359,7 @@ async fn session_turn(
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
-            let mut question = None;
-            inputs = inputs
-                .with_questions(match (list_questions, accept_questions) {
-                    (true, true) => Questions::Accepted(&mut question),
-                    (true, false) => Questions::Refused,
-                    (false, _) => Questions::Unlisted,
-                })
-                .with_decline_offer(decline_offer);
+            inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
             } else if is_digest && !failed_digest {
@@ -4374,9 +4368,6 @@ async fn session_turn(
                 inputs = inputs.with_quiet_repeat();
             } else if reply_optional {
                 inputs = inputs.with_optional_reply();
-            }
-            if let Some(wakes) = wakes.as_ref() {
-                inputs = inputs.with_authorized_wakes(wakes);
             }
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,
@@ -4400,7 +4391,11 @@ async fn session_turn(
                 Vec::new()
             };
             Turn {
-                question,
+                question: runtime
+                    .asker
+                    .invoker
+                    .questions()
+                    .and_then(dekopon_shell::Questions::take),
                 step,
                 outcome,
                 captured,
@@ -4793,7 +4788,6 @@ async fn session_turn(
                     PromptError::Cancelled
                     | PromptError::ZeroSteps
                     | PromptError::UnknownTool(_)
-                    | PromptError::QuestionNotAllowed
                     | PromptError::EmptyToolCallId
                     | PromptError::InvalidArguments { .. }
                     | PromptError::ArgumentsNotObject { .. }
@@ -4805,13 +4799,11 @@ async fn session_turn(
                     | PromptError::UnknownSkill
                     | PromptError::UnknownSkillResource
                     | PromptError::InvalidMemory(_)
-                    | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
                     | PromptError::InvalidListenRequest { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }
-                    | PromptError::InvalidWake { .. }
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };

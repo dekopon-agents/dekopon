@@ -1546,10 +1546,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         frame: FrameLimits::default(),
     };
     let models = ModelScript::new([
-        super::wakes::wake_call(
-            &json!({"action":"watch", "note":"report", "script":"true & wait $!; exit 1",
-            "everySeconds":60,"forSeconds":3600}),
-        ),
+        script_call("wake when 'true & wait $!; exit 1' --every 1m --for 1h report"),
         answer("Registered."),
     ]);
     let mut running = Arc::into_inner(runner(broker, models, 2)).unwrap();

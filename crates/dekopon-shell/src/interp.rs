@@ -246,6 +246,10 @@ impl Builtin {
             Self::False => {
                 return evaluator.run_simple_builtin(builtins::misc::fail, arguments, input);
             }
+            Self::Ask => {
+                return evaluator.run_simple_builtin(crate::question::ask, arguments, input);
+            }
+            Self::Wake => return evaluator.run_simple_builtin(crate::wake::wake, arguments, input),
             Self::Progress => {
                 return evaluator.run_simple_builtin(builtins::misc::progress, arguments, input);
             }
@@ -929,6 +933,7 @@ pub(crate) struct JobScope {
 
 pub(crate) fn fatal_message(fatal: &FatalError) -> String {
     match fatal {
+        FatalError::Asked => "Question requested.".to_owned(),
         FatalError::Limit(LimitExceeded::Steps { maximum }) => format!(
             "dekopon-shell: step budget exhausted after {maximum} steps; the script is doing too much work or looping without progress"
         ),

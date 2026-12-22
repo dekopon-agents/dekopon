@@ -198,7 +198,6 @@ impl FailureClass {
             }
             PromptError::Model(_)
             | PromptError::UnknownTool(_)
-            | PromptError::QuestionNotAllowed
             | PromptError::TooManyToolCalls { .. }
             | PromptError::EmptyToolCallId
             | PromptError::InvalidArguments { .. }
@@ -210,13 +209,11 @@ impl FailureClass {
             | PromptError::UnknownSkill
             | PromptError::UnknownSkillResource
             | PromptError::InvalidMemory(_)
-            | PromptError::InvalidWakeValue(_)
             | PromptError::MissingAssetId { .. }
             | PromptError::InvalidListenRequest { .. }
             | PromptError::MissingSkillName { .. }
             | PromptError::UnexpectedSkillArguments { .. }
             | PromptError::InvalidSuggestion { .. }
-            | PromptError::InvalidWake { .. }
             | PromptError::UnreportedCapabilityWork
             | PromptError::EmptyAnswer => Some(Self::Model),
         }

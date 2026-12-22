@@ -104,6 +104,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
         "actor":{"id":1}, "kind":"none", "authorSet":{"actorLogin":"octocat"},
     }))
     .unwrap();
+    let mut builtins = None;
     for inspect in [false, true] {
         for id in [
             message("native").message_id,
@@ -174,6 +175,27 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
                     .any(|name| name == AGENT_CONFIG_TOOL_NAME),
                 inspect
             );
+            {
+                let tools = models.tools.lock();
+                for batch in tools.iter() {
+                    assert!(
+                        batch
+                            .iter()
+                            .all(|tool| tool.name != "wake" && tool.name != "ask_question")
+                    );
+                    let bash = batch.iter().find(|tool| tool.name == "bash").unwrap();
+                    let line = bash
+                        .description
+                        .lines()
+                        .find(|line| line.starts_with("- Builtins:"))
+                        .unwrap();
+                    assert!(line.contains("`wake`, `ask`"));
+                    assert_eq!(
+                        line,
+                        builtins.get_or_insert_with(|| line.to_owned()).as_str()
+                    );
+                }
+            }
             let value = result(models.prompt(1));
             assert!(value.get("trigger").is_some());
         }

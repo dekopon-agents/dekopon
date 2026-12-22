@@ -94,7 +94,10 @@ pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
+mod question;
+pub use question::{Question, Questions};
 pub mod value;
+pub mod wake;
 
 use dekopon_core::{ProviderFailureDetail, SecretUseProposal};
 
@@ -410,6 +413,14 @@ pub trait CapabilityInvoker: Send + Sync {
 
     fn script_finished(&self) {}
 
+    fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
+        None
+    }
+
+    fn questions(&self) -> Option<&Questions> {
+        None
+    }
+
     fn job_control(&self) -> Option<&dyn JobControl> {
         None
     }
@@ -489,6 +500,14 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn script_finished(&self) {
         self.as_ref().script_finished();
+    }
+
+    fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
+        self.as_ref().wakes()
+    }
+
+    fn questions(&self) -> Option<&Questions> {
+        self.as_ref().questions()
     }
 
     fn job_control(&self) -> Option<&dyn JobControl> {

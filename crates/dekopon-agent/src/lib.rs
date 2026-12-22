@@ -60,7 +60,7 @@ pub mod meta;
 pub mod progress;
 pub mod prompt;
 pub mod skills;
-pub mod wake;
+pub use dekopon_shell::wake;
 
 pub use crate::progress::{
     BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
@@ -104,6 +104,10 @@ impl<I: CapabilityInvoker> ShellRuntime<I> {
 }
 
 impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.invoker.questions()
+    }
+
     fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
         let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
             .with_cancel(self.invoker.cancel_signals());

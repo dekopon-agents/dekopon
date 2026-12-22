@@ -2045,13 +2045,10 @@ fn watching(
 }
 
 fn watch(script: &str) -> AssistantTurn {
-    super::wakes::wake_call(&json!({
-        "action": "watch",
-        "note": "tell them",
-        "script": script,
-        "everySeconds": 60,
-        "forSeconds": 3600,
-    }))
+    script_call(&format!(
+        "wake when '{}' --every 1m --for 1h 'tell them'",
+        script.replace('\'', "'\\''")
+    ))
 }
 
 async fn tick_once(
@@ -2639,4 +2636,34 @@ async fn the_stop_word_ends_a_job_and_its_child_while_killing_the_child_leaves_i
             }
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_in_a_background_job_or_a_turn_without_buttons_suggests_a_text_reply() {
+    let directory = temporary();
+    let (broker, _) = host_action_responses(
+        directory.path(),
+        listings(2, &["gateway-actions.ask"]),
+        FIXTURE_JOB_ACTIONS,
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("ask 'Now?' Yes No & wait $!; jobs --result 1; ask 'Later?' Yes No"),
+        answer("Now or later?"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        message("ask"),
+    )
+    .await;
+    assert_eq!(
+        output
+            .matches("this turn cannot show buttons. Ask in the text of your reply instead.")
+            .count(),
+        2,
+        "{output}"
+    );
 }

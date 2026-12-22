@@ -92,6 +92,7 @@ fn assert_recursion_refusal(error: super::FatalError) {
         other @ (super::FatalError::Limit(_)
         | super::FatalError::Unsupported(_)
         | super::FatalError::IncompleteCapture { .. }
+        | super::FatalError::Asked
         | super::FatalError::Assertion(_)) => {
             panic!("expected typed recursion refusal, got {other:?}")
         }

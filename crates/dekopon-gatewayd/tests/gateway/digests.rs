@@ -61,15 +61,14 @@ async fn boot_digests(
     .await
 }
 
-fn request(action: &str, script: &str) -> Value {
+fn request(action: &str, script: &str) -> String {
+    let script = script.replace('\'', "'\\''");
     match action {
-        "schedule" => json!({"action":action,"note":"Waiting on octocat","afterSeconds":600}),
-        "watch" => {
-            json!({"action":action,"note":"Waiting on octocat","script":script,"everySeconds":600,"forSeconds":DAY*2})
-        }
-        "digest" => {
-            json!({"action":action,"note":"Waiting on octocat","script":script,"everySeconds":DAY,"forSeconds":DAY*2})
-        }
+        "schedule" => "wake at 'in 10m' 'Waiting on octocat'".into(),
+        "watch" => format!(
+            "wake when '{script}; test -n \"$PREV\"' --every 10m --for 2d 'Waiting on octocat'"
+        ),
+        "digest" => format!("wake digest '{script}' --every 1d --for 2d 'Waiting on octocat'"),
         _ => panic!("fixture action"),
     }
 }
@@ -188,7 +187,7 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
         &chat,
         temporary(),
         vec![
-            meta("create", "wake", request("digest", script)),
+            bash_tool_call("create", &request("digest", script)),
             final_answer("Digest set."),
         ],
         vec![],
@@ -305,9 +304,9 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
                 ],
             )
             .len();
-        let mut responses = vec![meta("create", "wake", request(action, script))];
+        let mut responses = vec![bash_tool_call("create", &request(action, script))];
         if container == "dalice" {
-            responses.push(meta("personal-list", "wake", json!({"action":"list"})));
+            responses.push(bash_tool_call("personal-list", "wake list"));
         }
         responses.push(final_answer("Set."));
         let fixture = boot_digests(&chat, temporary(), responses, vec![], None).await;
@@ -397,12 +396,12 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     let script = "probe upper --text waiting | jq -r .text";
     let mut responses = Vec::new();
     for action in ["schedule", "watch", "digest"] {
-        responses.push(meta(action, "wake", request(action, script)));
+        responses.push(bash_tool_call(action, &request(action, script)));
     }
     responses.push(final_answer("Three set."));
-    let mut cancels = meta("cancel-schedule", "wake", json!({"action":"cancel","id":1}));
+    let mut cancels = bash_tool_call("cancel-schedule", "wake cancel 1");
     for (id, call) in [(2, "cancel-watch"), (3, "cancel-digest")] {
-        let next = meta(call, "wake", json!({"action":"cancel","id":id}));
+        let next = bash_tool_call(call, &format!("wake cancel {id}"));
         cancels["choices"][0]["message"]["tool_calls"]
             .as_array_mut()
             .unwrap()
@@ -415,13 +414,13 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
             );
     }
     responses.extend([
-        meta("outside-list", "wake", json!({"action":"list"})),
-        meta("outside-cancel", "wake", json!({"action":"cancel","id":1})),
+        bash_tool_call("outside-list", "wake list"),
+        bash_tool_call("outside-cancel", "wake cancel 1"),
         final_answer("Outside."),
-        meta("dm-list", "wake", json!({"action":"list"})),
-        meta("dm-cancel", "wake", json!({"action":"cancel","id":2})),
+        bash_tool_call("dm-list", "wake list"),
+        bash_tool_call("dm-cancel", "wake cancel 2"),
         final_answer("Private."),
-        meta("bob-list", "wake", json!({"action":"list"})),
+        bash_tool_call("bob-list", "wake list"),
         cancels,
         final_answer("Cancelled."),
     ]);
@@ -459,10 +458,13 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
         outside.thread().next_from("udekopon", WAIT).await.text,
         "Outside."
     );
-    assert_eq!(fixture.tool_result("outside-list"), "No pending wakes.");
+    assert_eq!(
+        fixture.tool_result("outside-list"),
+        "No pending wakes.\n[exit code: 0]"
+    );
     assert_eq!(
         fixture.tool_result("outside-cancel"),
-        "Not done: no pending wake has that id in this scope."
+        "Not done: no pending wake has that id in this scope\nSee wake --help.\n[exit code: 1]"
     );
     let dm = server
         .user("ualice")
@@ -473,10 +475,13 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
         dm.thread().next_from("udekopon", WAIT).await.text,
         "Private."
     );
-    assert_eq!(fixture.tool_result("dm-list"), "No pending wakes.");
+    assert_eq!(
+        fixture.tool_result("dm-list"),
+        "No pending wakes.\n[exit code: 0]"
+    );
     assert_eq!(
         fixture.tool_result("dm-cancel"),
-        "Not done: no pending wake has that id in this scope."
+        "Not done: no pending wake has that id in this scope\nSee wake --help.\n[exit code: 1]"
     );
     let bob = server
         .user("ubob")
@@ -522,11 +527,11 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
     let fixture = boot_with(
         temporary(),
         vec![
-            meta("dm", "wake", call.clone()),
+            bash_tool_call("dm", &call),
             final_answer("Channel required."),
-            meta("first", "wake", call.clone()),
+            bash_tool_call("first", &call),
             final_answer("Set."),
-            meta("second", "wake", call),
+            bash_tool_call("second", &call),
             final_answer("Already set."),
         ],
         "plain",
@@ -588,7 +593,7 @@ async fn unchanged_empty_and_unrouted_digest_probes_start_no_model_turn_and_post
             &chat,
             temporary(),
             vec![
-                meta("create", "wake", request("digest", script)),
+                bash_tool_call("create", &request("digest", script)),
                 final_answer("Set."),
             ],
             vec![],
@@ -639,7 +644,7 @@ async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon()
     let fixture = boot_digests(
         &chat,
         temporary(),
-        vec![meta("create", "wake", call.clone()), final_answer("Set.")],
+        vec![bash_tool_call("create", &call), final_answer("Set.")],
         vec![],
         None,
     )
@@ -659,8 +664,8 @@ async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon()
         &chat,
         directory,
         vec![
-            meta("cancel-self", "wake", json!({"action":"cancel", "id":1})),
-            meta("renew-self", "wake", call),
+            bash_tool_call("cancel-self", "wake cancel 1"),
+            bash_tool_call("renew-self", &call),
             final_answer("The horizon remains fixed."),
         ],
         rows,
@@ -671,10 +676,15 @@ async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon()
         root.thread().next_from("udekopon", WAIT).await.text,
         "The horizon remains fixed."
     );
-    for call in ["cancel-self", "renew-self"] {
+    for (call, capability) in [
+        ("cancel-self", "cancel-wake"),
+        ("renew-self", "schedule-digest"),
+    ] {
         assert_eq!(
             fixture.tool_result(call),
-            "That wake action is not authorized."
+            format!(
+                "Not authorized: gateway-actions.{capability}. Report this in your reply.\n[exit code: 126]"
+            )
         );
     }
     assert_eq!(
@@ -728,10 +738,9 @@ async fn a_queued_digest_is_dropped_when_a_reload_disables_wakes_or_changes_its_
             &chat,
             temporary(),
             vec![
-                meta(
+                bash_tool_call(
                     "create",
-                    "wake",
-                    request("digest", "probe upper --text waiting | jq -r .text"),
+                    &request("digest", "probe upper --text waiting | jq -r .text"),
                 ),
                 final_answer("Set."),
             ],
@@ -841,7 +850,7 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
         &chat,
         temporary(),
         vec![
-            meta("create", "wake", request("digest", script)),
+            bash_tool_call("create", &request("digest", script)),
             final_answer("Set."),
         ],
         vec![],
@@ -950,22 +959,12 @@ async fn a_channel_repeat_baselines_as_the_space_and_a_reminder_needs_no_script(
         &chat,
         temporary(),
         vec![
-            meta(
+            bash_tool_call(
                 "check",
-                "wake",
-                json!({
-                    "action":"repeat", "note":"check builds", "everySeconds":600,
-                    "script":"probe upper --text waiting | jq -r .text"
-                }),
+                "wake every 10m 'check builds' --script 'probe upper --text waiting | jq -r .text'",
             ),
-            meta(
-                "reminder",
-                "wake",
-                json!({
-                    "action":"repeat", "note":"stretch", "everySeconds":900
-                }),
-            ),
-            meta("pending", "wake", json!({"action":"list"})),
+            bash_tool_call("reminder", "wake every 15m stretch"),
+            bash_tool_call("pending", "wake list"),
             final_answer("Set."),
         ],
         vec![],
@@ -1014,7 +1013,7 @@ async fn a_check_that_prints_too_much_gets_one_note_and_a_normal_digest_the_next
         &chat,
         temporary(),
         vec![
-            meta("create", "wake", request("digest", script)),
+            bash_tool_call("create", &request("digest", script)),
             final_answer("Set."),
         ],
         vec![],

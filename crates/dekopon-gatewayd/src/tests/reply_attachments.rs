@@ -1494,3 +1494,61 @@ async fn a_permalink_stays_inside_this_conversation() {
         "{tool}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_queued_beside_ask_requires_a_regular_reply() {
+    let slack = SlackStandIn::start(None);
+    let directory = temporary();
+    let (broker, _) = stub_with_host_actions(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("chart")),
+            asset_response(b"<svg/>", "image/svg+xml"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![1]),
+        ],
+        &["gateway-actions.ask"],
+    )
+    .await;
+    let mut batch = tool_call("question", "bash", json!({"command":"ask 'Send?' Yes No"}));
+    batch
+        .tool_calls
+        .extend(script_call("probe upper --text send").tool_calls);
+    let models = ModelScript::new([
+        script_call("probe upper --text chart"),
+        batch,
+        answer("Chart attached."),
+    ]);
+    let mut inbound = slack_inbound();
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "d0123abc".into(),
+        thread_ts: "1712345678.000100".into(),
+        message_ts: "1712345678.000100".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route(model_config()),
+        inbound,
+        crate::tests::slack(&slack.mock.base).driver(),
+    )
+    .await;
+    let prompt = models.prompt(2);
+    assert!(
+        prompt
+            .iter()
+            .any(|(_, text)| text.contains("Send the queued attachments in a regular reply")),
+        "{prompt:?}"
+    );
+    assert_eq!(slack.completions().len(), 1);
+    for endpoint in ["/api/chat.postMessage", "/api/chat.update"] {
+        assert!(
+            slack
+                .calls_to(endpoint)
+                .iter()
+                .all(|body| !body.contains("dekopon-answer-"))
+        );
+    }
+}

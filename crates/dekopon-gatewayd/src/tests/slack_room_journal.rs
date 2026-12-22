@@ -2124,7 +2124,13 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         })
         .collect::<Vec<_>>();
     assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
-    assert!(tools[1].iter().any(|tool| tool.name == "ask_question"));
+    assert!(
+        tools[1]
+            .iter()
+            .all(|tool| tool.name != "ask_question" && tool.name != "wake")
+    );
+    let bash = tools[1].iter().find(|tool| tool.name == "bash").unwrap();
+    assert!(bash.description.contains("`wake`, `ask`"));
     for measured in 2..=3 {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");

@@ -1,0 +1,359 @@
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+use std::{fmt, num::NonZeroU32, time::Duration};
+use thiserror::Error;
+
+use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
+
+pub(crate) const HELP: &str = "wake COMMAND
+  at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
+  when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
+  list                                Show pending wakes and their IDs.
+  cancel ID                           Cancel a pending wake.
+  every T NOTE [--script SCRIPT]      Repeat until cancelled. A check wakes on a new nonblank finding after its baseline.
+  digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
+  subscriptions                       List this channel's PR subscriptions.
+  subscriptions cancel ID             Cancel a PR subscription.
+
+WHEN is a delay like 'in 2h'. T takes s, m, h or d. Scripts are read-only. $PREV holds the previous output.
+
+SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either. For a pull request's checks:
+
+    wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 5m --for 6h 'Say how the checks on #42 went.'
+
+NOTE is what you'll be told when you wake. You get one ordinary turn here, with this conversation.
+
+It suits something that finishes elsewhere: a build, a merge, a site coming back. Waiting costs nothing; the turn it starts costs what a turn costs. Once a reply is sent you do nothing more until someone writes, so \"I'll keep an eye on it\" is only true with a wake behind it. When people here will write again soon anyway, it adds little.";
+
+const SCHEDULE_CAPABILITY: &str = "gateway-actions.schedule-wake";
+pub const WATCH_CAPABILITY: &str = "gateway-actions.watch";
+const REPEAT_CAPABILITY: &str = "gateway-actions.repeat";
+const DIGEST_CAPABILITY: &str = "gateway-actions.schedule-digest";
+const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
+const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
+const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
+const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct WakeId(pub u32);
+
+impl fmt::Display for WakeId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum WakeRequest {
+    #[command(name = "every")]
+    Repeat {
+        #[arg(value_parser = repeat_interval)]
+        every_seconds: NonZeroU32,
+        note: String,
+        #[arg(long)]
+        script: Option<String>,
+    },
+    Digest {
+        script: String,
+        #[arg(long, value_parser = duration)]
+        every: Duration,
+        #[arg(long = "for", value_parser = duration)]
+        until: Duration,
+        note: String,
+    },
+    #[command(name = "at")]
+    Once {
+        #[arg(value_parser = delay)]
+        after: Duration,
+        note: String,
+    },
+    #[command(name = "when")]
+    Watch {
+        script: String,
+        #[arg(long, value_parser = duration)]
+        every: Duration,
+        #[arg(long = "for", value_parser = duration)]
+        until: Duration,
+        note: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WakeSummary {
+    pub id: WakeId,
+    pub note: String,
+    pub due_in: Duration,
+    pub watch: Option<WatchSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchSummary {
+    Bounded {
+        every: Duration,
+        ends_in: Duration,
+        last_output: String,
+    },
+    Repeat {
+        every: Duration,
+        last_output: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum WakeRefusal {
+    #[error("repeating wakes require a chat with durable journal storage")]
+    JournalRequired,
+    #[error("repeating wakes cannot stay within the WhatsApp 24-hour window")]
+    WhatsAppWindow,
+    #[error("this space already has a daily digest; cancel it first")]
+    DigestExists,
+    #[error("this agent already has {maximum} PR subscriptions; cancel one first")]
+    SubscriptionsFull { maximum: usize },
+    #[error("space wakes require an authorized participant in a mapped channel")]
+    MappedChannelRequired,
+    #[error("the note is longer than {maximum} bytes")]
+    NoteTooLong { maximum: usize },
+    #[error("that is further out than this chat allows ({} seconds at most)", maximum.as_secs())]
+    Horizon { maximum: Duration },
+    #[error(
+        "a watch checks at most once every {} seconds, and at least once before it gives up",
+        minimum.as_secs()
+    )]
+    Interval { minimum: Duration },
+    #[error("this subject already has {maximum} pending wakes; cancel one first")]
+    Full { maximum: usize },
+    #[error("this would wake you now. Nothing was set.\n{output}")]
+    AlreadyReady { output: String },
+    #[error("the probe script exited {exit} on its first run, so it was not stored:\n{output}")]
+    Broken { exit: u8, output: String },
+    #[error("no pending wake has that id in this scope")]
+    NotFound,
+    #[error("the gateway could not reach the broker to run the probe")]
+    Unavailable,
+    #[error("the gateway could not save the wake")]
+    Store,
+}
+
+impl WakeRefusal {
+    #[must_use]
+    pub const fn telemetry_kind(&self) -> &'static str {
+        match self {
+            Self::JournalRequired => "journal-required",
+            Self::WhatsAppWindow => "whatsapp-window",
+            Self::DigestExists => "digest-exists",
+            Self::SubscriptionsFull { .. } => "subscriptions-full",
+            Self::MappedChannelRequired => "mapped-channel-required",
+            Self::NoteTooLong { .. } => "note-too-long",
+            Self::Horizon { .. } => "horizon",
+            Self::Interval { .. } => "interval",
+            Self::Full { .. } => "full",
+            Self::AlreadyReady { .. } => "already-ready",
+            Self::Broken { .. } => "broken-probe",
+            Self::NotFound => "not-found",
+            Self::Unavailable => "unavailable",
+            Self::Store => "store",
+        }
+    }
+}
+
+pub trait WakeRegistrar: Send + Sync {
+    fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal>;
+
+    fn cancel_subscription(&self, id: WakeId) -> Result<(), WakeRefusal>;
+    fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal>;
+
+    fn list(&self) -> Vec<WakeSummary>;
+
+    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal>;
+}
+
+#[derive(Debug, Error)]
+enum InvalidDelay {
+    #[error("use a positive duration such as 30s, 5m, 2h or 1d: {0}")]
+    Number(#[source] std::num::ParseIntError),
+    #[error("use a positive duration such as 30s, 5m, 2h or 1d")]
+    Duration,
+    #[error("repeat interval exceeds the supported number of seconds")]
+    Repeat(#[source] std::num::TryFromIntError),
+}
+
+fn duration(value: &str) -> Result<Duration, InvalidDelay> {
+    let (number, scale) = match value.as_bytes().last() {
+        Some(b's') => (&value[..value.len() - 1], 1),
+        Some(b'm') => (&value[..value.len() - 1], 60),
+        Some(b'h') => (&value[..value.len() - 1], 3600),
+        Some(b'd') => (&value[..value.len() - 1], 86400),
+        _ => (value, 1),
+    };
+    let seconds = number
+        .parse::<u64>()
+        .map_err(InvalidDelay::Number)?
+        .checked_mul(scale)
+        .filter(|seconds| *seconds > 0)
+        .ok_or(InvalidDelay::Duration)?;
+    Ok(Duration::from_secs(seconds))
+}
+
+fn delay(value: &str) -> Result<Duration, InvalidDelay> {
+    duration(value.strip_prefix("in ").unwrap_or(value))
+}
+
+fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidDelay> {
+    let seconds = u32::try_from(duration(value)?.as_secs()).map_err(InvalidDelay::Repeat)?;
+    NonZeroU32::new(seconds).ok_or(InvalidDelay::Duration)
+}
+
+#[derive(Parser)]
+#[command(
+    name = "wake",
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_help_subcommand = true
+)]
+enum WakeCall {
+    #[command(flatten)]
+    Schedule(WakeRequest),
+    List,
+    Cancel {
+        id: u32,
+    },
+    Subscriptions {
+        #[command(subcommand)]
+        action: Option<Subscription>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Subscription {
+    Cancel { id: u32 },
+}
+
+impl WakeCall {
+    fn capability(&self) -> &'static str {
+        match self {
+            Self::Schedule(request) => match request {
+                WakeRequest::Once { .. } => SCHEDULE_CAPABILITY,
+                WakeRequest::Watch { .. } => WATCH_CAPABILITY,
+                WakeRequest::Repeat { .. } => REPEAT_CAPABILITY,
+                WakeRequest::Digest { .. } => DIGEST_CAPABILITY,
+            },
+            Self::List => LIST_CAPABILITY,
+            Self::Cancel { .. } => CANCEL_CAPABILITY,
+            Self::Subscriptions { action: None } => LIST_SUBSCRIPTIONS_CAPABILITY,
+            Self::Subscriptions { action: Some(_) } => CANCEL_SUBSCRIPTION_CAPABILITY,
+        }
+    }
+
+    fn run(self, registrar: &dyn WakeRegistrar) -> Result<String, WakeRefusal> {
+        match self {
+            Self::Schedule(request) => {
+                let status = match &request {
+                    WakeRequest::Once { .. } => "Scheduled.",
+                    WakeRequest::Watch { .. } => "Watching, waiting.",
+                    WakeRequest::Repeat { .. } => "Repeating until cancelled.",
+                    WakeRequest::Digest { .. } => {
+                        "Daily digest registered. Request it again after expiry or cancellation to renew."
+                    }
+                };
+                let summary = registrar.schedule(request)?;
+                Ok(format!("{status}\n{}", render(&summary)))
+            }
+            Self::Subscriptions { action: None } => {
+                registrar.list_subscriptions().map(|summaries| {
+                    if summaries.is_empty() {
+                        "No PR subscriptions.".to_owned()
+                    } else {
+                        summaries
+                            .iter()
+                            .map(|summary| {
+                                format!(
+                                    "subscription {}: expires in {} seconds\n{}",
+                                    summary.id,
+                                    summary.due_in.as_secs(),
+                                    summary.note
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    }
+                })
+            }
+            Self::Subscriptions {
+                action: Some(Subscription::Cancel { id }),
+            } => registrar
+                .cancel_subscription(WakeId(id))
+                .map(|()| format!("Cancelled subscription {id}.")),
+            Self::List => Ok(match registrar.list().as_slice() {
+                [] => "No pending wakes.".to_owned(),
+                summaries => summaries
+                    .iter()
+                    .map(render)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            }),
+            Self::Cancel { id } => registrar
+                .cancel(WakeId(id))
+                .map(|()| format!("Cancelled wake {id}.")),
+        }
+    }
+}
+
+pub(crate) fn wake(
+    context: &mut BuiltinContext<'_>,
+    arguments: &[String],
+    _: Option<Value>,
+) -> Result<CommandResult, CommandFailure> {
+    let action = WakeCall::try_parse_from(arguments)
+        .map_err(|error| CommandFailure::usage(format!("wake: {error}See wake --help.")))?;
+    let capability = action.capability();
+    let registrar = context.invoker.wakes().ok_or_else(|| {
+        CommandFailure::usage(format!(
+            "wake: {capability} is unavailable here. Schedule from a chat with wakes enabled."
+        ))
+    })?;
+    context.authorize(capability).inspect_err(|_| {
+        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason = "not-authorized", capability }, "agent.wake.refused");
+    })?;
+    let text = match action.run(registrar) {
+        Ok(text) => text,
+        Err(ready @ WakeRefusal::AlreadyReady { .. }) => ready.to_string(),
+        Err(refusal) => {
+            tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason = refusal.telemetry_kind(), capability }, "agent.wake.refused");
+            return Err(CommandFailure::failed(format!(
+                "Not done: {refusal}\nSee wake --help."
+            )));
+        }
+    };
+    Ok(CommandResult::value(Value::String(text)))
+}
+
+fn render(summary: &WakeSummary) -> String {
+    let mut text = format!(
+        "wake {}: next in {} seconds\nnote: {}",
+        summary.id,
+        summary.due_in.as_secs(),
+        summary.note
+    );
+    match &summary.watch {
+        Some(WatchSummary::Bounded {
+            every,
+            ends_in,
+            last_output,
+        }) => text.push_str(&format!(
+            "\nchecks every {} seconds, gives up in {} seconds\nlast output:\n{last_output}",
+            every.as_secs(),
+            ends_in.as_secs(),
+        )),
+        Some(WatchSummary::Repeat { every, last_output }) => {
+            text.push_str(&format!(
+                "\nrepeats every {} seconds until cancelled",
+                every.as_secs()
+            ));
+            if let Some(output) = last_output {
+                text.push_str(&format!("\nlast output:\n{output}"));
+            }
+        }
+        None => {}
+    }
+    text
+}

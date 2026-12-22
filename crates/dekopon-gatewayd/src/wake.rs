@@ -401,6 +401,12 @@ impl CheckOutput {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Baseline {
+    Watch,
+    Recurring,
+}
+
 impl Probe {
     const DIGEST_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -426,6 +432,7 @@ impl Probe {
     }
 
     pub(crate) fn baseline(
+        baseline: Baseline,
         script: String,
         leg: &dyn CapabilityInvoker,
         shell: &Interpreter,
@@ -436,7 +443,10 @@ impl Probe {
             script
         };
         let prev = match Verdict::from(shell.run_probe(&script, None, leg)) {
-            Verdict::Fire { output } => CheckOutput::success(output),
+            Verdict::Fire { output } => match baseline {
+                Baseline::Watch => return Err(WakeRefusal::AlreadyReady { output }),
+                Baseline::Recurring => CheckOutput::success(output),
+            },
             Verdict::Wait { output } => CheckOutput::Waiting(output),
             Verdict::Failed { exit, output } => {
                 return Err(WakeRefusal::Broken {
@@ -554,7 +564,12 @@ impl SessionWakes {
             .ok_or(WakeRefusal::MappedChannelRequired)
     }
 
-    fn baseline(&self, anchor: &Anchor, script: String) -> Result<Probe, WakeRefusal> {
+    fn baseline(
+        &self,
+        anchor: &Anchor,
+        script: String,
+        baseline: Baseline,
+    ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
             .probe_leg(&self.broker, &self.runtime)
             .ok_or(WakeRefusal::Unavailable)?;
@@ -577,7 +592,7 @@ impl SessionWakes {
                 .with_calls(self.calls.clone()),
             ));
         }
-        Probe::baseline(script, &leg, &self.shell)
+        Probe::baseline(baseline, script, &leg, &self.shell)
     }
 
     #[expect(
@@ -640,7 +655,7 @@ impl WakeRegistrar for SessionWakes {
                 self.store.check_repeat(&anchor, every_seconds)?;
                 self.check(&note, Duration::ZERO)?;
                 let probe = script
-                    .map(|script| self.baseline(&anchor, script))
+                    .map(|script| self.baseline(&anchor, script, Baseline::Recurring))
                     .transpose()?;
                 self.store.register(
                     anchor,
@@ -681,7 +696,12 @@ impl WakeRegistrar for SessionWakes {
                 if every < minimum || every > until {
                     return Err(WakeRefusal::Interval { minimum });
                 }
-                let probe = self.baseline(&self.anchor, script)?;
+                let baseline = if digest {
+                    Baseline::Recurring
+                } else {
+                    Baseline::Watch
+                };
+                let probe = self.baseline(&self.anchor, script, baseline)?;
                 let probe = if digest { probe.into_digest() } else { probe };
                 self.store.register(
                     anchor,

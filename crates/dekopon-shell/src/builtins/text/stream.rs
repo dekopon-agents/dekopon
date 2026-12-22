@@ -399,6 +399,8 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Ask
+                | Builtin::Wake
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat
@@ -664,6 +666,8 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Ask
+                | Builtin::Wake
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat
@@ -715,6 +719,8 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Ask
+                | Builtin::Wake
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat

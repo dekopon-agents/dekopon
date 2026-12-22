@@ -363,20 +363,12 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
     let fixture = boot_subscriptions_with(
         &chat,
         vec![
-            meta("list", "wake", json!({"action":"listSubscriptions"})),
+            bash_tool_call("list", "wake subscriptions"),
             final_answer("Listed."),
-            meta("dm-list", "wake", json!({"action":"listSubscriptions"})),
-            meta(
-                "dm-cancel",
-                "wake",
-                json!({"action":"cancelSubscription","id":1}),
-            ),
+            bash_tool_call("dm-list", "wake subscriptions"),
+            bash_tool_call("dm-cancel", "wake subscriptions cancel 1"),
             final_answer("Use the channel."),
-            meta(
-                "cancel",
-                "wake",
-                json!({"action":"cancelSubscription","id":1}),
-            ),
+            bash_tool_call("cancel", "wake subscriptions cancel 1"),
             final_answer("Cancelled."),
         ],
         settings,
@@ -408,7 +400,7 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
     for id in ["dm-list", "dm-cancel"] {
         assert_eq!(
             fixture.tool_result(id),
-            "Not done: space wakes require an authorized participant in a mapped channel."
+            "Not done: space wakes require an authorized participant in a mapped channel\nSee wake --help.\n[exit code: 1]"
         );
     }
     let cancelled = server
@@ -420,7 +412,10 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
         cancelled.thread().next_from("udekopon", WAIT).await.text,
         "Cancelled."
     );
-    assert_eq!(fixture.tool_result("cancel"), "Cancelled subscription 1.");
+    assert_eq!(
+        fixture.tool_result("cancel"),
+        "Cancelled subscription 1.\n[exit code: 0]"
+    );
     let directory = fixture.shutdown().await;
     assert!(stored(directory.path()).is_empty());
 }
