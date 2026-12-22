@@ -553,6 +553,13 @@ impl ScriptOutcome {
 }
 
 #[derive(Debug)]
+pub struct ChildOutcome {
+    pub exit_code: ExitCode,
+    pub output: Vec<u8>,
+    pub dropped_bytes: u64,
+}
+
+#[derive(Debug)]
 pub struct ChildStdin(pipe::PipeReader<StageObservation>);
 
 impl ChildStdin {
@@ -636,14 +643,13 @@ impl Interpreter {
         stdin: Option<ChildStdin>,
         invoker: &dyn CapabilityInvoker,
         tree: &TreeContext,
-    ) -> ScriptOutcome {
+    ) -> ChildOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        interp::run_with_tree(
+        interp::run_child(
             script,
-            None,
             stdin,
             invoker,
-            limits::Budget::start_tree(self.limits, tree.clone()).internal(),
+            limits::Budget::start_tree(self.limits, tree.clone()),
         )
     }
 
@@ -1524,7 +1530,7 @@ mod tests {
         script: &str,
         invoker: &ChildInputInvoker,
         input: &[u8],
-    ) -> super::ScriptOutcome {
+    ) -> super::ChildOutcome {
         use std::io::Write as _;
         let (read, mut write) = std::os::unix::net::UnixStream::pair().expect("script stdin");
         let stdin = super::ChildStdin::adopt(read).expect("child adopts stdin");
@@ -1550,7 +1556,7 @@ mod tests {
             &invoker,
             b"script input",
         );
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{}", output.output);
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
         assert_eq!(*invoker.seen.lock(), [false, false]);
     }
 
@@ -1561,7 +1567,7 @@ mod tests {
             read: true,
         };
         let output = child_with_input("httpprobe; read x; echo done", &invoker, b"first\nsecond\n");
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{}", output.output);
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
         assert_eq!(*invoker.seen.lock(), [true]);
     }
 
@@ -1580,9 +1586,43 @@ mod tests {
             &invoker,
             &TreeContext::new(limits, CallBudget::new(16), crate::test_threads()),
         );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
         assert!(start.elapsed() < std::time::Duration::from_millis(1500));
         assert_eq!(*invoker.seen.lock(), [true]);
+    }
+
+    #[test]
+    fn child_diagnostics_keep_blank_lines_and_cut_at_the_exact_byte() {
+        let limits = Limits::default();
+        let interpreter = Interpreter::new(limits, crate::test_threads());
+        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
+        let run = |script, bytes| {
+            let input = dekopon_process::pipe::PipeReader::from_bytes(
+                bytes,
+                None,
+                crate::interp::telemetry::stage_read,
+            );
+            interpreter.run_child(
+                script,
+                Some(super::ChildStdin(input)),
+                &crate::builtins::test_support::NoCapabilities,
+                &tree,
+            )
+        };
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let whole = run("cat >&2", vec![b'\n'; LIMIT]);
+        assert_eq!(whole.exit_code, ExitCode::SUCCESS);
+        assert_eq!(whole.dropped_bytes, 0);
+        assert_eq!(whole.output.len(), LIMIT);
+        assert!(whole.output.iter().all(|&byte| byte == b'\n'));
+
+        let mut bytes = vec![b'\n'; LIMIT - 1];
+        bytes.extend_from_slice("é".as_bytes());
+        let cut = run("cat >&2 | cat; printf end", bytes);
+        assert_eq!(cut.exit_code, ExitCode::SUCCESS);
+        assert_eq!(cut.dropped_bytes, 4);
+        assert_eq!(cut.output.len(), LIMIT);
+        assert_eq!(cut.output.last(), Some(&0xc3));
     }
 
     #[test]
@@ -1606,7 +1646,7 @@ mod tests {
             Some(32_768)
         );
         assert_eq!(child.output.len(), 32_768);
-        assert!(child.whole.is_none());
+        assert_eq!(child.dropped_bytes, 0);
     }
 
     fn spooling_run(script: &str) -> crate::ScriptOutcome {

@@ -5,7 +5,7 @@ fn run(script: &str, limits: Limits) -> ScriptOutcome {
     Interpreter::new(limits, crate::test_threads()).run(script, &NoCapabilities)
 }
 
-fn run_input(script: &str, input: Vec<u8>, limits: Limits) -> ScriptOutcome {
+fn run_input(script: &str, input: Vec<u8>, limits: Limits) -> crate::ChildOutcome {
     let reader = dekopon_process::pipe::PipeReader::from_bytes(
         input,
         None,
@@ -18,7 +18,7 @@ fn run_reader(
     script: &str,
     reader: dekopon_process::pipe::PipeReader<crate::interp::telemetry::StageObservation>,
     limits: Limits,
-) -> ScriptOutcome {
+) -> crate::ChildOutcome {
     let tree = dekopon_process::TreeContext::new(
         limits,
         dekopon_process::CallBudget::new(1),
@@ -74,7 +74,7 @@ fn dynamic_formats_fail_at_the_current_record_with_their_refusal_variant() {
             panic!("usage error")
         };
         assert_eq!(outcome.exit_code, status);
-        assert_eq!(outcome.output, format!("ok\n{message}"));
+        assert_eq!(outcome.output, format!("ok\n{message}\n").as_bytes());
     }
     let outcome = run_input(
         "awk -v fmt=% '{printf fmt}'",
@@ -94,7 +94,7 @@ fn dynamic_formats_fail_at_the_current_record_with_their_refusal_variant() {
         panic!("usage error")
     };
     assert_eq!(outcome.exit_code, status);
-    assert_eq!(outcome.output, message);
+    assert_eq!(outcome.output, format!("{message}\n").as_bytes());
 }
 
 #[test]
@@ -114,7 +114,10 @@ fn regex_literal_charges_refuse_before_the_inherited_reader_opens() {
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
     assert_eq!(READ.load(Ordering::Relaxed), 0);
     assert_eq!(
-        outcome.output,
+        std::str::from_utf8(&outcome.output)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap(),
         crate::interp::fatal_message(&crate::builtins::FatalError::Limit(
             dekopon_process::LimitExceeded::ValueBytes {
                 maximum: Limits::default().max_value_bytes
@@ -156,7 +159,10 @@ fn repeated_regex_searches_reread_the_interpreters_deadline() {
     );
     assert_eq!(outcome.exit_code.get(), 124);
     assert_eq!(
-        outcome.output,
+        std::str::from_utf8(&outcome.output)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap(),
         crate::interp::fatal_message(&crate::builtins::FatalError::Limit(
             dekopon_process::LimitExceeded::Deadline { timeout_ms: 100 }
         ))
@@ -727,7 +733,7 @@ fn flat_chains_and_many_records_keep_their_iteration_bounds() {
         Limits::default(),
     );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-    assert_eq!(outcome.output, "50000");
+    assert_eq!(outcome.output, b"50000\n");
 }
 
 #[test]
@@ -808,7 +814,7 @@ fn invalid_utf8_input_fails_after_preserving_earlier_output() {
     let crate::builtins::CommandFailure::Status { message, .. } = expected else {
         panic!("usage error")
     };
-    assert_eq!(outcome.output, format!("x\n{message}"));
+    assert_eq!(outcome.output, format!("x\n{message}\n").as_bytes());
 }
 
 #[test]

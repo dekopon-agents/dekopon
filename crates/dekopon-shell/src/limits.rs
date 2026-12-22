@@ -15,6 +15,7 @@ use dekopon_process::{JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
 enum Audience {
     Model,
     Internal,
+    Child,
 }
 
 #[derive(Debug)]
@@ -52,10 +53,34 @@ impl Budget {
         self
     }
 
+    pub(crate) fn child(mut self) -> Self {
+        self.audience = Audience::Child;
+        self
+    }
+
+    pub(crate) fn capture_limit(&self) -> Option<usize> {
+        match self.audience {
+            Audience::Child => Some(ChildOutput::LIMIT),
+            Audience::Model => self.tree.tool_output.as_ref().map(|_| spool_ceiling()),
+            Audience::Internal => None,
+        }
+    }
+
+    pub(crate) fn output(&self) -> OutputBuffer {
+        let mut output = OutputBuffer::new(&self.limits);
+        match self.audience {
+            Audience::Child => output.child = Some(ChildOutput::default()),
+            Audience::Model | Audience::Internal => {
+                output = output.spooling(self.strategy().cloned())
+            }
+        }
+        output
+    }
+
     pub(crate) fn strategy(&self) -> Option<&Arc<Strategy>> {
         match self.audience {
             Audience::Model => self.tree.tool_output.as_ref(),
-            Audience::Internal => None,
+            Audience::Child | Audience::Internal => None,
         }
     }
 
@@ -143,6 +168,28 @@ pub struct OutputBuffer {
     pending: String,
     pending_truncated: bool,
     whole: Option<Box<Capture>>,
+    child: Option<ChildOutput>,
+}
+
+#[derive(Debug, Default)]
+struct ChildOutput {
+    prefix: Vec<u8>,
+    dropped: u64,
+}
+
+impl ChildOutput {
+    const LIMIT: usize = 8 * 1024 * 1024;
+
+    fn push(&mut self, bytes: &[u8]) {
+        let room = if self.dropped == 0 {
+            Self::LIMIT - self.prefix.len()
+        } else {
+            0
+        };
+        let (keep, drop) = bytes.split_at(room.min(bytes.len()));
+        self.prefix.extend_from_slice(keep);
+        self.dropped = self.dropped.saturating_add(drop.len() as u64);
+    }
 }
 
 // Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
@@ -455,6 +502,7 @@ impl OutputBuffer {
             pending: String::new(),
             pending_truncated: false,
             whole: None,
+            child: None,
         }
     }
 
@@ -464,13 +512,30 @@ impl OutputBuffer {
         self
     }
 
-    pub(crate) fn capture(&mut self, bytes: &[u8]) {
-        if let Some(whole) = &mut self.whole {
-            whole.push(bytes);
+    pub(crate) fn into_child(self, exit_code: dekopon_process::ExitCode) -> crate::ChildOutcome {
+        let child = self.child.unwrap_or_default();
+        crate::ChildOutcome {
+            exit_code,
+            output: child.prefix,
+            dropped_bytes: child.dropped,
         }
     }
 
+    pub(crate) fn capture(&mut self, bytes: &[u8]) -> bool {
+        if let Some(child) = &mut self.child {
+            child.push(bytes);
+        } else if let Some(whole) = &mut self.whole {
+            whole.push(bytes);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn omitted(&mut self, omitted: Counts) {
+        if let Some(child) = &mut self.child {
+            child.dropped = child.dropped.saturating_add(omitted.bytes);
+        }
         if omitted.bytes != 0
             && let Some(whole) = &mut self.whole
         {
@@ -563,14 +628,12 @@ impl OutputBuffer {
     }
 
     pub fn push_fragment(&mut self, fragment: &str) {
-        self.capture(fragment.as_bytes());
-        self.show_fragment(fragment);
+        if !self.capture(fragment.as_bytes()) {
+            self.show_fragment(fragment);
+        }
     }
 
     pub(crate) fn show_fragment(&mut self, fragment: &str) {
-        if self.whole.is_some() {
-            return;
-        }
         for (index, part) in fragment.split('\n').enumerate() {
             if index != 0 {
                 self.flush_pending();
@@ -591,8 +654,7 @@ impl OutputBuffer {
 
     pub fn push_block(&mut self, block: &str) {
         self.push_fragment(block);
-        self.capture(b"\n");
-        if self.whole.is_none() {
+        if !self.capture(b"\n") {
             self.flush_pending();
         }
     }

@@ -391,10 +391,11 @@ fn continued_reads_obey_the_shared_value_budget() {
             &tree,
         );
         assert_eq!(outcome.exit_code, expected, "{outcome:?}");
+        let output = std::str::from_utf8(&outcome.output).unwrap();
         if expected == ExitCode::SYNTAX {
-            assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+            assert!(output.contains("bytes of values"), "{outcome:?}");
         } else {
-            assert_eq!(outcome.output, "12345678".repeat(lines));
+            assert_eq!(output, format!("{}\n", "12345678".repeat(lines)));
         }
     }
 }

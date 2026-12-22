@@ -792,6 +792,29 @@ async fn a_group_dm_spool_replays_to_another_speaker_and_is_swept_only_after_for
 const LINES: &str = r#"awk 'BEGIN { for(i=0;i<400;i++) printf "%034d\n",i; for(i=400;i<3000;i++) printf "%033d\n",i }'"#;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pi_shows_the_last_lines_and_saves_all_five_thousand() {
+    let (text, copies) = with_output(
+        Workspace::Writes,
+        "awk 'BEGIN { for(i=1;i<=5000;i++) print i }'",
+        Arc::new(dekopon_core::tool_output::builtins().remove("pi").unwrap()),
+    )
+    .await;
+    let [copy] = copies.as_slice() else {
+        panic!("expected one saved output");
+    };
+    let lines = (1..=5000).map(|i| format!("{i}\n")).collect::<String>();
+    assert!(copy.bytes == lines.as_bytes());
+    let mut shown = text.lines();
+    assert!(shown.by_ref().take(2000).eq(lines.lines().skip(3000)));
+    let footer = format!(
+        "[Showing lines 3001-5000 of 5000. Full output: spool/{}]",
+        copy.name
+    );
+    assert_eq!(shown.next(), Some(footer.as_str()));
+    assert!(text.ends_with("[exit code: 0]"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_first_large_result_can_be_listed_and_read_in_full_at_its_receipt_path() {
     let dir = temporary();
     let files = Arc::new(Mutex::new(Files::default()));

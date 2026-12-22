@@ -428,7 +428,7 @@ impl StageOut {
                 return Ok(true);
             }
             Destination::Diagnostics if !self.deferred => {
-                if self.mode == OutputMode::Copy && evaluator.budget.strategy().is_none() {
+                if self.mode == OutputMode::Copy && evaluator.budget.capture_limit().is_none() {
                     let room = evaluator
                         .limits
                         .max_output_bytes
