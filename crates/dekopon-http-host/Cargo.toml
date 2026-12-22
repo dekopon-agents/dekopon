@@ -40,6 +40,7 @@ tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+dekopon-core = { workspace = true, features = ["tls"] }
 dekopon-test-support = { path = "../dekopon-test-support" }
 dekopon-capability.workspace = true
 h2.workspace = true

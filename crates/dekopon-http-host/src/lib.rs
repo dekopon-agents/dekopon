@@ -4420,16 +4420,19 @@ mod tests {
             let authority = format!("localhost:{}", address.port());
             let certified =
                 rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![certified.cert.der().clone()],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(
-                        certified.signing_key.serialize_der(),
+            let mut config =
+                rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+                    .with_safe_default_protocol_versions()
+                    .expect("ring supports the default TLS versions")
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![certified.cert.der().clone()],
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(
+                            certified.signing_key.serialize_der(),
+                        )
+                        .into(),
                     )
-                    .into(),
-                )
-                .unwrap();
+                    .unwrap();
             config.alpn_protocols = vec![b"h2".to_vec()];
             let ceilings = HttpHostCeilings {
                 extra_ca_bundles: std::sync::Arc::new(vec![certified.cert.pem().into_bytes()]),

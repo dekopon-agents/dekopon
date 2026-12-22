@@ -17,11 +17,13 @@ include = ["src/**", "README.md", "Cargo.toml"]
 native = ["dep:base64"]
 spawn-lock = ["dep:parking_lot"]
 cli = ["dep:clap"]
+tls = ["dep:rustls"]
 tokio-task = ["dep:tokio"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -724,7 +724,9 @@ async fn pinned_https_uses_exact_grant_and_verifies_tls_authority() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let certified = rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()])
         .expect("TLS fixture");
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
         .with_no_client_auth()
         .with_single_cert(
             vec![certified.cert.der().clone()],
@@ -822,7 +824,9 @@ async fn pinned_https_uses_exact_grant_and_verifies_tls_authority() {
 async fn a_loopback_pin_does_not_disable_tls_hostname_verification() {
     let certified = rcgen::generate_simple_self_signed(vec!["wrong.example.test".to_owned()])
         .expect("TLS fixture");
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
         .with_no_client_auth()
         .with_single_cert(
             vec![certified.cert.der().clone()],
