@@ -33,11 +33,15 @@ pub(crate) fn ask(
     let input = Question::try_parse_from(arguments)
         .map_err(|error| CommandFailure::usage(format!("ask: {error}See ask --help.")))?
         .validate()?;
-    let questions = context.invoker.questions().ok_or_else(|| {
-        CommandFailure::usage(
-            "ask: this turn cannot show buttons. Ask in the text of your reply instead.",
-        )
-    })?;
+    let questions = context
+        .invoker
+        .questions()
+        .filter(|_| context.budget.tree().job_assets.is_none())
+        .ok_or_else(|| {
+            CommandFailure::usage(
+                "ask: this turn cannot show buttons. Ask in the text of your reply instead.",
+            )
+        })?;
     context.authorize("gateway-actions.ask")?;
     let mut slot = questions.0.lock();
     if slot.is_some() {

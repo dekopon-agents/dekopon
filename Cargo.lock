@@ -1754,6 +1754,7 @@ version = "0.127.0"
 dependencies = [
  "dekopon-core",
  "dekopon-sync",
+ "parking_lot 0.13.0",
  "tokio",
 ]
 

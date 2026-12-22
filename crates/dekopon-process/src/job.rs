@@ -1,8 +1,6 @@
 use crate::ExitCode;
 use std::{fmt, sync::Arc, time::Duration};
 
-pub const JOBS_OFF: &str = "jobs are off in this chat";
-
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct JobId(u64);
 

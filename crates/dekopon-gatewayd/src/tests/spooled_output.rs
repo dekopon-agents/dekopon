@@ -1087,6 +1087,24 @@ async fn wait_fits_the_job_in_the_remaining_output_with_one_receipt_and_one_file
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_job_spools_once_on_the_turns_connection() {
+    let directory = temporary();
+    let (broker, mut received) = spool_broker(directory.path(), Workspace::Writes).await;
+    let models = ModelScript::new([script_call(&format!("{BIG_JOB} wait")), answer("done")]);
+    let runner = super::jobs_e2e::runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+    runner.jobs.seal();
+    let output =
+        super::jobs_e2e::tool_output_of(&runner, &models, route(model_config()), message("run it"))
+            .await;
+    let spool = received.try_recv().expect("the job's output");
+    assert_eq!(spool.trigger, dekopon_broker_protocol::Trigger::Message);
+    assert_eq!(spool.bytes.len(), 307_200);
+    assert_eq!(output.matches("[incomplete:").count(), 1);
+    assert!(output.contains(&format!("spool/{}", spool.name)));
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn job_output_is_readable_only_in_its_conversation() {
     use super::slack_room_journal::room_message;
     let root = "1700000000.000001";

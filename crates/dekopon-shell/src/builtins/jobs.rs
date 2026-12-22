@@ -2,7 +2,7 @@ use crate::{JobRead, JobWait, job::Collection};
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
-use dekopon_process::{ExitCode, JOBS_OFF, JobId, JobState};
+use dekopon_process::{ExitCode, JobId, JobState};
 
 fn id(word: &str) -> Result<JobId, CommandFailure> {
     let digits = word.strip_prefix('%').unwrap_or(word);
@@ -15,11 +15,35 @@ fn id(word: &str) -> Result<JobId, CommandFailure> {
     Ok(JobId::new(number))
 }
 
-fn control<'a>(context: &BuiltinContext<'a>) -> Result<&'a dyn crate::JobControl, CommandFailure> {
+fn control<'a>(context: &'a BuiltinContext<'_>) -> &'a dyn crate::JobControl {
     context
         .invoker
         .job_control()
-        .ok_or_else(|| CommandFailure::failed(JOBS_OFF))
+        .unwrap_or(context.jobs.local.as_ref())
+}
+
+#[derive(Debug)]
+pub(crate) enum Display {
+    Result(JobRead),
+    Room(String),
+}
+
+fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) -> String {
+    let room = control.room(tree);
+    let calls = tree.calls();
+    let left = calls.maximum().saturating_sub(calls.used());
+    let seconds = room.runtime.as_secs();
+    let time = if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else if seconds > 0 {
+        format!("{seconds} s")
+    } else {
+        format!("{} ms", room.runtime.as_millis())
+    };
+    format!(
+        "{} of {} slots free. A job started now can run {time}. This turn has {left} capability calls left.",
+        room.free, room.maximum
+    )
 }
 
 fn authorize(
@@ -36,7 +60,7 @@ fn authorize(
         )
     {
         return Err(CommandFailure::failed(
-            "That background job action is not authorized.",
+            "That background job action is not authorized. Run `cap --list` to see your grants.",
         ));
     }
     Ok(())
@@ -53,7 +77,7 @@ pub(crate) fn jobs(
         [one] if one == "-p" => true,
         [option, word] if option == "--result" => {
             let id = id(word)?;
-            let control = control(context)?;
+            let control = control(context);
             authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
             let result = control
                 .result(id)
@@ -90,12 +114,12 @@ pub(crate) fn jobs(
                 value["asset_errors"] = serde_json::json!(job.asset_errors);
             }
             let mut command = CommandResult::value(value);
-            command.job = Some(result);
+            command.job = Some(Display::Result(result));
             return Ok(command);
         }
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };
-    let control = control(context)?;
+    let control = control(context);
     authorize(control, context, crate::job::LIST_JOBS_CAPABILITY)?;
     let lines = control
         .list()
@@ -133,7 +157,11 @@ pub(crate) fn jobs(
             }
         })
         .collect();
-    Ok(CommandResult::lines(lines))
+    let mut result = CommandResult::lines(lines);
+    if !ids_only {
+        result.job = Some(Display::Room(room(control, context.budget.tree())));
+    }
+    Ok(result)
 }
 
 pub(crate) fn wait(
@@ -141,7 +169,7 @@ pub(crate) fn wait(
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
-    let control = control(context)?;
+    let control = control(context);
     let ids = arguments
         .iter()
         .map(|word| id(word))
@@ -166,7 +194,9 @@ pub(crate) fn wait(
             }
             Ok(JobWait::Interrupted) => interrupted = true,
             Err(error) => {
-                if error == crate::JobRefusal::NotYours && context.jobs.targets.contains_key(&id) {
+                if error == crate::JobRefusal::NotYours(id)
+                    && context.jobs.targets.contains_key(&id)
+                {
                     context.jobs.ready.push((id, Collection::Evicted));
                 }
                 refusal = Some(error);
@@ -187,7 +217,7 @@ pub(crate) fn kill(
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
-    let control = control(context)?;
+    let control = control(context);
     let mut words = arguments.iter();
     let first = words
         .next()

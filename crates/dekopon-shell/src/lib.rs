@@ -84,7 +84,8 @@ mod builtins;
 mod interp;
 mod job;
 pub use job::{
-    JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobSeed, JobWait, START_JOB_CAPABILITY,
+    FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
+    JobSeed, JobWait, START_JOB_CAPABILITY,
 };
 mod jq_worker;
 mod lexer;
@@ -394,6 +395,10 @@ pub trait CapabilityInvoker: Send + Sync {
 
     fn script_finished(&self) {}
 
+    fn spool_output(&self, _whole: &WholeOutput, _name: String) -> Kept {
+        Kept::Nowhere
+    }
+
     fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
         None
     }
@@ -483,6 +488,10 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
         self.as_ref().script_finished();
     }
 
+    fn spool_output(&self, whole: &WholeOutput, name: String) -> Kept {
+        self.as_ref().spool_output(whole, name)
+    }
+
     fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
         self.as_ref().wakes()
     }
@@ -521,6 +530,7 @@ impl From<&CapabilityCallResult> for ExitCode {
 
 #[derive(Debug)]
 pub struct SeedOutcome {
+    pub assets: Vec<u64>,
     pub exit_code: ExitCode,
     pub output: limits::OutputBuffer,
 }
