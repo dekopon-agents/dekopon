@@ -1444,7 +1444,7 @@ mod openrouter_startup_tests {
             classes: Vec::new(),
             modalities: Vec::new(),
             generation: None,
-            reasoning: None,
+            effort: None,
             routing: None,
             cache: None,
         };

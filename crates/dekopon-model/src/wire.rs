@@ -161,7 +161,9 @@ pub enum PeekError {
     NotObject,
     #[error("request names no model")]
     NoModel,
-    #[error("request repeats the top-level key `{0}`")]
+    #[error("request field `{0}` is not an object")]
+    NotSettingsObject(Field),
+    #[error("request repeats the key `{0}`")]
     Duplicate(Field),
 }
 
@@ -176,6 +178,8 @@ pub enum Field {
     Temperature,
     TopP,
     Reasoning,
+    OutputConfig,
+    Effort,
     Provider,
 }
 
@@ -192,6 +196,8 @@ impl Field {
             Self::Temperature => "temperature",
             Self::TopP => "top_p",
             Self::Reasoning => "reasoning",
+            Self::OutputConfig => "output_config",
+            Self::Effort => "effort",
             Self::Provider => "provider",
         }
     }
@@ -215,6 +221,8 @@ enum TopKey {
     Temperature,
     TopP,
     Reasoning,
+    OutputConfig,
+    Effort,
     Provider,
     #[serde(other)]
     Other,
@@ -224,11 +232,16 @@ enum TopKey {
 enum Keys {
     Routing,
     Settings,
+    Messages,
+    Nested,
 }
 
 impl TopKey {
     const fn field(self, keys: Keys) -> Option<Field> {
         match (self, keys) {
+            (Self::Effort, Keys::Nested) => Some(Field::Effort),
+            (_, Keys::Nested) => None,
+            (Self::OutputConfig, Keys::Messages) => Some(Field::OutputConfig),
             (Self::Model, _) => Some(Field::Model),
             (Self::Stream, _) => Some(Field::Stream),
             (Self::Store, _) => Some(Field::Store),
@@ -241,9 +254,9 @@ impl TopKey {
             (Self::Provider, Keys::Settings) => Some(Field::Provider),
             (
                 Self::MaxTokens | Self::Temperature | Self::TopP | Self::Reasoning | Self::Provider,
-                Keys::Routing,
+                Keys::Routing | Keys::Messages,
             )
-            | (Self::Other, _) => None,
+            | (Self::OutputConfig | Self::Effort | Self::Other, _) => None,
         }
     }
 }
@@ -265,6 +278,10 @@ impl RequestPeek {
     // repeated settings key is the guest's own business and is forwarded untouched.
     pub fn with_settings(body: &[u8]) -> Result<Self, PeekError> {
         Self::peek(body, Keys::Settings)
+    }
+
+    pub fn messages(body: &[u8]) -> Result<Self, PeekError> {
+        Self::peek(body, Keys::Messages)
     }
 
     fn peek(body: &[u8], keys: Keys) -> Result<Self, PeekError> {
@@ -295,10 +312,36 @@ impl RequestPeek {
         self.fields.iter().any(|(field, _)| *field == wanted)
     }
 
-    #[must_use]
-    pub fn rewrite(&self, body: &[u8], replacements: &[(Field, &str)]) -> Vec<u8> {
+    pub fn rewrite(
+        &self,
+        body: &[u8],
+        replacements: &[(Field, &str)],
+        effort: Option<(Field, dekopon_core::Effort)>,
+    ) -> Result<Vec<u8>, PeekError> {
         let mut edits = Vec::new();
         let mut inserted = String::new();
+        let edit;
+        if let Some((field, level)) = effort {
+            let value = format!(r#""{}""#, level.label());
+            if let Some((_, range)) = self.fields.iter().find(|(key, _)| *key == field) {
+                let raw = body.get(range.clone()).ok_or(PeekError::NotJson)?;
+                if raw.first() != Some(&b'{') {
+                    return Err(PeekError::NotSettingsObject(field));
+                }
+                let nested = top_level_fields(raw, Keys::Nested)?;
+                let target = if let Some((_, inner)) = nested.first() {
+                    edit = value;
+                    range.start + inner.start..range.start + inner.end
+                } else {
+                    let empty = raw.get(skip_space(raw, 1)) == Some(&b'}');
+                    edit = format!(r#""effort":{value}{}"#, if empty { "" } else { "," });
+                    range.start + 1..range.start + 1
+                };
+                edits.push((target, edit.as_str()));
+            } else {
+                inserted = format!(r#""{field}":{{"effort":{value}}},"#);
+            }
+        }
         for (wanted, raw) in replacements {
             match self.fields.iter().find(|(field, _)| field == wanted) {
                 Some((_, range)) => edits.push((range.clone(), *raw)),
@@ -326,7 +369,7 @@ impl RequestPeek {
             cursor = range.end;
         }
         out.extend_from_slice(body.get(cursor..).unwrap_or_default());
-        out
+        Ok(out)
     }
 }
 
@@ -582,10 +625,13 @@ mod tests {
         assert_eq!(peek.model, "astra");
         assert_eq!(peek.stream, Some(true));
         assert_eq!(peek.images, 1);
-        let rewritten = peek.rewrite(
-            body,
-            &[(Field::Model, "\"gpt-5\""), (Field::Store, "false")],
-        );
+        let rewritten = peek
+            .rewrite(
+                body,
+                &[(Field::Model, "\"gpt-5\""), (Field::Store, "false")],
+                None,
+            )
+            .unwrap();
         let expected = br#"{"store":false, "model" : "gpt-5",
   "messages":[{"role":"user","content":[{"type":"image","source":{}},{"type":"text","text":"a \"model\": b"}]}],
   "stream":true }"#;
@@ -593,8 +639,44 @@ mod tests {
             String::from_utf8(rewritten).unwrap(),
             String::from_utf8(expected.to_vec()).unwrap()
         );
-        assert_eq!(peek.rewrite(body, &[(Field::Stream, "true")]), body);
+        assert_eq!(
+            peek.rewrite(body, &[(Field::Stream, "true")], None)
+                .unwrap(),
+            body
+        );
         assert!(peek.has(Field::Stream) && !peek.has(Field::Store));
+    }
+
+    #[test]
+    fn an_effort_edit_preserves_every_other_byte_of_the_object() {
+        let rewrite = |body: &[u8]| {
+            RequestPeek::with_settings(body)?.rewrite(
+                body,
+                &[],
+                Some((Field::Reasoning, dekopon_core::Effort::None)),
+            )
+        };
+        for (raw, expected) in [
+            (r#"{ }"#, r#"{"effort":"none" }"#),
+            (
+                r#"{ "summary" : "auto" }"#,
+                r#"{"effort":"none", "summary" : "auto" }"#,
+            ),
+            (
+                r#"{"e\u0066fort":null,"x":1.00}"#,
+                r#"{"e\u0066fort":"none","x":1.00}"#,
+            ),
+        ] {
+            let body = |object| format!(r#"{{"model":"m","reasoning":{object}}}"#);
+            assert_eq!(
+                rewrite(body(raw).as_bytes()).unwrap(),
+                body(expected).as_bytes()
+            );
+        }
+        assert_eq!(
+            rewrite(br#"{"model":"m","reasoning":{"effort":"low","effort":"max"}}"#),
+            Err(PeekError::Duplicate(Field::Effort))
+        );
     }
 
     #[test]

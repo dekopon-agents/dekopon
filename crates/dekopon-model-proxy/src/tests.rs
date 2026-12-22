@@ -141,6 +141,7 @@ fn models(
 ) -> Vec<ProxyModel> {
     let mut models = vec![
         ProxyModel {
+            effort: None,
             name: "claude-opus".to_owned(),
             wire_model: "claude-opus-4-1".to_owned(),
             backend: "anthropic",
@@ -151,6 +152,7 @@ fn models(
             },
         },
         ProxyModel {
+            effort: None,
             name: "glm-flash".to_owned(),
             wire_model: "z-ai/glm-4.5-air".to_owned(),
             backend: "openrouter",
@@ -162,6 +164,7 @@ fn models(
             },
         },
         ProxyModel {
+            effort: None,
             name: "glm-ungranted".to_owned(),
             wire_model: "z-ai/glm-4.6".to_owned(),
             backend: "openrouter",
@@ -175,6 +178,7 @@ fn models(
     ];
     if let Some(credential) = codex {
         models.push(ProxyModel {
+            effort: None,
             name: "astra".to_owned(),
             wire_model: "gpt-5-codex".to_owned(),
             backend: "codex",
@@ -420,6 +424,7 @@ async fn a_proxied_call_records_subject_session_model_and_outcome() {
         ("vm.session", SESSION),
         ("agent", "gylmar"),
         ("model.name", "glm-flash"),
+        ("http.status", "200"),
         ("usage.input_tokens", "5"),
         ("usage.output_tokens", "2"),
         ("outcome", "succeeded"),
@@ -744,6 +749,7 @@ async fn a_refusal_is_each_dialects_throttling_error_with_retry_after() {
                 agent: "gylmar".parse().unwrap(),
                 model: "glm-flash".to_owned(),
                 backend: "openrouter",
+                effort: None,
                 via: dekopon_model_token_governor::Via::Agent,
             },
             dekopon_model_token_governor::Estimate {
@@ -1269,6 +1275,98 @@ async fn a_guest_named_model_is_overwritten_never_forwarded() {
 }
 
 #[tokio::test]
+async fn inherited_effort_follows_the_api_and_listed_effort_stays_the_callers() {
+    use serde_json::json;
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = directory.path().join("auth.json");
+    std::fs::write(&path, r#"{"version":1,"access":"synthetic","refresh":"synthetic","expiresAt":18446744073709551615,"accountId":"synthetic"}"#).unwrap();
+    let credential = Arc::new(dekopon_model_auth::chatgpt::CredentialFile::open(&path).unwrap());
+    for (model, route, key, sibling) in [
+        (
+            "glm-flash",
+            "/v1/chat/completions",
+            "reasoning",
+            json!({"summary":"auto"}),
+        ),
+        (
+            "astra",
+            "/v1/responses",
+            "reasoning",
+            json!({"summary":"auto"}),
+        ),
+        (
+            "glm-flash",
+            "/v1/messages",
+            "output_config",
+            json!({"format":{"type":"json_schema"}}),
+        ),
+        (
+            "claude-opus",
+            "/v1/messages",
+            "output_config",
+            json!({"format":{"type":"json_schema"}}),
+        ),
+    ] {
+        for grant in [
+            Granted::Inherited(model.into()),
+            Granted::Listed(BTreeSet::from([model.into()])),
+        ] {
+            let (meter, spans, _guard) = capture();
+            let inherited = matches!(grant, Granted::Inherited(_));
+            let refusal = r#"{"error":{"message":"unsupported level"}}"#;
+            let upstream = FakeUpstream::start(vec![json("400 Bad Request", refusal)]).await;
+            let mut models = models(&upstream.url, Some(Arc::clone(&credential)));
+            for model in &mut models {
+                model.effort = Some(dekopon_core::Effort::High);
+            }
+            let running = serve(models, grant, 100_000, Duration::from_secs(20)).await;
+            let mut request = json!({"model":model, "stream":true, key:sibling});
+            request[key]["effort"] = json!("low");
+            let response = running
+                .post(route, request.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert_eq!(response.text().await.unwrap(), refusal);
+            assert_eq!(upstream.requests.lock().len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&upstream.body()).unwrap();
+            if inherited {
+                request[key]["effort"] = json!("high");
+            }
+            assert_eq!(body[key], request[key]);
+            let span = spans.only();
+            assert_eq!(span["model.name"], model);
+            assert_eq!(span["http.status"], "400");
+            for fields in [&span, &meter.0.lock()[0]] {
+                assert_eq!(
+                    fields.get("model.effort").map(String::as_str),
+                    inherited.then_some("high")
+                );
+            }
+            if inherited {
+                for invalid in [json!(null), json!("high"), json!([])] {
+                    request[key] = invalid;
+                    let response = running
+                        .post(route, request.to_string())
+                        .send()
+                        .await
+                        .unwrap();
+                    let code = if route == "/v1/messages" {
+                        "invalid_request_error"
+                    } else {
+                        "invalid_request"
+                    };
+                    let message = sandbox_refusal(response, route, 400, code).await;
+                    assert!(message.contains(key));
+                }
+                assert_eq!(upstream.requests.lock().len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn openrouter_messages_preserve_guest_bytes_except_model_and_charge_anthropic_usage() {
     for granted in [
         Granted::Inherited("glm-flash".to_owned()),
@@ -1279,11 +1377,11 @@ async fn openrouter_messages_preserve_guest_bytes_except_model_and_charge_anthro
         let mut models = models(&format!("{}/api/", upstream.url), None);
         for model in &mut models {
             if let Upstream::OpenRouter { settings, .. } = &mut model.upstream {
+                model.effort = Some(dekopon_core::Effort::High);
                 *settings = [
                     (Field::MaxTokens, "512"),
                     (Field::Temperature, "0.3"),
                     (Field::TopP, "0.5"),
-                    (Field::Reasoning, r#"{"effort":"high"}"#),
                     (Field::Provider, r#"{"only":["Anthropic"]}"#),
                 ]
                 .into_iter()
@@ -1291,6 +1389,7 @@ async fn openrouter_messages_preserve_guest_bytes_except_model_and_charge_anthro
                 .collect();
             }
         }
+        let inherited = matches!(granted, Granted::Inherited(_));
         let running = serve(models, granted, 100_000, Duration::from_secs(20)).await;
         let body = r#"{ "model" : "glm-flash", "max_tokens":1024, "max_tokens":2048,
  "temperature":1.5, "temperature":0.7, "top_p":0.9, "top_p":0.8,
@@ -1328,10 +1427,11 @@ async fn openrouter_messages_preserve_guest_bytes_except_model_and_charge_anthro
         assert!(headers.contains("anthropic-version: 2023-06-01"));
         assert!(!headers.contains("guest-"));
         assert!(!headers.contains("x-api-key:"));
-        assert_eq!(
-            upstream.body(),
-            body.replace("glm-flash", "z-ai/glm-4.5-air")
-        );
+        let mut expected = body.replace("glm-flash", "z-ai/glm-4.5-air");
+        if inherited {
+            expected.insert_str(1, r#""output_config":{"effort":"high"},"#);
+        }
+        assert_eq!(upstream.body(), expected);
         assert_eq!(used(&running.metering), 17);
     }
 }

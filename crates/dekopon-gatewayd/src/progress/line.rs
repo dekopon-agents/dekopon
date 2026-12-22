@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use dekopon_model::{inference::AttemptOutcome, openrouter::settings::Effort};
+use dekopon_core::Effort;
+use dekopon_model::inference::AttemptOutcome;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use tokio::time::Instant;

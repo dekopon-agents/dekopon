@@ -316,7 +316,6 @@ impl ConfiguredModels {
                 api_key_env,
                 timeout_ms,
                 generation,
-                reasoning,
                 routing,
                 cache,
                 ..
@@ -324,7 +323,6 @@ impl ConfiguredModels {
                 let token = model_credential(name, api_key_env, resolve(api_key_env))?;
                 let settings = dekopon_model::openrouter::settings::Settings {
                     generation: generation.clone(),
-                    reasoning: reasoning.clone(),
                     routing: routing.clone(),
                     cache: cache.clone(),
                 };

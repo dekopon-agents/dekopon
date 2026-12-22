@@ -692,6 +692,7 @@ fn summarize(
         model: plan.model.clone(),
         backend: model.backend(),
         via: Via::Summary,
+        effort: model.effort(),
     };
     let completed = match asset_input {
         Some(input) => assets::complete(client.as_ref(), call, task, input, &slots[..part], plan),
@@ -847,8 +848,9 @@ fn complete_request(
         None,
         Tokens::from_bytes(limit.get() as usize),
     );
+    let options = CompletionOptions::default().with_effort(call.effort);
     let mut meter = Metering::unadmitted(call, estimate);
-    let result = client.complete(messages, &[], &CompletionOptions::default(), &mut |event| {
+    let result = client.complete(messages, &[], &options, &mut |event| {
         match event {
             dekopon_model::TurnEvent::TextDelta(text) => meter.observe_text(text.len()),
             dekopon_model::TurnEvent::Retrying { .. } | dekopon_model::TurnEvent::RetryAnswered => {

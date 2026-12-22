@@ -701,6 +701,7 @@ impl fmt::Debug for AssistantTurn {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletionOptions {
+    pub effort: Option<dekopon_core::Effort>,
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
@@ -722,6 +723,12 @@ pub struct SessionConversation {
 }
 
 impl CompletionOptions {
+    #[must_use]
+    pub const fn with_effort(mut self, effort: Option<dekopon_core::Effort>) -> Self {
+        self.effort = effort;
+        self
+    }
+
     #[must_use]
     pub fn with_session(mut self, agent: AgentId, conversation: SessionConversation) -> Self {
         self.session = Some(CompletionSession {
@@ -777,7 +784,7 @@ pub trait ChatModel: Send + Sync {
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
-        let admission = budget.admit()?;
+        let admission = budget.admit(request.options)?;
         let result = self.complete(
             request.messages,
             request.tools,

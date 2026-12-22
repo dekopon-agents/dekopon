@@ -161,7 +161,7 @@ impl InferenceHttp {
             generation.max_output_tokens = tracing::field::Empty,
             generation.temperature = tracing::field::Empty,
             generation.top_p = tracing::field::Empty,
-            reasoning.effort = tracing::field::Empty,
+            model.effort = options.effort.map(dekopon_core::Effort::label),
             routing.allow_fallbacks = tracing::field::Empty,
             routing.require_parameters = tracing::field::Empty,
             routing.only = tracing::field::Empty,
