@@ -656,7 +656,12 @@ when { context.capability == "http-probe.fetch"
         )
         .await
         .expect("host refusal is accounted");
-    assert_eq!(denied.result.outcome, InvocationOutcome::Failed);
+    assert_eq!(denied.result.outcome, InvocationOutcome::Denied);
+    let detail = denied.result.detail.expect("secret scope denial");
+    assert_eq!(
+        detail.message.lines().next(),
+        Some("GET /api/v1/other: request is outside this secret's authorized HTTP scope")
+    );
 
     stop.send(()).expect("stop service");
     service

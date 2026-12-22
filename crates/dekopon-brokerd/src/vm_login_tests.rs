@@ -230,10 +230,11 @@ async fn one_agents_vm_commands_carry_the_documented_claude_login_and_anothers_d
     login.write("claude", TOKEN);
     let (result, output) = exec(&broker, &authority, "builder", "login-echoed", None).await;
     assert_eq!(push(&runner.request_text()), Some(expected(TOKEN)));
+    assert_eq!(result.result.outcome, InvocationOutcome::Denied);
+    let detail = result.result.detail.as_ref().expect("echo denial");
     assert_eq!(
-        result.result.outcome,
-        InvocationOutcome::Failed,
-        "a runner that answers with the token is refused"
+        detail.message.lines().next(),
+        Some("POST /v1/sessions/s-1/exec: credentialed response echoed the credential")
     );
     seen.push_str(&format!("{result:?}{output}"));
 

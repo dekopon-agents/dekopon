@@ -422,7 +422,8 @@ def fixture_handler(requests, failures, tool_commands, replay, stop_started, sto
                 message = {"role": "assistant", "content": PR_REPLY, "tool_calls": []}
             elif not pull_request and not blocked and "bounded-test-post" in json.dumps(tool_messages):
                 message = {"role": "assistant", "content": REPLY, "tool_calls": []}
-            elif blocked and "jsonplaceholder.posts.get: failed: denied" in json.dumps(tool_messages):
+            elif blocked and re.search(r"jsonplaceholder\.posts\.get: (?:failed: denied|denied: GET /posts/8: )",
+                                       json.dumps(tool_messages)):
                 message = {"role": "assistant", "content": HTTP_DENIED_REPLY, "tool_calls": []}
             else:
                 failures.append("Model did not receive the expected provider result")
@@ -864,11 +865,11 @@ def smoke(root, bin_dir, provider, gh_provider, cassette_binary, use_launchd, mo
                  and event.get("capability.id") == "jsonplaceholder.posts.get"]
     if len(successes) != 1 or successes[0].get("provider.artifact_sha256") != PROVIDER_SHA256:
         raise RuntimeError("Missing the successful broker audit event for the pinned provider")
-    failed = [event for event in executions if event.get("audit.event") == "broker.execution"
-              and event.get("outcome") == "Failed"
-              and event.get("capability.id") == "jsonplaceholder.posts.get"]
-    if len(failed) != 1:
-        raise RuntimeError("Missing the broker execution failure for the denied HTTP request")
+    denials = [event for event in executions if event.get("audit.event") == "broker.execution"
+               and event.get("outcome") in ("Denied", "Failed") and event.get("error") == "denied"
+               and event.get("capability.id") == "jsonplaceholder.posts.get"]
+    if len(denials) != 1:
+        raise RuntimeError("Expected one broker execution denial for the blocked HTTP request")
     reviews = [event for event in executions if event.get("audit.event") == "broker.execution"
                and event.get("outcome") == "Succeeded" and event.get("capability.id") == "gh.pull-request.read"]
     if len(reviews) != 3 or {event.get("principal") for event in reviews} != {"owner", "colleague"} or any(
