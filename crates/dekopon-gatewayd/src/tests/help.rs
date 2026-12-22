@@ -143,6 +143,31 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_or_job_pins_its_workspace_between_broker_calls() {
+    check_workspace_hold(Session::Turn).await;
+    check_workspace_hold(Session::Job).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_surviving_leg_prevents_reclaim_before_and_after_its_next_call() {
+    check_workspace_hold(Session::Restart).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smoke_console_pins_the_resolved_workspace_until_disconnect() {
+    check_workspace_hold(Session::Smoke).await;
+    check_workspace_hold(Session::SmokeRestart).await;
+}
+
+#[derive(Clone, Copy)]
+enum Session {
+    Turn,
+    Job,
+    Restart,
+    Smoke,
+    SmokeRestart,
+}
+
+async fn check_workspace_hold(session: Session) {
     use crate::children::tests::{SUBJECT, claim, direct};
     use dekopon_agent::{BrokerLeg, session_trace_parent};
     use dekopon_broker_protocol::{ChatTransportKind, ClientError, ERROR_STORAGE_QUOTA, Trigger};
@@ -164,14 +189,16 @@ async fn a_turn_or_job_pins_its_workspace_between_broker_calls() {
                 "interface":"workspace","access":"read-only","scope":"shared-conversation"
             }}}, "fs.write":{}}}}
     });
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let (broker, task) = start_chat_broker(
-        &root,
-        r#"@id("all") permit(principal, action, resource);"#,
-        config,
-        stopped,
-    )
-    .await;
+    let start = |stopped| {
+        start_chat_broker(
+            &root,
+            r#"@id("all") permit(principal, action, resource);"#,
+            config.clone(),
+            stopped,
+        )
+    };
+    let (mut stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, mut task) = start(stopped).await;
     let client = broker.leg_client().unwrap();
     let source = tempfile::tempfile().unwrap();
     source.set_len(2).unwrap();
@@ -184,14 +211,22 @@ async fn a_turn_or_job_pins_its_workspace_between_broker_calls() {
             bytes,
         )
     };
-    for trigger in [Trigger::Message, Trigger::Job] {
+    {
         let mut first = claim(
             "reviewer",
             ChatTransportKind::Local,
             direct("d123abc"),
             None,
         );
-        first.scope.as_mut().unwrap().trigger = trigger;
+        let scope = first.scope.as_mut().unwrap();
+        match session {
+            Session::Turn | Session::Restart => scope.trigger = Trigger::Message,
+            Session::Job => scope.trigger = Trigger::Job,
+            Session::Smoke | Session::SmokeRestart => {
+                scope.transport = "console-smoke".parse().unwrap();
+                scope.conversation = direct("console-smoke");
+            }
+        }
         let second = claim(
             "reviewer",
             ChatTransportKind::Local,
@@ -202,10 +237,20 @@ async fn a_turn_or_job_pins_its_workspace_between_broker_calls() {
             .await
             .unwrap();
         save(&first, "first", 1).await.unwrap();
+        if let Session::Restart | Session::SmokeRestart = session {
+            stop.send(()).unwrap();
+            task.await.unwrap();
+            let (next, stopped) = tokio::sync::oneshot::channel();
+            (_, task) = start(stopped).await;
+            stop = next;
+        }
         assert!(
             matches!(save(&second, "other", 2).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
         );
         save(&first, "next", 1).await.unwrap();
+        assert!(
+            matches!(save(&second, "other", 1).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
+        );
         drop(leg);
         save(&second, "other", 2).await.unwrap();
     }

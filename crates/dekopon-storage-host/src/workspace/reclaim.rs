@@ -1,51 +1,6 @@
-use std::{io::Read as _, os::unix::net::UnixStream};
+use std::io::Read as _;
 
 use super::*;
-
-#[derive(Debug)]
-pub(super) struct Activity {
-    connection: UnixStream,
-    pools: HashMap<PoolIdentity, Option<Arc<PoolState>>>,
-}
-
-impl Activity {
-    fn live(&self) -> bool {
-        use rustix::net::{RecvFlags, recv};
-        match recv(&self.connection, &mut [0_u8; 1], RecvFlags::DONTWAIT) {
-            Ok(_) => false,
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => true,
-            Err(error) => {
-                crate::trace_io_failure(&error.into());
-                false
-            }
-        }
-    }
-
-    pub(super) fn opened(&mut self, pool: &Arc<PoolState>) {
-        if let Some(pin) = self.pools.get_mut(&pool.identity) {
-            pin.get_or_insert_with(|| Arc::clone(pool));
-        }
-    }
-}
-
-impl crate::StorageHost {
-    pub fn hold_workspaces(
-        &self,
-        pools: HashSet<PoolIdentity>,
-        connection: UnixStream,
-    ) -> Result<(), StorageHostError> {
-        let mut activity = self.inner.workspace.activity.lock();
-        activity.retain(Activity::live);
-        if activity.len() as u64 >= self.inner.limits.max_open_handles {
-            return Err(StorageHostError::Busy);
-        }
-        activity.push(Activity {
-            connection,
-            pools: pools.into_iter().map(|id| (id, None)).collect(),
-        });
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Reason<'a> {
@@ -98,7 +53,7 @@ impl PoolState {
 
 impl Workspace {
     fn candidates(&self, reason: Reason<'_>) -> (u64, Vec<Candidate>) {
-        self.activity.lock().retain(Activity::live);
+        self.activity.lock().retain_mut(Activity::live);
         let (examined, idle) = {
             let pools = self.pools.lock();
             (
@@ -126,6 +81,7 @@ impl Workspace {
 
     pub(super) fn admit(
         &self,
+        allocation: u64,
         reserve: impl Fn() -> Result<(), QuotaRefusal>,
     ) -> Result<(), QuotaRefusal> {
         let Err(refusal) = reserve() else {
@@ -157,10 +113,10 @@ impl Workspace {
             {
                 return Err(refusal);
             }
+            self.shared.ledger.check_disk(allocation, available)?;
             available = available.saturating_sub(candidate.bytes);
             if let Err(error) = self.retire(&candidate, Reason::Budget) {
                 crate::trace_io_failure(&error);
-                return reserve();
             }
         }
         reserve()
@@ -218,14 +174,16 @@ impl Workspace {
     fn move_aside(&self, pool: &PoolState) -> io::Result<PathBuf> {
         private_dir(&self.trash)?;
         private_dir(&self.records)?;
-        let workspace = crate::namespace_token(&pool.identity.scope_values());
+        let workspace = pool.identity.token();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
-        let path = self
-            .trash
-            .join(format!("{workspace}.{now}.{}", pool.generation));
+        let path = self.trash.join(format!(
+            "{}-{workspace}.{now}.{}",
+            pool.ledger.used(),
+            pool.generation
+        ));
         fs::rename(&pool.dir, &path)?;
         Ok(path)
     }
@@ -256,7 +214,15 @@ fn cleanup(path: &Path, records: &Path, cleanup: Cleanup<'_>) -> io::Result<()> 
         Cleanup::Retired { bytes, reason, .. } => (reason.label(), Some(bytes)),
         Cleanup::Restart => ("restart", bytes_left(path)),
     };
-    let result = finish(path, records);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let (original, record) = match name.split_once('-') {
+        Some((size, record)) => (Some(size.parse::<u64>().map_err(io::Error::other)?), record),
+        None => (None, name),
+    };
+    let result = finish(path, records, record);
     let remaining = if result.is_ok() {
         Some(0)
     } else {
@@ -272,7 +238,7 @@ fn cleanup(path: &Path, records: &Path, cleanup: Cleanup<'_>) -> io::Result<()> 
             }
             Some(bytes)
         }
-        Cleanup::Restart => None,
+        Cleanup::Restart => original,
     };
     tracing::info!(
         event = "storage_fs_retired",
@@ -310,6 +276,7 @@ pub(super) fn generation(dir: &Path) -> Result<String, StorageHostError> {
                 .open(&next)
                 .map_err(io)?;
             file.write_all(&bytes).map_err(io)?;
+            file.sync_all().map_err(io)?;
             fs::rename(next, &path).map_err(io)?;
             Ok(crate::key::hex(&bytes))
         }
@@ -318,9 +285,8 @@ pub(super) fn generation(dir: &Path) -> Result<String, StorageHostError> {
 }
 
 // The trash name commits the record with the rename, so boot can finish either side of moving the generation file.
-fn finish(path: &Path, records: &Path) -> io::Result<()> {
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    if name.as_encoded_bytes().contains(&b'.') {
+fn finish(path: &Path, records: &Path, name: &str) -> io::Result<()> {
+    if name.contains('.') {
         let record = records.join(name);
         if !record.try_exists()? {
             fs::rename(path.join("generation"), &record)?;

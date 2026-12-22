@@ -567,14 +567,35 @@ async fn handle(
                         .as_ref()
                         .and_then(|id| github_logins.get(id))
                         .cloned();
-                    if let Some((host, pools)) = attestation
-                        .as_ref()
-                        .and_then(|claim| broker.session_workspaces(claim, &capabilities))
-                        && let Err(error) = stream.try_clone_socket().and_then(|connection| {
-                            host.hold_workspaces(pools, connection)
-                                .map_err(io::Error::other)
-                        })
-                    {
+                    let session = attestation.as_ref().and_then(|claim| {
+                        let (host, pools) = broker.session_workspaces(
+                            context,
+                            peer.attestor.as_ref(),
+                            claim,
+                            &capabilities,
+                        )?;
+                        let prepare = || {
+                            let path = dekopon_broker_protocol::workspace_sessions(
+                                &stream.local_socket_path()?,
+                            )
+                            .join(dekopon_broker_protocol::workspace_session_key(claim)?);
+                            let connection = stream.try_clone_socket()?;
+                            Ok::<_, io::Error>(move || {
+                                host.hold_workspaces(pools, connection, path)
+                            })
+                        };
+                        Some(prepare())
+                    });
+                    drop(_entered);
+                    let held = match session {
+                        None => Ok(()),
+                        Some(Err(error)) => Err(error),
+                        Some(Ok(hold)) => dekopon_sync::offload(hold)
+                            .await
+                            .map_err(io::Error::other)
+                            .and_then(|result| result.map_err(io::Error::other)),
+                    };
+                    if let Err(error) = held {
                         dekopon_core::warn_event!(
                             event: "broker_workspace_session_failed",
                             class: error.kind(),

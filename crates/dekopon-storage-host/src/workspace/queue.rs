@@ -270,7 +270,7 @@ impl Reservation {
     fn new(pool: &Arc<Pool>, path: &WsPath, charge: Charge) -> Result<Self, WorkspaceError> {
         let bytes = charge.counts().bytes;
         BrokerLedger::reserve_entry(&pool.ledger).map_err(|err| pool.refuse(path, err))?;
-        if let Err(error) = pool.reserve_growth(path, 0, bytes) {
+        if let Err(error) = pool.reserve_growth(path, 0, 0..bytes) {
             BrokerLedger::release_entry(&pool.ledger);
             return Err(error);
         }

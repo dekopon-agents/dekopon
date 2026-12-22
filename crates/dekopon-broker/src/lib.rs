@@ -3012,13 +3012,19 @@ impl Broker {
 
     pub fn session_workspaces(
         &self,
+        peer: &AuthenticatedContext,
+        grant: Option<&AttestorGrant>,
         claim: &Attestation,
         capabilities: &[AvailableCapability],
     ) -> Option<(
         dekopon_storage_host::StorageHost,
         std::collections::HashSet<PoolIdentity>,
     )> {
-        let scope = claim.scope.as_ref()?;
+        let (context, refusal) = self.resolve_context(peer, grant, claim);
+        if refusal.is_some() {
+            return None;
+        }
+        let scope = context.chat_scope()?;
         let host = self.registry.storage_host()?;
         let conversation = AttestedConversation {
             transport_kind: scope.kind.to_string(),
@@ -3030,12 +3036,6 @@ impl Broker {
             .iter()
             .filter_map(|available| {
                 let set = self.constraints.get(&available.capability.id)?;
-                let storage = set.constraints.storage.as_ref()?;
-                if host.limits().fs.reclaim_budget_bytes.is_none()
-                    && storage.retention == StorageRetention::Keep
-                {
-                    return None;
-                }
                 set.workspace_isolation()
             })
             .map(|isolation| {
@@ -3351,9 +3351,34 @@ impl Broker {
                     .filter(|mapped| self.identities.principal_kind(mapped) == PrincipalKind::Space)
                     .cloned()
             });
-        let decision = self.authorize_agent_prompt(&context, &claim.agent);
+        let refusal = self.session_refusal(&context, claim);
+        (context, refusal)
+    }
+
+    fn session_refusal(
+        &self,
+        context: &AuthenticatedContext,
+        claim: &Attestation,
+    ) -> Option<Refusal> {
+        let decision = self.authorize_agent_prompt(context, &claim.agent);
         if decision.allowed {
-            (context, None)
+            if let Some(scope) = context.chat_scope()
+                && scope.transport.as_str() == CONSOLE_SMOKE_TRANSPORT
+                && let Some(host) = self.registry.storage_host()
+            {
+                match dekopon_broker_protocol::workspace_session_key(claim) {
+                    Ok(key) => host.follow_workspace_session(&key, &scope.conversation.id),
+                    Err(error) => {
+                        dekopon_core::warn_event!(
+                            event: "broker_workspace_session_failed",
+                            class: error.kind(),
+                            error: &error
+                        );
+                        return Some(unevaluated_refusal(CONSOLE_SMOKE_REFUSAL));
+                    }
+                }
+            }
+            None
         } else {
             let named_denial = !decision.errors_present
                 && match decision.space.as_ref().and_then(|space| space.denied_by) {
@@ -3363,10 +3388,10 @@ impl Broker {
             let mut refusal = decided_refusal(decision, "agent-denied");
             if named_denial {
                 refusal.session = dekopon_broker_protocol::SessionRefusal::AgentDenied {
-                    principal: principal.clone(),
+                    principal: context.principal().clone(),
                 };
             }
-            (context, Some(refusal))
+            Some(refusal)
         }
     }
 

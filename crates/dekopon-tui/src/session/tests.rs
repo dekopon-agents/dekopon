@@ -263,3 +263,102 @@ async fn a_stopped_broker_is_refused_by_the_exact_path_that_was_tried() {
         "if constructing a client ever starts probing, this test's premise is stale"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_scoped_console_with_workspace_tools_sees_the_workspace_warning() {
+    use dekopon_broker_protocol::{BrokerClient, ResponseEnvelope};
+    use dekopon_model::{
+        TurnEvent,
+        error::InferenceError,
+        model::{AssistantTurn, ChatModel, CompletionOptions, ModelMessage, ModelTool},
+    };
+    use dekopon_test_support::BrokerFixture;
+    use std::{ops::ControlFlow, os::unix::fs::PermissionsExt as _, sync::Arc};
+
+    struct Model {
+        workspace: bool,
+    }
+    impl ChatModel for Model {
+        fn complete(
+            &self,
+            messages: &[ModelMessage],
+            _: &[ModelTool],
+            _: &CompletionOptions,
+            _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            let system = messages
+                .iter()
+                .filter_map(|message| match message {
+                    ModelMessage::System { content } => Some(content.as_str()),
+                    ModelMessage::User { .. }
+                    | ModelMessage::Assistant { .. }
+                    | ModelMessage::ToolResults { .. }
+                    | ModelMessage::Journal { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(system.contains("authored instructions"));
+            assert_eq!(
+                system.matches("including unpushed changes").count(),
+                usize::from(self.workspace)
+            );
+            Ok(AssistantTurn::new(Some("done".into()), Vec::new(), None))
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let grant = serde_json::from_value(json!({
+        "provider":"fs", "capability":{"id":"fs.read","description":"read",
+        "effect":"read-only", "risk":"Low", "inputSchema":{"type":"object"}}
+    }))
+    .unwrap();
+    let fixture = BrokerFixture::answering(
+        directory.path(),
+        [
+            ResponseEnvelope::capabilities(vec![grant], vec!["fs".into()], Default::default()),
+            ResponseEnvelope::capabilities(Vec::new(), Vec::new(), Default::default()),
+        ],
+    );
+    let options = super::ConsoleOptions::new(
+        "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
+        "model".into(),
+        dekopon_test_support::shell_threads(),
+    );
+    let client = BrokerClient::new(
+        fixture.socket(),
+        rustix::process::geteuid().as_raw(),
+        FrameLimits::default(),
+    )
+    .unwrap();
+    for workspace in [true, false] {
+        let leg = super::open_agent(
+            client.clone(),
+            options.subject.clone(),
+            "reviewer".parse().unwrap(),
+            Some(smoke_claim()),
+        )
+        .await
+        .unwrap();
+        let agent =
+            serde_json::from_value(json!({"apiVersion":"dekopon.dev/v1alpha1", "kind":"Agent",
+            "metadata":{"name":"reviewer"}, "spec":{"description":"agent", "enabled":true}}))
+            .unwrap();
+        let (events, _receiver) = super::session_channel();
+        let progress = Arc::new(crate::record::RecordingProgress::new(events.clone()));
+        let history = super::run_turn(
+            leg,
+            Arc::new(Model { workspace }),
+            "hello".into(),
+            Some("authored instructions".into()),
+            agent,
+            options.clone(),
+            super::History::new(options.history_limits),
+            Default::default(),
+            progress,
+            events,
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.len(), 1);
+    }
+}

@@ -25,11 +25,12 @@ use crate::{
     workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
 
+mod activity;
 mod queue;
 mod reclaim;
+use activity::Activity;
 pub use queue::{CommitRefusal, Expect, Op};
 use queue::{Location, Pending, Roots, apply, resolve};
-use reclaim::Activity;
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
@@ -317,7 +318,7 @@ impl Workspace {
     ) -> Result<Arc<Pool>, StorageHostError> {
         let mut pools = self.pools.lock();
         if let Some(pool) = pools.get(identity) {
-            return Ok(Pool::handle(self, Arc::clone(pool)));
+            return Pool::handle(self, Arc::clone(pool));
         }
         // Made here, not at boot, so a broker that never grants `workspace` leaves the root as an
         // older broker expects it.
@@ -335,7 +336,7 @@ impl Workspace {
             0,
         )?);
         pools.insert(identity.clone(), Arc::clone(&pool));
-        Ok(Pool::handle(self, pool))
+        Pool::handle(self, pool)
     }
 
     pub(crate) fn carry(
@@ -417,7 +418,7 @@ impl Workspace {
             if let Some(root) = self.pools_root.parent() {
                 private_dir(root).map_err(host_failure(&path))?;
             }
-            self.admit(|| {
+            self.admit(allocation(len), || {
                 self.shared.ledger.check_first_spool(
                     &self.config,
                     identity.agent(),
@@ -857,15 +858,22 @@ impl PoolState {
 }
 
 impl Pool {
-    fn handle(workspace: &Arc<Workspace>, state: Arc<PoolState>) -> Arc<Self> {
-        for turn in workspace.activity.lock().iter_mut() {
-            turn.opened(&state);
+    fn handle(
+        workspace: &Arc<Workspace>,
+        state: Arc<PoolState>,
+    ) -> Result<Arc<Self>, StorageHostError> {
+        let mut turns = workspace.activity.lock();
+        if !turns.is_empty() {
+            let token = state.identity.token();
+            for turn in turns.iter_mut() {
+                turn.opened(&token, &state)?;
+            }
         }
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             workspace: Arc::clone(workspace),
             state,
             placed: Mutex::default(),
-        })
+        }))
     }
 
     fn publish_spool(
@@ -1500,12 +1508,18 @@ const fn allocation(end: u64) -> u64 {
 }
 
 impl Pool {
-    fn reserve_growth(&self, path: &WsPath, reserved: u64, end: u64) -> Result<(), WorkspaceError> {
+    fn reserve_growth(
+        &self,
+        path: &WsPath,
+        reserved: u64,
+        write: std::ops::Range<u64>,
+    ) -> Result<(), WorkspaceError> {
+        let end = write.end;
         if end <= reserved {
             return Ok(());
         }
         self.workspace
-            .admit(|| {
+            .admit(allocation(end) - write.start, || {
                 self.shared
                     .ledger
                     .reserve_growth(&self.ledger, reserved..end)
@@ -1531,7 +1545,8 @@ impl Staging {
     // and the filesystem allocates whole blocks.
     fn reserve_write(&mut self, offset: u64, end: u64) -> Result<DiskHold, WorkspaceError> {
         let start = offset.min(self.reserved) / BLOCK * BLOCK;
-        self.pool.reserve_growth(&self.path, self.reserved, end)?;
+        self.pool
+            .reserve_growth(&self.path, self.reserved, start..end)?;
         self.reserved = self.reserved.max(end);
         match self.pool.hold_write(&self.path, start, end) {
             Ok(hold) => Ok(hold),
@@ -2608,6 +2623,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unreachable_disk_floor_preserves_idle_work_for_staging_queues_and_first_spools() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = reclaim_limits();
+        limits.fs.min_free_disk_bytes = FLOOR;
+        let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+        let ledger = &workspace.shared.ledger;
+        ledger.fake_free.store(FLOOR + BLOCK, Ordering::Release);
+        let victim = channel_pool(&workspace, "old");
+        victim.touch();
+        put(&victim, "a", b"abcdef");
+        drop(victim);
+        let writer = pool(&workspace);
+        let mut call = WorkspaceSession::begin(
+            Arc::clone(&writer),
+            "queue".parse().unwrap(),
+            StorageAccess::ReadWrite,
+            String::new(),
+            limits,
+        );
+        let source = tempfile::tempfile().unwrap();
+        source.set_len(1).unwrap();
+        let identity = PoolIdentity::new(
+            "ergo",
+            ConversationLevel::Channel,
+            PoolIsolation::Shared,
+            &AttestedConversation {
+                transport_kind: "local".into(),
+                transport: "local".into(),
+                channel: "new".into(),
+                thread: None,
+            },
+        );
+        for free in [FLOOR - 128 * MIB, FLOOR + BLOCK - 7] {
+            ledger.fake_free.store(free, Ordering::Release);
+            let mut staged = writer.stage("x", StageFrom::Empty).unwrap();
+            assert_eq!(
+                refused(staged.write_at(0, b"x").unwrap_err()).limit,
+                QuotaLimit::FreeDisk
+            );
+            let queued = call.queue(&[
+                Op::CreateDirectory("dir"),
+                Op::Write {
+                    path: "dir/x",
+                    bytes: b"x",
+                    expect: Expect::Any,
+                },
+            ]);
+            assert!(matches!(
+                queued,
+                Err(QueueError::Entry(WorkspaceError {
+                    failure: Failure::QuotaExceeded(QuotaRefusal {
+                        limit: QuotaLimit::FreeDisk,
+                        ..
+                    }),
+                    ..
+                }))
+            ));
+            assert_eq!(
+                refused(
+                    workspace
+                        .spool(&identity, "output", &source, 1)
+                        .unwrap_err()
+                )
+                .limit,
+                QuotaLimit::FreeDisk
+            );
+            assert!(!workspace.pools.lock().contains_key(&identity));
+            assert_eq!(workspace.used_bytes(), 6);
+            assert!(!workspace.records.exists());
+        }
+        ledger.fake_free.store(FLOOR + BLOCK, Ordering::Release);
+        workspace.spool(&identity, "output", &source, 1).unwrap();
+        assert_eq!(workspace.used_bytes(), 1);
+    }
+
     fn reclaim(workspace: &Arc<Workspace>, trigger: Trigger) {
         let victim = channel_pool(workspace, "old");
         victim.touch();
@@ -2705,6 +2796,7 @@ mod tests {
             let events =
                 capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
             assert_eq!(events.len(), 1);
+            assert_eq!(events[0].field("storage.fs.retired_bytes"), Some("6"));
             assert_eq!(events[0].field("storage.fs.freed_bytes"), Some("6"));
             assert_eq!(events[0].field("storage.fs.remaining_bytes"), Some("0"));
         }

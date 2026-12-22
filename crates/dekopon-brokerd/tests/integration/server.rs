@@ -3442,6 +3442,8 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     };
     assert_contents(br#"{"text":"old"}"#);
     let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let prompt = leg.system_instructions(None).unwrap();
+    assert!(prompt.contains("including unpushed changes"));
     let run = |script: &'static str| {
         let leg = Arc::clone(&leg);
         tokio::task::spawn_blocking(move || {

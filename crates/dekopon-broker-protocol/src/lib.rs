@@ -2014,6 +2014,65 @@ pub enum ProtocolError {
 }
 
 #[cfg(unix)]
+#[must_use]
+pub fn workspace_sessions(socket: &Path) -> PathBuf {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".workspaces");
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
+pub fn workspace_session_key(claim: &Attestation) -> io::Result<String> {
+    use ring::digest::{SHA256, digest};
+    let bytes = serde_json::to_vec(&(&claim.subjects, &claim.agent, &claim.scope))?;
+    let key = digest(&SHA256, &bytes);
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(64);
+    for byte in key.as_ref() {
+        write!(name, "{byte:02x}").map_err(io::Error::other)?;
+    }
+    Ok(name)
+}
+
+#[cfg(unix)]
+pub struct SessionConnection {
+    _stream: DescriptorStream,
+    workspace: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl From<DescriptorStream> for SessionConnection {
+    fn from(stream: DescriptorStream) -> Self {
+        Self {
+            _stream: stream,
+            workspace: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl SessionConnection {
+    #[must_use]
+    pub fn has_workspace(&self) -> bool {
+        self.workspace.is_some()
+    }
+
+    async fn hold(path: &Path) -> io::Result<Option<std::fs::File>> {
+        let file = match tokio::fs::File::open(path.join("live")).await {
+            Ok(file) => file.into_std().await,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: SessionConnection; bound: one nonblocking shared lock until the turn or job drops its leg"
+        )]
+        file.try_lock_shared()?;
+        Ok(Some(file))
+    }
+}
+
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct BrokerClient {
     socket: PathBuf,
@@ -2146,7 +2205,13 @@ impl BrokerClient {
         &self,
         attestation: Option<Attestation>,
         trace_parent: Option<TraceParent>,
-    ) -> Result<(SessionSurface, DescriptorStream), ClientError> {
+    ) -> Result<(SessionSurface, SessionConnection), ClientError> {
+        let directory = attestation
+            .as_ref()
+            .filter(|claim| claim.scope.is_some())
+            .map(workspace_session_key)
+            .transpose()
+            .map_err(|source| ClientError::SocketMetadata { source })?;
         let (response, stream) = self
             .exchange_open(RequestEnvelope::capabilities(attestation, trace_parent))
             .await?;
@@ -2190,7 +2255,15 @@ impl BrokerClient {
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }?;
-        Ok((surface, stream))
+        let workspace = match directory {
+            Some(key) => SessionConnection::hold(&workspace_sessions(&self.socket).join(key))
+                .await
+                .map_err(|source| ClientError::SocketMetadata { source })?,
+            None => None,
+        };
+        let mut session = SessionConnection::from(stream);
+        session.workspace = workspace;
+        Ok((surface, session))
     }
 
     pub async fn capabilities(&self) -> Result<Vec<AvailableCapability>, ClientError> {

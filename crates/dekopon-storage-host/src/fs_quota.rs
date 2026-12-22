@@ -257,7 +257,10 @@ impl BrokerLedger {
         }
         rustix::fs::statvfs(&self.volume)
             .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
-            .unwrap_or(0)
+            .unwrap_or_else(|error| {
+                crate::trace_io_failure(&error.into());
+                0
+            })
     }
 
     pub(crate) fn check_first_spool(
@@ -311,26 +314,37 @@ impl BrokerLedger {
         Ok(())
     }
 
-    // Every successful hold must be settled once its write has landed or failed.
-    pub(crate) fn hold_disk(&self, bytes: u64) -> Result<(), QuotaRefusal> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let pending = self
-            .in_flight
-            .fetch_add(bytes, Ordering::AcqRel)
-            .saturating_add(bytes);
+    pub(crate) fn check_disk(&self, bytes: u64, reclaimable: u64) -> Result<(), QuotaRefusal> {
+        let pending = self.in_flight.load(Ordering::Acquire);
+        self.disk_floor(bytes, pending, reclaimable)
+    }
+
+    fn disk_floor(&self, bytes: u64, pending: u64, reclaimable: u64) -> Result<(), QuotaRefusal> {
         let free = self.free_disk();
-        if free.saturating_sub(pending) < self.min_free_disk_bytes {
-            self.settle_disk(bytes);
+        if free
+            .saturating_add(reclaimable)
+            .saturating_sub(pending)
+            .saturating_sub(bytes)
+            < self.min_free_disk_bytes
+        {
             return Err(QuotaRefusal {
                 limit: QuotaLimit::FreeDisk,
-                used: free.saturating_sub(pending - bytes),
+                used: free.saturating_sub(pending),
                 cap: self.min_free_disk_bytes,
                 requested: bytes,
             });
         }
         Ok(())
+    }
+
+    // Every successful hold must be settled once its write has landed or failed.
+    pub(crate) fn hold_disk(&self, bytes: u64) -> Result<(), QuotaRefusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let pending = self.in_flight.fetch_add(bytes, Ordering::AcqRel);
+        self.disk_floor(bytes, pending, 0)
+            .inspect_err(|_| self.settle_disk(bytes))
     }
 
     pub(crate) fn settle_disk(&self, bytes: u64) {

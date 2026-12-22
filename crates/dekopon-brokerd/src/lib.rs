@@ -232,6 +232,13 @@ where
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
+    if let Some(storage) = storage.clone() {
+        let directory = dekopon_broker_protocol::workspace_sessions(&socket_path);
+        offload(move || storage.restore_workspace_sessions(&directory))
+            .await
+            .map_err(|error| BrokerdError::StorageReaper(error.into()))?
+            .map_err(BrokerdError::Storage)?;
+    }
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();

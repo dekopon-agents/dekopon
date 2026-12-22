@@ -405,7 +405,10 @@ pub(crate) async fn start_chat_broker(
         .with_current_subscriber(),
     );
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !socket.exists() {
+        let parent = fs::metadata(directory).unwrap();
+        while !fs::symlink_metadata(&socket).is_ok_and(|metadata| {
+            dekopon_broker_protocol::secure_socket(&metadata, crate::current_uid(), &parent)
+        }) {
             assert!(!broker_task.is_finished(), "broker starts");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

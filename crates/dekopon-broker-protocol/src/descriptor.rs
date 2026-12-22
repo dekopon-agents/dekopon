@@ -49,6 +49,14 @@ impl DescriptorStream {
         }
     }
 
+    pub fn local_socket_path(&self) -> io::Result<std::path::PathBuf> {
+        self.stream
+            .local_addr()?
+            .as_pathname()
+            .map(std::path::Path::to_owned)
+            .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+    }
+
     pub fn try_clone_socket(&self) -> io::Result<std::os::unix::net::UnixStream> {
         self.stream.as_fd().try_clone_to_owned().map(Into::into)
     }
