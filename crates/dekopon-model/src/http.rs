@@ -142,6 +142,9 @@ impl InferenceHttp {
             model.upstream = tracing::field::Empty,
             gen_ai.response.id = tracing::field::Empty,
             timing.total_ms = tracing::field::Empty,
+            http.request.body.size = tracing::field::Empty,
+            timing.body_started_ms = tracing::field::Empty,
+            timing.body_sent_ms = tracing::field::Empty,
             timing.headers_ms = tracing::field::Empty,
             timing.first_event_ms = tracing::field::Empty,
             stream.first_delta_ms = tracing::field::Empty,
@@ -189,21 +192,7 @@ impl InferenceHttp {
                 span.record("outcome", "succeeded");
                 span.record("tool_call.count", turn.tool_calls.len());
                 if let Some(usage) = turn.usage {
-                    for (key, value) in [
-                        ("usage.input_tokens", usage.input_tokens),
-                        ("usage.cached_input_tokens", usage.cached_input_tokens),
-                        ("usage.cache_write_tokens", usage.cache_write_tokens),
-                        ("usage.output_tokens", usage.output_tokens),
-                        (
-                            "usage.reasoning_output_tokens",
-                            usage.reasoning_output_tokens,
-                        ),
-                        ("usage.total_tokens", usage.total_tokens),
-                    ] {
-                        if let Some(value) = value {
-                            span.record(key, value);
-                        }
-                    }
+                    record_usage(&span, usage);
                 }
             }
             Err(error) => {
@@ -267,6 +256,24 @@ impl InferenceHttp {
             }
         }
         progress.finish(&span, result)
+    }
+}
+
+fn record_usage(span: &tracing::Span, usage: dekopon_model_token_governor::ModelUsage) {
+    for (key, value) in [
+        ("usage.input_tokens", usage.input_tokens),
+        ("usage.cached_input_tokens", usage.cached_input_tokens),
+        ("usage.cache_write_tokens", usage.cache_write_tokens),
+        ("usage.output_tokens", usage.output_tokens),
+        (
+            "usage.reasoning_output_tokens",
+            usage.reasoning_output_tokens,
+        ),
+        ("usage.total_tokens", usage.total_tokens),
+    ] {
+        if let Some(value) = value {
+            span.record(key, value);
+        }
     }
 }
 
@@ -589,7 +596,7 @@ impl Progress {
     }
 }
 
-fn millis(duration: Duration) -> u64 {
+pub(crate) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -808,6 +815,72 @@ mod tests {
                 .any(|attribute| attribute.key.as_str() == "error.type"
                     && attribute.value.as_str() == "transport")
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_call_shows_whether_its_connection_ever_took_the_body() {
+        use tokio::io::AsyncReadExt as _;
+        use tracing::instrument::WithSubscriber as _;
+        const TLS_HANDSHAKE: &[u8] = &[0x16];
+        for (scheme, reached, took_body) in [("https", TLS_HANDSHAKE, false), ("http", b"{}", true)]
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (cancel, cancelled) = tokio::sync::watch::channel(false);
+            let control = TurnControl::new(cancelled, Duration::from_secs(10)).unwrap();
+            let silent_server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.windows(reached.len()).any(|window| window == reached) {
+                    assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
+                }
+                cancel.send(true).unwrap();
+                socket
+            };
+            let http = InferenceHttp::new(Duration::from_secs(10), &[]).unwrap();
+            let capture = crate::trace_capture::TraceCapture::default();
+            let options = CompletionOptions::default();
+            let call = http
+                .generation(
+                    ("stall", "fixture"),
+                    "fixture",
+                    "fixture",
+                    &options,
+                    async {
+                        let body = crate::body::SliceBody::new(&[crate::body::Chunk::Literal(
+                            bytes::Bytes::from_static(b"{}"),
+                        )])
+                        .unwrap();
+                        let sent = http
+                            .send(
+                                http.post(&format!("{scheme}://{address}/"))
+                                    .body(reqwest::Body::wrap(body)),
+                                &control,
+                                DiagnosticSecrets::default(),
+                            )
+                            .await;
+                        (
+                            sent.map(|_| panic!("a silent server answered")),
+                            Progress::new(),
+                        )
+                    },
+                )
+                .with_subscriber(capture.subscriber());
+            let (attempt, _socket) = tokio::join!(call, silent_server);
+            assert!(matches!(attempt.result, Err(InferenceError::Cancelled)));
+            assert_eq!(
+                capture.field("http.request.body.size").as_deref(),
+                Some("2")
+            );
+            for field in ["timing.body_started_ms", "timing.body_sent_ms"] {
+                assert_eq!(
+                    capture.field(field).is_some(),
+                    took_body,
+                    "{scheme} {field}"
+                );
+            }
+            assert!(capture.field("timing.headers_ms").is_none());
+        }
     }
 
     #[tokio::test]
