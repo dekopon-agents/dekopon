@@ -198,7 +198,7 @@ async fn a_photo_steer_is_acknowledged_and_offers_fetch_in_the_retried_turn() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
     models.wait_until_entered().await;
-    let mut photo = burst_photo("");
+    let mut photo = burst_photo(&"🟣".repeat(5000));
     photo.liveness = Some(LivenessTarget::Local { connection: 2 });
     run_session(
         runner,
@@ -210,12 +210,11 @@ async fn a_photo_steer_is_acknowledged_and_offers_fetch_in_the_retried_turn() {
     finish_run(held).await;
     assert_eq!(models.interrupted.load(Ordering::SeqCst), 1);
     assert_eq!(models.requests(), 2);
-    assert!(
-        models
-            .prompt(1)
-            .iter()
-            .any(|(role, text)| role == "user" && text.contains("chat-asset:1"))
-    );
+    assert!(models.prompt(1).iter().any(|(role, text)| role == "user"
+        && text.contains("chat-asset:1")
+        && text.contains("🟣")
+        && text.ends_with("[message truncated by the gateway]")
+        && text.len() <= MAX_INBOUND_TEXT_BYTES));
     assert!(
         models
             .tool_names(0)

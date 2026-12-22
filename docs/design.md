@@ -59,6 +59,12 @@ An argument to keep or add code on any of these grounds is rejected.
 Nothing caches a decision: each turn and invocation is authorized afresh, and replayed conversation
 text is prompt text, never authorization input.
 
+## Adding an arrival
+
+[Gateway inputs](../crates/dekopon-gatewayd/src/session/arrivals.rs) declare
+[timing and attribution](../crates/dekopon-agent/src/arrival.rs).
+Queuing through broker lookup preserves order on refusal.
+
 ## Why two processes and two UIDs
 
 The gateway talks to chat services, runs the model loop and parses whatever the internet sends: it's

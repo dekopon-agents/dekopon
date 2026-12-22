@@ -117,6 +117,7 @@ fn as_wake(message: &mut InboundMessage) {
 
 fn as_job(message: &mut InboundMessage) {
     message.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&journal_route(), message),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),

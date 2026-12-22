@@ -38,6 +38,7 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
     }
     for args in [
         &["agent", "inspect"][..],
+        &["agent", "models"],
         &["settings", "show"],
         &["settings", "patch", "--json", "{}"],
     ] {
@@ -99,19 +100,25 @@ impl Port for Gateway {
     }
 
     fn send(&mut self, request: Request) -> Result<Response, HttpError> {
-        assert_eq!(request.method, "POST");
-        assert_eq!(
-            request.uri,
-            "https://gateway.example/control/v1/subagents/reviewer"
-        );
-        assert_eq!(
-            request.headers,
-            [Header::text("content-type", "application/json").unwrap()]
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-            json!({"task":"review", "input":"line one\n\"two\" €\n"})
-        );
+        if request.method == "GET" {
+            assert_eq!(request.uri, "https://gateway.example/control/v1/subagents");
+            assert!(request.headers.is_empty());
+            assert!(request.body.is_empty());
+        } else {
+            assert_eq!(request.method, "POST");
+            assert_eq!(
+                request.uri,
+                "https://gateway.example/control/v1/subagents/reviewer"
+            );
+            assert_eq!(
+                request.headers,
+                [Header::text("content-type", "application/json").unwrap()]
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                json!({"task":"review", "input":"line one\n\"two\" €\n"})
+            );
+        }
         Ok(Response {
             status: self.status,
             headers: Vec::new(),
@@ -220,4 +227,94 @@ fn inspect_keeps_plain_output_short_and_lists_one_line_per_config_file() {
     let error = render(Reply::Config, route.as_bytes(), &mut Vec::new()).unwrap_err();
     assert!(matches!(error, ControlError::Inspection(_)));
     println!("{error}");
+}
+
+#[test]
+fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
+    let CommandRunOutcome::Rendered {
+        stdout, status: 0, ..
+    } = propose(&["--help"], false)
+    else {
+        panic!("expected help")
+    };
+    assert!(stdout.contains("dekopon agent models"), "{stdout}");
+    let CommandRunOutcome::Rendered {
+        stderr, status: 2, ..
+    } = propose(
+        &["agent", "spawn", "--model", "vendor/model", "review"],
+        false,
+    )
+    else {
+        panic!("expected usage")
+    };
+    assert!(stderr.trim_end().ends_with(MODELS_HINT), "{stderr}");
+    let capability = manifest::<Control>()
+        .unwrap()
+        .capabilities
+        .into_iter()
+        .find(|item| item.id.as_str() == "gateway-control.agent.models")
+        .unwrap();
+    assert_eq!(capability.effect, EffectKind::ReadOnly);
+    assert_eq!(
+        propose(&["agent", "models"], false),
+        CommandRunOutcome::Proposed {
+            capability: capability.id,
+            input: json!({}),
+            secret_use: None,
+        }
+    );
+}
+
+#[test]
+fn native_listing_aligns_names_and_marks_only_a_listed_current_model() {
+    let mut response = json!({
+        "you":"sol",
+        "models":[
+            {"name":"kimi","upstream":"moonshotai/kimi-k3.1-pro"},
+            {"name":"luna","upstream":"gpt-6-luna","description":"quick lookups and sorting"},
+            {"name":"sol","upstream":"gpt-6.2-sol","description":"writing and checking code"}
+        ]
+    });
+    let format = |value| {
+        serde_json::from_value::<models::Listing>(value)
+            .unwrap()
+            .to_string()
+    };
+    let page = "kimi  moonshotai/kimi-k3.1-pro\nluna  gpt-6-luna: quick lookups and sorting\nsol   gpt-6.2-sol: writing and checking code";
+    assert_eq!(format(response.clone()), format!("{page} [you]\n"));
+    response["models"][2]["upstream"] = json!("gpt\n6.2\u{2028}sol");
+    assert_eq!(
+        format(response.clone()),
+        format!("{} [you]\n", page.replace("gpt-6.2-sol", "gpt 6.2 sol"))
+    );
+    response["models"][2]["upstream"] = json!("gpt-6.2-sol");
+    response["you"] = json!(null);
+    assert_eq!(format(response.clone()), format!("{page}\n"));
+    response["models"] = json!([]);
+    assert_eq!(
+        format(response),
+        "No models available, so do the work yourself.\n"
+    );
+}
+#[test]
+fn native_models_passes_on_the_gateway_hint_outside_a_turn_or_job() {
+    let reason = "list models from a turn or a job";
+    let result = provider::with_port(
+        Gateway {
+            status: 404,
+            reason,
+        },
+        || {
+            provider::invoke_native::<Control>(
+                "gateway-control.agent.models",
+                "{}",
+                NativeStdio {
+                    stdin: None,
+                    stdout: Box::new(io::sink()),
+                },
+            )
+        },
+    );
+    assert_eq!(result.status, 1);
+    assert_eq!(result.stderr, format!("{reason}\n"));
 }

@@ -257,6 +257,7 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
 fn a_model_api_key_variable_is_absent_or_usable_and_never_silently_empty() {
     let variable = "DEKOPON_GATEWAYD_TEST_MODEL_KEY_4F1A62";
     let model = |api_key_env: Option<&str>| ModelConfig::OpenaiCompatible {
+        description: None,
         effort: None,
         ca_bundles: Default::default(),
         name: "fast".to_owned(),

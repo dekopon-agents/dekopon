@@ -1,3 +1,4 @@
+mod models;
 mod spawn;
 
 use std::{fmt, io};
@@ -15,6 +16,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spawn::{Spawn, SpawnInput};
 
+const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
+
 struct Control;
 
 #[derive(Parser)]
@@ -26,7 +29,7 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the current agent or delegate a task
+    /// Inspect the agent or delegate a task. `dekopon agent models` lists names in one gateway request
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,
@@ -45,7 +48,10 @@ enum AgentOperation {
         after_help = "To check a merged change, pipe the long list through grep.\n  dekopon agent inspect --config | grep ' routes.yaml$'\nCompare column two with the file's sha from GitHub Contents at the merged revision."
     )]
     Inspect(InspectInput),
+    /// List models you can spawn and mark the current model with [you]
+    Models,
     /// Run a task on another model with optional text from stdin and print its answer
+    #[command(after_help = MODELS_HINT)]
     Spawn(SpawnInput),
 }
 
@@ -67,13 +73,16 @@ impl Provider for Control {
     const DESCRIPTION: &'static str =
         "Inspect the agent, delegate tasks and manage personal settings";
     type Args = Command;
-    type Capabilities = (Inspect, ReadSettings, PatchSettings, Spawn);
+    type Capabilities = (Inspect, ReadSettings, PatchSettings, Spawn, models::Models);
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         let proposal = match args.resource {
             Resource::Agent {
                 operation: AgentOperation::Spawn(input),
             } => return Ok(Proposal::to::<Spawn>(input)),
+            Resource::Agent {
+                operation: AgentOperation::Models,
+            } => Proposal::to::<models::Models>(Input {}),
             Resource::Agent {
                 operation: AgentOperation::Inspect(input),
             } => Proposal::to::<Inspect>(input),
@@ -248,16 +257,20 @@ enum Reply {
     Config,
     Json,
     Answer,
+    Models,
 }
 
 fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result<(), ControlError> {
     let response = http
         .send(request)
-        .map_err(|error| ControlError::Request(error.code))?;
+        .map_err(|error| match (&reply, error.code) {
+            (Reply::Answer, HttpErrorCode::Denied) => ControlError::SpawnDenied,
+            _ => ControlError::Request(error.code),
+        })?;
     if response.status != 200 {
         return Err(match reply {
             Reply::Json | Reply::Route | Reply::Config => ControlError::Refused(response.status),
-            Reply::Answer => spawn::refusal(response),
+            Reply::Answer | Reply::Models => spawn::refusal(response),
         });
     }
     render(reply, &response.body, out)
@@ -282,6 +295,11 @@ fn render(reply: Reply, body: &[u8], out: &mut impl io::Write) -> Result<(), Con
             }
             return Ok(());
         }
+        Reply::Models => {
+            let listing =
+                serde_json::from_slice::<models::Listing>(body).map_err(ControlError::Listing)?;
+            return write!(out, "{listing}").map_err(output);
+        }
         Reply::Json | Reply::Answer => out.write_all(body).map_err(output)?,
     }
     out.write_all(b"\n").map_err(output)
@@ -294,11 +312,13 @@ enum ControlError {
     Request(HttpErrorCode),
     Refused(u16),
     InvalidModel,
+    SpawnDenied,
+    Listing(serde_json::Error),
     Input(io::ErrorKind),
     TooLarge,
     Encode(serde_json::Error),
     Inspection(serde_json::Error),
-    SpawnRefused(u16, String),
+    OperationRefused(u16, String),
     Output(io::ErrorKind),
 }
 
@@ -311,6 +331,8 @@ impl fmt::Display for ControlError {
                 f,
                 "the broker could not send the gateway control request: {code}"
             ),
+            Self::SpawnDenied => f.write_str(MODELS_HINT),
+            Self::Listing(error) => write!(f, "could not read the gateway model list: {error}"),
             Self::InvalidModel => {
                 f.write_str("model must match [a-z0-9][a-z0-9._-]* and be at most 64 bytes")
             }
@@ -323,7 +345,7 @@ impl fmt::Display for ControlError {
                 f,
                 "invalid inspection response: {error}. Check that the gateway and plugin versions match."
             ),
-            Self::SpawnRefused(_, reason) => f.write_str(reason),
+            Self::OperationRefused(_, reason) => f.write_str(reason),
             Self::Refused(status) => {
                 write!(f, "gateway request failed with HTTP status {status}")
             }
@@ -338,13 +360,17 @@ impl Failure for ControlError {
     fn code(&self) -> Code {
         Code::new(match self {
             Self::Endpoint(_) | Self::Build(_) => "invalid-endpoint",
-            Self::Request(_) => "http-failed",
-            Self::InvalidModel | Self::Input(_) | Self::TooLarge | Self::SpawnRefused(400, _) => {
+            Self::Request(_) | Self::SpawnDenied => "http-failed",
+            Self::Listing(_) => "invalid-response",
+            Self::InvalidModel
+            | Self::Input(_)
+            | Self::TooLarge
+            | Self::OperationRefused(400, _) => {
                 return Code::INVALID_INPUT;
             }
             Self::Encode(_) => "encoding-failed",
             Self::Inspection(_) => "invalid-inspection",
-            Self::Refused(_) | Self::SpawnRefused(_, _) => "gateway-refused",
+            Self::Refused(_) | Self::OperationRefused(_, _) => "gateway-refused",
             Self::Output(_) => "output-failed",
         })
     }

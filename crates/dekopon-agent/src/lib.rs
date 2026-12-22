@@ -51,6 +51,7 @@ use thiserror::Error;
 use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
+pub mod arrival;
 pub mod attachment;
 pub mod grant;
 pub mod improvement;
@@ -1576,11 +1577,15 @@ impl BrokerLeg {
                 }
             }
             InvocationOutcome::Denied => CapabilityCallResult::Denied {
-                reason: result
-                    .detail
-                    .map(|detail| detail.message)
-                    .or(result.error)
-                    .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                reason: match result.detail {
+                    Some(detail) => detail.message,
+                    None => dekopon_broker_protocol::pre_execution_denial(
+                        capability,
+                        result
+                            .error
+                            .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                    ),
+                },
             },
             InvocationOutcome::Failed => match result.exit_status {
                 Some(status) => CapabilityCallResult::Exited {
