@@ -32,7 +32,7 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the agent or delegate a task. Run `dekopon agent models` for names and shared costs
+    /// Inspect the agent or delegate a task. Run `dekopon agent models` for names (one read)
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,
@@ -48,7 +48,7 @@ enum Resource {
 enum AgentOperation {
     /// Read the configured model and limits for this agent's current route
     Inspect,
-    /// List subagent models, limits and shared budget
+    /// List models you can spawn and mark the current model with [you]
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = MODELS_HINT)]
@@ -231,7 +231,7 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
         Reply::Models => {
             let listing = serde_json::from_slice::<models::Listing>(&response.body)
                 .map_err(ControlError::Listing)?;
-            writeln!(out, "{listing}")
+            write!(out, "{listing}")
         }
         Reply::Json | Reply::Answer => out
             .write_all(&response.body)
@@ -252,7 +252,7 @@ enum ControlError {
     Input(io::ErrorKind),
     TooLarge,
     Encode(serde_json::Error),
-    SpawnRefused(u16, String),
+    OperationRefused(u16, String),
     Output(io::ErrorKind),
 }
 
@@ -275,7 +275,7 @@ impl fmt::Display for ControlError {
                 f.write_str("the task and input exceed the gateway request size limit")
             }
             Self::Encode(error) => write!(f, "could not encode the task and input: {error}"),
-            Self::SpawnRefused(_, reason) => f.write_str(reason),
+            Self::OperationRefused(_, reason) => f.write_str(reason),
             Self::Refused(status) => {
                 write!(f, "gateway request failed with HTTP status {status}")
             }
@@ -292,11 +292,14 @@ impl Failure for ControlError {
             Self::Endpoint(_) | Self::Build(_) => "invalid-endpoint",
             Self::Request(_) | Self::SpawnDenied => "http-failed",
             Self::Listing(_) => "invalid-response",
-            Self::InvalidModel | Self::Input(_) | Self::TooLarge | Self::SpawnRefused(400, _) => {
+            Self::InvalidModel
+            | Self::Input(_)
+            | Self::TooLarge
+            | Self::OperationRefused(400, _) => {
                 return Code::INVALID_INPUT;
             }
             Self::Encode(_) => "encoding-failed",
-            Self::Refused(_) | Self::SpawnRefused(_, _) => "gateway-refused",
+            Self::Refused(_) | Self::OperationRefused(_, _) => "gateway-refused",
             Self::Output(_) => "output-failed",
         })
     }

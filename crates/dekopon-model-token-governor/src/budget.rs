@@ -271,7 +271,7 @@ impl Refusal {
     }
 
     fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice<'_>) -> fmt::Result {
-        let window = self.meter;
+        let window = WindowName(self.meter);
         let (subject, has, its, whole, item) = match voice {
             Voice::First => (
                 "I'm".to_owned(),
@@ -340,9 +340,12 @@ impl fmt::Display for GuestRefusal<'_> {
     }
 }
 
-impl fmt::Display for MeterKind {
+#[derive(Clone, Copy)]
+struct WindowName(MeterKind);
+
+impl fmt::Display for WindowName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self.0 {
             MeterKind::Fixed { period } => match period.as_secs() {
                 3_600 => formatter.write_str("hourly window"),
                 86_400 => formatter.write_str("daily window"),

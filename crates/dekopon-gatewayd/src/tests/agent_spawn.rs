@@ -289,22 +289,13 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
             .iter()
             .any(|tool| tool.name == "bash" && tool.description.contains("dekopon agent models"))
     );
-    let listing = tool_message(&writer, 1);
-    assert!(listing.starts_with("local-qwen    default  qwen3\nsecond-model  low      qwen3: quick lookups [you]\n\nEach subagent gets up to 25 s and 10 steps, and shares your 19 remaining capability calls."), "{listing}");
-    assert!(
-        listing.contains("Tokens left: 999.9k of 1M (5-hour rolling window)."),
-        "{listing}"
+    assert_eq!(
+        tool_message(&writer, 1),
+        "local-qwen    qwen3\nsecond-model  qwen3: quick lookups [you]\n[exit code: 0]"
     );
-    let child = tool_message(&reviewer, 1);
-    assert!(
-        child.starts_with(
-            "local-qwen    default  qwen3 [you]\nsecond-model  low      qwen3: quick lookups\n"
-        ),
-        "{child}"
-    );
-    assert!(
-        child.contains("shares your 17 remaining capability calls."),
-        "{child}"
+    assert_eq!(
+        tool_message(&reviewer, 1),
+        "local-qwen    qwen3 [you]\nsecond-model  qwen3: quick lookups\n[exit code: 0]"
     );
     assert_eq!(tool_message(&writer, 2), "No issues found.\n[exit code: 0]");
     assert_eq!(
@@ -353,7 +344,6 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
     .store;
     let mut bound = route(&routes, "writer");
     bound.thread_models = Arc::new(routes.models.clone());
-    bound.script_timeout = Duration::from_secs(20);
     store
         .patch_settings(
             &"alice".parse().unwrap(),
@@ -389,6 +379,8 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
         if index == 0 {
             inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
             inbound.message_id = MessageId::Native(root.into());
+            inbound.conversation.container = Some("t0123abc".into());
+            inbound.conversation.id = "d0123abc".into();
             inbound.conversation.thread = Some(root.into());
             inbound.reply = ReplyTarget::Slack {
                 channel: "d0123abc".into(),
@@ -414,14 +406,15 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
         )
         .await;
         assert_eq!(writer.requests(), index);
-        let page = tool_message(&reviewer, 2 * index + 1);
-        assert!(
-            page.starts_with("local-qwen    default  qwen3 [you]\n"),
-            "{page}"
+        assert_eq!(
+            reviewer.requests(),
+            2 * (index + 1),
+            "{:?}",
+            driver.replies()
         );
-        assert!(
-            page.contains("up to 15 s") && !page.contains("Tokens left:"),
-            "{page}"
+        assert_eq!(
+            tool_message(&reviewer, 2 * index + 1),
+            "local-qwen    qwen3 [you]\nsecond-model  qwen3: quick lookups\n[exit code: 0]"
         );
     }
     runner.thread_owner.drain().await;
@@ -454,10 +447,10 @@ async fn a_followed_turn_lists_and_spawns_and_a_stop_ends_child_inference_and_co
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         runner.follow = Some(Arc::clone(&table));
         let runner = Arc::new(runner);
-        let mut inbound = message_from(SUBJECT, "Another opinion?");
-        inbound.conversation = direct("second");
-        inbound.conversation.thread = Some("1700000000.000001".into());
-        inbound.addressed = Some(false);
+        let mut inbound = owned_slack_message("Another opinion?", true);
+        inbound.transport = bound.transport.to_string();
+        inbound.thread_continuation = None;
+        inbound.slack_private_follow = true;
         let key = bound.follow_key(&inbound.conversation);
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
@@ -489,7 +482,12 @@ async fn a_followed_turn_lists_and_spawns_and_a_stop_ends_child_inference_and_co
             runner.gate.cancel_invitation(&key, invitation, &stop);
             table.finish_group_stop(&key, invitation).unwrap();
         };
-        tokio::join!(turn, stop_child);
+        tokio::pin!(turn);
+        tokio::select! {
+            () = &mut turn => panic!("turn ended before the stop: {:?}, {} requests", driver.replies(), writer.requests()),
+            () = stop_child => {}
+        }
+        turn.await;
         runner.thread_owner.drain().await;
         assert!(tool_message(&writer, 1).contains("quick lookups [you]"));
         assert_eq!(writer.requests(), 2);

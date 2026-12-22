@@ -815,6 +815,10 @@ pub enum ImageModality {
     Image,
 }
 
+pub(crate) const LINE_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
 impl ModelConfig {
     pub(crate) fn description(&self) -> Option<&str> {
         match self {
@@ -2943,11 +2947,10 @@ fn resolve_with_service(
     let mut model_names = BTreeSet::new();
     for model in &config.models {
         let name = model.name().to_owned();
-        if model.description().is_some_and(|text| {
-            text.contains([
-                '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
-            ])
-        }) {
+        if model
+            .description()
+            .is_some_and(|text| text.contains(LINE_BREAKS))
+        {
             problems.push(ConfigProblem::MultilineModelDescription { name: name.clone() });
         }
         if name.trim().is_empty() {
@@ -5849,8 +5852,7 @@ routes:
     }
 
     #[test]
-    fn bedrock_reports_a_multiline_description_alongside_other_model_errors()
-     {
+    fn bedrock_reports_a_multiline_description_alongside_other_model_errors() {
         use super::ConfigProblem;
         let document = router_document(
             "bedrock",

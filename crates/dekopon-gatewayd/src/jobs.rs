@@ -1432,6 +1432,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_keeps_the_model_at_launch_across_later_failovers() {
+        let routes = routes().await;
+        let mut turn = None;
+        let job = Job::start(quiet(), |mut context| {
+            let (calls, route) = context.calls.as_mut().unwrap();
+            let current = calls.track(&route.model);
+            current.send_replace(Arc::clone(&routes.models["local-qwen"]));
+            turn = Some(current);
+            context
+        })
+        .await;
+        let (attestation, invocation) = job.run();
+        let parent = job.parent(&attestation, &invocation);
+        assert_eq!(parent.model.name(), "local-qwen");
+        assert!(turn.unwrap().is_closed(), "the job still follows the turn");
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_jobs_cancel_cancels_the_child_of_its_call() {
         let job = Job::start(quiet(), |context| context).await;
         let (attestation, invocation) = job.run();

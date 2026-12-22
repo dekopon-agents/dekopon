@@ -1,16 +1,16 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    body::{Body, HttpBody as _},
+    body::Body,
     extract::State,
-    http::{Method, Request, StatusCode, header::CONTENT_TYPE},
+    http::{Request, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse as _, Response},
 };
 use dekopon_broker_protocol::{
     TraceParent,
     gateway_control::{
         MODELS_OPERATION, Refusal, RequestBody, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
-        SUBAGENTS_PATH, Standing,
+        SUBAGENTS_PATH, SubagentListing, SubagentModel,
     },
 };
 use dekopon_core::strict_json;
@@ -19,23 +19,12 @@ use tracing::Instrument as _;
 
 use crate::children::{ChildRefusal, MODEL_NAME_BYTES, Task, named};
 
-use super::{Control, Refused, clock, refuse, verify};
+use super::{Control, Refused, clock, refuse, verify, verify_get};
 
 const REFUSAL_BYTES: usize = 512;
 
 pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
-    if request.method() != Method::GET || !request.body().is_end_stream() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let scope = match verify(
-        &state,
-        request.uri(),
-        request.headers(),
-        MODELS_OPERATION,
-        RequestBody::Empty,
-    )
-    .await
-    {
+    let scope = match verify_get(&state, request, MODELS_OPERATION).await {
         Ok(assertion) => assertion.scope,
         Err(status) => return status.into_response(),
     };
@@ -45,7 +34,23 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
             "list models from a turn or a job".to_owned(),
         );
     };
-    axum::Json(state.children.listing(&parent)).into_response()
+    let mut you = None;
+    let models = state
+        .children
+        .available(&parent)
+        .map(|model| {
+            let name = model.name();
+            if name == parent.model.name() {
+                you = Some(name);
+            }
+            SubagentModel {
+                name,
+                upstream: model.vendor_model(),
+                description: model.description(),
+            }
+        })
+        .collect();
+    axum::Json(SubagentListing { you, models }).into_response()
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -108,7 +113,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     let Some(model) = model else {
         return text(
             StatusCode::NOT_FOUND,
-            "invalid model name; run `dekopon agent models`".to_owned(),
+            "unknown model; run `dekopon agent models`".to_owned(),
         );
     };
     let Some(Spawn { task, input }) = strict_json::object(&bytes)
@@ -153,44 +158,31 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         .await;
     span.record("subagent.outcome", outcome_name(&outcome));
     let choices = |reason| {
-        let usable = state
-            .children
-            .registered(&parent)
-            .filter_map(|row| match row.standing {
-                Standing::Usable => Some(row.name),
-                Standing::OutsideBudget => None,
-            });
-        with_choices(reason, usable)
+        with_choices(
+            reason,
+            state.children.available(&parent).map(|model| model.name()),
+        )
     };
     let (status, line) = match outcome {
         Ok(answer) => return text(StatusCode::OK, answer),
         Err(ChildRefusal::UnknownModel) => (
             StatusCode::NOT_FOUND,
-            choices(format!("no model is named {model}")),
+            choices(format!("unknown model {model}")),
         ),
         Err(ChildRefusal::UnbudgetedModel) => (
             StatusCode::CONFLICT,
-            choices(format!("{model} is outside your token budget")),
+            choices(format!("unbudgeted model {model}")),
         ),
-        Err(ChildRefusal::Busy) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "no room for another subagent now; try again when one finishes".to_owned(),
-        ),
-        Err(ChildRefusal::OverBudget(refusal)) => (
-            StatusCode::BAD_GATEWAY,
-            format!("{refusal} Subagents share this budget, so another model won't help."),
-        ),
-        Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, failure(&model, &reason)),
+        Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
+        Err(ChildRefusal::OverBudget(refusal)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
+        Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
         Err(ChildRefusal::Cancelled) => (StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
         Err(ChildRefusal::Deadline(after)) => (
             StatusCode::GATEWAY_TIMEOUT,
-            format!(
-                "deadline after {} s; try a smaller task in a fresh script",
-                after.as_secs()
-            ),
+            format!("deadline after {} s", after.as_secs()),
         ),
     };
-    text(status, line)
+    text(status, refusal_line(line))
 }
 
 fn with_choices<'a>(mut line: String, names: impl Iterator<Item = &'a str>) -> String {
@@ -224,22 +216,12 @@ fn with_choices<'a>(mut line: String, names: impl Iterator<Item = &'a str>) -> S
     line
 }
 
-fn failure(model: &str, reason: &str) -> String {
-    const HINT: &str = "; try again, or use another model";
-    let mut line = format!("{model} failed:");
-    let limit = REFUSAL_BYTES - HINT.len();
-    for word in reason.split_whitespace() {
-        line.push(' ');
-        if line.len() + word.len() > limit {
-            line.push_str(&word[..word.floor_char_boundary(limit.saturating_sub(line.len()))]);
-            line.truncate(line.floor_char_boundary(limit - '…'.len_utf8()));
-            line.push('…');
-            break;
-        }
-        line.push_str(word);
+fn refusal_line(mut line: String) -> String {
+    if line.len() > REFUSAL_BYTES {
+        line.truncate(line.floor_char_boundary(REFUSAL_BYTES - '…'.len_utf8()));
+        line.push('…');
     }
-    line.push_str(HINT);
-    line
+    line.replace(crate::config::LINE_BREAKS, " ")
 }
 
 const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
@@ -352,8 +334,8 @@ async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
 fn refusals_keep_whole_choices_and_the_next_step_in_one_provider_line() {
     let models: Vec<_> = (0..40).map(|i| format!("{i:064}")).collect();
     for reason in [
-        format!("no model is named {}", "x".repeat(64)),
-        format!("{} is outside your token budget", "x".repeat(64)),
+        format!("unknown model {}", "x".repeat(64)),
+        format!("unbudgeted model {}", "x".repeat(64)),
     ] {
         let line = with_choices(reason, models.iter().map(String::as_str));
         assert!(line.len() <= 512);
@@ -371,10 +353,10 @@ fn refusals_keep_whole_choices_and_the_next_step_in_one_provider_line() {
             format!("{} more in `dekopon agent models`", 40 - names.len())
         );
     }
-    let line = failure(&"x".repeat(64), &"issue\r\n€ ".repeat(512));
+    let line = refusal_line("issue\r\n€ ".repeat(512));
     assert!(line.len() <= 512);
     assert_eq!(line.lines().count(), 1);
-    assert!(line.ends_with("…; try again, or use another model"));
+    assert!(line.ends_with('…'));
     assert_eq!(
         with_choices("unknown".into(), std::iter::empty()),
         "unknown; no models available, so do the work yourself"

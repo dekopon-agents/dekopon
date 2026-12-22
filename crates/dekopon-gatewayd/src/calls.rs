@@ -42,7 +42,6 @@ pub(crate) struct ParentCall {
     pub(crate) tree: TreeContext,
     pub(crate) origin: Arc<Origin>,
     pub(crate) model: Arc<ModelConfig>,
-    pub(crate) cutoff: Option<tokio::time::Instant>,
 }
 
 impl ParentCall {
@@ -72,10 +71,6 @@ enum Running {
     Configured,
     Turn(tokio::sync::watch::Receiver<Arc<ModelConfig>>),
     Selected(Arc<ModelConfig>),
-    Child {
-        model: Arc<ModelConfig>,
-        cutoff: tokio::time::Instant,
-    },
 }
 
 pub(crate) struct Watch {
@@ -89,12 +84,11 @@ impl Watch {
         calls: Arc<LiveCalls>,
         origin: Arc<Origin>,
         model: Arc<ModelConfig>,
-        cutoff: tokio::time::Instant,
     ) -> Arc<Self> {
         Arc::new(Self {
             calls,
             origin,
-            running: Running::Child { model, cutoff },
+            running: Running::Selected(model),
         })
     }
 }
@@ -102,15 +96,13 @@ impl Watch {
 impl CallWatch for Watch {
     fn begin(&self, call: CallStart<'_>) -> Box<dyn Send> {
         let invocation = call.invocation.clone();
-        let (model, cutoff) = match &self.running {
-            Running::Configured => (Arc::clone(&self.origin.route.model), None),
-            Running::Turn(model) => (Arc::clone(&model.borrow()), None),
-            Running::Selected(model) => (Arc::clone(model), None),
-            Running::Child { model, cutoff } => (Arc::clone(model), Some(*cutoff)),
+        let model = match &self.running {
+            Running::Configured => Arc::clone(&self.origin.route.model),
+            Running::Turn(model) => Arc::clone(&model.borrow()),
+            Running::Selected(model) => Arc::clone(model),
         };
         let entry = Arc::new(ParentCall {
             model,
-            cutoff,
             claim: call.claim.cloned(),
             principal: call.principal.cloned(),
             gate: call.gate.cloned(),

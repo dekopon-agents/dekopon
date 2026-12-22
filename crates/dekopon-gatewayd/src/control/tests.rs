@@ -854,32 +854,22 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
-    use dekopon_model_token_governor::{Budget, HistoryRow, MeterSpec, Tokens, UnixMillis};
+    use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
     let now = UnixMillis::now();
     let agent = "reviewer".parse::<dekopon_core::AgentId>().unwrap();
     let budget = Budget::new(
-        agent.clone(),
-        Some(["local-qwen".to_owned()].into()),
+        agent,
+        Some(["second-model".to_owned()].into()),
         &[MeterSpec::Rolling {
-            limit: Tokens(400),
+            limit: Tokens(1_000_000),
             period: Duration::from_secs(5 * 3600),
         }],
         now,
     );
     let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
-    fixture.metering.restore(
-        now,
-        &[HistoryRow {
-            agent,
-            model: "local-qwen".to_owned(),
-            at: now,
-            tokens: Tokens(500),
-        }],
-    );
     let listener = Subagents::serve(&fixture).await;
-    let short = fixture.tree(Duration::from_secs(3));
-    short.calls().charge().unwrap();
-    let reviewer = fixture.register(&local_claim("reviewer"), &short, None);
+    let tree = fixture.tree(Duration::from_secs(60));
+    let reviewer = fixture.register(&local_claim("reviewer"), &tree, None);
     let scope = parent_scope("reviewer", &reviewer);
     let url = format!("{}{SUBAGENTS_PATH}", listener.origin);
     let request = |method, operation: &str, hash| {
@@ -920,24 +910,33 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     assert_eq!(response.status(), StatusCode::OK);
     let listing: serde_json::Value =
         serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-    assert_eq!(listing["you"], "local-qwen");
     assert_eq!(
-        listing["models"],
-        json!([
-            {"name":"local-qwen","upstream":"qwen3","standing":"usable"},
-            {"name":"second-model","upstream":"qwen3","standing":"outsideBudget","description":"quick lookups","effort":"low"}
-        ])
+        listing,
+        json!({"you": null, "models": [
+            {"name":"second-model","upstream":"qwen3","description":"quick lookups"}
+        ]})
     );
-    assert_eq!(listing["room"]["callsLeft"], 7);
-    assert_eq!(listing["room"]["seconds"], 25);
-    assert_eq!(
-        listing["room"]["steps"],
-        fixture.call(&reviewer).origin.route.limits.max_steps
-    );
-    assert_eq!(
-        listing["room"]["quota"],
-        json!([{"left":0,"limit":400,"window":"5-hour rolling window"}])
-    );
+    for name in ["local-qwen", "missing-model"] {
+        let (status, reason) = listener.spawn(scope.clone(), name, "say hi").await;
+        let (expected, prefix) = if name == "local-qwen" {
+            (409, "unbudgeted")
+        } else {
+            (404, "unknown")
+        };
+        assert_eq!(status, expected);
+        assert_eq!(
+            reason,
+            format!("{prefix} model {name}; you can use second-model")
+        );
+    }
+    for model in listing["models"].as_array().unwrap() {
+        assert_eq!(
+            listener
+                .spawn(scope.clone(), model["name"].as_str().unwrap(), "say hi")
+                .await,
+            (200, "child answer".to_owned())
+        );
+    }
     assert!(openapi()["paths"][SUBAGENTS_PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["models"].is_object());
     drop(reviewer);
     let missing = get().send().await.unwrap();
@@ -979,12 +978,9 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
     for (model, reason) in [
         (
             "missing-model",
-            "no model is named missing-model; you can use local-qwen, second-model",
+            "unknown model missing-model; you can use local-qwen, second-model",
         ),
-        (
-            "local%2Dqwen",
-            "invalid model name; run `dekopon agent models`",
-        ),
+        ("local%2Dqwen", "unknown model; run `dekopon agent models`"),
     ] {
         assert_eq!(
             subagents.spawn(writer_scope.clone(), model, "say hi").await,
@@ -1041,7 +1037,7 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
             .await,
         (
             409,
-            "second-model is outside your token budget; you can use local-qwen".to_owned()
+            "unbudgeted model second-model; you can use local-qwen".to_owned()
         )
     );
     let (status, over_budget) = subagents
@@ -1058,10 +1054,7 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
         subagents
             .spawn(parent_scope("writer", &late), "local-qwen", "say hi")
             .await,
-        (
-            504,
-            "deadline after 0 s; try a smaller task in a fresh script".to_owned()
-        )
+        (504, "deadline after 0 s".to_owned())
     );
     let unknown_member =
         serde_json::to_vec(&json!({"task": "say hi", "input": "", "model": "x"})).unwrap();
@@ -1129,13 +1122,7 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
     };
     let (waiting, refused) = tokio::join!(waiting, refused);
 
-    assert_eq!(
-        refused,
-        (
-            429,
-            "no room for another subagent now; try again when one finishes".to_owned()
-        )
-    );
+    assert_eq!(refused, (429, "busy".to_owned()));
     assert_eq!(waiting, (502, "cancelled".to_owned()));
 }
 

@@ -162,11 +162,11 @@ pub fn openapi() -> serde_json::Value {
             (SUBAGENTS_PATH): {
                 "get": {
                     "operationId": "listSubagentModels",
-                    "summary": "List registered subagent models and limits for a live turn or job",
+                    "summary": "List available subagent models for a live turn or job",
                     "security": [{"brokerAssertion": []}],
                     "responses": {
                         "200": {
-                            "description": "Models, current model and shared budget",
+                            "description": "Spawn names, upstream models, optional descriptions and the current model if listed",
                             "content": {"application/json": {"schema": inline_schema::<dekopon_broker_protocol::gateway_control::SubagentListing<'_>>()}}
                         },
                         "400": {"description": "Unexpected request input"},
@@ -344,19 +344,26 @@ async fn verify(
         })
 }
 
-async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+async fn verify_get(
+    state: &Control,
+    request: Request<Body>,
+    operation: &str,
+) -> Result<VerifiedAssertion, StatusCode> {
     if request.method() != Method::GET || !request.body().is_end_stream() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST);
     }
-    let scope = match verify(
-        &state,
+    verify(
+        state,
         request.uri(),
         request.headers(),
-        INSPECT_OPERATION,
+        operation,
         RequestBody::Empty,
     )
     .await
-    {
+}
+
+async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let scope = match verify_get(&state, request, INSPECT_OPERATION).await {
         Ok(assertion) => assertion.scope,
         Err(status) => return status.into_response(),
     };

@@ -101,7 +101,6 @@ pub struct AgentInspection {
 pub struct SubagentListing<'a> {
     pub you: Option<&'a str>,
     pub models: Vec<SubagentModel<'a>>,
-    pub room: SubagentRoom,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -111,32 +110,6 @@ pub struct SubagentModel<'a> {
     pub upstream: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<&'static str>,
-    pub standing: Standing,
-}
-
-#[derive(Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum Standing {
-    Usable,
-    OutsideBudget,
-}
-
-#[derive(Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SubagentRoom {
-    pub seconds: u64,
-    pub steps: u32,
-    pub calls_left: u32,
-    pub quota: Vec<TokenQuota>,
-}
-
-#[derive(Serialize, schemars::JsonSchema)]
-pub struct TokenQuota {
-    pub left: u64,
-    pub limit: u64,
-    pub window: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]

@@ -4,10 +4,7 @@ use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
-use dekopon_broker_protocol::{
-    BrokerClient,
-    gateway_control::{Standing, SubagentListing, SubagentModel, SubagentRoom, TokenQuota},
-};
+use dekopon_broker_protocol::BrokerClient;
 use dekopon_model::{error::InferenceError, model::CompletionOptions};
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads};
@@ -104,65 +101,22 @@ impl Children {
         }
     }
 
-    pub(crate) fn listing<'a>(&self, parent: &'a ParentCall) -> SubagentListing<'a> {
-        let route = &parent.origin.route;
-        let calls = parent.tree.calls();
-        let quota = self
-            .metering
-            .statuses(&route.agent)
-            .into_iter()
-            .flatten()
-            .map(|(kind, status)| TokenQuota {
-                left: status.remaining.max(0).cast_unsigned(),
-                limit: status.limit.0,
-                window: kind.to_string(),
-            })
-            .collect();
-        SubagentListing {
-            you: named(parent.model.name()).then(|| parent.model.name()),
-            models: self.registered(parent).collect(),
-            room: SubagentRoom {
-                seconds: self.duration(parent, route.script_timeout).as_secs(),
-                steps: route.limits.max_steps,
-                calls_left: calls.maximum().saturating_sub(calls.used()),
-                quota,
-            },
-        }
-    }
-
-    pub(crate) fn registered<'a>(
+    pub(crate) fn available<'a>(
         &self,
         parent: &'a ParentCall,
-    ) -> impl Iterator<Item = SubagentModel<'a>> {
+    ) -> impl Iterator<Item = &'a ModelConfig> {
         parent
             .origin
             .routes
             .models
             .values()
-            .filter(|model| named(model.name()))
-            .map(|model| SubagentModel {
-                name: model.name(),
-                upstream: model.vendor_model(),
-                description: model.description(),
-                effort: model.effort().map(dekopon_core::Effort::label),
-                standing: if self
-                    .metering
-                    .covers(&parent.origin.route.agent, model.name())
-                {
-                    Standing::Usable
-                } else {
-                    Standing::OutsideBudget
-                },
+            .map(AsRef::as_ref)
+            .filter(|model| {
+                named(model.name())
+                    && self
+                        .metering
+                        .covers(&parent.origin.route.agent, model.name())
             })
-    }
-
-    fn duration(&self, parent: &ParentCall, script: Duration) -> Duration {
-        let budget = script
-            .min(self.broker.frame.io_timeout)
-            .saturating_sub(CUTOFF_MARGIN);
-        parent.cutoff.map_or(budget, |end| {
-            budget.min(end.saturating_duration_since(tokio::time::Instant::now()))
-        })
     }
 
     async fn supervise(
@@ -185,7 +139,11 @@ impl Children {
         {
             return Err(ChildRefusal::UnbudgetedModel);
         }
-        let budget = self.duration(parent, parent.tree.remaining());
+        let budget = parent
+            .tree
+            .remaining()
+            .min(self.broker.frame.io_timeout)
+            .saturating_sub(CUTOFF_MARGIN);
         if budget.is_zero() {
             return Err(ChildRefusal::Deadline(budget));
         }
@@ -198,7 +156,7 @@ impl Children {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => Err(ChildRefusal::Deadline(budget)),
-            answer = self.child(parent, config, task, ticket, signal, cutoff) => answer,
+            answer = self.child(parent, config, task, ticket, signal) => answer,
         }
     }
 
@@ -209,7 +167,6 @@ impl Children {
         task: Task,
         ticket: Ticket,
         signal: CancelSignal,
-        cutoff: tokio::time::Instant,
     ) -> Result<String, ChildRefusal> {
         let mut client = BrokerClient::new(
             &self.broker.socket_path,
@@ -233,7 +190,6 @@ impl Children {
                 Arc::clone(&self.calls),
                 Arc::clone(&parent.origin),
                 Arc::clone(&config),
-                cutoff,
             ));
         let route = &parent.origin.route;
         let limits = PromptLimits {
@@ -649,9 +605,13 @@ pub(crate) mod tests {
         let directory = crate::tests::temporary();
         let mut document = crate::tests::document(directory.path());
         let mut model = document["models"][0].clone();
+        model["name"] = json!("vendor/model");
+        document["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(model.clone());
         model["name"] = json!("second-model");
         model["description"] = json!("quick lookups");
-        model["effort"] = json!("low");
         document["models"].as_array_mut().unwrap().push(model);
         document["routes"][0]["conversation"]["ids"] = json!(["first"]);
         document["routes"].as_array_mut().unwrap().push(json!({
