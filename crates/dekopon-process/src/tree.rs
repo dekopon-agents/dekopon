@@ -52,6 +52,23 @@ impl CallBudget {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct JobAssets(Arc<parking_lot::Mutex<Vec<u64>>>);
+
+impl JobAssets {
+    pub fn record(&self, id: u64) {
+        self.0.lock().push(id);
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.0.lock().retain(|number| *number != id);
+    }
+
+    pub fn take(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TreeContext {
     cancel: Vec<CancelSignal>,
@@ -63,6 +80,7 @@ pub struct TreeContext {
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
+    pub job_assets: Option<JobAssets>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
 }
 
@@ -118,6 +136,7 @@ impl TreeContext {
             limits,
             threads,
             usage: UsageMeter::default(),
+            job_assets: None,
             tool_output: None,
         }
     }

@@ -5905,7 +5905,7 @@ pub(crate) mod retention_tests {
             "local".to_owned(),
         );
         assert!(slot.take().is_empty(), "attach never sends");
-        slot.receive(vec![], vec![], vec![], vec![id], "asset.send", "send-1");
+        slot.receive([], vec![], vec![id], ("asset.send", "send-1"), None);
         assert_eq!(slot.remaining(), 3);
         assert_eq!(slot.take().pop().unwrap().bytes().unwrap(), png);
         slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
@@ -5914,7 +5914,7 @@ pub(crate) mod retention_tests {
             Arc::<SessionAssets>::clone(&session),
             "local".to_owned(),
         );
-        next.receive(vec![], vec![], vec![], vec![id], "asset.send", "send-2");
+        next.receive([], vec![], vec![id], ("asset.send", "send-2"), None);
         assert_eq!(next.remaining(), 4, "duplicate in next turn costs nothing");
         assert!(next.take().is_empty());
         assert_eq!(session.remove(id), Err(BlobError::Unauthorized));
@@ -6278,12 +6278,11 @@ pub(crate) mod retention_tests {
             let label = "a".repeat(length);
             let (fd, metadata) = received(b"\x89PNG\r\n\x1a\n", &label, AssetEncoding::Identity);
             let note = slot.receive(
-                vec![metadata],
-                vec![fd],
+                [(metadata, fd)],
                 vec![],
                 vec![],
-                "image.edit",
-                "invocation",
+                ("image.edit", "invocation"),
+                None,
             );
             assert!(note.contains(&"a".repeat(128)));
             assert!(!note.contains(&"a".repeat(129)));
@@ -6329,7 +6328,7 @@ pub(crate) mod retention_tests {
             let id = session
                 .register(fd, &metadata, "asset.attach", "invocation")
                 .unwrap();
-            let note = slot.receive(vec![], vec![], vec![], vec![id], "asset.send", "send");
+            let note = slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
             let expected = if index <= 10 {
                 format!(
                     "[gateway: chat-asset:{id} queued ({index} of 10 for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n"
@@ -6373,7 +6372,7 @@ pub(crate) mod retention_tests {
                 session,
                 "local".to_owned(),
             );
-            slot.receive(vec![], vec![], vec![], vec![id], "asset.send", "send");
+            slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
             if disposition != AssetDeliveryDisposition::Abandoned {
                 drop(slot.take());
             }

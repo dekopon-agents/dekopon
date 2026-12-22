@@ -4820,6 +4820,42 @@ fn a_script_without_job_control_collects_numbered_results_and_files_locally() {
 }
 
 #[test]
+fn local_foreground_deadline_prints_pending_and_partial_output_once() {
+    let outcome = run_with(
+        "echo done & wait; echo earlier & { echo partial; sleep 5; } & wait",
+        Limits {
+            timeout: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+    assert_eq!(outcome.output.matches("done").count(), 1);
+    assert!(
+        outcome
+            .output
+            .ends_with("[3]\nearlier\npartial\ndekopon-shell: script exceeded its 1000ms deadline"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn local_foreground_call_limit_returns_completed_calls_in_start_order() {
+    let outcome = run_with(
+        "probe upper --text one & probe upper --text two & probe upper --text three & wait",
+        Limits {
+            max_capability_calls: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.capability_calls, 2);
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert!(
+        outcome.output.ends_with("[3]\n{\"text\":\"ONE\"}\n{\"text\":\"TWO\"}\ndekopon-shell: the turn's capability-call budget of 2 is spent"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn foreground_work_uses_the_scripts_remaining_steps_and_memory() {
     let limits = Limits {
         max_steps: 2,

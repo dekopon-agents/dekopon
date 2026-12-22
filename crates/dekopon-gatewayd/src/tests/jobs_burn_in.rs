@@ -510,7 +510,10 @@ async fn job_words_without_cedar_grants_are_denied_and_foreign_commands_are_refu
             answer("disown"),
         ]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
-        for _ in 0..4 {
+        let denied = tool_output_of(&runner, &models, route(model_config()), message("try")).await;
+        assert!(denied.contains("Starting background jobs is not authorized. Run the command without `&`."), "{denied}");
+        assert_eq!(denied.matches("That background job action is not authorized. Run `cap --list` to see your grants.").count(), 3, "{denied}");
+        for _ in 1..4 {
             tool_output_of(&runner, &models, route(model_config()), message("try")).await;
         }
         assert!(runner.jobs.list(&JobOwner::of(&message("try"))).is_empty());
@@ -567,7 +570,7 @@ async fn a_foreground_job_ends_at_the_script_deadline_without_a_notice() {
         let (broker, _) =
             super::jobs_e2e::host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"]))
                 .await;
-        let models = ModelScript::new([script_call("sleep 30 & echo never"), answer("done")]);
+        let models = ModelScript::new([script_call("echo earlier & { echo partial; sleep 30; } & wait; echo never"), answer("done")]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
         runner.jobs.seal();
         let mut notices = runner.jobs.take_notices();
@@ -581,12 +584,12 @@ async fn a_foreground_job_ends_at_the_script_deadline_without_a_notice() {
         )
         .await;
         assert!(
-            output.contains("script exceeded its 1000ms deadline"),
+            output.ends_with("[2]\nearlier\npartial\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"),
             "{output}"
         );
         assert!(!output.contains("never"));
         assert_eq!(
-            finished(&runner.jobs.list(&owner)[0]),
+            finished(&runner.jobs.list(&owner)[1]),
             (JobOutcome::Deadline, ExitCode::TIMEOUT)
         );
         assert!(notices.try_recv().is_err());
@@ -594,7 +597,12 @@ async fn a_foreground_job_ends_at_the_script_deadline_without_a_notice() {
     .with_subscriber(dispatch)
     .await;
     let records = capture.records();
-    let row = event(&records, "job.finished");
+    let row = records
+        .iter()
+        .find(|row| {
+            row.field("message") == Some("job.finished") && row.field("job.id") == Some("2")
+        })
+        .unwrap();
     assert_eq!(row.field("job.foreground"), Some("true"));
     assert_eq!(row.field("job.outcome"), Some("deadline"));
 }

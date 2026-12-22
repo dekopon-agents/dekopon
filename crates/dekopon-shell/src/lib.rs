@@ -84,8 +84,8 @@ mod builtins;
 mod interp;
 mod job;
 pub use job::{
-    FINISHED_JOBS, JobControl, JobOutput, JobRefusal, JobResult, JobRoom, JobSeed, JobWait,
-    START_JOB_CAPABILITY,
+    FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRefusal, JobResult, JobRoom, JobSeed,
+    JobWait, START_JOB_CAPABILITY,
 };
 mod jq_worker;
 mod lexer;
@@ -532,6 +532,7 @@ impl From<&CapabilityCallResult> for ExitCode {
 
 #[derive(Debug)]
 pub struct SeedOutcome {
+    pub assets: Vec<u64>,
     pub exit_code: ExitCode,
     pub output: limits::OutputBuffer,
 }

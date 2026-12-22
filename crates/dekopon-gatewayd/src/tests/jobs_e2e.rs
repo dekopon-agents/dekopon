@@ -1219,6 +1219,72 @@ async fn job_results_keep_their_own_images_for_later_provider_inputs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_image_belongs_to_its_job_and_reports_retention_failures() {
+    for nested in [true, false] {
+        for retained in [true, false] {
+            let directory = temporary();
+            let mut responses = vec![plain_response(probe_listing())];
+            if nested {
+                responses.push(plain_response(probe_listing()));
+            }
+            responses.extend([
+                plain_response(upper_proposal("moon")),
+                asset_response(b"\x89PNG\r\n\x1a\nmoon", "image/png"),
+            ]);
+            let (broker, _) =
+                stub_with_host_actions(directory.path(), responses, FIXTURE_JOB_ACTIONS).await;
+            let script = if nested {
+                "{ probe upper --text moon & wait; jobs --result $!; } & wait; jobs --result $!"
+            } else {
+                "probe upper --text moon & wait; jobs --result $!"
+            };
+            let models = ModelScript::new([script_call(script), answer("done")]);
+            let mut runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+            if !retained {
+                Arc::get_mut(&mut runner).unwrap().assets =
+                    Arc::new(AssetStore::with_retention(1, Duration::from_secs(60), 0));
+            }
+            let held = (!nested).then(|| admitted(&runner.jobs, "other", "held").unwrap());
+            let output = tool_output_of(
+                &runner,
+                &models,
+                job_route(Duration::from_secs(10), Duration::from_secs(10)),
+                message("draw"),
+            )
+            .await;
+            drop(held);
+            let results = output
+                .lines()
+                .filter(|line| line.starts_with('{'))
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), if nested { 2 } else { 1 }, "{output}");
+            let job = &results[0];
+            assert_eq!(job["id"], 2, "{output}");
+            assert_eq!(job["exit"], 0);
+            if retained {
+                assert_eq!(job["assets"], json!(["chat-asset:1"]), "{output}");
+                assert!(job.get("asset_errors").is_none());
+            } else {
+                assert_eq!(job["assets"], json!([]));
+                assert_eq!(
+                    job["asset_errors"],
+                    json!([format!(
+                        "job asset 1: {}",
+                        dekopon_model::asset::BlobError::Disabled
+                    )]),
+                    "{output}"
+                );
+            }
+            if nested {
+                assert_eq!(results[1]["assets"], json!([]), "{output}");
+                assert!(results[1].get("asset_errors").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_job_reports_an_unretained_image_without_offering_it_as_input() {
     let directory = temporary();
     let (broker, _) = stub_with_host_actions(
@@ -2803,7 +2869,7 @@ async fn foreground_recursion_reaches_the_script_depth_limit_even_without_wait()
 async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
     let directory = temporary();
     let (broker, _) = host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([script_call("echo here & wait"), answer("done")]);
+    let models = ModelScript::new([script_call("jobs; echo here & wait"), answer("done")]);
     let mut runner = Arc::into_inner(runner_with_jobs(broker, Arc::clone(&models), 1, 1)).unwrap();
     runner.shell_threads = dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
     let runner = Arc::new(runner);
@@ -2811,16 +2877,45 @@ async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
     let output = tool_output_of(
         &runner,
         &models,
-        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        job_route(Duration::from_secs(10), Duration::from_secs(20)),
         message("busy"),
     )
     .await;
+    let (room, output) = output.split_once('\n').unwrap();
+    assert!(
+        room.starts_with("1 of 1 slots free. A job started now can run "),
+        "{room}"
+    );
+    assert!(!room.contains("20 s"), "{room}");
     assert_eq!(
         output,
         "no thread is free, so this job runs in the foreground\n[1]\nhere\n[exit code: 0]"
     );
     assert!(notices.try_recv().is_err());
     assert_eq!(runner.jobs.free_permits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_deadline_returns_only_this_scripts_finished_jobs() {
+    let directory = temporary();
+    let (broker, _) = host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        script_call("sleep 1 && echo first & { echo second; sleep 30; } & wait"),
+        answer("done"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+    drop(admitted(&runner.jobs, "a", "earlier turn").unwrap());
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(3), Duration::from_secs(20)),
+        from("a", "batch"),
+    )
+    .await;
+    assert_eq!(
+        output,
+        "[2]\nthe only background slot is busy, so this job runs in the foreground\n[3]\nfirst\nsecond\ndekopon-shell: script exceeded its 3000ms deadline\n[exit code: 124]"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2837,16 +2932,18 @@ async fn a_foreground_call_spends_the_turns_last_call_under_its_attestation() {
     )
     .await;
     let models = ModelScript::new([
-        script_call("{ probe upper --text here; probe upper --text past-budget; } &"),
+        script_call(
+            "echo earlier & { probe upper --text here; echo partial; probe upper --text past-budget; } & wait",
+        ),
         answer("done"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
     runner.jobs.seal();
     let mut route = job_route(Duration::from_secs(10), Duration::from_secs(20));
-    route.limits.max_capability_calls = 2;
+    route.limits.max_capability_calls = 3;
     let output = tool_output_of(&runner, &models, route, message("budget")).await;
     assert!(
-        output.contains("the turn's capability-call budget of 2 is spent"),
+        output.ends_with("[2]\nearlier\npartial\ndekopon-shell: the turn's capability-call budget of 3 is spent\n[exit code: 2]"),
         "{output}"
     );
     assert_eq!(

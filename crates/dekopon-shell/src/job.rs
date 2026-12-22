@@ -224,7 +224,7 @@ pub trait JobControl: Send + Sync {
         &self,
         _text: Arc<str>,
         _started: Instant,
-        _result: JobResult,
+        _result: Arc<JobResult>,
     ) -> Result<JobId, JobRefusal> {
         Err(JobRefusal::Off)
     }
@@ -266,7 +266,7 @@ impl JobControl for LocalJobs {
         &self,
         text: Arc<str>,
         started: Instant,
-        result: JobResult,
+        result: Arc<JobResult>,
     ) -> Result<JobId, JobRefusal> {
         let mut rows = self.rows.lock();
         let id = JobId::new(rows.last_key_value().map_or(1, |(last, _)| last.get() + 1));
@@ -279,7 +279,6 @@ impl JobControl for LocalJobs {
         if rows.len() == FINISHED_JOBS {
             rows.pop_first();
         }
-        let result = Arc::new(result);
         rows.insert(id, (JobSummary { id, text, state }, Arc::clone(&result)));
         drop(rows);
         tracing::info!(name: "job.finished", target: "job", {
@@ -322,7 +321,21 @@ impl JobControl for LocalJobs {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct JobCompletion(Arc<std::sync::OnceLock<std::sync::Weak<JobResult>>>);
+
+impl JobCompletion {
+    pub fn publish(&self, result: &Arc<JobResult>) {
+        self.0.get_or_init(|| Arc::downgrade(result));
+    }
+
+    pub(crate) fn finished(&self) -> Option<Arc<JobResult>> {
+        self.0.get()?.upgrade()
+    }
+}
+
 pub struct JobSeed {
+    pub completion: JobCompletion,
     pub(crate) statement: Arc<Statement>,
     pub(crate) text: Arc<str>,
     pub(crate) scope: JobScope,
@@ -345,6 +358,7 @@ type Files = BTreeMap<String, (crate::interp::CapturedBytes, dekopon_process::Re
 pub(crate) type ReturnedFiles = std::sync::OnceLock<Result<Files, LimitExceeded>>;
 
 pub(crate) struct Started {
+    pub(crate) completion: JobCompletion,
     pub(crate) output: Option<crate::interp::stage_out::Destination>,
     pub(crate) files: Arc<ReturnedFiles>,
 }
@@ -352,6 +366,7 @@ pub(crate) struct Started {
 impl Started {
     pub(crate) fn inherited(&self) -> Self {
         Self {
+            completion: self.completion.clone(),
             output: None,
             files: Arc::clone(&self.files),
         }

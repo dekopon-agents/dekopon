@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_agent::attachment::{ChatAssetInputs, ReplyAttachments};
+use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
 use dekopon_core::{
@@ -360,6 +360,7 @@ impl Jobs {
                 id,
                 anchor,
                 starter,
+                completion: None,
                 permit: Some(permit),
                 completed_trace: None,
                 completed_span: None,
@@ -406,6 +407,9 @@ impl Jobs {
                 assets: assets.unwrap_or_default(),
                 asset_errors: Vec::new(),
             });
+            if let Some(completion) = &run.completion {
+                completion.publish(&result);
+            }
             row.state = RowState::Finished {
                 result: Arc::clone(&result),
                 scope,
@@ -794,6 +798,7 @@ pub(crate) struct JobRun {
     id: JobId,
     anchor: Anchor,
     starter: Option<TraceParent>,
+    completion: Option<dekopon_shell::JobCompletion>,
     permit: Option<OwnedSemaphorePermit>,
     completed_trace: Option<TraceParent>,
     completed_span: Option<tracing::Span>,
@@ -1030,6 +1035,13 @@ impl JobContext {
         }
     }
 
+    fn asset_scope(&self, ids: &[u64]) -> Option<Arc<AssetAccess>> {
+        self.assets
+            .as_ref()
+            .filter(|_| !ids.is_empty())
+            .map(|assets| Arc::new(assets.access().clone()))
+    }
+
     fn run(
         &self,
         seed: JobSeed,
@@ -1052,18 +1064,16 @@ impl JobContext {
         let Some(mut leg) = self.connect(signal, identifiers, work) else {
             return Ended::abandoned("[gateway: the broker could not be reached to run the job]");
         };
-        let attachments = if let Some(assets) = &self.assets {
-            let slot = Arc::new(ReplyAttachments::for_job(
+        if let Some(assets) = &self.assets {
+            let slot = Arc::new(ReplyAttachments::new(
+                AttachmentLimit::NONE,
                 Arc::<SessionAssets>::clone(assets),
                 self.owner.transport.clone(),
             ));
             leg = leg
-                .with_provider_attachments(Arc::clone(&slot))
+                .with_provider_attachments(slot)
                 .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
-            Some((assets, slot))
-        } else {
-            None
-        };
+        }
         let outcome =
             Interpreter::new(self.limits, tree.shell_threads().clone()).run_seed(seed, &leg, &tree);
         let expired = tree.expired();
@@ -1072,10 +1082,9 @@ impl JobContext {
             output: outcome
                 .output
                 .settle_job(|whole| self.keep_output(&leg, whole)),
-            assets: attachments.and_then(|(assets, slot)| {
-                let ids = slot.take_job_assets();
-                (!ids.is_empty()).then(|| (Arc::new(assets.access().clone()), ids))
-            }),
+            assets: self
+                .asset_scope(&outcome.assets)
+                .map(|scope| (scope, outcome.assets)),
             ending: Ending::Ran { expired },
         }
     }
@@ -1150,7 +1159,7 @@ impl JobControl for JobContext {
 
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
         let Admitted {
-            run,
+            mut run,
             signal,
             thread,
         } = self.jobs.admit_with_invitation(
@@ -1161,6 +1170,7 @@ impl JobControl for JobContext {
             seed.tree().shell_threads(),
             self.invitation.as_ref(),
         )?;
+        run.completion = Some(seed.completion.clone());
         let id = run.id;
         let tree = self.tree(&seed);
         let text = seed.text();
@@ -1227,9 +1237,8 @@ impl JobControl for JobContext {
         &self,
         text: Arc<str>,
         started: Instant,
-        result: JobResult,
+        result: Arc<JobResult>,
     ) -> Result<JobId, JobRefusal> {
-        let result = Arc::new(result);
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
         let id = table
@@ -1240,7 +1249,7 @@ impl JobControl for JobContext {
                 started,
                 RowState::Finished {
                     result: Arc::clone(&result),
-                    scope: None,
+                    scope: self.asset_scope(&result.assets),
                     ended,
                 },
             )
@@ -1264,7 +1273,11 @@ impl JobControl for JobContext {
             self.jobs.permits.available_permits()
         };
         let runtime = match self.origin {
-            Origin::Turn if free > 0 => self.limits.timeout,
+            Origin::Turn
+                if free > 0 && self.jobs.thread_owner.has_capacity(tree.shell_threads()) =>
+            {
+                self.limits.timeout
+            }
             Origin::Turn | Origin::Tree(_) => tree.remaining(),
         };
         JobRoom {

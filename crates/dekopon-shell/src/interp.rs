@@ -713,7 +713,7 @@ pub(crate) fn run_with_tree(
         jobs: ScriptJobs::default(),
         tail: TailHold::Off,
     };
-    let (exit_code, _) = conclude(&mut evaluator, |evaluator| {
+    let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
     });
     ScriptOutcome {
@@ -735,7 +735,12 @@ pub(crate) fn run_seed(
     limits: Limits,
     tree: &TreeContext,
 ) -> crate::SeedOutcome {
-    evaluate_seed(seed, invoker, limits, tree, nesting::Nesting::root()).0
+    evaluate_seed(seed, invoker, limits, tree, Execution::Root).0
+}
+
+enum Execution {
+    Root,
+    Foreground(nesting::Nesting),
 }
 
 fn evaluate_seed(
@@ -743,7 +748,7 @@ fn evaluate_seed(
     invoker: &dyn CapabilityInvoker,
     limits: Limits,
     tree: &TreeContext,
-    nesting: nesting::Nesting,
+    execution: Execution,
 ) -> (crate::SeedOutcome, Option<LimitExceeded>) {
     let JobSeed {
         statement,
@@ -751,10 +756,16 @@ fn evaluate_seed(
         tree: parent,
         ..
     } = seed;
+    let assets = dekopon_process::JobAssets::default();
+    let mut job = tree.clone();
+    job.job_assets = Some(assets.clone());
     let mut evaluator = Evaluator {
         invoker,
-        budget: Budget::start_tree(limits, tree.clone()),
-        nesting,
+        budget: Budget::start_tree(limits, job),
+        nesting: match &execution {
+            Execution::Root => nesting::Nesting::root(),
+            Execution::Foreground(depth) => depth.fork(),
+        },
         limits,
         output: OutputBuffer::new(&limits).spooling(Some(
             tree.tool_output
@@ -793,7 +804,7 @@ fn evaluate_seed(
         },
         tail: TailHold::Off,
     };
-    let (exit_code, limit) = conclude(&mut evaluator, |evaluator| {
+    let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.adopt()?;
         evaluator.execute_statement(&statement)
     });
@@ -819,6 +830,7 @@ fn evaluate_seed(
     }
     (
         crate::SeedOutcome {
+            assets: assets.take(),
             exit_code,
             output: evaluator.output,
         },
@@ -828,6 +840,7 @@ fn evaluate_seed(
 
 fn conclude(
     evaluator: &mut Evaluator<'_>,
+    execution: &Execution,
     body: impl FnOnce(&mut Evaluator<'_>) -> Result<Flow, FatalError>,
 ) -> (ExitCode, Option<LimitExceeded>) {
     let mut limit = None;
@@ -848,7 +861,12 @@ fn conclude(
                 if let FatalError::Limit(error) = &fatal {
                     limit = Some(*error);
                 }
-                evaluator.report_fatal(&fatal)
+                match (execution, limit) {
+                    (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
+                    (Execution::Root, _) | (Execution::Foreground(_), None) => {
+                        evaluator.report_fatal(&fatal)
+                    }
+                }
             }
         }
     };
@@ -2224,8 +2242,10 @@ impl<'a> Evaluator<'a> {
         &self,
         background: &Background,
         files: &Arc<ReturnedFiles>,
+        completion: &crate::JobCompletion,
     ) -> Result<JobSeed, LimitExceeded> {
         Ok(JobSeed {
+            completion: completion.clone(),
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
             scope: self.scope(files)?,
@@ -2233,7 +2253,7 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    fn start_job(&mut self, background: &Background) -> Result<ExitCode, LimitExceeded> {
+    fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
         if control.requires_authorization()
@@ -2250,23 +2270,26 @@ impl<'a> Evaluator<'a> {
             return Ok(ExitCode::FAILURE);
         }
         let files = Arc::default();
+        let completion = crate::JobCompletion::default();
         let started = control
-            .start(self.seed(background, &files)?)
+            .start(self.seed(background, &files, &completion)?)
+            .map(|id| (id, None))
             .or_else(|error| {
                 let reason = error.foreground_reason().ok_or(error)?;
                 self.write_line(&format!("{reason}, so this job runs in the foreground"));
                 self.nested(|evaluator| {
-                    let seed = evaluator.seed(background, &files)?;
+                    let seed = evaluator.seed(background, &files, &completion)?;
                     evaluator.run_foreground(control, seed)
                 })
             });
         Ok(match started {
-            Ok(id) => {
+            Ok((id, limit)) => {
                 self.write_line(&format!("[{id}]"));
                 let output = Destination::for_job(self, &Sink::Value);
                 self.jobs.targets.insert(
                     id,
                     Started {
+                        completion,
                         output: Some(output),
                         files,
                     },
@@ -2275,9 +2298,23 @@ impl<'a> Evaluator<'a> {
                     capture.jobs.insert(id);
                 }
                 self.jobs.last = Some(id);
+                if let Some(error) = limit {
+                    let finished = self
+                        .jobs
+                        .targets
+                        .iter()
+                        .filter_map(|(&id, job)| {
+                            Some((id, Collection::Exited(job.completion.finished()?)))
+                        })
+                        .collect::<Vec<_>>();
+                    for waited in finished {
+                        self.collect_job(waited)?;
+                    }
+                    return Err(error.into());
+                }
                 ExitCode::SUCCESS
             }
-            Err(JobRefusal::Limit(error)) => return Err(error),
+            Err(JobRefusal::Limit(error)) => return Err(error.into()),
             Err(refusal) => {
                 self.write_line(&refusal.to_string());
                 ExitCode::FAILURE
@@ -2289,7 +2326,8 @@ impl<'a> Evaluator<'a> {
         &self,
         control: &dyn crate::JobControl,
         seed: JobSeed,
-    ) -> Result<JobId, JobRefusal> {
+    ) -> Result<(JobId, Option<LimitExceeded>), JobRefusal> {
+        let completion = seed.completion.clone();
         let text = Arc::clone(seed.text());
         let started = std::time::Instant::now();
         let (ran, limit) = evaluate_seed(
@@ -2297,7 +2335,7 @@ impl<'a> Evaluator<'a> {
             self.invoker,
             self.limits,
             self.budget.tree(),
-            self.nesting.fork(),
+            Execution::Foreground(self.nesting.fork()),
         );
         let exit = ran.exit_code;
         let result = crate::JobResult {
@@ -2318,14 +2356,13 @@ impl<'a> Evaluator<'a> {
             output: ran
                 .output
                 .settle_job(|whole| control.keep_output(self.invoker, whole)),
-            assets: Vec::new(),
+            assets: ran.assets,
             asset_errors: Vec::new(),
         };
+        let result = Arc::new(result);
+        completion.publish(&result);
         let id = control.file(text, started, result)?;
-        match limit {
-            Some(error) => Err(JobRefusal::Limit(error)),
-            None => Ok(id),
-        }
+        Ok((id, limit))
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
@@ -2346,6 +2383,7 @@ impl<'a> Evaluator<'a> {
             Some(Started {
                 output: Some(output),
                 files,
+                ..
             }) => {
                 let result = match collection {
                     Collection::Exited(result) => Some(result),

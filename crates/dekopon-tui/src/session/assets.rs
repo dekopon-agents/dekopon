@@ -323,7 +323,7 @@ mod tests {
             std::sync::Arc::<ConsoleAssets>::clone(&store),
             "console".into(),
         )
-        .receive(vec![], vec![], vec![id], vec![], "", "");
+        .receive([], vec![id], vec![], ("", ""), None);
         assert_eq!(note, "");
         assert!(matches!(
             store.resolve_input(id).await,
