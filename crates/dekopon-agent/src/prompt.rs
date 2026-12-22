@@ -1007,7 +1007,7 @@ where
         model_tools.push(wake_reason_tool());
     }
     if !skills.is_empty() {
-        model_tools.push(skills::skill_tool());
+        model_tools.push(skills::skill_tool(skills));
     }
     if questions.listed() {
         model_tools.push(question::tool());

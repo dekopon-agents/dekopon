@@ -461,6 +461,9 @@ fn catalog_validation_problem(problem: &dekopon_config::CatalogProblem) -> Strin
             format!("{duplicate}: duplicate Agent name, first declared at {first}")
         }
         CatalogProblem::Skill { source, .. } => catalog_skill_problem(source),
+        CatalogProblem::UnmountedOpenSkill { .. } => {
+            "openSkills names an unmounted skill".to_owned()
+        }
         CatalogProblem::DuplicateSkill {
             first, duplicate, ..
         } => {
