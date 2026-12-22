@@ -15,6 +15,8 @@ const GIB: u64 = 1024 * MIB;
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FsConfig {
     pub max_total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaim_budget_bytes: Option<u64>,
     pub min_free_disk_bytes: u64,
     pub per_pool: PoolLimits,
     pub overrides: Vec<PoolOverride>,
@@ -46,6 +48,7 @@ impl Default for FsConfig {
     fn default() -> Self {
         Self {
             max_total_bytes: 40 * GIB,
+            reclaim_budget_bytes: None,
             min_free_disk_bytes: 2 * GIB,
             per_pool: PoolLimits::default(),
             overrides: Vec::new(),
@@ -76,6 +79,18 @@ impl FsConfig {
         .filter(|(_, value)| *value == 0)
         .map(|(field, _)| StorageConfigError::Zero { field })
         .collect::<Vec<_>>();
+        if let Some(budget) = self.reclaim_budget_bytes {
+            if budget == 0 {
+                conflicts.push(StorageConfigError::Zero {
+                    field: "fs.reclaimBudgetBytes",
+                });
+            }
+            if budget > self.max_total_bytes {
+                conflicts.push(StorageConfigError::Relationship {
+                    relationship: "fs.reclaimBudgetBytes <= fs.maxTotalBytes",
+                });
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.overrides {
             if !seen.insert(entry.matches.agent.as_str()) {
@@ -210,11 +225,13 @@ fn try_add(counter: &AtomicU64, amount: u64, cap: u64) -> Result<(), u64> {
 }
 
 impl BrokerLedger {
-    pub(crate) const fn new(config: &FsConfig, volume: PathBuf, used: u64) -> Self {
+    pub(crate) fn new(config: &FsConfig, volume: PathBuf, used: u64) -> Self {
         Self {
             used: AtomicU64::new(used),
             in_flight: AtomicU64::new(0),
-            max_total_bytes: config.max_total_bytes,
+            max_total_bytes: config
+                .reclaim_budget_bytes
+                .unwrap_or(config.max_total_bytes),
             min_free_disk_bytes: config.min_free_disk_bytes,
             volume,
             #[cfg(test)]
@@ -224,6 +241,10 @@ impl BrokerLedger {
 
     pub(crate) fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn headroom(&self) -> u64 {
+        self.max_total_bytes.saturating_sub(self.used())
     }
 
     fn free_disk(&self) -> u64 {
@@ -321,8 +342,8 @@ impl BrokerLedger {
         self.used.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    pub(crate) fn forget_pool(&self, pool: &PoolLedger) {
-        self.used.fetch_sub(pool.used(), Ordering::AcqRel);
+    pub(crate) fn freed(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     pub(crate) fn reserve_entry(pool: &PoolLedger) -> Result<(), QuotaRefusal> {
@@ -340,7 +361,7 @@ impl BrokerLedger {
 
     pub(crate) fn usage(&self, pool: &PoolLedger, max_call_bytes: u64) -> PoolUsage {
         let used = pool.used();
-        let broker_headroom_bytes = self.max_total_bytes.saturating_sub(self.used());
+        let broker_headroom_bytes = self.headroom();
         let (limiting, headroom_bytes) = [
             (
                 QuotaLimit::PoolBytes,

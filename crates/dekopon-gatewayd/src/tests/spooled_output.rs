@@ -1327,3 +1327,28 @@ async fn configured_windows_cut_the_script_and_spool_only_when_requested() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_session_with_workspace_tools_sees_the_workspace_lifetime_in_system_instructions() {
+    for (workspace, expected) in [
+        (Workspace::Writes, true),
+        (Workspace::NoRead, false),
+        (Workspace::NoWord, false),
+    ] {
+        let directory = temporary();
+        let (broker, _received) = spool_broker(directory.path(), workspace).await;
+        let models = ModelScript::new([answer("done")]);
+        run_session(
+            runner(broker, Arc::clone(&models), 1),
+            route(model_config()),
+            message("hello"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let prompt = models.prompt(0);
+        let count = prompt.iter().filter(|(role, text)| role == "system" && text.contains(
+            "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes. Push work or save it elsewhere if you need to keep it."
+        )).count();
+        assert_eq!(count, usize::from(expected), "{prompt:?}");
+    }
+}

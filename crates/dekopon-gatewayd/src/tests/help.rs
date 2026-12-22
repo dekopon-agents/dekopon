@@ -140,3 +140,75 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
         "dekopon-shell: fs: requires capability fs.write, which is not granted in this session\n[exit code: 127]"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_or_job_pins_its_workspace_between_broker_calls() {
+    use crate::children::tests::{SUBJECT, claim, direct};
+    use dekopon_agent::{BrokerLeg, session_trace_parent};
+    use dekopon_broker_protocol::{ChatTransportKind, ClientError, ERROR_STORAGE_QUOTA, Trigger};
+    use std::os::fd::AsFd as _;
+
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let component = root.join("fs.wasm");
+    fs::write(&component, fs_component()).unwrap();
+    let mut storage = json!(dekopon_storage_host::StorageLimits::default());
+    storage["rootPath"] = json!(root.join("storage"));
+    storage["fs"]["reclaimBudgetBytes"] = json!(2);
+    let config = json!({
+        "providers": [component],
+        "principals": {"alice":{"subjects":[SUBJECT]}},
+        "storage": storage,
+        "capabilities":{"fs":{"constraints":{"timeoutMs":30000},
+            "capabilities":{"fs.read":{"constraints":{"storage":{
+                "interface":"workspace","access":"read-only","scope":"shared-conversation"
+            }}}, "fs.write":{}}}}
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(
+        &root,
+        r#"@id("all") permit(principal, action, resource);"#,
+        config,
+        stopped,
+    )
+    .await;
+    let client = broker.leg_client().unwrap();
+    let source = tempfile::tempfile().unwrap();
+    source.set_len(2).unwrap();
+    let save = |claim: &Attestation, name: &str, bytes| {
+        client.spool_output(
+            claim.clone(),
+            session_trace_parent(),
+            name.into(),
+            source.as_fd(),
+            bytes,
+        )
+    };
+    for trigger in [Trigger::Message, Trigger::Job] {
+        let mut first = claim(
+            "reviewer",
+            ChatTransportKind::Local,
+            direct("d123abc"),
+            None,
+        );
+        first.scope.as_mut().unwrap().trigger = trigger;
+        let second = claim(
+            "reviewer",
+            ChatTransportKind::Local,
+            direct("d456def"),
+            None,
+        );
+        let leg = BrokerLeg::connect(client.clone(), Some(first.clone()))
+            .await
+            .unwrap();
+        save(&first, "first", 1).await.unwrap();
+        assert!(
+            matches!(save(&second, "other", 2).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
+        );
+        save(&first, "next", 1).await.unwrap();
+        drop(leg);
+        save(&second, "other", 2).await.unwrap();
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}

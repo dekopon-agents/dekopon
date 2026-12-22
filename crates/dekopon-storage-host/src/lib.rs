@@ -313,9 +313,7 @@ impl StorageGrantRequest {
 
     pub(crate) fn scope_values(&self) -> Vec<String> {
         if self.interface == StorageInterface::Workspace {
-            return std::iter::once(WORKSPACE_SCOPE_VERSION.to_owned())
-                .chain(self.pool_identity().components())
-                .collect();
+            return self.pool_identity().scope_values();
         }
         let provider = self
             .shared_namespace
@@ -533,7 +531,7 @@ struct HostInner {
     limits: StorageLimits,
     namespace_locks: KeyedLock<String>,
     namespace_observation_lock: Mutex<()>,
-    workspace: workspace::Workspace,
+    workspace: Arc<workspace::Workspace>,
 }
 
 #[derive(Clone)]

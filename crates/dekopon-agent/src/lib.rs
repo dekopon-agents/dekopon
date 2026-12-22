@@ -371,6 +371,8 @@ pub enum BrokerLegError {
 
 #[cfg(unix)]
 pub struct BrokerLeg {
+    // Closing this socket tells the broker the turn or job no longer needs its workspaces.
+    _session: dekopon_broker_protocol::DescriptorStream,
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
     capabilities: BTreeMap<String, CapabilityDescription>,
@@ -404,17 +406,9 @@ impl BrokerLeg {
         client: BrokerClient,
         attestation: Option<Attestation>,
     ) -> Result<Self, BrokerLegError> {
-        let surface = client
-            .session_surface_with_trace(attestation.clone(), current_trace_parent())
+        let (surface, session) = client
+            .open_session(attestation.clone(), current_trace_parent())
             .await?;
-        Self::build(client, surface, attestation)
-    }
-
-    fn build(
-        client: BrokerClient,
-        surface: SessionSurface,
-        attestation: Option<Attestation>,
-    ) -> Result<Self, BrokerLegError> {
         let SessionSurface {
             capabilities: available,
             command_words,
@@ -431,6 +425,7 @@ impl BrokerLeg {
             .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
+            _session: session,
             client,
             runtime: tokio::runtime::Handle::current(),
             capabilities,
@@ -2943,6 +2938,9 @@ mod tests {
                 },
             );
             BrokerLeg {
+                _session: dekopon_broker_protocol::DescriptorStream::new(
+                    tokio::net::UnixStream::pair().unwrap().0,
+                ),
                 client: BrokerClient::new(socket, server_uid(), FrameLimits::default())
                     .expect("stub broker client"),
                 runtime: tokio::runtime::Handle::current(),

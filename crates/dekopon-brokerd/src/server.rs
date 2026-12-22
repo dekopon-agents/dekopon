@@ -567,20 +567,39 @@ async fn handle(
                         .as_ref()
                         .and_then(|id| github_logins.get(id))
                         .cloned();
-                    ResponseEnvelope::chat_capabilities(
-                        capabilities,
-                        command_words,
-                        command_word_help,
-                        chat_memory,
-                        principal,
-                    )
-                    .with_continuity_policy(policy)
-                    .with_github_login(login)
-                    .with_space(broker.space_grants(
-                        context,
-                        peer.attestor.as_ref(),
-                        attestation.as_ref(),
-                    ))
+                    if let Some((host, pools)) = attestation
+                        .as_ref()
+                        .and_then(|claim| broker.session_workspaces(claim, &capabilities))
+                        && let Err(error) = stream.try_clone_socket().and_then(|connection| {
+                            host.hold_workspaces(pools, connection)
+                                .map_err(io::Error::other)
+                        })
+                    {
+                        dekopon_core::warn_event!(
+                            event: "broker_workspace_session_failed",
+                            class: error.kind(),
+                            error: &error
+                        );
+                        ResponseEnvelope::error(
+                            ERROR_CAPACITY_EXHAUSTED,
+                            "workspace session unavailable, try again later",
+                        )
+                    } else {
+                        ResponseEnvelope::chat_capabilities(
+                            capabilities,
+                            command_words,
+                            command_word_help,
+                            chat_memory,
+                            principal,
+                        )
+                        .with_continuity_policy(policy)
+                        .with_github_login(login)
+                        .with_space(broker.space_grants(
+                            context,
+                            peer.attestor.as_ref(),
+                            attestation.as_ref(),
+                        ))
+                    }
                 }
                 Err(_)
                     if attestation

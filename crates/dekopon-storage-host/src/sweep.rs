@@ -69,7 +69,8 @@ impl StorageHost {
         let pools = self.inner.workspace.sweep(policies, now);
         summary.examined += pools.examined;
         summary.deleted += pools.deleted;
-        summary.skipped += pools.examined - pools.deleted;
+        summary.errors += pools.errors;
+        summary.skipped += pools.examined - pools.deleted - pools.errors;
         tracing::info!(
             examined = summary.examined,
             deleted = summary.deleted,

@@ -2137,10 +2137,20 @@ impl BrokerClient {
         attestation: Option<Attestation>,
         trace_parent: Option<TraceParent>,
     ) -> Result<SessionSurface, ClientError> {
-        match self
-            .exchange(RequestEnvelope::capabilities(attestation, trace_parent))
-            .await?
-        {
+        self.open_session(attestation, trace_parent)
+            .await
+            .map(|(surface, _)| surface)
+    }
+
+    pub async fn open_session(
+        &self,
+        attestation: Option<Attestation>,
+        trace_parent: Option<TraceParent>,
+    ) -> Result<(SessionSurface, DescriptorStream), ClientError> {
+        let (response, stream) = self
+            .exchange_open(RequestEnvelope::capabilities(attestation, trace_parent))
+            .await?;
+        let surface = match response {
             BrokerResponse::Capabilities {
                 capabilities,
                 command_words,
@@ -2179,7 +2189,8 @@ impl BrokerClient {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
-        }
+        }?;
+        Ok((surface, stream))
     }
 
     pub async fn capabilities(&self) -> Result<Vec<AvailableCapability>, ClientError> {
@@ -2628,6 +2639,15 @@ impl BrokerClient {
     }
 
     async fn exchange(&self, request: RequestEnvelope) -> Result<BrokerResponse, ClientError> {
+        self.exchange_open(request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn exchange_open(
+        &self,
+        request: RequestEnvelope,
+    ) -> Result<(BrokerResponse, DescriptorStream), ClientError> {
         let mut stream = self.open(request, &[], None).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
@@ -2635,7 +2655,7 @@ impl BrokerClient {
             .map_err(response_failure)?;
         validate_response_descriptors(&response.response, descriptors.len())
             .map_err(response_failure)?;
-        Ok(response.response)
+        Ok((response.response, stream))
     }
 
     async fn open(

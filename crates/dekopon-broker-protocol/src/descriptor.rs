@@ -49,6 +49,10 @@ impl DescriptorStream {
         }
     }
 
+    pub fn try_clone_socket(&self) -> io::Result<std::os::unix::net::UnixStream> {
+        self.stream.as_fd().try_clone_to_owned().map(Into::into)
+    }
+
     pub async fn peer_disconnected(&self) {
         let mut byte = [0_u8; 1];
         loop {

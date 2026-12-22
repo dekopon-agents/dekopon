@@ -26,8 +26,10 @@ use crate::{
 };
 
 mod queue;
+mod reclaim;
 pub use queue::{CommitRefusal, Expect, Op};
 use queue::{Location, Pending, Roots, apply, resolve};
+use reclaim::Activity;
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
@@ -186,14 +188,13 @@ pub enum StageFrom {
 
 #[derive(Debug)]
 struct Shared {
-    writer_lock: Arc<dekopon_sync::FileLockGuard>,
+    _writer_lock: Arc<dekopon_sync::FileLockGuard>,
     ledger: BrokerLedger,
     lock_timeout: Duration,
     max_call_bytes: u64,
     stage_seq: AtomicU64,
 }
 
-// The map's lock never covers pool file I/O: only pool creation and the sweeper's rename.
 #[derive(Debug)]
 pub(crate) struct Workspace {
     pools_root: PathBuf,
@@ -201,7 +202,9 @@ pub(crate) struct Workspace {
     config: FsConfig,
     shared: Arc<Shared>,
     pools: Mutex<HashMap<PoolIdentity, Arc<PoolState>>>,
-    trash_seq: AtomicU64,
+    records: PathBuf,
+    reclaiming: Mutex<()>,
+    activity: Mutex<Vec<Activity>>,
     carrying: Mutex<()>,
 }
 
@@ -217,6 +220,7 @@ pub struct Carried {
 pub(crate) struct WorkspaceSweep {
     pub(crate) examined: u64,
     pub(crate) deleted: u64,
+    pub(crate) errors: u64,
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -228,7 +232,7 @@ impl Workspace {
         root: &Path,
         limits: &StorageLimits,
         writer_lock: Arc<dekopon_sync::FileLockGuard>,
-    ) -> Result<Self, StorageHostError> {
+    ) -> Result<Arc<Self>, StorageHostError> {
         let config = limits.fs.clone();
         let io_error = |path: &Path| {
             let path = path.to_owned();
@@ -236,12 +240,8 @@ impl Workspace {
         };
         let pools_root = root.join("pools");
         let trash = root.join("trash");
-        if trash.is_dir() {
-            for entry in fs::read_dir(&trash).map_err(io_error(&trash))? {
-                let path = entry.map_err(io_error(&trash))?.path();
-                fs::remove_dir_all(&path).map_err(io_error(&path))?;
-            }
-        }
+        let records = root.join("retired");
+        reclaim::recover(&trash, &records)?;
         let mut found = Vec::new();
         if pools_root.is_dir() {
             discover(&pools_root, &mut Vec::new(), &mut found).map_err(io_error(&pools_root))?;
@@ -274,7 +274,7 @@ impl Workspace {
             counted.push((identity, dir, bytes, files));
         }
         let shared = Arc::new(Shared {
-            writer_lock,
+            _writer_lock: writer_lock,
             ledger: BrokerLedger::new(&config, root.to_owned(), total),
             max_call_bytes: limits.max_write_bytes_per_call,
             lock_timeout: Duration::from_millis(limits.lock_timeout_ms),
@@ -283,35 +283,41 @@ impl Workspace {
         let pools = counted
             .into_iter()
             .map(|(identity, dir, bytes, files)| {
-                let pool = PoolState::new(&config, &shared, identity.clone(), dir, bytes, files);
-                (identity, Arc::new(pool))
+                let pool = PoolState::new(&config, &shared, identity.clone(), dir, bytes, files)?;
+                Ok((identity, Arc::new(pool)))
             })
-            .collect::<HashMap<_, _>>();
+            .collect::<Result<HashMap<_, _>, StorageHostError>>()?;
         tracing::info!(
             event = "storage_fs_boot",
             storage.fs.pools = pools.len(),
             storage.fs.used_bytes = total,
             storage.fs.entries = entries,
             storage.fs.max_total_bytes = config.max_total_bytes,
-            storage.fs.headroom_bytes = config.max_total_bytes.saturating_sub(total),
+            storage.fs.reclaim_budget_bytes = config.reclaim_budget_bytes,
+            storage.fs.headroom_bytes = shared.ledger.headroom(),
             storage.fs.stale_stage_files = stale,
             "storage.fs.boot"
         );
-        Ok(Self {
+        Ok(Arc::new(Self {
             pools_root,
             trash,
             config,
             shared,
             pools: Mutex::new(pools),
-            trash_seq: AtomicU64::new(0),
+            records,
+            reclaiming: Mutex::default(),
+            activity: Mutex::default(),
             carrying: Mutex::new(()),
-        })
+        }))
     }
 
-    pub(crate) fn pool(&self, identity: &PoolIdentity) -> Result<Arc<Pool>, StorageHostError> {
+    pub(crate) fn pool(
+        self: &Arc<Self>,
+        identity: &PoolIdentity,
+    ) -> Result<Arc<Pool>, StorageHostError> {
         let mut pools = self.pools.lock();
         if let Some(pool) = pools.get(identity) {
-            return Ok(Pool::handle(Arc::clone(pool)));
+            return Ok(Pool::handle(self, Arc::clone(pool)));
         }
         // Made here, not at boot, so a broker that never grants `workspace` leaves the root as an
         // older broker expects it.
@@ -327,12 +333,15 @@ impl Workspace {
             dir,
             0,
             0,
-        ));
+        )?);
         pools.insert(identity.clone(), Arc::clone(&pool));
-        Ok(Pool::handle(pool))
+        Ok(Pool::handle(self, pool))
     }
 
-    pub(crate) fn carry(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
+    pub(crate) fn carry(
+        self: &Arc<Self>,
+        carry: &PoolCarry<'_>,
+    ) -> Result<Carried, WorkspaceError> {
         let _carrying = self.carrying.lock();
         let threads = carry
             .threads
@@ -393,7 +402,7 @@ impl Workspace {
     }
 
     pub(crate) fn spool(
-        &self,
+        self: &Arc<Self>,
         identity: &PoolIdentity,
         name: &str,
         source: &File,
@@ -408,10 +417,15 @@ impl Workspace {
             if let Some(root) = self.pools_root.parent() {
                 private_dir(root).map_err(host_failure(&path))?;
             }
-            self.shared
-                .ledger
-                .check_first_spool(&self.config, identity.agent(), 0..len, allocation(len))
-                .map_err(|cause| WorkspaceError::new(&path, Failure::QuotaExceeded(cause)))?;
+            self.admit(|| {
+                self.shared.ledger.check_first_spool(
+                    &self.config,
+                    identity.agent(),
+                    0..len,
+                    allocation(len),
+                )
+            })
+            .map_err(|cause| WorkspaceError::new(&path, Failure::QuotaExceeded(cause)))?;
         }
         let pool = self.pool(identity).map_err(|error| {
             error.trace_io_failure();
@@ -484,70 +498,6 @@ impl Workspace {
 
     pub(crate) fn used_bytes(&self) -> u64 {
         self.shared.ledger.used()
-    }
-
-    pub(crate) fn sweep(&self, policies: &RetentionPolicies, now: SystemTime) -> WorkspaceSweep {
-        let mut summary = WorkspaceSweep::default();
-        let candidates = self
-            .pools
-            .lock()
-            .iter()
-            .map(|(identity, pool)| (identity.clone(), Arc::clone(pool)))
-            .collect::<Vec<_>>();
-        for (identity, pool) in candidates {
-            summary.examined += 1;
-            let Some(StorageRetention::IdleTtl(ttl)) = policies.workspace.get(identity.isolation())
-            else {
-                continue;
-            };
-            if !pool.idle_for(*ttl, now) {
-                continue;
-            }
-            let target = self
-                .trash
-                .join(self.trash_seq.fetch_add(1, Ordering::AcqRel).to_string());
-            let moved = {
-                let mut pools = self.pools.lock();
-                // No session can take the pool while this lock is held, but one may have used it since the
-                // first check.
-                if Arc::strong_count(&pool) != 2 || !pool.idle_for(*ttl, now) {
-                    continue;
-                }
-                match private_dir(&self.trash).and_then(|()| fs::rename(&pool.dir, &target)) {
-                    Ok(()) => {
-                        pools.remove(&identity);
-                        true
-                    }
-                    Err(error) => {
-                        dekopon_core::warn_event!(
-                            event: "storage_fs_sweep_failed",
-                            class: error.kind(),
-                            error: &error,
-                            storage.fs.check = "sweep-rename"
-                        );
-                        false
-                    }
-                }
-            };
-            if moved {
-                self.shared.ledger.forget_pool(&pool.ledger);
-                if let Err(error) = fs::remove_dir_all(&target) {
-                    dekopon_core::warn_event!(
-                        event: "storage_fs_sweep_failed",
-                        class: error.kind(),
-                        error: &error,
-                        storage.fs.check = "sweep-remove"
-                    );
-                }
-                summary.deleted += 1;
-                tracing::info!(
-                    reason = "idle-ttl",
-                    bytes = pool.ledger.used(),
-                    "storage.fs.sweep.deleted"
-                );
-            }
-        }
-        summary
     }
 
     // Publishes never sync, so this flushes workspace file data as well as the renames.
@@ -717,6 +667,7 @@ fn carry_file(
 
 #[derive(Debug)]
 pub struct Pool {
+    workspace: Arc<Workspace>,
     state: Arc<PoolState>,
     placed: Mutex<HashSet<FileVersion>>,
 }
@@ -731,6 +682,7 @@ impl std::ops::Deref for Pool {
 
 #[derive(Debug)]
 pub struct PoolState {
+    generation: String,
     identity: PoolIdentity,
     dir: PathBuf,
     tree: PathBuf,
@@ -886,11 +838,12 @@ impl PoolState {
         dir: PathBuf,
         bytes: u64,
         entries: u64,
-    ) -> Self {
+    ) -> Result<Self, StorageHostError> {
         let limits = config.limits_for(identity.agent());
         let tree = dir.join("tree");
         let spools = load_spools(&dir, &tree);
-        Self {
+        Ok(Self {
+            generation: reclaim::generation(&dir)?,
             tree,
             stage: dir.join("stage"),
             dir,
@@ -899,13 +852,17 @@ impl PoolState {
             locks: KeyedLock::new("workspace.paths", shared.lock_timeout),
             shared: Arc::clone(shared),
             spools: Mutex::new(spools),
-        }
+        })
     }
 }
 
 impl Pool {
-    fn handle(state: Arc<PoolState>) -> Arc<Self> {
+    fn handle(workspace: &Arc<Workspace>, state: Arc<PoolState>) -> Arc<Self> {
+        for turn in workspace.activity.lock().iter_mut() {
+            turn.opened(&state);
+        }
         Arc::new(Self {
+            workspace: Arc::clone(workspace),
             state,
             placed: Mutex::default(),
         })
@@ -1057,12 +1014,6 @@ impl PoolState {
         }
     }
 
-    fn idle_for(&self, ttl: Duration, now: SystemTime) -> bool {
-        fs::metadata(self.dir.join("last-used"))
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|used| now.duration_since(used).is_ok_and(|age| age >= ttl))
-    }
-
     fn refuse(&self, path: &WsPath, refusal: QuotaRefusal) -> WorkspaceError {
         let usage = self.usage();
         let error = WorkspaceError::new(path, Failure::QuotaExceeded(refusal));
@@ -1077,7 +1028,9 @@ impl PoolState {
         );
         error
     }
+}
 
+impl Pool {
     // Lock-free: the handle pins the opened file, so later commits, renames and removes don't
     // change what it reads.
     pub fn open(&self, raw: &str) -> Result<WorkspaceFile, WorkspaceError> {
@@ -1096,10 +1049,12 @@ impl PoolState {
             path,
             held: Mutex::default(),
             file,
-            _writer_lock: Arc::clone(&self.shared.writer_lock),
+            _pool: Arc::clone(&self.state),
         })
     }
+}
 
+impl PoolState {
     pub fn stat(&self, raw: &str) -> Result<Option<EntryStat>, WorkspaceError> {
         self.stat_in(&Roots::new(), raw)
     }
@@ -1512,7 +1467,7 @@ pub struct WorkspaceFile {
     held: Mutex<std::sync::Weak<File>>,
     path: WsPath,
     file: File,
-    _writer_lock: Arc<dekopon_sync::FileLockGuard>,
+    _pool: Arc<PoolState>,
 }
 
 impl WorkspaceFile {
@@ -1544,14 +1499,17 @@ const fn allocation(end: u64) -> u64 {
     end.div_ceil(BLOCK).saturating_mul(BLOCK)
 }
 
-impl PoolState {
+impl Pool {
     fn reserve_growth(&self, path: &WsPath, reserved: u64, end: u64) -> Result<(), WorkspaceError> {
         if end <= reserved {
             return Ok(());
         }
-        self.shared
-            .ledger
-            .reserve_growth(&self.ledger, reserved..end)
+        self.workspace
+            .admit(|| {
+                self.shared
+                    .ledger
+                    .reserve_growth(&self.ledger, reserved..end)
+            })
             .map_err(|refusal| self.refuse(path, refusal))
     }
 
@@ -1982,7 +1940,11 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const FLOOR: u64 = 1024 * MIB;
 
+    type RemoveRetired = fn(&Path) -> io::Result<()>;
+
     thread_local! {
+        pub(super) static RETIRED: std::cell::RefCell<Option<fn(&Path)>> = const { std::cell::RefCell::new(None) };
+        pub(super) static REMOVE_RETIRED: std::cell::RefCell<Option<RemoveRetired>> = const { std::cell::RefCell::new(None) };
         pub(super) static LIST_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static APPLY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1990,7 +1952,7 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    fn pool(workspace: &Workspace) -> Arc<Pool> {
+    fn pool(workspace: &Arc<Workspace>) -> Arc<Pool> {
         let identity = PoolIdentity::new(
             "ergo",
             ConversationLevel::Thread,
@@ -2168,9 +2130,11 @@ mod tests {
         use tracing_subscriber::prelude::*;
 
         let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            Workspace::boot(dir.path(), &StorageLimits::default(), writer_lock()).unwrap();
         let file = WorkspaceFile {
             held: Mutex::default(),
-            _writer_lock: writer_lock(),
+            _pool: Arc::clone(&pool(&workspace).state),
             path: WsPath::parse("/private-name").unwrap(),
             file: File::create(dir.path().join("write-only")).unwrap(),
         };
@@ -2188,7 +2152,7 @@ mod tests {
         assert!(!capture.text().contains("private-name"));
     }
 
-    fn writer_lock() -> Arc<dekopon_sync::FileLockGuard> {
+    pub(super) fn writer_lock() -> Arc<dekopon_sync::FileLockGuard> {
         Arc::new(
             dekopon_sync::FileLock::new("test", Duration::ZERO, None)
                 .try_acquire(tempfile::tempfile().unwrap(), None)
@@ -2627,7 +2591,180 @@ mod tests {
         workspace.spool(&identity, "id", &source, 3).unwrap();
     }
 
-    fn channel_pool(workspace: &Workspace, channel: &str) -> Arc<Pool> {
+    #[derive(Clone, Copy)]
+    enum Trigger {
+        Pressure,
+        Sweep,
+    }
+
+    fn reclaim_limits() -> StorageLimits {
+        StorageLimits {
+            fs: FsConfig {
+                reclaim_budget_bytes: Some(6),
+                min_free_disk_bytes: 0,
+                ..FsConfig::default()
+            },
+            ..StorageLimits::default()
+        }
+    }
+
+    fn reclaim(workspace: &Arc<Workspace>, trigger: Trigger) {
+        let victim = channel_pool(workspace, "old");
+        victim.touch();
+        put(&victim, "a", b"old");
+        put(&victim, "b", b"old");
+        drop(victim);
+        match trigger {
+            Trigger::Pressure => {
+                let writer = pool(workspace);
+                let mut file = writer.stage("new", StageFrom::Empty).unwrap();
+                let refusal = refused(file.write_at(0, b"four").unwrap_err());
+                assert_eq!(refusal.limit, QuotaLimit::TotalBytes);
+            }
+            Trigger::Sweep => {
+                let mut policies = RetentionPolicies::new();
+                policies.workspace.insert(
+                    PoolIsolation::Shared,
+                    StorageRetention::IdleTtl(Duration::ZERO),
+                );
+                let result = workspace.sweep(&policies, SystemTime::now() + Duration::from_secs(1));
+                assert_eq!((result.deleted, result.errors), (0, 1));
+            }
+        }
+    }
+
+    fn check_record(workspace: &Arc<Workspace>, since: SystemTime) {
+        let pool = channel_pool(workspace, "old");
+        let mut records = fs::read_dir(&workspace.records).unwrap();
+        let record = records.next().unwrap().unwrap();
+        assert!(records.next().is_none());
+        let name = record.file_name().into_string().unwrap();
+        let mut fields = name.split('.');
+        assert_eq!(
+            fields.next().unwrap(),
+            crate::namespace_token(&pool.identity.scope_values())
+        );
+        let when = fields.next().unwrap().parse::<u128>().unwrap();
+        let nanos = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        assert!((nanos(since)..=nanos(SystemTime::now())).contains(&when));
+        let generation = fields.next().unwrap();
+        assert_eq!(
+            crate::key::hex(&fs::read(record.path()).unwrap()),
+            generation
+        );
+        assert_ne!(pool.generation, generation);
+    }
+
+    #[test]
+    fn restart_finishes_an_interrupted_retirement_once_for_either_trigger() {
+        const ROOT: &str = "DEKOPON_TEST_RETIRE_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let workspace =
+                Workspace::boot(Path::new(&root), &reclaim_limits(), writer_lock()).unwrap();
+            let trigger = if std::env::var_os("DEKOPON_TEST_SWEEP").is_some() {
+                Trigger::Sweep
+            } else {
+                Trigger::Pressure
+            };
+            RETIRED.set(Some(|_| std::process::exit(86)));
+            reclaim(&workspace, trigger);
+            panic!("retirement did not run");
+        }
+        for trigger in [Trigger::Pressure, Trigger::Sweep] {
+            let root = tempfile::tempdir().unwrap();
+            let since = SystemTime::now();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "workspace::tests::restart_finishes_an_interrupted_retirement_once_for_either_trigger"])
+                .env(ROOT, root.path());
+            if matches!(trigger, Trigger::Sweep) {
+                child.env("DEKOPON_TEST_SWEEP", "1");
+            }
+            let child = child.output().unwrap();
+            assert_eq!(child.status.code(), Some(86), "{child:?}");
+            let trash = root.path().join("trash");
+            assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+            REMOVE_RETIRED.set(Some(|path| fs::remove_dir(path)));
+            assert!(matches!(
+                Workspace::boot(root.path(), &reclaim_limits(), writer_lock()),
+                Err(StorageHostError::RootIo { path, source })
+                    if path.parent() == Some(&trash) && source.kind() == io::ErrorKind::DirectoryNotEmpty
+            ));
+            use tracing_subscriber::prelude::*;
+            let capture = dekopon_test_support::CaptureLayer::new();
+            let _subscriber = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
+            for _ in 0..2 {
+                let workspace =
+                    Workspace::boot(root.path(), &reclaim_limits(), writer_lock()).unwrap();
+                assert_eq!(workspace.used_bytes(), 0);
+                assert_eq!(fs::read_dir(&workspace.trash).unwrap().count(), 0);
+                assert!(channel_pool(&workspace, "old").stat("a").unwrap().is_none());
+                check_record(&workspace, since);
+            }
+            let events =
+                capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].field("storage.fs.freed_bytes"), Some("6"));
+            assert_eq!(events[0].field("storage.fs.remaining_bytes"), Some("0"));
+        }
+    }
+
+    #[test]
+    fn partial_cleanup_keeps_remaining_bytes_charged_and_never_removes_the_next_generation() {
+        use tracing_subscriber::prelude::*;
+        for trigger in [Trigger::Pressure, Trigger::Sweep] {
+            let root = tempfile::tempdir().unwrap();
+            let since = SystemTime::now();
+            let boot = || Workspace::boot(root.path(), &reclaim_limits(), writer_lock()).unwrap();
+            let workspace = boot();
+            let capture = dekopon_test_support::CaptureLayer::new();
+            let _subscriber = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
+            REMOVE_RETIRED.set(Some(|path| {
+                let tree = path.join("tree");
+                let entry = fs::read_dir(tree)?.next().unwrap()?;
+                fs::remove_file(entry.path())?;
+                fs::remove_dir(path)
+            }));
+            reclaim(&workspace, trigger);
+            let events =
+                capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
+            assert_eq!(events.len(), 1);
+            for (name, value) in [
+                ("storage.fs.retired_bytes", "6"),
+                ("storage.fs.freed_bytes", "3"),
+                ("storage.fs.remaining_bytes", "3"),
+                ("storage.fs.removed", "false"),
+            ] {
+                assert_eq!(events[0].field(name), Some(value));
+            }
+            check_record(&workspace, since);
+            assert_eq!(workspace.used_bytes(), 3);
+            let next = channel_pool(&workspace, "old");
+            assert_eq!(next.usage().files, 0);
+            put(&next, "a", b"new");
+            assert_eq!(workspace.used_bytes(), 6);
+            drop((next, workspace));
+            for _ in 0..2 {
+                let workspace = boot();
+                assert_eq!(workspace.used_bytes(), 3);
+                assert_eq!(fs::read_dir(&workspace.trash).unwrap().count(), 0);
+                assert_eq!(
+                    channel_pool(&workspace, "old")
+                        .open("a")
+                        .unwrap()
+                        .read_at(0, 3)
+                        .unwrap(),
+                    b"new"
+                );
+                check_record(&workspace, since);
+            }
+        }
+    }
+
+    pub(super) fn channel_pool(workspace: &Arc<Workspace>, channel: &str) -> Arc<Pool> {
         let identity = PoolIdentity::new(
             "ergo",
             ConversationLevel::Channel,
@@ -2642,7 +2779,7 @@ mod tests {
         workspace.pool(&identity).unwrap()
     }
 
-    fn put(pool: &Arc<Pool>, raw: &str, bytes: &[u8]) {
+    pub(super) fn put(pool: &Arc<Pool>, raw: &str, bytes: &[u8]) {
         let mut staged = pool.stage(raw, StageFrom::Empty).unwrap();
         staged.write_at(0, bytes).unwrap();
         staged.publish().unwrap();
@@ -2652,7 +2789,7 @@ mod tests {
         pool.host_path(&WsPath::parse(raw).unwrap())
     }
 
-    fn carry_through_gap(workspace: &Workspace, gap: impl FnMut() + 'static) -> Carried {
+    fn carry_through_gap(workspace: &Arc<Workspace>, gap: impl FnMut() + 'static) -> Carried {
         CARRY_GAP.set(Some(Box::new(gap)));
         let carried = workspace.carry(&PoolCarry {
             agent: "ergo",

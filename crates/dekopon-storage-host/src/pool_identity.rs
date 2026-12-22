@@ -170,6 +170,12 @@ impl PoolIdentity {
         parts
     }
 
+    pub(crate) fn scope_values(&self) -> Vec<String> {
+        std::iter::once(crate::WORKSPACE_SCOPE_VERSION.to_owned())
+            .chain(self.components())
+            .collect()
+    }
+
     pub(crate) fn key_path(&self) -> PathBuf {
         self.components().into_iter().collect()
     }

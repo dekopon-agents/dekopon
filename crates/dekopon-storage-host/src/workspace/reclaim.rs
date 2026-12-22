@@ -1,0 +1,395 @@
+use std::{io::Read as _, os::unix::net::UnixStream};
+
+use super::*;
+
+#[derive(Debug)]
+pub(super) struct Activity {
+    connection: UnixStream,
+    pools: HashMap<PoolIdentity, Option<Arc<PoolState>>>,
+}
+
+impl Activity {
+    fn live(&self) -> bool {
+        use rustix::net::{RecvFlags, recv};
+        match recv(&self.connection, &mut [0_u8; 1], RecvFlags::DONTWAIT) {
+            Ok(_) => false,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => true,
+            Err(error) => {
+                crate::trace_io_failure(&error.into());
+                false
+            }
+        }
+    }
+
+    pub(super) fn opened(&mut self, pool: &Arc<PoolState>) {
+        if let Some(pin) = self.pools.get_mut(&pool.identity) {
+            pin.get_or_insert_with(|| Arc::clone(pool));
+        }
+    }
+}
+
+impl crate::StorageHost {
+    pub fn hold_workspaces(
+        &self,
+        pools: HashSet<PoolIdentity>,
+        connection: UnixStream,
+    ) -> Result<(), StorageHostError> {
+        let mut activity = self.inner.workspace.activity.lock();
+        activity.retain(Activity::live);
+        if activity.len() as u64 >= self.inner.limits.max_open_handles {
+            return Err(StorageHostError::Busy);
+        }
+        activity.push(Activity {
+            connection,
+            pools: pools.into_iter().map(|id| (id, None)).collect(),
+        });
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reason<'a> {
+    Budget,
+    Idle(&'a RetentionPolicies, SystemTime),
+}
+
+impl Reason<'_> {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::Idle(..) => "idle-ttl",
+        }
+    }
+
+    fn eligible(self, pool: &PoolState, used: SystemTime) -> bool {
+        match self {
+            Self::Budget => pool.ledger.used() != 0,
+            Self::Idle(policies, now) => {
+                matches!(policies.workspace.get(pool.identity.isolation()),
+                    Some(StorageRetention::IdleTtl(ttl)) if now.duration_since(used).is_ok_and(|age| age >= *ttl))
+            }
+        }
+    }
+}
+
+enum Retirement {
+    InUse,
+    Removed,
+}
+
+struct Candidate {
+    pool: Arc<PoolState>,
+    used: SystemTime,
+    bytes: u64,
+}
+
+impl PoolState {
+    fn last_used(&self) -> Option<SystemTime> {
+        match fs::metadata(self.dir.join("last-used")).and_then(|m| m.modified()) {
+            Ok(used) => Some(used),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                crate::trace_io_failure(&error);
+                None
+            }
+        }
+    }
+}
+
+impl Workspace {
+    fn candidates(&self, reason: Reason<'_>) -> (u64, Vec<Candidate>) {
+        self.activity.lock().retain(Activity::live);
+        let (examined, idle) = {
+            let pools = self.pools.lock();
+            (
+                pools.len() as u64,
+                pools
+                    .values()
+                    .filter(|pool| Arc::strong_count(pool) == 1)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let candidates = idle
+            .into_iter()
+            .filter_map(|pool| {
+                let used = pool.last_used()?;
+                reason.eligible(&pool, used).then_some(Candidate {
+                    bytes: pool.ledger.used(),
+                    pool,
+                    used,
+                })
+            })
+            .collect();
+        (examined, candidates)
+    }
+
+    pub(super) fn admit(
+        &self,
+        reserve: impl Fn() -> Result<(), QuotaRefusal>,
+    ) -> Result<(), QuotaRefusal> {
+        let Err(refusal) = reserve() else {
+            return Ok(());
+        };
+        if self.config.reclaim_budget_bytes.is_none() || refusal.limit != QuotaLimit::TotalBytes {
+            return Err(refusal);
+        }
+        let Some(_guard) = self.reclaiming.try_lock_for(self.shared.lock_timeout) else {
+            tracing::info!(event = "storage_fs_reclaim_busy", "storage.fs.reclaim.busy");
+            return reserve();
+        };
+        let (_, mut idle) = self.candidates(Reason::Budget);
+        idle.sort_unstable_by(|a, b| {
+            a.used
+                .cmp(&b.used)
+                .then_with(|| a.pool.dir.cmp(&b.pool.dir))
+        });
+        let mut available = idle
+            .iter()
+            .fold(0_u64, |sum, candidate| sum.saturating_add(candidate.bytes));
+        for candidate in idle {
+            let Err(refusal) = reserve() else {
+                return Ok(());
+            };
+            if refusal.limit != QuotaLimit::TotalBytes
+                || refusal.requested > refusal.cap
+                || refusal.used.saturating_sub(available) > refusal.cap - refusal.requested
+            {
+                return Err(refusal);
+            }
+            available = available.saturating_sub(candidate.bytes);
+            if let Err(error) = self.retire(&candidate, Reason::Budget) {
+                crate::trace_io_failure(&error);
+                return reserve();
+            }
+        }
+        reserve()
+    }
+
+    pub(crate) fn sweep(&self, policies: &RetentionPolicies, now: SystemTime) -> WorkspaceSweep {
+        let _guard = self.reclaiming.lock();
+        let reason = Reason::Idle(policies, now);
+        let (examined, idle) = self.candidates(reason);
+        let mut summary = WorkspaceSweep {
+            examined,
+            ..WorkspaceSweep::default()
+        };
+        for candidate in idle {
+            match self.retire(&candidate, reason) {
+                Ok(Retirement::Removed) => summary.deleted += 1,
+                Ok(Retirement::InUse) => {}
+                Err(error) => {
+                    crate::trace_io_failure(&error);
+                    summary.errors += 1;
+                }
+            }
+        }
+        summary
+    }
+
+    fn retire(&self, candidate: &Candidate, reason: Reason<'_>) -> io::Result<Retirement> {
+        let pool = &candidate.pool;
+        let path = {
+            let mut pools = self.pools.lock();
+            // Only the map and this snapshot may hold the pool, and a completed call may have touched it.
+            if Arc::strong_count(pool) != 2 || pool.last_used() != Some(candidate.used) {
+                return Ok(Retirement::InUse);
+            }
+            let path = self.move_aside(pool)?;
+            pools.remove(&pool.identity);
+            path
+        };
+        #[cfg(test)]
+        if let Some(interrupt) = tests::RETIRED.take() {
+            interrupt(&path);
+        }
+        cleanup(
+            &path,
+            &self.records,
+            Cleanup::Retired {
+                ledger: &self.shared.ledger,
+                bytes: pool.ledger.used(),
+                reason,
+            },
+        )?;
+        Ok(Retirement::Removed)
+    }
+
+    fn move_aside(&self, pool: &PoolState) -> io::Result<PathBuf> {
+        private_dir(&self.trash)?;
+        private_dir(&self.records)?;
+        let workspace = crate::namespace_token(&pool.identity.scope_values());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let path = self
+            .trash
+            .join(format!("{workspace}.{now}.{}", pool.generation));
+        fs::rename(&pool.dir, &path)?;
+        Ok(path)
+    }
+}
+
+enum Cleanup<'a> {
+    Retired {
+        ledger: &'a BrokerLedger,
+        bytes: u64,
+        reason: Reason<'a>,
+    },
+    Restart,
+}
+
+fn bytes_left(path: &Path) -> Option<u64> {
+    match recount(&path.join("tree")) {
+        Ok((bytes, _)) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+        Err(error) => {
+            crate::trace_io_failure(&error);
+            None
+        }
+    }
+}
+
+fn cleanup(path: &Path, records: &Path, cleanup: Cleanup<'_>) -> io::Result<()> {
+    let (reason, bytes) = match cleanup {
+        Cleanup::Retired { bytes, reason, .. } => (reason.label(), Some(bytes)),
+        Cleanup::Restart => ("restart", bytes_left(path)),
+    };
+    let result = finish(path, records);
+    let remaining = if result.is_ok() {
+        Some(0)
+    } else {
+        bytes_left(path)
+    };
+    let freed = bytes
+        .zip(remaining)
+        .map(|(total, left)| total.saturating_sub(left));
+    let retired = match cleanup {
+        Cleanup::Retired { ledger, bytes, .. } => {
+            if let Some(freed) = freed {
+                ledger.freed(freed);
+            }
+            Some(bytes)
+        }
+        Cleanup::Restart => None,
+    };
+    tracing::info!(
+        event = "storage_fs_retired",
+        reason,
+        storage.fs.retired_bytes = retired,
+        storage.fs.removed = result.is_ok(),
+        storage.fs.generation = path.extension().and_then(|generation| generation.to_str()),
+        storage.fs.freed_bytes = freed,
+        storage.fs.remaining_bytes = remaining,
+        "storage.fs.retired"
+    );
+    result
+}
+
+pub(super) fn generation(dir: &Path) -> Result<String, StorageHostError> {
+    let path = dir.join("generation");
+    let io = |source| StorageHostError::RootIo {
+        path: path.clone(),
+        source,
+    };
+    match File::open(&path) {
+        Ok(mut file) => {
+            let mut bytes = [0; 16];
+            file.read_exact(&mut bytes).map_err(io)?;
+            Ok(crate::key::hex(&bytes))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let bytes = crate::random_bytes(16)?;
+            let next = dir.join("generation.next");
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&next)
+                .map_err(io)?;
+            file.write_all(&bytes).map_err(io)?;
+            fs::rename(next, &path).map_err(io)?;
+            Ok(crate::key::hex(&bytes))
+        }
+        Err(error) => Err(io(error)),
+    }
+}
+
+// The trash name commits the record with the rename, so boot can finish either side of moving the generation file.
+fn finish(path: &Path, records: &Path) -> io::Result<()> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    if name.as_encoded_bytes().contains(&b'.') {
+        let record = records.join(name);
+        if !record.try_exists()? {
+            fs::rename(path.join("generation"), &record)?;
+        }
+        File::open(&record)?.sync_all()?;
+        File::open(records)?.sync_all()?;
+    }
+    #[cfg(test)]
+    if let Some(remove) = tests::REMOVE_RETIRED.take() {
+        return remove(path);
+    }
+    fs::remove_dir_all(path)
+}
+
+pub(super) fn recover(trash: &Path, records: &Path) -> Result<(), StorageHostError> {
+    let io = |source| StorageHostError::RootIo {
+        path: trash.to_owned(),
+        source,
+    };
+    let entries = match fs::read_dir(trash) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io(error)),
+    };
+    for entry in entries {
+        let path = entry.map_err(io)?.path();
+        cleanup(&path, records, Cleanup::Restart)
+            .map_err(|source| StorageHostError::RootIo { path, source })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod races {
+    use super::super::tests::{channel_pool, put, writer_lock};
+    use super::*;
+
+    #[test]
+    fn a_call_starting_after_selection_invalidates_the_candidate() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+        let victim = channel_pool(&workspace, "old");
+        put(&victim, "f", b"data");
+        File::create(victim.dir.join("last-used"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        drop(victim);
+        let candidate = workspace.candidates(Reason::Budget).1.pop().unwrap();
+        let opened = channel_pool(&workspace, "old");
+        assert!(matches!(
+            workspace.retire(&candidate, Reason::Budget),
+            Ok(Retirement::InUse)
+        ));
+        opened.touch();
+        drop(opened);
+        assert!(matches!(
+            workspace.retire(&candidate, Reason::Budget),
+            Ok(Retirement::InUse)
+        ));
+        assert_eq!(workspace.used_bytes(), 4);
+        assert_eq!(
+            channel_pool(&workspace, "old")
+                .open("f")
+                .unwrap()
+                .read_at(0, 4)
+                .unwrap(),
+            b"data"
+        );
+    }
+}

@@ -678,11 +678,7 @@ impl ConstraintCatalog {
             {
                 return Err(BrokerBuildError::InvalidStorageRetention);
             }
-            if storage.interface == StorageInterface::Workspace {
-                let key = match storage.isolation {
-                    StorageIsolation::Shared => PoolIsolation::Shared,
-                    StorageIsolation::Provider => PoolIsolation::Provider(set.provider.clone()),
-                };
+            if let Some(key) = set.workspace_isolation() {
                 if let Some(previous) = policies.workspace.insert(key.clone(), storage.retention)
                     && previous != storage.retention
                 {
@@ -1343,6 +1339,14 @@ impl Default for BrokerLimits {
 }
 
 impl ConstraintSet {
+    fn workspace_isolation(&self) -> Option<PoolIsolation> {
+        let storage = self.constraints.storage.as_ref()?;
+        (storage.interface == StorageInterface::Workspace).then(|| match storage.isolation {
+            StorageIsolation::Shared => PoolIsolation::Shared,
+            StorageIsolation::Provider => PoolIsolation::Provider(self.provider.clone()),
+        })
+    }
+
     fn policy_target(&self, capability: &CapabilityId) -> PolicyTarget {
         PolicyTarget::Capability {
             capability: capability.clone(),
@@ -3004,6 +3008,46 @@ impl Broker {
             &mut Default::default(),
         )
         .await
+    }
+
+    pub fn session_workspaces(
+        &self,
+        claim: &Attestation,
+        capabilities: &[AvailableCapability],
+    ) -> Option<(
+        dekopon_storage_host::StorageHost,
+        std::collections::HashSet<PoolIdentity>,
+    )> {
+        let scope = claim.scope.as_ref()?;
+        let host = self.registry.storage_host()?;
+        let conversation = AttestedConversation {
+            transport_kind: scope.kind.to_string(),
+            transport: scope.transport.to_string(),
+            channel: scope.conversation.id.clone(),
+            thread: scope.conversation.thread.clone(),
+        };
+        let pools: std::collections::HashSet<_> = capabilities
+            .iter()
+            .filter_map(|available| {
+                let set = self.constraints.get(&available.capability.id)?;
+                let storage = set.constraints.storage.as_ref()?;
+                if host.limits().fs.reclaim_budget_bytes.is_none()
+                    && storage.retention == StorageRetention::Keep
+                {
+                    return None;
+                }
+                set.workspace_isolation()
+            })
+            .map(|isolation| {
+                PoolIdentity::new(
+                    claim.agent.as_str(),
+                    scope.level.unwrap_or_default(),
+                    isolation,
+                    &conversation,
+                )
+            })
+            .collect();
+        (!pools.is_empty()).then_some((host, pools))
     }
 
     pub async fn carry_workspace(

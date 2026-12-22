@@ -2003,6 +2003,8 @@ fn horizon(window: MemoryWindow) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
+const WORKSPACE_NOTE: &str = "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes. Push work or save it elsewhere if you need to keep it.";
+
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
 image/jpeg; convert other images before `asset send`.]";
 
@@ -3435,6 +3437,8 @@ async fn session_turn(
             .as_ref()
             .map(|memory| memory.prompt_note.as_str()),
         assets_note,
+        (leg.has_command_word("fs") && (leg.is_granted("fs.read") || leg.is_granted("fs.write")))
+            .then_some(WORKSPACE_NOTE),
         (mapped_participants && message.trigger_instructions.is_none())
             .then_some(participants::FRAME),
         message
