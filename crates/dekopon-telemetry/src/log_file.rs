@@ -609,7 +609,7 @@ pub(super) mod tests {
             return partial_write_then_recovery(Path::new(&root));
         }
         let directory = directory();
-        let status = Command::new("/bin/sh")
+        let output = Command::new("/bin/sh")
             .arg("-c")
             .arg("trap '' XFSZ; exec \"$0\" \"$@\"")
             .arg(std::env::current_exe().unwrap())
@@ -619,9 +619,18 @@ pub(super) mod tests {
                 "--test-threads=1",
             ])
             .env(CHILD, &directory.root)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.trim_end().lines().next_back().is_some_and(|line| {
+                    line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+                }),
+            "expected one passing child test ({})\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     fn partial_write_then_recovery(root: &Path) {

@@ -44,6 +44,20 @@ pub use transcripts::{
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[track_caller]
+pub fn assert_child_test_passed(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.trim_end().lines().next_back().is_some_and(|line| {
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+            }),
+        "expected one passing child test ({})\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 #[must_use]
 pub fn shell_threads() -> dekopon_process::ShellThreads {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
