@@ -147,23 +147,34 @@ fn stream_split_refuses_a_sixth_asset_and_a_missing_end() {
     ));
 }
 
+fn run_descriptor_test(child: &str, name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name])
+        .env(child, "1")
+        .output()
+        .expect("isolated descriptor count test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.trim_end().lines().next_back().is_some_and(|line| {
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+            }),
+        "expected one passing child test ({})\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 #[test]
 fn sixteen_descriptors_are_refused_and_every_one_is_closed() {
     #[cfg(target_os = "linux")]
     {
         const CHILD: &str = "DEKOPON_SIXTEEN_DESCRIPTORS_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(
-                std::env::current_exe().expect("test executable"),
-            )
-            .args([
-                "--exact",
+            run_descriptor_test(
+                CHILD,
                 "tests::asset_descriptors::sixteen_descriptors_are_refused_and_every_one_is_closed",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .expect("isolated descriptor count test");
-            assert!(status.success());
+            );
             return;
         }
     }
@@ -215,15 +226,10 @@ async fn two_hundred_descriptors_arrive_untruncated_on_linux() {
 fn a_truncated_descriptor_receive_is_refused_and_leaves_none_open() {
     const CHILD: &str = "DEKOPON_TRUNCATED_DESCRIPTORS_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "tests::asset_descriptors::a_truncated_descriptor_receive_is_refused_and_leaves_none_open",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .expect("isolated descriptor count test");
-        assert!(status.success());
+        run_descriptor_test(
+            CHILD,
+            "tests::asset_descriptors::a_truncated_descriptor_receive_is_refused_and_leaves_none_open",
+        );
         return;
     }
     tokio::runtime::Builder::new_current_thread()
@@ -418,15 +424,10 @@ fn typed_rows_and_response_indexes_are_exact() {
 fn rejected_frames_close_every_received_descriptor() {
     const CHILD: &str = "DEKOPON_DESCRIPTOR_COUNT_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "tests::asset_descriptors::rejected_frames_close_every_received_descriptor",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .expect("isolated descriptor count test");
-        assert!(status.success());
+        run_descriptor_test(
+            CHILD,
+            "tests::asset_descriptors::rejected_frames_close_every_received_descriptor",
+        );
         return;
     }
     tokio::runtime::Builder::new_current_thread()

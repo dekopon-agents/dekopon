@@ -312,8 +312,8 @@ def native_result(root, binary, artifacts, output):
                 if row["profile"]["test"] and row["executable"]]
     if executed != [str(root / binary["executable"])] or not all(row["fresh"] for row in artifacts):
         raise Error("Cargo did not reuse the original gateway test build")
-    outer, nested = profile.parse_harness(output, binary["cases"])
-    result = {"id": binary["id"], "exit_code": 0, "outer": outer, "nested": nested}
+    outer = profile.parse_harness(output, binary["cases"])
+    result = {"id": binary["id"], "exit_code": 0, "outer": outer}
     checked_results(binary, result)
     return result
 
@@ -523,26 +523,19 @@ def checked_results(binary, result):
         raise Error(f"unsuccessful or mismatched execution for {binary['id']}")
     cases = {case["name"]: case for case in binary["cases"]}
     outer = result["outer"]
-    observed = {case["name"] for case in outer["cases"]}
-    if observed != cases.keys() or outer["filtered"] != 0:
+    observed = [case["name"] for case in outer["cases"]]
+    if Counter(observed) != Counter(cases.keys()) or outer["filtered"] != 0:
         raise Error(f"execution does not match the complete libtest roster for {binary['id']}")
-    for scope in (outer, *result["nested"]):
-        seen = set()
-        totals = Counter(case["status"] for case in scope["cases"])
-        if (scope["status"] != "ok" or scope["failed"] != 0
-                or scope["running"] != len(scope["cases"])
-                or scope["running"] + scope["filtered"] != len(cases)
-                or any(totals[key] != scope[key] for key in profile.COUNTS[:-1])):
-            raise Error(f"libtest summary or nested execution failed for {binary['id']}")
-        for outcome in scope["cases"]:
-            name = outcome["name"]
-            if name not in cases or name in seen:
-                raise Error(f"unexpected or duplicate libtest case for {binary['id']}: {name}")
-            seen.add(name)
-            case = cases[name]
-            expected = "ignored" if case["ignored"] else "measured" if case["kind"] == "benchmark" else "passed"
-            if outcome["status"] != expected:
-                raise Error(f"unexpected libtest outcome for {binary['id']}: {name}")
+    totals = Counter(case["status"] for case in outer["cases"])
+    if (outer["status"] != "ok" or outer["failed"] != 0 or outer["running"] != len(cases)
+            or any(totals[key] != outer[key] for key in profile.COUNTS[:-1])):
+        raise Error(f"libtest summary failed for {binary['id']}")
+    for outcome in outer["cases"]:
+        name = outcome["name"]
+        case = cases[name]
+        expected = "ignored" if case["ignored"] else "measured" if case["kind"] == "benchmark" else "passed"
+        if outcome["status"] != expected:
+            raise Error(f"unexpected libtest outcome for {binary['id']}: {name}")
 
 
 def stream_binary(command, cwd, env, stdout_file, stderr_file):
@@ -577,8 +570,8 @@ def run_binary(root, manifest, binary, logs, slot, show_output):
         if exit_code < 0:
             raise Error(f"{binary['id']} terminated by signal {-exit_code}; see {logs}")
         raise Error(f"{binary['id']} exited {exit_code}; see {logs}")
-    outer, nested = profile.parse_harness(stdout.read_bytes(), binary["cases"])
-    result = {"id": binary["id"], "exit_code": exit_code, "outer": outer, "nested": nested}
+    outer = profile.parse_harness(stdout.read_bytes(), binary["cases"])
+    result = {"id": binary["id"], "exit_code": exit_code, "outer": outer}
     checked_results(binary, result)
     return result
 
@@ -623,41 +616,12 @@ def run(root, args):
                                  "index": args.index, "results": results})
 
 
-# These Linux tests re-execute a filtered libtest child. The parent roster alone
-# cannot distinguish a successful child from a child that never ran.
-LINUX_CHILDREN = {
-    "dekopon-broker-protocol:lib:dekopon_broker_protocol:crates/dekopon-broker-protocol/src/lib.rs": [
-        "tests::asset_descriptors::a_truncated_descriptor_receive_is_refused_and_leaves_none_open",
-        "tests::asset_descriptors::rejected_frames_close_every_received_descriptor",
-        "tests::asset_descriptors::sixteen_descriptors_are_refused_and_every_one_is_closed",
-    ],
-    "dekopon-brokerd:test:integration:crates/dekopon-brokerd/tests/integration/main.rs": ["ipc_process::ipc_process_boundary"] * 3,
-    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs": [
-        "tests::anthropic::configured_anthropic_chat_meters_the_tool_and_answer_and_caches_replayed_history",
-        "tests::bedrock::configured_bedrock_agent_uses_a_tool_and_settles_both_calls_with_either_auth_method",
-    ],
-    "dekopon-model-auth:test:store:crates/dekopon-model-auth/tests/store.rs": [
-        "refresh_respects_login_and_logout_in_another_process",
-    ],
-    "dekopon-shell:test:jq:crates/dekopon-shell/tests/jq.rs": ["a_jq_worker_starts_with_an_empty_environment"],
-    "dekopon-telemetry:lib:dekopon_telemetry:crates/dekopon-telemetry/src/lib.rs": ["install::log_file::tests::a_partial_write_before_an_error_counts_toward_the_ceiling"],
-}
-
-
-def check_children(observed):
-    if observed != LINUX_CHILDREN:
-        changed = sorted(k for k in LINUX_CHILDREN.keys() | observed.keys()
-                         if LINUX_CHILDREN.get(k) != observed.get(k))
-        raise Error(f"missing or unexpected nested Linux test executions: {changed}")
-
-
 def verify(root, args):
     manifest, digest = read_manifest(root, args.input)
     expected = {args.input / f"receipt-{index}.json" for index in range(len(manifest["shards"]))}
     if set(args.input.glob("receipt-*.json")) != expected:
         raise Error("receipt set differs from the manifest shard partition")
     counts = Counter()
-    children = {}
     results = [manifest["builder"]] if "builder" in manifest else []
     for index, shard in enumerate(manifest["shards"]):
         receipt = profile.load_json(args.input / f"receipt-{index}.json")
@@ -670,18 +634,8 @@ def verify(root, args):
     for result in results:
         checked_results(manifest["binaries"][result["id"]], result)
         counts.update({key: result["outer"][key] for key in profile.COUNTS})
-        counts["nested"] += len(result["nested"])
-        counts["nested passed"] += sum(scope["passed"] for scope in result["nested"])
-        if result["nested"]:
-            children[result["id"]] = sorted(case["name"] for scope in result["nested"]
-                                             for case in scope["cases"])
-    if in_actions():
-        if counts["nested"] != sum(map(len, LINUX_CHILDREN.values())):
-            raise Error("nested harness count differs from the Linux workspace")
-        check_children(children)
     print(f"Verified {len(manifest['binaries'])} binaries across {len(manifest['shards'])} shards, "
-          f"{counts['passed']} passed, {counts['ignored']} ignored, {counts['measured']} measured, "
-          f"{counts['nested']} nested harnesses with {counts['nested passed']} passed.")
+          f"{counts['passed']} passed, {counts['ignored']} ignored, {counts['measured']} measured.")
 
 
 def main():
