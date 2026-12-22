@@ -3000,6 +3000,32 @@ async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() {
+    let directory = temporary();
+    let (broker, _) = host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        script_call("sleep 30 & echo ready & sleep 5; wait"),
+        answer("done"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+    let inbound = message("deadline");
+    let owner = JobOwner::of(&inbound);
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(1), Duration::from_secs(60)),
+        inbound,
+    )
+    .await;
+    assert!(running(&runner.jobs.list(&owner)));
+    runner.jobs.seal();
+    assert_eq!(
+        output,
+        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_foreground_deadline_returns_only_this_scripts_finished_jobs() {
     let directory = temporary();
     let (broker, _) = host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;

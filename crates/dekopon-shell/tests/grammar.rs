@@ -4865,6 +4865,77 @@ fn local_foreground_call_limit_returns_completed_calls_in_start_order() {
 }
 
 #[test]
+fn a_plain_command_limit_prints_finished_jobs_once_before_the_error() {
+    let deadline = "dekopon-shell: script exceeded its 1000ms deadline";
+    let spent = "dekopon-shell: the turn's capability-call budget of 2 is spent";
+    let calls = "probe upper --text one & probe upper --text two & probe upper --text three; wait";
+    let nested = format!("{{ {calls}; }} & wait");
+    let both = format!("{{\"text\":\"ONE\"}}\n{{\"text\":\"TWO\"}}\n{spent}");
+    for (script, exit, expected) in [
+        (
+            "echo a & sleep 5; wait",
+            ExitCode::TIMEOUT,
+            format!("a\n{deadline}"),
+        ),
+        (
+            "{ probe upper --text one & sleep 5; wait; } & wait",
+            ExitCode::TIMEOUT,
+            format!("{{\"text\":\"ONE\"}}\n{deadline}"),
+        ),
+        (calls, ExitCode::SYNTAX, both.clone()),
+        (nested.as_str(), ExitCode::SYNTAX, both),
+    ] {
+        let outcome = run_with(
+            script,
+            Limits {
+                max_capability_calls: 2,
+                timeout: Duration::from_secs(1),
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, exit, "{script}: {outcome:?}");
+        let output = outcome
+            .output
+            .lines()
+            .filter(|line| {
+                !matches!(
+                    *line,
+                    "[1]"
+                        | "[2]"
+                        | "[3]"
+                        | "no background slots here, so this job runs in the foreground"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(output, expected, "{script}: {outcome:?}");
+    }
+}
+
+#[test]
+fn a_job_output_limit_preserves_the_original_error_and_later_results() {
+    let jobs = format!(
+        "{{ {{ for i in 1 2 3 4 5 6; do echo {}; done; }} & }} >log; echo visible &",
+        "x".repeat(800)
+    );
+    let limits = Limits {
+        max_capability_calls: 0,
+        max_value_bytes: 4096,
+        ..Limits::default()
+    };
+    let waited = run_with(&format!("{jobs} wait"), limits);
+    assert!(waited.output.contains("4096 bytes of values"), "{waited:?}");
+    let outcome = run_with(&format!("{jobs} probe upper --text stop"), limits);
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert!(
+        outcome.output.ends_with(
+            "[2]\nvisible\ndekopon-shell: the turn's capability-call budget of 0 is spent"
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn foreground_work_uses_the_scripts_remaining_steps_and_memory() {
     let limits = Limits {
         max_steps: 2,

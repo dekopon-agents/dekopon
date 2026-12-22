@@ -860,6 +860,7 @@ fn conclude(
                 script.record("outcome", telemetry::fatal_outcome(&fatal));
                 if let FatalError::Limit(error) = &fatal {
                     limit = Some(*error);
+                    evaluator.collect_finished_jobs();
                 }
                 match (execution, limit) {
                     (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
@@ -2309,17 +2310,6 @@ impl<'a> Evaluator<'a> {
                 }
                 self.jobs.last = Some(id);
                 if let Some(error) = limit {
-                    let finished = self
-                        .jobs
-                        .targets
-                        .iter()
-                        .filter_map(|(&id, job)| {
-                            Some((id, Collection::Exited(job.completion.finished()?)))
-                        })
-                        .collect::<Vec<_>>();
-                    for waited in finished {
-                        self.collect_job(waited)?;
-                    }
                     return Err(error.into());
                 }
                 ExitCode::SUCCESS
@@ -2373,6 +2363,17 @@ impl<'a> Evaluator<'a> {
         completion.publish(&result);
         let id = control.file(text, started, result)?;
         Ok((id, limit))
+    }
+
+    fn collect_finished_jobs(&mut self) {
+        for (id, job) in std::mem::take(&mut self.jobs.targets) {
+            if let Some(output) = job.output
+                && let Some(result) = job.completion.finished()
+                && let Err(error) = self.collect_local(id, job.files, output, Some(result))
+            {
+                tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+            }
+        }
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
