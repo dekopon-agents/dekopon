@@ -5,9 +5,7 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2024-0449", reason = "unmaintained, not a vulnerability: unsafe-libyaml 0.2.11 reaches the workspace only through serde_yaml_ng 0.10; removable once config parsing moves to a maintained YAML crate such as serde-saphyr" },
   { id = "RUSTSEC-2026-0542", reason = "unmaintained, not a vulnerability: humantime 2.4.0 is a direct dependency of dekopon-brokerd, dekopon-console and dekopon-gatewayd; removable when they move to a maintained duration parser" },
-  { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability: chrono 0.4.45 reaches the graph only through cedar-policy-core 4.14.0 (cedar-policy, via dekopon-policy); removable when cedar-policy-core drops it" },
 ]
 
 [licenses]
@@ -39,13 +37,14 @@ deny = []
 skip = [
   { crate = "arrayvec@0.5.2", reason = "cedar-policy-formatter's pretty printer trails the arrayvec 0.7 that vt100's escape parser uses" },
   { crate = "base64@0.22.1", reason = "hyper-util, jaq-std, reqwest, and ureq still decode with base64 0.22 while this workspace has moved to 0.23; removable once those crates ship releases built on base64 0.23" },
-  { crate = "block-buffer@0.10.4", reason = "Cedar's build-time lalrpop parser generator hashes with the RustCrypto 0.10 stack the workspace's own sha2 0.11 has moved past" },
-  { crate = "cpufeatures@0.2.17", reason = "transitive half of the same lalrpop/RustCrypto split" },
-  { crate = "crypto-common@0.1.7", reason = "transitive half of the same lalrpop/RustCrypto split" },
-  { crate = "digest@0.10.7", reason = "transitive half of the same lalrpop/RustCrypto split" },
+  { crate = "block-buffer@0.10.4", reason = "Cranelift uses sha2 0.10 while the workspace uses sha2 0.11" },
+  { crate = "cpufeatures@0.2.17", reason = "transitive half of the same sha2 split" },
+  { crate = "crypto-common@0.1.7", reason = "transitive half of the same sha2 split" },
+  { crate = "digest@0.10.7", reason = "transitive half of the same sha2 split" },
   { crate = "foldhash@0.1.5", reason = "jaq-json uses foldhash 0.1 while Wasmtime 50 and the WIT toolchain use hashbrown with foldhash 0.2" },
   { crate = "getrandom@0.2.17", reason = "rustls uses ring's established getrandom 0.2 API while tempfile uses 0.4" },
   { crate = "getrandom@0.3.4", reason = "OpenTelemetry's rand 0.9 ID generator has not converged on tempfile's getrandom 0.4 API" },
+  { crate = "hashbrown@0.15.5", reason = "Cedar's lalrpop 0.23 requires petgraph 0.8, which pins hashbrown to 0.15" },
   { crate = "hashbrown@0.16.1", reason = "Wasmtime 50's gimli 0.33 uses hashbrown 0.16 while its compiler and indexmap use 0.17" },
   { crate = "itertools@0.14.0", reason = "prost's derive macro trails cedar-policy-core's itertools 0.15" },
   { crate = "lock_api@0.4.14", reason = "transitive half of the same crossterm/parking_lot split" },

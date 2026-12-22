@@ -1320,7 +1320,9 @@ mod tests {
     async fn h2_fixture(max_request_bytes: u64) -> H2Fixture {
         let certified =
             rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],
@@ -2405,7 +2407,9 @@ mod tests {
         let plain = b"plain response text";
         let certified =
             rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],

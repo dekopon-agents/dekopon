@@ -249,6 +249,8 @@ pub enum HarnessError {
     Identifier(#[from] dekopon_core::IdentifierError),
     #[error("asset fixture: {0}")]
     Asset(#[from] dekopon_http_host::asset::AssetIoError),
+    #[error("HTTPS fixture TLS configuration: {0}")]
+    Tls(#[from] rustls::Error),
     #[error("fixture I/O: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -826,14 +828,14 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
     }
     let certified = rcgen::generate_simple_self_signed(vec![script.hostname.clone()])
         .map_err(|_error| HarnessError::Fixture("certificate generation"))?;
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(
             vec![certified.cert.der().clone()],
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
                 .into(),
-        )
-        .map_err(|_error| HarnessError::Fixture("TLS certificate"))?;
+        )?;
     let listener = runtime().block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address: SocketAddr = listener.local_addr()?;
     let authority = format!("{}:{}", script.hostname, address.port());
