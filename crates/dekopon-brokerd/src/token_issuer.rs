@@ -6,13 +6,13 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_broker::SecretMaterial;
+use dekopon_broker::{IssuedToken, VmLoginError};
 pub(crate) use dekopon_broker_protocol::gateway_control::thumbprint;
 use dekopon_broker_protocol::gateway_control::{
     ConfirmedKey, ControlKey, KeySet, Refusal,
     jwks::{FetchError, Location, PublishedKeys, valid_issuer},
 };
-use dekopon_core::{FileHygieneError, FileTier, SecretBytes, SecretDrn, read_trusted_file};
+use dekopon_core::{FileHygieneError, FileTier, SecretBytes, read_trusted_file};
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::Url;
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -36,7 +36,7 @@ pub(crate) enum JwtSource {
 impl<'de> Deserialize<'de> for JwtSource {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let fields = serde_yaml::Value::deserialize(deserializer)?;
-        if fields.get("runnerSecret").is_some() {
+        if Self::is_persona(&fields) {
             SignedJwtConfig::deserialize(fields).map(Self::Persona)
         } else {
             ControlConfig::deserialize(fields).map(Self::Control)
@@ -56,6 +56,12 @@ pub(crate) struct ControlConfig {
 }
 
 impl JwtSource {
+    pub(crate) fn is_persona(fields: &serde_yaml::Value) -> bool {
+        ["aud", "ttl", "claims"]
+            .iter()
+            .any(|field| fields.get(*field).is_some())
+    }
+
     pub(crate) fn private_key(&self) -> &Path {
         match self {
             Self::Control(config) => &config.private_key,
@@ -117,44 +123,15 @@ impl ControlIssuer {
     }
 }
 
-impl Issuer {
-    pub(crate) async fn resolve(&self) -> Result<SecretMaterial, IssueError> {
-        match self {
-            Self::Control(source) => Ok(SecretMaterial::control(
-                source.confirmed().await?,
-                Arc::clone(&source.operations),
-            )),
-            Self::Persona(source) => {
-                let issued = source.issue().await?;
-                Ok(SecretMaterial::issued_jwt(
-                    issued.token,
-                    issued.jti,
-                    issued.exp,
-                    issued.helper_path,
-                ))
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SignedJwtConfig {
     pub(crate) private_key: PathBuf,
-    pub(crate) runner_secret: SecretDrn,
     jwks_uri: String,
-    helper: HelperPin,
     iss: String,
     aud: String,
     ttl: u32,
     claims: PersonaClaims,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct HelperPin {
-    path: PathBuf,
-    sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -184,8 +161,12 @@ pub enum SignedJwtConfigError {
     JwksUri,
     #[error("signedJwt JWKS HTTP client could not be built")]
     JwksClient,
-    #[error("signedJwt helper needs an absolute path and a lowercase hex sha256 digest")]
-    Helper,
+    #[error("remove signedJwt helper and use vmPrecondition")]
+    HelperRemoved,
+    #[error("remove signedJwt runnerSecret and propose the runner bearer with vmPreconditions")]
+    RunnerRemoved,
+    #[error("replace the vmExecStdin sink with vmPrecondition")]
+    StdinRemoved,
     #[error("signedJwt claims must be nonempty")]
     Claims,
     #[error("signedJwt privateKey must be absolute")]
@@ -194,19 +175,8 @@ pub enum SignedJwtConfigError {
     KeyRead(#[source] FileHygieneError),
     #[error("signedJwt privateKey could not be loaded: {reason}")]
     KeyFormat { reason: String },
-    #[error(
-        "signedJwt requires a dedicated runnerSecret with httpBearer bindings for the persona capabilities"
-    )]
-    RunnerBinding,
-    #[error("signedJwt and vmExecStdin must be bound together for one POST without a query")]
+    #[error("signedJwt and vmPrecondition must be bound together for one POST without a query")]
     SinkBinding,
-}
-
-pub(crate) struct IssuedToken {
-    pub(crate) token: SecretBytes,
-    pub(crate) jti: String,
-    pub(crate) exp: u64,
-    pub(crate) helper_path: String,
 }
 
 #[derive(Debug, Error)]
@@ -219,8 +189,6 @@ pub(crate) enum IssueError {
     Random,
     #[error("signedJwt could not sign the token")]
     Signing,
-    #[error("signedJwt requires a runner-attested helper digest")]
-    RunnerHelperUnattested,
     #[error("control signing key confirmation failed: {}", .0.reason())]
     Control(Refusal),
     #[error("the JWKS could not be fetched")]
@@ -237,11 +205,22 @@ impl IssueError {
             Self::Clock(_) | Self::Expiry => "clock",
             Self::Random => "random",
             Self::Signing => "signing",
-            Self::RunnerHelperUnattested => "runner-helper-unattested",
             Self::Control(refusal) => refusal.reason(),
             Self::JwksUnreachable => "jwks-unreachable",
             Self::JwksMalformed => "jwks-malformed",
             Self::JwksKidNotServed => "jwks-kid-not-served",
+        }
+    }
+
+    pub(crate) fn vm_failure(&self) -> VmLoginError {
+        match self {
+            Self::Random | Self::JwksUnreachable => VmLoginError::Retry(self.category()),
+            Self::Clock(_)
+            | Self::Expiry
+            | Self::Signing
+            | Self::Control(_)
+            | Self::JwksMalformed
+            | Self::JwksKidNotServed => VmLoginError::Permanent(self.category()),
         }
     }
 
@@ -309,16 +288,6 @@ impl SelfSignedIssuer {
         }) {
             errors.push(SignedJwtConfigError::Audience);
         }
-        if !config.helper.path.is_absolute()
-            || config.helper.sha256.len() != 64
-            || !config
-                .helper
-                .sha256
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            errors.push(SignedJwtConfigError::Helper);
-        }
         if [
             &config.claims.sub,
             &config.claims.org,
@@ -349,27 +318,11 @@ impl SelfSignedIssuer {
         })
     }
 
-    pub(crate) async fn issue(&self) -> Result<IssuedToken, IssueError> {
-        self.issue_after_runner_attestation(Err(IssueError::RunnerHelperUnattested))
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn issue_with_verified_helper_for_test(
-        &self,
-    ) -> Result<IssuedToken, IssueError> {
-        self.issue_after_runner_attestation(Ok(())).await
-    }
-
     #[expect(
         clippy::map_err_ignore,
         reason = "ring errors have no diagnostic detail"
     )]
-    async fn issue_after_runner_attestation(
-        &self,
-        runner_attestation: Result<(), IssueError>,
-    ) -> Result<IssuedToken, IssueError> {
-        runner_attestation?;
+    pub(crate) async fn issue(&self) -> Result<IssuedToken, IssueError> {
         if !self.publication.fetch().await?.serves(&self.kid) {
             return Err(IssueError::JwksKidNotServed);
         }
@@ -405,12 +358,7 @@ impl SelfSignedIssuer {
             .map_err(|_| IssueError::Signing)?;
         let token =
             SecretBytes::new(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)).into_bytes());
-        Ok(IssuedToken {
-            token,
-            jti,
-            exp,
-            helper_path: self.config.helper.path.to_string_lossy().into_owned(),
-        })
+        Ok(IssuedToken { token, jti, exp })
     }
 }
 

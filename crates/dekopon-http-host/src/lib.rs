@@ -14,7 +14,7 @@ mod stream;
 #[cfg(feature = "native-test")]
 pub mod test_transport;
 mod usage;
-mod vm_exec_stdin;
+mod vm_preconditions;
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
@@ -50,7 +50,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::time::{Instant, timeout};
 use tracing::Instrument as _;
-use vm_exec_stdin::VmExecStdin;
+use vm_preconditions::{VM_PRECONDITION_HEADER, VmPreconditions};
 
 const DEFAULT_HTTPS_PORT: u16 = 443;
 const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
@@ -522,7 +522,7 @@ pub struct BoundCredential {
     companion_header: Option<(HeaderName, Redacted<String>)>,
     destinations: Vec<String>,
     secret_binding: Option<SecretBindingIdentity>,
-    vm_exec_stdin: Option<VmExecStdin>,
+    vm_preconditions: Option<VmPreconditions>,
     egress_push: Option<EgressPushHeaders>,
     echo_values: Vec<SecretBytes>,
 }
@@ -635,7 +635,7 @@ impl BoundCredential {
             companion_header: None,
             destinations,
             secret_binding: None,
-            vm_exec_stdin: None,
+            vm_preconditions: None,
             egress_push: None,
             echo_values: vec![echo_value],
         })
@@ -671,7 +671,7 @@ impl BoundCredential {
             secret_binding: Some(SecretBindingIdentity {
                 grant: grant.clone(),
             }),
-            vm_exec_stdin: None,
+            vm_preconditions: None,
             egress_push: None,
             echo_values: Vec::new(),
         })
@@ -797,7 +797,7 @@ impl BoundCredential {
             assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
-            vm_exec_stdin: None,
+            vm_preconditions: None,
             egress_push: None,
             secret_binding: Some(SecretBindingIdentity {
                 grant: grant.clone(),
@@ -843,7 +843,7 @@ impl BoundCredential {
             assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
-            vm_exec_stdin: None,
+            vm_preconditions: None,
             egress_push: None,
             secret_binding: Some(SecretBindingIdentity {
                 grant: grant.clone(),
@@ -866,39 +866,6 @@ impl BoundCredential {
         self.destinations
             .iter()
             .any(|destination| authority_matches(destination, host, port, scheme))
-    }
-
-    pub fn with_vm_exec_stdin(
-        mut self,
-        token: SecretBytes,
-        jti: String,
-        exp: u64,
-        helper_path: String,
-        grant: &SecretUseGrant,
-    ) -> Result<Self, ConfigurationError> {
-        grant
-            .validate()
-            .map_err(|source| ConfigurationError::InvalidSecretGrant { source })?;
-        if grant.sink != SecretSinkKind::VmExecStdin
-            || grant.allow_query
-            || grant.max_injections != 1
-            || self
-                .secret_binding
-                .as_ref()
-                .is_none_or(|binding| binding.grant.sink != SecretSinkKind::HttpBearer)
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "signed exec requires a one-shot stdin grant and a bound runner bearer",
-            });
-        }
-        self.vm_exec_stdin = Some(VmExecStdin::new(
-            grant.clone(),
-            token,
-            jti,
-            exp,
-            helper_path,
-        ));
-        Ok(self)
     }
 
     pub fn with_egress_push(
@@ -930,18 +897,15 @@ impl BoundCredential {
 
     #[must_use]
     pub fn matches_secret_grant(&self, grant: Option<&SecretUseGrant>) -> bool {
-        let bound = self
-            .vm_exec_stdin
-            .as_ref()
-            .map(|stdin| &stdin.grant)
-            .or_else(|| self.secret_binding.as_ref().map(|identity| &identity.grant));
-        bound == grant
+        self.secret_binding.as_ref().map(|identity| &identity.grant) == grant
     }
 
     fn echo_values(&self) -> impl Iterator<Item = &SecretBytes> {
-        self.echo_values
-            .iter()
-            .chain(self.vm_exec_stdin.as_ref().map(|stdin| &stdin.token))
+        self.echo_values.iter().chain(
+            self.vm_preconditions
+                .iter()
+                .flat_map(VmPreconditions::echo_values),
+        )
     }
 
     fn scan_stream_chunk(
@@ -1332,7 +1296,6 @@ impl BufferedHttpClient {
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
             "url.full" = tracing::field::Empty,
-            "secret.jti" = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -1489,14 +1452,6 @@ impl BufferedHttpClient {
                 ));
             }
         }
-        if let Some(stdin) = self
-            .credential
-            .as_mut()
-            .and_then(|credential| credential.vm_exec_stdin.as_mut())
-        {
-            stdin.authorize(&mut prepared, streamed.is_some(), grant.max_request_bytes)?;
-        }
-
         if let Some(credential) = self.credential.as_mut() {
             credential.authorize_assertion(
                 &prepared,
@@ -1555,6 +1510,9 @@ impl BufferedHttpClient {
                     .headers
                     .insert(HeaderName::from_static(EGRESS_PUSH_HEADER), push?);
             }
+            if let Some(credential) = self.credential.as_mut() {
+                credential.inject_preconditions(&mut prepared)?;
+            }
             self.evidence[evidence_index].credential_injected = true;
             if self.secret_grant.is_some() {
                 self.secret_injections = self.secret_injections.saturating_add(1);
@@ -1595,13 +1553,6 @@ impl BufferedHttpClient {
                 });
             }
             ResponseMetadata::SignedDownload => {}
-        }
-        if let Some(stdin) = self
-            .credential
-            .as_mut()
-            .and_then(|credential| credential.vm_exec_stdin.as_mut())
-        {
-            stdin.observe_response(&response);
         }
         Ok(response)
     }
@@ -2355,6 +2306,7 @@ const LATER_HEADERS: usize = [
     "authorization",
     "credential companion",
     EGRESS_PUSH_HEADER,
+    VM_PRECONDITION_HEADER,
     "traceparent",
     "accept",
     "accept-encoding",
@@ -2396,6 +2348,7 @@ fn is_forbidden_request_header(name: &HeaderName) -> bool {
         "authorization"
             | CHATGPT_ACCOUNT_HEADER
             | EGRESS_PUSH_HEADER
+            | VM_PRECONDITION_HEADER
             | EGRESS_RETURN_HEADER
             | "connection"
             | "content-length"
@@ -2419,6 +2372,7 @@ fn is_forbidden_response_header(name: &HeaderName) -> bool {
         name.as_str(),
         "connection"
             | EGRESS_PUSH_HEADER
+            | VM_PRECONDITION_HEADER
             | EGRESS_RETURN_HEADER
             | "keep-alive"
             | "proxy-authenticate"
@@ -3638,23 +3592,25 @@ mod tests {
             Duration::from_secs(1),
         )
         .expect("valid fixture authorization");
-        let error = client
-            .send(Request {
-                method: "GET".to_owned(),
-                uri: "http://127.0.0.1:9/".to_owned(),
-                headers: vec![Header {
-                    name: "authorization".to_owned(),
-                    value: b"Bearer secret".to_vec(),
-                }],
-                body: Vec::new(),
-            })
-            .await
-            .expect_err("guest authorization header must fail before connection");
-        assert_eq!(error.code, ErrorCode::InvalidHeader);
-        assert_eq!(
-            client.policy_violation(),
-            Some(&PolicyViolation::InvalidHttpRequest)
-        );
+        for name in ["authorization", "X-Dekopon-VM-Precondition"] {
+            let error = client
+                .send(Request {
+                    method: "GET".to_owned(),
+                    uri: "http://127.0.0.1:9/".to_owned(),
+                    headers: vec![Header {
+                        name: name.to_owned(),
+                        value: b"Bearer secret".to_vec(),
+                    }],
+                    body: Vec::new(),
+                })
+                .await
+                .expect_err("guest authorization header must fail before connection");
+            assert_eq!(error.code, ErrorCode::InvalidHeader);
+            assert_eq!(
+                client.policy_violation(),
+                Some(&PolicyViolation::InvalidHttpRequest)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3852,6 +3808,130 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Denied);
         assert!(!error.message.contains(push));
         server.join();
+    }
+
+    const EXEC: &str = "/v1/sessions/fixture/exec";
+
+    fn vm_client(
+        authority: &str,
+        header: &str,
+        secrets: &[String; 3],
+        expires_at: u64,
+    ) -> BufferedHttpClient {
+        let bearer = SecretUseGrant {
+            allowed_methods: vec!["POST".into()],
+            allowed_paths: vec![HttpPathRule::SegmentPrefix {
+                path: "/v1/sessions".into(),
+            }],
+            max_injections: 2,
+            ..secret_grant(authority, SecretSinkKind::HttpBearer, None, EXEC)
+        };
+        let logins = secrets[1..]
+            .iter()
+            .map(|value| {
+                let grant = SecretUseGrant {
+                    allowed_methods: vec!["POST".into()],
+                    ..secret_grant(authority, SecretSinkKind::VmPrecondition, None, EXEC)
+                };
+                (grant, SecretBytes::new(value.as_bytes().to_vec()))
+            })
+            .collect();
+        let credential = BoundCredential::secret_bearer(
+            SecretBytes::new(secrets[0].as_bytes().to_vec()),
+            &bearer,
+        )
+        .unwrap()
+        .with_vm_preconditions(
+            SecretBytes::new(header.as_bytes().to_vec()),
+            logins,
+            expires_at,
+        )
+        .unwrap();
+        BufferedHttpClient::authorized_with_secret_credential(
+            grant(authority.to_owned(), "POST"),
+            bearer,
+            credential,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    fn vm_request(authority: &str, path: &str) -> Request {
+        Request {
+            method: "POST".into(),
+            uri: format!("http://{authority}{path}"),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_refuses_echoes_of_the_bearer_each_login_and_the_encoded_header() {
+        let secrets = ["runner", "site", "admin"].map(generated);
+        let header = generated("v1.header");
+        for reflected in secrets.iter().chain([&header]) {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reflected}",
+                reflected.len()
+            );
+            let server = LoopbackServer::once(response.as_bytes());
+            let authority = server.authority();
+            let mut client = vm_client(authority, &header, &secrets, u64::MAX);
+            let error = client.send(vm_request(authority, EXEC)).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert!(
+                server
+                    .request_text()
+                    .contains(&format!("x-dekopon-vm-precondition: {header}"))
+            );
+            assert!(!format!("{error:?}{:?}", client.into_evidence()).contains(reflected));
+            server.join();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_request_neither_sends_nor_searches_for_a_boot_login() {
+        let secrets = ["runner", "site", "admin"].map(generated);
+        let header = generated("v1.header");
+        let server = LoopbackServer::sequence(["ok", secrets[1].as_str()].map(|body| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }));
+        let authority = server.authority();
+        let mut client = vm_client(authority, &header, &secrets, u64::MAX);
+        client.send(vm_request(authority, EXEC)).await.unwrap();
+        let later = client.send(vm_request(authority, EXEC)).await.unwrap();
+        assert_eq!(later.body, secrets[1].as_bytes());
+        assert!(server.request_text().contains(&header));
+        assert!(!server.request_text().contains("x-dekopon-vm-precondition"));
+        server.join();
+    }
+
+    #[tokio::test]
+    async fn a_bad_scope_or_expired_login_cannot_fall_through_to_a_bare_exec() {
+        let secrets = ["runner", "site", "admin"].map(generated);
+        let header = generated("v1.header");
+        let authority = "127.0.0.1:9";
+        for (path, expires_at, code) in [
+            ("/v1/sessions/other/exec", u64::MAX, ErrorCode::Denied),
+            (EXEC, 0, ErrorCode::Protocol),
+        ] {
+            let mut client = vm_client(authority, &header, &secrets, expires_at);
+            for _ in 0..2 {
+                assert_eq!(
+                    client
+                        .send(vm_request(authority, path))
+                        .await
+                        .unwrap_err()
+                        .code,
+                    code
+                );
+            }
+        }
     }
 
     fn secret_grant(

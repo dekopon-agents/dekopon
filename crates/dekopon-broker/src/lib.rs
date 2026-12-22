@@ -33,6 +33,8 @@ pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
 mod credentials;
 mod egress;
+mod vm_preconditions;
+pub use vm_preconditions::{IssuedToken, VmLoginError};
 
 pub use continuity::{
     CandidateReport, ContinuityCandidate, ContinuityDigest, ContinuityDigestError,
@@ -876,8 +878,7 @@ impl SecretUseBinding {
                 username: self.basic_username.clone()?,
             }),
             SecretSinkKind::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
-            SecretSinkKind::VmExecStdin => Some(SecretUseProposal::VmExecStdin { secret }),
-            SecretSinkKind::VmEgressProfile => None,
+            SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => None,
         }
     }
 
@@ -893,7 +894,6 @@ impl SecretUseBinding {
 pub struct SecretMaterial {
     bytes: SecretBytes,
     chatgpt_account: Option<Redacted<String>>,
-    jwt: Option<IssuedJwt>,
     control: Option<ControlSigning>,
 }
 
@@ -903,35 +903,13 @@ struct ControlSigning {
     operations: Arc<BTreeMap<String, Arc<str>>>,
 }
 
-#[derive(Clone)]
-struct IssuedJwt {
-    jti: String,
-    exp: u64,
-    helper_path: String,
-}
-
 impl SecretMaterial {
     #[must_use]
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes: SecretBytes::new(bytes),
             chatgpt_account: None,
-            jwt: None,
             control: None,
-        }
-    }
-
-    #[must_use]
-    pub fn issued_jwt(token: SecretBytes, jti: String, exp: u64, helper_path: String) -> Self {
-        Self {
-            bytes: token,
-            chatgpt_account: None,
-            control: None,
-            jwt: Some(IssuedJwt {
-                jti,
-                exp,
-                helper_path,
-            }),
         }
     }
 
@@ -959,6 +937,10 @@ impl fmt::Debug for SecretMaterial {
 #[async_trait]
 pub trait SecretResolver: Send + Sync + fmt::Debug {
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError>;
+
+    async fn vm_login(&self, _secret: &SecretDrn) -> Result<IssuedToken, VmLoginError> {
+        Err(VmLoginError::Unavailable)
+    }
 
     async fn egress_profile(
         &self,
@@ -992,8 +974,6 @@ pub struct SecretCatalog {
     bindings: Vec<SecretUseBinding>,
     resolver: Arc<dyn SecretResolver>,
     authority_revision: Option<String>,
-    jwt_runners: BTreeMap<SecretDrn, SecretDrn>,
-    reserved_runner_secrets: BTreeSet<SecretDrn>,
     subscription_profiles: BTreeSet<SecretDrn>,
 }
 
@@ -1014,8 +994,6 @@ impl Default for SecretCatalog {
             bindings: Vec::new(),
             resolver: Arc::new(EmptySecretResolver),
             authority_revision: None,
-            jwt_runners: BTreeMap::new(),
-            reserved_runner_secrets: BTreeSet::new(),
             subscription_profiles: BTreeSet::new(),
         }
     }
@@ -1079,13 +1057,6 @@ impl SecretCatalog {
     }
 
     #[must_use]
-    pub fn with_signed_jwt_runners(mut self, runners: BTreeMap<SecretDrn, SecretDrn>) -> Self {
-        self.reserved_runner_secrets = runners.values().cloned().collect();
-        self.jwt_runners = runners;
-        self
-    }
-
-    #[must_use]
     pub fn with_subscription_profiles(mut self, profiles: BTreeSet<SecretDrn>) -> Self {
         self.subscription_profiles = profiles;
         self
@@ -1145,7 +1116,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
-                    | SecretSinkKind::VmExecStdin => true,
+                    | SecretSinkKind::VmPrecondition => true,
                     // The runner sends these requests; the capability itself never reaches the host.
                     SecretSinkKind::VmEgressProfile => false,
                 };
@@ -1180,45 +1151,6 @@ impl SecretCatalog {
                 && &binding.secret == secret
                 && binding.sink == sink
         })
-    }
-
-    fn spending(&self, binding: &SecretUseBinding) -> Vec<SecretUseProposal> {
-        if self.reserved_runner_secrets.contains(&binding.secret) {
-            self.jwt_runners
-                .iter()
-                .filter(|(_, runner)| **runner == binding.secret)
-                .map(|(persona, _)| SecretUseProposal::VmExecStdin {
-                    secret: persona.clone(),
-                })
-                .collect()
-        } else {
-            binding.proposal().into_iter().collect()
-        }
-    }
-
-    fn runner_binding(
-        &self,
-        capability: &CapabilityId,
-        persona: &SecretDrn,
-    ) -> Option<&SecretUseBinding> {
-        let runner = self.jwt_runners.get(persona)?;
-        self.binding_for_sink(capability, runner, SecretSinkKind::HttpBearer)
-    }
-
-    fn binding(
-        &self,
-        capability: &CapabilityId,
-        proposal: &SecretUseProposal,
-    ) -> Option<&SecretUseBinding> {
-        if self.reserved_runner_secrets.contains(proposal.secret())
-            || matches!(proposal, SecretUseProposal::VmExecStdin { .. })
-                && self.runner_binding(capability, proposal.secret()).is_none()
-        {
-            return None;
-        }
-        self.bindings
-            .iter()
-            .find(|binding| binding.matches(capability, proposal))
     }
 }
 
@@ -2183,43 +2115,73 @@ impl Broker {
             decision.set.constraints.secret_use = None;
             return Ok(());
         };
-        // An unlisted credential takes the unknown one's refusal, before the span names it, so the
-        // answer tells nobody which credentials exist or who lists them.
-        let Some(selected) = self.select_secret(context.actor(), capability, secret_use) else {
-            return Err(determined_refusal(
-                "secret-denied",
-                decision.policy_ids.clone(),
-            ));
-        };
-        let span = tracing::Span::current();
-        span.record("secret", secret_use.secret().as_str());
-        span.record("secret.selection", selected.selection.as_str());
-        for (proposal, selection) in selected.uses(secret_use) {
-            let secret_decision =
-                self.authorize_secret_use(context, capability, &decision.set, proposal, selection);
-            let secret_allowed = secret_decision.allowed;
-            let secret_errors = secret_decision.errors_present;
-            decision.errors_present |= secret_errors;
-            merge_space_decision(&mut decision.space, secret_decision.space);
+        let selected = self.select_secret(context.actor(), capability, secret_use);
+        if let Some(selected) = &selected {
+            let span = tracing::Span::current();
+            span.record("secret", secret_use.secret().as_str());
+            span.record("secret.selection", selected.selection.as_str());
+        }
+        let mut denied = None;
+        let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
+            let Some(selected) = selected else {
+                return false;
+            };
+            let binding = selected.binding;
+            let evaluated = self.authorize_secret_sink(
+                context,
+                capability,
+                &decision.set,
+                (&binding.secret, binding.sink),
+                selected.selection,
+            );
+            decision.errors_present |= evaluated.errors_present;
+            merge_space_decision(&mut decision.space, evaluated.space);
             decision
                 .policy_ids
-                .extend(secret_decision.policy.determining_policy_ids);
-            decision.policy_ids.sort();
-            decision.policy_ids.dedup();
-            if !secret_allowed {
-                return Err(Refusal {
-                    evaluation: Some(Box::new(PolicyEvaluation {
-                        errors_present: secret_errors,
-                        cause: None,
-                        space: decision.space.clone(),
-                        github_denial: secret_decision.github_denial,
-                    })),
-                    ..determined_refusal("secret-denied", decision.policy_ids.clone())
-                });
+                .extend(evaluated.policy.determining_policy_ids);
+            if !evaluated.policy.allowed {
+                denied = Some(evaluated.github_denial);
             }
+            evaluated.policy.allowed
+        };
+        let allowed = check(selected.as_ref());
+        let detail = if let SecretUseProposal::VmPreconditions { preconditions, .. } = secret_use {
+            vm_preconditions::Failures::check(allowed, preconditions, |login| {
+                let binding = self.secrets.binding_for_sink(
+                    capability,
+                    &login.secret,
+                    SecretSinkKind::VmPrecondition,
+                );
+                check(
+                    binding
+                        .and_then(|binding| {
+                            self.select_binding(context.actor(), capability, binding)
+                        })
+                        .as_ref(),
+                )
+            })
+            .detail(preconditions)
+        } else {
+            None
+        };
+        decision.policy_ids.sort();
+        decision.policy_ids.dedup();
+        if let Some(selected) = selected.filter(|_| allowed && detail.is_none()) {
+            decision.set.constraints.secret_use = Some(self.secrets.grant(selected.binding));
+            return Ok(());
         }
-        decision.set.constraints.secret_use = Some(self.secrets.grant(selected.binding));
-        Ok(())
+        Err(Refusal {
+            detail: detail.map(Box::new),
+            evaluation: denied.map(|github_denial| {
+                Box::new(PolicyEvaluation {
+                    errors_present: decision.errors_present,
+                    cause: None,
+                    space: decision.space.clone(),
+                    github_denial,
+                })
+            }),
+            ..determined_refusal("secret-denied", decision.policy_ids.clone())
+        })
     }
 
     fn authorize_capability(
@@ -2321,23 +2283,6 @@ impl Broker {
             merge_space_decision(&mut result.space, pass.space);
         }
         result
-    }
-
-    fn authorize_secret_use(
-        &self,
-        context: &AuthenticatedContext,
-        capability: &CapabilityId,
-        set: &ConstraintSet,
-        proposal: &SecretUseProposal,
-        selection: SecretSelection,
-    ) -> EvaluatedDecision {
-        self.authorize_secret_sink(
-            context,
-            capability,
-            set,
-            (proposal.secret(), proposal.sink()),
-            selection,
-        )
     }
 
     fn authorize_secret_sink(
@@ -2913,18 +2858,6 @@ impl Broker {
                         refusal = Some(unevaluated_refusal("chat-scope-required"));
                     }
                 }
-                if refusal.is_none()
-                    && matches!(
-                        request.secret_use,
-                        Some(SecretUseProposal::VmExecStdin { .. })
-                    )
-                    && assets
-                        .streams
-                        .as_ref()
-                        .is_some_and(|streams| streams.stdin.is_some())
-                {
-                    refusal = Some(unevaluated_refusal("secret-denied"));
-                }
                 (context, refusal)
             });
         let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
@@ -3466,19 +3399,18 @@ impl Broker {
                             SecretSinkKind::HttpBearer
                             | SecretSinkKind::HttpBasic
                             | SecretSinkKind::HttpBot
-                            | SecretSinkKind::VmExecStdin => {
-                                self.secrets.spending(binding).iter().any(|proposal| {
-                                    self.select_secret(context.actor(), capability, proposal)
-                                        .is_some_and(|selected| {
-                                            selected.uses(proposal).all(|(proposal, selection)| {
-                                                self.authorize_secret_use(
-                                                    context, capability, set, proposal, selection,
-                                                )
-                                                .allowed
-                                            })
-                                        })
-                                })
-                            }
+                            | SecretSinkKind::VmPrecondition => self
+                                .select_binding(context.actor(), capability, binding)
+                                .is_some_and(|selected| {
+                                    self.authorize_secret_sink(
+                                        context,
+                                        capability,
+                                        set,
+                                        (&binding.secret, binding.sink),
+                                        selected.selection,
+                                    )
+                                    .allowed
+                                }),
                         })
             })
             .collect()
@@ -3918,6 +3850,7 @@ impl Broker {
         let Refusal {
             reason,
             wire,
+            detail,
             policy_ids,
             evaluation,
             ..
@@ -4000,7 +3933,7 @@ impl Broker {
             outcome: InvocationOutcome::Denied,
             exit_status: None,
             error: Some(wire.to_owned()),
-            detail: None,
+            detail: detail.map(|value| *value),
             evidence: vec![Evidence {
                 kind: "policy-decision".to_owned(),
                 digest,
@@ -4023,10 +3956,15 @@ impl Broker {
             return Ok(None);
         };
         let grant = grant.ok_or(CredentialFailure::Binding)?;
+        if let SecretUseProposal::VmPreconditions { preconditions, .. } = proposal {
+            return self
+                .resolve_preconditions(capability, grant, preconditions)
+                .await
+                .map(Some);
+        }
         let SecretMaterial {
             bytes,
             chatgpt_account,
-            jwt,
             control,
         } = self.secrets.resolver.resolve(proposal.secret()).await?;
         if let Some(ControlSigning { key, operations }) = control {
@@ -4072,17 +4010,9 @@ impl Broker {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
             SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant)?,
             SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant)?,
-            SecretSinkKind::VmExecStdin => {
-                let jwt = jwt.ok_or(CredentialFailure::Binding)?;
-                let runner = self
-                    .secrets
-                    .runner_binding(capability, proposal.secret())
-                    .ok_or(CredentialFailure::Binding)?;
-                let bearer = self.secrets.resolver.resolve(&runner.secret).await?;
-                BoundCredential::secret_bearer(bearer.bytes, &self.secrets.grant(runner))?
-                    .with_vm_exec_stdin(bytes, jwt.jti, jwt.exp, jwt.helper_path, grant)?
+            SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => {
+                return Err(CredentialFailure::Binding);
             }
-            SecretSinkKind::VmEgressProfile => return Err(CredentialFailure::Binding),
         };
         let credential = match chatgpt_account {
             Some(account) => credential.with_chatgpt_account(account.expose())?,
@@ -4527,6 +4457,9 @@ impl Broker {
                         ("secret-resolution", None)
                     }
                     CredentialFailure::Binding => ("secret-authorization", None),
+                    CredentialFailure::Preconditions(detail) => {
+                        ("vm-precondition-failed", Some(detail))
+                    }
                     CredentialFailure::Material(source) => {
                         dekopon_core::warn_event!(
                             event: "broker_secret_credential_failed",
@@ -5341,6 +5274,7 @@ pub struct Refusal {
     pub session: dekopon_broker_protocol::SessionRefusal,
     pub reason: &'static str,
     wire: &'static str,
+    detail: Option<Box<ProviderFailureDetail>>,
     pub policy_ids: Vec<String>,
     evaluation: Option<Box<PolicyEvaluation>>,
 }
@@ -5354,6 +5288,8 @@ struct PolicyEvaluation {
 
 #[derive(Debug, Error)]
 enum CredentialFailure {
+    #[error("VM preconditions failed")]
+    Preconditions(ProviderFailureDetail),
     #[error("secret material resolution failed")]
     Resolution(#[from] SecretResolutionError),
     #[error("secret material is missing its authorization binding")]
@@ -5385,6 +5321,7 @@ const fn console_real_scope_refusal() -> Refusal {
         reason: CONSOLE_REAL_SCOPE_REASON,
         wire: CONSOLE_REAL_SCOPE_REFUSAL,
         policy_ids: Vec::new(),
+        detail: None,
         evaluation: None,
     }
 }
@@ -5395,6 +5332,7 @@ const fn unevaluated_refusal(reason: &'static str) -> Refusal {
         reason,
         wire: reason,
         policy_ids: Vec::new(),
+        detail: None,
         evaluation: None,
     }
 }
@@ -5405,6 +5343,7 @@ fn determined_refusal(reason: &'static str, policy_ids: Vec<String>) -> Refusal 
         reason,
         wire: reason,
         policy_ids,
+        detail: None,
         evaluation: None,
     }
 }
