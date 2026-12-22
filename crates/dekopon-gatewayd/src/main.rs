@@ -379,6 +379,7 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::MessageStatus(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. }
+        | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_) => error_chain(problem),
     }
 }

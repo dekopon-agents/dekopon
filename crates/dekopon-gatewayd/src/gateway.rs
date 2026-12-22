@@ -18,7 +18,11 @@ use dekopon_model_token_governor::Metering;
 use dekopon_sync::offload;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use tokio::{sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    sync::mpsc,
+    task::JoinSet,
+    time::{timeout, timeout_at},
+};
 use tracing::Instrument as _;
 
 use crate::{
@@ -565,7 +569,7 @@ impl Gateway {
         }
         let mut follow_pending = follow::Debounce::default();
         let mut ticks = JoinSet::new();
-        let mut wakes = self.runner.wakes.clone();
+        let mut wake_query = None;
         let mut notices = self.runner.jobs.take_notices();
         tokio::pin!(shutdown);
         let mut outcome = ServeOutcome::Shutdown;
@@ -588,10 +592,6 @@ impl Gateway {
         loop {
             let deadline = collector.deadline();
             let follow_deadline = follow_pending.deadline();
-            let wake_deadline = wakes.as_ref().and_then(|store| store.next_at()).map(|at| {
-                tokio::time::Instant::now()
-                    + at.duration_since(SystemTime::now()).unwrap_or_default()
-            });
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
@@ -615,43 +615,38 @@ impl Gateway {
                 Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
                     observe_session(ended);
                 },
-                () = async {
-                    match wake_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
+                // take_due holds the state lock across its commit, so even next_at must wait.
+                Some(store) = async {
+                    let store = self.runner.wakes.as_ref()?;
+                    let at = store.next_at()?;
+                    if let Ok(delay) = at.duration_since(SystemTime::now()) {
+                        tokio::time::sleep(delay).await;
                     }
-                } => {
-                    let Some(store) = wakes.clone() else { continue };
-                    let reading = Arc::clone(&store);
-                    let due = offload(move || reading.take_due(SystemTime::now())).await;
-                    match due {
-                        Ok(Ok(due)) => {
-                            for delivery in due.fired {
-                                self.start_wake(&mut sessions, delivery);
-                            }
-                            for notice in due.jobs {
-                                self.start_job_notice(&mut sessions, notice);
-                            }
-                            for tick in due.ticks {
-                                drop(spawn_tick(&self.runner, &self.active.load().routes, self.calls.as_ref(), &store, &mut ticks, tick));
-                            }
-                        }
-                        Ok(Err(crate::store::StoreFailed)) => {
-                            dekopon_core::error_event!(
-                                event: "gateway_wake_store_failed",
-                                class: "store-failed",
-                                wakes = "stopped"
-                            );
-                            wakes = None;
-                        }
+                    Some(Arc::clone(store))
+                }, if wake_query.is_none() => {
+                    wake_query = Some(offload(move || {
+                        store.take_due(SystemTime::now()).map(|due| (store, due))
+                    }));
+                },
+                Some(result) = futures_util::future::OptionFuture::from(wake_query.as_mut()) => {
+                    wake_query = None;
+                    let (store, due) = match result {
+                        Ok(Ok(batch)) => batch,
+                        // The store has sent the cause to the higher-priority fatal watch.
+                        Ok(Err(crate::store::StoreFailed)) => continue,
                         Err(error) => {
-                            dekopon_core::error_event!(
-                                event: "gateway_wake_store_failed",
-                                class: dekopon_core::TaskOutcome::from(error).category(),
-                                wakes = "stopped"
-                            );
-                            wakes = None;
+                            outcome = ServeOutcome::WakeQueryFailed(error.into());
+                            break;
                         }
+                    };
+                    for delivery in due.fired {
+                        self.start_wake(&mut sessions, delivery);
+                    }
+                    for notice in due.jobs {
+                        self.start_job_notice(&mut sessions, notice);
+                    }
+                    for tick in due.ticks {
+                        drop(spawn_tick(&self.runner, &self.active.load().routes, self.calls.as_ref(), &store, &mut ticks, tick));
                     }
                 },
                 Some(result) = ticks.join_next() => {
@@ -782,7 +777,11 @@ impl Gateway {
             }
         }
 
-        if let Some(ended) = reload::drain_bounded(grace, &mut reloading).await
+        drop(wake_query);
+        let deadline = tokio::time::Instant::now() + grace;
+        let reply_budget = (grace / 5).min(Duration::from_secs(5));
+        let stop_at = deadline - reply_budget;
+        if let Some(ended) = reload::drain_bounded(grace - reply_budget, &mut reloading).await
             && outcome.is_clean()
         {
             outcome = ended;
@@ -792,20 +791,24 @@ impl Gateway {
         drop(follow_pending);
         self.runner.jobs.seal();
 
-        // A tick that fires here has already retired its row, so its wake must still start.
-        if timeout(grace, async {
-            while let Some(result) = ticks.join_next().await {
-                if let Some(fired) = observe_tick(result) {
-                    self.start_wake(&mut sessions, fired);
+        if timeout_at(
+            stop_at,
+            self.drain_sessions(&mut ticks, &mut sessions, &mut controls),
+        )
+        .await
+        .is_err()
+        {
+            for queued in self.runner.gate.stop_for_shutdown() {
+                let receipt = queued.message.receive_span.clone();
+                if let Some(driver) = self.drivers.get(&queued.message.transport) {
+                    sessions.spawn(queued.stopped(Arc::clone(driver)).instrument(receipt));
                 }
             }
-            while let Some(result) = sessions.join_next().await {
-                observe_session(result);
-            }
-            while let Some(result) = controls.join_next().await {
-                observe_session(result);
-            }
-        })
+        }
+        if timeout_at(
+            deadline,
+            self.drain_sessions(&mut ticks, &mut sessions, &mut controls),
+        )
         .await
         .is_err()
         {
@@ -834,13 +837,33 @@ impl Gateway {
             summaries.stop();
         }
         self.runner.thread_owner.shutdown().await;
-        if timeout(grace, self.runner.jobs.left_work.drain())
+        if timeout_at(deadline, self.runner.jobs.left_work.drain())
             .await
             .is_err()
         {
             dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
         }
         outcome
+    }
+
+    async fn drain_sessions(
+        &self,
+        ticks: &mut JoinSet<wake::TickEnd>,
+        sessions: &mut JoinSet<()>,
+        controls: &mut JoinSet<()>,
+    ) {
+        // A tick that fires here has already retired its row, so its wake must still start.
+        while let Some(result) = ticks.join_next().await {
+            if let Some(fired) = observe_tick(result) {
+                self.start_wake(sessions, fired);
+            }
+        }
+        while let Some(result) = sessions.join_next().await {
+            observe_session(result);
+        }
+        while let Some(result) = controls.join_next().await {
+            observe_session(result);
+        }
     }
 
     #[expect(
@@ -882,14 +905,8 @@ impl Gateway {
             return;
         }
         if let Some(cause) = stop {
-            let stop_reply = generation
-                .routes
-                .route(&message)
-                .and_then(|route| route.indicators.get(&message.conversation.kind))
-                .map_or(session::STOPPED_REPLY, |resolved| {
-                    resolved.templates.stopped()
-                })
-                .to_owned();
+            let stop_reply =
+                session::stopped_reply(generation.routes.route(&message), &message).to_owned();
             let mut banished = false;
             if !message.is_slack_group_dm()
                 && !message.slack_private_follow
@@ -1685,6 +1702,7 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
         | GatewaydError::MessageStatus(_)
+        | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => "preparation",
     }
@@ -1749,6 +1767,7 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
         | GatewaydError::MessageStatus(_)
+        | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => error_chain(problem),
     }
@@ -1779,6 +1798,7 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
         | GatewaydError::MessageStatus(_)
+        | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. } => vec![(reload_reason(problem), reload_problem(problem))],
