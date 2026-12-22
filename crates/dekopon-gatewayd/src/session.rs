@@ -11,9 +11,9 @@ use dekopon_agent::{
     attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
-        CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact, MemoryNotice,
-        OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress, Seal,
-        SessionInputs, Steer, SteerSource, ThreadReader, ThreadRoot, run_prompt_session,
+        ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact,
+        MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress,
+        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -74,6 +74,10 @@ use crate::{
     wake::{Anchor, SessionWakes},
 };
 
+mod arrivals;
+pub(crate) use arrivals::JobOrigin;
+use arrivals::{Plan, TurnParticipation, Voice};
+use dekopon_agent::arrival::{Arrival, Cause, Lands, RunsAs};
 mod failover;
 pub(crate) use failover::Failover;
 mod learned;
@@ -499,33 +503,17 @@ enum Holder {
     Session(Mailbox),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum TurnParticipation {
-    Ordinary,
-    PosterOnly,
-    SlackRoom,
-}
-
-impl TurnParticipation {
-    fn of(message: &InboundMessage) -> Self {
-        if message.trigger_instructions.is_some() {
-            Self::PosterOnly
-        } else if message.is_slack_room() && message.message_id.native_id().is_some() {
-            Self::SlackRoom
-        } else {
-            Self::Ordinary
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
-struct Arrival(u64);
-
 #[derive(Default)]
 struct Mailbox {
     active: Vec<Running>,
-    follow_ups: VecDeque<FollowUp>,
-    arrival: Arrival,
+    line: VecDeque<FollowUp>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Selection {
+    Take,
+    Ask,
+    Wait,
 }
 
 impl Mailbox {
@@ -542,7 +530,7 @@ impl Mailbox {
     }
 
     fn waiting(&self, message: &InboundMessage) -> usize {
-        self.follow_ups
+        self.line
             .iter()
             .filter(|queued| {
                 same_native_conversation(&queued.message.conversation, &message.conversation)
@@ -550,40 +538,31 @@ impl Mailbox {
             .count()
     }
 
-    fn enqueue(
-        &mut self,
-        route: &BoundRoute,
-        mut message: InboundMessage,
-        mut receipts: Dispositions,
-        admitted_at: tokio::time::Instant,
-    ) -> Admit {
-        let separate = independent(route, &message);
-        let waiting = if separate {
-            self.waiting(&message)
+    fn full(&self, depth: usize) -> bool {
+        depth >= MAILBOX_CAPACITY || self.line.len() >= MAILBOX_CAPACITY * self.active.len()
+    }
+
+    fn enqueue(&mut self, mut entry: FollowUp) -> Admit {
+        let separate = independent(&entry.route, &entry.message);
+        let depth = if separate {
+            self.waiting(&entry.message)
         } else {
-            self.follow_ups.len()
+            self.line.len()
         };
-        let depth = waiting
-            + self
-                .active
-                .iter()
-                .filter(|running| !separate || running.matches(&message))
-                .map(Running::depth)
-                .sum::<usize>();
-        if let MessageId::Github(incoming) = &mut message.message_id
-            && let Some(tail) = self.follow_ups.back_mut()
-            && let MessageId::Github(batch) = &mut tail.message.message_id
-            && batch.append(incoming)
+        if let Some(tail) = self.line.back_mut()
+            && let Lands::NextTurn(who) = &entry.plan.lands
+            && tail.plan.starts() == Some(who)
+            && tail.route.route_index == entry.route.route_index
+            && same_native_conversation(&tail.message.conversation, &entry.message.conversation)
+            && arrivals::merge(tail, &entry.message)
         {
-            tail.receipts.absorb(&mut receipts);
+            tail.receipts.absorb(&mut entry.receipts);
             record_admission(&tail.message, "queued", depth, None);
             return Admit::Queued;
         }
-        if depth >= MAILBOX_CAPACITY
-            || self.follow_ups.len() >= MAILBOX_CAPACITY * self.active.len()
-        {
+        if self.full(depth) {
             record_admission(
-                &message,
+                &entry.message,
                 MessageOutcome::Busy.label(),
                 depth,
                 Some("same-conversation"),
@@ -593,73 +572,126 @@ impl Mailbox {
                 reason = "mailbox-full",
                 "gateway.steer.refused"
             );
-            return Admit::Full(message, receipts);
+            return Admit::Full(entry.message, entry.receipts);
         }
-        self.arrival.0 += 1;
-        let mut kind = FollowUpKind::Turn;
+        let mut steered = false;
         if (separate || self.active.len() == 1)
             && let Some(running) = self
                 .active
                 .iter_mut()
-                .find(|running| running.matches(&message))
+                .find(|turn| turn.matches(&entry.message))
             && running.cancellation.running()
         {
-            let same_sender = message.subject.name() == &running.subject;
-            let chat = running.route.steering != Steering::Queue
-                && route.steering != Steering::Queue
-                && running.route.route_index == route.route_index
-                && running.route.agent == route.agent
-                && running.participation == TurnParticipation::of(&message)
-                && participants::steerable_chat(&message)
-                && running.follow_invitation == turn_invitation(route, &message);
-            let participant = chat
-                && !same_sender
-                && running.participation == TurnParticipation::Ordinary
-                && running.follow_invitation.is_none();
-            if participant && running.mapping == participants::Mapping::Mapped {
-                running.queue_request(self.arrival, message, admitted_at);
-                return Admit::Steered(receipts);
-            }
-            let notice = match &message.message_id {
-                MessageId::Job { agent, .. } => {
-                    receipts.deliveries.is_empty()
-                        && agent == &running.route.agent
-                        && !message.slack_private_follow
-                }
-                MessageId::Native(_)
-                | MessageId::QuestionAnswer(_)
-                | MessageId::Follow(..)
-                | MessageId::Github(_)
-                | MessageId::Wake { .. } => false,
-            };
-            if same_sender && (chat || notice) && (!message.is_slack_room() || waiting == 0) {
-                record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
-                running.queue_request(self.arrival, message, admitted_at);
-                if running.route.steering == Steering::Abort
-                    && chat
+            let choice = running.selections(self.line.iter().chain([&entry])).last();
+            if choice == Some(Selection::Take) {
+                if let Lands::Interrupt(who) = &entry.plan.lands
+                    && who == &running.lead
+                    && running.route.steering == Steering::Abort
                     && running.aborts < MAX_INTERRUPTS
                 {
                     running.aborts += 1;
                     running.cancellation.interrupt_model();
                 }
-                return Admit::Steered(receipts);
-            }
-            if participant && running.mapping == participants::Mapping::Pending {
-                kind = FollowUpKind::MappingPending;
+                steered = true;
             }
         }
-        if kind == FollowUpKind::Turn {
-            record_admission(&message, MessageOutcome::Queued.label(), depth + 1, None);
+        let label = if steered {
+            MessageOutcome::Steered
+        } else {
+            MessageOutcome::Queued
+        };
+        entry
+            .message
+            .receive_span
+            .in_scope(|| record_admission(&entry.message, label.label(), depth + 1, None));
+        self.line.push_back(entry);
+        if steered {
+            Admit::Steered
+        } else {
+            Admit::Queued
         }
-        self.follow_ups.push_back(FollowUp {
-            arrival: self.arrival,
-            admitted_at,
-            kind,
-            route: route.clone(),
-            message,
-            receipts,
-        });
-        Admit::Queued
+    }
+
+    fn ride(
+        &mut self,
+        mut message: Box<InboundMessage>,
+        input: impl Arrival,
+        route: BoundRoute,
+        after: Option<usize>,
+    ) -> Result<(), Box<InboundMessage>> {
+        if self.full(self.waiting(&message)) {
+            return Err(message);
+        }
+        let plan = Plan::of(input, &mut message.text);
+        let (index, scope) = if let (Some(post), Lands::RidesWith(_)) = (after, &plan.lands) {
+            let mut index = post + 1;
+            while self
+                .line
+                .get(index)
+                .is_some_and(|part| part.scope == JoinScope::WithPost)
+            {
+                index += 1;
+            }
+            (index, JoinScope::WithPost)
+        } else {
+            if let Lands::RidesWith(who) = &plan.lands
+                && !self.active.iter().any(|turn| {
+                    turn.matches(&message) && turn.has(who) && turn.cancellation.running()
+                })
+            {
+                return Err(message);
+            }
+            (self.line.len(), JoinScope::CurrentTurn)
+        };
+        self.line.insert(
+            index,
+            FollowUp {
+                scope,
+                plan,
+                admitted_at: message.received_at,
+                route,
+                message: *message,
+                receipts: Dispositions::new(Vec::new()),
+            },
+        );
+        Ok(())
+    }
+
+    fn take(&mut self, cancellation: &SessionCancellation, mode: participants::DrainMode) -> Taken {
+        let Some(turn) = self.active.iter_mut().find(|turn| turn.owns(cancellation)) else {
+            return Taken::Sealed(Seal::Stopped);
+        };
+        if !turn.cancellation.running() {
+            return Taken::Sealed(Seal::Stopped);
+        }
+        let selected: Vec<_> = turn.selections(&self.line).collect();
+        if mode.seals()
+            && !self.line.iter().zip(&selected).any(|(part, selection)| {
+                *selection == Selection::Take
+                    && part.plan.starts().is_some()
+                    && part.plan.voice != Voice::Fact
+            })
+        {
+            return Taken::Sealed(if cancellation.complete() {
+                Seal::Sealed { leftover: 0 }
+            } else {
+                Seal::Stopped
+            });
+        }
+        turn.cancellation.rearm_model();
+        let mut taken = Vec::new();
+        for (entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
+            if choice != Selection::Take {
+                self.line.push_back(entry);
+                continue;
+            }
+            entry.receipts.finish(MessageOutcome::Steered);
+            if entry.plan.post() {
+                turn.remember(&entry.message);
+            }
+            taken.push(entry.plan.take(entry.message));
+        }
+        Taken::Steers(taken)
     }
 }
 
@@ -694,14 +726,14 @@ struct Running {
     attendance: Attendance,
     participation: TurnParticipation,
     native_conversation: Conversation,
-    subject: dekopon_core::Subject,
-    follow_invitation: Option<(String, u64)>,
+    lead: RunsAs,
+    company: Company,
     cancellation: SessionCancellation,
     aborts: u8,
     received_at: tokio::time::Instant,
     mapping: participants::Mapping,
-    authorizing: usize,
-    steers: VecDeque<(Arrival, Queued)>,
+    joined: BTreeSet<Subject>,
+    refused: BTreeSet<Subject>,
     turn: VecDeque<TurnId>,
 }
 
@@ -711,32 +743,34 @@ struct TurnId {
 }
 
 pub(crate) enum Queued {
-    Request(InboundMessage, tokio::time::Instant),
-    Enrichment(InboundMessage),
+    Request(InboundMessage),
+    Notice(InboundMessage),
+    Enrichment(InboundMessage, Subject),
+    Speech(InboundMessage),
 }
 
+#[cfg(test)]
 impl Queued {
     pub(crate) fn message(&self) -> &InboundMessage {
         match self {
-            Self::Request(message, _) | Self::Enrichment(message) => message,
+            Self::Request(message)
+            | Self::Notice(message)
+            | Self::Enrichment(message, _)
+            | Self::Speech(message) => message,
         }
     }
 }
 
 fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
-    let lead = message.message_id.native_id().map(str::to_owned);
-    let mut ids: VecDeque<TurnId> = lead
+    message
+        .message_id
+        .native_id()
         .into_iter()
-        .chain(message.folded.iter().cloned())
         .map(|id| TurnId {
-            id,
+            id: id.to_owned(),
             subject: message.subject.name().clone(),
         })
-        .collect();
-    while ids.len() > MAILBOX_CAPACITY {
-        ids.pop_front();
-    }
-    ids
+        .collect()
 }
 
 /// The conversation a model call names on its `model.complete` span, the same parts
@@ -754,19 +788,6 @@ fn same_native_conversation(left: &Conversation, right: &Conversation) -> bool {
     left.container == right.container && left.id == right.id && left.thread == right.thread
 }
 
-fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(String, u64)> {
-    match &message.message_id {
-        MessageId::Follow(_, invitation) => {
-            Some((route.follow_key(&message.conversation), *invitation))
-        }
-        MessageId::Native(_)
-        | MessageId::QuestionAnswer(_)
-        | MessageId::Github(_)
-        | MessageId::Wake { .. }
-        | MessageId::Job { .. } => None,
-    }
-}
-
 impl Running {
     fn owns(&self, cancellation: &SessionCancellation) -> bool {
         Arc::ptr_eq(&self.cancellation.state, &cancellation.state)
@@ -776,85 +797,144 @@ impl Running {
         same_native_conversation(&self.native_conversation, &message.conversation)
     }
 
-    fn depth(&self) -> usize {
-        self.steers.len() + self.authorizing
-    }
-
-    fn drain_steers(&mut self) -> Vec<Queued> {
-        self.cancellation.rearm_model();
-        self.steers.drain(..).map(|(_, queued)| queued).collect()
-    }
-
-    fn queue_request(
-        &mut self,
-        arrival: Arrival,
-        message: InboundMessage,
-        admitted_at: tokio::time::Instant,
-    ) {
-        if let Some(id) = message.message_id.native_id() {
-            self.turn.push_back(TurnId {
-                id: id.to_owned(),
-                subject: message.subject.name().clone(),
-            });
-            if self.turn.len() > MAILBOX_CAPACITY {
-                self.turn.pop_front();
-            }
+    fn remember(&mut self, message: &InboundMessage) {
+        self.turn.extend(turn_ids(message));
+        while self.turn.len() > MAILBOX_CAPACITY {
+            self.turn.pop_front();
         }
-        self.steers
-            .push_back((arrival, Queued::Request(message, admitted_at)));
     }
 
-    fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
-        Self {
+    fn has(&self, who: &RunsAs) -> bool {
+        self.lead == *who || (self.may_join(who) && self.joined.contains(&who.person))
+    }
+
+    fn may_join(&self, who: &RunsAs) -> bool {
+        self.mapping == participants::Mapping::Mapped
+            && self.participation == TurnParticipation::Ordinary
+            && self.lead.agent == who.agent
+            && self.lead.cause == Cause::Asked
+            && who.cause == Cause::Asked
+    }
+
+    fn selections<'a>(
+        &'a self,
+        line: impl IntoIterator<Item = &'a FollowUp>,
+    ) -> impl Iterator<Item = Selection> {
+        let mut held = false;
+        let mut with_post = false;
+        line.into_iter().map(move |part| {
+            if part.scope == JoinScope::WithPost {
+                return if with_post {
+                    Selection::Take
+                } else {
+                    Selection::Wait
+                };
+            }
+            with_post = false;
+            let native = self.matches(&part.message);
+            let separate = independent(&self.route, &part.message);
+            if !native && separate && independent(&part.route, &part.message) {
+                return Selection::Wait;
+            }
+            let compatible = native
+                && separate == independent(&part.route, &part.message)
+                && self.route.route_index == part.route.route_index
+                && self.participation == TurnParticipation::of(&part.message);
+            let post = part.plan.post();
+            let choice = match &part.plan.lands {
+                Lands::Rides if native => Selection::Take,
+                Lands::RidesWith(who) if native && self.has(who) => Selection::Take,
+                Lands::Interrupt(who) | Lands::NextStep(who)
+                    if compatible && self.company.accepts(&part.plan.voice) && !(post && held) =>
+                {
+                    if self.lead == *who || (part.scope == JoinScope::CurrentTurn && self.has(who))
+                    {
+                        Selection::Take
+                    } else if post
+                        && part.scope == JoinScope::CurrentTurn
+                        && self.may_join(who)
+                        && !self.refused.contains(&who.person)
+                    {
+                        Selection::Ask
+                    } else {
+                        Selection::Wait
+                    }
+                }
+                Lands::Interrupt(_)
+                | Lands::NextStep(_)
+                | Lands::NextTurn(_)
+                | Lands::OwnTurn(_)
+                | Lands::Rides
+                | Lands::RidesWith(_) => Selection::Wait,
+            };
+            with_post = post && choice == Selection::Take;
+            held |= post && choice != Selection::Take;
+            choice
+        })
+    }
+
+    fn new(route: &BoundRoute, message: &InboundMessage, plan: &Plan) -> Option<Self> {
+        let lead = plan.starts()?.clone();
+        let company = match plan.lands {
+            Lands::OwnTurn(_) => Company::Alone,
+            Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
+                Voice::Result => Company::Results,
+                Voice::Said(_) | Voice::Fact => Company::Open,
+            },
+            Lands::RidesWith(_) | Lands::Rides => return None,
+        };
+        Some(Self {
             route: Box::new(route.clone()),
             attendance: Attendance::of(message),
-            subject: message.subject.name().clone(),
-            follow_invitation: turn_invitation(route, message),
+            lead,
+            company,
             native_conversation: message.conversation.clone(),
             cancellation: SessionCancellation::new(),
             aborts: 0,
             received_at: message.received_at,
             mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
-            authorizing: 0,
-            steers: VecDeque::new(),
+            joined: BTreeSet::new(),
+            refused: BTreeSet::new(),
             turn: turn_ids(message),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Company {
+    Open,
+    Results,
+    Alone,
+}
+
+impl Company {
+    fn accepts(self, voice: &Voice) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Results => *voice == Voice::Result,
+            Self::Alone => false,
         }
     }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum FollowUpKind {
-    Turn,
-    MappingPending,
+enum JoinScope {
+    WithPost,
+    CurrentTurn,
+    Owner,
 }
 
 pub(crate) struct FollowUp {
-    arrival: Arrival,
     admitted_at: tokio::time::Instant,
-    kind: FollowUpKind,
+    plan: Plan,
+    scope: JoinScope,
     pub route: BoundRoute,
     pub message: InboundMessage,
     pub receipts: Dispositions,
 }
 
 impl FollowUp {
-    fn from_steer(
-        route: &BoundRoute,
-        arrival: Arrival,
-        admitted_at: tokio::time::Instant,
-        message: InboundMessage,
-    ) -> Self {
-        Self {
-            arrival,
-            admitted_at,
-            kind: FollowUpKind::Turn,
-            route: route.clone(),
-            receipts: Dispositions::new(message.constituents.clone()),
-            message,
-        }
-    }
-
     pub(crate) async fn stopped(self, driver: Arc<dyn ChatDriver>) {
         let text = stopped_reply(Some(&self.route), &self.message);
         let outcome = if answer(&driver, &self.message, text).await {
@@ -879,7 +959,7 @@ pub(crate) fn stopped_reply<'a>(
 
 pub(crate) enum Admit {
     Admitted(SessionAdmission, InboundMessage, Dispositions),
-    Steered(Dispositions),
+    Steered,
     Queued,
     Full(InboundMessage, Dispositions),
     Saturated(InboundMessage, Dispositions),
@@ -1023,7 +1103,7 @@ impl SessionGate {
     pub(crate) fn admit(
         &self,
         route: &BoundRoute,
-        message: InboundMessage,
+        mut message: InboundMessage,
         receipts: Dispositions,
     ) -> Admit {
         let admitted_at = tokio::time::Instant::now();
@@ -1036,18 +1116,41 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
+        let plan = Plan::request(route, &mut message, &receipts);
         if mailbox.blocks(route, &message) || mailbox.waiting(&message) != 0 {
-            return mailbox.enqueue(route, message, receipts, admitted_at);
+            return mailbox.enqueue(FollowUp {
+                scope: JoinScope::CurrentTurn,
+                plan,
+                route: route.clone(),
+                message,
+                receipts,
+                admitted_at,
+            });
         }
         let Some(permit) = self.permits.try_acquire() else {
             if !mailbox.active.is_empty() {
-                return mailbox.enqueue(route, message, receipts, admitted_at);
+                return mailbox.enqueue(FollowUp {
+                    scope: JoinScope::CurrentTurn,
+                    plan,
+                    route: route.clone(),
+                    message,
+                    receipts,
+                    admitted_at,
+                });
             }
             entries.remove(&key);
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
-        let admission = self.start(mailbox, key, permit, admitted_at, (route, &message));
+        let Some(running) = Running::new(route, &message, &plan) else {
+            message.unheld();
+            receipts.finish(MessageOutcome::Refused);
+            if mailbox.active.is_empty() {
+                entries.remove(&key);
+            }
+            return Admit::Queued;
+        };
+        let admission = self.start(mailbox, key, permit, admitted_at, running);
         Admit::Admitted(admission, message, receipts)
     }
 
@@ -1057,9 +1160,8 @@ impl SessionGate {
         key: AdmissionKey,
         permit: OwnedSemaphorePermit,
         admitted_at: tokio::time::Instant,
-        (route, message): (&BoundRoute, &InboundMessage),
+        running: Running,
     ) -> SessionAdmission {
-        let running = Running::new(route, message);
         let cancellation = running.cancellation.clone();
         mailbox.active.push(running);
         SessionAdmission {
@@ -1111,70 +1213,20 @@ impl SessionGate {
         }
     }
 
-    pub(crate) fn enrich(&self, late: Box<InboundMessage>) -> Result<(), Box<InboundMessage>> {
-        let id = match &late.message_id {
-            MessageId::Native(id) => id.clone(),
-            MessageId::QuestionAnswer(_)
-            | MessageId::Github(_)
-            | MessageId::Wake { .. }
-            | MessageId::Job { .. }
-            | MessageId::Follow(..) => return Err(late),
-        };
-        let mut entries = self.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&admission_key(&late)) else {
-            return Err(late);
-        };
-        let matches_late = |message: &InboundMessage| {
-            message.message_id.native_id() == Some(id.as_str())
-                && message.subject == late.subject
-                && same_native_conversation(&message.conversation, &late.conversation)
-        };
-        if let Some(followup) = mailbox
-            .follow_ups
-            .iter_mut()
-            .find(|followup| matches_late(&followup.message))
-        {
-            followup.message.absorb(*late);
-            return Ok(());
-        }
-        let waiting = mailbox.waiting(&late);
-        let Some(running) = mailbox
-            .active
-            .iter_mut()
-            .find(|running| running.matches(&late))
-        else {
-            return Err(late);
-        };
-        if !running.cancellation.running()
-            || running.depth() + waiting >= MAILBOX_CAPACITY
-            || !running
-                .turn
-                .iter()
-                .any(|turn| turn.id == id && &turn.subject == late.subject.name())
-        {
-            return Err(late);
-        }
-        running
-            .steers
-            .push_back((mailbox.arrival, Queued::Enrichment(*late)));
-        if running.route.steering == Steering::Abort && running.aborts < MAX_INTERRUPTS {
-            running.aborts += 1;
-            running.cancellation.interrupt_model();
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn has_waiting(&self, message: &InboundMessage) -> bool {
+        matches!(self.in_flight.lock().get(&admission_key(message)), Some(Holder::Session(mailbox)) if mailbox.waiting(message) > 0)
     }
 
     #[cfg(test)]
     pub(crate) fn take_steers(&self, key: &AdmissionKey) -> Vec<Queued> {
-        let mut entries = self.in_flight.lock();
-        match entries.get_mut(key) {
-            Some(Holder::Session(mailbox)) => mailbox
-                .active
-                .first_mut()
-                .map(Running::drain_steers)
-                .unwrap_or_default(),
-            Some(Holder::Probe) | None => Vec::new(),
-        }
+        let cancellation = match self.in_flight.lock().get(key) {
+            Some(Holder::Session(mailbox)) => {
+                mailbox.active.first().map(|turn| turn.cancellation.clone())
+            }
+            Some(Holder::Probe) | None => None,
+        };
+        cancellation.map_or_else(Vec::new, |token| self.take_turn_steers(key, &token))
     }
 
     fn take_turn_steers(
@@ -1182,13 +1234,21 @@ impl SessionGate {
         key: &AdmissionKey,
         cancellation: &SessionCancellation,
     ) -> Vec<Queued> {
-        let mut entries = self.in_flight.lock();
-        match entries.get_mut(key) {
-            Some(Holder::Session(mailbox)) => mailbox
-                .turn(cancellation)
-                .map(Running::drain_steers)
-                .unwrap_or_default(),
-            Some(Holder::Probe) | None => Vec::new(),
+        match self.take(key, cancellation, participants::DrainMode::Take) {
+            Taken::Steers(parts) => parts,
+            Taken::Sealed(_) => Vec::new(),
+        }
+    }
+
+    fn take(
+        &self,
+        key: &AdmissionKey,
+        cancellation: &SessionCancellation,
+        mode: participants::DrainMode,
+    ) -> Taken {
+        match self.in_flight.lock().get_mut(key) {
+            Some(Holder::Session(mailbox)) => mailbox.take(cancellation, mode),
+            Some(Holder::Probe) | None => Taken::Sealed(Seal::Stopped),
         }
     }
 
@@ -1197,15 +1257,7 @@ impl SessionGate {
         key: &AdmissionKey,
         cancellation: &SessionCancellation,
     ) -> Taken {
-        let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(key)
-            && let Some(running) = mailbox.turn(cancellation)
-            && running.cancellation.running()
-            && !running.steers.is_empty()
-        {
-            return Taken::Steers(running.drain_steers());
-        }
-        Taken::Sealed(seal_locked(&entries, key, cancellation))
+        self.take(key, cancellation, participants::DrainMode::SealOrTake)
     }
 
     pub(crate) fn seal(&self, key: &AdmissionKey, cancellation: &SessionCancellation) -> Seal {
@@ -1218,38 +1270,31 @@ impl SessionGate {
 
     pub(crate) fn stop_for_shutdown(&self) -> Vec<FollowUp> {
         let mut stopped = Vec::new();
-        // After inbound dispatch ends, only promotion and requeue under this lock can start another person's turn.
         for holder in self.in_flight.lock().values_mut() {
-            let mailbox = match holder {
-                Holder::Session(mailbox) => mailbox,
-                Holder::Probe => continue,
+            let Holder::Session(mailbox) = holder else {
+                continue;
             };
-            for running in &mut mailbox.active {
+            for running in &mailbox.active {
                 if running.attendance == Attendance::Person {
                     running.cancellation.cancel(CancelSource::Operator);
                 }
-                for (arrival, queued) in std::mem::take(&mut running.steers) {
-                    match queued {
-                        Queued::Request(message, at)
-                            if Attendance::of(&message) == Attendance::Person =>
-                        {
-                            stopped.push(FollowUp::from_steer(
-                                &running.route,
-                                arrival,
-                                at,
-                                message,
-                            ));
-                        }
-                        other @ (Queued::Request(..) | Queued::Enrichment(_)) => {
-                            running.steers.push_back((arrival, other))
-                        }
-                    }
-                }
             }
-            for queued in std::mem::take(&mut mailbox.follow_ups) {
-                match Attendance::of(&queued.message) {
-                    Attendance::Person => stopped.push(queued),
-                    Attendance::Unattended => mailbox.follow_ups.push_back(queued),
+            let mut stopping = false;
+            for queued in std::mem::take(&mut mailbox.line) {
+                if queued.scope == JoinScope::WithPost {
+                    if stopping {
+                        queued.message.unheld();
+                    } else {
+                        mailbox.line.push_back(queued);
+                    }
+                    continue;
+                }
+                stopping = queued.plan.starts().is_some()
+                    && Attendance::of(&queued.message) == Attendance::Person;
+                if stopping {
+                    stopped.push(queued);
+                } else {
+                    mailbox.line.push_back(queued);
                 }
             }
         }
@@ -1263,14 +1308,10 @@ impl SessionGate {
                 continue;
             };
             for running in &mailbox.active {
-                if !running
-                    .follow_invitation
-                    .as_ref()
-                    .is_some_and(|(current, id)| current == key && *id == invitation)
-                {
+                if running.lead.cause.invitation() != Some((key, invitation)) {
                     continue;
                 }
-                let stopped = if stop.is_from(&running.subject, &running.native_conversation) {
+                let stopped = if stop.is_from(&running.lead.person, &running.native_conversation) {
                     running.cancellation.cancel_for_owner(stop.via)
                 } else {
                     running
@@ -1278,7 +1319,7 @@ impl SessionGate {
                         .cancel(CancelSource::User { via: stop.via })
                 };
                 if stopped {
-                    tracing::info!(audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stop.subject, turn.owner = %running.subject, invitation, "gateway.follow");
+                    tracing::info!(audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stop.subject, turn.owner = %running.lead.person, invitation, "gateway.follow");
                 }
             }
         }
@@ -1324,60 +1365,36 @@ impl Mailbox {
         scope: crate::transport::OwnerStop,
         outcome: &mut StopOutcome,
     ) {
-        let accepts = |msg: &InboundMessage| {
-            scope.includes(
-                msg.received_at.into_std(),
-                matches!(msg.message_id, MessageId::Follow(..)),
-            )
-        };
-        let before = self.follow_ups.len();
-        self.follow_ups.retain_mut(|followup| {
-            let keep = !accepts(&followup.message)
-                || !request.is_from(
-                    followup.message.subject.name(),
-                    &followup.message.conversation,
-                );
+        let before = self.line.len();
+        let mut keep = true;
+        self.line.retain_mut(|followup| {
+            if followup.scope != JoinScope::WithPost {
+                keep = followup.plan.speaker().is_none_or(|by| {
+                    !scope.includes(
+                        followup.message.received_at.into_std(),
+                        followup.plan.following(),
+                    ) || !request.is_from(by, &followup.message.conversation)
+                });
+            }
             if !keep {
                 followup
                     .message
                     .tracking
                     .set(Stage::Finished(MessageOutcome::Cancelled));
+                if followup.plan.starts().is_none() {
+                    crate::collection::disposition(&followup.message.receive_span, "stopped");
+                }
                 for receipt in followup.receipts.spans.drain(..) {
                     crate::collection::disposition(&receipt, "stopped");
                 }
             }
             keep
         });
-        outcome.dropped |= before != self.follow_ups.len();
+        outcome.dropped |= before != self.line.len();
         for running in &mut self.active {
-            let before = running.steers.len();
-            running.steers.retain(|(_, queued)| {
-                let keep = !accepts(queued.message())
-                    || !request.is_from(
-                        queued.message().subject.name(),
-                        &queued.message().conversation,
-                    );
-                if !keep {
-                    match queued {
-                        Queued::Request(message, _) => {
-                            message
-                                .tracking
-                                .set(Stage::Finished(MessageOutcome::Cancelled));
-                            for receipt in &message.constituents {
-                                crate::collection::disposition(receipt, "stopped");
-                            }
-                        }
-                        Queued::Enrichment(late) => {
-                            crate::collection::disposition(&late.receive_span, "stopped");
-                        }
-                    }
-                }
-                keep
-            });
-            outcome.dropped |= before != running.steers.len();
             let own_root = scope.includes(
                 running.received_at.into_std(),
-                running.follow_invitation.is_some(),
+                running.lead.cause.invitation().is_some(),
             ) && request.place.is(&running.native_conversation);
             if own_root {
                 running
@@ -1386,7 +1403,7 @@ impl Mailbox {
             }
             let stopped = if !own_root {
                 CancelOutcome::NoSession
-            } else if running.subject.canonical() != request.subject {
+            } else if running.lead.person.canonical() != request.subject {
                 CancelOutcome::OtherSubject
             } else if running.cancellation.cancel_for_owner(request.via) {
                 CancelOutcome::Cancelled
@@ -1400,8 +1417,6 @@ impl Mailbox {
     }
 }
 
-// Admission reads the running state under the same lock, so a steer is either in `steers` before
-// the seal or queued as a follow-up after it.
 fn seal_locked(
     entries: &BTreeMap<AdmissionKey, Holder>,
     key: &AdmissionKey,
@@ -1415,7 +1430,12 @@ fn seal_locked(
             .active
             .iter()
             .find(|running| running.owns(cancellation))
-            .map_or(0, |running| running.steers.len()),
+            .map_or(0, |running| {
+                running
+                    .selections(&mailbox.line)
+                    .filter(|choice| *choice == Selection::Take)
+                    .count()
+            }),
         Some(Holder::Probe) | None => 0,
     };
     Seal::Sealed { leftover }
@@ -1498,14 +1518,17 @@ impl SessionAdmission {
         let Some(Holder::Session(mailbox)) = entries.get_mut(key) else {
             return Vec::new();
         };
-        let Some(running) = mailbox.remove(&self.lease.cancellation) else {
+        let Some(_) = mailbox.remove(&self.lease.cancellation) else {
             return Vec::new();
         };
-        mailbox.requeue(running);
         let mut held = Some(self.permit);
         let mut ready = Vec::new();
         let mut index = 0;
-        while let Some(queued) = mailbox.follow_ups.get(index) {
+        while let Some(queued) = mailbox.line.get(index) {
+            if queued.plan.starts().is_none() {
+                index += 1;
+                continue;
+            }
             if !mailbox.active.is_empty() && !queued.message.is_slack_group_dm() {
                 break;
             }
@@ -1517,22 +1540,23 @@ impl SessionAdmission {
                 index += 1;
                 continue;
             }
-            let resolved =
-                resolve(&queued.message, &queued.route).filter(|(route, _)| {
-                    match &queued.message.message_id {
-                        MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => {
-                            route.agent == queued.route.agent
-                        }
-                        MessageId::Job { agent, .. } => route.agent == *agent,
-                        MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
-                    }
-                });
+            let resolved = resolve(&queued.message, &queued.route)
+                .filter(|(route, _)| arrivals::resolves(queued, route));
             let Some((route, evidence)) = resolved else {
-                if let Some(lost) = mailbox.follow_ups.remove(index) {
+                if let Some(lost) = mailbox.line.remove(index) {
                     lost.message
                         .tracking
                         .set(Stage::Finished(MessageOutcome::RouteLost));
                     lost.receipts.finish(MessageOutcome::RouteLost);
+                    while mailbox
+                        .line
+                        .get(index)
+                        .is_some_and(|part| part.scope == JoinScope::WithPost)
+                    {
+                        if let Some(rider) = mailbox.line.remove(index) {
+                            rider.message.unheld();
+                        }
+                    }
                 }
                 continue;
             };
@@ -1542,34 +1566,25 @@ impl SessionAdmission {
             let Some(permit) = held.take().or_else(|| gate.permits.try_acquire()) else {
                 break;
             };
-            let Some(mut next) = mailbox.follow_ups.remove(index) else {
+            let Some(mut next) = mailbox.line.remove(index) else {
                 break;
             };
-            if route.steering != Steering::Queue
-                && next.route.steering != Steering::Queue
-                && folds_in(&next.message)
+            next.plan = Plan::request(&route, &mut next.message, &next.receipts);
+            let Some(running) = Running::new(&route, &next.message, &next.plan) else {
+                next.message.unheld();
+                continue;
+            };
+            for rider in mailbox
+                .line
+                .iter_mut()
+                .skip(index)
+                .take_while(|part| part.scope == JoinScope::WithPost)
             {
-                let mut grouped = Vec::new();
-                while let Some(mut same) = mailbox.follow_ups.pop_front_if(|queued| {
-                    queued.route.steering != Steering::Queue
-                        && folds_in(&queued.message)
-                        && queued.message.subject == next.message.subject
-                }) {
-                    next.receipts.absorb(&mut same.receipts);
-                    grouped.push(same.message);
-                }
-                if !grouped.is_empty() {
-                    fold(&mut next.message, grouped);
-                }
+                rider.scope = JoinScope::CurrentTurn;
+                rider.plan.lands = Lands::RidesWith(running.lead.clone());
             }
             next.route = route;
-            let admission = gate.start(
-                mailbox,
-                key.clone(),
-                permit,
-                next.admitted_at,
-                (&next.route, &next.message),
-            );
+            let admission = gate.start(mailbox, key.clone(), permit, next.admitted_at, running);
             ready.push(ResolvedFollowUp {
                 admission,
                 followup: next,
@@ -1589,95 +1604,18 @@ impl Mailbox {
             .active
             .iter()
             .position(|running| running.owns(cancellation))?;
-        Some(self.active.swap_remove(index))
-    }
-
-    fn requeue(&mut self, running: Running) {
-        if running.steers.is_empty() {
-            return;
-        }
-        // Fold before changing subject: leftover steers must never drain into another sender's run.
-        let mut requests = VecDeque::with_capacity(running.steers.len());
-        for (arrival, queued) in running.steers {
-            match queued {
-                Queued::Request(message, admitted_at) => {
-                    requests.push_back(((arrival, admitted_at), message))
+        let running = self.active.swap_remove(index);
+        self.line.retain_mut(|entry| {
+            if running.matches(&entry.message) && entry.scope != JoinScope::WithPost {
+                if let Lands::RidesWith(_) = entry.plan.lands {
+                    entry.message.unheld();
+                    return false;
                 }
-                Queued::Enrichment(late) => {
-                    if let Some((_, post)) = requests.iter_mut().find(|(_, post)| {
-                        post.message_id.native_id() == late.message_id.native_id()
-                            && post.subject == late.subject
-                            && same_native_conversation(&post.conversation, &late.conversation)
-                    }) {
-                        post.absorb(late);
-                    } else {
-                        late.unheld();
-                    }
-                }
+                entry.scope = JoinScope::Owner;
             }
-        }
-        let mut leftovers = Vec::new();
-        while let Some(((arrival, admitted_at), mut message)) = requests.pop_front() {
-            if folds_in(&message) {
-                let mut grouped = Vec::new();
-                while let Some((_, next)) = requests
-                    .pop_front_if(|(_, steer)| folds_in(steer) && steer.subject == message.subject)
-                {
-                    grouped.push(next);
-                }
-                fold(&mut message, grouped);
-            }
-            leftovers.push(FollowUp::from_steer(
-                &running.route,
-                arrival,
-                admitted_at,
-                message,
-            ));
-        }
-
-        if leftovers
-            .first()
-            .is_some_and(|queued| queued.message.is_slack_group_dm())
-        {
-            self.follow_ups.extend(leftovers);
-            self.follow_ups
-                .make_contiguous()
-                .sort_unstable_by_key(|queued| queued.arrival);
-        } else {
-            for leftover in leftovers.into_iter().rev() {
-                self.follow_ups.push_front(leftover);
-            }
-        }
-    }
-}
-
-fn folds_in(message: &InboundMessage) -> bool {
-    if message.reaction_agent().is_some() {
-        return false;
-    }
-    match message.message_id {
-        MessageId::Native(_) => !message.is_slack_room(),
-        MessageId::QuestionAnswer(_)
-        | MessageId::Wake { .. }
-        | MessageId::Github(_)
-        | MessageId::Job { .. }
-        | MessageId::Follow(..) => false,
-    }
-}
-
-fn fold(lead: &mut InboundMessage, grouped: Vec<InboundMessage>) {
-    lead.text = bound_inbound(&crate::collection::combined_text(
-        std::iter::once(&*lead).chain(grouped.iter()),
-    ));
-    for next in grouped {
-        if let MessageId::Native(id) = next.message_id {
-            lead.folded.push(id);
-        }
-        lead.tracking.absorb(next.tracking);
-        lead.folded.extend(next.folded);
-        lead.assets.extend(next.assets);
-        lead.constituents.extend(next.constituents);
-        lead.receive_span = next.receive_span;
+            true
+        });
+        Some(running)
     }
 }
 
@@ -2080,7 +2018,10 @@ impl PromptFrame<'_> {
         }
         debug_assert_eq!(note.listed + note.omitted, registered.inventory.len());
         debug_assert!(note.bytes <= budget);
-        if note.text.is_empty() {
+        if note.listed == 0 && !registered.arrived.is_empty() {
+            let files = asset::arrival_markers(registered);
+            bound_inbound(&format!("{}{separator}{text}", files.trim_start()))
+        } else if note.text.is_empty() {
             original_text.to_owned()
         } else {
             format!("{text}{separator}{}", note.text)
@@ -2290,7 +2231,7 @@ fn admit(
         let answer = match &admitted {
             Admit::Admitted(..) => Acked::Admitted,
             Admit::Queued => Acked::Queued,
-            Admit::Steered(_) | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
+            Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
         };
         ticket.answer(answer);
     }
@@ -2333,12 +2274,11 @@ async fn execute(
                 .await,
             )
         }
-        Admit::Steered(receipts) => {
+        Admit::Steered => {
             if let Some(notice) = &notice {
                 notice.record("steered");
             }
             tracing::Span::current().record("outcome", MessageOutcome::Steered.label());
-            receipts.finish(MessageOutcome::Steered);
             acknowledge_steer(driver.as_ref(), liveness.as_ref(), route, message_kind).await;
             None
         }
@@ -2566,8 +2506,8 @@ struct SessionSteers {
     previews: Mutex<slack_history::Previews>,
 }
 
-impl SteerSource for SessionSteers {
-    fn take(&self) -> Vec<Steer> {
+impl ArrivalSource for SessionSteers {
+    fn take(&self) -> Vec<Shown> {
         let steers = match &self.participants {
             Some(drain) => match drain.take(participants::DrainMode::Take) {
                 participants::Batch::Steers(steers) => steers.stage(self),
@@ -2599,87 +2539,73 @@ impl SteerSource for SessionSteers {
 }
 
 impl SessionSteers {
-    fn stage(&self, steers: Vec<Queued>) -> Vec<Steer> {
+    fn stage(&self, steers: Vec<Queued>) -> Vec<Shown> {
         self.stage_participants(steers.into_iter().map(|queued| match queued {
-            Queued::Request(message, _) => participants::Authorized::Request {
+            Queued::Request(message) => participants::Authorized::Request {
                 message,
                 participant: self.participant.clone(),
                 join: None,
                 handle: None,
             },
-            Queued::Enrichment(late) => participants::Authorized::Preview(late),
+            Queued::Enrichment(late, by) => participants::Authorized::Preview(late, by),
+            Queued::Speech(message) => participants::Authorized::Speech(message),
+            Queued::Notice(notice) => participants::Authorized::Notice(notice),
         }))
     }
 
     fn stage_participants(
         &self,
         steers: impl IntoIterator<Item = participants::Authorized>,
-    ) -> Vec<Steer> {
-        steers
-            .into_iter()
-            .map(|steer| match steer {
+    ) -> Vec<Shown> {
+        let mut shown = Vec::new();
+        for entry in steers {
+            match entry {
                 participants::Authorized::Request {
-                    message,
+                    mut message,
                     participant,
                     join,
                     handle,
-                } => self.stage_request(message, participant.as_ref(), join.as_deref(), handle),
-                participants::Authorized::Preview(late) => self.stage_preview(late),
-            })
-            .collect()
-    }
-
-    fn stage_preview(&self, late: InboundMessage) -> Steer {
-        if let Some(id) = late.message_id.native_id() {
-            self.previews.lock().stage(id);
+                } => {
+                    for text in std::mem::take(&mut message.earlier) {
+                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        shown.push(Shown::new(text));
+                    }
+                    if let Some(fact) = join {
+                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        shown.push(Shown::new(fact));
+                    }
+                    shown.push(self.stage_request(message, participant.as_ref(), handle));
+                }
+                participants::Authorized::Preview(late, by) => {
+                    shown.push(arrivals::stage_preview(self, late, by))
+                }
+                participants::Authorized::Speech(message) => {
+                    self.raw_texts.lock().push(TakenSteer::Notice);
+                    shown.push(Shown::new(message.text));
+                }
+                participants::Authorized::Notice(notice) => {
+                    if let MessageId::Job {
+                        receipt: Some(receipt),
+                        ..
+                    } = &notice.message_id
+                    {
+                        self.spools.notice(&receipt.result.output.receipt);
+                    }
+                    self.raw_texts.lock().push(TakenSteer::Notice);
+                    shown.push(Shown::new(notice.text));
+                }
+            }
         }
-        let target = if self.opening.as_deref() == late.message_id.native_id() {
-            format!("the opening post ({})", late.message_id)
-        } else {
-            format!("Slack post {}", late.message_id)
-        };
-        let seconds = late
-            .received_at
-            .saturating_duration_since(self.received_at)
-            .as_secs();
-        let text = bound_inbound(&format!(
-            "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
-            late.text
-        ));
-        let registered = self
-            .store
-            .assets_for_access(&self.access, late.assets, Instant::now());
-        let recorded = bound_inbound(&format!("{text}{}", asset::arrival_markers(&registered)));
-        let prompt = PromptFrame {
-            inventory: Some(&self.inventory),
-            participant: None,
-            delivery: None,
-            stop: None,
-        }
-        .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
-        self.raw_texts.lock().push(TakenSteer::Person {
-            room_text: None,
-            text: late.text,
-            arrived: registered.arrived,
-        });
-        Steer::Person { prompt, recorded }
+        shown
     }
 
     fn stage_request(
         &self,
         steer: InboundMessage,
         participant: Option<&SessionParticipant>,
-        join: Option<&str>,
         handle: Option<participants::Handle>,
-    ) -> Steer {
+    ) -> Shown {
         let post = match &steer.message_id {
-            MessageId::Job { receipt, .. } => {
-                if let Some(receipt) = receipt {
-                    self.spools.notice(&receipt.result.output.receipt);
-                }
-                self.raw_texts.lock().push(TakenSteer::Notice);
-                return Steer::Notice(steer.text);
-            }
             MessageId::Native(id) | MessageId::Follow(id, _) => {
                 if steer.transport_kind == ChatTransportKind::Slack {
                     format!("Slack post {id} ")
@@ -2687,9 +2613,10 @@ impl SessionSteers {
                     String::new()
                 }
             }
-            MessageId::QuestionAnswer(_) | MessageId::Github(_) | MessageId::Wake { .. } => {
-                String::new()
-            }
+            MessageId::Job { .. }
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Github(_)
+            | MessageId::Wake { .. } => String::new(),
         };
         self.tracking.absorb(steer.tracking);
         let seconds = steer
@@ -2703,7 +2630,6 @@ impl SessionSteers {
         let registered = self
             .store
             .assets_for_access(&self.access, steer.assets, Instant::now());
-        let recorded = bound_inbound(&format!("{text}{}", asset::arrival_markers(&registered)));
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
             participant,
@@ -2718,8 +2644,6 @@ impl SessionSteers {
             InventoryPath::Steer,
         );
         let prompt = participants::with_handle(prompt, handle);
-        let prompt = participants::with_join(prompt, join);
-        let recorded = participants::with_handle(attributed_prompt(participant, &recorded), handle);
         let room_text = steer
             .message_id
             .native_id()
@@ -2738,7 +2662,7 @@ impl SessionSteers {
             text: steer.text,
             arrived: registered.arrived,
         });
-        Steer::Person { prompt, recorded }
+        Shown::new(prompt)
     }
 
     fn user_text(&self, prompt: &str) -> String {
@@ -3221,7 +3145,9 @@ async fn session_turn(
         .gate
         .resolve_mapping(&admission_key(message), &cancellation, mapped_participants);
     let asker_handle = mapped_participants.then_some(participants::Handle::ASKER);
-    let asker_join = mapped_participants.then(|| participants::join_line(&leg));
+    let asker_join = mapped_participants
+        .then(|| participants::join_line(&leg))
+        .flatten();
     let granted = space_grants.map_or(granted, |grants| {
         grants.iter().map(ToString::to_string).collect()
     });
@@ -3525,8 +3451,7 @@ async fn session_turn(
             InventoryPath::Turn
         },
     );
-    let text = participants::with_handle(text, asker_handle);
-    let mut text = participants::with_join(text, asker_join.as_deref());
+    let mut text = participants::with_handle(text, asker_handle);
     if let Some(job) = job {
         crate::jobs::fit_notice(&mut text, &job.result.output);
     }
@@ -3989,6 +3914,9 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
+    let mut earlier = message.earlier.clone();
+    earlier.extend(asker_join);
+    let preceding = earlier.len();
     let room_record = room_message.map(|(source, authored)| {
         let text = if as_sent {
             text.clone()
@@ -4249,6 +4177,7 @@ async fn session_turn(
                 learned::append(&mut text, &skills, &notes);
             }
             let mut inputs = SessionInputs::new(&text, limits)
+                .with_earlier(&earlier)
                 .with_live_note(pause.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
@@ -4497,12 +4426,7 @@ async fn session_turn(
     {
         chain.remember(journal_key.journal_stem(), step);
     }
-    let kept_stop = window.is_some()
-        && !shared_room
-        && match stopped_by {
-            Some(CancelSource::User { .. }) => true,
-            Some(CancelSource::Operator | CancelSource::Budget { .. }) | None => false,
-        };
+    let kept_stop = window.is_some() && !shared_room && stopped_by.is_some();
     let stop_reply = progress.accepted_text().filter(|_| kept_stop);
     let captured = if kept_stop {
         let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
@@ -4566,7 +4490,9 @@ async fn session_turn(
                     access: journal_access,
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
-                    arrivals: std::iter::once(registered.arrived)
+                    arrivals: std::iter::repeat_with(Vec::new)
+                        .take(preceding)
+                        .chain([registered.arrived])
                         .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
                             TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
                             TakenSteer::Notice => Vec::new(),

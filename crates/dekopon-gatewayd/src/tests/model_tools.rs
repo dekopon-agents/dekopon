@@ -35,6 +35,7 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
             origin: crate::wake::WakeOrigin::Scheduled,
         },
         MessageId::Job {
+            origin: crate::session::JobOrigin::live(&journal_route(), &message("")),
             receipt: None,
             id: dekopon_process::JobId::new(9),
             agent: "reviewer".parse().unwrap(),

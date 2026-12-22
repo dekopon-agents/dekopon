@@ -179,11 +179,7 @@ pub trait CancellationProbe: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Steer {
-    Person { prompt: String, recorded: String },
-    Notice(String),
-}
+pub use crate::arrival::Shown;
 
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,12 +190,12 @@ pub enum Seal {
 
 #[derive(Debug)]
 pub enum Handoff {
-    Steers(Vec<Steer>),
+    Steers(Vec<Shown>),
     Sealed(Seal),
 }
 
-pub trait SteerSource: Send + Sync {
-    fn take(&self) -> Vec<Steer>;
+pub trait ArrivalSource: Send + Sync {
+    fn take(&self) -> Vec<Shown>;
 
     fn seal_or_take(&self) -> Handoff;
 
@@ -208,7 +204,7 @@ pub trait SteerSource: Send + Sync {
 
 enum Mailbox<'a> {
     Absent,
-    Open(&'a dyn SteerSource),
+    Open(&'a dyn ArrivalSource),
     Closed(Seal),
 }
 
@@ -217,7 +213,7 @@ struct MailboxLease<'a> {
 }
 
 impl<'a> MailboxLease<'a> {
-    fn new(steering: Option<&'a dyn SteerSource>) -> Self {
+    fn new(steering: Option<&'a dyn ArrivalSource>) -> Self {
         Self {
             mailbox: match steering {
                 Some(mailbox) => Mailbox::Open(mailbox),
@@ -284,7 +280,7 @@ impl<'a> MailboxLease<'a> {
 
     fn stage(
         &mut self,
-        steers: Vec<Steer>,
+        steers: Vec<Shown>,
         messages: &mut Vec<ModelMessage>,
         record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
@@ -294,16 +290,8 @@ impl<'a> MailboxLease<'a> {
             emit(progress, ProgressEvent::Steered { turn: model_turns });
         }
         for steer in steers {
-            let prompt = match steer {
-                Steer::Person { prompt, recorded } => {
-                    record.steer(&recorded);
-                    prompt
-                }
-                Steer::Notice(text) => {
-                    record.steer(&text);
-                    text
-                }
-            };
+            let prompt = steer.text;
+            record.steer(&prompt);
             messages.push(ModelMessage::user(prompt));
         }
     }
@@ -471,6 +459,7 @@ pub enum DeclineOffer {
 
 pub struct SessionInputs<'a> {
     prompt: &'a str,
+    earlier: &'a [String],
     live_note: Option<&'a str>,
     recorded: Option<(&'a str, Option<&'a MemoryNotice>)>,
     system: Option<&'a str>,
@@ -484,7 +473,7 @@ pub struct SessionInputs<'a> {
     agent_config: Option<&'a AgentConfigView>,
     authorize_agent_config: bool,
     cancellation: Option<&'a dyn CancellationProbe>,
-    steering: Option<&'a dyn SteerSource>,
+    steering: Option<&'a dyn ArrivalSource>,
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
     decline_offer: DeclineOffer,
@@ -508,6 +497,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            earlier: &[],
             live_note: None,
             recorded: None,
             system: None,
@@ -655,7 +645,13 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_steering(mut self, steering: &'a dyn SteerSource) -> Self {
+    pub const fn with_earlier(mut self, earlier: &'a [String]) -> Self {
+        self.earlier = earlier;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_steering(mut self, steering: &'a dyn ArrivalSource) -> Self {
         self.steering = Some(steering);
         self
     }
@@ -708,7 +704,7 @@ struct SessionExtensions<'a> {
     agent_config: Option<&'a AgentConfigView>,
     authorize_agent_config: bool,
     cancellation: Option<&'a dyn CancellationProbe>,
-    steering: Option<&'a dyn SteerSource>,
+    steering: Option<&'a dyn ArrivalSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
     decline_offer: DeclineOffer,
@@ -729,6 +725,7 @@ where
 {
     let SessionInputs {
         prompt,
+        earlier,
         live_note,
         recorded,
         system,
@@ -806,20 +803,26 @@ where
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
     messages.extend(trailing.as_deref().map(ModelMessage::system));
+    messages.extend(earlier.iter().cloned().map(ModelMessage::user));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
         None => ModelMessage::user(prompt),
     });
 
-    let mut record = match recorded {
-        Some((recorded, notice)) => RecordBuilder::new(
-            notice.map(MemoryNotice::text),
-            recorded,
-            model.model_key(),
-            capture_cap,
-        ),
-        None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
+    let (user, instruction) = match recorded {
+        Some((recorded, notice)) => (recorded, notice.map(MemoryNotice::text)),
+        None => (prompt, trailing.as_deref()),
     };
+    let mut opening = earlier.iter().map(String::as_str).chain([user]);
+    let mut record = RecordBuilder::new(
+        instruction,
+        opening.next().unwrap_or(user),
+        model.model_key(),
+        capture_cap,
+    );
+    for text in opening {
+        record.steer(text);
+    }
     record.tool_output = runtime.tool_output();
     let result = run_session(
         model,
@@ -2581,18 +2584,17 @@ mod tests {
     };
 
     use super::{
-        AGENT_CONFIG_ALREADY_SHOWN, AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, AssetSource,
-        AudioAsset, BAD_SCRIPT_ARGUMENTS_FEEDBACK, CancellationProbe, CapturedTurn,
+        AGENT_CONFIG_ALREADY_SHOWN, AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, ArrivalSource,
+        AssetSource, AudioAsset, BAD_SCRIPT_ARGUMENTS_FEEDBACK, CancellationProbe, CapturedTurn,
         ConversationTurn, DECLINE_AFTER_WORK_RESULT, DECLINE_REPLY_TOOL_NAME, DEFAULT_MAX_BYTES,
         DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset, Handoff, History, HistoryLimits,
         IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener, MAX_TOOL_CALLS_PER_TURN,
         ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError, PromptLimits, PromptOutcome,
         REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress, SCRIPT_TOOL_DESCRIPTION,
-        SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal, SessionInputs, Steer, SteerSource,
-        Textual, agent_config_tool, asset_argument, format_script_outcome, reject_tool_call,
-        run_prompt, run_prompt_session, run_prompt_with_history,
-        run_prompt_with_history_and_options, script_argument, script_tool, textual_asset,
-        unknown_tool_feedback,
+        SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal, SessionInputs, Shown, Textual,
+        agent_config_tool, asset_argument, format_script_outcome, reject_tool_call, run_prompt,
+        run_prompt_session, run_prompt_with_history, run_prompt_with_history_and_options,
+        script_argument, script_tool, textual_asset, unknown_tool_feedback,
     };
 
     struct ScriptedModel {
@@ -3101,16 +3103,9 @@ mod tests {
         }
     }
 
-    impl SteerSource for QueuedSteers {
-        fn take(&self) -> Vec<Steer> {
-            self.0
-                .lock()
-                .drain(..)
-                .map(|text| Steer::Person {
-                    recorded: text.clone(),
-                    prompt: text,
-                })
-                .collect()
+    impl ArrivalSource for QueuedSteers {
+        fn take(&self) -> Vec<Shown> {
+            self.0.lock().drain(..).map(Shown::new).collect()
         }
 
         fn seal_or_take(&self) -> Handoff {
@@ -3256,10 +3251,10 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_is_captured_verbatim_before_the_next_persons_recorded_text() {
-        struct OneHandoff(Mutex<Vec<Steer>>);
-        impl SteerSource for OneHandoff {
-            fn take(&self) -> Vec<Steer> {
+    fn each_arrival_is_captured_exactly_as_shown() {
+        struct OneHandoff(Mutex<Vec<Shown>>);
+        impl ArrivalSource for OneHandoff {
+            fn take(&self) -> Vec<Shown> {
                 std::mem::take(&mut *self.0.lock())
             }
 
@@ -3279,11 +3274,8 @@ mod tests {
             }
         }
         let steer = OneHandoff(Mutex::new(vec![
-            Steer::Notice("[notice]".to_owned()),
-            Steer::Person {
-                prompt: "msg2\n\n[note 2]".to_owned(),
-                recorded: "msg2".to_owned(),
-            },
+            Shown::new("[notice]".to_owned()),
+            Shown::new("msg2\n\n[note 2]".to_owned()),
         ]));
         let model = ScriptedModel::new([answer("done")]);
 
@@ -3306,14 +3298,14 @@ mod tests {
         let captured = captured.expect("an answered session is captured");
         assert_eq!(
             ConversationTurn::from_captured(&captured, Some("done")).user(),
-            "msg1\n\n[notice]\n\nmsg2"
+            "msg1\n\n[notice]\n\nmsg2\n\n[note 2]"
         );
         assert_eq!(
             captured.original,
             [
                 Item::User(kept("msg1")),
                 Item::Steer(kept("[notice]")),
-                Item::Steer(kept("msg2")),
+                Item::Steer(kept("msg2\n\n[note 2]")),
                 Item::Assistant(kept("done"))
             ]
         );
@@ -3449,13 +3441,7 @@ mod tests {
         .0
         .expect_err("a session stop is not a model interruption");
         assert!(matches!(error, PromptError::Cancelled));
-        assert_eq!(
-            model.steers.take(),
-            [Steer::Person {
-                prompt: "msg2".to_owned(),
-                recorded: "msg2".to_owned()
-            }]
-        );
+        assert_eq!(model.steers.take(), [Shown::new("msg2".to_owned())]);
         assert!(!sink.events.lock().iter().any(|event| matches!(
             event,
             ProgressEvent::Steered { .. } | ProgressEvent::Finished { .. }
@@ -3473,13 +3459,7 @@ mod tests {
         );
         let outcome = result.expect("the final step answers");
         assert_eq!(outcome.answer, "done");
-        assert_eq!(
-            model.steers.take(),
-            [Steer::Person {
-                prompt: "msg2".to_owned(),
-                recorded: "msg2".to_owned()
-            }]
-        );
+        assert_eq!(model.steers.take(), [Shown::new("msg2".to_owned())]);
         assert_eq!(
             captured.expect("an answered session is captured").original,
             [Item::User(kept("msg1")), Item::Assistant(kept("done"))]
@@ -3559,13 +3539,7 @@ mod tests {
         .0
         .expect("decline does not drain a pending steer");
         assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
-        assert_eq!(
-            model.steers.take(),
-            [Steer::Person {
-                prompt: "msg2".to_owned(),
-                recorded: "msg2".to_owned()
-            }]
-        );
+        assert_eq!(model.steers.take(), [Shown::new("msg2".to_owned())]);
     }
 
     #[test]
