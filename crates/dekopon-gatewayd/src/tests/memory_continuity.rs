@@ -169,7 +169,7 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                 if turn == 2 {
                     assert!(call.contains("KUMQUAT"), "{call}");
                 } else {
-                    assert!(call.contains("not granted in this session"), "{call}");
+                    assert!(call.contains("cli-probe.upper isn't granted in this chat. Granted here: cli-probe.count."), "{call}");
                 }
 
                 if !has_durable_memory {

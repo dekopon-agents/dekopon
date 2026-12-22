@@ -3068,7 +3068,8 @@ pub(crate) mod retention_tests {
         fn granted(&self) -> Vec<String> {
             match self.provider {
                 CatProvider::ReadsSvg | CatProvider::RefusesSvg => vec!["asset.cat".to_owned()],
-                CatProvider::Absent | CatProvider::Denied => vec![],
+                CatProvider::Denied => vec!["asset.ls".to_owned()],
+                CatProvider::Absent => vec![],
             }
         }
 
@@ -3096,7 +3097,7 @@ pub(crate) mod retention_tests {
                 return render_command(
                     streams,
                     "",
-                    "dekopon-shell: asset: requires capability asset.cat, which is not granted in this session\n".to_owned(),
+                    "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows how to use them.\n".to_owned(),
                     127,
                 );
             }
@@ -3424,7 +3425,7 @@ pub(crate) mod retention_tests {
                 CatProvider::Denied,
                 TextReader::Absent,
                 "not readable here; a command can take it as chat-asset:1",
-                "dekopon-shell: asset: requires capability asset.cat, which is not granted in this session",
+                "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows how to use them.",
             ),
             (
                 CatProvider::RefusesSvg,

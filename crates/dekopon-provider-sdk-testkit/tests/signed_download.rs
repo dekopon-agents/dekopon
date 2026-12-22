@@ -265,7 +265,7 @@ fn real_component_request_cap_refuses_window_after_probe() {
         .call("http-probe.fetch", serde_json::to_value(input()).unwrap())
         .expect_err("window needs a third request");
     assert!(
-        matches!(error, HarnessError::Invocation(ref failure) if matches!(*failure.error, dekopon_broker_host::BrokerHostError::HostCallRejected { reason: dekopon_broker_host::HostCallRejection::Http(dekopon_http_host::PolicyViolation::HostCallLimit), .. })),
+        matches!(error, HarnessError::Invocation(ref failure) if matches!(*failure.error, dekopon_broker_host::BrokerHostError::HostCallRejected { reason: dekopon_broker_host::HostCallRejection::Http(dekopon_http_host::PolicyViolation::HostCallLimit { max_requests: Some(2) }), .. })),
         "{error:?}"
     );
     assert_eq!(requests().len(), 2);

@@ -39,7 +39,7 @@ pub enum DownloadError {
     #[error("signed download redirect refused")]
     RedirectRefused,
     #[error("signed download request limit exhausted")]
-    RequestLimit,
+    RequestLimit(Option<u32>),
     #[error("signed download timed out")]
     Timeout,
     #[error("signed download exceeds the response limit")]
@@ -57,7 +57,7 @@ impl DownloadError {
         match self {
             Self::Denied => "denied",
             Self::RedirectRefused => "redirect-refused",
-            Self::RequestLimit => "host-call-limit",
+            Self::RequestLimit(_) => "host-call-limit",
             Self::Timeout => "timeout",
             Self::ResponseTooLarge(_) => "response-too-large",
             Self::Incomplete => "incomplete",
@@ -71,7 +71,7 @@ impl DownloadError {
             Self::Timeout | Self::Storage | Self::Internal => true,
             Self::Denied
             | Self::RedirectRefused
-            | Self::RequestLimit
+            | Self::RequestLimit(_)
             | Self::ResponseTooLarge(_)
             | Self::Incomplete => false,
         }
@@ -82,7 +82,7 @@ impl DownloadError {
             Self::ResponseTooLarge(exceeded) => exceeded,
             Self::Denied
             | Self::RedirectRefused
-            | Self::RequestLimit
+            | Self::RequestLimit(_)
             | Self::Timeout
             | Self::Incomplete
             | Self::Storage
@@ -94,7 +94,7 @@ impl DownloadError {
 impl From<HttpError> for DownloadError {
     fn from(error: HttpError) -> Self {
         match error.code {
-            ErrorCode::HostCallLimit => Self::RequestLimit,
+            ErrorCode::HostCallLimit => Self::RequestLimit(error.request_limit),
             ErrorCode::Timeout => Self::Timeout,
             ErrorCode::ResponseTooLarge => Self::ResponseTooLarge(error.byte_limit),
             ErrorCode::Denied
@@ -218,7 +218,9 @@ impl BufferedHttpClient {
             Err(error) => match error {
                 DownloadError::Denied => Some(super::PolicyViolation::Denied),
                 DownloadError::RedirectRefused => Some(super::PolicyViolation::RedirectRefused),
-                DownloadError::RequestLimit => Some(super::PolicyViolation::HostCallLimit),
+                DownloadError::RequestLimit(limit) => Some(super::PolicyViolation::HostCallLimit {
+                    max_requests: *limit,
+                }),
                 DownloadError::ResponseTooLarge(exceeded) => {
                     Some(super::PolicyViolation::ByteLimit(*exceeded))
                 }
@@ -560,7 +562,7 @@ impl BufferedHttpClient {
         async {
             let grant = self.grant.as_ref().ok_or(DownloadError::Denied)?;
             if self.calls >= grant.max_requests {
-                return Err(DownloadError::RequestLimit);
+                return Err(DownloadError::RequestLimit(Some(grant.max_requests)));
             }
             self.calls += 1;
 
@@ -1233,7 +1235,7 @@ mod tests {
         }
         assert_eq!(
             parent.storage_get(&mut target, 0, 0).await.err(),
-            Some(DownloadError::RequestLimit)
+            Some(DownloadError::RequestLimit(Some(3)))
         );
         storage.join();
     }
@@ -2128,10 +2130,12 @@ mod tests {
                 &AssetDirectory::new(root.path().to_owned(), 131072),
             )
             .await;
-        assert_eq!(result.err(), Some(DownloadError::RequestLimit));
+        assert_eq!(result.err(), Some(DownloadError::RequestLimit(Some(2))));
         assert_eq!(
             parent.policy_violation(),
-            Some(crate::PolicyViolation::HostCallLimit)
+            Some(crate::PolicyViolation::HostCallLimit {
+                max_requests: Some(2)
+            })
         );
         assert_eq!(parent.calls, 2);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);

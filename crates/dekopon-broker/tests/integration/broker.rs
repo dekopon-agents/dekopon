@@ -1262,6 +1262,95 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("HTTP provider fixture loads");
+    let server = LoopbackServer::once(
+        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let mut constraints = loopback_constraints(server.authority());
+    constraints
+        .http
+        .as_mut()
+        .unwrap()
+        .allowed_methods
+        .push("POST".into());
+    let capability = "http-probe.conditional-write";
+    let (audit, _guard) = audit_capture();
+    let broker = TestBroker::new(
+        "broker-request-limit",
+        registry,
+        engine(
+            &http_policy("caller", "provider-test", capability),
+            ["caller"],
+            [(capability, "http-probe")],
+        ),
+        catalog([(
+            capability,
+            set_with_metadata(
+                "http-probe",
+                EffectKind::ExternalWrite,
+                RiskLevel::High,
+                constraints,
+            ),
+        )]),
+    )
+    .build()
+    .expect("one request is allowed");
+    let result = invoke_as(
+        &broker,
+        "caller",
+        "provider-test",
+        request(
+            "invoke-request-limit",
+            capability,
+            json!({"uri": format!("http://{}/resource", server.authority())}),
+        ),
+    )
+    .await
+    .unwrap()
+    .result;
+    assert_eq!(
+        result.outcome,
+        dekopon_capability::InvocationOutcome::Failed
+    );
+    assert_eq!(
+        result.error.as_deref(),
+        Some(
+            "the grant allows 1 HTTP request in one call and this needed more. A smaller request may fit. If it doesn't, an operator has to raise the limit."
+        )
+    );
+    assert_eq!(result.detail, None);
+    assert_eq!(result.exit_status, None);
+    let wire = server.request_text().to_ascii_lowercase();
+    assert!(wire.starts_with("get /resource http/1.1\r\n"));
+    assert!(wire.contains(&format!("\r\nhost: {}\r\n", server.authority())));
+    assert!(!wire.contains("authorization:"));
+    assert!(server.recorded().is_empty());
+    server.join();
+
+    let events = audit.events_where(
+        "dekopon_broker::audit",
+        &[
+            ("invocation.id", "invoke-request-limit"),
+            ("audit.event", "broker.execution"),
+        ],
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("error"), Some("host-call-limit"));
+    assert_eq!(events[0].field("error.code"), None);
+    assert_eq!(events[0].field("error.message"), None);
+    let calls: Vec<serde_json::Value> =
+        serde_json::from_str(events[0].field("http.calls").unwrap()).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "GET");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_audit_contains_only_sanitized_call_metadata() {
     dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
@@ -3569,7 +3658,7 @@ async fn an_installed_but_ungranted_word_renders_only_its_word_at_exit_127() {
             outcome,
             CommandRunOutcome::Rendered {
                 stdout: String::new(),
-                stderr: "dekopon-shell: probe: not granted in this conversation\n".to_owned(),
+                stderr: "dekopon-shell: probe: nothing in probe is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                 status: 127,
             }
         );

@@ -423,7 +423,7 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
             let result = models.prompt(2 * index + 1);
             assert!(
                 result.iter().any(|(_, text)| text.contains(&format!(
-                    "requires capability {denied}, which is not granted"
+                    "{denied} isn't granted in this chat. Granted here: {}. `httpprobe --help` shows how to use them.", sender.capability
                 ))),
                 "{result:?}"
             );

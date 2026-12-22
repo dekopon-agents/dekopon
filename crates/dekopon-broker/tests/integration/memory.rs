@@ -1048,7 +1048,7 @@ async fn a_declared_memory_route_is_hidden_and_denied_regardless_of_provider_nam
                 refused,
                 dekopon_broker_host::CommandRunOutcome::Rendered {
                     stdout: String::new(),
-                    stderr: "dekopon-shell: recall: not granted in this conversation\n".to_owned(),
+                    stderr: "dekopon-shell: recall: nothing in recall is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                     status: 127,
                 }
             );
@@ -1084,7 +1084,7 @@ async fn a_declared_memory_route_is_hidden_and_denied_regardless_of_provider_nam
             refused,
             dekopon_broker_host::CommandRunOutcome::Rendered {
                 stdout: String::new(),
-                stderr: "dekopon-shell: storageprobe: not granted in this conversation\n"
+                stderr: "dekopon-shell: storageprobe: nothing in storageprobe is granted in this chat. `cap --list` shows what is.\n"
                     .to_owned(),
                 status: 127,
             }
@@ -1592,12 +1592,17 @@ async fn a_granted_forget_writes_the_conversation_memory_that_search_reads() {
 
     let request = propose_memory(&broker, &["forget", "the topic", RECORD_ID]).await;
     assert_eq!(request.capability.as_str(), FORGET);
-    assert!(broker.proposal_granted(
-        &gateway(),
-        Some(&attestor_grant()),
-        Some(&local_claim("local-dev", "real-session")),
-        &request.capability,
-    ));
+    assert!(
+        broker
+            .proposal_refusal(
+                &gateway(),
+                Some(&attestor_grant()),
+                Some(&local_claim("local-dev", "real-session")),
+                "memory",
+                &request.capability,
+            )
+            .is_none()
+    );
     let (result, stdout) = invoke_memory(&broker, "forget-granted", request).await;
     assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
     let curated = json!({"operation": "forget", "about": "the topic", "ids": [RECORD_ID]});
@@ -1630,12 +1635,20 @@ async fn without_its_own_grant_forget_is_refused_and_retrieval_still_works() {
     assert!(!lists_forget(&broker));
 
     let request = propose_memory(&broker, &["forget", "the topic", RECORD_ID]).await;
-    assert!(!broker.proposal_granted(
-        &gateway(),
-        Some(&attestor_grant()),
-        Some(&local_claim("local-dev", "real-session")),
-        &request.capability,
-    ));
+    assert_eq!(
+        broker
+            .proposal_refusal(
+                &gateway(),
+                Some(&attestor_grant()),
+                Some(&local_claim("local-dev", "real-session")),
+                "memory",
+                &request.capability,
+            )
+            .as_deref(),
+        Some(
+            "dekopon-shell: memory: memory.chat.forget isn't granted in this chat. Granted here: memory.chat.recent, memory.chat.search. `memory --help` shows how to use them.\n"
+        )
+    );
     let (result, stdout) = invoke_memory(&broker, "forget-ungranted", request).await;
     assert_eq!(result.outcome, InvocationOutcome::Denied, "{result:?}");
     assert!(stdout.is_empty(), "the plugin never ran");

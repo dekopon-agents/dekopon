@@ -3074,7 +3074,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
                 upper_proposal("first"),
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
                 listing(principal, "cli-probe.reverse"),
-                upper_proposal("again"),
+                refused_command("dekopon-shell: probe: cli-probe.upper isn't granted in this chat. Granted here: cli-probe.reverse. `probe --help` shows how to use them.\n"),
             ],
         )
         .await;
@@ -3111,7 +3111,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
         let refused = models.prompt(4);
         let (role, result) = refused.last().unwrap();
         assert_eq!(role, "tool");
-        assert!(result.contains("not granted in this session"), "{result}");
+        assert!(result.contains("isn't granted in this chat"), "{result}");
         for message in [&first, &next] {
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),

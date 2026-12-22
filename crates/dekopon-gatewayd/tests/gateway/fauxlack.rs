@@ -174,7 +174,7 @@ async fn sequential_turns_in_a_mapped_thread_each_run_as_their_asker_intersected
     assert_eq!(fixture.tool_result("b1").trim(), "WAIT\n[exit code: 0]");
     assert!(
         fixture.tool_result("a2").contains(
-            "requires capability cli-probe.reverse, which is not granted in this session"
+            "cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them."
         )
     );
     assert_eq!(fixture.tool_result("a3").trim(), "ba\n[exit code: 0]");
@@ -727,13 +727,13 @@ async fn an_ungranted_provider_word_is_refused_in_a_fauxlack_turn() {
     );
     let result = fixture.tool_result("refusals");
     let expected = [
-        "dekopon-shell: httpprobe: not granted in this conversation",
+        "dekopon-shell: httpprobe: nothing in httpprobe is granted in this chat. `cap --list` shows what is.",
         "status=127",
-        "dekopon-shell: date: not granted in this conversation",
+        "dekopon-shell: date: nothing in date is granted in this chat. `cap --list` shows what is.",
         "status=127",
-        "dekopon-shell: httpprobe: not granted in this conversation",
+        "dekopon-shell: httpprobe: nothing in httpprobe is granted in this chat. `cap --list` shows what is.",
         "status=127",
-        "dekopon-shell: date: not granted in this conversation",
+        "dekopon-shell: date: nothing in date is granted in this chat. `cap --list` shows what is.",
         "status=127",
         "dekopon-shell: certainly-uninstalled: command not found",
         "status=127",

@@ -1006,7 +1006,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
         fixture.directory.path(),
         vec![
             listing("alice", true),
-            proposal(),
+            refused_command("dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them.\n"),
             ResponseEnvelope::chat_capabilities(
                 vec![
                     capability("cli-probe.upper"),
@@ -1076,7 +1076,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
     let requests = std::iter::from_fn(|| observed.try_recv().ok()).collect::<Vec<_>>();
     assert!(models.prompt(2).iter().any(|(role, text)| role == "tool"
         && text.contains("cli-probe.reverse")
-        && text.contains("not granted")));
+        && text.contains("isn't granted in this chat")));
     assert_eq!(requests.len(), 3);
     assert!(
         matches!(&requests[0].request,BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == first.subject)

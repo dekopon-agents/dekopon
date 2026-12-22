@@ -2628,10 +2628,11 @@ async fn an_ungranted_proposal_answers_not_granted() {
         Default::default(),
     )
     .await;
-    let RunOutcome::NotGranted { capability } = outcome else {
-        panic!("not granted");
-    };
-    assert_eq!(capability.as_str(), "cli-probe.count");
+    assert_eq!(outcome, RunOutcome::Rendered {
+        stdout: String::new(),
+        stderr: "dekopon-shell: probe: cli-probe.count isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them.\n".to_owned(),
+        status: 127,
+    });
     assert!(output.is_empty());
     assert_eq!(audits, 0);
 }
@@ -2903,7 +2904,6 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
     use dekopon_broker_protocol::{Arg, RunOutcome};
 
     let harness = fs_harness(private_directory(), None).await;
-    let list = "fs.list".parse::<CapabilityId>().unwrap();
     let mut outcomes = Vec::new();
     for (id, word, argv) in [
         ("alias-denied", "ll", &["x"][..]),
@@ -2947,12 +2947,12 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
         outcomes[0],
         RunOutcome::Rendered {
             stdout: String::new(),
-            stderr: dekopon_broker_protocol::not_granted_stderr("fs", &list),
+            stderr: "dekopon-shell: fs: fs.list isn't granted in this chat. Granted here: fs.read. `fs --help` shows how to use them.\n".to_owned(),
             status: 127,
         },
         "the alias is refused as `fs ls -l x`, which needs fs.list"
     );
-    assert_eq!(outcomes[1], RunOutcome::NotGranted { capability: list });
+    assert_eq!(outcomes[1], outcomes[0]);
     assert!(
         matches!(&outcomes[2], RunOutcome::Refused { error } if error.code == "command-failed"),
         "{:?}",
@@ -3152,7 +3152,7 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
     assert_eq!(outcome.exit_code, ExitCode::NOT_FOUND);
     assert_eq!(
         outcome.output,
-        "dekopon-shell: probe: not granted in this conversation"
+        "dekopon-shell: probe: nothing in probe is granted in this chat. `cap --list` shows what is."
     );
     assert_eq!(calls.used(), 0);
     assert!(harness.audit_records().is_empty());

@@ -718,7 +718,7 @@ impl Exchanges {
                 Some(_) => HttpMismatch::Changed,
                 None => HttpMismatch::Missing,
             }
-        } else if rejection == Some(PolicyViolation::HostCallLimit)
+        } else if matches!(rejection, Some(PolicyViolation::HostCallLimit { .. }))
             || (self.expected.is_empty() && rejection == Some(PolicyViolation::Denied))
         {
             HttpMismatch::Extra

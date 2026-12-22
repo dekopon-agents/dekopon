@@ -98,7 +98,7 @@ enum ResponseMetadata {
 pub enum PolicyViolation {
     Denied,
     RedirectRefused,
-    HostCallLimit,
+    HostCallLimit { max_requests: Option<u32> },
     InvalidHttpRequest,
     ByteLimit(Option<ByteLimitExceeded>),
 }
@@ -156,7 +156,7 @@ impl PolicyViolation {
         match self {
             Self::Denied => "denied",
             Self::RedirectRefused => "redirect-refused",
-            Self::HostCallLimit => "host-call-limit",
+            Self::HostCallLimit { .. } => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
             Self::ByteLimit(_) => "byte-limit",
         }
@@ -165,7 +165,9 @@ impl PolicyViolation {
     fn from_error(error: &HttpError) -> Option<Self> {
         match error.code {
             ErrorCode::Denied => Some(Self::Denied),
-            ErrorCode::HostCallLimit => Some(Self::HostCallLimit),
+            ErrorCode::HostCallLimit => Some(Self::HostCallLimit {
+                max_requests: error.request_limit,
+            }),
             ErrorCode::InvalidMethod | ErrorCode::InvalidUri | ErrorCode::InvalidHeader => {
                 Some(Self::InvalidHttpRequest)
             }
@@ -187,6 +189,7 @@ pub struct HttpError {
     pub code: ErrorCode,
     pub message: String,
     pub byte_limit: Option<ByteLimitExceeded>,
+    request_limit: Option<u32>,
     transport_cause: Option<String>,
 }
 
@@ -1333,10 +1336,13 @@ impl BufferedHttpClient {
             ));
         };
         if self.calls >= grant.max_requests {
-            return Err(http_error(
-                ErrorCode::HostCallLimit,
-                "the authorized HTTP request limit is exhausted",
-            ));
+            return Err(HttpError {
+                request_limit: Some(grant.max_requests),
+                ..http_error(
+                    ErrorCode::HostCallLimit,
+                    "the authorized HTTP request limit is exhausted",
+                )
+            });
         }
         self.calls = self.calls.saturating_add(1);
         // Each request gets the whole timeout: a provider parked on its stdin has done no work.
@@ -2460,6 +2466,7 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         code,
         message: bounded_message(message.as_ref()),
         byte_limit: None,
+        request_limit: None,
         transport_cause: None,
     }
 }
@@ -2473,6 +2480,7 @@ pub(crate) fn byte_limit_error(
     HttpError {
         code: key.code(),
         message: bounded_message(message),
+        request_limit: None,
         transport_cause: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
@@ -3909,15 +3917,31 @@ mod tests {
             Duration::from_secs(5),
         )
         .expect("valid secret authorization");
-        client
-            .send(Request {
-                method: "GET".to_owned(),
-                uri: format!("http://{authority}/api/v1/thing"),
-                headers: Vec::new(),
-                body: Vec::new(),
+        let request = || Request {
+            method: "GET".to_owned(),
+            uri: format!("http://{authority}/api/v1/thing"),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        client.send(request()).await.expect("exact path succeeds");
+        assert_eq!(
+            client.send(request()).await.unwrap_err().code,
+            ErrorCode::HostCallLimit
+        );
+        assert_eq!(
+            client.policy_violation(),
+            Some(PolicyViolation::HostCallLimit { max_requests: None })
+        );
+        assert_eq!(
+            client.send(request()).await.unwrap_err().code,
+            ErrorCode::HostCallLimit
+        );
+        assert_eq!(
+            client.policy_violation(),
+            Some(PolicyViolation::HostCallLimit {
+                max_requests: Some(2)
             })
-            .await
-            .expect("exact path succeeds");
+        );
         let request = String::from_utf8(server.request()).expect("request is UTF-8");
         assert!(
             request.contains("authorization: Basic dXNlckE6Zml4dHVyZS1wYXNzd29yZA=="),
