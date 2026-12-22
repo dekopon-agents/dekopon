@@ -137,7 +137,7 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
 
     assert_eq!(
         tool_message(&models, senders.len() * 2 + 1),
-        "dekopon-shell: fs: fs.write isn't granted in this chat. Granted here: fs.read. `fs --help` shows how to use them.\n[exit code: 127]"
+        "dekopon-shell: fs: fs.write isn't granted in this chat. Granted here: fs.read. `fs --help` shows command syntax.\n[exit code: 127]"
     );
 }
 
@@ -179,7 +179,7 @@ async fn a_refused_command_lists_only_the_speakers_grants_and_the_next_command_r
         assert_eq!(
             tool_message(&models, 1),
             format!(
-                "dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: {granted}. `probe --help` shows how to use them.\n[exit code: 127]"
+                "dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: {granted}. `probe --help` shows command syntax.\n[exit code: 127]"
             )
         );
         assert_eq!(

@@ -3074,7 +3074,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
                 upper_proposal("first"),
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
                 listing(principal, "cli-probe.reverse"),
-                refused_command("dekopon-shell: probe: cli-probe.upper isn't granted in this chat. Granted here: cli-probe.reverse. `probe --help` shows how to use them.\n"),
+                refused_command("dekopon-shell: probe: cli-probe.upper isn't granted in this chat. Granted here: cli-probe.reverse. `probe --help` shows command syntax.\n"),
             ],
         )
         .await;

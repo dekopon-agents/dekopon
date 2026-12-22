@@ -3097,7 +3097,7 @@ pub(crate) mod retention_tests {
                 return render_command(
                     streams,
                     "",
-                    "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows how to use them.\n".to_owned(),
+                    "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows command syntax.\n".to_owned(),
                     127,
                 );
             }
@@ -3425,7 +3425,7 @@ pub(crate) mod retention_tests {
                 CatProvider::Denied,
                 TextReader::Absent,
                 "not readable here; a command can take it as chat-asset:1",
-                "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows how to use them.",
+                "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows command syntax.",
             ),
             (
                 CatProvider::RefusesSvg,

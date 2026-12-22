@@ -1006,7 +1006,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
         fixture.directory.path(),
         vec![
             listing("alice", true),
-            refused_command("dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them.\n"),
+            refused_command("dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax.\n"),
             ResponseEnvelope::chat_capabilities(
                 vec![
                     capability("cli-probe.upper"),

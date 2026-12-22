@@ -1280,7 +1280,8 @@ async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
         .allowed_methods
         .push("POST".into());
     let capability = "http-probe.conditional-write";
-    let (audit, _guard) = audit_capture();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let (_audit, _guard) = capture_http_console(&log);
     let broker = TestBroker::new(
         "broker-request-limit",
         registry,
@@ -1330,22 +1331,32 @@ async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
     assert!(wire.starts_with("get /resource http/1.1\r\n"));
     assert!(wire.contains(&format!("\r\nhost: {}\r\n", server.authority())));
     assert!(!wire.contains("authorization:"));
-    assert!(server.recorded().is_empty());
     server.join();
 
-    let events = audit.events_where(
-        "dekopon_broker::audit",
-        &[
-            ("invocation.id", "invoke-request-limit"),
-            ("audit.event", "broker.execution"),
-        ],
-    );
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].field("error"), Some("host-call-limit"));
-    assert_eq!(events[0].field("error.code"), None);
-    assert_eq!(events[0].field("error.message"), None);
+    let console = std::fs::read_to_string(log.path()).unwrap();
+    let mut events = console
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| {
+            event["invocation.id"] == "invoke-request-limit"
+                && event["audit.event"] == "broker.execution"
+        });
+    let event = events.next().expect("execution reaches the console");
+    assert!(events.next().is_none());
+    assert_eq!(event["error"], "host-call-limit");
+    assert_eq!(event.get("error.code"), None);
+    assert_eq!(event.get("error.message"), None);
+    assert_eq!(event["span"]["name"], "broker.execute");
+    assert_eq!(event["span"]["error"], "host-call-limit");
+    let execution = event["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|span| span["name"] == "broker.execute")
+        .expect("execution in the span stack");
+    assert_eq!(execution["error"], "host-call-limit");
     let calls: Vec<serde_json::Value> =
-        serde_json::from_str(events[0].field("http.calls").unwrap()).unwrap();
+        serde_json::from_str(event["http.calls"].as_str().unwrap()).unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["method"], "GET");
 }

@@ -170,7 +170,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
                 Some("non-owner".parse().unwrap()),
             ),
             refused_command(
-                "dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them.\n",
+                "dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax.\n",
             ),
             upper_proposal("hello"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),

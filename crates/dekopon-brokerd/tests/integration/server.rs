@@ -2630,7 +2630,7 @@ async fn an_ungranted_proposal_answers_not_granted() {
     .await;
     assert_eq!(outcome, RunOutcome::Rendered {
         stdout: String::new(),
-        stderr: "dekopon-shell: probe: cli-probe.count isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them.\n".to_owned(),
+        stderr: "dekopon-shell: probe: cli-probe.count isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax.\n".to_owned(),
         status: 127,
     });
     assert!(output.is_empty());
@@ -2947,7 +2947,7 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
         outcomes[0],
         RunOutcome::Rendered {
             stdout: String::new(),
-            stderr: "dekopon-shell: fs: fs.list isn't granted in this chat. Granted here: fs.read. `fs --help` shows how to use them.\n".to_owned(),
+            stderr: "dekopon-shell: fs: fs.list isn't granted in this chat. Granted here: fs.read. `fs --help` shows command syntax.\n".to_owned(),
             status: 127,
         },
         "the alias is refused as `fs ls -l x`, which needs fs.list"

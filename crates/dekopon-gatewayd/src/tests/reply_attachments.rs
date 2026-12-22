@@ -671,7 +671,7 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
             vec![
                 listing,
                 refused_command(
-                    "dekopon-shell: chat: chat.slack.message.post isn't granted in this chat. Granted here: gateway-actions.progress. `chat --help` shows how to use them.\n",
+                    "dekopon-shell: chat: nothing in chat is granted in this chat. `cap --list` shows what is.\n",
                 ),
             ]
         };

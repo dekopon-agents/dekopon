@@ -2823,7 +2823,7 @@ impl Broker {
         }
         alternatives.sort_unstable();
         Some(format!(
-            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows how to use them.\n",
+            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.\n",
             alternatives.join(", ")
         ))
     }
@@ -4605,7 +4605,7 @@ impl Broker {
             .find(|metadata| metadata.manifest.id == set.provider)
             .map(|metadata| metadata.artifact_sha256);
         let started = Instant::now();
-        let execution = self
+        let invocation = self
             .registry
             .invoke_with_storage(
                 authorized,
@@ -4619,7 +4619,8 @@ impl Broker {
             )
             .await;
         let duration_ms = duration_millis(started.elapsed());
-        let (result, audit_event) = match execution {
+        let execution = tracing::Span::current();
+        let (result, audit_event) = match invocation {
             Ok(output) => {
                 *outputs = output.assets;
                 let mut evidence = vec![policy_evidence];
@@ -4678,8 +4679,9 @@ impl Broker {
                     source.trace_io_failure();
                 }
                 let error = public_host_error(&failure.error);
+                execution.record("error", error);
                 if host_error_is_fault(&failure.error) {
-                    mark_fault(&tracing::Span::current(), error);
+                    mark_fault(&execution, error);
                 }
                 let detail = provider_failure_detail(&failure.error);
                 let mut evidence = vec![policy_evidence];
@@ -4734,7 +4736,6 @@ impl Broker {
             }
         };
 
-        let execution = tracing::Span::current();
         match result.outcome {
             InvocationOutcome::Succeeded => {
                 execution.record("outcome", "succeeded");
@@ -4742,9 +4743,6 @@ impl Broker {
             InvocationOutcome::Denied | InvocationOutcome::Failed => {
                 execution.record("outcome", "failed");
             }
-        }
-        if let Some(error) = result.error.as_deref() {
-            execution.record("error", error);
         }
         if let Some(detail) = result.detail.as_ref() {
             execution.record("error.code", detail.code.as_str());

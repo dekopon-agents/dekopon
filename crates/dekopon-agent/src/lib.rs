@@ -4731,7 +4731,7 @@ mod tests {
             let directory = private_broker_directory();
             let refusal = ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
                 stdout: String::new(),
-                stderr: "dekopon-shell: probe: http-probe.purge isn't granted in this chat. Granted here: http-probe.fetch. `probe --help` shows how to use them.\n".to_owned(),
+                stderr: "dekopon-shell: probe: http-probe.purge isn't granted in this chat. Granted here: http-probe.fetch. `probe --help` shows command syntax.\n".to_owned(),
                 status: 127,
             });
             let (leg, sink) = reporting_probe_leg(directory.path(), vec![refusal]).await;

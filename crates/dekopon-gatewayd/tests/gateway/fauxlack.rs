@@ -174,7 +174,7 @@ async fn sequential_turns_in_a_mapped_thread_each_run_as_their_asker_intersected
     assert_eq!(fixture.tool_result("b1").trim(), "WAIT\n[exit code: 0]");
     assert!(
         fixture.tool_result("a2").contains(
-            "cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows how to use them."
+            "cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax."
         )
     );
     assert_eq!(fixture.tool_result("a3").trim(), "ba\n[exit code: 0]");

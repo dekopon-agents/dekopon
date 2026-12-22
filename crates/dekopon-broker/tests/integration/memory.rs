@@ -1646,7 +1646,7 @@ async fn without_its_own_grant_forget_is_refused_and_retrieval_still_works() {
             )
             .as_deref(),
         Some(
-            "dekopon-shell: memory: memory.chat.forget isn't granted in this chat. Granted here: memory.chat.recent, memory.chat.search. `memory --help` shows how to use them.\n"
+            "dekopon-shell: memory: memory.chat.forget isn't granted in this chat. Granted here: memory.chat.recent, memory.chat.search. `memory --help` shows command syntax.\n"
         )
     );
     let (result, stdout) = invoke_memory(&broker, "forget-ungranted", request).await;
