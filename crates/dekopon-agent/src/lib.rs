@@ -372,8 +372,7 @@ pub enum BrokerLegError {
 
 #[cfg(unix)]
 pub struct BrokerLeg {
-    // Closing this socket tells the broker the turn or job no longer needs its workspaces.
-    session: dekopon_broker_protocol::SessionConnection,
+    workspace_lease: Option<OwnedFd>,
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
     capabilities: BTreeMap<String, CapabilityDescription>,
@@ -407,7 +406,7 @@ impl BrokerLeg {
         client: BrokerClient,
         attestation: Option<Attestation>,
     ) -> Result<Self, BrokerLegError> {
-        let (surface, session) = client
+        let (surface, workspace_lease) = client
             .open_session(attestation.clone(), current_trace_parent())
             .await?;
         let SessionSurface {
@@ -426,7 +425,7 @@ impl BrokerLeg {
             .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
-            session,
+            workspace_lease,
             client,
             runtime: tokio::runtime::Handle::current(),
             capabilities,
@@ -457,9 +456,9 @@ impl BrokerLeg {
 
     #[must_use]
     pub fn system_instructions(&self, authored: Option<String>) -> Option<String> {
-        const WORKSPACE_NOTE: &str = "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes. Push work or save it elsewhere if you need to keep it.";
+        const WORKSPACE_NOTE: &str = "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes.";
 
-        if self.session.has_workspace()
+        if self.workspace_lease.is_some()
             || (self.has_command_word("fs")
                 && (self.is_granted("fs.read") || self.is_granted("fs.write")))
         {
@@ -2958,10 +2957,7 @@ mod tests {
                 },
             );
             BrokerLeg {
-                session: dekopon_broker_protocol::DescriptorStream::new(
-                    tokio::net::UnixStream::pair().unwrap().0,
-                )
-                .into(),
+                workspace_lease: None,
                 client: BrokerClient::new(socket, server_uid(), FrameLimits::default())
                     .expect("stub broker client"),
                 runtime: tokio::runtime::Handle::current(),

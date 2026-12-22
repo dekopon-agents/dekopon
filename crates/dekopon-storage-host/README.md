@@ -1,7 +1,6 @@
 # dekopon-storage-host
 
-Stop the broker and run the storage copy as its UID. Keep source retention set to `keep` for
-rollback. See `dekopon-brokerd storage copy --help`.
+Stop brokerd. Copy storage as its UID. Keep source retention `keep` for rollback.
 
-Set `storage.fs.reclaimBudgetBytes` to a positive byte count up to `maxTotalBytes` to let writes
-discard the least recently used idle workspaces, including unpushed changes. Omit it to disable reclamation under pressure.
+Optional `storage.fs.reclaimBudgetBytes` (1–`maxTotalBytes`) lets writes discard idle workspaces,
+least recently used first, including unpushed changes.

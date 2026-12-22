@@ -413,6 +413,27 @@ fn typed_rows_and_response_indexes_are_exact() {
     ));
 }
 
+#[test]
+fn a_workspace_lease_requires_exactly_one_descriptor() {
+    let mut reply =
+        ResponseEnvelope::capabilities(vec![], vec![], std::collections::BTreeMap::new());
+    validate_response_descriptors(&reply.response, 0).unwrap();
+    let crate::BrokerResponse::Capabilities {
+        workspace_lease, ..
+    } = &mut reply.response
+    else {
+        panic!("expected capabilities");
+    };
+    *workspace_lease = true;
+    validate_response_descriptors(&reply.response, 1).unwrap();
+    for count in [0, 2] {
+        assert!(matches!(
+            validate_response_descriptors(&reply.response, count),
+            Err(ProtocolError::UnexpectedDescriptors)
+        ));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_frames_close_every_received_descriptor() {

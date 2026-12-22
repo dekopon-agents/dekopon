@@ -531,6 +531,7 @@ async fn handle(
     }
     let context = &peer.context;
     let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
+    let mut workspace_lease = None;
     let response = match request.request {
         BrokerRequest::Capabilities {
             attestation,
@@ -574,52 +575,57 @@ async fn handle(
                             claim,
                             &capabilities,
                         )?;
-                        let prepare = || {
-                            let path = dekopon_broker_protocol::workspace_sessions(
-                                &stream.local_socket_path()?,
-                            )
-                            .join(dekopon_broker_protocol::workspace_session_key(claim)?);
-                            let connection = stream.try_clone_socket()?;
-                            Ok::<_, io::Error>(move || {
-                                host.hold_workspaces(pools, connection, path)
-                            })
-                        };
-                        Some(prepare())
+                        Some(
+                            dekopon_broker_protocol::workspace_session_key(claim)
+                                .map(|key| move || host.hold_workspaces(pools, &key)),
+                        )
                     });
                     drop(_entered);
                     let held = match session {
-                        None => Ok(()),
+                        None => Ok(None),
                         Some(Err(error)) => Err(error),
                         Some(Ok(hold)) => dekopon_sync::offload(hold)
                             .await
                             .map_err(io::Error::other)
-                            .and_then(|result| result.map_err(io::Error::other)),
+                            .and_then(|result| result.map(Some).map_err(io::Error::other)),
                     };
-                    if let Err(error) = held {
-                        dekopon_core::warn_event!(
-                            event: "broker_workspace_session_failed",
-                            class: error.kind(),
-                            error: &error
-                        );
-                        ResponseEnvelope::error(
-                            ERROR_CAPACITY_EXHAUSTED,
-                            "workspace session unavailable, try again later",
-                        )
-                    } else {
-                        ResponseEnvelope::chat_capabilities(
-                            capabilities,
-                            command_words,
-                            command_word_help,
-                            chat_memory,
-                            principal,
-                        )
-                        .with_continuity_policy(policy)
-                        .with_github_login(login)
-                        .with_space(broker.space_grants(
-                            context,
-                            peer.attestor.as_ref(),
-                            attestation.as_ref(),
-                        ))
+                    match held {
+                        Err(error) => {
+                            dekopon_core::warn_event!(
+                                event: "broker_workspace_session_failed",
+                                class: error.kind(),
+                                error: &error
+                            );
+                            ResponseEnvelope::error(
+                                ERROR_CAPACITY_EXHAUSTED,
+                                "workspace session unavailable, try again later",
+                            )
+                        }
+                        Ok(lease) => {
+                            workspace_lease = lease;
+                            let mut reply = ResponseEnvelope::chat_capabilities(
+                                capabilities,
+                                command_words,
+                                command_word_help,
+                                chat_memory,
+                                principal,
+                            )
+                            .with_continuity_policy(policy)
+                            .with_github_login(login)
+                            .with_space(broker.space_grants(
+                                context,
+                                peer.attestor.as_ref(),
+                                attestation.as_ref(),
+                            ));
+                            if let dekopon_broker_protocol::BrokerResponse::Capabilities {
+                                workspace_lease: held,
+                                ..
+                            } = &mut reply.response
+                            {
+                                *held = workspace_lease.is_some();
+                            }
+                            reply
+                        }
                     }
                 }
                 Err(_)
@@ -1090,11 +1096,12 @@ async fn handle(
             }
         }
     };
-    use std::os::fd::AsFd as _;
+    use std::os::fd::AsFd;
     let descriptors = outputs
         .files
         .iter()
         .map(|file| file.file().as_fd())
+        .chain(workspace_lease.iter().map(AsFd::as_fd))
         .collect::<Vec<_>>();
     stream
         .write_frame(&response, &descriptors, limits)

@@ -2462,11 +2462,9 @@ fn a_failed_move_keeps_the_workspace_charged_and_leaves_no_record() {
 
 #[test]
 fn startup_sweep_restores_opened_pools_and_leaves_unopened_pools_idle() {
-    use std::{fs::File, os::unix::net::UnixStream};
-
     let fixture = Fixture::new();
-    let sessions = fixture._temporary.path().join("sessions");
-    let directory = sessions.join("a".repeat(64));
+    let key = "a".repeat(64);
+    let directory = fixture.root.join("workspace/sessions").join(&key);
     let host = fixture.open(FsConfig::default());
     let mut pools = std::collections::HashSet::new();
     for name in ["opened", "idle"] {
@@ -2474,11 +2472,7 @@ fn startup_sweep_restores_opened_pools_and_leaves_unopened_pools_idle() {
         put(&pool, "f", name.as_bytes()).unwrap();
         pools.insert(pool.identity().clone());
     }
-    let (client, connection) = UnixStream::pair().unwrap();
-    host.hold_workspaces(pools, connection, directory.clone())
-        .unwrap();
-    let lease = File::open(directory.join("live")).unwrap();
-    lease.try_lock_shared().unwrap();
+    let lease = host.hold_workspaces(pools, &key).unwrap();
     assert_eq!(read_all(&channel(&host, "opened"), "f").unwrap(), b"opened");
     drop(host);
     let mut policies = RetentionPolicies::new();
@@ -2488,14 +2482,12 @@ fn startup_sweep_restores_opened_pools_and_leaves_unopened_pools_idle() {
     );
     for expected in [1, 0] {
         let host = fixture.open(FsConfig::default());
-        host.restore_workspace_sessions(&sessions).unwrap();
         assert_eq!(host.sweep(&policies).unwrap().deleted, expected);
         assert_eq!(host.workspace_used_bytes(), 6);
         assert_eq!(read_all(&channel(&host, "opened"), "f").unwrap(), b"opened");
     }
-    drop((client, lease));
+    drop(lease);
     let host = fixture.open(FsConfig::default());
-    host.restore_workspace_sessions(&sessions).unwrap();
     assert_eq!(host.sweep(&policies).unwrap().deleted, 1);
     assert_eq!(host.workspace_used_bytes(), 0);
     assert!(!directory.exists());

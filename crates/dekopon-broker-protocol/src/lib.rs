@@ -1520,6 +1520,7 @@ impl ResponseEnvelope {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Capabilities {
+                workspace_lease: false,
                 capabilities,
                 command_words,
                 command_word_help,
@@ -1543,6 +1544,7 @@ impl ResponseEnvelope {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Capabilities {
+                workspace_lease: false,
                 capabilities,
                 command_words,
                 command_word_help,
@@ -1649,6 +1651,12 @@ pub enum BrokerResponse {
         outcome: RunOutcome,
     },
     Capabilities {
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            rename = "workspaceLease"
+        )]
+        workspace_lease: bool,
         capabilities: Vec<AvailableCapability>,
         #[serde(default)]
         command_words: Vec<String>,
@@ -2014,14 +2022,6 @@ pub enum ProtocolError {
 }
 
 #[cfg(unix)]
-#[must_use]
-pub fn workspace_sessions(socket: &Path) -> PathBuf {
-    let mut name = socket.as_os_str().to_owned();
-    name.push(".workspaces");
-    PathBuf::from(name)
-}
-
-#[cfg(unix)]
 pub fn workspace_session_key(claim: &Attestation) -> io::Result<String> {
     use ring::digest::{SHA256, digest};
     let bytes = serde_json::to_vec(&(&claim.subjects, &claim.agent, &claim.scope))?;
@@ -2032,44 +2032,6 @@ pub fn workspace_session_key(claim: &Attestation) -> io::Result<String> {
         write!(name, "{byte:02x}").map_err(io::Error::other)?;
     }
     Ok(name)
-}
-
-#[cfg(unix)]
-pub struct SessionConnection {
-    _stream: DescriptorStream,
-    workspace: Option<std::fs::File>,
-}
-
-#[cfg(unix)]
-impl From<DescriptorStream> for SessionConnection {
-    fn from(stream: DescriptorStream) -> Self {
-        Self {
-            _stream: stream,
-            workspace: None,
-        }
-    }
-}
-
-#[cfg(unix)]
-impl SessionConnection {
-    #[must_use]
-    pub fn has_workspace(&self) -> bool {
-        self.workspace.is_some()
-    }
-
-    async fn hold(path: &Path) -> io::Result<Option<std::fs::File>> {
-        let file = match tokio::fs::File::open(path.join("live")).await {
-            Ok(file) => file.into_std().await,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "owner: SessionConnection; bound: one nonblocking shared lock until the turn or job drops its leg"
-        )]
-        file.try_lock_shared()?;
-        Ok(Some(file))
-    }
 }
 
 #[cfg(unix)]
@@ -2205,18 +2167,13 @@ impl BrokerClient {
         &self,
         attestation: Option<Attestation>,
         trace_parent: Option<TraceParent>,
-    ) -> Result<(SessionSurface, SessionConnection), ClientError> {
-        let directory = attestation
-            .as_ref()
-            .filter(|claim| claim.scope.is_some())
-            .map(workspace_session_key)
-            .transpose()
-            .map_err(|source| ClientError::SocketMetadata { source })?;
-        let (response, stream) = self
-            .exchange_open(RequestEnvelope::capabilities(attestation, trace_parent))
+    ) -> Result<(SessionSurface, Option<OwnedFd>), ClientError> {
+        let (response, mut descriptors) = self
+            .exchange_with_descriptors(RequestEnvelope::capabilities(attestation, trace_parent))
             .await?;
         let surface = match response {
             BrokerResponse::Capabilities {
+                workspace_lease: _,
                 capabilities,
                 command_words,
                 command_word_help,
@@ -2255,15 +2212,7 @@ impl BrokerClient {
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }?;
-        let workspace = match directory {
-            Some(key) => SessionConnection::hold(&workspace_sessions(&self.socket).join(key))
-                .await
-                .map_err(|source| ClientError::SocketMetadata { source })?,
-            None => None,
-        };
-        let mut session = SessionConnection::from(stream);
-        session.workspace = workspace;
-        Ok((surface, session))
+        Ok((surface, descriptors.pop()))
     }
 
     pub async fn capabilities(&self) -> Result<Vec<AvailableCapability>, ClientError> {
@@ -2712,15 +2661,15 @@ impl BrokerClient {
     }
 
     async fn exchange(&self, request: RequestEnvelope) -> Result<BrokerResponse, ClientError> {
-        self.exchange_open(request)
+        self.exchange_with_descriptors(request)
             .await
             .map(|(response, _)| response)
     }
 
-    async fn exchange_open(
+    async fn exchange_with_descriptors(
         &self,
         request: RequestEnvelope,
-    ) -> Result<(BrokerResponse, DescriptorStream), ClientError> {
+    ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
         let mut stream = self.open(request, &[], None).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
@@ -2728,7 +2677,7 @@ impl BrokerClient {
             .map_err(response_failure)?;
         validate_response_descriptors(&response.response, descriptors.len())
             .map_err(response_failure)?;
-        Ok((response.response, stream))
+        Ok((response.response, descriptors))
     }
 
     async fn open(
@@ -2882,16 +2831,15 @@ async fn refusal_after_write_failure(
 }
 
 #[cfg(unix)]
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
 fn validate_response_descriptors(
     response: &BrokerResponse,
     count: usize,
 ) -> Result<(), ProtocolError> {
-    match response {
-        BrokerResponse::Upcall { stdin, .. } => stdin.check(count)?,
+    let expected = match response {
+        BrokerResponse::Capabilities {
+            workspace_lease, ..
+        } => usize::from(*workspace_lease),
+        BrokerResponse::Upcall { stdin, .. } => return stdin.check(count),
         BrokerResponse::Invocation { attached, .. }
         | BrokerResponse::Ran {
             outcome: RunOutcome::Invoked { attached, .. },
@@ -2904,9 +2852,24 @@ fn validate_response_descriptors(
             {
                 return Err(ProtocolError::DescriptorIndex);
             }
+            return Ok(());
         }
-        _ if count != 0 => return Err(ProtocolError::UnexpectedDescriptors),
-        _ => {}
+        BrokerResponse::Ran {
+            outcome:
+                RunOutcome::Rendered { .. }
+                | RunOutcome::Refused { .. }
+                | RunOutcome::NotGranted { .. }
+                | RunOutcome::NotFound
+                | RunOutcome::Held { .. },
+        }
+        | BrokerResponse::Spools { .. }
+        | BrokerResponse::CommandRun { .. }
+        | BrokerResponse::LeftWork { .. }
+        | BrokerResponse::Error { .. }
+        | BrokerResponse::Generation { .. } => 0,
+    };
+    if count != expected {
+        return Err(ProtocolError::UnexpectedDescriptors);
     }
     Ok(())
 }

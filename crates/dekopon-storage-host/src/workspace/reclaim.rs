@@ -38,6 +38,14 @@ struct Candidate {
     bytes: u64,
 }
 
+fn recoverable(meta: &fs::Metadata) -> u64 {
+    if meta.is_file() && meta.nlink() == 1 {
+        meta.len().min(meta.blocks().saturating_mul(512))
+    } else {
+        0
+    }
+}
+
 impl PoolState {
     fn last_used(&self) -> Option<SystemTime> {
         match fs::metadata(self.dir.join("last-used")).and_then(|m| m.modified()) {
@@ -94,32 +102,58 @@ impl Workspace {
             tracing::info!(event = "storage_fs_reclaim_busy", "storage.fs.reclaim.busy");
             return reserve();
         };
+        let Err(refusal) = reserve() else {
+            return Ok(());
+        };
+        if refusal.limit != QuotaLimit::TotalBytes || refusal.requested > refusal.cap {
+            return Err(refusal);
+        }
         let (_, mut idle) = self.candidates(Reason::Budget);
         idle.sort_unstable_by(|a, b| {
             a.used
                 .cmp(&b.used)
                 .then_with(|| a.pool.dir.cmp(&b.pool.dir))
         });
-        let mut available = idle
-            .iter()
-            .fold(0_u64, |sum, candidate| sum.saturating_add(candidate.bytes));
-        for candidate in idle {
-            let Err(refusal) = reserve() else {
-                return Ok(());
-            };
-            if refusal.limit != QuotaLimit::TotalBytes
-                || refusal.requested > refusal.cap
-                || refusal.used.saturating_sub(available) > refusal.cap - refusal.requested
-            {
-                return Err(refusal);
-            }
-            self.shared.ledger.check_disk(allocation, available)?;
-            available = available.saturating_sub(candidate.bytes);
-            if let Err(error) = self.retire(&candidate, Reason::Budget) {
-                crate::trace_io_failure(&error);
+        for victim in self.reclaim_prefix(&idle, refusal, allocation)? {
+            match self.retire(victim, Reason::Budget) {
+                Ok(Retirement::Removed) => {}
+                Ok(Retirement::InUse) => break,
+                Err(error) => {
+                    crate::trace_io_failure(&error);
+                    break;
+                }
             }
         }
         reserve()
+    }
+
+    fn reclaim_prefix<'a>(
+        &self,
+        idle: &'a [Candidate],
+        refusal: QuotaRefusal,
+        allocation: u64,
+    ) -> Result<&'a [Candidate], QuotaRefusal> {
+        let mut needed = refusal.used.saturating_sub(refusal.cap - refusal.requested);
+        let mut disk_bytes = 0_u64;
+        let mut disk = self.shared.ledger.check_disk(allocation, disk_bytes);
+        for (index, candidate) in idle.iter().enumerate() {
+            needed = needed.saturating_sub(candidate.bytes);
+            if let Err(short) = disk {
+                let (bytes, _) = recount(&candidate.pool.tree, recoverable).map_err(|error| {
+                    crate::trace_io_failure(&error);
+                    short
+                })?;
+                disk_bytes = disk_bytes.saturating_add(bytes);
+                disk = self.shared.ledger.check_disk(allocation, disk_bytes);
+            }
+            if needed == 0 && disk.is_ok() {
+                return Ok(&idle[..=index]);
+            }
+        }
+        if needed == 0 {
+            disk?;
+        }
+        Err(refusal)
     }
 
     pub(crate) fn sweep(&self, policies: &RetentionPolicies, now: SystemTime) -> WorkspaceSweep {
@@ -199,7 +233,7 @@ enum Cleanup<'a> {
 }
 
 fn bytes_left(path: &Path) -> Option<u64> {
-    match recount(&path.join("tree")) {
+    match recount(&path.join("tree"), fs::Metadata::len) {
         Ok((bytes, _)) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
         Err(error) => {

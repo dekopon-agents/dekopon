@@ -153,6 +153,11 @@ async fn a_surviving_leg_prevents_reclaim_before_and_after_its_next_call() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unread_capabilities_reply_pins_opened_files_across_restart_and_sweep() {
+    check_workspace_hold(Session::Pending).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_smoke_console_pins_the_resolved_workspace_until_disconnect() {
     check_workspace_hold(Session::Smoke).await;
     check_workspace_hold(Session::SmokeRestart).await;
@@ -163,6 +168,7 @@ enum Session {
     Turn,
     Job,
     Restart,
+    Pending,
     Smoke,
     SmokeRestart,
 }
@@ -220,7 +226,7 @@ async fn check_workspace_hold(session: Session) {
         );
         let scope = first.scope.as_mut().unwrap();
         match session {
-            Session::Turn | Session::Restart => scope.trigger = Trigger::Message,
+            Session::Turn | Session::Restart | Session::Pending => scope.trigger = Trigger::Message,
             Session::Job => scope.trigger = Trigger::Job,
             Session::Smoke | Session::SmokeRestart => {
                 scope.transport = "console-smoke".parse().unwrap();
@@ -233,13 +239,33 @@ async fn check_workspace_hold(session: Session) {
             direct("d456def"),
             None,
         );
-        let leg = BrokerLeg::connect(client.clone(), Some(first.clone()))
+        let (leg, pending) = if let Session::Pending = session {
+            let mut socket = tokio::net::UnixStream::connect(&broker.socket_path)
+                .await
+                .unwrap();
+            dekopon_broker_protocol::write_frame(
+                &mut socket,
+                &RequestEnvelope::capabilities(Some(first.clone()), None),
+                broker.frame,
+            )
             .await
             .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), socket.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            (None, Some(DescriptorStream::new(socket)))
+        } else {
+            let leg = BrokerLeg::connect(client.clone(), Some(first.clone()))
+                .await
+                .unwrap();
+            (Some(leg), None)
+        };
         save(&first, "first", 1).await.unwrap();
-        if let Session::Restart | Session::SmokeRestart = session {
+        if let Session::Restart | Session::SmokeRestart | Session::Pending = session {
             stop.send(()).unwrap();
             task.await.unwrap();
+            check_startup_sweep(&root);
             let (next, stopped) = tokio::sync::oneshot::channel();
             (_, task) = start(stopped).await;
             stop = next;
@@ -247,13 +273,48 @@ async fn check_workspace_hold(session: Session) {
         assert!(
             matches!(save(&second, "other", 2).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
         );
+        let lease = if let Some(mut stream) = pending {
+            let (reply, mut leases) = stream
+                .read_frame::<ResponseEnvelope>(broker.frame)
+                .await
+                .unwrap();
+            assert!(matches!(
+                reply.response,
+                dekopon_broker_protocol::BrokerResponse::Capabilities {
+                    workspace_lease: true,
+                    ..
+                }
+            ));
+            assert_eq!(leases.len(), 1);
+            leases.pop()
+        } else {
+            None
+        };
         save(&first, "next", 1).await.unwrap();
         assert!(
             matches!(save(&second, "other", 1).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
         );
-        drop(leg);
+        drop((leg, lease));
         save(&second, "other", 2).await.unwrap();
     }
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+fn check_startup_sweep(root: &Path) {
+    use dekopon_capability::StorageRetention;
+    use dekopon_storage_host::{PoolIsolation, RetentionPolicies, StorageHost, StorageLimits};
+
+    let host = StorageHost::open(root.join("storage"), StorageLimits::default()).unwrap();
+    let mut policies = RetentionPolicies::new();
+    policies.workspace.insert(
+        PoolIsolation::Shared,
+        StorageRetention::IdleTtl(Duration::ZERO),
+    );
+    let summary = host.sweep(&policies).unwrap();
+    assert_eq!(
+        (summary.examined, summary.skipped, summary.errors),
+        (1, 1, 0)
+    );
+    assert_eq!(host.workspace_used_bytes(), 1);
 }

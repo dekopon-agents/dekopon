@@ -247,20 +247,17 @@ impl BrokerLedger {
         self.max_total_bytes.saturating_sub(self.used())
     }
 
-    fn free_disk(&self) -> u64 {
+    fn free_disk(&self) -> rustix::io::Result<u64> {
         #[cfg(test)]
         {
             let fake = self.fake_free.load(Ordering::Acquire);
             if fake != u64::MAX {
-                return fake;
+                return Ok(fake);
             }
         }
         rustix::fs::statvfs(&self.volume)
             .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
-            .unwrap_or_else(|error| {
-                crate::trace_io_failure(&error.into());
-                0
-            })
+            .inspect_err(|error| crate::trace_io_failure(&(*error).into()))
     }
 
     pub(crate) fn check_first_spool(
@@ -320,16 +317,21 @@ impl BrokerLedger {
     }
 
     fn disk_floor(&self, bytes: u64, pending: u64, reclaimable: u64) -> Result<(), QuotaRefusal> {
+        if self.min_free_disk_bytes == 0 {
+            return Ok(());
+        }
         let free = self.free_disk();
-        if free
-            .saturating_add(reclaimable)
-            .saturating_sub(pending)
-            .saturating_sub(bytes)
-            < self.min_free_disk_bytes
+        if free.is_err()
+            || free
+                .unwrap_or_default()
+                .saturating_add(reclaimable)
+                .saturating_sub(pending)
+                .saturating_sub(bytes)
+                < self.min_free_disk_bytes
         {
             return Err(QuotaRefusal {
                 limit: QuotaLimit::FreeDisk,
-                used: free.saturating_sub(pending),
+                used: free.unwrap_or_default().saturating_sub(pending),
                 cap: self.min_free_disk_bytes,
                 requested: bytes,
             });
@@ -385,6 +387,7 @@ impl BrokerLedger {
             (
                 QuotaLimit::FreeDisk,
                 self.free_disk()
+                    .unwrap_or_default()
                     .saturating_sub(self.in_flight.load(Ordering::Acquire))
                     .saturating_sub(self.min_free_disk_bytes),
             ),

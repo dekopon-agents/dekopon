@@ -205,6 +205,7 @@ pub(crate) struct Workspace {
     pools: Mutex<HashMap<PoolIdentity, Arc<PoolState>>>,
     records: PathBuf,
     reclaiming: Mutex<()>,
+    sessions: PathBuf,
     activity: Mutex<Vec<Activity>>,
     carrying: Mutex<()>,
 }
@@ -269,7 +270,7 @@ impl Workspace {
             }
             let tree = dir.join("tree");
             private_dir(&tree).map_err(io_error(&tree))?;
-            let (bytes, files) = recount(&tree).map_err(io_error(&tree))?;
+            let (bytes, files) = recount(&tree, fs::Metadata::len).map_err(io_error(&tree))?;
             total = total.saturating_add(bytes);
             entries = entries.saturating_add(files);
             counted.push((identity, dir, bytes, files));
@@ -299,6 +300,8 @@ impl Workspace {
             storage.fs.stale_stage_files = stale,
             "storage.fs.boot"
         );
+        let sessions = root.join("sessions");
+        let activity = Activity::restore(&sessions, &pools).map_err(io_error(&sessions))?;
         Ok(Arc::new(Self {
             pools_root,
             trash,
@@ -307,7 +310,8 @@ impl Workspace {
             pools: Mutex::new(pools),
             records,
             reclaiming: Mutex::default(),
-            activity: Mutex::default(),
+            sessions,
+            activity: Mutex::new(activity),
             carrying: Mutex::new(()),
         }))
     }
@@ -560,7 +564,7 @@ fn discover(
     Ok(())
 }
 
-fn recount(dir: &Path) -> io::Result<(u64, u64)> {
+fn recount(dir: &Path, size: fn(&fs::Metadata) -> u64) -> io::Result<(u64, u64)> {
     let mut bytes = 0_u64;
     let mut entries = 0_u64;
     for entry in fs::read_dir(dir)? {
@@ -568,11 +572,11 @@ fn recount(dir: &Path) -> io::Result<(u64, u64)> {
         let meta = fs::symlink_metadata(entry.path())?;
         entries += 1;
         if meta.is_dir() {
-            let (sub_bytes, sub_entries) = recount(&entry.path())?;
+            let (sub_bytes, sub_entries) = recount(&entry.path(), size)?;
             bytes = bytes.saturating_add(sub_bytes);
             entries = entries.saturating_add(sub_entries);
         } else {
-            bytes = bytes.saturating_add(meta.len());
+            bytes = bytes.saturating_add(size(&meta));
         }
     }
     Ok((bytes, entries))
@@ -1955,7 +1959,7 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const FLOOR: u64 = 1024 * MIB;
 
-    type RemoveRetired = fn(&Path) -> io::Result<()>;
+    type RemoveRetired = Box<dyn FnOnce(&Path) -> io::Result<()>>;
 
     thread_local! {
         pub(super) static RETIRED: std::cell::RefCell<Option<fn(&Path)>> = const { std::cell::RefCell::new(None) };
@@ -2645,17 +2649,7 @@ mod tests {
         );
         let source = tempfile::tempfile().unwrap();
         source.set_len(1).unwrap();
-        let identity = PoolIdentity::new(
-            "ergo",
-            ConversationLevel::Channel,
-            PoolIsolation::Shared,
-            &AttestedConversation {
-                transport_kind: "local".into(),
-                transport: "local".into(),
-                channel: "new".into(),
-                thread: None,
-            },
-        );
+        let identity = channel_identity("new");
         for free in [FLOOR - 128 * MIB, FLOOR + BLOCK - 7] {
             ledger.fake_free.store(free, Ordering::Release);
             let mut staged = writer.stage("x", StageFrom::Empty).unwrap();
@@ -2697,6 +2691,157 @@ mod tests {
         ledger.fake_free.store(FLOOR + BLOCK, Ordering::Release);
         workspace.spool(&identity, "output", &source, 1).unwrap();
         assert_eq!(workspace.used_bytes(), 1);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Admission {
+        Stage,
+        Queue,
+        FirstSpool,
+    }
+
+    impl Admission {
+        fn write(self, workspace: &Arc<Workspace>) -> Result<(), WorkspaceError> {
+            match self {
+                Self::Stage => {
+                    let mut staged = pool(workspace).stage("x", StageFrom::Empty)?;
+                    staged.write_at(0, b"x")?;
+                    staged.publish()
+                }
+                Self::Queue => {
+                    let mut call = WorkspaceSession::begin(
+                        pool(workspace),
+                        "queue".parse().unwrap(),
+                        StorageAccess::ReadWrite,
+                        String::new(),
+                        StorageLimits::default(),
+                    );
+                    match call.queue(&[Op::Write {
+                        path: "x",
+                        bytes: b"x",
+                        expect: Expect::Any,
+                    }]) {
+                        Ok(()) => {
+                            call.finish(true).unwrap();
+                            Ok(())
+                        }
+                        Err(QueueError::Entry(error)) => Err(error),
+                        Err(error) => panic!("unexpected queue refusal: {error:?}"),
+                    }
+                }
+                Self::FirstSpool => {
+                    let source = tempfile::tempfile().unwrap();
+                    source.set_len(1).unwrap();
+                    workspace
+                        .spool(&channel_identity("new"), "output", &source, 1)
+                        .map(drop)
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Backing {
+        Allocated,
+        Sparse,
+        Linked,
+    }
+
+    fn check_disk_reclaim(admission: Admission, backing: Backing) {
+        use std::io::Read as _;
+        const LARGE: u64 = 64 * MIB;
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = reclaim_limits();
+        limits.fs.min_free_disk_bytes = FLOOR;
+        limits.fs.reclaim_budget_bytes = Some(match backing {
+            Backing::Allocated => LARGE + 2,
+            Backing::Sparse | Backing::Linked => LARGE,
+        });
+        let boot = || Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+        let large_path = {
+            let workspace = boot();
+            let large = channel_pool(&workspace, "large");
+            large.touch();
+            let path = host(&large, "data");
+            let mut file = File::create(&path).unwrap();
+            match backing {
+                Backing::Allocated | Backing::Linked => {
+                    io::copy(&mut io::repeat(1).take(LARGE), &mut file).unwrap();
+                    file.sync_all().unwrap();
+                    if let Backing::Linked = backing {
+                        fs::hard_link(&path, root.path().join("outside")).unwrap();
+                    } else {
+                        for (name, time) in [
+                            ("old", UNIX_EPOCH),
+                            ("recent", SystemTime::now() + Duration::from_secs(60)),
+                        ] {
+                            let other = channel_pool(&workspace, name);
+                            put(&other, "f", b"x");
+                            File::create(other.dir.join("last-used"))
+                                .unwrap()
+                                .set_modified(time)
+                                .unwrap();
+                        }
+                    }
+                }
+                Backing::Sparse => file.set_len(LARGE).unwrap(),
+            }
+            path
+        };
+        let workspace = boot();
+        let ledger = &workspace.shared.ledger;
+        ledger.fake_free.store(FLOOR - 32 * MIB, Ordering::Release);
+        if let Backing::Allocated = backing {
+            let shared = Arc::clone(&workspace.shared);
+            REMOVE_RETIRED.set(Some(Box::new(move |path| {
+                fs::remove_dir_all(path)?;
+                shared.ledger.fake_free.fetch_add(1, Ordering::Release);
+                REMOVE_RETIRED.set(Some(Box::new(move |path| {
+                    fs::remove_dir_all(path)?;
+                    shared.ledger.fake_free.fetch_add(LARGE, Ordering::Release);
+                    Ok(())
+                })));
+                Ok(())
+            })));
+        }
+        let result = admission.write(&workspace);
+        match backing {
+            Backing::Allocated => {
+                result.unwrap();
+                assert!(!large_path.exists());
+                assert!(channel_pool(&workspace, "old").stat("f").unwrap().is_none());
+                assert!(
+                    channel_pool(&workspace, "recent")
+                        .stat("f")
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(fs::read_dir(&workspace.records).unwrap().count(), 2);
+                assert_eq!(workspace.used_bytes(), 2);
+            }
+            Backing::Sparse | Backing::Linked => {
+                assert_eq!(refused(result.unwrap_err()).limit, QuotaLimit::FreeDisk);
+                assert_eq!(fs::metadata(&large_path).unwrap().len(), LARGE);
+                assert_eq!(workspace.used_bytes(), LARGE);
+                assert!(!workspace.records.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_stops_at_the_first_prefix_that_meets_both_limits() {
+        for admission in [Admission::Stage, Admission::Queue, Admission::FirstSpool] {
+            check_disk_reclaim(admission, Backing::Allocated);
+        }
+    }
+
+    #[test]
+    fn sparse_files_and_hard_links_cannot_fund_the_disk_floor() {
+        for admission in [Admission::Stage, Admission::Queue, Admission::FirstSpool] {
+            for backing in [Backing::Sparse, Backing::Linked] {
+                check_disk_reclaim(admission, backing);
+            }
+        }
     }
 
     fn reclaim(workspace: &Arc<Workspace>, trigger: Trigger) {
@@ -2774,7 +2919,7 @@ mod tests {
             assert_eq!(child.status.code(), Some(86), "{child:?}");
             let trash = root.path().join("trash");
             assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
-            REMOVE_RETIRED.set(Some(|path| fs::remove_dir(path)));
+            REMOVE_RETIRED.set(Some(Box::new(|path| fs::remove_dir(path))));
             assert!(matches!(
                 Workspace::boot(root.path(), &reclaim_limits(), writer_lock()),
                 Err(StorageHostError::RootIo { path, source })
@@ -2814,12 +2959,12 @@ mod tests {
             let _subscriber = tracing::subscriber::set_default(
                 tracing_subscriber::registry().with(capture.clone()),
             );
-            REMOVE_RETIRED.set(Some(|path| {
+            REMOVE_RETIRED.set(Some(Box::new(|path| {
                 let tree = path.join("tree");
                 let entry = fs::read_dir(tree)?.next().unwrap()?;
                 fs::remove_file(entry.path())?;
                 fs::remove_dir(path)
-            }));
+            })));
             reclaim(&workspace, trigger);
             let events =
                 capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
@@ -2857,7 +3002,11 @@ mod tests {
     }
 
     pub(super) fn channel_pool(workspace: &Arc<Workspace>, channel: &str) -> Arc<Pool> {
-        let identity = PoolIdentity::new(
+        workspace.pool(&channel_identity(channel)).unwrap()
+    }
+
+    fn channel_identity(channel: &str) -> PoolIdentity {
+        PoolIdentity::new(
             "ergo",
             ConversationLevel::Channel,
             PoolIsolation::Shared,
@@ -2867,8 +3016,7 @@ mod tests {
                 channel: channel.to_owned(),
                 thread: None,
             },
-        );
-        workspace.pool(&identity).unwrap()
+        )
     }
 
     pub(super) fn put(pool: &Arc<Pool>, raw: &str, bytes: &[u8]) {

@@ -1,29 +1,11 @@
-use std::{
-    fs::Permissions,
-    os::unix::{fs::PermissionsExt as _, net::UnixStream},
-};
-
 use super::*;
 use crate::namespace::is_token;
 
 #[derive(Debug)]
 pub(super) struct Activity {
     directory: PathBuf,
-    connections: Vec<UnixStream>,
     derived_channel: Option<String>,
     pools: HashMap<String, Option<Arc<PoolState>>>,
-}
-
-fn connected(connection: &UnixStream) -> bool {
-    use rustix::net::{RecvFlags, recv};
-    match recv(connection, &mut [0_u8; 1], RecvFlags::DONTWAIT) {
-        Ok(_) => false,
-        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => true,
-        Err(error) => {
-            crate::trace_io_failure(&error.into());
-            false
-        }
-    }
 }
 
 impl PoolIdentity {
@@ -39,31 +21,24 @@ fn marker(name: &str) -> bool {
 impl Activity {
     fn create(directory: &Path) -> io::Result<()> {
         let root = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let ipc = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = fs::metadata(ipc)?;
-        let share = |path: &Path, mode| {
-            if parent.mode() & 0o010 != 0 {
-                std::os::unix::fs::chown(path, None, Some(parent.gid()))?;
-                fs::set_permissions(path, Permissions::from_mode(mode))?;
-            }
-            Ok::<_, io::Error>(())
-        };
-        match DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => share(root, 0o710)?,
-            Err(error)
-                if error.kind() == io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(root)?.is_dir() => {}
-            Err(error) => return Err(error),
-        }
+        private_dir(root)?;
         DirBuilder::new().mode(0o700).create(directory)?;
-        share(directory, 0o710)?;
-        let path = directory.join("live");
         OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(&path)?;
-        share(&path, 0o640)
+            .open(directory.join("live"))?;
+        Ok(())
+    }
+
+    fn lease(&self) -> io::Result<File> {
+        let file = File::open(self.directory.join("live"))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: broker leg; bound: one nonblocking shared lock passed with the capabilities reply"
+        )]
+        file.try_lock_shared()?;
+        Ok(file)
     }
 
     fn remove(&self) -> io::Result<()> {
@@ -77,24 +52,23 @@ impl Activity {
     }
 
     pub(super) fn live(&mut self) -> bool {
-        self.connections.retain(connected);
-        if !self.connections.is_empty() {
-            return true;
-        }
         let lock = dekopon_sync::FileLock::new("workspace.session", Duration::ZERO, None);
         let probe = File::open(self.directory.join("live"))
             .map_err(dekopon_sync::FileLockError::Io)
             .and_then(|file| lock.try_acquire(file, None));
-        match probe {
+        let _guard = match probe {
             Err(dekopon_sync::FileLockError::Refused(_)) => return true,
             Err(dekopon_sync::FileLockError::Io(error))
-                if error.kind() == io::ErrorKind::NotFound => {}
+                if error.kind() == io::ErrorKind::NotFound =>
+            {
+                None
+            }
             Err(dekopon_sync::FileLockError::Io(error)) => {
                 crate::trace_io_failure(&error);
                 return true;
             }
-            Ok(_guard) => {}
-        }
+            Ok(guard) => Some(guard),
+        };
         if let Err(error) = self.remove() {
             crate::trace_io_failure(&error);
         }
@@ -133,6 +107,53 @@ impl Activity {
         }
         Ok(())
     }
+
+    pub(super) fn restore(
+        root: &Path,
+        pools: &HashMap<PoolIdentity, Arc<PoolState>>,
+    ) -> io::Result<Vec<Self>> {
+        let mut activity = Vec::new();
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(activity),
+            Err(error) => return Err(error),
+        };
+        let by_token = pools
+            .iter()
+            .map(|(id, pool)| (id.token(), pool))
+            .collect::<HashMap<_, _>>();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !entry.file_type()?.is_dir() || !name.to_str().is_some_and(is_token) {
+                continue;
+            }
+            let directory = entry.path();
+            let mut turn = Activity {
+                directory,
+                derived_channel: None,
+                pools: HashMap::new(),
+            };
+            if !turn.live() {
+                continue;
+            }
+            for file in fs::read_dir(&turn.directory)? {
+                let name = file?
+                    .file_name()
+                    .into_string()
+                    .map_err(|name| io::Error::other(format!("invalid session marker {name:?}")))?;
+                if name != "live" && marker(&name) {
+                    let (token, pin) = match name.strip_suffix(".open") {
+                        Some(token) => (token, by_token.get(token).map(|pool| Arc::clone(pool))),
+                        None => (name.as_str(), None),
+                    };
+                    turn.pools.insert(token.to_owned(), pin);
+                }
+            }
+            activity.push(turn);
+        }
+        Ok(activity)
+    }
 }
 
 impl crate::StorageHost {
@@ -146,79 +167,24 @@ impl crate::StorageHost {
         }
     }
 
-    pub fn restore_workspace_sessions(&self, root: &Path) -> Result<(), StorageHostError> {
-        let restore = || -> io::Result<()> {
-            let entries = match fs::read_dir(root) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            let workspace = &self.inner.workspace;
-            let pools = workspace.pools.lock();
-            let by_token = pools
-                .iter()
-                .map(|(id, pool)| (id.token(), pool))
-                .collect::<HashMap<_, _>>();
-            let mut activity = workspace.activity.lock();
-            for entry in entries {
-                let entry = entry?;
-                let name = entry.file_name();
-                if !entry.file_type()?.is_dir() || !name.to_str().is_some_and(is_token) {
-                    continue;
-                }
-                let directory = entry.path();
-                let mut turn = Activity {
-                    directory,
-                    connections: Vec::new(),
-                    derived_channel: None,
-                    pools: HashMap::new(),
-                };
-                if !turn.live() {
-                    continue;
-                }
-                for file in fs::read_dir(&turn.directory)? {
-                    let name = file?.file_name().into_string().map_err(|name| {
-                        io::Error::other(format!("invalid session marker {name:?}"))
-                    })?;
-                    if name != "live" && marker(&name) {
-                        let (token, pin) = match name.strip_suffix(".open") {
-                            Some(token) => {
-                                (token, by_token.get(token).map(|pool| Arc::clone(pool)))
-                            }
-                            None => (name.as_str(), None),
-                        };
-                        turn.pools.insert(token.to_owned(), pin);
-                    }
-                }
-                activity.push(turn);
-            }
-            Ok(())
-        };
-        restore().map_err(|source| StorageHostError::RootIo {
-            path: root.to_owned(),
-            source,
-        })
-    }
-
     pub fn hold_workspaces(
         &self,
         pools: HashSet<PoolIdentity>,
-        connection: UnixStream,
-        directory: PathBuf,
-    ) -> Result<(), StorageHostError> {
-        let mut activity = self.inner.workspace.activity.lock();
-        activity.retain_mut(Activity::live);
-        if activity
-            .iter()
-            .map(|turn| turn.connections.len().max(1))
-            .sum::<usize>() as u64
-            >= self.inner.limits.max_open_handles
-        {
-            return Err(StorageHostError::Busy);
+        key: &str,
+    ) -> Result<File, StorageHostError> {
+        if !is_token(key) {
+            return Err(StorageHostError::InvalidArgument);
         }
+        let workspace = &self.inner.workspace;
+        let directory = workspace.sessions.join(key);
+        let mut activity = workspace.activity.lock();
+        activity.retain_mut(Activity::live);
         let index = match activity.iter().position(|turn| turn.directory == directory) {
             Some(index) => index,
             None => {
+                if activity.len() as u64 >= self.inner.limits.max_open_handles {
+                    return Err(StorageHostError::Busy);
+                }
                 Activity::create(&directory).map_err(|source| StorageHostError::RootIo {
                     path: directory.clone(),
                     source,
@@ -226,7 +192,6 @@ impl crate::StorageHost {
                 let index = activity.len();
                 activity.push(Activity {
                     directory,
-                    connections: Vec::new(),
                     derived_channel: None,
                     pools: HashMap::new(),
                 });
@@ -237,7 +202,9 @@ impl crate::StorageHost {
         for id in pools {
             turn.watch(&id.token())?;
         }
-        turn.connections.push(connection);
-        Ok(())
+        turn.lease().map_err(|source| StorageHostError::RootIo {
+            path: turn.directory.join("live"),
+            source,
+        })
     }
 }

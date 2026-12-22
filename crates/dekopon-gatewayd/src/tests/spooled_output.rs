@@ -1346,9 +1346,12 @@ async fn only_a_session_with_workspace_tools_sees_the_workspace_lifetime_in_syst
         )
         .await;
         let prompt = models.prompt(0);
-        let count = prompt.iter().filter(|(role, text)| role == "system" && text.contains(
-            "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes. Push work or save it elsewhere if you need to keep it."
-        )).count();
+        let count = prompt
+            .iter()
+            .filter(|(role, _)| role == "system")
+            .flat_map(|(_, text)| text.lines())
+            .filter(|line| *line == "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes.")
+            .count();
         assert_eq!(count, usize::from(expected), "{prompt:?}");
     }
 }
