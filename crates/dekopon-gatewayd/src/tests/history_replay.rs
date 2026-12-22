@@ -246,7 +246,8 @@ async fn a_narrowed_grant_drops_the_history_it_was_built_under() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resident_history_keeps_the_arrival_marker_without_listing_the_file_again() {
+async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_carries_the_inventory()
+ {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -285,7 +286,14 @@ async fn resident_history_keeps_the_arrival_marker_without_listing_the_file_agai
         second[2],
         ("assistant".to_owned(), "A screenshot.".to_owned())
     );
-    assert_eq!(second[4].1, "[gateway: unmapped participant]\nand now?");
+    assert!(second[4].1.starts_with(
+        "[gateway: unmapped participant]\nand now?\n\n[gateway: files in this conversation"
+    ));
+    assert!(second[4].1.contains("shot.png"), "{second:?}");
+    assert!(
+        !second[4].1.contains("attached to this message"),
+        "{second:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

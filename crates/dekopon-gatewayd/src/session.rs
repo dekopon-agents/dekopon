@@ -3201,6 +3201,7 @@ async fn session_turn(
     }
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
+    let mut recalled_notice = None;
     let (seeded, cache_key, conversation_lease, asset_access) = match window {
         Some(window) => {
             let recalled = recall
@@ -3220,6 +3221,7 @@ async fn session_turn(
                         tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                         return MessageOutcome::Declined.into();
                     }
+                    recalled_notice = recalled.next_notice;
                     recalled_journal = recalled.snapshot;
                     (recalled.assets, recalled.next_asset_id)
                 }
@@ -3360,10 +3362,11 @@ async fn session_turn(
     let access = asset_access.clone();
     let arriving = message.assets.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
-    let listing = if shared_room {
-        asset::Listing::Conversation
-    } else {
+    let journaled = window.is_some() && runner.journal.is_some();
+    let listing = if journaled && !shared_room {
         asset::Listing::Arrivals
+    } else {
+        asset::Listing::Conversation
     };
     let registered = match offload(move || {
         trace.in_scope(|| store.register_assets(&access, arriving, Instant::now(), listing))
@@ -3399,10 +3402,7 @@ async fn session_turn(
         .pending_notices
         .lock()
         .remove(&key)
-        .or_else(|| {
-            let snapshot = recalled_journal.as_ref().filter(|_| !shared_room)?;
-            snapshot.records.last()?.header.next_notice.clone()
-        })
+        .or(recalled_notice)
         .and_then(|notice| companion(Opening::Previous(notice)));
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
     let job = if let MessageId::Job {
@@ -3462,8 +3462,7 @@ async fn session_turn(
         text.push_str(&note);
     }
     let as_sent = (!shared_room || registered.inventory.is_empty())
-        && window.is_some()
-        && runner.journal.is_some()
+        && journaled
         && room_message
             .as_ref()
             .is_none_or(|(_, authored)| message.text == *authored);

@@ -104,6 +104,13 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
             assert!(
                 tool_message(&models, edit * 4 + 2).contains(&format!("chat-asset:{}", edit + 2))
             );
+            assert!(
+                models
+                    .prompt(edit * 4)
+                    .iter()
+                    .any(|(_, text)| text.contains(&format!("chat-asset:{}", edit + 1))),
+                "generated IDs must be visible in later-turn inventory"
+            );
             if edit > 0 {
                 assert!(
                     models
@@ -211,6 +218,7 @@ struct DerivedTurns {
     second_listing: Vec<&'static str>,
     second_output: Option<&'static [u8]>,
     retention: Option<usize>,
+    prompt_check: Option<&'static str>,
     declared: bool,
 }
 
@@ -336,7 +344,14 @@ async fn derived_two_turns(
         }
     }
     peer.finish().await;
-    assert!(!models.prompt(2).last().unwrap().1.contains("chat-asset:"));
+    if let Some(prompt) = turns.prompt_check {
+        assert!(
+            models
+                .prompt(2)
+                .iter()
+                .any(|(_, text)| text.contains(prompt))
+        );
+    }
     (requests, Arc::clone(&runner.assets))
 }
 
@@ -347,6 +362,7 @@ async fn a_later_call_on_the_same_source_offers_the_derived_asset_to_the_broker(
         second_listing: vec!["convert.image", "extra.read"],
         second_output: None,
         retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
         declared: true,
     })
     .await;
@@ -371,6 +387,7 @@ async fn an_offered_derived_asset_does_not_hold_the_room_a_new_output_needs() {
         second_listing: vec!["convert.image", "extra.read"],
         second_output: Some(rebuilt),
         retention: Some(JPEG.len() + PNG.len() + 1),
+        prompt_check: None,
         declared: true,
     })
     .await;
@@ -385,6 +402,7 @@ async fn a_session_listing_no_derived_capability_offers_and_locks_nothing() {
         second_listing: vec!["convert.image", "extra.read"],
         second_output: None,
         retention: None,
+        prompt_check: None,
         declared: false,
     })
     .await;
@@ -403,6 +421,7 @@ async fn a_one_shot_grant_change_offers_no_earlier_derived_asset() {
         second_listing: vec!["convert.image"],
         second_output: None,
         retention: None,
+        prompt_check: None,
         declared: true,
     })
     .await;
@@ -415,12 +434,13 @@ async fn a_one_shot_grant_change_offers_no_earlier_derived_asset() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_one_shot_conversation_reuses_the_derived_file_without_relisting_it() {
+async fn a_one_shot_conversation_under_one_grant_keeps_its_inventory_and_reuses() {
     let (requests, _) = derived_two_turns(DerivedTurns {
         route: route(image_model()),
         second_listing: vec!["convert.image", "extra.read"],
         second_output: None,
         retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
         declared: true,
     })
     .await;

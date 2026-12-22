@@ -140,6 +140,7 @@ pub(crate) struct FollowMarker {
 }
 
 pub(crate) struct Recalled {
+    pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
     pub snapshot: Option<Snapshot>,
     pub assets: Vec<AssetRef>,
     pub next_asset_id: u64,
@@ -675,6 +676,7 @@ impl Journal {
             Ok(file) => walk::window(file, limit).map_err(failed)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Recalled {
+                    next_notice: None,
                     snapshot: None,
                     assets: Vec::new(),
                     next_asset_id: 1,
@@ -683,9 +685,8 @@ impl Journal {
             }
             Err(error) => return Err(failed(error.into())),
         };
-        let current = |header: &records::Header| {
-            audience.admits(header, horizon_ms.max(age_horizon_ms), seal_ms)
-        };
+        let cutoff = horizon_ms.max(age_horizon_ms);
+        let current = |header: &records::Header| audience.admits(header, cutoff, seal_ms);
         let heard = snapshot
             .records
             .iter()
@@ -696,6 +697,20 @@ impl Journal {
                 .iter()
                 .all(|head| current(&head.header));
         snapshot.records.drain(..heard);
+        let next_notice = snapshot.records.last().and_then(|head| {
+            use dekopon_agent::arrival::PreviousTurn;
+            let header = &head.header;
+            let notice = header.next_notice.as_ref()?;
+            let seal = match notice {
+                PreviousTurn::TimedOut => None,
+                PreviousTurn::Stopped { .. }
+                | PreviousTurn::Refused { .. }
+                | PreviousTurn::Unconfirmed { .. } => seal_ms,
+            };
+            audience
+                .admits(header, cutoff, seal)
+                .then(|| notice.clone())
+        });
         // A merged room keeps message order, not completion order, so an expired record can sit
         // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
@@ -734,6 +749,7 @@ impl Journal {
             audience.filter_reasoning(&mut head.header);
         }
         Ok(Recalled {
+            next_notice,
             snapshot: Some(snapshot),
             assets,
             next_asset_id,

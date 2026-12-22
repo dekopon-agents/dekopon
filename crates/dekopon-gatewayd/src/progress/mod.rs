@@ -195,7 +195,7 @@ impl StopCause {
             Self::Cancelled(CancelSource::Operator) => "the gateway stopped it".to_owned(),
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
-            }) => "it reached its time limit".to_owned(),
+            }) => return dekopon_agent::arrival::PreviousTurn::TimedOut,
             Self::Model(kind, _) => format!("the model call failed ({})", kind.as_str()),
             Self::EmptyAnswer => "the model returned an empty answer".to_owned(),
             Self::MaxSteps => "it reached its step limit".to_owned(),

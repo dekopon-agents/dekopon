@@ -218,6 +218,64 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
 }
 
 #[test]
+fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience() {
+    use dekopon_agent::arrival::PreviousTurn;
+    let now = SystemTime::now();
+    for (notice, timeout) in [
+        (
+            PreviousTurn::Stopped {
+                reason: "cancelled".into(),
+            },
+            false,
+        ),
+        (
+            PreviousTurn::Refused {
+                rest: false,
+                said: "refused".into(),
+            },
+            false,
+        ),
+        (PreviousTurn::TimedOut, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        let entry = Entry {
+            at: now,
+            grant: &grant(),
+            captured: &captured("sealed", None),
+            room_message: None,
+            plan: None,
+            attachments: Default::default(),
+            arrivals: &[],
+            inventory: &[],
+            next_asset_id: 1,
+        };
+        journal
+            .append_turn(STEM, Vec::new(), Some(notice), &entry)
+            .unwrap()
+            .unwrap();
+        drop(journal);
+        let journal = open(dir.path());
+        let recall = |at, grant| {
+            journal
+                .recall(STEM, &Audience::Grant(grant), window(), at)
+                .unwrap()
+        };
+        assert!(recall(now, grant()).next_notice.is_some());
+        journal.seal(STEM, now).unwrap();
+        let sealed = recall(now, grant());
+        assert_eq!(sealed.next_notice.is_some(), timeout);
+        assert!(sealed.snapshot.unwrap().records.is_empty());
+        assert!(recall(now, GrantDigest::of(&[])).next_notice.is_none());
+        assert!(
+            recall(now + RETENTION + Duration::from_secs(1), grant())
+                .next_notice
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn a_notice_commits_with_its_turn_across_a_torn_header_and_an_append_retry() {
     use dekopon_agent::arrival::PreviousTurn;
 

@@ -77,6 +77,7 @@ pub enum Fact {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub enum PreviousTurn {
+    TimedOut,
     Stopped { reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
@@ -91,10 +92,14 @@ impl PreviousTurn {
                 "Your previous answer"
             }
         };
-        match self {
-            Self::Stopped { reason } => format!(
+        let stopped = |reason: &str| {
+            format!(
                 "[gateway: the previous turn stopped before answering: {reason}. Capability calls already made were not undone.]"
-            ),
+            )
+        };
+        match self {
+            Self::TimedOut => stopped("it reached its time limit"),
+            Self::Stopped { reason } => stopped(&reason),
             Self::Refused { rest, said } => format!(
                 "[gateway: {} was not delivered ({said}). The person has not seen it.]",
                 answer(rest)

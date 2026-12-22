@@ -814,29 +814,15 @@ where
     if let Some(notice) = memory_notice {
         messages.push(ModelMessage::system(notice.text()));
     }
-    let history_start = messages.len();
     messages.extend_from_slice(prior);
-    let options = options
+    let mut options = options
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
-    messages.extend(trailing.as_deref().map(ModelMessage::system));
-    let key = model.model_key();
-    if memory_notice.is_none()
-        && [
-            dekopon_model::model::Backend::Bedrock,
-            dekopon_model::model::Backend::Codex,
-            dekopon_model::model::Backend::Anthropic,
-        ]
-        .into_iter()
-        .any(|backend| key.is_for(backend, key.upstream()))
-    {
-        for message in &mut messages[history_start..] {
-            if let ModelMessage::System { content } = message {
-                *message = ModelMessage::user(std::mem::take(content));
-            }
-        }
+    if memory_notice.is_none() {
+        options = options.with_instruction_prefix(stable_system);
     }
+    messages.extend(trailing.as_deref().map(ModelMessage::system));
     messages.extend(earlier.iter().cloned().map(ModelMessage::user));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
@@ -851,7 +837,7 @@ where
     let mut record = RecordBuilder::new(
         instruction,
         opening.next().unwrap_or(user),
-        key,
+        model.model_key(),
         capture_cap,
     );
     for text in opening {
