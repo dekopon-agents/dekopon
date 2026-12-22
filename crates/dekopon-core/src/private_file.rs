@@ -8,12 +8,6 @@ use std::{
 
 use tempfile::TempPath;
 
-#[derive(Debug)]
-#[must_use]
-pub struct PrivateFileLock {
-    file: File,
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("private file operation failed at {}", path.display())]
 pub struct PrivateFileError {
@@ -28,48 +22,20 @@ pub enum TemporarySweep {
     Failed { path: PathBuf, source: io::Error },
 }
 
-impl PrivateFileLock {
-    // The lock lives on a sibling because replacing the record by rename changes its inode.
-    pub fn acquire(path: &Path) -> Result<Self, PrivateFileError> {
-        let (file, path) = Self::open(path)?;
-        file.lock()
-            .map_err(|source| PrivateFileError { path, source })?;
-        Ok(Self { file })
-    }
-
-    pub fn try_acquire(path: &Path) -> Result<Option<Self>, PrivateFileError> {
-        let (file, path) = Self::open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(source)) => Err(PrivateFileError { path, source }),
-        }
-    }
-
-    fn open(path: &Path) -> Result<(File, PathBuf), PrivateFileError> {
-        let lock = lock_path(path).ok_or_else(|| PrivateFileError {
-            path: path.to_path_buf(),
-            source: io::Error::from(io::ErrorKind::InvalidInput),
-        })?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        set_private_file_mode(&mut options);
-        let file = options.open(&lock).map_err(|source| PrivateFileError {
-            path: lock.clone(),
-            source,
-        })?;
-        Ok((file, lock))
-    }
-}
-
-impl Drop for PrivateFileLock {
-    fn drop(&mut self) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "discard unlock's result because Drop cannot report it and closing the file releases the lock regardless"
-        )]
-        let _ = self.file.unlock();
-    }
+// The lock lives on a sibling because replacing the record by rename changes its inode.
+pub fn open_lock_file(path: &Path) -> Result<(File, PathBuf), PrivateFileError> {
+    let lock = lock_path(path).ok_or_else(|| PrivateFileError {
+        path: path.to_path_buf(),
+        source: io::Error::from(io::ErrorKind::InvalidInput),
+    })?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    set_private_file_mode(&mut options);
+    let file = options.open(&lock).map_err(|source| PrivateFileError {
+        path: lock.clone(),
+        source,
+    })?;
+    Ok((file, lock))
 }
 
 pub fn lock_path(path: &Path) -> Option<PathBuf> {
@@ -267,38 +233,28 @@ mod tests {
         fs,
         io::{self, Write as _},
         os::unix::fs::PermissionsExt as _,
-        sync::mpsc,
-        thread,
-        time::Duration,
     };
 
     use tempfile::TempDir;
 
     use super::{
-        PrivateFileLock, TemporarySweep, replace_private_file, replace_private_file_with,
+        TemporarySweep, open_lock_file, replace_private_file, replace_private_file_with,
         sweep_stale_temporaries,
     };
 
     #[test]
-    fn two_handles_to_one_lock_file_exclude_each_other() {
+    fn the_lock_file_is_a_private_sibling_untouched_by_replacement() {
+        use std::os::unix::fs::MetadataExt as _;
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("record");
-        let first = PrivateFileLock::acquire(&path).unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (acquired_tx, acquired_rx) = mpsc::channel();
-        let second = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let _guard = PrivateFileLock::acquire(&path).unwrap();
-            acquired_tx.send(()).unwrap();
-        });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(
-            acquired_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        drop(first);
-        acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        second.join().unwrap();
+        let (file, sibling) = open_lock_file(&path).unwrap();
+        assert_eq!(sibling, dir.path().join("record.lock"));
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        replace_private_file(&path, b"new").unwrap();
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            fs::metadata(sibling).unwrap().ino()
+        );
     }
 
     #[test]

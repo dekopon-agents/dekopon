@@ -136,7 +136,7 @@ pub(crate) enum Persistence {
 }
 
 pub(crate) struct DurableStore {
-    _owner: std::fs::File,
+    _owner: dekopon_sync::FileLockGuard,
     connection: Mutex<rusqlite::Connection>,
     migrated: bool,
     fatal: StoreFatal,

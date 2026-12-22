@@ -7,8 +7,9 @@ use tracing::{
 
 pub(crate) const TRACE_COMPILED_IN: bool = matches!(STATIC_MAX_LEVEL, LevelFilter::TRACE);
 
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    FileLock,
     Pool,
     Wait,
 }
@@ -17,6 +18,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Self::Pool => "pool",
+            Self::FileLock => "file_lock",
             Self::Wait => "wait",
         }
     }
@@ -61,6 +63,7 @@ impl Primitive {
 
 enum Outcome {
     Acquired,
+    Refused(Duration),
     Cancelled,
 }
 
@@ -72,6 +75,10 @@ pub(crate) struct Wait {
 }
 
 impl Wait {
+    pub fn refused(mut self, waited: Duration) {
+        self.outcome = Outcome::Refused(waited);
+    }
+
     pub fn acquired(mut self) {
         self.outcome = Outcome::Acquired;
     }
@@ -79,18 +86,17 @@ impl Wait {
 
 impl Drop for Wait {
     fn drop(&mut self) {
-        self.span
-            .record("sync.wait_ms", self.started.elapsed().as_millis() as u64);
-        self.span.record(
-            "sync.outcome",
-            match self.outcome {
-                Outcome::Acquired => "acquired",
-                Outcome::Cancelled => "cancelled",
-            },
-        );
+        let (outcome, waited) = match self.outcome {
+            Outcome::Acquired => ("acquired", self.started.elapsed()),
+            Outcome::Refused(waited) => ("refused", waited),
+            Outcome::Cancelled => ("cancelled", self.started.elapsed()),
+        };
+        self.span.record("sync.wait_ms", waited.as_millis() as u64);
+        self.span.record("sync.outcome", outcome);
     }
 }
 
+#[derive(Debug)]
 #[must_use]
 pub(crate) struct Hold {
     name: &'static str,

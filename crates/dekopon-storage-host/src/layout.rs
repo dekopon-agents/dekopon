@@ -1,12 +1,14 @@
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io::{Read as _, Seek as _, SeekFrom, Write as _},
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use dekopon_core::{AncestorOwners, AncestorPolicy, FileHygieneError, check_trusted_ancestors};
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +53,7 @@ pub(crate) struct Layout {
     pub(crate) root: Directory,
     namespaces: Directory,
     lost_and_found: bool,
-    _writer_lock: File,
+    _writer_lock: FileLockGuard,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,8 +185,8 @@ impl Layout {
         {
             return Err(corrupt_layout(root.diagnostic_child("writer.lock")));
         }
-        writer
-            .try_lock()
+        let writer = FileLock::new("storage.root_writer", Duration::ZERO, None)
+            .try_acquire(writer, None)
             .map_err(|source| writer_lock_failure(&root, source))?;
 
         let namespaces = if has_layout {
@@ -647,10 +649,10 @@ impl Directory {
     }
 }
 
-fn writer_lock_failure(root: &Directory, source: TryLockError) -> StorageHostError {
+fn writer_lock_failure(root: &Directory, source: FileLockError) -> StorageHostError {
     match source {
-        TryLockError::WouldBlock => StorageHostError::SecondWriter,
-        TryLockError::Error(source) => root.io_error(source),
+        FileLockError::Refused(_) => StorageHostError::SecondWriter,
+        FileLockError::Io(source) => root.io_error(source),
     }
 }
 
@@ -855,19 +857,15 @@ pub(crate) fn scan_root_usage(
 mod tests {
     use std::io::{Error, ErrorKind};
 
-    use super::{Directory, TryLockError, writer_lock_failure};
+    use super::{Directory, FileLockError, writer_lock_failure};
     use crate::StorageHostError;
 
     #[test]
-    fn only_a_would_block_writer_lock_failure_is_a_second_writer() {
+    fn a_writer_lock_io_error_keeps_its_cause() {
         let temporary = tempfile::tempdir().expect("temporary root");
         let root = Directory::open_path(temporary.path(), false).expect("root directory");
         assert!(matches!(
-            writer_lock_failure(&root, TryLockError::WouldBlock),
-            StorageHostError::SecondWriter
-        ));
-        assert!(matches!(
-            writer_lock_failure(&root, TryLockError::Error(Error::from(ErrorKind::Unsupported))),
+            writer_lock_failure(&root, FileLockError::Io(Error::from(ErrorKind::Unsupported))),
             StorageHostError::RootIo { source, .. } if source.kind() == ErrorKind::Unsupported
         ));
     }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::disallowed_methods))]
 
+mod file_lock;
 mod offload;
 mod record;
 mod wait;
@@ -9,3 +10,16 @@ mod wait;
 pub use offload::OffloadTrace;
 pub use offload::{Offload, OffloadError, Pool, offload};
 pub use wait::wait;
+
+pub use file_lock::{FileLock, FileLockError, FileLockGuard};
+pub use record::Kind;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{name} ({kind:?}) refused after {waited:?} at depth {depth}, capacity {capacity}")]
+pub struct Refused {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub capacity: usize,
+    pub depth: usize,
+    pub waited: std::time::Duration,
+}

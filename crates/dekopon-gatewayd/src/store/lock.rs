@@ -1,10 +1,6 @@
-use std::{
-    fs::{File, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-    time::Duration,
-};
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard};
 use rusqlite::{ErrorCode, TransactionBehavior};
 
 use super::{StoreError, SyncMode};
@@ -49,7 +45,7 @@ pub(super) fn own(
 
 // Two processes opening a fresh store at once can each see the other's SQLite lock and both
 // refuse; the sidecar lock decides ownership before SQLite is touched.
-pub(super) fn sidecar(path: &Path) -> Result<File, StoreError> {
+pub(super) fn sidecar(path: &Path) -> Result<FileLockGuard, StoreError> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
     let file = OpenOptions::new()
@@ -58,13 +54,12 @@ pub(super) fn sidecar(path: &Path) -> Result<File, StoreError> {
         .write(true)
         .mode(0o600)
         .open(path.with_file_name(name))?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(rustix::io::Errno::WOULDBLOCK) => Err(StoreError::Owned {
-            path: path.to_path_buf(),
-        }),
-        Err(errno) => Err(StoreError::Io {
-            kind: std::io::Error::from(errno).kind(),
-        }),
-    }
+    FileLock::new("gateway.store_owner", Duration::ZERO, None)
+        .try_acquire(file, None)
+        .map_err(|error| match error {
+            FileLockError::Refused(_) => StoreError::Owned {
+                path: path.to_path_buf(),
+            },
+            FileLockError::Io(source) => StoreError::from(source),
+        })
 }

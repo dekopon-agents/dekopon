@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, FileTimes, TryLockError},
+    fs::{File, FileTimes},
     io::Write as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -7,6 +7,7 @@ use std::{
 
 use dekopon_capability::StorageScope;
 use dekopon_core::{AgentId, PrincipalId, ProviderId};
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -291,7 +292,7 @@ pub(crate) struct Namespace {
     pub(crate) directory: Directory,
     pub(crate) data_directory: Directory,
     pub(crate) scope_commitment: String,
-    pub(crate) _base_lease: File,
+    pub(crate) _base_lease: FileLockGuard,
 }
 
 #[derive(Debug)]
@@ -317,7 +318,7 @@ pub(crate) struct NamespacePlan {
     set_aside: Option<String>,
     reset: Option<Reset>,
     existing_base: Option<Directory>,
-    existing_base_lease: Option<File>,
+    existing_base_lease: Option<FileLockGuard>,
     resource_identity: Vec<u8>,
     new_metadata: bool,
     before_usage: Usage,
@@ -362,7 +363,7 @@ impl NamespacePlan {
             }
             let base = namespaces_root.open_directory(&base_token)?;
             let lease = base.open_private("base.lock", false)?;
-            lock_exclusive(&lease, deadline)?;
+            let lease = base_lease(lease, deadline)?;
             if !namespaces_root.retains_child(&base_token, &base)? {
                 return Err(StorageHostError::Busy);
             }
@@ -503,7 +504,7 @@ impl NamespacePlan {
             (None, None) => {
                 let base = namespaces_root.ensure_directory(&self.base_token)?;
                 let lease = base.open_private("base.lock", true)?;
-                lock_exclusive(&lease, deadline)?;
+                let lease = base_lease(lease, deadline)?;
                 (base, lease)
             }
             _ => return Err(StorageHostError::corrupt("namespace-plan")),
@@ -986,25 +987,22 @@ pub(crate) fn deadline_after(timeout_ms: u64) -> Result<Instant, StorageHostErro
         .ok_or(StorageHostError::Arithmetic)
 }
 
-pub(crate) fn lock_exclusive(file: &File, deadline: Instant) -> Result<(), StorageHostError> {
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(error) => match lease_lock_failure(error, Instant::now() >= deadline) {
-                Some(failure) => return Err(failure),
-                None => std::thread::sleep(Duration::from_millis(5)),
-            },
-        }
-    }
+fn base_lease(file: File, deadline: Instant) -> Result<FileLockGuard, StorageHostError> {
+    FileLock::new(
+        "storage.base_lease",
+        deadline.saturating_duration_since(Instant::now()),
+        None,
+    )
+    .acquire_blocking(file, Some(deadline))
+    .map_err(lease_error)
 }
 
-fn lease_lock_failure(error: TryLockError, expired: bool) -> Option<StorageHostError> {
+pub(crate) fn lease_error(error: FileLockError) -> StorageHostError {
     match error {
-        TryLockError::WouldBlock if !expired => None,
-        TryLockError::WouldBlock => Some(StorageHostError::Timeout),
-        TryLockError::Error(source) => {
+        FileLockError::Refused(_) => StorageHostError::Timeout,
+        FileLockError::Io(source) => {
             crate::trace_io_failure(&source);
-            Some(StorageHostError::Io)
+            StorageHostError::Io
         }
     }
 }
@@ -1019,12 +1017,11 @@ pub(crate) fn is_token(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
-        fs::{File, TryLockError},
-        io::{Error, ErrorKind},
+        fs::File,
         time::{Duration, Instant},
     };
 
-    use super::{deadline_after, lease_lock_failure, lock_exclusive};
+    use super::{base_lease, deadline_after};
     use crate::StorageHostError;
 
     #[test]
@@ -1032,11 +1029,11 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("base.lock");
         let held = File::create(&path).expect("lease file");
-        held.try_lock().expect("the first holder takes the lease");
+        let held = base_lease(held, Instant::now()).expect("the first holder takes the lease");
 
         let contender = File::open(&path).expect("a second handle on the same lease");
         let started = Instant::now();
-        let refused = lock_exclusive(&contender, deadline_after(30).expect("deadline"));
+        let refused = base_lease(contender, deadline_after(30).expect("deadline"));
 
         assert!(
             matches!(refused, Err(StorageHostError::Timeout)),
@@ -1047,35 +1044,8 @@ mod tests {
             "the deadline was reported without being waited out"
         );
 
-        held.unlock().expect("the first holder releases the lease");
-        lock_exclusive(&contender, deadline_after(30).expect("deadline"))
+        drop(held);
+        let _lease = base_lease(File::open(&path).unwrap(), deadline_after(30).unwrap())
             .expect("an uncontended lease is taken");
-    }
-
-    #[test]
-    fn a_lock_failure_that_is_not_contention_is_io_at_either_side_of_the_deadline() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let capture = dekopon_test_support::CaptureLayer::new();
-        let _subscriber = tracing::subscriber::set_default(
-            tracing_subscriber::registry()
-                .with(tracing_subscriber::filter::LevelFilter::INFO)
-                .with(capture.clone()),
-        );
-        assert!(lease_lock_failure(TryLockError::WouldBlock, false).is_none());
-        assert!(matches!(
-            lease_lock_failure(TryLockError::WouldBlock, true),
-            Some(StorageHostError::Timeout)
-        ));
-
-        for expired in [false, true] {
-            let failure = lease_lock_failure(
-                TryLockError::Error(Error::from(ErrorKind::Unsupported)),
-                expired,
-            );
-            assert!(matches!(failure, Some(StorageHostError::Io)), "{failure:?}");
-        }
-        let events = capture.events_where("dekopon_storage_host", &[("error.kind", "Unsupported")]);
-        assert_eq!(events.len(), 2);
     }
 }

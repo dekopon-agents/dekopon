@@ -2157,6 +2157,41 @@ fn b1_original_load_budget_and_write_growth_are_independent() {
 }
 
 #[test]
+fn a_generation_lease_timeout_releases_the_base_for_retry() {
+    use std::time::{Duration, Instant};
+
+    let (_temporary, root) = fixture();
+    let limits = StorageLimits {
+        lock_timeout_ms: 30,
+        ..StorageLimits::default()
+    };
+    let timeout = Duration::from_millis(limits.lock_timeout_ms);
+    let host = StorageHost::open(&root, limits).unwrap();
+    let grant = || {
+        host.grant(vfs_request("lease", StorageAccess::ReadOnly))
+            .unwrap()
+    };
+    let first = grant();
+    let base = only_base(&root);
+    let lease = base.join(generations(&base).remove(0)).join("lease.lock");
+    let lock = dekopon_sync::FileLock::new("test.generation", Duration::ZERO, None);
+    let take = || lock.try_acquire(fs::File::open(&lease).unwrap(), None);
+    let holder = take().unwrap();
+    let start = Instant::now();
+    assert!(matches!(host.begin(first), Err(StorageHostError::Timeout)));
+    assert!(start.elapsed() >= timeout);
+    drop(holder);
+
+    let handle = host.begin(grant()).unwrap();
+    assert!(matches!(
+        take(),
+        Err(dekopon_sync::FileLockError::Refused(_))
+    ));
+    handle.finish_read().unwrap();
+    drop(take().unwrap());
+}
+
+#[test]
 fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
     const TIMEOUT_MS: u64 = 200;
     let (_temporary, root) = fixture();
