@@ -1339,7 +1339,11 @@ impl SessionAssets {
             return Vec::new();
         };
         let aliases = self.inventory.lock().job_assets.clone();
-        for (alias, source) in aliases {
+        let local_ids: HashMap<_, _> = aliases
+            .iter()
+            .map(|(&alias, source)| ((&source.access.key, source.id), alias))
+            .collect();
+        for (&alias, source) in &aliases {
             source.access.with_active(|key| {
                 let mut entries = self.store.entries.lock();
                 if let Some(row) = row_mut(&mut entries, key, source.id)
@@ -1352,6 +1356,14 @@ impl SessionAssets {
                 {
                     let mut asset = row.asset.clone();
                     asset.id = alias;
+                    if let Some(AssetSourceRef::Generated { derivation, .. }) = &mut asset.source
+                        && let Some(derived) = derivation
+                    {
+                        match local_ids.get(&(key, derived.derivation.source)) {
+                            Some(&local) => derived.derivation.source = local,
+                            None => *derivation = None,
+                        }
+                    }
                     assets.push(asset);
                 }
             });

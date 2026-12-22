@@ -1708,6 +1708,43 @@ async fn asset_ls_uses_session_numbers_and_omits_unavailable_files_without_pinni
 }
 
 #[tokio::test]
+async fn asset_ls_names_a_job_derivation_only_by_its_local_source_number() {
+    let store = store(100);
+    let chat = access("chat");
+    let job = access("job");
+    let gate = Gate::open(b"abc");
+    let reader = session(&store, &chat, &gate);
+    let worker = session(&store, &job, &gate);
+    let unrelated = register(&store, &chat, Some(3));
+    let source = register(&store, &job, Some(3));
+    assert_eq!(unrelated, source);
+    drop(store.admit(&job, source, b"abc").unwrap());
+    let (fd, mut metadata) = received(b"xyz", AssetEncoding::Identity);
+    metadata.derivation = Some(Derivation {
+        source,
+        key: "convert".into(),
+        stdout: String::new(),
+    });
+    let output = worker
+        .register(fd, &metadata, "image.convert", "one")
+        .unwrap();
+    let alias = reader.job_asset(&job, output).unwrap();
+    let line = || {
+        reader
+            .list(TextReader::Absent)
+            .find(|line| line.starts_with(&format!("chat-asset:{alias} —")))
+            .unwrap()
+    };
+    let expected = format!("chat-asset:{alias} — image.convert output (image/png, 3 B)");
+    assert_eq!(line(), expected);
+    let local = reader.job_asset(&job, source).unwrap();
+    assert_eq!(
+        line(),
+        format!("{expected} — derived from chat-asset:{local}")
+    );
+}
+
+#[tokio::test]
 async fn asset_ls_keeps_a_restored_filename_on_one_line_and_uses_the_turns_reader() {
     let store = store(100);
     let chat = access("restored");

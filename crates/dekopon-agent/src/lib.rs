@@ -1079,33 +1079,47 @@ impl BrokerLeg {
         }
     }
 
-    fn list_assets(
+    async fn list_assets(
         &self,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
         result: CapabilityCallResult,
     ) -> CapabilityCallResult {
-        use std::io::Write as _;
-        let mut stdout = std::os::unix::net::UnixStream::from(streams.stdout);
-        let mut lines = self
-            .asset_inputs
-            .iter()
-            .flat_map(|inputs| inputs.source.list(self.text_reader()));
-        let first = lines.next().unwrap_or_else(|| "no files here".to_owned());
-        for line in std::iter::once(first).chain(lines) {
-            if self.script_stopped(tree) {
-                return CapabilityCallResult::Denied {
-                    reason: "script-cancelled".to_owned(),
-                };
+        use tokio::io::AsyncWriteExt as _;
+        let write = async {
+            let mut stdout = nonblocking(std::os::unix::net::UnixStream::from(streams.stdout))?;
+            let mut lines = self
+                .asset_inputs
+                .iter()
+                .flat_map(|inputs| inputs.source.list(self.text_reader()));
+            let first = lines.next().unwrap_or_else(|| "no files here".to_owned());
+            for mut line in std::iter::once(first).chain(lines) {
+                line.push('\n');
+                stdout.write_all(line.as_bytes()).await?;
             }
-            if let Err(error) = writeln!(stdout, "{line}") {
-                return CapabilityCallResult::Failed {
-                    error: format!("could not write the file list ({})", error.kind()),
-                    detail: None,
-                };
+            Ok::<(), std::io::Error>(())
+        };
+        let written = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            () = tree.cancelled() => None,
+            () = tokio::time::sleep(tree.remaining()) => None,
+            written = write, if !self.script_stopped(tree) => Some(written),
+        };
+        match written {
+            None => CapabilityCallResult::Denied {
+                reason: "script-cancelled".to_owned(),
+            },
+            Some(Ok(())) => result,
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                tracing::debug!(cause = %error.kind(), "agent.asset_list.reader_closed");
+                result
             }
+            Some(Err(error)) => CapabilityCallResult::Failed {
+                error: format!("could not write the file list ({})", error.kind()),
+                detail: None,
+            },
         }
-        result
     }
 
     fn import_thread_asset(
@@ -1597,7 +1611,9 @@ impl BrokerLeg {
                 | CapabilityCallResult::NotFound,
                 _,
             ) => result,
-            (_, GatewayAction::ListAssets) => self.list_assets(streams, tree, result),
+            (_, GatewayAction::ListAssets) => self
+                .runtime
+                .block_on(self.list_assets(streams, tree, result)),
             (_, GatewayAction::Post) => self.post_message(input, streams, tree),
             (_, GatewayAction::Edit) => self.act_on_message(
                 attachment::MessageAction::Edit {
@@ -2960,8 +2976,97 @@ mod tests {
             }
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn asset_ls_resumes_partial_writes_and_observes_stops_while_blocked() {
+            use crate::attachment::{
+                AssetLines, ChatAssetInputs, ChatAssetSource, ResolveFuture, TextReader,
+            };
+            use tokio::io::AsyncReadExt as _;
+
+            struct Files;
+            impl ChatAssetSource for Files {
+                fn list(&self, _: TextReader) -> AssetLines {
+                    Box::new(["x".repeat(256 * 1024), "oldest.pdf".to_owned()].into_iter())
+                }
+
+                fn resolve_input(&self, _: u64) -> ResolveFuture<'_> {
+                    unreachable!("listing reads only metadata")
+                }
+            }
+
+            let directory = private_broker_directory();
+            enum End {
+                Drain,
+                Session,
+                Tree,
+                Deadline,
+                Closed,
+            }
+            for end in [
+                End::Drain,
+                End::Session,
+                End::Tree,
+                End::Deadline,
+                End::Closed,
+            ] {
+                let (session_stop, session_signal) = CancelSignal::pair();
+                let (tree_stop, tree_signal) = CancelSignal::pair();
+                let leg = leg_for(&directory.path().join("broker.sock"))
+                    .with_chat_asset_inputs(ChatAssetInputs::new(Arc::new(Files)))
+                    .with_cancel_signal(session_signal);
+                let tree = dekopon_process::TreeContext::new(
+                    Limits::default(),
+                    dekopon_process::CallBudget::new(1),
+                    dekopon_test_support::shell_threads(),
+                )
+                .with_parent_cancel(tree_signal);
+                let (streams, reader) = streams();
+                let broker =
+                    std::os::unix::net::UnixStream::from(streams.stdout.try_clone().unwrap());
+                rustix::net::sockopt::set_socket_send_buffer_size(&broker, 4096).unwrap();
+                broker.set_nonblocking(true).unwrap();
+                drop(broker);
+                let mut reader = crate::nonblocking(reader).unwrap();
+                let listing = leg.list_assets(streams, &tree, CapabilityCallResult::Succeeded);
+                tokio::pin!(listing);
+                tokio::select! {
+                    biased;
+                    result = &mut listing => panic!("listing ended before the reader drained: {result:?}"),
+                    ready = reader.readable() => ready.unwrap(),
+                }
+                match end {
+                    End::Drain => {
+                        let mut text = String::new();
+                        let (result, read) =
+                            tokio::join!(listing, reader.read_to_string(&mut text));
+                        read.unwrap();
+                        assert_eq!(result, CapabilityCallResult::Succeeded);
+                        assert_eq!(text, format!("{}\noldest.pdf\n", "x".repeat(256 * 1024)));
+                        continue;
+                    }
+                    End::Session => session_stop.cancel(),
+                    End::Tree => tree_stop.cancel(),
+                    End::Deadline => tokio::time::advance(Limits::default().timeout).await,
+                    End::Closed => {
+                        drop(reader);
+                        assert_eq!(listing.await, CapabilityCallResult::Succeeded);
+                        continue;
+                    }
+                }
+                let result = tokio::time::timeout(Duration::from_secs(1), listing)
+                    .await
+                    .expect("a blocked write stops without waiting for a reader");
+                assert_eq!(
+                    result,
+                    CapabilityCallResult::Denied {
+                        reason: "script-cancelled".into()
+                    }
+                );
+            }
+        }
+
         #[tokio::test]
-        async fn asset_ls_stops_on_cancellation_or_a_closed_output() {
+        async fn asset_ls_writes_nothing_after_cancellation() {
             let directory = private_broker_directory();
             let leg = leg_for(&directory.path().join("broker.sock"));
             let tree = dekopon_process::TreeContext::new(
@@ -2969,21 +3074,13 @@ mod tests {
                 dekopon_process::CallBudget::new(1),
                 dekopon_test_support::shell_threads(),
             );
-            let (closed, reader) = streams();
-            drop(reader);
-            assert!(matches!(
-                leg.list_assets(closed, &tree, CapabilityCallResult::Succeeded),
-                CapabilityCallResult::Failed { .. }
-            ));
             let (handle, signal) = CancelSignal::pair();
             handle.cancel();
             let (open, reader) = streams();
             assert!(matches!(
-                leg.with_cancel_signal(signal).list_assets(
-                    open,
-                    &tree,
-                    CapabilityCallResult::Succeeded
-                ),
+                leg.with_cancel_signal(signal)
+                    .list_assets(open, &tree, CapabilityCallResult::Succeeded)
+                    .await,
                 CapabilityCallResult::Denied { .. }
             ));
             assert!(output(reader).is_empty());
