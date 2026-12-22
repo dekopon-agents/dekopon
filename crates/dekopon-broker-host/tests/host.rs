@@ -271,7 +271,7 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
         Arc::new(move |facts| {
             decisions.fetch_add(1, Ordering::SeqCst);
             observed.lock().expect("facts").push(facts);
-            Box::pin(async { false })
+            Err(dekopon_http_host::RequestRefusal::Forbid)
         })
     };
     for (mode, method) in [("buffered", "POST"), ("stream", "POST")] {
@@ -305,17 +305,19 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
             )
             .await
             .expect_err("request-point refusal precedes DNS and transport");
-        assert!(
-            matches!(
-                failure.error.as_ref(),
-                BrokerHostError::HostCallRejected {
-                    reason: dekopon_broker_host::HostCallRejection::Http(
-                        dekopon_http_host::PolicyViolation::Denied
-                    ),
-                    ..
-                }
-            ),
-            "{failure:?}"
+        let BrokerHostError::HostCallRejected {
+            reason:
+                dekopon_broker_host::HostCallRejection::Http(
+                    dekopon_http_host::PolicyViolation::Denied(denial),
+                ),
+            ..
+        } = failure.error.as_ref()
+        else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(
+            denial.detail().message.lines().next(),
+            Some("a rule here refuses POST /reply")
         );
         assert!(failure.http_calls.is_empty());
     }
@@ -376,7 +378,7 @@ async fn denies_http_when_authorization_has_no_http_grant() {
         error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied
+                dekopon_http_host::PolicyViolation::Denied(_)
             ),
             ..
         }
@@ -411,7 +413,7 @@ async fn rejects_a_destination_outside_the_exact_authority_grant() {
         failure.error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied
+                dekopon_http_host::PolicyViolation::Denied(_)
             ),
             ..
         }
@@ -493,7 +495,7 @@ async fn guest_code_cannot_mask_a_policy_rejection() {
         error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied
+                dekopon_http_host::PolicyViolation::Denied(_)
             ),
             ..
         }
@@ -794,7 +796,7 @@ async fn pinned_https_uses_exact_grant_and_verifies_tls_authority() {
         denied.error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied
+                dekopon_http_host::PolicyViolation::Denied(_)
             ),
             ..
         }
@@ -1634,7 +1636,7 @@ async fn a_write_without_post_authority_is_a_terminal_policy_rejection() {
         failure.error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied
+                dekopon_http_host::PolicyViolation::Denied(_)
             ),
             ..
         }

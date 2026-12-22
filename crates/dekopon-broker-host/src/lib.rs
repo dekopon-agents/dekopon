@@ -70,7 +70,7 @@ use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
     HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    reachable_destination_settings,
+    RequestRefusal, reachable_destination_settings,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -1642,7 +1642,8 @@ impl BrokerWasmProvider {
                 reason,
             });
         }
-        if let Some(reason) = store.data().http.policy_violation() {
+        let data = store.data_mut();
+        if let Some(reason) = data.http.client.take_policy_violation(data.stdio.stderr()) {
             return Err(BrokerHostError::HostCallRejected {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),

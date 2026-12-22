@@ -218,7 +218,9 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     assert_eq!(tool_message(&writer, 1), "No issues found.\n[exit code: 0]");
     assert_eq!(
         tool_message(&writer, 2),
-        format!("{ACTION}: failed: denied\n[exit code: 1]")
+        format!(
+            "{ACTION}: denied: a rule here refuses POST /v1/subagents/second-model\nthe broker could not send the gateway control request: denied\n[exit code: 126]"
+        )
     );
     let inspection = tool_message(&writer, 3);
     let view: AgentInspection =
