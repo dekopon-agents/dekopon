@@ -91,7 +91,7 @@ async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
     .with_traces(provider, "persist-test", crate::OTEL_TRACE_FILTER)
     .with_logs(
         opentelemetry_sdk::logs::SdkLoggerProvider::builder().build(),
-        "job=debug,meter=info",
+        crate::OTEL_LOG_FILTER,
     )
     .install()
     .expect("sole global test subscriber");
@@ -1841,7 +1841,7 @@ async fn openrouter_calls_export_known_cache_counts_and_one_count_per_thread() {
         SdkLoggerProvider::builder()
             .with_simple_exporter(logs.clone())
             .build(),
-        "job=debug,meter=info",
+        crate::OTEL_LOG_FILTER,
     )
     .install()
     .unwrap();

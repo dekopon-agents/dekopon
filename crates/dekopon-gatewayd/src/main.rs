@@ -38,9 +38,6 @@ use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[cfg(unix)]
-const OTEL_LOG_FILTER: &str = "job=debug,meter=info";
-
-#[cfg(unix)]
 const BLOCKING_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
@@ -549,7 +546,7 @@ async fn serve(
         dekopon_gatewayd::OTEL_TRACE_FILTER,
     );
     if let Some(provider) = logger_provider {
-        install = install.with_logs(provider, OTEL_LOG_FILTER);
+        install = install.with_logs(provider, dekopon_gatewayd::OTEL_LOG_FILTER);
     }
     let telemetry = match install.install() {
         Ok(guard) => guard,
