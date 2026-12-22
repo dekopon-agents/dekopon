@@ -394,6 +394,16 @@ fn summarized_route(parts: usize) -> crate::routes::BoundRoute {
     route
 }
 
+fn large_output_route() -> crate::routes::BoundRoute {
+    use dekopon_core::tool_output::Unit::Tokens;
+    let mut route = summarized_route(1);
+    let strategy = Arc::make_mut(&mut route.tool_output);
+    strategy.budget = [(Tokens, 65_536)].into();
+    strategy.keep.head = [(Tokens, 32_768)].into();
+    strategy.keep.tail = strategy.keep.head.clone();
+    route
+}
+
 fn dev_stem() -> String {
     private_conversation_key("dev", &message("").conversation.key(), SUBJECT).journal_stem()
 }
@@ -695,7 +705,7 @@ async fn a_flood_of_big_tool_turns_overflows_and_counts() {
         60_000,
         (2, 1),
     );
-    let route = summarized_route(1);
+    let route = large_output_route();
     let driver = Arc::new(RecordingDriver::default());
     for turn in 0..TURNS {
         run_session(
@@ -911,7 +921,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
     let driver = Arc::new(RecordingDriver::default());
     let session = tokio::spawn(run_session(
         Arc::clone(&runner),
-        summarized_route(1),
+        large_output_route(),
         message("produce a large output"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
@@ -2765,7 +2775,23 @@ fn over_budget_reviews(
         .unwrap();
         assert!(projected.repacked);
         assert!(projected.bytes <= budget as u64);
-        assert_eq!(projected.bytes, file_slices(&projected.messages).bytes);
+        let mut windows = 0;
+        for message in &projected.messages {
+            if let ModelMessage::Journal {
+                message:
+                    dekopon_model::replay::ReplayMessage::Tool {
+                        text: dekopon_model::text::Text::Owned(window),
+                        ..
+                    },
+            } = message
+            {
+                windows += window.len() as u64;
+            }
+        }
+        assert_eq!(
+            projected.bytes,
+            file_slices(&projected.messages).bytes + windows
+        );
         projected
     })
 }
@@ -2835,7 +2861,11 @@ fn an_oversized_latest_review_keeps_dialogue_and_ordered_call_pairs() {
             assert_eq!(id, &call.id);
         }
         assert_eq!(message_text(&results[0]).1, diff);
-        assert_eq!(message_text(&results[1]).1, "é".repeat(504));
+        let side = "é".repeat(245);
+        assert_eq!(
+            message_text(&results[1]).1,
+            format!("{side}\n…267 tokens truncated…\n{side}")
+        );
         assert_eq!(message_text(&results[2]).1, "");
     }
 }

@@ -40,7 +40,7 @@ pub(crate) struct BoundRoute {
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
     pub script_timeout: Duration,
-    pub spool_over_bytes: std::num::NonZeroUsize,
+    pub tool_output: Arc<dekopon_core::tool_output::Strategy>,
     pub background_job_max_runtime: Duration,
     pub progress_detail: ProgressDetail,
     pub steering: Steering,
@@ -57,7 +57,6 @@ impl BoundRoute {
         dekopon_process::Limits {
             max_capability_calls: self.limits.max_capability_calls,
             timeout: self.background_job_max_runtime,
-            spool_over_bytes: Some(self.spool_over_bytes),
             ..dekopon_process::Limits::default()
         }
     }
@@ -276,7 +275,7 @@ impl RoutingTable {
                 },
                 max_duration: Some(route.limits.max_duration()),
                 script_timeout: route.limits.script_timeout(),
-                spool_over_bytes: route.limits.spool_over_bytes,
+                tool_output: Arc::clone(&route.tool_output),
                 background_job_max_runtime: route.limits.background_job_max_runtime(),
                 progress_detail: route.progress_detail,
                 steering: route.steering,

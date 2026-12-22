@@ -72,17 +72,19 @@ pub(crate) fn jobs(
                 "id": id.get(),
                 "outcome": result.outcome.as_str(),
                 "exit": result.exit.get(),
-                "output": result.output.text,
+                "output": "",
                 "bytes": result.output.receipt.bytes,
                 "lines": result.output.receipt.lines,
                 "kept": kept,
-                "truncated": result.output.truncated,
+                "truncated": false,
                 "assets": result.assets.iter().map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
             });
             if !result.asset_errors.is_empty() {
                 value["asset_errors"] = serde_json::json!(result.asset_errors);
             }
-            return Ok(CommandResult::value(value));
+            let mut command = CommandResult::value(value);
+            command.job = Some(result);
+            return Ok(command);
         }
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };
