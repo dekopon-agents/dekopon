@@ -1188,7 +1188,7 @@ fn asset_storage_does_not_widen_http_methods() {
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied
+                dekopon_http_host::PolicyViolation::Denied(_)
             ),
             ..
         }

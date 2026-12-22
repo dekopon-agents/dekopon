@@ -1522,7 +1522,9 @@ impl BrokerLeg {
             }
             InvocationOutcome::Denied => CapabilityCallResult::Denied {
                 reason: result
-                    .error
+                    .detail
+                    .map(|detail| detail.message)
+                    .or(result.error)
                     .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
             },
             InvocationOutcome::Failed => match result.exit_status {

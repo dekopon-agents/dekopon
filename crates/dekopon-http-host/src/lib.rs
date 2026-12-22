@@ -37,7 +37,9 @@ use dekopon_capability::{
     ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
     SecretUseGrant,
 };
-use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
+use dekopon_core::{
+    MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
+};
 use reqwest::{
     Method, Url,
     header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
@@ -95,8 +97,82 @@ enum ResponseMetadata {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestRefusal {
+    Forbid,
+    PolicyError,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DenialCause {
+    Rule,
+    Host(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestDenial {
+    method: String,
+    path: String,
+    cause: DenialCause,
+    advice: String,
+}
+
+impl RequestDenial {
+    fn new(request: &Request, cause: DenialCause, credential: Option<&BoundCredential>) -> Self {
+        let method = match Method::from_bytes(request.method.as_bytes()) {
+            Ok(method) => denial_text(method.as_str(), credential),
+            Err(_) => "[invalid method]".to_owned(),
+        };
+        let path = match Url::parse(&request.uri) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                denial_text(url.path(), credential)
+            }
+            Ok(_) => "[non-HTTP URL]".to_owned(),
+            Err(error) => format!("[invalid URL: {error}]"),
+        };
+        Self {
+            method,
+            path,
+            cause,
+            advice: String::new(),
+        }
+    }
+
+    pub fn detail(&self) -> ProviderFailureDetail {
+        let Self {
+            method,
+            path,
+            cause,
+            advice,
+        } = self;
+        let mut message = match cause {
+            DenialCause::Rule => format!("a rule here refuses {method} {path}"),
+            DenialCause::Host(reason) => format!("{method} {path}: {reason}"),
+        };
+        if !advice.is_empty() {
+            message.push('\n');
+            message.push_str(advice);
+        }
+        ProviderFailureDetail::new("denied", &message)
+    }
+}
+
+fn denial_text(text: &str, credential: Option<&BoundCredential>) -> String {
+    let end = text.floor_char_boundary(MAX_FAILURE_MESSAGE_BYTES);
+    if let Some(credential) = credential {
+        for secret in credential.echo_values() {
+            let value = secret.expose();
+            let scan = text.len().min(end.saturating_add(value.len()));
+            if contains_bytes(&text.as_bytes()[..scan], value) {
+                return dekopon_core::REDACTION_MARKER.to_owned();
+            }
+        }
+    }
+    text[..end].to_owned()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PolicyViolation {
-    Denied,
+    Denied(Box<RequestDenial>),
     RedirectRefused,
     HostCallLimit,
     InvalidHttpRequest,
@@ -152,9 +228,9 @@ impl fmt::Display for ByteLimitExceeded {
 }
 
 impl PolicyViolation {
-    pub const fn label(self) -> &'static str {
+    pub const fn label(&self) -> &'static str {
         match self {
-            Self::Denied => "denied",
+            Self::Denied(_) => "denied",
             Self::RedirectRefused => "redirect-refused",
             Self::HostCallLimit => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
@@ -162,9 +238,24 @@ impl PolicyViolation {
         }
     }
 
-    fn from_error(error: &HttpError) -> Option<Self> {
+    fn from_error(
+        error: &HttpError,
+        request: &Request,
+        credential: Option<&BoundCredential>,
+    ) -> Option<Self> {
         match error.code {
-            ErrorCode::Denied => Some(Self::Denied),
+            ErrorCode::Denied => {
+                let cause = match error.refusal {
+                    Some(RequestRefusal::Forbid) => DenialCause::Rule,
+                    Some(RequestRefusal::PolicyError) => {
+                        DenialCause::Host("HTTP request policy evaluation failed".to_owned())
+                    }
+                    None => DenialCause::Host(denial_text(&error.message, credential)),
+                };
+                Some(Self::Denied(Box::new(RequestDenial::new(
+                    request, cause, credential,
+                ))))
+            }
             ErrorCode::HostCallLimit => Some(Self::HostCallLimit),
             ErrorCode::InvalidMethod | ErrorCode::InvalidUri | ErrorCode::InvalidHeader => {
                 Some(Self::InvalidHttpRequest)
@@ -188,6 +279,7 @@ pub struct HttpError {
     pub message: String,
     pub byte_limit: Option<ByteLimitExceeded>,
     transport_cause: Option<String>,
+    refusal: Option<RequestRefusal>,
 }
 
 impl fmt::Display for HttpError {
@@ -1027,11 +1119,8 @@ pub struct HttpRequestFacts {
     pub content_type: Option<String>,
 }
 
-pub type RequestAuthorizer = std::sync::Arc<
-    dyn Fn(HttpRequestFacts) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
-        + Send
-        + Sync,
->;
+pub type RequestAuthorizer =
+    std::sync::Arc<dyn Fn(HttpRequestFacts) -> Result<(), RequestRefusal> + Send + Sync>;
 
 pub struct BufferedHttpClient {
     grant: Option<HttpConstraints>,
@@ -1207,8 +1296,19 @@ impl BufferedHttpClient {
         self.attempted
     }
 
-    pub fn policy_violation(&self) -> Option<PolicyViolation> {
-        self.policy_violation
+    pub fn policy_violation(&self) -> Option<&PolicyViolation> {
+        self.policy_violation.as_ref()
+    }
+
+    pub fn take_policy_violation(&mut self, stderr: &str) -> Option<PolicyViolation> {
+        let mut violation = self.policy_violation.take()?;
+        if let PolicyViolation::Denied(denial) = &mut violation {
+            denial.advice = denial_text(
+                stderr.trim_end_matches(['\r', '\n']),
+                self.credential.as_ref(),
+            );
+        }
+        Some(violation)
     }
 
     pub fn take_egress_returns(&mut self) -> Vec<EgressReturnCapture> {
@@ -1219,7 +1319,7 @@ impl BufferedHttpClient {
         self.evidence
     }
 
-    pub async fn send(&mut self, request: Request) -> Result<Response, HttpError> {
+    pub async fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
         let span = tracing::info_span!(
             "http.request",
             "http.request.method" = tracing::field::Empty,
@@ -1242,9 +1342,12 @@ impl BufferedHttpClient {
         // This must use instrument, not enter: holding an entered guard across these awaits would
         // leave the span current on whatever thread happens to poll unrelated tasks.
         let mut in_flight = InFlight::armed(&span);
-        let result = self.send_checked(request).instrument(span.clone()).await;
+        let result = self
+            .send_with_metadata(&mut request, ResponseMetadata::Ordinary)
+            .instrument(span.clone())
+            .await;
 
-        self.record_request(&span, evidence_index, &result);
+        self.record_request(&span, evidence_index, &request, &result);
         in_flight.settle();
         result
     }
@@ -1253,10 +1356,17 @@ impl BufferedHttpClient {
         &mut self,
         span: &tracing::Span,
         evidence_index: usize,
+        request: &Request,
         result: &Result<T, HttpError>,
     ) {
-        let outcome = outcome_label(result);
         let failure = result.as_ref().err();
+        let violation = failure.and_then(|error| {
+            PolicyViolation::from_error(error, request, self.credential.as_ref())
+        });
+        let outcome = match result {
+            Ok(_) => "succeeded",
+            Err(_) => violation.as_ref().map_or("failed", PolicyViolation::label),
+        };
         let byte_limit = failure.and_then(|error| error.byte_limit);
         span.in_scope(|| {
             let evidence = self.evidence.get(evidence_index);
@@ -1288,7 +1398,7 @@ impl BufferedHttpClient {
             }
             span.record("outcome", outcome);
             let status = evidence.and_then(|call| call.status);
-            if failure.is_some_and(|error| PolicyViolation::from_error(error).is_none())
+            if (failure.is_some() && violation.is_none())
                 || server_failed(status)
             {
                 span.record("otel.status_code", "error");
@@ -1316,14 +1426,14 @@ impl BufferedHttpClient {
             );
         });
 
-        if let Some(error) = failure {
-            self.policy_violation = PolicyViolation::from_error(error).or(self.policy_violation);
+        if violation.is_some() {
+            self.policy_violation = violation;
         }
     }
 
     async fn authorize_request(
         &mut self,
-        request: Request,
+        request: &mut Request,
         streamed: Option<stream::RequestLengths>,
     ) -> Result<(PreparedRequest, HttpConstraints, usize), HttpError> {
         let Some(grant) = self.grant.clone() else {
@@ -1469,14 +1579,9 @@ impl BufferedHttpClient {
         Ok((prepared, grant, evidence_index))
     }
 
-    async fn send_checked(&mut self, request: Request) -> Result<Response, HttpError> {
-        self.send_with_metadata(request, ResponseMetadata::Ordinary)
-            .await
-    }
-
     async fn send_with_metadata(
         &mut self,
-        request: Request,
+        request: &mut Request,
         metadata: ResponseMetadata,
     ) -> Result<Response, HttpError> {
         let (prepared, grant, evidence_index) = self.authorize_request(request, None).await?;
@@ -1507,7 +1612,7 @@ impl BufferedHttpClient {
     )]
     async fn prepare(
         &mut self,
-        request: Request,
+        request: &mut Request,
         grant: &HttpConstraints,
         streamed: Option<stream::RequestLengths>,
     ) -> Result<PreparedRequest, HttpError> {
@@ -1626,7 +1731,7 @@ impl BufferedHttpClient {
         let mut headers = HeaderMap::new();
         let mut guest_headers = Vec::with_capacity(request.headers.len());
         let mut header_bytes = 0_u64;
-        for header in request.headers {
+        for header in std::mem::take(&mut request.headers) {
             header_bytes = header_bytes
                 .checked_add(header.name.len() as u64)
                 .and_then(|size| size.checked_add(header.value.len() as u64))
@@ -1723,11 +1828,10 @@ impl BufferedHttpClient {
                 body: (streamed.is_none()).then_some(request.body.clone()),
                 content_type: content_type.map(str::to_owned),
             };
-            if !authorize(facts).await {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "HTTP request denied by policy",
-                ));
+            if let Err(refusal) = authorize(facts) {
+                let mut error = http_error(ErrorCode::Denied, "HTTP request denied by policy");
+                error.refusal = Some(refusal);
+                return Err(error);
             }
         }
 
@@ -1744,7 +1848,7 @@ impl BufferedHttpClient {
                 method,
                 url,
                 headers,
-                body: request.body,
+                body: std::mem::take(&mut request.body),
                 host,
                 authority,
                 addresses: Vec::new(),
@@ -1823,7 +1927,7 @@ impl BufferedHttpClient {
             method,
             url,
             headers,
-            body: request.body,
+            body: std::mem::take(&mut request.body),
             host,
             authority,
             addresses,
@@ -2461,6 +2565,7 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         message: bounded_message(message.as_ref()),
         byte_limit: None,
         transport_cause: None,
+        refusal: None,
     }
 }
 
@@ -2474,6 +2579,7 @@ pub(crate) fn byte_limit_error(
         code: key.code(),
         message: bounded_message(message),
         transport_cause: None,
+        refusal: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,
@@ -2569,13 +2675,6 @@ impl Drop for InFlight {
     }
 }
 
-fn outcome_label<T>(result: &Result<T, HttpError>) -> &'static str {
-    match result {
-        Ok(_) => "succeeded",
-        Err(error) => PolicyViolation::from_error(error).map_or("failed", PolicyViolation::label),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -2614,15 +2713,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_denials_bound_the_path_and_advice() {
+        let authority = "example.test";
+        let limit = dekopon_core::MAX_FAILURE_MESSAGE_BYTES;
+        let mut client = BufferedHttpClient::authorized(
+            grant(authority.to_owned(), "GET"),
+            HttpHostCeilings::default(),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        .with_request_authorizer(std::sync::Arc::new(|_| Err(super::RequestRefusal::Forbid)));
+        let prefix = "a rule here refuses GET /";
+        for (path, advice, expected) in [
+            (
+                "p".repeat(limit),
+                String::new(),
+                format!("{prefix}{}…[truncated]", "p".repeat(limit - prefix.len())),
+            ),
+            (
+                "list".to_owned(),
+                "é".repeat(limit),
+                format!(
+                    "{prefix}list\n{}…[truncated]",
+                    "é".repeat((limit - prefix.len() - "list\n".len()) / 2)
+                ),
+            ),
+        ] {
+            let uri = format!("https://{authority}/{path}?private=query");
+            let error = client
+                .send(json_request("GET", &uri, b""))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied);
+            let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation(&advice)
+            else {
+                panic!("expected an HTTP denial");
+            };
+            assert_eq!(denial.detail().message, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_echoes_in_the_request_and_advice_stay_out_of_the_denial() {
+        let authority = "example.test";
+        let mut client = BufferedHttpClient::authorized_with_credential(
+            grant(authority.to_owned(), "POST"),
+            Some(credential_for(authority)),
+            HttpHostCeilings::default(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let uri = "https://example.test/fixture-secret-value?private=query";
+        let error = client
+            .send(json_request("GET", uri, b""))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied);
+        let advice = format!(
+            "{}fixture-secret-value\n",
+            "x".repeat(dekopon_core::MAX_FAILURE_MESSAGE_BYTES - 8)
+        );
+        let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation(&advice) else {
+            panic!("expected an HTTP denial");
+        };
+        assert_eq!(
+            denial.detail().message,
+            "GET [REDACTED]: HTTP method is not authorized for this invocation\n[REDACTED]"
+        );
+    }
+
+    #[tokio::test]
     async fn request_hook_sees_effective_guest_facts_and_denial_precedes_resolution() {
         use std::sync::{Arc, Mutex};
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let capture = {
             let seen = Arc::clone(&seen);
-            Arc::new(move |facts: super::HttpRequestFacts| -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            Arc::new(move |facts: super::HttpRequestFacts| {
                 seen.lock().expect("facts").push(facts);
-                Box::pin(async { false })
+                Err(super::RequestRefusal::Forbid)
             }) as super::RequestAuthorizer
         };
         let mut client = BufferedHttpClient::authorized(
@@ -2704,7 +2873,7 @@ mod tests {
             sender
                 .send(std::thread::current().id())
                 .expect("decision observation");
-            Box::pin(async { false })
+            Err(super::RequestRefusal::Forbid)
         }));
         let result = client
             .send(Request {
@@ -2743,12 +2912,10 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let hook = {
             let calls = Arc::clone(&calls);
-            Arc::new(
-                move |_| -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async { false })
-                },
-            ) as super::RequestAuthorizer
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(super::RequestRefusal::Forbid)
+            }) as super::RequestAuthorizer
         };
         let mut client = BufferedHttpClient::authorized(
             slack_replies("127.0.0.1:9"),
@@ -2781,7 +2948,7 @@ mod tests {
         .expect("lowercase grant admits the token")
         .with_request_authorizer(std::sync::Arc::new(move |_| {
             lower_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { false })
+            Err(super::RequestRefusal::Forbid)
         }));
         let error = lowercase
             .send(Request {
@@ -3459,7 +3626,10 @@ mod tests {
             .await
             .expect_err("different authority must fail before connection");
         assert_eq!(error.code, ErrorCode::Denied);
-        assert_eq!(client.policy_violation(), Some(PolicyViolation::Denied));
+        assert!(matches!(
+            client.policy_violation(),
+            Some(PolicyViolation::Denied(_))
+        ));
 
         let mut client = BufferedHttpClient::authorized(
             grant("127.0.0.1:9".to_owned(), "GET"),
@@ -3482,7 +3652,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidHeader);
         assert_eq!(
             client.policy_violation(),
-            Some(PolicyViolation::InvalidHttpRequest)
+            Some(&PolicyViolation::InvalidHttpRequest)
         );
     }
 
@@ -3847,7 +4017,7 @@ mod tests {
         .expect("valid fixture authorization")
         .with_request_authorizer(std::sync::Arc::new(move |request| {
             facts.lock().expect("facts").push(request);
-            Box::pin(async { true })
+            Ok(())
         }));
         credentialed
             .send(request_to(&authority))
@@ -4162,7 +4332,7 @@ mod tests {
         ]))
         .with_request_authorizer(Arc::new(move |request| {
             facts.lock().expect("facts").push(request);
-            Box::pin(async { true })
+            Ok(())
         }));
         client
             .send(Request {
@@ -4347,7 +4517,7 @@ mod tests {
                     assert_eq!(facts.body.as_deref(), Some(valid));
                     assert_eq!(facts.content_type.as_deref(), Some("application/json"));
                     evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
-                    Box::pin(async { false })
+                    Err(super::RequestRefusal::Forbid)
                 }));
                 let error = client
                     .send(json_request(
@@ -4771,7 +4941,10 @@ mod tests {
             .await
             .expect_err("unbound destinations are refused, not sent unauthenticated");
         assert_eq!(error.code, ErrorCode::Denied);
-        assert_eq!(client.policy_violation(), Some(PolicyViolation::Denied));
+        assert!(matches!(
+            client.policy_violation(),
+            Some(PolicyViolation::Denied(_))
+        ));
         let evidence = client.into_evidence();
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].authority, "127.0.0.1:9");
@@ -5024,7 +5197,7 @@ mod tests {
         ));
         assert_eq!(
             client.policy_violation(),
-            Some(PolicyViolation::ByteLimit(error.byte_limit))
+            Some(&PolicyViolation::ByteLimit(error.byte_limit))
         );
     }
 
@@ -5095,7 +5268,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::ResponseTooLarge);
         assert!(matches!(
             client.policy_violation(),
-            Some(PolicyViolation::ByteLimit(Some(super::ByteLimitExceeded {
+            Some(&PolicyViolation::ByteLimit(Some(super::ByteLimitExceeded {
                 key: super::ByteLimitKey::MaxResponseBytes,
                 limit: 128,
                 observed,
