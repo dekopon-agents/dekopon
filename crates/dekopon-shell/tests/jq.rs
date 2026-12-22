@@ -648,15 +648,12 @@ fn a_jq_worker_starts_with_an_empty_environment() {
     }
 
     if std::env::var_os(SYNTHETIC).is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "a_jq_worker_starts_with_an_empty_environment"])
             .env(SYNTHETIC, "synthetic-parent-value")
-            .status()
+            .output()
             .unwrap();
-        assert!(
-            status.success(),
-            "the child run with a synthetic parent value failed"
-        );
+        dekopon_test_support::assert_child_test_passed(&output);
         return;
     }
     let parent = std::fs::read("/proc/self/environ").unwrap();

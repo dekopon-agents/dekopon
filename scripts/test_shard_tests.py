@@ -18,9 +18,11 @@ SPEC = importlib.util.spec_from_file_location("shard_tests", SCRIPT)
 shard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(shard)
 FIXTURES = {**shard.profile.FIXTURE_ENV, "DEKOPON_TEST_BROKERD": "target/debug/dekopon-brokerd"}
-SUMMARY = "test result: {status}. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in 0.00s\n"
 CASES = [{"name": "count", "kind": "test", "ignored": False},
-         {"name": "ignored", "kind": "test", "ignored": True}]
+         {"name": "ignored", "kind": "test", "ignored": True},
+         {"name": "speed", "kind": "benchmark", "ignored": False}]
+HARNESS_OUTPUT = ("running 3 tests\ntest count ... ok\ntest ignored ... ignored\ntest speed ... bench: 1 ns/iter\n"
+                  "test result: ok. 1 passed; 0 failed; 1 ignored; 1 measured; 0 filtered out; finished in 0.01s\n")
 
 
 class PartitionTests(unittest.TestCase):
@@ -49,8 +51,7 @@ class PartitionTests(unittest.TestCase):
         binary = {"id": shard.GATEWAY, "cases": CASES, "executable": "target/gateway"}
         artifact = {"reason": "compiler-artifact", "profile": {"test": True},
                     "fresh": True, "executable": str(root / binary["executable"])}
-        output = ("running 2 tests\ntest count ... ok\ntest ignored ... ignored\n"
-                  + SUMMARY.format(status="ok", passed=1, failed=0, ignored=1, filtered=0)).encode()
+        output = HARNESS_OUTPUT.encode()
         result = shard.native_result(root, binary, [artifact], output)
         self.assertEqual(result["outer"]["passed"], 1)
         for artifacts in [[], [artifact, artifact], [dict(artifact, fresh=False)],
@@ -59,20 +60,6 @@ class PartitionTests(unittest.TestCase):
                 shard.native_result(root, binary, artifacts, output)
         with self.assertRaises(shard.Error):
             shard.native_result(root, binary, [artifact], output.replace(b"0 filtered", b"1 filtered"))
-
-    def test_nested_census_rejects_omission_transfer_and_duplicate(self):
-        observed = {key: list(names) for key, names in shard.LINUX_CHILDREN.items()}
-        shard.check_children(observed)
-        first, second, *_ = observed
-        removed = observed[first].pop()
-        with self.assertRaisesRegex(shard.Error, "nested Linux"):
-            shard.check_children(observed)
-        observed[second].append(removed)
-        with self.assertRaisesRegex(shard.Error, "nested Linux"):
-            shard.check_children(observed)
-        observed[first].append(removed)
-        with self.assertRaisesRegex(shard.Error, "nested Linux"):
-            shard.check_children(observed)
 
     def test_partition_places_unknown_and_zero_weight_binaries_deterministically(self):
         self.assertEqual(shard.partition(["z", "new", "c", "b", "a"], 2,
@@ -195,16 +182,8 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         return self.cli("run", "--input", self.bundle, "--index", 0, "--output", self.output,
                         success=success, env=env)
 
-    def harness_output(self, nested_failed=False):
-        child = SUMMARY.format(status="FAILED" if nested_failed else "ok", passed=int(not nested_failed),
-                               failed=int(nested_failed), ignored=0, filtered=1)
-        summary = SUMMARY.format(status="ok", passed=1, failed=0, ignored=1, filtered=0)
-        result = "FAILED" if nested_failed else "ok"
-        return ("running 2 tests\nrunning 1 test\n" + f"test count ... {result}\n"
-                + child + "test ignored ... ignored\ntest count ... ok\n" + summary)
-
     def test_round_trip_restores_sidecars_and_reconciles_complete_results(self):
-        self.package(f"print({self.harness_output()!r}, end='')")
+        self.package(f"print({HARNESS_OUTPUT!r}, end='')")
         for path in (self.binary, self.worker, self.broker, "examples/providers/gh-provider.wasm"):
             (self.root / path).unlink()
         (self.root / self.binary).parent.rmdir()
@@ -213,7 +192,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertTrue((self.root / self.binary).is_file())
         self.assertTrue((self.root / self.broker).is_file())
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
-        self.assertIn("1 passed, 1 ignored, 0 measured, 1 nested harnesses",
+        self.assertIn("1 passed, 1 ignored, 1 measured.",
                       self.cli("verify", "--input", self.output).stdout)
         receipt = self.output / "receipt-0.json"
         result = json.loads(receipt.read_text())
@@ -224,7 +203,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertIn("receipt set differs", self.cli("verify", "--input", self.output, success=False).stderr)
 
     def test_aggregate_refuses_a_failed_missing_or_duplicated_program_and_a_silent_worker(self):
-        self.package(f"print({self.harness_output()!r}, end='')")
+        self.package(f"print({HARNESS_OUTPUT!r}, end='')")
         self.run_shard()
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
         receipt = self.output / "receipt-0.json"
@@ -237,7 +216,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         failed_case["results"][0]["outer"]["cases"][0]["status"] = "failed"
         scenarios = {
             "unsuccessful": failed,
-            "summary or nested execution failed": failed_case,
+            "summary failed": failed_case,
             "missing, extra or unassigned binary": dict(good, results=[]),
             "missing, extra or unassigned binary ": dict(good, results=good["results"] * 2),
             "does not match this manifest": dict(good, manifest_sha256="0" * 64),
@@ -253,7 +232,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertIn("receipt set differs", self.cli("verify", "--input", self.output, success=False).stderr)
 
     def test_a_rerun_worker_accepts_an_earlier_attempt_of_its_own_run_only(self):
-        self.package(f"print({self.harness_output()!r}, end='')")
+        self.package(f"print({HARNESS_OUTPUT!r}, end='')")
         self.manifest["identity"].update(run_id="30", run_attempt="1")
         (self.bundle / "manifest.json").write_text(json.dumps(self.manifest))
         for run_id, attempt in (("31", "2"), ("30", None), ("30", "0")):
@@ -274,19 +253,19 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertIn("1 passed", self.cli("verify", "--input", self.output, env=rerun).stdout)
 
     def test_builder_and_remote_rosters_are_disjoint_and_both_count(self):
-        self.package(f"print({self.harness_output()!r}, end='')")
+        self.package(f"print({HARNESS_OUTPUT!r}, end='')")
         manifest = self.manifest
         manifest["partial"] = False
         path = "target/debug/deps/gateway-test"
         manifest["files"][path] = manifest["files"][self.binary]
         binary = dict(manifest["binaries"][self.key], id=shard.GATEWAY, executable=path)
         manifest["binaries"][shard.GATEWAY] = binary
-        outer, nested = shard.profile.parse_harness(self.harness_output().encode(), CASES)
-        manifest["builder"] = {"id": shard.GATEWAY, "exit_code": 0, "outer": outer, "nested": nested}
+        outer = shard.profile.parse_harness(HARNESS_OUTPUT.encode(), CASES)
+        manifest["builder"] = {"id": shard.GATEWAY, "exit_code": 0, "outer": outer}
         (self.bundle / "manifest.json").write_text(json.dumps(manifest))
         self.run_shard()
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
-        self.assertIn("2 passed, 2 ignored, 0 measured, 2 nested harnesses",
+        self.assertIn("2 passed, 2 ignored, 2 measured.",
                       self.cli("verify", "--input", self.output).stdout)
         manifest["shards"][0]["binaries"].append(shard.GATEWAY)
         for reason in ("unique binary partition", "unsuccessful", "missing native gateway"):
@@ -314,9 +293,9 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertIn("archive checksum differs", self.run_shard(success=False).stderr)
         self.assertFalse(self.output.exists())
 
-    def test_process_signal_or_failed_nested_test_cannot_produce_a_receipt(self):
+    def test_process_signal_or_second_harness_cannot_produce_a_receipt(self):
         scenarios = {"terminated by signal": "os.kill(os.getpid(), signal.SIGTERM)",
-                     "nested execution failed": f"print({self.harness_output(nested_failed=True)!r}, end='')"}
+                     "second libtest start": f"print({HARNESS_OUTPUT * 2!r}, end='')"}
         for expected, program in scenarios.items():
             with self.subTest(expected=expected):
                 self.package(program)

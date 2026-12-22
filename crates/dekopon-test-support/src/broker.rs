@@ -189,7 +189,7 @@ pub fn next_broker_reply(
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Spools { .. }
-        | BrokerResponse::Generation { .. }) => {
+        | BrokerResponse::Generation(_)) => {
             return Some((
                 ResponseEnvelope {
                     api_version: response.api_version,

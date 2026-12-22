@@ -164,6 +164,32 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
         .unwrap()
 }
 
+pub(crate) async fn inspect_config(
+    root: &Path,
+    generation: CurrentGeneration,
+) -> dekopon_broker_protocol::gateway_control::ServingConfig {
+    let (signer, verifier) = signing_fixture(root, AUDIENCE).await;
+    let router = router(generation, verifier, None, crate::children::tests::idle());
+    let now = unix_seconds();
+    let token = signer
+        .sign_http(
+            AUDIENCE,
+            INSPECT_OPERATION,
+            &scope("reviewer", "first"),
+            now..now + 15,
+            None,
+        )
+        .unwrap();
+    let result = response(&router, token.expose(), INSPECT_PATH, false).await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(result.into_body(), 65536)
+        .await
+        .unwrap();
+    serde_json::from_slice::<AgentInspection>(&body)
+        .unwrap()
+        .config
+}
+
 #[tokio::test]
 async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authorization() {
     let directory = tempfile::tempdir().unwrap();
@@ -256,7 +282,15 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         );
     }
     let schema = openapi();
-    assert!(schema["paths"][INSPECT_PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["configuredModel"].is_object());
+    let fields = &schema["paths"][INSPECT_PATH]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"]["properties"];
+    assert!(fields["configuredModel"].is_object());
+    for daemon in ["gateway", "broker"] {
+        assert_eq!(
+            fields["config"]["properties"][daemon]["items"]["required"],
+            json!(["path", "blob"])
+        );
+    }
 }
 
 fn signed_variant(
@@ -345,19 +379,24 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
         ("reviewer", "console-smoke", Expected::BindingDenied),
         ("reviewer", "first", Expected::Redirect),
         ("reviewer", "first", Expected::Echo),
+        ("reviewer", "first", Expected::Config),
     ];
     for (ordinal, (agent, conversation, expected)) in cases.into_iter().enumerate() {
         let mut scope = scope(agent, conversation);
         scope.invocation = format!("inspect-{ordinal}").parse().unwrap();
         let invocation = scope.invocation.clone();
         let attested = inspect_attestation(scope, conversation);
+        let mut args = vec!["agent".to_owned(), "inspect".to_owned()];
+        if matches!(expected, Expected::Config) {
+            args.push("--config".to_owned());
+        }
         let outcome = broker
             .run_command(
                 &peer,
                 Some(&grant),
                 Some(&attested),
                 "dekopon",
-                &["agent".to_owned(), "inspect".to_owned()],
+                &args,
                 false,
             )
             .await
@@ -426,7 +465,7 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
         let bytes = stdout.join().unwrap();
         let sent_http = matches!(
             expected,
-            Expected::View(_) | Expected::Redirect | Expected::Echo
+            Expected::View(_) | Expected::Config | Expected::Redirect | Expected::Echo
         );
         assert_eq!(
             count.load(Ordering::Relaxed),
@@ -475,6 +514,7 @@ fn inspect_attestation(scope: Scope, conversation: &str) -> Attestation {
 #[derive(Clone, Copy)]
 enum Expected {
     View(&'static str),
+    Config,
     CapabilityDenied,
     RequestDenied,
     BindingDenied,
@@ -491,9 +531,17 @@ fn assert_inspect_outcome(
 ) {
     let (outcome, error) = match expected {
         Expected::View(model) => {
-            let view: AgentInspection = serde_json::from_slice(bytes).unwrap();
-            assert_eq!(view.agent.as_str(), agent);
-            assert_eq!(view.configured_model, model);
+            let view: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(view.as_object().unwrap().len(), 4);
+            assert_eq!(view["agent"], agent);
+            assert_eq!(view["configuredModel"], model);
+            assert!(view["maxSteps"].is_number());
+            assert!(view["maxCapabilityCalls"].is_number());
+            assert_eq!(result.exit_status, None, "{result:?}");
+            (InvocationOutcome::Succeeded, None)
+        }
+        Expected::Config => {
+            assert_eq!(bytes, b"gateway abc routes.yaml\nbroker def policy.cedar\n");
             assert_eq!(result.exit_status, None, "{result:?}");
             (InvocationOutcome::Succeeded, None)
         }
@@ -596,7 +644,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
             let observed = Arc::clone(&observed_tokens);
             async move {
                 assert_eq!(req.method(), Method::GET);
-                assert_eq!(req.uri().path(), INSPECT_PATH);
+                assert_eq!(req.uri(), INSPECT_PATH);
                 let assertion = req.headers()[AUTHORIZATION].to_str().unwrap().to_owned();
                 observed.lock().push(assertion.clone());
                 match ordinal {
@@ -610,7 +658,13 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
                         configured_model: assertion,
                         max_steps: 1,
                         max_capability_calls: 1,
+                        config: Default::default(),
                     })
+                    .into_response(),
+                    4 => axum::Json(json!({"config": {
+                        "gateway": [{"path":"routes.yaml", "blob":"abc"}],
+                        "broker": [{"path":"policy.cedar", "blob":"def"}]
+                    }}))
                     .into_response(),
                     _ => next.run(req).await,
                 }
