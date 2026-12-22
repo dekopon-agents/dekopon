@@ -94,10 +94,8 @@ impl StorageHost {
         if !eligible(&base, token, policies, now)? {
             return Ok(false);
         }
-        let mutex = crate::namespace_lock(&self.inner.namespace_locks, token);
-        let _guard = match mutex.try_lock() {
-            Some(guard) => guard,
-            None => return Ok(false),
+        let Ok(_guard) = self.inner.namespace_locks.try_lock([token.to_owned()]) else {
+            return Ok(false);
         };
         let lease = base.open_private("base.lock", false)?;
         let _lease = match FileLock::new(

@@ -29,6 +29,7 @@ const ROW_COUNT: usize = if TRACE_COMPILED_IN { SLOTS } else { 0 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     FileLock,
+    KeyedLock,
     Pool,
     Wait,
 }
@@ -38,6 +39,7 @@ impl Kind {
         match self {
             Self::Pool => "pool",
             Self::FileLock => "file_lock",
+            Self::KeyedLock => "keyed_lock",
             Self::Wait => "wait",
         }
     }
@@ -54,11 +56,17 @@ pub(crate) struct Primitive {
 struct Site {
     name: &'static str,
     kind: Kind,
+    caller: Caller,
+    blocked_by: Option<Caller>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Caller {
     file: &'static str,
     line: u32,
 }
 
-impl fmt::Display for Site {
+impl fmt::Display for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.file, self.line)
     }
@@ -69,6 +77,7 @@ static ROWS: [OnceLock<Box<Row>>; ROW_COUNT] = [const { OnceLock::new() }; ROW_C
 
 struct Row {
     site: Site,
+    slot: usize,
     writers: AtomicU64,
     counts: [Counts; 2],
 }
@@ -89,12 +98,14 @@ impl Site {
         if !TRACE_COMPILED_IN || !RECORDING.load(Relaxed) {
             return None;
         }
-        let hash = self.line.wrapping_mul(0x9e37_79b9) ^ (self.file.len() as u32).rotate_left(24);
+        let hash = self.caller.line.wrapping_mul(0x9e37_79b9)
+            ^ (self.caller.file.len() as u32).rotate_left(24);
         let start = (hash >> (u32::BITS - SLOTS.ilog2())) as usize;
-        for slot in ROWS[start..].iter().chain(&ROWS[..start]) {
-            let row = slot.get_or_init(|| {
+        for slot in (start..ROW_COUNT).chain(0..start) {
+            let row = ROWS[slot].get_or_init(|| {
                 Box::new(Row {
                     site: self,
+                    slot,
                     writers: AtomicU64::new(0),
                     counts: Default::default(),
                 })
@@ -117,7 +128,7 @@ impl Site {
             (Outcome::Refused, _) => {
                 counts.refused.fetch_add(1, Relaxed);
             }
-            (Outcome::Cancelled, Kind::FileLock | Kind::Pool) => {}
+            (Outcome::Cancelled, Kind::FileLock | Kind::KeyedLock | Kind::Pool) => {}
         }
         if let Some(waited) = waited {
             counts.contended.fetch_add(1, Relaxed);
@@ -153,8 +164,11 @@ impl Primitive {
             site: Site {
                 name: self.name,
                 kind: self.kind,
-                file: caller.file(),
-                line: caller.line(),
+                caller: Caller {
+                    file: caller.file(),
+                    line: caller.line(),
+                },
+                blocked_by: None,
             },
             threshold: self.hold_threshold,
             now,
@@ -163,6 +177,17 @@ impl Primitive {
 }
 
 impl Take {
+    pub fn slot(self) -> usize {
+        self.site.row().map_or(ROW_COUNT, |row| row.slot)
+    }
+
+    pub fn blocked_by(&mut self, slot: usize) {
+        self.site.blocked_by = ROWS
+            .get(slot)
+            .and_then(OnceLock::get)
+            .map(|row| row.site.caller);
+    }
+
     pub fn ready(self, waited: Option<Duration>) {
         self.site.count(Outcome::Acquired, waited, None);
     }
@@ -209,7 +234,7 @@ impl Drop for Hold {
                 target: "sync", "sync.hold",
                 sync.name = site.name,
                 sync.kind = site.kind.name(),
-                sync.site = %site,
+                sync.site = %site.caller,
                 sync.hold_ms = elapsed.as_millis() as u64,
             ));
         }
@@ -238,6 +263,10 @@ pub(crate) fn async_now() -> Instant {
 }
 
 impl Wait {
+    pub fn elapsed(&self) -> Duration {
+        (self.now)().duration_since(self.started)
+    }
+
     pub fn open(&mut self, elapsed: Duration) {
         let began = if let Some((span, began)) = self.slice.take() {
             close(span, elapsed.saturating_sub(began), "waiting");
@@ -250,7 +279,8 @@ impl Wait {
             target: "sync", "sync.wait",
             sync.name = self.site.name,
             sync.kind = self.site.kind.name(),
-            sync.site = %self.site,
+            sync.site = %self.site.caller,
+            sync.blocked_by = self.site.blocked_by.map(field::display),
             sync.capacity = capacity,
             sync.depth = depth,
             sync.wait_ms = field::Empty,
@@ -289,7 +319,7 @@ impl Wait {
     }
 
     pub fn acquired(mut self) -> Duration {
-        let elapsed = (self.now)().duration_since(self.started);
+        let elapsed = self.elapsed();
         self.finish(Outcome::Acquired, elapsed);
         elapsed
     }
@@ -326,10 +356,7 @@ fn close(span: Span, elapsed: Duration, outcome: &'static str) {
 impl Drop for Wait {
     fn drop(&mut self) {
         match self.outcome {
-            Outcome::Cancelled => self.finish(
-                Outcome::Cancelled,
-                (self.now)().duration_since(self.started),
-            ),
+            Outcome::Cancelled => self.finish(Outcome::Cancelled, self.elapsed()),
             Outcome::Acquired | Outcome::Refused => {}
         }
     }
@@ -392,7 +419,8 @@ impl Row {
             name: "sync.site", target: "sync", Level::TRACE,
             sync.name = self.site.name,
             sync.kind = self.site.kind.name(),
-            sync.site = %self.site,
+            sync.site = %self.site.caller,
+            sync.blocked_by = self.site.blocked_by.map(field::display),
             sync.acquired = acquired,
             sync.hold_us = hold_us,
             sync.hold_max_us = hold_max_us,
@@ -408,7 +436,7 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FileLock, FileLockError, Pool, wait};
+    use crate::{FileLock, FileLockError, KeyedLock, Pool, wait};
     use dekopon_test_support::{CaptureLayer, Record};
     use std::future::pending;
     use tracing_subscriber::prelude::*;
@@ -422,12 +450,16 @@ mod tests {
         (capture, guard)
     }
 
-    async fn row(capture: &CaptureLayer, name: &str) -> Record {
+    async fn emit_rows(name: &str) {
         for row in ROWS.iter().filter_map(OnceLock::get) {
             if row.site.name == name && row.changed() {
                 row.emit().await;
             }
         }
+    }
+
+    async fn row(capture: &CaptureLayer, name: &str) -> Record {
+        emit_rows(name).await;
         let mut events = capture.events_where("sync", &[("sync.name", name)]);
         assert_eq!(events.len(), 1);
         events.pop().unwrap()
@@ -601,6 +633,116 @@ mod tests {
             assert_eq!(event.field("sync.acquired"), Some("2"));
             assert_eq!(event.field("sync.hold_us"), Some("1500"));
             assert_eq!(event.field("sync.hold_max_us"), Some("1000"));
+        }
+    }
+
+    #[tokio::test]
+    async fn three_free_keys_count_once_at_the_callers_line() {
+        let (capture, _guard) = capture();
+        let lock = KeyedLock::new("test.three", Duration::ZERO);
+        let line = line!() + 1;
+        drop(lock.lock([3, 1, 2], None).unwrap());
+        if TRACE_COMPILED_IN {
+            let event = row(&capture, "test.three").await;
+            let caller = format!("{}:{line}", file!());
+            assert_eq!(event.field("sync.site"), Some(caller.as_str()));
+            assert_eq!(event.field("sync.kind"), Some("keyed_lock"));
+            assert_eq!(event.field("sync.acquired"), Some("1"));
+            assert_eq!(event.field("sync.contended"), Some("0"));
+            assert_eq!(event.field("sync.blocked_by"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyed_wait_and_its_row_name_the_holders_take() {
+        let (capture, _guard) = capture();
+        let lock = KeyedLock::new("test.pair", Duration::from_secs(3));
+        let holder = format!("{}:{}", file!(), line!() + 1);
+        let held = lock.try_lock(['a']).unwrap();
+        let waiter = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _subscriber = tracing_subscriber::registry()
+                    .with(capture.clone())
+                    .set_default();
+                let caller = format!("{}:{}", file!(), line!() + 1);
+                drop(lock.lock(['a', 'b'], None).unwrap());
+                caller
+            });
+            let until = Instant::now() + Duration::from_secs(2);
+            while TRACE_COMPILED_IN && capture.spans().is_empty() {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            drop(held);
+            worker.join().unwrap()
+        });
+        if !TRACE_COMPILED_IN {
+            assert!(capture.records().is_empty());
+            return;
+        }
+        let spans = capture.records();
+        let waits = spans
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Record::Span {
+                        name: "sync.wait",
+                        ..
+                    }
+                ) && r.field("sync.site").is_some()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].field("sync.site"), Some(waiter.as_str()));
+        assert_eq!(waits[0].field("sync.blocked_by"), Some(holder.as_str()));
+        assert_eq!(waits[0].field("sync.depth"), Some("1"));
+        assert_eq!(values(&spans, "sync.outcome"), ["acquired"]);
+        assert!(spans.iter().any(|r| matches!(
+            r,
+            Record::Span {
+                name: "sync.hold",
+                ..
+            }
+        ) && r.field("sync.site") == Some(holder.as_str())));
+        emit_rows("test.pair").await;
+        let rows = capture.events_where("sync", &[("sync.name", "test.pair")]);
+        assert_eq!(rows.len(), 2);
+        let pair = rows
+            .iter()
+            .find(|r| r.field("sync.site") == Some(waiter.as_str()))
+            .unwrap();
+        assert_eq!(pair.field("sync.blocked_by"), Some(holder.as_str()));
+        assert_eq!(pair.field("sync.contended"), Some("1"));
+        assert_eq!(pair.field("sync.acquired"), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn one_try_site_counts_refusals_separately_for_each_holder() {
+        let (capture, _guard) = capture();
+        let lock = KeyedLock::new("test.try", Duration::from_secs(1));
+        let first = format!("{}:{}", file!(), line!() + 1);
+        let a = lock.try_lock(['a']).unwrap();
+        let second = format!("{}:{}", file!(), line!() + 1);
+        let b = lock.try_lock(['b']).unwrap();
+        for key in ['a', 'b'] {
+            assert!(lock.try_lock([key]).is_err());
+        }
+        assert!(capture.spans().is_empty());
+        drop((a, b));
+        if TRACE_COMPILED_IN {
+            emit_rows("test.try").await;
+            let rows =
+                capture.events_where("sync", &[("sync.name", "test.try"), ("sync.refused", "1")]);
+            assert_eq!(rows.len(), 2);
+            for caller in [first, second] {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.field("sync.blocked_by") == Some(caller.as_str())
+                            && r.field("sync.contended") == Some("1")
+                            && r.field("sync.refused") == Some("1"))
+                );
+            }
         }
     }
 

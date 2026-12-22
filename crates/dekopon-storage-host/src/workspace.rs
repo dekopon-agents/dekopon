@@ -15,12 +15,12 @@ use std::{
 
 use dekopon_capability::{StorageAccess, StorageRetention};
 use dekopon_core::{InvocationId, spool::SpoolInfo};
+use dekopon_sync::{KeyedLock, KeyedLockGuard, Refused};
 
 use crate::{
     RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
     fs_quota::{BrokerLedger, FsConfig, PoolLedger, PoolUsage, QuotaLimit, QuotaRefusal},
     key::{DOMAIN_DECISION_EVIDENCE, commitment},
-    path_lock::{LockSnapshot, LockStats, PathLocks},
     pool_identity::{PoolCarry, PoolIdentity},
     workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
@@ -179,7 +179,7 @@ pub enum StageFrom {
 #[derive(Debug)]
 struct Shared {
     ledger: BrokerLedger,
-    lock_stats: LockStats,
+    lock_timeout: Duration,
     stage_seq: AtomicU64,
 }
 
@@ -215,7 +215,8 @@ fn private_dir(path: &Path) -> io::Result<()> {
 
 impl Workspace {
     // Stage files were never committed, so boot deletes them.
-    pub(crate) fn boot(root: &Path, config: FsConfig) -> Result<Self, StorageHostError> {
+    pub(crate) fn boot(root: &Path, limits: &StorageLimits) -> Result<Self, StorageHostError> {
+        let config = limits.fs.clone();
         let io_error = |path: &Path| {
             let path = path.to_owned();
             move |source| StorageHostError::RootIo { path, source }
@@ -253,7 +254,7 @@ impl Workspace {
         }
         let shared = Arc::new(Shared {
             ledger: BrokerLedger::new(&config, root.to_owned(), total),
-            lock_stats: LockStats::default(),
+            lock_timeout: Duration::from_millis(limits.lock_timeout_ms),
             stage_seq: AtomicU64::new(0),
         });
         let pools = counted
@@ -456,10 +457,6 @@ impl Workspace {
             pool.remove_recorded(Some(id))?;
         }
         Ok(())
-    }
-
-    pub(crate) fn lock_stats(&self) -> LockSnapshot {
-        self.shared.lock_stats.snapshot()
     }
 
     pub(crate) fn used_bytes(&self) -> u64 {
@@ -713,7 +710,7 @@ pub struct PoolState {
     tree: PathBuf,
     stage: PathBuf,
     ledger: PoolLedger,
-    locks: PathLocks,
+    locks: KeyedLock<WsPath>,
     shared: Arc<Shared>,
     spools: Mutex<VecDeque<SpoolRecord>>,
 }
@@ -872,7 +869,7 @@ impl PoolState {
             dir,
             identity,
             ledger: PoolLedger::new(limits, bytes, entries),
-            locks: PathLocks::default(),
+            locks: KeyedLock::new("workspace.paths", shared.lock_timeout),
             shared: Arc::clone(shared),
             spools: Mutex::new(spools),
         }
@@ -916,6 +913,21 @@ impl Pool {
 }
 
 impl PoolState {
+    #[track_caller]
+    fn lock_paths(&self, paths: &[&WsPath]) -> Result<KeyedLockGuard<'_, WsPath>, WorkspaceError> {
+        self.locks
+            .lock(paths.iter().flat_map(|path| path.with_ancestors()), None)
+            .map_err(|Refused { .. }| {
+                let path = paths
+                    .first()
+                    .map_or_else(|| "/".to_owned(), ToString::to_string);
+                WorkspaceError {
+                    path,
+                    failure: Failure::Io,
+                }
+            })
+    }
+
     fn recorded(&self, record: &SpoolRecord) -> Result<Option<fs::Metadata>, WorkspaceError> {
         match fs::symlink_metadata(self.host_path(&record.path)) {
             Ok(meta) => Ok(record.matches(&meta).then_some(meta)),
@@ -940,7 +952,7 @@ impl PoolState {
             .position(|record| id.is_none_or(|id| record.id == id))
         {
             let record = &spools[index];
-            let _guard = self.locks.lock(&[&record.path], &self.shared.lock_stats);
+            let _guard = self.lock_paths(&[&record.path])?;
             if let Some(meta) = self.recorded(record)? {
                 fs::remove_file(self.host_path(&record.path))
                     .map_err(host_failure(&record.path))?;
@@ -1171,7 +1183,7 @@ impl PoolState {
         if path.is_root() {
             return Err(WorkspaceError::new(&path, Failure::AlreadyExists));
         }
-        let _guard = self.locks.lock(&[&path], &self.shared.lock_stats);
+        let _guard = self.lock_paths(&[&path])?;
         BrokerLedger::reserve_entry(&self.ledger).map_err(|refusal| self.refuse(&path, refusal))?;
         DirBuilder::new()
             .mode(0o700)
@@ -1214,7 +1226,7 @@ impl PoolState {
             return Err(WorkspaceError::new(&path, Failure::InvalidPath));
         }
         let host = self.host_path(&path);
-        let _guard = self.locks.lock(&[&path], &self.shared.lock_stats);
+        let _guard = self.lock_paths(&[&path])?;
         let meta = fs::symlink_metadata(&host).map_err(host_failure(&path))?;
         if meta.is_dir() {
             fs::remove_dir(&host).map_err(host_failure(&path))?;
@@ -1241,7 +1253,7 @@ impl PoolState {
         if to.starts_with(&from) {
             return Err(WorkspaceError::new(&to, Failure::InvalidPath));
         }
-        let _guard = self.locks.lock(&[&from, &to], &self.shared.lock_stats);
+        let _guard = self.lock_paths(&[&from, &to])?;
         let source_path = self.host_path(&from);
         let destination = self.host_path(&to);
         let source = fs::symlink_metadata(&source_path).map_err(host_failure(&from))?;
@@ -1522,7 +1534,7 @@ fn publish_all(
         .iter()
         .map(|staging| &staging.path)
         .collect::<Vec<_>>();
-    let _guard = pool.locks.lock(&paths, &pool.shared.lock_stats);
+    let _guard = pool.lock_paths(&paths)?;
     let mut swaps = Vec::with_capacity(writes.len());
     for staging in &writes {
         match swap_in(pool, staging) {
@@ -1652,7 +1664,7 @@ impl StagedFile {
         let mut staging = self.staging;
         staging.reconcile()?;
         let pool = Arc::clone(&staging.pool);
-        let _guard = pool.locks.lock(&[&staging.path], &pool.shared.lock_stats);
+        let _guard = pool.lock_paths(&[&staging.path])?;
         let dest = pool.host_path(&staging.path);
         match fs::symlink_metadata(&dest) {
             Ok(_) => return Ok(false),
@@ -1899,10 +1911,107 @@ mod tests {
     }
 
     #[test]
+    fn a_held_path_allows_reading_and_staging_but_publish_times_out_as_io() {
+        use dekopon_test_support::{CaptureLayer, Record};
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let limits = StorageLimits {
+            lock_timeout_ms: 20,
+            ..StorageLimits::default()
+        };
+        let workspace = Workspace::boot(dir.path(), &limits).unwrap();
+        let pool = pool(&workspace);
+        put(&pool, "file", b"old");
+        let held = pool
+            .locks
+            .try_lock([WsPath::parse("file").unwrap()])
+            .unwrap();
+        let current = pool.open("file").unwrap();
+        assert_eq!(current.read_at(0, 8).unwrap(), b"old");
+        let mut staged = pool.stage("file", StageFrom::Empty).unwrap();
+        staged.write_at(0, b"replacement").unwrap();
+
+        let capture = CaptureLayer::new();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            staged.publish().unwrap_err(),
+            WorkspaceError::at("/file", Failure::Io)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(limits.lock_timeout_ms));
+        let spans = capture.records();
+        if tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE {
+            let waits = spans
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        Record::Span {
+                            name: "sync.wait",
+                            ..
+                        }
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                waits
+                    .iter()
+                    .filter_map(|r| r.field("sync.name"))
+                    .collect::<Vec<_>>(),
+                ["workspace.paths"]
+            );
+            assert_eq!(
+                waits
+                    .iter()
+                    .filter_map(|r| r.field("sync.outcome"))
+                    .collect::<Vec<_>>(),
+                ["refused"]
+            );
+        }
+        assert_eq!(pool.open("file").unwrap().read_at(0, 8).unwrap(), b"old");
+        assert_eq!(pool.usage().used_bytes, 3);
+        assert_eq!(pool.usage().files, 1);
+        drop(held);
+        put(&pool, "file", b"retry");
+        assert_eq!(pool.open("file").unwrap().read_at(0, 8).unwrap(), b"retry");
+    }
+
+    #[test]
+    fn writers_share_ancestor_keys_only_in_the_same_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = StorageLimits {
+            lock_timeout_ms: 10,
+            ..StorageLimits::default()
+        };
+        let workspace = Workspace::boot(dir.path(), &limits).unwrap();
+        let pool = channel_pool(&workspace, "first");
+        let other = channel_pool(&workspace, "second");
+        pool.create_directory("dir").unwrap();
+        let _held = pool
+            .lock_paths(&[&WsPath::parse("dir/a").unwrap()])
+            .unwrap();
+        other.create_directory("dir").unwrap();
+        put(&other, "dir/a", b"other");
+        put(&pool, "file", b"original");
+        assert_eq!(
+            pool.rename("file", "dir/b").unwrap_err().failure,
+            Failure::Io
+        );
+        assert_eq!(
+            pool.open("file").unwrap().read_at(0, 8).unwrap(),
+            b"original"
+        );
+        assert!(pool.stat("dir/b").unwrap().is_none());
+    }
+
+    #[test]
     fn a_directory_rename_counts_encoded_bytes_through_the_last_empty_directory() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let workspace = Workspace::boot(&root, FsConfig::default()).unwrap();
+        let workspace = Workspace::boot(&root, &StorageLimits::default()).unwrap();
         let pool = pool(&workspace);
         pool.create_directory("d").unwrap();
         let mut suffix = String::new();
@@ -1960,7 +2069,14 @@ mod tests {
             min_free_disk_bytes: FLOOR,
             ..FsConfig::default()
         };
-        let workspace = Workspace::boot(dir.path(), config).unwrap();
+        let workspace = Workspace::boot(
+            dir.path(),
+            &StorageLimits {
+                fs: config,
+                ..StorageLimits::default()
+            },
+        )
+        .unwrap();
         let headroom = |bytes| {
             workspace
                 .shared
@@ -2009,7 +2125,7 @@ mod tests {
     #[test]
     fn a_failed_record_write_never_publishes_a_spool() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let workspace = Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
         let pool = pool(&workspace);
         let source = tempfile::tempfile().unwrap();
         source.write_all_at(b"abc", 0).unwrap();
@@ -2022,7 +2138,7 @@ mod tests {
     #[test]
     fn a_restart_between_record_and_publish_discards_the_unpublished_spool() {
         let dir = tempfile::tempdir().unwrap();
-        let boot = || Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let boot = || Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
         let workspace = boot();
         let source = tempfile::tempfile().unwrap();
         source.write_all_at(b"abc", 0).unwrap();
@@ -2091,7 +2207,7 @@ mod tests {
     #[test]
     fn a_carry_copies_the_bytes_of_the_source_file_whose_mtime_it_checked() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let workspace = Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
         let source = channel_pool(&workspace, "c");
         put(&source, "plan.md", b"before the move");
         let checked = fs::metadata(host(&source, "plan.md"))
@@ -2125,7 +2241,7 @@ mod tests {
     #[test]
     fn a_destination_file_published_after_the_carry_checked_its_path_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let workspace = Workspace::boot(dir.path(), &StorageLimits::default()).unwrap();
         put(&channel_pool(&workspace, "c"), "plan.md", b"source copy");
         let destination = channel_pool(&workspace, "moved");
         let publishing = Arc::clone(&destination);

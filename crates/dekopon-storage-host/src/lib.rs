@@ -33,14 +33,15 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use parking_lot::{Mutex, MutexGuard};
+use dekopon_sync::{KeyedLock, Refused};
+use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt,
     fs::File,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub use dekopon_capability::ContinuityPolicy;
@@ -58,7 +59,6 @@ mod jsonl;
 mod key;
 mod layout;
 mod namespace;
-mod path_lock;
 mod pool_identity;
 mod quota;
 mod sweep;
@@ -73,7 +73,6 @@ pub use fs_quota::{
 pub use handle::StorageHandle;
 pub use jsonl::JsonlChunk;
 pub use namespace::{StorageCopyError, copy_agent_database};
-pub use path_lock::LockSnapshot;
 pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsolation};
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
@@ -531,7 +530,7 @@ struct HostInner {
     layout: Layout,
     ledger: Arc<QuotaLedger>,
     limits: StorageLimits,
-    namespace_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    namespace_locks: KeyedLock<String>,
     namespace_observation_lock: Mutex<()>,
     workspace: workspace::Workspace,
 }
@@ -563,8 +562,7 @@ impl StorageHost {
             storage.namespace.limit = limits.max_namespaces,
             "storage.namespace.capacity"
         );
-        let workspace =
-            workspace::Workspace::boot(&root.join(layout::WORKSPACE), limits.fs.clone())?;
+        let workspace = workspace::Workspace::boot(&root.join(layout::WORKSPACE), &limits)?;
         let ledger = QuotaLedger::new(limits.clone(), usage);
         #[allow(
             clippy::map_err_ignore,
@@ -579,8 +577,11 @@ impl StorageHost {
                 id,
                 layout,
                 ledger,
+                namespace_locks: KeyedLock::new(
+                    "storage.namespaces",
+                    Duration::from_millis(limits.lock_timeout_ms),
+                ),
                 limits,
-                namespace_locks: Mutex::new(BTreeMap::new()),
                 namespace_observation_lock: Mutex::new(()),
                 workspace,
             }),
@@ -644,8 +645,11 @@ impl StorageHost {
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
         let deadline = deadline_after(self.inner.limits.lock_timeout_ms)?;
-        let namespace_lock = namespace_lock(&self.inner.namespace_locks, &base);
-        let _namespace = lock_before(&namespace_lock, deadline)?;
+        let _namespace = self
+            .inner
+            .namespace_locks
+            .lock([base.clone()], Some(deadline))
+            .map_err(|Refused { .. }| StorageHostError::Timeout)?;
         let mut namespace_reservation = Some({
             // The observation lock is dropped before any base lease wait, preserving concurrency
             // between distinct namespaces.
@@ -867,11 +871,6 @@ impl StorageHost {
         self.inner.workspace.used_bytes()
     }
 
-    #[must_use]
-    pub fn workspace_lock_stats(&self) -> LockSnapshot {
-        self.inner.workspace.lock_stats()
-    }
-
     pub fn flush_workspace(&self) {
         self.inner.workspace.flush();
     }
@@ -891,34 +890,6 @@ impl StorageHost {
     pub fn limits(&self) -> &StorageLimits {
         &self.inner.limits
     }
-}
-
-fn lock_before(
-    lock: &Mutex<()>,
-    deadline: Instant,
-) -> Result<MutexGuard<'_, ()>, StorageHostError> {
-    loop {
-        match lock.try_lock() {
-            Some(guard) => return Ok(guard),
-            None if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            None => return Err(StorageHostError::Timeout),
-        }
-    }
-}
-
-fn namespace_lock(
-    registry: &Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-    base: &str,
-) -> Arc<Mutex<()>> {
-    let mut locks = registry.lock();
-    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-    Arc::clone(
-        locks
-            .entry(base.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
 }
 
 pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostError> {
