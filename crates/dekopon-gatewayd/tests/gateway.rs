@@ -524,6 +524,17 @@ impl Audit {
             .collect()
     }
 
+    fn agent_turns(&self) -> usize {
+        self.capture
+            .spans()
+            .iter()
+            .filter(|(name, fields)| {
+                *name == "gateway.session"
+                    && fields.contains("gen_ai.operation.name=\"invoke_agent\"")
+            })
+            .count()
+    }
+
     fn broker_records(&self) -> Vec<String> {
         self.capture
             .records()
@@ -811,6 +822,8 @@ struct Timing {
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
     route_seen_only: bool,
+    steering: Option<&'static str>,
+    shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
     model_delay: Duration,
@@ -997,6 +1010,12 @@ async fn boot_with(
     );
     let gateway_path = directory.path().join("dekopon-gatewayd.json");
     let mut config = gateway_config_with(directory.path(), uid, &endpoint, progress_detail, stream);
+    if let Some(steering) = timing.steering {
+        config["routes"][0]["steering"] = json!(steering);
+    }
+    if let Some(grace) = timing.shutdown_grace_ms {
+        config["shutdownGraceMs"] = json!(grace);
+    }
     if let Some(conversation) = &timing.route_conversation {
         config["routes"][0]["conversation"] = conversation.clone();
     }
@@ -1949,6 +1968,72 @@ async fn route_only_seen_reaches_the_local_steer_frame() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    async fn request(
+        socket: PathBuf,
+        text: &str,
+    ) -> tokio::io::Lines<BufReader<tokio::net::UnixStream>> {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let request = json!({"subject": MAPPED_SUBJECT, "text": text});
+        stream
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        BufReader::new(stream).lines()
+    }
+
+    let audit = Audit::exclusive().await;
+    let hold = ModelHold::new();
+    let fixture = boot_with(
+        temporary(),
+        vec![final_answer("held")],
+        "plain",
+        false,
+        &Timing {
+            model_hold: Some(hold.clone()),
+            steering: Some("queue"),
+            shutdown_grace_ms: Some(2_000),
+            ..Timing::default()
+        },
+    )
+    .await;
+    let active = request(fixture.socket(), "active").await;
+    hold.wait_until_entered().await;
+    let mut queued = request(fixture.socket(), "queued").await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let ack = queued.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&ack).unwrap(),
+            json!({"reaction": true})
+        );
+        fixture.shutdown().await;
+        let mut replies = Vec::new();
+        for mut socket in [active, queued] {
+            let mut answers = Vec::new();
+            while let Some(line) = socket.next_line().await.unwrap() {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if let Some(reply) = frame.get("reply") {
+                    answers.push(reply.clone());
+                }
+            }
+            replies.push(answers);
+        }
+        let stopped = "Stopped. Anything I already did was not undone.";
+        assert_eq!(replies, [[stopped], [stopped]]);
+    })
+    .await
+    .expect("both sockets close after the drain");
+    assert!(
+        audit
+            .find("gateway.admission", &[("outcome", "\"queued\"")])
+            .is_some()
+    );
+    assert_eq!(audit.agent_turns(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_local_message_steers_one_run_and_reaches_its_second_model_request() {
     let audit = Audit::exclusive().await;
     let hold = ModelHold::new();
@@ -2006,16 +2091,7 @@ async fn a_second_local_message_steers_one_run_and_reaches_its_second_model_requ
             .find("gateway.admission", &[("outcome", "\"steered\"")])
             .is_some()
     );
-    assert_eq!(
-        audit
-            .capture
-            .spans()
-            .iter()
-            .filter(|(name, fields)| *name == "gateway.session"
-                && fields.contains("gen_ai.operation.name=\"invoke_agent\""))
-            .count(),
-        1
-    );
+    assert_eq!(audit.agent_turns(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
