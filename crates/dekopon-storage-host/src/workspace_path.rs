@@ -42,6 +42,18 @@ impl WsPath {
         self.components.is_empty()
     }
 
+    pub(crate) fn depth(&self) -> usize {
+        self.components.len()
+    }
+
+    pub(crate) fn encoded_below(&self, root: &Self) -> PathBuf {
+        self.components
+            .iter()
+            .skip(root.components.len())
+            .map(|part| encode_component(part))
+            .collect()
+    }
+
     pub(crate) fn encoded(&self) -> PathBuf {
         self.components
             .iter()

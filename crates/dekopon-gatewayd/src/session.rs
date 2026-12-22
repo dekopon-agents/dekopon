@@ -2551,10 +2551,13 @@ impl Turn {
     }
 }
 
-struct TakenSteer {
-    text: String,
-    room_text: Option<(String, String)>,
-    arrived: Vec<u64>,
+enum TakenSteer {
+    Person {
+        text: String,
+        room_text: Option<(String, String)>,
+        arrived: Vec<u64>,
+    },
+    Notice,
 }
 
 struct SessionSteers {
@@ -2669,7 +2672,7 @@ impl SessionSteers {
             stop: None,
         }
         .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
-        self.raw_texts.lock().push(TakenSteer {
+        self.raw_texts.lock().push(TakenSteer::Person {
             room_text: None,
             text: late.text,
             arrived: registered.arrived,
@@ -2689,6 +2692,7 @@ impl SessionSteers {
                 if let Some(receipt) = receipt {
                     self.spools.notice(&receipt.result.output.receipt);
                 }
+                self.raw_texts.lock().push(TakenSteer::Notice);
                 return Steer::Notice(steer.text);
             }
             MessageId::Native(id) | MessageId::Follow(id, _) => {
@@ -2744,7 +2748,7 @@ impl SessionSteers {
                     attributed_prompt(participant, room.authored()),
                 )
             });
-        self.raw_texts.lock().push(TakenSteer {
+        self.raw_texts.lock().push(TakenSteer::Person {
             room_text,
             text: steer.text,
             arrived: registered.arrived,
@@ -2755,8 +2759,13 @@ impl SessionSteers {
     fn user_text(&self, prompt: &str) -> String {
         let mut text = prompt.to_owned();
         for steer in self.raw_texts.lock().iter() {
-            text.push_str("\n\n");
-            text.push_str(&steer.text);
+            match steer {
+                TakenSteer::Person { text: raw, .. } => {
+                    text.push_str("\n\n");
+                    text.push_str(raw);
+                }
+                TakenSteer::Notice => {}
+            }
         }
         text
     }
@@ -4590,13 +4599,10 @@ async fn session_turn(
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
                     arrivals: std::iter::once(registered.arrived)
-                        .chain(
-                            steers
-                                .raw_texts
-                                .lock()
-                                .iter_mut()
-                                .map(|steer| std::mem::take(&mut steer.arrived)),
-                        )
+                        .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
+                            TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
+                            TakenSteer::Notice => Vec::new(),
+                        }))
                         .collect(),
                     attachments: route
                         .memory_knobs

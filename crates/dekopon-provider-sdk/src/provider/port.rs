@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::io;
 
 use crate::storage::workspace::{
-    EntryStat, FileWrite, Listing, PoolUsage, StageFrom, StorageError,
+    EntryStat, Expect, Listing, Op, PoolUsage, StageFrom, StorageError,
 };
 
 pub trait Port {
@@ -42,7 +42,12 @@ pub trait Port {
 pub trait NativeWorkspace {
     fn open(&mut self, path: &str) -> Result<u32, StorageError>;
     fn stage(&mut self, path: &str, start: StageFrom) -> Result<u32, StorageError>;
-    fn commit_files(&mut self, files: &[FileWrite]) -> Result<(), StorageError>;
+    fn queue(&mut self, ops: &[Op]) -> Result<(), StorageError>;
+    fn commit(
+        &mut self,
+        staged: u32,
+        expect: Expect<&crate::storage::workspace::File>,
+    ) -> Result<(), StorageError>;
     fn stat(&mut self, path: &str) -> Result<Option<EntryStat>, StorageError>;
     fn list(
         &mut self,
@@ -71,7 +76,6 @@ pub trait NativeWorkspace {
     ) -> Result<Vec<u8>, StorageError>;
     fn stat_staged(&mut self, staged: u32) -> Result<EntryStat, StorageError>;
     fn publish(&mut self, staged: u32) -> Result<(), StorageError>;
-    fn commit(&mut self, staged: u32) -> Result<(), StorageError>;
     fn discard(&mut self, staged: u32);
     fn drop_staged(&mut self, staged: u32);
 }
@@ -206,7 +210,7 @@ pub(crate) fn signed_download(
 pub(crate) mod workspace {
     use super::{CURRENT, NativeWorkspace};
     use crate::storage::workspace::{
-        EntryStat, FileWrite, Listing, PoolUsage, StageFrom, StorageError,
+        EntryStat, Expect, Listing, Op, PoolUsage, StageFrom, StorageError,
     };
 
     fn call<R>(work: impl FnOnce(&mut dyn NativeWorkspace) -> R) -> R {
@@ -247,6 +251,9 @@ pub(crate) mod workspace {
     pub(crate) struct File(u32);
 
     impl File {
+        pub(crate) fn handle(&self) -> u32 {
+            self.0
+        }
         pub(crate) fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
             call(|host| host.read_file(self.0, offset, max_bytes))
         }
@@ -276,8 +283,11 @@ pub(crate) mod workspace {
         pub(crate) fn publish(&self) -> Result<(), StorageError> {
             call(|host| host.publish(self.0))
         }
-        pub(crate) fn commit(&self) -> Result<(), StorageError> {
-            call(|host| host.commit(self.0))
+        pub(crate) fn commit(
+            &self,
+            expect: Expect<&crate::storage::workspace::File>,
+        ) -> Result<(), StorageError> {
+            call(|host| host.commit(self.0, expect))
         }
         pub(crate) fn discard(&self) {
             call(|host| host.discard(self.0));
@@ -296,8 +306,8 @@ pub(crate) mod workspace {
     pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
         call(|host| host.stage(path, start)).map(StagedFile)
     }
-    pub(crate) fn commit_files(files: &[FileWrite]) -> Result<(), StorageError> {
-        call(|host| host.commit_files(files))
+    pub(crate) fn queue(ops: &[Op]) -> Result<(), StorageError> {
+        call(|host| host.queue(ops))
     }
     pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
         call(|host| host.stat(path))

@@ -76,7 +76,7 @@ impl<K: Ord> KeyedLock<K> {
     pub fn try_lock(
         &self,
         keys: impl IntoIterator<Item = K>,
-    ) -> Result<KeyedLockGuard<'_, K>, Refused> {
+    ) -> Result<KeyedLockGuard<'_, K>, Refused<Arc<K>>> {
         self.lock(keys, Some(Instant::now()))
     }
 
@@ -85,7 +85,7 @@ impl<K: Ord> KeyedLock<K> {
         &self,
         keys: impl IntoIterator<Item = K>,
         deadline: Option<Instant>,
-    ) -> Result<KeyedLockGuard<'_, K>, Refused> {
+    ) -> Result<KeyedLockGuard<'_, K>, Refused<Arc<K>>> {
         let start = Instant::now();
         let budget = deadline.map_or(self.timeout, |at| {
             self.timeout.min(at.saturating_duration_since(start))
@@ -104,7 +104,7 @@ impl<K: Ord> KeyedLock<K> {
             let name = Arc::new(name);
             let mut registry = self.keys.lock();
             let key = Arc::clone(registry.entry(Arc::clone(&name)).or_default());
-            let key = &guard.keys.push_mut((name, key)).1;
+            let (name, key) = guard.keys.push_mut((name, key));
             let acquired = if let Some(acquired) = key.mutex.try_lock_arc() {
                 acquired
             } else {
@@ -124,6 +124,7 @@ impl<K: Ord> KeyedLock<K> {
                     };
                     wait.refused(waited);
                     return Err(Refused {
+                        key: Arc::clone(name),
                         name: self.primitive.name,
                         kind: self.primitive.kind,
                         capacity: 1,

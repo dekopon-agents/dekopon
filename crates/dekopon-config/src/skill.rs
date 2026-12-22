@@ -16,10 +16,18 @@ use crate::{Projection, ProjectionError};
 
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SkillOpening {
+    OnDemand,
+    Open,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Skill {
     name: SkillId,
+    #[serde(skip)]
+    pub(super) opening: SkillOpening,
     description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     license: Option<String>,
@@ -46,6 +54,14 @@ pub struct SkillResource {
 }
 
 impl Skill {
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        match self.opening {
+            SkillOpening::Open => true,
+            SkillOpening::OnDemand => false,
+        }
+    }
+
     #[must_use]
     pub fn name(&self) -> &SkillId {
         &self.name
@@ -309,6 +325,7 @@ fn load_tree(declared: &Path, directory: &Path, tree: Tree<'_>) -> Result<Skill,
 
     Ok(Skill {
         name,
+        opening: SkillOpening::OnDemand,
         description,
         license: front_matter
             .license

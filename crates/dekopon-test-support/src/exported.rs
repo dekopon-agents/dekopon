@@ -45,6 +45,22 @@ impl ExportedSpans {
             .collect()
     }
 
+    #[must_use]
+    pub fn find(&self, name: &str, attributes: &[(&str, &str)]) -> Option<SpanData> {
+        self.0
+            .lock()
+            .iter()
+            .find(|span| {
+                span.name == name
+                    && attributes.iter().all(|&(key, value)| {
+                        span.attributes
+                            .iter()
+                            .any(|item| item.key.as_str() == key && item.value.as_str() == value)
+                    })
+            })
+            .cloned()
+    }
+
     pub fn clear(&self) {
         self.0.lock().clear();
     }

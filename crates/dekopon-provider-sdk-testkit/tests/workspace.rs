@@ -6,7 +6,7 @@ use dekopon_provider_sdk::{
     clap::Parser,
     provider::{
         Capability, Code, Failure, Proposal, Provider, Stdout, Storage, Usage, Workspace,
-        workspace::{EntryKind, Failure as Refused, FileWrite, StageFrom, StorageError},
+        workspace::{EntryKind, Expect, Failure as Refused, Op, StageFrom, StorageError},
     },
 };
 use dekopon_provider_sdk_testkit::{Native, StorageAccess, Workspace as Pool};
@@ -34,6 +34,9 @@ enum Name {
     Read,
     Batch,
     ReadBatch,
+    Queue,
+    ReadQueue,
+    Conflict,
 }
 
 enum Broke {
@@ -94,15 +97,37 @@ impl Capability for Step {
             Name::CommitThenFail => {
                 let staged = pool.stage("notes/a.txt", StageFrom::Empty)?;
                 staged.write_at(0, b"lost")?;
-                staged.commit()?;
+                staged.commit(Expect::Any)?;
                 return Err(Broke::Deliberate);
             }
+            Name::Queue => queued(&pool)?,
+            Name::ReadQueue => json!([
+                read(&pool, "dir/x")?,
+                read(&pool, "deferred")?,
+                read(&pool, "leak")?
+            ]),
+            Name::Conflict => {
+                let file = pool.open("dir/x")?;
+                pool.queue(&[
+                    Op::Write {
+                        path: "leak".into(),
+                        bytes: b"no".to_vec(),
+                        expect: Expect::Any,
+                    },
+                    Op::remove("dir/x", file),
+                ])?;
+                publish(&pool, "dir/x", b"new")?;
+                json!({})
+            }
             Name::Batch => {
-                pool.commit_files(&BATCH.map(|path| FileWrite {
+                let ops = BATCH.map(|path| Op::Write {
                     path: path.to_owned(),
                     bytes: path.as_bytes().to_vec(),
-                }))?;
-                json!({})
+                    expect: Expect::Absent,
+                });
+                let limit = pool.usage().max_call_bytes;
+                pool.queue_batched(&ops)?;
+                json!(limit)
             }
             Name::ReadBatch => json!(BATCH.map(|path| read(&pool, path).unwrap())),
             Name::Read => {
@@ -152,7 +177,51 @@ fn refusal<T>(result: Result<T, StorageError>) -> &'static str {
         Err(Refused::QuotaExceeded(_)) => "quota-exceeded",
         Err(Refused::Closed) => "closed",
         Err(Refused::Io) => "io",
+        Err(Refused::Changed) => "changed",
     }
+}
+
+fn queued(pool: &Storage<Workspace>) -> Result<Value, StorageError> {
+    pool.queue(&[
+        Op::CreateDirectory("dir".into()),
+        Op::Write {
+            path: "dir/x".into(),
+            bytes: b"old".to_vec(),
+            expect: Expect::Absent,
+        },
+        Op::Write {
+            path: "deferred".into(),
+            bytes: b"later".to_vec(),
+            expect: Expect::Absent,
+        },
+    ])?;
+    let old = pool.open("dir/x")?;
+    let staged = pool.stage("dir/x", StageFrom::Current)?;
+    staged.write_at(0, b"new")?;
+    assert_eq!(refusal(staged.commit(Expect::Absent)), "already-exists");
+    staged.commit(Expect::Unchanged(&old))?;
+    assert_eq!(
+        refusal(pool.queue(&[
+            Op::Write {
+                path: "leak".into(),
+                bytes: b"no".to_vec(),
+                expect: Expect::Any
+            },
+            Op::CreateDirectory("dir/tmp".into()),
+            Op::remove("dir/x", old),
+        ])),
+        "changed"
+    );
+    assert!(pool.stat("dir/tmp")?.is_none());
+    pool.queue_directory("dir/child/nested")?;
+    assert!(pool.stat("dir/child/nested")?.is_some());
+    pool.queue(&[Op::remove_any("dir/child/nested")])?;
+    publish(pool, "dir/child/file", b"inside")?;
+    pool.rename("dir/child/file", "dir/moved")?;
+    pool.remove("dir/moved")?;
+    pool.queue(&[Op::PruneDirectory("dir/child".into())])?;
+    assert_eq!(pool.list("dir", None, 8)?.entries.len(), 1);
+    Ok(json!([read(pool, "dir/x")?, read(pool, "deferred")?]))
 }
 
 fn exercise(pool: &Storage<Workspace>) -> Result<Value, StorageError> {
@@ -171,7 +240,7 @@ fn exercise(pool: &Storage<Workspace>) -> Result<Value, StorageError> {
     let staged = pool.stage("notes/a.txt", StageFrom::Current)?;
     staged.write_at(5, b" world")?;
     let appended = text(staged.read_at(0, 64)?);
-    staged.commit()?;
+    staged.commit(Expect::Any)?;
     let committed = read(pool, "notes/a.txt")?;
 
     let staged = pool.stage("notes/b.txt", StageFrom::Empty)?;
@@ -278,13 +347,30 @@ fn native_workspace_need_without_a_pool_still_requires_the_component_harness() {
 }
 
 #[test]
-fn files_committed_in_one_call_cost_one_host_call_and_publish_when_the_call_succeeds() {
+fn batches_use_the_deployed_call_limit_and_count_paths_and_payloads() {
+    for (limit, calls) in [(44, 4), (11, 11)] {
+        let pool = Pool::with_call_limit(limit).unwrap();
+        let output = step(&pool, StorageAccess::ReadWrite, "batch");
+        assert_eq!(stdout(&output), json!(limit));
+        assert_eq!(output.workspace_calls, Some(calls));
+        assert_eq!(
+            stdout(&step(&pool, StorageAccess::ReadOnly, "read-batch")),
+            json!(BATCH)
+        );
+    }
+}
+
+#[test]
+fn native_queue_reads_private_changes_and_reports_a_late_refusal() {
     let pool = Pool::new().unwrap();
-    let output = step(&pool, StorageAccess::ReadWrite, "batch");
-    assert_eq!(stdout(&output), json!({}));
-    assert_eq!(output.workspace_calls, Some(1));
+    let read = || stdout(&step(&pool, StorageAccess::ReadOnly, "read-queue"));
     assert_eq!(
-        stdout(&step(&pool, StorageAccess::ReadOnly, "read-batch")),
-        json!(BATCH)
+        stdout(&step(&pool, StorageAccess::ReadWrite, "queue")),
+        json!(["new", null])
     );
+    assert_eq!(read(), json!(["new", "later", null]));
+    let failed = step(&pool, StorageAccess::ReadWrite, "conflict");
+    assert_ne!(failed.status, 0);
+    assert_eq!(failed.stderr, "changed: /dir/x");
+    assert_eq!(read(), json!(["new", "later", null]));
 }
