@@ -77,6 +77,15 @@ fn subscription(root: &str, repository: &str, id: u32) -> Value {
 }
 
 async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Settings) -> Fixture {
+    boot_subscriptions_with(chat, responses, settings, Timing::default()).await
+}
+
+async fn boot_subscriptions_with(
+    chat: &Fauxlack,
+    responses: Vec<Value>,
+    settings: Settings,
+    timing: Timing,
+) -> Fixture {
     let address = settings.address;
     let fixture = boot_with(
         temporary(),
@@ -87,7 +96,7 @@ async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Se
             fauxlack: Some(chat.clone()),
             fauxlack_servers: vec!["acme".into()],
             subscriptions: Some(settings),
-            ..Timing::default()
+            ..timing
         },
     )
     .await;
@@ -218,11 +227,7 @@ async fn a_matching_synchronize_fires_exactly_once_in_the_anchored_thread_as_the
     let address = settings.address;
     let fixture = boot_subscriptions(
         &chat,
-        vec![
-            meta("reason", "wake_reason", json!({})),
-            refresh_review(),
-            final_answer("Blocking findings changed."),
-        ],
+        vec![refresh_review(), final_answer("Blocking findings changed.")],
         settings,
     )
     .await;
@@ -246,9 +251,6 @@ async fn a_matching_synchronize_fires_exactly_once_in_the_anchored_thread_as_the
     assert_eq!(decisions[0].field("participant.handle"), None);
     assert_eq!(decisions[0].field("asker.allowed"), None);
     assert_eq!(decisions[0].field("conversation.thread"), Some(root.id()));
-    let reason: Value = serde_json::from_str(&fixture.tool_result("reason")).unwrap();
-    assert_eq!(reason["trigger"], "wake");
-    assert!(reason["scheduledBy"].is_null());
     assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
     let directory = fixture.shutdown().await;
     assert_eq!(stored(directory.path()).len(), 1);
@@ -351,7 +353,7 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
         .await
         .unwrap();
     let settings = Settings::new(vec![subscription(root.id(), "acme/widget", 1)], None);
-    let fixture = boot_subscriptions(
+    let fixture = boot_subscriptions_with(
         &chat,
         vec![
             meta("list", "wake", json!({"action":"listSubscriptions"})),
@@ -371,6 +373,10 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
             final_answer("Cancelled."),
         ],
         settings,
+        Timing {
+            max_concurrent_sessions: Some(3),
+            ..Timing::default()
+        },
     )
     .await;
     let listed = server

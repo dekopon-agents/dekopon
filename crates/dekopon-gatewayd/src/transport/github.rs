@@ -300,7 +300,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         received_at: tokio::time::Instant::now(),
         native_group: None,
         constituents: Vec::new(),
-        folded: Vec::new(),
+        earlier: Vec::new(),
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {
@@ -328,7 +328,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     record_conversation(&receipt, &message.conversation);
     // A closed receiver can drop the ticket synchronously, and its Drop reacquires accepted.
     permit.send(TransportEvent::Delivery(Box::new(message), ticket));
-    match receiver.await {
+    match dekopon_sync::wait("github.admission", receiver).await {
         Ok(Acked::Admitted | Acked::Queued | Acked::Ignored) => {
             webhook::content_free(StatusCode::OK)
         }
@@ -1199,11 +1199,6 @@ pub(crate) mod tests {
         assert_eq!(entry.repository.full_name.as_str(), "owner/repo");
         assert_eq!(entry.thread().to_string(), "7");
         assert!(eligible(&entry));
-        assert!(
-            GithubBatch::new(entry)
-                .note()
-                .starts_with("[gateway: unverified")
-        );
         let mut ignored = pr();
         ignored["action"] = json!("edited");
         assert!(!eligible(

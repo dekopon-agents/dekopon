@@ -383,8 +383,6 @@ pub(crate) async fn start_chat_broker(
     mut config: Value,
     stopped: tokio::sync::oneshot::Receiver<()>,
 ) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
-    use tracing::instrument::WithSubscriber as _;
-
     let socket = directory.join("broker.sock");
     let config_path = directory.join("broker.json");
     let policy_path = directory.join("policies.cedar");
@@ -397,6 +395,16 @@ pub(crate) async fn start_chat_broker(
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    serve_chat_broker(config_path, socket, stopped).await
+}
+
+pub(crate) async fn serve_chat_broker(
+    config_path: PathBuf,
+    socket: PathBuf,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
+    use tracing::instrument::WithSubscriber as _;
+
     dekopon_brokerd::enable_test_component_memoization();
     let broker_task = tokio::spawn(
         async move {

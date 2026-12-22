@@ -31,10 +31,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
         ]
         .map(|outcome| ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome,
-            },
+            response: BrokerResponse::Generation(broker_generation(outcome)),
         }),
     );
     let mut runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
@@ -162,10 +159,7 @@ async fn an_unchanged_configuration_emits_no_indicator_records_on_reload_ticks()
         root.path(),
         (0..3).map(|_| ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }),
     );
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
@@ -204,10 +198,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
         root.path(),
         [ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
     let turn_root = temporary();
@@ -400,10 +391,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
         root.path(),
         [ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
     reconcile_to_prepare(&mut gateway, &mut broker).await;
@@ -427,6 +415,62 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
     gateway.reconcile().await;
     assert_eq!(refused().len(), 3);
     assert_eq!(gateway.digest_for_test(), active);
+}
+
+#[tokio::test]
+async fn check_and_reload_name_unmounted_open_skills_without_exposing_other_catalog_errors() {
+    use dekopon_config::CatalogProblem;
+
+    let root = catalog_root();
+    let mut config = document(root.path());
+    config["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &config);
+    let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
+    let active = gateway.digest_for_test();
+    for name in ["counting", "adding"] {
+        mounted_skill(root.path(), name);
+    }
+    let reviewer = catalog_text(true, Some("reasoning"));
+    let other = reviewer.replace("name: reviewer", "name: other");
+    fs::write(
+        root.path().join("dekopon.yaml"),
+        format!(
+            "{reviewer}  skills: [counting, adding]\n  openSkills: [counting, missing]\n\
+             ---\n{other}  openSkills: [absent]\n---\nkind: unrelated-sentinel\n"
+        ),
+    )
+    .unwrap();
+    let report = crate::check(&path, None, None).await;
+    assert!(
+        matches!(
+            report.problems.as_slice(),
+            [crate::GatewaydError::Catalog(dekopon_config::ConfigError::Invalid { problems, .. })]
+                if matches!(problems.as_slice(), [
+                    CatalogProblem::UnsupportedKind { .. },
+                    CatalogProblem::UnmountedOpenSkill { .. },
+                    CatalogProblem::UnmountedOpenSkill { .. },
+                ])
+        ),
+        "{report:?}"
+    );
+    let check = dekopon_core::error_chain(&report.problems[0]);
+    let (capture, _guard) = capture_spans();
+    gateway.reconcile().await;
+    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    assert_eq!(refused.len(), 1);
+    let reload = refused[0].field("error").unwrap();
+    assert!(!reload.contains("unrelated-sentinel"), "{reload}");
+    assert_eq!(gateway.digest_for_test(), active);
+    for diagnostic in [check.as_str(), reload] {
+        for expected in [
+            r#"agent "reviewer" lists "missing" in openSkills but does not mount it. Mounted skills: ["adding", "counting"]"#,
+            r#"agent "other" lists "absent" in openSkills but does not mount it. Mounted skills: []"#,
+        ] {
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -560,10 +604,7 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
     );
     let response = ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation {
-            digest: "b".repeat(64),
-            outcome: GenerationOutcome::Refused,
-        },
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Refused)),
     };
     let busy = ResponseEnvelope::error(
         dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
@@ -690,7 +731,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     .with_reload_owners(
         path,
         candidate,
-        "b".repeat(64),
+        broker_generation(dekopon_broker_protocol::GenerationOutcome::Active),
         crate::gateway::ResidentModels {
             credentials: Arc::new(crate::session::ConfiguredModels::default()),
             proxy: Some(Arc::new(proxy)),
@@ -768,10 +809,9 @@ async fn boot_never_echoes_auth_file_content() {
         let mut responses = listings(2, &[]);
         responses[1] = ResponseEnvelope {
             api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
-            response: dekopon_broker_protocol::BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: dekopon_broker_protocol::GenerationOutcome::Active,
-            },
+            response: dekopon_broker_protocol::BrokerResponse::Generation(broker_generation(
+                dekopon_broker_protocol::GenerationOutcome::Active,
+            )),
         };
         let (broker, _observed) = stub_broker(root.path(), responses).await;
         let mut config = document(root.path());
@@ -863,10 +903,7 @@ async fn replacing_a_model_ca_at_the_same_path_activates_new_client_trust() {
         root.path(),
         [ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation {
-                digest: "b".repeat(64),
-                outcome: GenerationOutcome::Active,
-            },
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
     reconcile_to_prepare(&mut gateway, &mut broker).await;

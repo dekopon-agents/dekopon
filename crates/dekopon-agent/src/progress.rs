@@ -193,9 +193,7 @@ impl FailureClass {
             PromptError::Cancelled
             | PromptError::Model(InferenceError::Cancelled | InferenceError::OverBudget(_)) => None,
             PromptError::MaxSteps { .. } => Some(Self::StepBudget),
-            PromptError::ZeroSteps | PromptError::WakeReasonSerialization(_) => {
-                Some(Self::Internal)
-            }
+            PromptError::ZeroSteps => Some(Self::Internal),
             PromptError::Model(_)
             | PromptError::UnknownTool(_)
             | PromptError::QuestionNotAllowed
@@ -204,7 +202,6 @@ impl FailureClass {
             | PromptError::InvalidArguments { .. }
             | PromptError::ArgumentsNotObject { .. }
             | PromptError::AgentConfigArgumentsNotEmpty { .. }
-            | PromptError::WakeReasonArgumentsNotEmpty { .. }
             | PromptError::DeclineReplyArgumentsNotEmpty { .. }
             | PromptError::InvalidBash(_)
             | PromptError::UnknownSkill

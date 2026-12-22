@@ -51,6 +51,7 @@ use thiserror::Error;
 use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
+pub mod arrival;
 pub mod attachment;
 pub mod grant;
 pub mod improvement;
@@ -1569,11 +1570,15 @@ impl BrokerLeg {
                 }
             }
             InvocationOutcome::Denied => CapabilityCallResult::Denied {
-                reason: result
-                    .detail
-                    .map(|detail| detail.message)
-                    .or(result.error)
-                    .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                reason: match result.detail {
+                    Some(detail) => detail.message,
+                    None => dekopon_broker_protocol::pre_execution_denial(
+                        capability,
+                        result
+                            .error
+                            .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                    ),
+                },
             },
             InvocationOutcome::Failed => match result.exit_status {
                 Some(status) => CapabilityCallResult::Exited {
@@ -2278,11 +2283,11 @@ mod tests {
             &self,
             ids: &[dekopon_process::JobId],
             _keep_waiting: &dyn Fn() -> bool,
-        ) -> Vec<Result<dekopon_process::JobWait, dekopon_shell::JobRefusal>> {
+        ) -> Vec<Result<dekopon_shell::JobWait, dekopon_shell::JobRefusal>> {
             ids.iter()
                 .map(|id| {
                     self.calls.lock().push(format!("wait {id}"));
-                    Ok(dekopon_process::JobWait::Interrupted)
+                    Ok(dekopon_shell::JobWait::Interrupted)
                 })
                 .collect()
         }
@@ -2330,7 +2335,7 @@ mod tests {
         assert!(jobs.list().is_empty());
         assert_eq!(
             jobs.wait(&[id], &|| false),
-            [Ok(dekopon_process::JobWait::Interrupted)]
+            [Ok(dekopon_shell::JobWait::Interrupted)]
         );
         assert_eq!(jobs.kill(id), Ok(()));
         assert_eq!(
@@ -3982,7 +3987,7 @@ mod tests {
                     &self,
                     _ids: &[dekopon_process::JobId],
                     _keep_waiting: &dyn Fn() -> bool,
-                ) -> Vec<Result<dekopon_process::JobWait, dekopon_shell::JobRefusal>>
+                ) -> Vec<Result<dekopon_shell::JobWait, dekopon_shell::JobRefusal>>
                 {
                     Vec::new()
                 }

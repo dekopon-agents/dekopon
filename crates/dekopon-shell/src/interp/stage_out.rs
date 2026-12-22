@@ -10,8 +10,8 @@ pub(super) enum OutputMode {
     Base64,
 }
 
-#[derive(Debug)]
-enum Destination {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
     Discard,
     Diagnostics,
     Buffer(String),
@@ -21,7 +21,7 @@ enum Destination {
 }
 
 #[derive(Debug)]
-pub(super) struct StageOut {
+pub(crate) struct StageOut {
     destination: Destination,
     mode: OutputMode,
     deferred: bool,
@@ -38,7 +38,7 @@ pub(super) struct WriteTarget<'a> {
     stderr_capture: &'a mut Vec<StderrCapture>,
     stdout: &'a mut Option<PipeWriter<StageObservation>>,
     reader_gone: &'a mut bool,
-    captures: &'a mut Vec<Vec<CommandResult>>,
+    captures: &'a mut Vec<Substitution>,
     storage: BufferStorage<'a>,
 }
 
@@ -66,13 +66,32 @@ impl<'a> WriteTarget<'a> {
     }
 }
 
-impl StageOut {
-    pub(super) fn new(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
+impl Destination {
+    pub(super) fn for_job(evaluator: &Evaluator<'_>, sink: &Sink) -> Self {
+        let destination = Self::resolve(evaluator, sink, OutputMode::Value);
+        match destination {
+            Self::Diagnostics => evaluator
+                .stderr_capture
+                .last()
+                .map_or(Self::Terminal, |capture| capture.destination.clone()),
+            Self::Discard | Self::Buffer(_) | Self::Pipe | Self::Capture | Self::Terminal => {
+                destination
+            }
+        }
+    }
+
+    pub(super) fn close_pipe(&mut self) {
+        if let Self::Pipe = self {
+            *self = Self::Discard;
+        }
+    }
+
+    fn resolve(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
         let active = evaluator.active_buffer_name();
         let discarded = evaluator.output_discarded();
         let diagnostics = evaluator.diagnostics_redirected();
         let captured = !evaluator.captures.is_empty();
-        let destination = match sink {
+        match sink {
             Sink::Discard => Destination::Discard,
             Sink::Diagnostics => Destination::Diagnostics,
             Sink::Buffer { name, .. } => Destination::Buffer(name.clone()),
@@ -90,7 +109,10 @@ impl StageOut {
                     Destination::Buffer(name.to_owned())
                 } else if diagnostics {
                     Destination::Diagnostics
-                } else if evaluator.stdout.is_some() && (!captured || mode == OutputMode::Named) {
+                } else if evaluator.stdout.is_some()
+                    && !evaluator.stdout_redirected
+                    && (!captured || mode == OutputMode::Named)
+                {
                     Destination::Pipe
                 } else if captured {
                     Destination::Capture
@@ -98,7 +120,13 @@ impl StageOut {
                     Destination::Terminal
                 }
             }
-        };
+        }
+    }
+}
+
+impl StageOut {
+    pub(super) fn new(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
+        let destination = Destination::resolve(evaluator, sink, mode);
         let explicit = match sink {
             Sink::Diagnostics | Sink::Buffer { .. } => true,
             Sink::Discard | Sink::Value => false,
@@ -118,6 +146,10 @@ impl StageOut {
             }
             OutputMode::Value | OutputMode::Copy | OutputMode::Named | OutputMode::Awk => false,
         };
+        Self::with_destination(destination, mode, deferred)
+    }
+
+    fn with_destination(destination: Destination, mode: OutputMode, deferred: bool) -> Self {
         Self {
             destination,
             mode,
@@ -129,6 +161,95 @@ impl StageOut {
         }
     }
 
+    pub(super) fn job(destination: Destination) -> Self {
+        Self::with_destination(destination, OutputMode::Value, false)
+    }
+
+    fn terminal(&self) -> bool {
+        match self.destination {
+            Destination::Terminal => true,
+            Destination::Pipe
+            | Destination::Buffer(_)
+            | Destination::Capture
+            | Destination::Discard
+            | Destination::Diagnostics => false,
+        }
+    }
+
+    fn fits_job(
+        &self,
+        text: &str,
+        output: &OutputBuffer,
+        strategy: Option<&dekopon_core::tool_output::Strategy>,
+    ) -> bool {
+        if self.terminal() {
+            output.fits_job(text)
+        } else if let Some(strategy) = strategy {
+            let mut total = crate::window::Counts::default();
+            total.push(text.as_bytes());
+            total.bound(&strategy.budget).is_none()
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn wait_output(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        id: JobId,
+        result: &Arc<crate::JobResult>,
+    ) -> Result<(), FatalError> {
+        if self.terminal()
+            && let Some(bytes) = evaluator
+                .output
+                .reserve_preview(id, result, &evaluator.budget)?
+        {
+            telemetry::stage_write(bytes, true, &None);
+            return Ok(());
+        }
+        let job = &result.output;
+        let strategy = evaluator.budget.strategy().map(Arc::as_ref);
+        let mut text = match job.fit_for(Some(id), |text| {
+            self.fits_job(text, &evaluator.output, strategy)
+        }) {
+            Ok((text, _)) => text,
+            Err(error) => {
+                if self.terminal() {
+                    evaluator.output.fit_job_metadata(error.minimum.len());
+                }
+                error.minimum
+            }
+        };
+        if let Destination::Buffer(_) = self.destination
+            && let Some(capture) = evaluator
+                .stderr_capture
+                .iter_mut()
+                .rev()
+                .find(|capture| capture.destination == self.destination)
+        {
+            capture.push_bytes(text.as_bytes());
+            return Ok(());
+        }
+        if !text.is_empty() {
+            let unterminated = !text.ends_with('\n');
+            if !unterminated {
+                text.pop();
+            }
+            let mut result = CommandResult::value(Value::String(text));
+            result.suppress_newline = unterminated;
+            if let Destination::Capture = self.destination {
+                if let Some(capture) = evaluator.captures.iter_mut().find(|c| c.jobs.contains(&id))
+                {
+                    retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
+                    capture.values.push(result);
+                }
+            } else {
+                self.value(evaluator, result)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fit_job_result(
         &self,
         value: &mut Value,
@@ -136,27 +257,11 @@ impl StageOut {
         job: &crate::JobOutput,
         strategy: Option<&dekopon_core::tool_output::Strategy>,
     ) {
-        let terminal = match self.destination {
-            Destination::Terminal => true,
-            Destination::Pipe
-            | Destination::Buffer(_)
-            | Destination::Capture
-            | Destination::Discard
-            | Destination::Diagnostics => false,
-        };
         let fitted = job.fit(|text| {
             value["output"] = Value::String(text.into());
-            let rendered = display(value);
-            if terminal {
-                output.fits_job(&rendered)
-            } else if let Some(strategy) = strategy {
-                let mut total = crate::window::Counts::default();
-                total.push(rendered.as_bytes());
-                total.push(b"\n");
-                total.bound(&strategy.budget).is_none()
-            } else {
-                true
-            }
+            let mut line = display(value);
+            line.push('\n');
+            self.fits_job(&line, output, strategy)
         });
         match fitted {
             Ok((text, cut)) => {
@@ -166,7 +271,7 @@ impl StageOut {
             Err(error) => {
                 value["output"] = Value::String(error.minimum);
                 value["truncated"] = Value::Bool(true);
-                if terminal {
+                if self.terminal() {
                     output.fit_job_metadata(display(value).len() + 1);
                 }
             }
@@ -179,7 +284,7 @@ impl StageOut {
     ) -> Result<(), LimitExceeded> {
         retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
         if let Some(capture) = evaluator.captures.last_mut() {
-            capture.push(result);
+            capture.values.push(result);
         }
         Ok(())
     }
@@ -391,7 +496,7 @@ impl StageOut {
             let mut result = CommandResult::value(Value::String(text.to_owned())).without_newline();
             result.retained.push(charge);
             if let Some(capture) = evaluator.captures.last_mut() {
-                capture.push(result);
+                capture.values.push(result);
             }
         } else if !captured {
             push_lossy_bytes(evaluator.output, &self.pending[..complete]);
@@ -449,7 +554,7 @@ impl StageOut {
                     CommandResult::value(Value::String(text.to_owned())).without_newline();
                 result.retained.push(charge);
                 if let Some(capture) = evaluator.captures.last_mut() {
-                    capture.push(result);
+                    capture.values.push(result);
                 }
             }
             Destination::Terminal => buffer.write(&mut [], &mut evaluator.output),

@@ -22,8 +22,8 @@ use dekopon_capability::{
     StorageScope,
 };
 use dekopon_storage_host::{
-    Carried, CommitFilesError, EntryKind, Failure, FileWrite, FsConfig, GrantContinuity,
-    MAX_LIST_ENTRIES, OverrideMatch, Pool, PoolCarry, PoolIsolation, PoolLimits, PoolOverride,
+    Carried, EntryKind, Expect, Failure, FsConfig, GrantContinuity, MAX_LIST_ENTRIES, Op,
+    OverrideMatch, Pool, PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QueueError,
     QuotaLimit, QuotaRefusal, RetentionPolicies, StageFrom, StorageConfigError,
     StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
     WorkspaceSession,
@@ -182,12 +182,16 @@ fn the_path_index_survives_a_restart_and_usage_is_recounted() {
     put(&pool, "README.md", b"# readme\n").unwrap();
     let before = pool.usage();
     let listing = pool.list("/", None, 100).unwrap();
-    std::mem::forget(pool.stage("never-committed", StageFrom::Empty).unwrap());
+    let stage = stage_dir(&fixture);
+    std::fs::write(stage.join("leftover"), b"stale").unwrap();
+    std::fs::create_dir_all(stage.join("private/child")).unwrap();
+    std::fs::write(stage.join("private/child/file"), b"stale").unwrap();
     drop(pool);
     drop(host);
 
     let host = fixture.open(FsConfig::default());
     let pool = pool_of(&host);
+    assert_eq!(std::fs::read_dir(stage).unwrap().count(), 0);
     assert_eq!(pool.list("/", None, 100).unwrap(), listing);
     assert_eq!(
         listing
@@ -287,7 +291,7 @@ fn fs_put(session: &mut WorkspaceSession, path: &str, input: Receiver<Vec<u8>>) 
         staged.write_at(offset, &chunk).unwrap();
         offset += chunk.len() as u64;
     }
-    session.commit(staged);
+    session.commit(staged, Expect::Any).unwrap();
     offset
 }
 
@@ -364,7 +368,7 @@ fn an_explicit_discard_keeps_the_old_file_and_a_failed_invocation_commits_nothin
     let mut staged = failed.pool().stage("f", StageFrom::Current).unwrap();
     staged.write_at(3, b"+failed").unwrap();
     assert_eq!(staged.read_at(0, 64).unwrap(), b"old+failed");
-    failed.commit(staged);
+    failed.commit(staged, Expect::Any).unwrap();
     assert_eq!(
         read_all(&pool, "f").unwrap(),
         b"old",
@@ -377,7 +381,7 @@ fn an_explicit_discard_keeps_the_old_file_and_a_failed_invocation_commits_nothin
     let mut succeeded = session(&host, AT);
     let mut staged = succeeded.pool().stage("f", StageFrom::Current).unwrap();
     staged.write_at(3, b"+new").unwrap();
-    succeeded.commit(staged);
+    succeeded.commit(staged, Expect::Any).unwrap();
     succeeded.finish(true).unwrap();
     assert_eq!(read_all(&pool, "f").unwrap(), b"old+new");
     assert_eq!(pool.usage().used_bytes, 7);
@@ -825,6 +829,14 @@ fn the_workspace_root_appears_with_the_first_pool_and_leaves_the_namespace_layou
     assert_eq!(read_all(&pool_of(&host), "f").unwrap(), b"x");
 }
 
+fn stage_dir(fixture: &Fixture) -> PathBuf {
+    walk(&fixture.root.join("workspace/pools"))
+        .into_iter()
+        .find(|path| path.ends_with("last-used"))
+        .unwrap()
+        .with_file_name("stage")
+}
+
 fn stage_files(fixture: &Fixture) -> usize {
     walk(&fixture.root.join("workspace/pools"))
         .into_iter()
@@ -848,7 +860,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 fn commit(session: &mut WorkspaceSession, path: &str, bytes: &[u8]) {
     let mut staged = session.pool().stage(path, StageFrom::Empty).unwrap();
     staged.write_at(0, bytes).unwrap();
-    session.commit(staged);
+    session.commit(staged, Expect::Any).unwrap();
 }
 
 fn replacements(capture: &CaptureLayer) -> Vec<Record> {
@@ -908,18 +920,20 @@ fn deferred_commits_ignore_missing_unchanged_and_own_files() {
     put(&pool, "changed", b"published").unwrap();
     put(&other, "changed", b"other").unwrap();
     commit(&mut invocation, "twice", b"first");
-    let files = writes(&[
+    let files: [(&str, &[u8]); 5] = [
         ("unchanged", b"updated"),
         ("missing", b"created"),
         ("own", b"committed"),
         ("twice", b"second"),
         ("changed", b"last"),
-    ]);
-    invocation.commit_files(&files).unwrap();
+    ];
+    invocation
+        .queue(&files.map(|(path, bytes)| write(path, bytes)))
+        .unwrap();
     assert!(replacements(&capture).is_empty());
     invocation.finish(true).unwrap();
-    for file in files {
-        assert_eq!(read_all(&pool, &file.path).unwrap(), file.bytes);
+    for (path, bytes) in files {
+        assert_eq!(read_all(&pool, path).unwrap(), bytes);
     }
     let events = replacements(&capture);
     assert_eq!(events.len(), 1);
@@ -948,7 +962,7 @@ fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writ
     thread::sleep(Duration::from_millis(20));
     put(&pool, "a", b"other").unwrap();
     pool.remove("d").unwrap();
-    assert!(matches!(invocation.finish(true), Err(StorageHostError::Io)));
+    assert_refused(invocation, "/d/f", Failure::NotFound);
     assert!(replacements(&capture).is_empty());
     assert_eq!(read_all(&pool, "a").unwrap(), b"other");
     assert_eq!(read_all(&pool, "b").unwrap(), b"old b");
@@ -1007,203 +1021,24 @@ fn staging_the_current_file_is_refused_before_it_is_copied() {
 }
 
 #[test]
-fn staging_onto_a_directory_is_refused_at_stage() {
+fn a_directory_refuses_copying_at_stage_and_an_empty_write_at_publish() {
     let fixture = Fixture::new();
     let host = fixture.open(small(64 * MIB, 4 * MIB, 4 * MIB, 50));
     let pool = pool_of(&host);
     pool.create_directory("d").unwrap();
-    for from in [StageFrom::Empty, StageFrom::Current] {
-        let error = pool.stage("d", from).unwrap_err();
-        assert_eq!(error.failure, Failure::IsADirectory);
-    }
+    let error = pool.stage("d", StageFrom::Current).unwrap_err();
+    assert_eq!(error.failure, Failure::IsADirectory);
+    let empty = pool.stage("d", StageFrom::Empty).unwrap();
+    assert_eq!(empty.publish().unwrap_err().failure, Failure::IsADirectory);
     assert_eq!(held(&pool), (0, 1));
     assert_eq!(stage_files(&fixture), 0);
 }
 
-fn writes(files: &[(&str, &[u8])]) -> Vec<FileWrite> {
-    files
-        .iter()
-        .map(|(path, bytes)| FileWrite {
-            path: (*path).to_owned(),
-            bytes: bytes.to_vec(),
-        })
-        .collect()
-}
-
-fn entry_error(error: CommitFilesError) -> WorkspaceError {
+fn entry_error(error: QueueError) -> WorkspaceError {
     match error {
-        CommitFilesError::Entry(error) => error,
-        CommitFilesError::Limit(error) => panic!("expected an entry error, got {error:?}"),
+        QueueError::Entry(error) => error,
+        QueueError::Limit { source: error, .. } => panic!("expected an entry error, got {error:?}"),
     }
-}
-
-#[test]
-fn five_hundred_files_in_one_commit_files_are_one_host_call_and_publish_on_success() {
-    let fixture = Fixture::new();
-    let host = fixture.open(FsConfig::default());
-    let pool = pool_of(&host);
-    let files = (0..500)
-        .map(|index| FileWrite {
-            path: format!("f{index:03}"),
-            bytes: format!("file {index}").into_bytes(),
-        })
-        .collect::<Vec<_>>();
-
-    let mut invocation = session(&host, AT);
-    invocation.commit_files(&files).unwrap();
-    assert!(pool.stat("f000").unwrap().is_none());
-    assert_eq!(stage_files(&fixture), 500);
-    let evidence = invocation.finish(true).unwrap();
-    assert_eq!(evidence.operations, 1);
-    for file in &files {
-        assert_eq!(read_all(&pool, &file.path).unwrap(), file.bytes);
-    }
-    assert_eq!(pool.usage().files, 500);
-    assert_eq!(stage_files(&fixture), 0);
-}
-
-#[test]
-fn an_empty_commit_files_is_one_call_that_commits_nothing() {
-    let fixture = Fixture::new();
-    let host = fixture.open(FsConfig::default());
-    let mut invocation = session(&host, AT);
-    invocation.commit_files(&[]).unwrap();
-    assert!(!invocation.has_commits());
-    let evidence = invocation.finish(true).unwrap();
-    assert_eq!((evidence.operations, evidence.syncs), (1, 0));
-}
-
-#[test]
-fn files_from_commit_files_publish_nothing_when_the_invocation_fails() {
-    let fixture = Fixture::new();
-    let host = fixture.open(FsConfig::default());
-    let pool = pool_of(&host);
-    put(&pool, "a", b"old a").unwrap();
-    let baseline = held(&pool);
-
-    let mut invocation = session(&host, AT);
-    invocation
-        .commit_files(&writes(&[("a", b"new a"), ("b", b"new b")]))
-        .unwrap();
-    let evidence = invocation.finish(false).unwrap();
-    assert_eq!(evidence.syncs, 0);
-    assert_eq!(read_all(&pool, "a").unwrap(), b"old a");
-    assert!(pool.stat("b").unwrap().is_none());
-    assert_eq!(held(&pool), baseline);
-    assert_eq!(stage_files(&fixture), 0);
-}
-
-#[test]
-fn a_failing_entry_stages_nothing_from_its_list_and_names_its_path() {
-    let fixture = Fixture::new();
-    let host = fixture.open(small(64 * MIB, 4 * MIB, 8, 50));
-    let pool = pool_of(&host);
-    pool.create_directory("d").unwrap();
-    let over = Failure::QuotaExceeded(QuotaRefusal {
-        limit: QuotaLimit::FileBytes,
-        used: 0,
-        cap: 8,
-        requested: 10,
-    });
-    let cases: [(&str, &[u8], &str, Failure); 4] = [
-        ("d/../x", b"x", "d/../x", Failure::InvalidPath),
-        ("missing/x", b"x", "/missing/x", Failure::NotFound),
-        ("d", b"x", "/d", Failure::IsADirectory),
-        ("big", b"over eight", "/big", over),
-    ];
-    for (path, bytes, named, failure) in cases {
-        let mut invocation = session(&host, AT);
-        commit(&mut invocation, "prior", b"kept");
-        let baseline = held(&pool);
-        let error = entry_error(
-            invocation
-                .commit_files(&writes(&[("a", b"a"), (path, bytes), ("c", b"c")]))
-                .unwrap_err(),
-        );
-        assert_eq!(error, WorkspaceError::at(named, failure));
-        assert_eq!(stage_files(&fixture), 1);
-        assert_eq!(held(&pool), baseline);
-        invocation.finish(true).unwrap();
-        assert_eq!(read_all(&pool, "prior").unwrap(), b"kept");
-        assert!(pool.stat("a").unwrap().is_none());
-        assert!(pool.stat("c").unwrap().is_none());
-        assert_eq!(stage_files(&fixture), 0);
-    }
-}
-
-#[test]
-fn a_list_over_the_write_limits_is_refused_before_anything_is_staged() {
-    let fixture = Fixture::new();
-    let host = StorageHost::open(
-        &fixture.root,
-        StorageLimits {
-            max_write_bytes_per_call: 8,
-            max_write_bytes_per_invocation: 12,
-            ..limits(FsConfig::default())
-        },
-    )
-    .unwrap();
-
-    let mut invocation = session(&host, AT);
-    assert!(matches!(
-        invocation.commit_files(&writes(&[("a", b"12345"), ("b", b"6789")])),
-        Err(CommitFilesError::Limit(StorageHostError::QuotaExceeded))
-    ));
-    assert_eq!(stage_files(&fixture), 0);
-    invocation
-        .commit_files(&writes(&[("a", b"1234"), ("b", b"5678")]))
-        .unwrap();
-    assert!(matches!(
-        invocation.commit_files(&writes(&[("c", b"12345")])),
-        Err(CommitFilesError::Limit(StorageHostError::QuotaExceeded))
-    ));
-    assert_eq!(stage_files(&fixture), 2);
-    assert_eq!(invocation.finish(false).unwrap().write_bytes, 8);
-    assert_eq!(stage_files(&fixture), 0);
-}
-
-#[test]
-fn commit_and_commit_files_publish_together_and_the_later_write_of_a_path_wins() {
-    let fixture = Fixture::new();
-    let host = fixture.open(FsConfig::default());
-    let pool = pool_of(&host);
-
-    let mut invocation = session(&host, AT);
-    commit(&mut invocation, "a", b"first a");
-    invocation
-        .commit_files(&writes(&[("a", b"second a"), ("b", b"one"), ("b", b"two")]))
-        .unwrap();
-    commit(&mut invocation, "c", b"c");
-    assert!(pool.stat("a").unwrap().is_none());
-    invocation.finish(true).unwrap();
-    assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
-    assert_eq!(read_all(&pool, "b").unwrap(), b"two");
-    assert_eq!(read_all(&pool, "c").unwrap(), b"c");
-    assert_eq!(held(&pool), (8 + 3 + 1, 3));
-    assert_eq!(stage_files(&fixture), 0);
-
-    let mut invocation = session(&host, AT);
-    commit(&mut invocation, "a", b"lost");
-    invocation.commit_files(&writes(&[("b", b"lost")])).unwrap();
-    invocation.finish(false).unwrap();
-    assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
-    assert_eq!(read_all(&pool, "b").unwrap(), b"two");
-}
-
-#[test]
-fn a_read_only_session_refuses_commit_files_without_charging_a_call() {
-    let fixture = Fixture::new();
-    let host = fixture.open(FsConfig::default());
-    let mut reader = session(
-        &host,
-        At {
-            access: StorageAccess::ReadOnly,
-            ..AT
-        },
-    );
-    let error = entry_error(reader.commit_files(&writes(&[("a", b"a")])).unwrap_err());
-    assert_eq!(error, WorkspaceError::at("a", Failure::PermissionDenied));
-    assert_eq!(reader.finish(true).unwrap().operations, 0);
 }
 
 const MOVED_TO: &str = "c0moved";
@@ -1662,4 +1497,778 @@ fn a_carried_spool_and_a_legacy_record_are_found_across_keep_pools_after_restart
     host.remove_spool("legacy.txt").unwrap();
     assert!(pool_of(&host).stat("spool/legacy.txt").unwrap().is_none());
     assert_eq!(host.workspace_used_bytes(), 0);
+}
+
+fn assert_refused(call: WorkspaceSession, path: &str, failure: Failure) {
+    let Err(StorageHostError::QueueRefused(err)) = call.finish(true) else {
+        panic!("expected a refused queue at {path}");
+    };
+    assert_eq!(err, WorkspaceError::at(path, failure));
+}
+
+fn write<'a>(path: &'a str, bytes: &'a [u8]) -> Op<'a> {
+    Op::Write {
+        path,
+        bytes,
+        expect: Expect::Any,
+    }
+}
+
+fn remove(path: &str) -> Op<'_> {
+    Op::Remove {
+        path,
+        unchanged: None,
+    }
+}
+
+#[test]
+fn a_private_directory_routes_every_call_and_lands_whole() {
+    for existing in [false, true] {
+        let fixture = Fixture::new();
+        let host = fixture.open(FsConfig::default());
+        let mut call = session(&host, AT);
+        let mut other = session(&host, AT);
+        if existing {
+            other.create_directory("app").unwrap();
+        }
+        call.queue(&[
+            Op::CreateDirectory("app"),
+            Op::CreateDirectory("app/src"),
+            write("app/src/x", b"one"),
+        ])
+        .unwrap();
+        assert!(call.has_commits());
+        assert_eq!(
+            call.list("/", None, 10).unwrap().entries.len(),
+            usize::from(existing)
+        );
+        assert_eq!(call.list("app/src", None, 10).unwrap().entries[0].name, "x");
+        assert_eq!(
+            call.open("app/src/x").unwrap().read_at(0, 3).unwrap(),
+            b"one"
+        );
+        assert_eq!(call.stat("app/src/x").unwrap().unwrap().size, 3);
+        let mut file = call.stage("app/src/x", StageFrom::Current).unwrap();
+        file.write_at(3, b"two").unwrap();
+        call.publish(file).unwrap();
+        call.create_directory("app/out").unwrap();
+        call.rename("app/src/x", "app/out/y").unwrap();
+        call.remove("app/src").unwrap();
+        assert_eq!(
+            call.open("app/out/y").unwrap().read_at(0, 7).unwrap(),
+            b"onetwo"
+        );
+        assert_eq!(other.stat("app/out").unwrap(), None);
+        assert_eq!(other.stat("app").unwrap().is_some(), existing);
+        call.finish(true).unwrap();
+        assert_eq!(
+            other.open("app/out/y").unwrap().read_at(0, 7).unwrap(),
+            b"onetwo"
+        );
+        assert_eq!(held(&other.pool()), (6, 3));
+    }
+}
+
+#[test]
+fn failed_dropped_and_conflicting_private_trees_return_their_quota() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut other = session(&host, AT);
+    let pool = other.pool();
+    let build = || {
+        let mut call = session(&host, AT);
+        call.queue(&[Op::CreateDirectory("app"), write("app/ours", b"ours")])
+            .unwrap();
+        call
+    };
+    drop(build());
+    assert_eq!(held(&pool), (0, 0));
+    build().finish(false).unwrap();
+    assert_eq!(other.stat("app").unwrap(), None);
+    assert_eq!(held(&pool), (0, 0));
+    other.create_directory("app").unwrap();
+    let call = build();
+    let mut theirs = other.stage("app/theirs", StageFrom::Empty).unwrap();
+    theirs.write_at(0, b"mine").unwrap();
+    other.publish(theirs).unwrap();
+    assert_eq!(call.stat("app/theirs").unwrap(), None);
+    assert_eq!(held(&pool), (8, 4));
+    assert_refused(call, "/app", Failure::NotEmpty);
+    assert_eq!(other.stat("app/ours").unwrap(), None);
+    assert_eq!(held(&pool), (4, 2));
+    assert_eq!(read_all(&pool, "app/theirs").unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(stage_dir(&fixture)).unwrap().count(), 0);
+}
+
+#[test]
+fn a_private_condition_fails_before_a_later_invalid_path() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    call.queue(&[Op::CreateDirectory("p"), write("p/x", b"old")])
+        .unwrap();
+    let error = call
+        .queue(&[
+            Op::Write {
+                path: "p/x",
+                bytes: b"new",
+                expect: Expect::Absent,
+            },
+            remove("p"),
+        ])
+        .unwrap_err();
+    assert_eq!(
+        entry_error(error),
+        WorkspaceError::at("/p/x", Failure::AlreadyExists)
+    );
+    call.finish(true).unwrap();
+    assert_eq!(read_all(&pool_of(&host), "p/x").unwrap(), b"old");
+}
+
+#[test]
+fn private_edges_reject_renames_removal_and_enclosing_claims() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    call.create_directory("outer").unwrap();
+    call.queue(&[
+        Op::CreateDirectory("outer/p"),
+        Op::CreateDirectory("q"),
+        write("q/x", b"x"),
+    ])
+    .unwrap();
+    for (from, to) in [
+        ("q/x", "outer/p/x"),
+        ("q/x", "x"),
+        ("x", "q/x"),
+        ("outer/p", "p"),
+        ("x", "outer/p"),
+    ] {
+        assert_eq!(
+            call.rename(from, to).unwrap_err().failure,
+            Failure::InvalidPath
+        );
+    }
+    assert_eq!(
+        call.remove("outer/p").unwrap_err().failure,
+        Failure::InvalidPath
+    );
+    assert_eq!(
+        call.create_directory("q").unwrap_err().failure,
+        Failure::AlreadyExists
+    );
+    let file = call.open("q/x").unwrap();
+    for (op, reason) in [
+        (
+            Op::Write {
+                path: "q",
+                bytes: b"x",
+                expect: Expect::Unchanged(&file),
+            },
+            Failure::Changed,
+        ),
+        (
+            Op::Write {
+                path: "q",
+                bytes: b"x",
+                expect: Expect::Absent,
+            },
+            Failure::AlreadyExists,
+        ),
+        (Op::CreateDirectory("/outer/p/"), Failure::AlreadyExists),
+        (Op::CreateDirectory("outer"), Failure::InvalidPath),
+        (remove("outer/p"), Failure::InvalidPath),
+        (Op::PruneDirectory("q"), Failure::InvalidPath),
+        (write("q", b"x"), Failure::IsADirectory),
+        (write("q/../x", b"x"), Failure::InvalidPath),
+        (
+            write(&format!("q/{}", "A".repeat(86)), b"x"),
+            Failure::NameTooLong,
+        ),
+    ] {
+        assert_eq!(entry_error(call.queue(&[op]).unwrap_err()).failure, reason);
+    }
+    call.finish(true).unwrap();
+    assert_eq!(read_all(&pool_of(&host), "q/x").unwrap(), b"x");
+}
+
+#[test]
+fn root_ops_and_read_only_changes_are_refused() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    for op in [
+        Op::CreateDirectory("/"),
+        write("", b""),
+        remove("/"),
+        Op::PruneDirectory("/"),
+    ] {
+        assert_eq!(
+            entry_error(call.queue(&[op]).unwrap_err()).failure,
+            Failure::InvalidPath
+        );
+    }
+    assert_eq!(
+        call.create_directory("/").unwrap_err().failure,
+        Failure::InvalidPath
+    );
+    assert_eq!(call.remove("/").unwrap_err().failure, Failure::InvalidPath);
+    assert_eq!(
+        call.rename("/", "f").unwrap_err().failure,
+        Failure::InvalidPath
+    );
+    assert_eq!(
+        call.stage("", StageFrom::Empty).unwrap_err().failure,
+        Failure::InvalidPath
+    );
+    let mut reader = session(
+        &host,
+        At {
+            access: StorageAccess::ReadOnly,
+            ..AT
+        },
+    );
+    assert_eq!(
+        entry_error(reader.queue(&[remove("f")]).unwrap_err()).failure,
+        Failure::PermissionDenied
+    );
+    assert_eq!(
+        reader.create_directory("f").unwrap_err().failure,
+        Failure::PermissionDenied
+    );
+}
+
+#[test]
+fn a_refused_mixed_call_leaves_earlier_ops_private_bytes_and_budget_intact() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let pool = call.pool();
+    call.queue(&[
+        write("a", b"a"),
+        Op::CreateDirectory("p"),
+        write("p/x", b"old"),
+    ])
+    .unwrap();
+    let before = held(&pool);
+    let refused = call
+        .queue(&[
+            remove("a"),
+            write("b", b"b"),
+            Op::CreateDirectory("q"),
+            write("q/y", b"new"),
+            write("p/x", b"new"),
+            Op::Write {
+                path: "p/x",
+                bytes: b"another",
+                expect: Expect::Absent,
+            },
+            remove("p/x"),
+        ])
+        .unwrap_err();
+    assert_eq!(
+        entry_error(refused),
+        WorkspaceError::at("/p/x", Failure::AlreadyExists)
+    );
+    assert_eq!(held(&pool), before);
+    assert_eq!(call.open("p/x").unwrap().read_at(0, 4).unwrap(), b"old");
+    assert_eq!(call.stat("q").unwrap(), None);
+    assert_eq!(call.finish(true).unwrap().write_bytes, 9);
+    assert_eq!(read_all(&pool, "a").unwrap(), b"a");
+    assert_eq!(pool.stat("b").unwrap(), None);
+}
+
+#[test]
+fn visible_conditions_run_in_call_order_and_immediate_changes_stay_visible() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let pool = call.pool();
+    put(&pool, "x", b"old").unwrap();
+    let held_file = call.open("x").unwrap();
+    call.queue(&[Op::Remove {
+        path: "x",
+        unchanged: Some(&held_file),
+    }])
+    .unwrap();
+    drop(held_file);
+    let mut staged = call.stage("x", StageFrom::Empty).unwrap();
+    staged.write_at(0, b"next").unwrap();
+    call.commit(staged, Expect::Absent).unwrap();
+    call.queue(&[
+        write("x", b"last"),
+        remove("missing"),
+        Op::PruneDirectory("x"),
+    ])
+    .unwrap();
+    assert_eq!(call.open("x").unwrap().read_at(0, 6).unwrap(), b"old");
+    call.create_directory("visible").unwrap();
+    assert!(pool.stat("visible").unwrap().is_some());
+    call.finish(true).unwrap();
+    assert_eq!(read_all(&pool, "x").unwrap(), b"last");
+    assert_eq!(held(&pool), (4, 2));
+}
+
+#[test]
+fn a_staged_destination_resolves_at_commit_or_publish_and_a_refusal_preserves_the_handle() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    call.create_directory("p").unwrap();
+    let mut first = call.stage("p/x", StageFrom::Empty).unwrap();
+    first.write_at(0, b"first").unwrap();
+    let second = call.stage("p/y", StageFrom::Empty).unwrap();
+    call.queue(&[Op::CreateDirectory("p"), write("p/x", b"old")])
+        .unwrap();
+    let refusal = call.commit(first, Expect::Absent).unwrap_err();
+    assert_eq!(entry_error(refusal.error).failure, Failure::AlreadyExists);
+    let mut file = refusal.file;
+    file.write_at(5, b"!").unwrap();
+    let old = call.open("p/x").unwrap();
+    call.commit(file, Expect::Unchanged(&old)).unwrap();
+    call.publish(second).unwrap();
+    assert_eq!(call.open("p/x").unwrap().read_at(0, 8).unwrap(), b"first!");
+    assert!(call.stat("p/y").unwrap().is_some());
+    assert_eq!(call.pool().stat("p/y").unwrap(), None);
+    call.finish(true).unwrap();
+}
+
+#[test]
+fn restoring_the_first_file_refuses_a_condition_on_the_file_read_in_between() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let pool = pool_of(&host);
+    put(&pool, "x", b"first").unwrap();
+    pool.rename("x", "aside").unwrap();
+    put(&pool, "x", b"other").unwrap();
+    let file = call.open("x").unwrap();
+    assert_eq!(file.read_at(0, 5).unwrap(), b"other");
+    pool.rename("aside", "x").unwrap();
+    call.queue(&[
+        write("a", b"before"),
+        Op::Write {
+            path: "x",
+            bytes: b"later",
+            expect: Expect::Unchanged(&file),
+        },
+        remove("x"),
+    ])
+    .unwrap();
+    drop(file);
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    assert_refused(call, "/x", Failure::Changed);
+    assert_eq!(read_all(&pool, "x").unwrap(), b"first");
+    assert_eq!(pool.stat("a").unwrap(), None);
+    let warnings = capture.events_where(
+        "dekopon_storage_host",
+        &[("event", "storage_fs_publish_failed")],
+    );
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field("storage.fs.path"), Some("/x"));
+    assert_eq!(
+        warnings[0].field("invocation.id"),
+        Some("workspace-invocation")
+    );
+    assert!(replacements(&capture).is_empty());
+}
+
+#[test]
+fn the_first_refusal_leaves_every_visible_path_untouched() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    pool.create_directory("d").unwrap();
+    put(&pool, "d/f", b"f").unwrap();
+    put(&pool, "f", b"f").unwrap();
+    let opened = pool.open("f").unwrap();
+    for (op, path, reason) in [
+        (write("d", b""), "/d", Failure::IsADirectory),
+        (remove("d"), "/d", Failure::NotEmpty),
+        (Op::CreateDirectory("f"), "/f", Failure::AlreadyExists),
+        (write("missing/x", b""), "/missing/x", Failure::NotFound),
+        (write("f/x", b""), "/f/x", Failure::NotADirectory),
+        (
+            Op::Write {
+                path: "f",
+                bytes: b"x",
+                expect: Expect::Absent,
+            },
+            "/f",
+            Failure::AlreadyExists,
+        ),
+        (
+            Op::Remove {
+                path: "absent",
+                unchanged: Some(&opened),
+            },
+            "/absent",
+            Failure::Changed,
+        ),
+        (
+            Op::Remove {
+                path: "d/f",
+                unchanged: Some(&opened),
+            },
+            "/d/f",
+            Failure::Changed,
+        ),
+    ] {
+        let mut call = session(&host, AT);
+        call.queue(&[write("first", b"1"), op, write("bad/last", b"2")])
+            .unwrap();
+        assert_refused(call, path, reason);
+        assert_eq!(pool.stat("first").unwrap(), None);
+        assert_eq!(held(&pool), (2, 3));
+    }
+    let mut call = session(&host, AT);
+    call.queue(&[
+        write("f", b"f"),
+        Op::Remove {
+            path: "f",
+            unchanged: Some(&opened),
+        },
+    ])
+    .unwrap();
+    assert_refused(call, "/f", Failure::Changed);
+}
+
+#[test]
+fn pruning_sees_only_empty_directories_after_prior_changes() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    for dir in ["empty", "kept", "removed"] {
+        pool.create_directory(dir).unwrap();
+    }
+    put(&pool, "removed/f", b"f").unwrap();
+    let mut call = session(&host, AT);
+    call.queue(&[
+        Op::PruneDirectory("empty"),
+        write("kept/f", b"f"),
+        Op::PruneDirectory("kept"),
+        Op::PruneDirectory("removed"),
+        remove("removed/f"),
+        Op::PruneDirectory("removed"),
+        Op::PruneDirectory("missing"),
+    ])
+    .unwrap();
+    call.finish(true).unwrap();
+    assert_eq!(pool.stat("empty").unwrap(), None);
+    assert_eq!(pool.stat("removed").unwrap(), None);
+    assert_eq!(read_all(&pool, "kept/f").unwrap(), b"f");
+    assert_eq!(held(&pool), (1, 2));
+}
+
+#[test]
+fn all_step_kinds_land_or_reverse_together_after_a_disk_error() {
+    for fail in [false, true] {
+        let fixture = Fixture::new();
+        let host = fixture.open(FsConfig::default());
+        let pool = pool_of(&host);
+        for path in ["b", "c", "e"] {
+            put(&pool, path, b"old").unwrap();
+        }
+        for path in ["d", "f"] {
+            pool.create_directory(path).unwrap();
+            put(&pool, &format!("{path}/x"), b"child").unwrap();
+        }
+        let before = held(&pool);
+        let mut call = session(&host, AT);
+        let mut staged = call.stage("d", StageFrom::Empty).unwrap();
+        staged.write_at(0, b"new").unwrap();
+        call.queue(&[
+            write("a", b"new"),
+            write("b", b"new"),
+            remove("c"),
+            remove("d/x"),
+            remove("d"),
+            remove("e"),
+            Op::CreateDirectory("e"),
+            write("e/y", b"new"),
+            remove("f/x"),
+            remove("f"),
+        ])
+        .unwrap();
+        call.commit(staged, Expect::Absent).unwrap();
+        if fail {
+            call.queue(&[write("z", b"disk error")]).unwrap();
+            let last = walk(&stage_dir(&fixture))
+                .into_iter()
+                .find(|file| std::fs::read(file).unwrap() == b"disk error")
+                .unwrap();
+            std::fs::remove_file(last).unwrap();
+            assert_refused(call, "/z", Failure::Io);
+            assert_eq!(pool.stat("a").unwrap(), None);
+            for path in ["b", "c", "e"] {
+                assert_eq!(read_all(&pool, path).unwrap(), b"old");
+            }
+            for path in ["d/x", "f/x"] {
+                assert_eq!(read_all(&pool, path).unwrap(), b"child");
+            }
+            assert_eq!(held(&pool), before);
+        } else {
+            call.finish(true).unwrap();
+            for path in ["a", "b", "d", "e/y"] {
+                assert_eq!(read_all(&pool, path).unwrap(), b"new");
+            }
+            for path in ["c", "f"] {
+                assert_eq!(pool.stat(path).unwrap(), None);
+            }
+            assert_eq!(held(&pool), (12, 5));
+        }
+        assert_eq!(std::fs::read_dir(stage_dir(&fixture)).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn the_root_cannot_reopen_while_any_one_holder_survives() {
+    let fixture = Fixture::new();
+    for kind in 0..3 {
+        let host = fixture.open(FsConfig::default());
+        let call = session(&host, AT);
+        put(&call.pool(), "x", b"x").unwrap();
+        let held_session = (kind == 0).then(|| session(&host, AT));
+        let staged = (kind == 1).then(|| call.stage("y", StageFrom::Empty).unwrap());
+        let opened = (kind == 2).then(|| call.open("x").unwrap());
+        drop(call);
+        drop(host);
+        assert!(matches!(
+            StorageHost::open(&fixture.root, limits(FsConfig::default())),
+            Err(StorageHostError::SecondWriter)
+        ));
+        drop((held_session, staged, opened));
+    }
+    drop(fixture.open(FsConfig::default()));
+}
+
+#[test]
+fn direct_publish_uses_the_owners_current_private_mapping() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let mut other = session(&host, AT);
+    other.create_directory("p").unwrap();
+    put(&other.pool(), "p/x", b"other").unwrap();
+    let before = call.stage("p/x", StageFrom::Empty).unwrap();
+    call.queue(&[Op::CreateDirectory("p")]).unwrap();
+    before.publish().unwrap();
+    assert_eq!(call.stat("p/x").unwrap().unwrap().size, 0);
+    let mut after = call.stage("p/x", StageFrom::Empty).unwrap();
+    after.write_at(0, b"private").unwrap();
+    after.publish().unwrap();
+    assert_eq!(call.open("p/x").unwrap().read_at(0, 8).unwrap(), b"private");
+    let late = call.stage("p/x", StageFrom::Empty).unwrap();
+    call.finish(false).unwrap();
+    assert_eq!(late.publish().unwrap_err().failure, Failure::Closed);
+    assert_eq!(read_all(&other.pool(), "p/x").unwrap(), b"other");
+    assert_eq!(held(&other.pool()), (5, 2));
+}
+
+#[test]
+fn a_directory_needs_its_parent_at_admission_and_publication() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let pool = call.pool();
+    let directory = || Op::CreateDirectory("d/p");
+    assert_eq!(
+        entry_error(call.queue(&[directory()]).unwrap_err()).failure,
+        Failure::NotFound
+    );
+    put(&pool, "d", b"file").unwrap();
+    assert_eq!(
+        entry_error(call.queue(&[directory()]).unwrap_err()).failure,
+        Failure::NotADirectory
+    );
+    pool.remove("d").unwrap();
+    pool.create_directory("d").unwrap();
+    call.queue(&[directory()]).unwrap();
+    pool.remove("d").unwrap();
+    assert_refused(call, "/d/p", Failure::NotFound);
+    assert_eq!(held(&pool), (0, 0));
+}
+
+#[test]
+fn moving_a_maximum_length_tree_aside_returns_its_full_quota() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let pool = call.pool();
+    let stage = stage_dir(&fixture);
+    let limit = if cfg!(target_vendor = "apple") {
+        1024
+    } else {
+        4096
+    };
+    let room = limit - 1 - stage.with_file_name("tree").as_os_str().len() - 1;
+    let mut path = String::from("d");
+    let mut paths = vec![path.clone()];
+    pool.create_directory(&path).unwrap();
+    while room - path.len() > 256 {
+        path.push('/');
+        path.push_str(&"a".repeat(200));
+        pool.create_directory(&path).unwrap();
+        paths.push(path.clone());
+    }
+    path.push('/');
+    path.push_str(&"b".repeat(room - path.len()));
+    put(&pool, &path, b"child").unwrap();
+    paths.push(path);
+    call.queue(
+        &paths
+            .iter()
+            .rev()
+            .map(|path| remove(path))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    call.finish(true).unwrap();
+    assert_eq!(held(&pool), (0, 0));
+    assert_eq!(std::fs::read_dir(stage).unwrap().count(), 0);
+}
+
+#[test]
+fn every_queued_path_spends_the_write_allowance_even_without_a_payload() {
+    let fixture = Fixture::new();
+    let host = StorageHost::open(
+        &fixture.root,
+        StorageLimits {
+            max_write_bytes_per_call: 8,
+            max_write_bytes_per_invocation: 8,
+            ..limits(FsConfig::default())
+        },
+    )
+    .unwrap();
+    let mut call = session(&host, AT);
+    assert_eq!(call.pool().usage().max_call_bytes, 8);
+    assert!(matches!(
+        call.queue(&[write("a", b"1234"), remove("long"), remove("b")]),
+        Err(QueueError::Limit {path, source:StorageHostError::QuotaExceeded}) if path == "long"
+    ));
+    assert_eq!(held(&call.pool()), (0, 0));
+    call.queue(&[
+        remove("abc"),
+        Op::PruneDirectory("def"),
+        Op::CreateDirectory("g"),
+    ])
+    .unwrap();
+    let file = call.stage("hi", StageFrom::Empty).unwrap();
+    let refusal = call.commit(file, Expect::Any).unwrap_err();
+    assert!(matches!(
+        refusal.error,
+        QueueError::Limit {
+            source: StorageHostError::QuotaExceeded,
+            ..
+        }
+    ));
+    call.queue(&[remove("h")]).unwrap();
+    assert_eq!(call.finish(true).unwrap().write_bytes, 8);
+}
+
+#[test]
+fn private_entries_fit_their_landing_paths_and_rename_checks_every_descendant() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut call = session(&host, AT);
+    let observer = session(&host, AT);
+    call.queue(&[Op::CreateDirectory("p"), Op::CreateDirectory("p/d")])
+        .unwrap();
+    let tree = stage_dir(&fixture).with_file_name("tree");
+    let mut path = "p/d".to_owned();
+    let mut remaining = libc::PATH_MAX as usize - 1 - tree.join(&path).as_os_str().len();
+    while remaining > 256 {
+        path.push('/');
+        path.push_str(&"x".repeat(199));
+        remaining -= 200;
+        call.create_directory(&path).unwrap();
+    }
+    path.push('/');
+    path.push_str(&"y".repeat(remaining - 1));
+    call.queue(&[write(&path, b"old")]).unwrap();
+    let mut staged = call.stage(&path, StageFrom::Current).unwrap();
+    staged.write_at(0, b"new").unwrap();
+    staged.publish().unwrap();
+    assert_eq!(
+        call.rename("p/d", "p/A").unwrap_err().failure,
+        Failure::NameTooLong
+    );
+    assert_eq!(call.stat("p/A").unwrap(), None);
+    assert_eq!(call.open(&path).unwrap().read_at(0, 8).unwrap(), b"new");
+    assert_eq!(observer.stat("p").unwrap(), None);
+    call.finish(true).unwrap();
+    assert_eq!(observer.open(&path).unwrap().read_at(0, 8).unwrap(), b"new");
+}
+
+#[test]
+fn replacing_an_opened_file_with_equal_bytes_refuses_both_conditional_changes() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let mut writer = session(&host, AT);
+    let mut remover = session(&host, AT);
+    let other = pool_of(&host);
+    put(&other, "x", b"same").unwrap();
+    let opened = writer.open("x").unwrap();
+    writer
+        .queue(&[Op::Write {
+            path: "x",
+            bytes: b"mine",
+            expect: Expect::Unchanged(&opened),
+        }])
+        .unwrap();
+    remover
+        .queue(&[Op::Remove {
+            path: "x",
+            unchanged: Some(&remover.open("x").unwrap()),
+        }])
+        .unwrap();
+    drop(opened);
+    put(&other, "x", b"same").unwrap();
+    assert_refused(writer, "/x", Failure::Changed);
+    assert_refused(remover, "/x", Failure::Changed);
+    assert_eq!(read_all(&other, "x").unwrap(), b"same");
+}
+
+#[test]
+fn each_predecessor_has_only_one_successful_conditional_successor() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    put(&pool, "counter", &[0]).unwrap();
+    for n in 0..16 {
+        let mut writers = Vec::new();
+        for _ in 0..8 {
+            let mut call = session(&host, AT);
+            let file = call.open("counter").unwrap();
+            assert_eq!(file.read_at(0, 1).unwrap(), [n]);
+            call.queue(&[Op::Write {
+                path: "counter",
+                bytes: &[n + 1],
+                expect: Expect::Unchanged(&file),
+            }])
+            .unwrap();
+            writers.push(call);
+        }
+        let mut winners = 0;
+        thread::scope(|scope| {
+            let workers = writers
+                .into_iter()
+                .map(|call| scope.spawn(move || call.finish(true)))
+                .collect::<Vec<_>>();
+            for worker in workers {
+                match worker.join().unwrap() {
+                    Ok(_) => winners += 1,
+                    Err(StorageHostError::QueueRefused(error)) => {
+                        assert_eq!(error, WorkspaceError::at("/counter", Failure::Changed))
+                    }
+                    Err(error) => panic!("unexpected failure {error}"),
+                }
+            }
+        });
+        assert_eq!(winners, 1);
+    }
+    assert_eq!(read_all(&pool, "counter").unwrap(), [16]);
+    assert_eq!(held(&pool), (1, 1));
 }

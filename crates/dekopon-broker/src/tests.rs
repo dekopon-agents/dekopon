@@ -1836,6 +1836,27 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
 }
 
 #[test]
+fn a_refused_workspace_queue_names_the_path_and_condition() {
+    use dekopon_storage_host::{Failure, StorageHostError, WorkspaceError};
+    for (failure, code, path) in [
+        (Failure::Changed, "changed", "/out"),
+        (
+            Failure::NotEmpty,
+            "not-empty",
+            &format!("/{}", "x".repeat(2048)),
+        ),
+    ] {
+        let error = BrokerHostError::Storage {
+            source: StorageHostError::QueueRefused(WorkspaceError::at(path, failure)),
+        };
+        assert_eq!(
+            provider_failure_detail(&error),
+            Some(ProviderFailureDetail::new(code, path))
+        );
+    }
+}
+
+#[test]
 fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
     let disk = BrokerHostError::AssetOverBudget;
     assert_eq!(public_host_error(&disk), "over-budget");

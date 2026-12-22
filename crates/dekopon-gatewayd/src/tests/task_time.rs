@@ -238,6 +238,7 @@ impl Adapter {
             ),
             Self::Chatgpt => {
                 let config = ModelConfig::ChatgptSubscription {
+                    description: None,
                     effort: None,
                     ca_bundles: Default::default(),
                     name: "luna-long".into(),

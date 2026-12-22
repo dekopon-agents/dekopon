@@ -12,10 +12,10 @@ use dekopon_core::{
     spool::{CopyStatus, Receipt},
 };
 use dekopon_process::{
-    CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
+    CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
-use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed};
+use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
@@ -490,39 +490,40 @@ impl Jobs {
                 Err(refusal) => answers.push(Some(Err(refusal))),
             }
         }
-        drop(table);
-        let _waiters = Waiters {
-            jobs: self,
+        let mut waiters = Waiters {
+            table,
             owner,
             ids: held,
         };
-        let mut table = self.table.lock();
+        let mut interrupted = false;
         loop {
             let mut pending = false;
             for (answer, &id) in answers.iter_mut().zip(ids) {
                 if answer.is_some() {
                     continue;
                 }
-                match table.owned(owner, id) {
+                match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, .. } => {
                             row.waited = true;
-                            *answer = Some(Ok(JobWait::Exited(result.exit)));
+                            *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
                         RowState::Running => pending = true,
                     },
                     Err(refusal) => *answer = Some(Err(refusal)),
                 }
             }
-            if !pending {
+            if !pending || interrupted {
                 break;
             }
-            if !parking_lot::MutexGuard::unlocked(&mut table, keep_waiting) {
-                break;
+            if parking_lot::MutexGuard::unlocked(&mut waiters.table, keep_waiting) {
+                self.ended.wait_for(&mut waiters.table, WAIT_SLICE);
+            } else {
+                // A job can finish with its notice suppressed while the callback has the table unlocked.
+                interrupted = true;
             }
-            self.ended.wait_for(&mut table, WAIT_SLICE);
         }
-        drop(table);
+        drop(waiters);
         answers
             .into_iter()
             .map(|answer| answer.unwrap_or(Ok(JobWait::Interrupted)))
@@ -690,16 +691,15 @@ impl Notice {
 }
 
 struct Waiters<'a> {
-    jobs: &'a Jobs,
+    table: parking_lot::MutexGuard<'a, Table>,
     owner: &'a JobOwner,
     ids: Vec<JobId>,
 }
 
 impl Drop for Waiters<'_> {
     fn drop(&mut self) {
-        let mut table = self.jobs.table.lock();
         for &id in &self.ids {
-            if let Ok(row) = table.owned(self.owner, id) {
+            if let Ok(row) = self.table.owned(self.owner, id) {
                 row.waiters -= 1;
             }
         }
@@ -1137,8 +1137,12 @@ impl JobControl for JobContext {
             conversation.id = %self.anchor.conversation().key(),
             subject = %self.anchor.subject().canonical(),
         }, "job.started");
+        let mut context = self.clone();
+        if let Some((calls, _)) = &mut context.calls {
+            calls.freeze_for_job();
+        }
         let started = Started {
-            context: self.clone(),
+            context,
             run,
             seed,
             tree,
@@ -1403,6 +1407,7 @@ pub(crate) mod tests {
         let (attestation, invocation) = job.run();
         let parent = job.parent(&attestation, &invocation);
 
+        assert_eq!(parent.model.name(), "second-model");
         let claim = parent.claim.as_ref().unwrap();
         assert!(attestation == claim.bound_to(invocation.clone()));
         let chat = claim.scope.as_ref().unwrap();
@@ -1423,6 +1428,25 @@ pub(crate) mod tests {
             .await;
         assert_eq!(answer.unwrap(), "child answer");
         assert_eq!(admitted.load(Ordering::SeqCst), 2);
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_keeps_the_model_at_launch_across_later_failovers() {
+        let routes = routes().await;
+        let mut turn = None;
+        let job = Job::start(quiet(), |mut context| {
+            let (calls, route) = context.calls.as_mut().unwrap();
+            let current = calls.track(&route.model);
+            current.send_replace(Arc::clone(&routes.models["local-qwen"]));
+            turn = Some(current);
+            context
+        })
+        .await;
+        let (attestation, invocation) = job.run();
+        let parent = job.parent(&attestation, &invocation);
+        assert_eq!(parent.model.name(), "local-qwen");
+        assert!(turn.unwrap().is_closed(), "the job still follows the turn");
         job.stop().await;
     }
 

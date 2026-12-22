@@ -279,10 +279,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation {
-            digest: "b".repeat(64),
-            outcome: GenerationOutcome::Active,
-        },
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
     };
     let mut broker = BrokerFixture::answering(root.path(), [response(), response()]);
     let generation = CurrentGeneration::boot(

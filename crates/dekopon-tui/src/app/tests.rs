@@ -17,6 +17,7 @@ fn agent(name: &str) -> Agent {
             enabled: true,
             instructions: None,
             skills: Vec::new(),
+            open_skills: Vec::new(),
             model_class: None,
             instructions_file: None,
         },

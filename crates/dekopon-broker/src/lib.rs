@@ -2821,10 +2821,11 @@ impl Broker {
             return Some(ungranted_word(word));
         }
         alternatives.sort_unstable();
-        Some(format!(
-            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.\n",
+        let reason = format!(
+            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",
             alternatives.join(", ")
-        ))
+        );
+        Some(dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason) + "\n")
     }
 
     fn memory_proposals(&self, context: &AuthenticatedContext) -> Vec<&CapabilityId> {
@@ -5794,6 +5795,7 @@ fn execution_event(
 )]
 fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDetail> {
     match error {
+        BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
         }

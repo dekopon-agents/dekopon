@@ -151,10 +151,9 @@ async fn a_permanent_transport_failure_stops_the_gateway_and_preserves_its_cause
     let mut responses = listings(2, &["cli-probe.upper"]);
     responses[1] = ResponseEnvelope {
         api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
-        response: dekopon_broker_protocol::BrokerResponse::Generation {
-            digest: "b".repeat(64),
-            outcome: dekopon_broker_protocol::GenerationOutcome::Active,
-        },
+        response: dekopon_broker_protocol::BrokerResponse::Generation(broker_generation(
+            dekopon_broker_protocol::GenerationOutcome::Active,
+        )),
     };
     let (broker, mut observed) = stub_broker(directory.path(), responses).await;
     let mut document = document(directory.path());

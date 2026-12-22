@@ -53,7 +53,7 @@ pub(crate) struct Layout {
     pub(crate) root: Directory,
     namespaces: Directory,
     lost_and_found: bool,
-    _writer_lock: FileLockGuard,
+    pub(crate) writer_lock: Arc<FileLockGuard>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -233,7 +233,7 @@ impl Layout {
             root,
             namespaces,
             lost_and_found,
-            _writer_lock: writer,
+            writer_lock: Arc::new(writer),
         })
     }
 

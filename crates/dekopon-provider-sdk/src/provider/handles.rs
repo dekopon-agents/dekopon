@@ -371,11 +371,23 @@ impl Storage<Workspace> {
     {
         crate::storage::workspace::stage(path, start)
     }
-    pub fn commit_files(
+    pub fn queue(
         &self,
-        files: &[crate::storage::workspace::FileWrite],
+        ops: &[crate::storage::workspace::Op],
     ) -> Result<(), crate::storage::workspace::StorageError> {
-        crate::storage::workspace::commit_files(files)
+        crate::storage::workspace::queue(ops)
+    }
+    pub fn queue_batched(
+        &self,
+        ops: &[crate::storage::workspace::Op],
+    ) -> Result<(), crate::storage::workspace::StorageError> {
+        crate::storage::workspace::queue_batched(ops)
+    }
+    pub fn queue_directory(
+        &self,
+        path: &str,
+    ) -> Result<(), crate::storage::workspace::StorageError> {
+        crate::storage::workspace::queue_directory(path)
     }
     pub fn stat(
         &self,

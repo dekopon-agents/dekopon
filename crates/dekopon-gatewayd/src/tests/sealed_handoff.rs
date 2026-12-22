@@ -8,8 +8,8 @@ use crate::{
     },
 };
 use dekopon_agent::prompt::{
-    CancellationProbe, Handoff, PromptError, PromptLimits, ScriptRuntime, Seal, SessionInputs,
-    Steer, SteerSource, run_prompt_session,
+    ArrivalSource, CancellationProbe, Handoff, PromptError, PromptLimits, ScriptRuntime, Seal,
+    SessionInputs, Shown, run_prompt_session,
 };
 use std::sync::Barrier;
 
@@ -42,18 +42,15 @@ struct GateMailbox {
     cancellation: SessionCancellation,
 }
 
-fn person(queued: crate::session::Queued) -> Steer {
-    let crate::session::Queued::Request(message, _) = queued else {
+fn person(queued: crate::session::Queued) -> Shown {
+    let crate::session::Queued::Request(message) = queued else {
         panic!("expected a human contribution");
     };
-    Steer::Person {
-        prompt: message.text.clone(),
-        recorded: message.text,
-    }
+    Shown::new(message.text)
 }
 
-impl SteerSource for GateMailbox {
-    fn take(&self) -> Vec<Steer> {
+impl ArrivalSource for GateMailbox {
+    fn take(&self) -> Vec<Shown> {
         self.gate
             .take_steers(&key())
             .into_iter()
@@ -86,7 +83,7 @@ impl ScriptRuntime for SteeringTool {
     ) -> dekopon_shell::ScriptOutcome {
         assert!(matches!(
             admit(&self.gate, &self.route, native(SUBJECT, "older", "older")),
-            Admit::Steered(_)
+            Admit::Queued
         ));
         dekopon_shell::ScriptOutcome {
             output: "ok".to_owned(),
@@ -104,7 +101,7 @@ impl ScriptRuntime for SteeringTool {
 }
 
 #[test]
-fn a_steer_during_the_capped_last_steps_tools_runs_next_before_newer_input() {
+fn a_post_during_the_capped_last_script_waits_behind_an_earlier_speaker() {
     let gate = SessionGate::new(1);
     let mut route = route(model_config());
     route.steering = Steering::Boundary;
@@ -143,22 +140,23 @@ fn a_steer_during_the_capped_last_steps_tools_runs_next_before_newer_input() {
     assert!(matches!(error, PromptError::MaxSteps { maximum: 1 }));
     assert_eq!(
         mailbox.seal(),
-        Seal::Sealed { leftover: 1 },
-        "the cap sealed with the steer unread"
+        Seal::Sealed { leftover: 0 },
+        "both posts wait behind the earlier speaker"
     );
     assert!(matches!(
         admit(&gate, &route, native(SUBJECT, "newer", "newer")),
         Admit::Queued
     ));
 
-    let (admission, leftover) = admission.next_or_release().expect("the leftover runs");
-    assert_eq!(leftover.message.subject.name().canonical(), SUBJECT);
-    assert!(leftover.message.text.contains("older"));
-    assert!(!leftover.message.text.contains("newer"));
     let (admission, other) = admission.next_or_release().expect("queued sender");
     assert_eq!(other.message.text, "other");
-    let (admission, newer) = admission.next_or_release().expect("newer input");
-    assert_eq!(newer.message.text, "newer");
+    assert!(gate.take_steers(&key()).is_empty());
+    let (admission, leftover) = admission.next_or_release().expect("the leftover runs");
+    assert_eq!(leftover.message.subject.name().canonical(), SUBJECT);
+    assert_eq!(leftover.message.text, "older");
+    let rest = gate.take_steers(&key());
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].message().text, "newer");
     assert!(admission.next_or_release().is_none());
 }
 
@@ -184,11 +182,11 @@ fn a_steer_racing_the_seal_is_staged_or_follows_and_is_never_stranded() {
             (sealing.join().expect("the seal never panics"), admitted)
         });
         match (taken, admitted) {
-            (Taken::Steers(steers), Admit::Steered(_)) => {
+            (Taken::Steers(steers), Admit::Steered) => {
                 assert_eq!(steers.len(), 1);
                 assert!(admission.next_or_release().is_none());
             }
-            (Taken::Sealed(Seal::Sealed { leftover: 1 }), Admit::Steered(_))
+            (Taken::Sealed(Seal::Sealed { leftover: 1 }), Admit::Steered)
             | (Taken::Sealed(Seal::Sealed { leftover: 0 }), Admit::Queued) => {
                 let (admission, next) = admission.next_or_release().expect("the steer follows");
                 assert!(next.message.text.contains("race"));
@@ -260,19 +258,16 @@ fn consecutive_same_sender_followups_fold_and_another_sender_breaks_the_run() {
         folded.message.message_id,
         MessageId::Native("a1".to_owned())
     );
-    assert_eq!(folded.message.folded, ["a2"]);
-    let first = folded.message.text.find("first part").expect("lead text");
-    let second = folded
-        .message
-        .text
-        .find("second part")
-        .expect("folded text");
-    assert!(first < second);
+    assert_eq!(folded.message.text, "first part");
+    let rest = gate.take_steers(&key());
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].message().text, "second part");
+    assert_eq!(rest[0].message().message_id.native_id(), Some("a2"));
     let (admission, other) = admission.next_or_release().expect("the other sender");
     assert_eq!(other.message.text, "someone else");
     let (admission, last) = admission.next_or_release().expect("after the break");
     assert_eq!(last.message.text, "after the break");
-    assert!(last.message.folded.is_empty());
+    assert!(gate.take_steers(&key()).is_empty());
     assert!(admission.next_or_release().is_none());
 }
 
@@ -288,7 +283,7 @@ fn the_mailbox_takes_a_hundred_steers_and_refuses_the_next_while_interrupts_stop
     for _ in 0..MAILBOX_CAPACITY {
         assert!(matches!(
             admit(&gate, &route, message("steer")),
-            Admit::Steered(_)
+            Admit::Steered
         ));
         if *model.borrow() {
             interrupts += 1;
@@ -360,11 +355,8 @@ async fn a_folded_steer_appears_once_in_resident_history() {
 
         let first = tokio::spawn(run(native(SUBJECT, "t1", "first")));
         models.held.wait_until_entered().await;
-        run(InboundMessage {
-            folded: vec!["t3".to_owned()],
-            ..native(SUBJECT, "t2", "lead\n\nfolded in")
-        })
-        .await;
+        run(native(SUBJECT, "t2", "lead")).await;
+        run(native(SUBJECT, "t3", "folded in")).await;
         models.held.release();
         first.await.expect("the first turn finishes");
         run(native(SUBJECT, "t5", "next")).await;

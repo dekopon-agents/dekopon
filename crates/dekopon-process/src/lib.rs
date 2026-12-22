@@ -110,7 +110,7 @@ mod exit;
 mod job;
 pub mod pipe;
 pub use exit::ExitCode;
-pub use job::{JOBS_OFF, JobId, JobOutcome, JobState, JobSummary, JobWait};
+pub use job::{JOBS_OFF, JobId, JobOutcome, JobState, JobSummary};
 
 #[cfg(test)]
 mod tests;
