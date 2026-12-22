@@ -77,8 +77,9 @@ pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsola
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 pub use workspace::{
-    Carried, CommitFilesError, DirEntry, EntryKind, EntryStat, Failure, FileWrite, Listing,
-    MAX_LIST_ENTRIES, Pool, StageFrom, StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
+    Carried, CommitRefusal, DirEntry, EntryKind, EntryStat, Expect, Failure, Listing,
+    MAX_LIST_ENTRIES, Op, Pool, QueueError, StageFrom, StagedFile, WorkspaceError, WorkspaceFile,
+    WorkspaceSession,
 };
 
 use key::{
@@ -562,7 +563,11 @@ impl StorageHost {
             storage.namespace.limit = limits.max_namespaces,
             "storage.namespace.capacity"
         );
-        let workspace = workspace::Workspace::boot(&root.join(layout::WORKSPACE), &limits)?;
+        let workspace = workspace::Workspace::boot(
+            &root.join(layout::WORKSPACE),
+            &limits,
+            Arc::clone(&layout.writer_lock),
+        )?;
         let ledger = QuotaLedger::new(limits.clone(), usage);
         #[allow(
             clippy::map_err_ignore,
@@ -815,7 +820,11 @@ impl StorageHost {
         if grant.host_id != self.inner.id {
             return Err(StorageHostError::GrantHostMismatch);
         }
-        StorageHandle::begin(grant, Arc::clone(&self.inner.ledger))
+        StorageHandle::begin(
+            grant,
+            Arc::clone(&self.inner.ledger),
+            Arc::clone(&self.inner.layout.writer_lock),
+        )
     }
 
     pub fn begin_workspace(
@@ -1047,6 +1056,8 @@ pub enum StorageHostError {
     AlreadyExists,
     #[error("storage operation is unsupported")]
     Unsupported,
+    #[error("workspace queue refused at {0}")]
+    QueueRefused(WorkspaceError),
     #[error("storage input/output failed")]
     Io,
     #[error("storage arithmetic overflowed")]

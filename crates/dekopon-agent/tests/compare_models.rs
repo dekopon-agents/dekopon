@@ -528,7 +528,7 @@ async fn a_steered_cancellation_repeats_the_full_prompt_with_resolved_image_dige
                     self.mailbox
                         .0
                         .lock()
-                        .push(Shown::notice("Describe the image.".into()));
+                        .push(Shown::new("Describe the image.".into()));
                     self.cancel.send(true).unwrap();
                 }
                 2 => self.cancel.send(false).unwrap(),

@@ -1,7 +1,4 @@
-use dekopon_core::{
-    AgentId, Subject,
-    github::{GithubBatch, GithubId},
-};
+use dekopon_core::{AgentId, Subject, github::GithubId};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,44 +44,42 @@ impl Words {
     pub fn render(self) -> String {
         match self {
             Self::Said { by, text } => format!("[message from {}]\n{text}", by.id()),
-            Self::Returned(text) | Self::Fact(Fact(text)) => text,
+            Self::Returned(text) => text,
+            Self::Fact(Fact::Joined(capabilities)) => joined(capabilities),
+            // GitHub facts are rendered after coalescing, inside the session span.
+            Self::Fact(Fact::GithubBatch) => String::new(),
         }
     }
 }
 
-pub struct Fact(String);
+pub enum Fact {
+    GithubBatch,
+    Joined(Vec<crate::meta::EffectiveCapabilityView>),
+}
 
-impl Fact {
-    pub fn delivery(batch: &GithubBatch) -> Self {
-        Self(batch.note())
+fn joined(capabilities: Vec<crate::meta::EffectiveCapabilityView>) -> String {
+    let mut providers = BTreeMap::<String, BTreeSet<String>>::new();
+    for capability in capabilities {
+        providers.entry(capability.provider).or_default().insert(
+            if capability.effect == "read-only" {
+                "read"
+            } else {
+                "write"
+            }
+            .to_owned(),
+        );
     }
-
-    pub fn joined(leg: &crate::BrokerLeg) -> Self {
-        let mut providers = BTreeMap::<String, BTreeSet<String>>::new();
-        for capability in leg.effective_capabilities() {
-            providers.entry(capability.provider).or_default().insert(
-                if capability.effect == "read-only" {
-                    "read"
-                } else {
-                    "write"
-                }
-                .to_owned(),
-            );
-        }
-        let grants = providers
-            .into_iter()
-            .map(|(provider, effects)| {
-                format!(
-                    "{provider}: {}",
-                    effects.into_iter().collect::<Vec<_>>().join(", ")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        Self(format!(
-            "[gateway: participant joined; channel-downscoped capabilities: {grants}]"
-        ))
-    }
+    let grants = providers
+        .into_iter()
+        .map(|(provider, effects)| {
+            format!(
+                "{provider}: {}",
+                effects.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("[gateway: participant joined; channel-downscoped capabilities: {grants}]")
 }
 
 pub trait Arrival {
@@ -96,32 +91,23 @@ pub trait Arrival {
 #[must_use]
 pub struct Shown {
     pub(crate) text: String,
-    pub(crate) source: Source,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Source {
-    Person,
-    Notice,
 }
 
 impl Shown {
     pub const MAX_BYTES: usize = 16 * 1024;
 
-    pub fn said(text: String) -> Self {
-        Self::new(text, Source::Person)
+    pub fn new(text: String) -> Self {
+        Self {
+            text: Self::bounded(text),
+        }
     }
 
-    pub fn notice(text: String) -> Self {
-        Self::new(text, Source::Notice)
-    }
-
-    fn new(mut text: String, source: Source) -> Self {
+    fn bounded(mut text: String) -> String {
         const CUT: &str = "\n[message truncated by the gateway]";
         if text.len() > Self::MAX_BYTES {
             text.truncate(text.floor_char_boundary(Self::MAX_BYTES - CUT.len()));
             text.push_str(CUT);
         }
-        Self { text, source }
+        text
     }
 }

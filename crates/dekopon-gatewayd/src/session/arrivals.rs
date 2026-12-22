@@ -1,6 +1,5 @@
 use super::*;
 use dekopon_agent::arrival::{Fact, Words};
-use dekopon_core::github::GithubBatch;
 
 struct Post {
     who: RunsAs,
@@ -73,18 +72,17 @@ impl Arrival for Separate {
     }
 }
 
-struct Delivery<'a> {
+struct Delivery {
     who: RunsAs,
-    batch: &'a GithubBatch,
 }
 
-impl Arrival for Delivery<'_> {
+impl Arrival for Delivery {
     fn lands(&self) -> Lands {
         Lands::NextTurn(self.who.clone())
     }
 
     fn words(self) -> Words {
-        Words::Fact(Fact::delivery(self.batch))
+        Words::Fact(Fact::GithubBatch)
     }
 }
 
@@ -96,7 +94,7 @@ impl Arrival for Joined<'_> {
     }
 
     fn words(self) -> Words {
-        Words::Fact(Fact::joined(self.0))
+        Words::Fact(Fact::Joined(self.0.effective_capabilities()))
     }
 }
 
@@ -140,7 +138,7 @@ impl Plan {
         match &message.message_id {
             MessageId::Github(batch) => {
                 who.cause = Cause::Webhook(batch.lead().actor.id);
-                Self::of(Delivery { who, batch }, &mut message.text)
+                Self::of(Delivery { who }, &mut message.text)
             }
             MessageId::Job { agent, .. } => {
                 who.agent = agent.clone();
@@ -289,13 +287,7 @@ mod tests {
         }
 
         fn words(self) -> Words {
-            let event = serde_json::from_value(serde_json::json!({
-                "delivery":"delivery-1", "event":"push",
-                "repository":{"id":10,"fullName":"owner/repo"},
-                "actor":{"id":1}, "kind":"none", "authorSet":{"actorLogin":"author"}
-            }))
-            .unwrap();
-            Words::Fact(Fact::delivery(&GithubBatch::new(event)))
+            Words::Fact(Fact::Joined(Vec::new()))
         }
     }
 

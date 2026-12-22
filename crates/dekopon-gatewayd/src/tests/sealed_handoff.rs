@@ -46,7 +46,7 @@ fn person(queued: crate::session::Queued) -> Shown {
     let crate::session::Queued::Request(message) = queued else {
         panic!("expected a human contribution");
     };
-    Shown::said(message.text)
+    Shown::new(message.text)
 }
 
 impl ArrivalSource for GateMailbox {
