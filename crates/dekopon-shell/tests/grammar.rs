@@ -4655,6 +4655,7 @@ fn the_last_stage_copying_shared_globals_is_refunded_at_join() {
 #[derive(Default)]
 struct StubJobs {
     seeds: Mutex<Vec<String>>,
+    run_at_wait: Option<Mutex<Vec<JobSeed>>>,
     outputs: Mutex<Vec<dekopon_shell::JobOutput>>,
     waited: Mutex<Vec<JobId>>,
 }
@@ -4676,14 +4677,8 @@ impl StubJobs {
     fn output(&self) -> String {
         self.outputs.lock()[0].fit(|_| true).unwrap().0
     }
-}
 
-impl JobControl for StubJobs {
-    fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
-        let mut seeds = self.seeds.lock();
-        seeds.push(seed.text().to_string());
-        let id = JobId::new(seeds.len() as u64);
-        drop(seeds);
+    fn run(&self, seed: JobSeed) {
         let tree = seed.tree().clone();
         let outcome = Interpreter::new(Limits::default(), shell_threads()).run_seed(
             seed,
@@ -4695,6 +4690,20 @@ impl JobControl for StubJobs {
             .push(outcome.output.settle_job(|_| dekopon_shell::Kept::Spooled {
                 id: "sample".into(),
             }));
+    }
+}
+
+impl JobControl for StubJobs {
+    fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
+        let mut seeds = self.seeds.lock();
+        seeds.push(seed.text().to_string());
+        let id = JobId::new(seeds.len() as u64);
+        drop(seeds);
+        if let Some(pending) = &self.run_at_wait {
+            pending.lock().push(seed);
+        } else {
+            self.run(seed);
+        }
         Ok(id)
     }
 
@@ -4732,6 +4741,11 @@ impl JobControl for StubJobs {
         _keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
         self.waited.lock().extend_from_slice(ids);
+        if let Some(pending) = &self.run_at_wait {
+            for seed in std::mem::take(&mut *pending.lock()) {
+                self.run(seed);
+            }
+        }
         ids.iter()
             .map(|&id| self.result(id).map(JobWait::Exited))
             .collect()
@@ -4857,6 +4871,41 @@ fn wait_writes_to_the_destination_at_job_start() {
 }
 
 #[test]
+fn wait_keeps_the_original_stderr_destination() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        ("{ echo hi & } >&2; wait 2>/dev/null", "[1]\nhi"),
+        (
+            "{ { echo hi & } >&2; } 2>/dev/null; wait; echo done",
+            "done",
+        ),
+        (
+            "{ { echo hi & } >&2; } 2>log; wait 2>/dev/null; echo done; cat log",
+            "done\n[1]\nhi",
+        ),
+        (
+            "{ { echo hi & } >&2; wait 2>/dev/null; } 2>log; cat log",
+            "[1]\nhi",
+        ),
+        (
+            "{ echo hi & wait 2>/dev/null; } >&2 | cat; wait 1",
+            "[1]\nhi",
+        ),
+        ("{ echo hi & } >&2 | cat; wait 2>/dev/null", "[1]\nhi"),
+        (
+            "f() { echo hi & }; f >&2; wait 2>log; echo done; cat log",
+            "[1]\nhi\ndone",
+        ),
+    ] {
+        assert_eq!(
+            shell.run(script, &WithJobs::default()).output,
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn wait_publishes_only_the_named_jobs_writes_and_the_later_start_wins() {
     let shell = Interpreter::new(Limits::default(), shell_threads());
     for (script, expected) in [
@@ -4969,6 +5018,24 @@ fn inspecting_a_result_does_not_remove_the_job_from_bare_wait() {
         let script = format!("echo a > x & {read}; wait; cat x");
         let outcome = shell.run(&script, &WithJobs::default());
         assert_eq!(outcome.output, "[1]\na", "{script}");
+    }
+}
+
+#[test]
+fn a_refused_pipeline_wait_cannot_collect_a_future_jobs_files() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for pipeline in [
+        "true | { wait 1; echo later > x & }",
+        "{ wait 1; echo later > x & } | cat",
+    ] {
+        let mut invoker = WithJobs::default();
+        invoker.jobs.run_at_wait = Some(Mutex::default());
+        let script = format!("{pipeline}; wait 1; cat x");
+        let outcome = shell.run(&script, &invoker);
+        assert_eq!(
+            outcome.output, "no job of this person has that id\n[1]\nlater",
+            "{script}"
+        );
     }
 }
 

@@ -222,7 +222,7 @@ type Files = BTreeMap<String, (crate::interp::CapturedBytes, dekopon_process::Re
 pub(crate) type ReturnedFiles = std::sync::OnceLock<Result<Files, LimitExceeded>>;
 
 pub(crate) struct Started {
-    pub(crate) output: Option<crate::interp::stage_out::StageOut>,
+    pub(crate) output: Option<crate::interp::stage_out::Destination>,
     pub(crate) files: Arc<ReturnedFiles>,
 }
 
@@ -238,7 +238,10 @@ impl Started {
 pub(crate) enum Collection {
     Exited(Arc<JobResult>),
     Evicted,
-    Printed(Arc<ReturnedFiles>),
+    Collected {
+        files: Arc<ReturnedFiles>,
+        terminal: Option<Arc<JobResult>>,
+    },
 }
 
 pub(crate) type Waited = (JobId, Collection);

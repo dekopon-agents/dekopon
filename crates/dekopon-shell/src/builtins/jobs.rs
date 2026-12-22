@@ -159,7 +159,7 @@ pub(crate) fn wait(
             }
             Ok(JobWait::Interrupted) => interrupted = true,
             Err(error) => {
-                if error == crate::JobRefusal::NotYours {
+                if error == crate::JobRefusal::NotYours && context.jobs.targets.contains_key(&id) {
                     context.jobs.ready.push((id, Collection::Evicted));
                 }
                 refusal = Some(error);

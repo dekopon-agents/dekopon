@@ -989,6 +989,19 @@ async fn wait_shares_the_window_between_large_jobs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wait_on_terminal_stderr_shares_the_scripts_output_budget() {
+    let script = format!("{{ {BIG_JOB} wait; }} >&2");
+    let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+    assert_eq!(spools.len(), 1);
+    assert_eq!(spools[0].trigger, dekopon_broker_protocol::Trigger::Job);
+    assert_eq!(spools[0].bytes.len(), 307_200);
+    assert!(tool.starts_with("[1]\nWarning: truncated output"));
+    assert_eq!(tool.matches("Warning: truncated output").count(), 1);
+    assert_eq!(tool.matches("[incomplete:").count(), 1);
+    assert!(tool.contains(&format!("spool/{}", spools[0].name)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wait_fits_the_job_in_the_remaining_output_with_one_receipt_and_one_file() {
     let script = format!("echo before; {BIG_JOB} wait; wait 1");
     let (tool, spools) = one_turn(Workspace::Writes, &script).await;

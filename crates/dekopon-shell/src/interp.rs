@@ -13,7 +13,7 @@ mod file_operand;
 mod nesting;
 pub(crate) mod stage_out;
 use ifs::{Action, Boundary, Ifs, Kind};
-use stage_out::{OutputMode, StageOut, WriteTarget};
+use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
 
 use std::{
     cmp::Ordering,
@@ -526,6 +526,7 @@ impl CapturedBytes {
 
 #[derive(Debug)]
 struct StderrCapture {
+    destination: Destination,
     held: Vec<u8>,
     lines: usize,
     hold: Hold,
@@ -542,7 +543,7 @@ enum Hold {
 }
 
 impl StderrCapture {
-    fn new(limits: &Limits, budget: &Budget) -> Self {
+    fn new(limits: &Limits, budget: &Budget, destination: Destination) -> Self {
         let shown = Hold::Shown {
             max_lines: limits.max_output_lines,
             max_bytes: limits.max_output_bytes,
@@ -552,6 +553,7 @@ impl StderrCapture {
             None => shown,
         };
         Self {
+            destination,
             held: Vec::new(),
             lines: 0,
             hold,
@@ -1011,6 +1013,10 @@ impl<'a> Evaluator<'a> {
             .as_ref()
             .filter(|(_, depth)| *depth == self.captures.len())
             .map(|(name, _)| name.as_str())
+    }
+
+    fn capture_stderr(&self, sink: &Sink) -> StderrCapture {
+        StderrCapture::new(&self.limits, &self.budget, Destination::for_job(self, sink))
     }
 
     fn output_discarded(&self) -> bool {
@@ -1853,7 +1859,7 @@ impl<'a> Evaluator<'a> {
             }
             if !producers.is_empty() {
                 self.stderr_capture
-                    .push(StderrCapture::new(&self.limits, &self.budget));
+                    .push(self.capture_stderr(&Sink::Diagnostics));
             }
             let last_trace = telemetry::StageTrace::enter(
                 pipeline_id,
@@ -1896,12 +1902,12 @@ impl<'a> Evaluator<'a> {
             match outcome {
                 Ok(outcome) => {
                     self.jobs.targets.extend(outcome.targets);
-                    for waited in outcome.forwarded {
-                        self.collect_job(waited)?;
-                    }
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
+                    for waited in outcome.forwarded {
+                        self.collect_job(waited)?;
+                    }
                     match outcome.status {
                         Ok(status) => {
                             if index == 0
@@ -2136,7 +2142,7 @@ impl<'a> Evaluator<'a> {
             reader_gone: false,
             stdout_redirected: false,
             shared_charges: Vec::new(),
-            stderr_capture: vec![StderrCapture::new(&self.limits, &self.budget)],
+            stderr_capture: vec![self.capture_stderr(&Sink::Diagnostics)],
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
@@ -2208,7 +2214,7 @@ impl<'a> Evaluator<'a> {
         Ok(match control.start(seed) {
             Ok(id) => {
                 self.write_line(&format!("[{id}]"));
-                let output = StageOut::new(self, &Sink::Value, OutputMode::Value);
+                let output = Destination::for_job(self, &Sink::Value);
                 self.jobs.targets.insert(
                     id,
                     Started {
@@ -2230,9 +2236,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
-        if let Collection::Printed(files) = collection {
-            self.jobs.printed.insert(id);
-            return self.return_job_files(id, files);
+        if let Collection::Collected { files, terminal } = collection {
+            return self.collect_local(id, files, Destination::Terminal, terminal);
         }
         let started = self.jobs.targets.remove(&id);
         if started.is_none() {
@@ -2249,8 +2254,11 @@ impl<'a> Evaluator<'a> {
                 output: Some(output),
                 files,
             }) => {
-                self.return_job_files(id, files)?;
-                output
+                let result = match collection {
+                    Collection::Exited(result) => Some(result),
+                    Collection::Evicted | Collection::Collected { .. } => None,
+                };
+                return self.collect_local(id, files, output, result);
             }
             inherited => {
                 if let Some(started) = inherited {
@@ -2266,22 +2274,43 @@ impl<'a> Evaluator<'a> {
                 if let Some(capture) = self.captures.last_mut() {
                     capture.jobs.insert(id);
                 }
-                StageOut::new(self, &Sink::Value, OutputMode::Value)
+                Destination::for_job(self, &Sink::Value)
             }
         };
         if let Collection::Exited(result) = collection
             && self.jobs.printed.insert(id)
         {
-            output.wait_output(self, id, &result)?;
+            StageOut::job(output).wait_output(self, id, &result)?;
         }
         Ok(())
     }
 
-    fn return_job_files(&mut self, id: JobId, files: Arc<ReturnedFiles>) -> Result<(), FatalError> {
+    fn collect_local(
+        &mut self,
+        id: JobId,
+        files: Arc<ReturnedFiles>,
+        output: Destination,
+        mut result: Option<Arc<crate::JobResult>>,
+    ) -> Result<(), FatalError> {
+        let first = self.jobs.printed.insert(id);
         if let Some(forwarded) = &mut self.jobs.forwarded {
-            forwarded.push((id, Collection::Printed(Arc::clone(&files))));
+            let terminal = if let Destination::Terminal = output {
+                result.take()
+            } else {
+                None
+            };
+            forwarded.push((
+                id,
+                Collection::Collected {
+                    files: Arc::clone(&files),
+                    terminal,
+                },
+            ));
         }
         self.publish_job_files(id, files)?;
+        if first && let Some(result) = result {
+            StageOut::job(output).wait_output(self, id, &result)?;
+        }
         Ok(())
     }
 
@@ -2378,6 +2407,10 @@ impl<'a> Evaluator<'a> {
             }
         };
         self.open_buffers(&[&stdout, &stderr])?;
+        let capturing = stderr != Sink::Diagnostics;
+        if capturing {
+            self.stderr_capture.push(self.capture_stderr(&stderr));
+        }
         let previous_buffer = match &stdout {
             Sink::Buffer { name, .. } => self
                 .active_buffer
@@ -2386,11 +2419,6 @@ impl<'a> Evaluator<'a> {
             Sink::Diagnostics | Sink::Discard => self.active_buffer.take(),
         };
 
-        let capturing = stderr != Sink::Diagnostics;
-        if capturing {
-            self.stderr_capture
-                .push(StderrCapture::new(&self.limits, &self.budget));
-        }
         let piped = match input {
             StageInput::Piped(reader) => {
                 self.stdin.push(reader);
@@ -2568,8 +2596,7 @@ impl<'a> Evaluator<'a> {
 
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
-            self.stderr_capture
-                .push(StderrCapture::new(&self.limits, &self.budget));
+            self.stderr_capture.push(self.capture_stderr(&stderr));
         }
         let redirected = self.stdout_redirected;
         self.stdout_redirected |= stdout != Sink::Value;
@@ -3338,7 +3365,7 @@ impl<'a> Evaluator<'a> {
 
         // Resolve and open redirects once, at command start. Only the late diagnostics
         // arrive here, after the producers have joined and the broker has replied.
-        let mut capture = StderrCapture::new(&self.limits, &self.budget);
+        let mut capture = self.capture_stderr(&stderr);
         if !upstream {
             capture.push(&format!(
                 "{capability}: write discarded: an earlier stage of the pipeline failed"

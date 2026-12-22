@@ -10,8 +10,8 @@ pub(super) enum OutputMode {
     Base64,
 }
 
-#[derive(Debug)]
-enum Destination {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
     Discard,
     Diagnostics,
     Buffer(String),
@@ -66,13 +66,32 @@ impl<'a> WriteTarget<'a> {
     }
 }
 
-impl StageOut {
-    pub(super) fn new(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
+impl Destination {
+    pub(super) fn for_job(evaluator: &Evaluator<'_>, sink: &Sink) -> Self {
+        let destination = Self::resolve(evaluator, sink, OutputMode::Value);
+        match destination {
+            Self::Diagnostics => evaluator
+                .stderr_capture
+                .last()
+                .map_or(Self::Terminal, |capture| capture.destination.clone()),
+            Self::Discard | Self::Buffer(_) | Self::Pipe | Self::Capture | Self::Terminal => {
+                destination
+            }
+        }
+    }
+
+    pub(super) fn close_pipe(&mut self) {
+        if let Self::Pipe = self {
+            *self = Self::Discard;
+        }
+    }
+
+    fn resolve(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
         let active = evaluator.active_buffer_name();
         let discarded = evaluator.output_discarded();
         let diagnostics = evaluator.diagnostics_redirected();
         let captured = !evaluator.captures.is_empty();
-        let destination = match sink {
+        match sink {
             Sink::Discard => Destination::Discard,
             Sink::Diagnostics => Destination::Diagnostics,
             Sink::Buffer { name, .. } => Destination::Buffer(name.clone()),
@@ -101,7 +120,13 @@ impl StageOut {
                     Destination::Terminal
                 }
             }
-        };
+        }
+    }
+}
+
+impl StageOut {
+    pub(super) fn new(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
+        let destination = Destination::resolve(evaluator, sink, mode);
         let explicit = match sink {
             Sink::Diagnostics | Sink::Buffer { .. } => true,
             Sink::Discard | Sink::Value => false,
@@ -121,6 +146,10 @@ impl StageOut {
             }
             OutputMode::Value | OutputMode::Copy | OutputMode::Named | OutputMode::Awk => false,
         };
+        Self::with_destination(destination, mode, deferred)
+    }
+
+    fn with_destination(destination: Destination, mode: OutputMode, deferred: bool) -> Self {
         Self {
             destination,
             mode,
@@ -132,10 +161,8 @@ impl StageOut {
         }
     }
 
-    pub(super) fn close_pipe(&mut self) {
-        if let Destination::Pipe = self.destination {
-            self.destination = Destination::Discard;
-        }
+    pub(super) fn job(destination: Destination) -> Self {
+        Self::with_destination(destination, OutputMode::Value, false)
     }
 
     fn terminal(&self) -> bool {
@@ -193,6 +220,16 @@ impl StageOut {
                 error.minimum
             }
         };
+        if let Destination::Buffer(_) = self.destination
+            && let Some(capture) = evaluator
+                .stderr_capture
+                .iter_mut()
+                .rev()
+                .find(|capture| capture.destination == self.destination)
+        {
+            capture.push_bytes(text.as_bytes());
+            return Ok(());
+        }
         if !text.is_empty() {
             let unterminated = !text.ends_with('\n');
             if !unterminated {
