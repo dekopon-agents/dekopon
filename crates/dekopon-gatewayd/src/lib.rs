@@ -95,7 +95,7 @@ use crate::{
     },
 };
 
-pub const OTEL_LOG_FILTER: &str = "dekopon_=warn,model=warn,job=debug,meter=info";
+pub const OTEL_LOG_FILTER: &str = "dekopon_=warn,model=warn,job=debug,meter=info,sync=trace";
 pub const OTEL_TRACE_FILTER: &str = "dekopon_gatewayd=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off,tungstenite=off,tokio_tungstenite=off";
 
 const EGRESS_USER_AGENT: &str = concat!("dekopon-gatewayd/", env!("CARGO_PKG_VERSION"));

@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 
 use crate::{
     Kind, Refused,
-    record::{Hold, Primitive, Wait},
+    record::{Hold, Primitive, SPAN_FLOOR, TRACE_COMPILED_IN, Take, Wait, async_now},
 };
 
 const POLL: Duration = Duration::from_millis(5);
@@ -51,7 +51,7 @@ impl Drop for FileLockGuard {
 }
 
 impl FileLock {
-    pub const HOLD_THRESHOLD: Option<Duration> = Some(Duration::from_secs(1));
+    pub const HOLD_THRESHOLD: Option<Duration> = Some(SPAN_FLOOR);
 
     #[must_use]
     pub const fn new(
@@ -69,6 +69,7 @@ impl FileLock {
         }
     }
 
+    #[track_caller]
     pub fn try_acquire(
         &self,
         file: File,
@@ -81,29 +82,34 @@ impl FileLock {
         .acquire_blocking(file, deadline)
     }
 
+    #[track_caller]
     pub fn acquire_blocking(
         &self,
         file: File,
         deadline: Option<Instant>,
     ) -> Result<FileLockGuard, FileLockError> {
+        let take = self.primitive.take(Instant::now);
         let mut waiter = None;
-        while let Some(delay) = self.poll(&file, deadline, &mut waiter, Instant::now)? {
+        while let Some(delay) = self.poll(&file, deadline, &mut waiter, take)? {
             std::thread::sleep(delay);
         }
-        Ok(self.guard(file))
+        Ok(Self::guard(file, waiter, take))
     }
 
-    pub async fn acquire(
+    #[track_caller]
+    pub fn acquire(
         &self,
         file: File,
         deadline: Option<Instant>,
-    ) -> Result<FileLockGuard, FileLockError> {
-        let mut waiter = None;
-        let now = || tokio::time::Instant::now().into_std();
-        while let Some(delay) = self.poll(&file, deadline, &mut waiter, now)? {
-            tokio::time::sleep(delay).await;
+    ) -> impl Future<Output = Result<FileLockGuard, FileLockError>> {
+        let take = self.primitive.take(async_now);
+        async move {
+            let mut waiter = None;
+            while let Some(delay) = self.poll(&file, deadline, &mut waiter, take)? {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(Self::guard(file, waiter, take))
         }
-        Ok(self.guard(file))
     }
 
     fn poll(
@@ -111,10 +117,14 @@ impl FileLock {
         file: &File,
         deadline: Option<Instant>,
         waiter: &mut Option<Waiter>,
-        now: fn() -> Instant,
+        take: Take,
     ) -> Result<Option<Duration>, FileLockError> {
         if let Some(waiter) = waiter {
-            waiter.remaining(now())?;
+            let elapsed = (take.now)().duration_since(waiter.started);
+            let left = waiter.remaining(elapsed)?;
+            if elapsed < waiter.retry_at {
+                return Ok(Some(left.min(waiter.retry_at - elapsed)));
+            }
         }
         #[expect(
             clippy::disallowed_methods,
@@ -122,15 +132,8 @@ impl FileLock {
         )]
         let attempt = file.try_lock();
         match attempt {
-            Ok(()) => {
-                if let Some(waiter) = waiter
-                    && let Some(span) = waiter.span.take()
-                {
-                    span.acquired();
-                }
-                Ok(None)
-            }
-            Err(error) => self.retry(file, deadline, waiter, now, error).map(Some),
+            Ok(()) => Ok(None),
+            Err(error) => self.retry(file, deadline, waiter, take, error).map(Some),
         }
     }
 
@@ -139,7 +142,7 @@ impl FileLock {
         file: &File,
         deadline: Option<Instant>,
         waiter: &mut Option<Waiter>,
-        now: fn() -> Instant,
+        take: Take,
         error: TryLockError,
     ) -> Result<Duration, FileLockError> {
         match error {
@@ -147,26 +150,28 @@ impl FileLock {
             TryLockError::WouldBlock => {
                 let waiter = match waiter {
                     Some(waiter) => waiter,
-                    None => waiter.insert(self.waiter(file, deadline, now())?),
+                    None => waiter.insert(self.waiter(file, deadline, take)?),
                 };
-                Ok(POLL.min(waiter.remaining(now())?))
+                let elapsed = (take.now)().duration_since(waiter.started);
+                waiter.retry_at = elapsed.saturating_add(POLL);
+                Ok(POLL.min(waiter.remaining(elapsed)?))
             }
         }
     }
 
-    fn guard(&self, file: File) -> FileLockGuard {
+    fn guard(file: File, mut waiter: Option<Waiter>, take: Take) -> FileLockGuard {
+        let waited = waiter
+            .as_mut()
+            .and_then(|w| w.span.take())
+            .map(Wait::acquired);
         FileLockGuard {
             file,
-            _hold: self.primitive.hold(),
+            _hold: take.hold(waited),
         }
     }
 
-    fn waiter(
-        &self,
-        file: &File,
-        deadline: Option<Instant>,
-        started: Instant,
-    ) -> io::Result<Waiter> {
+    fn waiter(&self, file: &File, deadline: Option<Instant>, take: Take) -> io::Result<Waiter> {
+        let started = (take.now)();
         let metadata = file.metadata()?;
         let key = (metadata.dev(), metadata.ino());
         let depth = {
@@ -183,7 +188,8 @@ impl FileLock {
             started,
             budget,
             primitive: self.primitive,
-            span: self.primitive.wait(Some((CAPACITY, depth))),
+            retry_at: Duration::ZERO,
+            span: TRACE_COMPILED_IN.then(|| take.wait(Some((CAPACITY, depth)), started)),
         })
     }
 }
@@ -196,14 +202,18 @@ struct Waiter {
     started: Instant,
     budget: Duration,
     primitive: Primitive,
+    retry_at: Duration,
     span: Option<Wait>,
 }
 
 impl Waiter {
-    fn remaining(&mut self, now: Instant) -> Result<Duration, Refused> {
-        let elapsed = now.duration_since(self.started);
+    fn remaining(&mut self, elapsed: Duration) -> Result<Duration, Refused> {
         if elapsed < self.budget {
-            return Ok(self.budget - elapsed);
+            let left = self.budget - elapsed;
+            return Ok(self
+                .span
+                .as_mut()
+                .map_or(left, |span| left.min(span.tick(elapsed))));
         }
         let waited = if self.budget.is_zero() {
             Duration::ZERO
@@ -378,21 +388,12 @@ mod tests {
         assert_eq!(refused.waited, Duration::ZERO);
         drop(holder);
         drop(once.try_acquire(file.reopen().unwrap(), None).unwrap());
-        if TRACE_COMPILED_IN {
-            let records = capture.records();
-            assert_eq!(values(&records, "sync.depth"), ["1", "2", "1"]);
-            assert_eq!(
-                values(&records, "sync.outcome"),
-                ["refused", "cancelled", "refused"]
-            );
-            let waits = values(&records, "sync.wait_ms");
-            assert_eq!(waits.len(), 3);
-            assert_eq!([waits[0], waits[2]], ["0", "0"]);
-        }
+        assert!(capture.records().is_empty());
     }
 
     #[test]
     fn release_records_only_a_hold_that_reaches_its_threshold() {
+        drop(crate::report());
         let capture = CaptureLayer::new();
         let _subscriber = tracing_subscriber::registry()
             .with(capture.clone())
@@ -429,7 +430,13 @@ mod tests {
         let now = Instant::now();
         for deadline in [now - LOCK.timeout, now + LOCK.timeout] {
             let error = TryLockError::Error(io::ErrorKind::Unsupported.into());
-            let result = LOCK.retry(&contender, Some(deadline), &mut None, Instant::now, error);
+            let result = LOCK.retry(
+                &contender,
+                Some(deadline),
+                &mut None,
+                LOCK.primitive.take(Instant::now),
+                error,
+            );
             assert!(
                 matches!(result, Err(FileLockError::Io(source)) if source.kind() == io::ErrorKind::Unsupported)
             );
