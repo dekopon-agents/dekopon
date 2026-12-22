@@ -709,7 +709,7 @@ impl Exchanges {
             ..
         }) = failure.map(|failure| failure.error.as_ref())
         {
-            Some(*reason)
+            Some(reason)
         } else {
             None
         };
@@ -719,7 +719,7 @@ impl Exchanges {
                 None => HttpMismatch::Missing,
             }
         } else if matches!(rejection, Some(PolicyViolation::HostCallLimit { .. }))
-            || (self.expected.is_empty() && rejection == Some(PolicyViolation::Denied))
+            || (self.expected.is_empty() && matches!(rejection, Some(PolicyViolation::Denied(_))))
         {
             HttpMismatch::Extra
         } else {

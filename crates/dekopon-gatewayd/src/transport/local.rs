@@ -116,12 +116,11 @@ impl LocalTransport {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one connection task owns the read loop, stop presses and the outbound writer"
+        reason = "one connection task handles the read loop and stop presses"
     )]
     fn serve(&self, stream: UnixStream) -> impl Future<Output = ()> + Send + 'static {
         let connection = self.connections.fetch_add(1, Ordering::Relaxed);
         let (outbound_send, mut outbound_receive) = mpsc::channel::<LocalWrite>(OUTBOUND_BUFFER);
-        self.driver.register(connection, outbound_send);
 
         let name = self.name.clone();
         let native = self.native;
@@ -149,6 +148,7 @@ impl LocalTransport {
                     }
                 }
             });
+            driver.register(connection, outbound_send, writes);
             let mut sequence = 0_u64;
             loop {
                 let mut line = Vec::new();
@@ -362,8 +362,14 @@ impl ChatTransport for LocalTransport {
 
 #[derive(Default)]
 pub(crate) struct LocalDriver {
-    connections: Mutex<BTreeMap<u64, mpsc::Sender<LocalWrite>>>,
+    connections: Mutex<BTreeMap<u64, LocalWriter>>,
     messages: AtomicU64,
+}
+
+struct LocalWriter {
+    sender: mpsc::Sender<LocalWrite>,
+    // Shutdown aborts the readers before sessions finish sending their replies.
+    _task: JoinSet<()>,
 }
 
 struct LocalWrite {
@@ -415,8 +421,14 @@ impl serde::Serialize for Base64Data<'_> {
 }
 
 impl LocalDriver {
-    fn register(&self, connection: u64, sender: mpsc::Sender<LocalWrite>) {
-        self.connections.lock().insert(connection, sender);
+    fn register(&self, connection: u64, sender: mpsc::Sender<LocalWrite>, task: JoinSet<()>) {
+        self.connections.lock().insert(
+            connection,
+            LocalWriter {
+                sender,
+                _task: task,
+            },
+        );
     }
 
     fn forget(&self, connection: u64) {
@@ -433,7 +445,11 @@ impl LocalDriver {
     where
         T: serde::Serialize + ?Sized,
     {
-        let sender = self.connections.lock().get(&connection).cloned();
+        let sender = self
+            .connections
+            .lock()
+            .get(&connection)
+            .map(|writer| writer.sender.clone());
         let Some(sender) = sender else {
             return Err(TransportError::Closed);
         };
@@ -889,10 +905,10 @@ mod unit_tests {
 
     fn connect(driver: &LocalDriver, connection: u64) -> Arc<Mutex<Vec<Value>>> {
         let (sender, mut receiver) = mpsc::channel::<LocalWrite>(OUTBOUND_BUFFER);
-        driver.register(connection, sender);
         let lines = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&lines);
-        tokio::spawn(async move {
+        let mut writes = tokio::task::JoinSet::new();
+        writes.spawn(async move {
             while let Some(write) = receiver.recv().await {
                 recorded
                     .lock()
@@ -905,6 +921,7 @@ mod unit_tests {
                 let _ = write.ack.send(true);
             }
         });
+        driver.register(connection, sender, writes);
         lines
     }
 
@@ -1300,7 +1317,7 @@ mod unit_tests {
     async fn a_caller_that_never_reads_is_dropped_at_the_write_deadline() {
         let driver = LocalDriver::default();
         let (sender, _never_acknowledged) = mpsc::channel::<LocalWrite>(OUTBOUND_BUFFER);
-        driver.register(5, sender);
+        driver.register(5, sender, tokio::task::JoinSet::new());
         let target = LivenessTarget::Local { connection: 5 };
         let status = driver.status().expect("a native status is implemented");
 

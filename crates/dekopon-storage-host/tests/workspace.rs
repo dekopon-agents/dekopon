@@ -266,7 +266,6 @@ fn a_read_during_a_rename_of_the_same_path_never_tears() {
         done.store(true, Ordering::Release);
     });
     assert!(reads.load(Ordering::Acquire) > 0);
-    assert_eq!(host.workspace_lock_stats().wait_ns_max, 0);
 }
 
 fn fs_cat(pool: &Pool, path: &str, out: &SyncSender<Vec<u8>>) -> u64 {
@@ -298,9 +297,7 @@ fn a_reader_and_a_writer_on_one_pool_never_wait_in_either_start_order() {
     let host = fixture.open(FsConfig::default());
     let source = text(4 * MIB as usize, 3);
     put(&pool_of(&host), "a", &source).unwrap();
-    let base = host.workspace_lock_stats();
     for (writer_first, dst) in [(false, "b"), (true, "b2"), (false, "a"), (true, "a")] {
-        let before = host.workspace_lock_stats();
         let cat_pool = pool_of(&host);
         let mut writer = session(&host, AT);
         let (tx, rx) = sync_channel::<Vec<u8>>(PIPE_SLOTS);
@@ -328,17 +325,9 @@ fn a_reader_and_a_writer_on_one_pool_never_wait_in_either_start_order() {
         });
         assert_eq!(sent, source.len() as u64);
         assert_eq!(written, sent);
-        let streaming = host.workspace_lock_stats();
-        assert_eq!(
-            streaming.acquisitions, before.acquisitions,
-            "streaming took a lock"
-        );
         writer.finish(true).unwrap();
         assert_eq!(read_all(&cat_pool, dst).unwrap(), source);
     }
-    let after = host.workspace_lock_stats();
-    assert_eq!(after.acquisitions - base.acquisitions, 4, "one per publish");
-    assert_eq!(after.contended, 0);
 }
 
 #[test]

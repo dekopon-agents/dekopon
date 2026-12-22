@@ -152,7 +152,7 @@ impl Destination {
         }
         let prepared = validator
             .prepare(
-                Request {
+                &mut Request {
                     method: "GET".to_owned(),
                     uri: uri.as_str().to_owned(),
                     headers: vec![Header {
@@ -210,13 +210,44 @@ impl BufferedHttpClient {
         window: Window,
         directory: &AssetDirectory,
     ) -> Result<DownloadResponse, DownloadError> {
-        let result = self
-            .signed_download_checked(api_uri, window, directory)
-            .await;
+        let mut request = Request {
+            method: "GET".to_owned(),
+            uri: api_uri,
+            headers: vec![],
+            body: vec![],
+        };
+        self.attempted = true;
+        let length = match window {
+            Window::Tail(length) | Window::Offset { length, .. } => length,
+        };
+        let granted = match self.grant.as_ref().and_then(|grant| grant.signed_download) {
+            Some(SignedDownload::GithubActionsLogsV1) => true,
+            None => false,
+        };
+        let result = if self.credential.is_none()
+            || !granted
+            || length == 0
+            || length > WINDOW_BYTES
+            || !api_route(&request.uri)
+        {
+            Err(DownloadError::Denied)
+        } else {
+            match self.signed_api_request(&mut request).await {
+                Ok(api) => self.signed_download_checked(api, window, directory).await,
+                Err(error) if error.code == ErrorCode::Denied => return Err(DownloadError::Denied),
+                Err(error) => Err(DownloadError::from(error)),
+            }
+        };
         let violation = match &result {
             Ok(_) => None,
             Err(error) => match error {
-                DownloadError::Denied => Some(super::PolicyViolation::Denied),
+                DownloadError::Denied => Some(super::PolicyViolation::Denied(Box::new(
+                    super::RequestDenial::new(
+                        &request,
+                        super::DenialCause::Host(error.to_string()),
+                        self.credential.as_ref(),
+                    ),
+                ))),
                 DownloadError::RedirectRefused => Some(super::PolicyViolation::RedirectRefused),
                 DownloadError::RequestLimit(limit) => Some(super::PolicyViolation::HostCallLimit {
                     max_requests: *limit,
@@ -230,32 +261,18 @@ impl BufferedHttpClient {
                 | DownloadError::Internal => None,
             },
         };
-        self.policy_violation = violation.or(self.policy_violation);
+        if violation.is_some() {
+            self.policy_violation = violation;
+        }
         result
     }
 
     async fn signed_download_checked(
         &mut self,
-        api_uri: String,
+        api: Response,
         window: Window,
         directory: &AssetDirectory,
     ) -> Result<DownloadResponse, DownloadError> {
-        self.attempted = true;
-        if self.credential.is_none() {
-            return Err(DownloadError::Denied);
-        }
-        let grant = self.grant.as_ref().ok_or(DownloadError::Denied)?;
-        match grant.signed_download {
-            Some(SignedDownload::GithubActionsLogsV1) => {}
-            None => return Err(DownloadError::Denied),
-        }
-        let length = match window {
-            Window::Tail(length) | Window::Offset { length, .. } => length,
-        };
-        if length == 0 || length > WINDOW_BYTES || !api_route(&api_uri) {
-            return Err(DownloadError::Denied);
-        }
-        let api = self.signed_api_request(api_uri).await?;
         if api.status != 302 {
             return Ok(DownloadResponse::Api(api));
         }
@@ -294,9 +311,9 @@ impl BufferedHttpClient {
             FetchedRange::Status(status) => return storage_status(status),
         };
         let total = probe_range.total;
-        let start = match window {
-            Window::Tail(length) => total.saturating_sub(u64::from(length)),
-            Window::Offset { start, .. } => start,
+        let (start, length) = match window {
+            Window::Tail(length) => (total.saturating_sub(u64::from(length)), length),
+            Window::Offset { start, length } => (start, length),
         };
         if start >= total {
             return Err(DownloadError::Incomplete);
@@ -386,10 +403,10 @@ impl BufferedHttpClient {
         })
     }
 
-    async fn signed_api_request(&mut self, api_uri: String) -> Result<Response, DownloadError> {
+    async fn signed_api_request(&mut self, request: &mut Request) -> Result<Response, HttpError> {
         let span = tracing::info_span!(
             "http.request",
-            "url.full" = api_uri,
+            "url.full" = request.uri,
             "http.request.method" = "GET",
             "server.address" = tracing::field::Empty,
             "http.response.status_code" = tracing::field::Empty,
@@ -405,20 +422,12 @@ impl BufferedHttpClient {
         let index = self.evidence.len();
         let mut in_flight = super::InFlight::armed(&span);
         let api = self
-            .send_with_metadata(
-                Request {
-                    method: "GET".to_owned(),
-                    uri: api_uri,
-                    headers: vec![],
-                    body: vec![],
-                },
-                super::ResponseMetadata::SignedDownload,
-            )
+            .send_with_metadata(request, super::ResponseMetadata::SignedDownload)
             .instrument(span.clone())
             .await;
-        self.record_request(&span, index, &api);
+        self.record_request(&span, index, request, &api);
         in_flight.settle();
-        api.map_err(DownloadError::from)
+        api
     }
 
     async fn storage_destination(
@@ -1576,10 +1585,10 @@ mod tests {
         assert_eq!(result.err(), Some(DownloadError::Denied));
         assert_eq!(parent.calls, 0);
         assert!(parent.evidence.is_empty());
-        assert_eq!(
+        assert!(matches!(
             parent.policy_violation(),
-            Some(crate::PolicyViolation::Denied)
-        );
+            Some(crate::PolicyViolation::Denied(_))
+        ));
     }
     fn authenticated_api(uri: &str, ceilings: HttpHostCeilings) -> BufferedHttpClient {
         let authority = Url::parse(uri).unwrap().authority().to_owned();
@@ -1596,6 +1605,30 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_signed_download_preserves_the_rule_refusing_the_api_request() {
+        let uri = "https://api.github.com/repos/owner/repo/actions/jobs/1/logs";
+        let mut parent = authenticated_api(uri, HttpHostCeilings::default())
+            .with_request_authorizer(std::sync::Arc::new(|_| Err(crate::RequestRefusal::Forbid)));
+        let root = tempfile::tempdir().unwrap();
+        let result = parent
+            .signed_download(
+                uri.to_owned(),
+                Window::Tail(64),
+                &AssetDirectory::new(root.path().to_owned(), 65536),
+            )
+            .await;
+        assert_eq!(result.err(), Some(DownloadError::Denied));
+        let Some(crate::PolicyViolation::Denied(denial)) = parent.policy_violation() else {
+            panic!("expected an HTTP denial");
+        };
+        assert_eq!(
+            denial.detail().message,
+            "a rule here refuses GET /repos/owner/repo/actions/jobs/1/logs"
+        );
+        assert!(parent.evidence.is_empty());
     }
 
     #[tokio::test]
@@ -2133,7 +2166,7 @@ mod tests {
         assert_eq!(result.err(), Some(DownloadError::RequestLimit(Some(2))));
         assert_eq!(
             parent.policy_violation(),
-            Some(crate::PolicyViolation::HostCallLimit {
+            Some(&crate::PolicyViolation::HostCallLimit {
                 max_requests: Some(2)
             })
         );

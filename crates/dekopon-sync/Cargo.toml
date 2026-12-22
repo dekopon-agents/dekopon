@@ -17,7 +17,7 @@ offload-tracing = []
 
 [dependencies]
 dekopon-core.workspace = true
-parking_lot.workspace = true
+parking_lot = { workspace = true, features = ["arc_lock"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

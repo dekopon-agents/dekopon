@@ -525,6 +525,14 @@ where
             );
             Err(GatewaydError::ReloadTask(failure))
         }
+        ServeOutcome::WakeQueryFailed(failure) => {
+            dekopon_core::error_event!(
+                event: "gateway_stopped",
+                class: "wake-query-task-failed",
+                error: &failure
+            );
+            Err(GatewaydError::WakeQueryTask(failure))
+        }
         ServeOutcome::StoreFailed(cause) => {
             dekopon_core::error_event!(
                 event: "gateway_stopped",
@@ -1179,6 +1187,7 @@ enum ServeOutcome {
     TransportsLost,
     ReloadStopped(Box<GatewaydError>),
     ReloadPanicked(dekopon_core::TaskOutcome),
+    WakeQueryFailed(dekopon_core::TaskOutcome),
     StoreFailed(StoreError),
 }
 
@@ -1189,6 +1198,7 @@ impl ServeOutcome {
             Self::TransportsLost
             | Self::ReloadStopped(_)
             | Self::ReloadPanicked(_)
+            | Self::WakeQueryFailed(_)
             | Self::StoreFailed(_) => false,
         }
     }
@@ -1752,6 +1762,8 @@ pub enum GatewaydError {
     Probe(Box<ProbeProblem>),
     #[error("{}", render_problems(.problems))]
     Problems { problems: Vec<GatewaydError> },
+    #[error("wake query task failed")]
+    WakeQueryTask(#[source] dekopon_core::TaskOutcome),
     #[error("configuration reload task failed")]
     ReloadTask(#[source] dekopon_core::TaskOutcome),
 }

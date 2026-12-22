@@ -2,6 +2,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::disallowed_methods))]
 
 mod file_lock;
+mod keyed_lock;
 mod offload;
 mod record;
 mod wait;
@@ -12,6 +13,7 @@ pub use offload::{Offload, OffloadError, Pool, offload};
 pub use wait::wait;
 
 pub use file_lock::{FileLock, FileLockError, FileLockGuard};
+pub use keyed_lock::{KeyedLock, KeyedLockGuard};
 pub use record::{Kind, report};
 
 #[derive(Debug, thiserror::Error)]

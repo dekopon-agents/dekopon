@@ -794,9 +794,20 @@ async fn broker_request_policy_narrows_untemplated_post_and_admits_json_reply() 
             "headers": [{"name": "content-type", "value": content_type}, {"name": "x-sentinel", "value": "SENTINEL-HEADER"}],
             "body": body
         }))).with_subscriber(tracing_subscriber::registry().with(capture.clone())).await.expect("denial accounted");
-        assert_ne!(
+        assert_eq!(
             outcome.result.outcome,
-            dekopon_capability::InvocationOutcome::Succeeded,
+            dekopon_capability::InvocationOutcome::Denied,
+            "{id}"
+        );
+        let reason = match id {
+            "top-level" | "form" | "multipart" => {
+                "POST /reply: HTTP request policy evaluation failed"
+            }
+            _ => "a rule here refuses POST /reply",
+        };
+        assert_eq!(
+            outcome.result.detail.unwrap().message,
+            format!("{reason}\ndenied: HTTP request denied by policy"),
             "{id}"
         );
         let events = capture.events_where(

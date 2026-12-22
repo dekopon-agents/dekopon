@@ -50,13 +50,24 @@ async fn a_request_the_policy_refuses_leaves_the_tool_call_unmarked_with_its_rea
         request(
             "refused-fetch",
             "http-probe.fetch",
-            serde_json::json!({"uri": "http://127.0.0.1:10/", "method": "GET"}),
+            serde_json::json!({
+                "uri": "http://127.0.0.1:9/reply?query=private",
+                "method": "POST",
+                "headers": [{"name": "x-private", "value": "private-header"}],
+                "body": "private-body",
+                "catchError": true
+            }),
         ),
     )
     .await
     .expect("invocation");
-    assert_eq!(result.result.outcome, InvocationOutcome::Failed);
+    assert_eq!(result.result.outcome, InvocationOutcome::Denied);
     assert_eq!(result.result.error.as_deref(), Some("denied"));
+    assert_eq!(result.result.exit_status, None);
+    assert_eq!(
+        result.result.detail.unwrap().message,
+        "POST /reply: HTTP method is not authorized for this invocation"
+    );
 
     let execute = span_records(&captured, "broker.execute");
     for (field, value) in [("outcome", "failed"), ("error", "denied")] {

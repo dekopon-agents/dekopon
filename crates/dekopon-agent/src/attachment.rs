@@ -666,7 +666,17 @@ pub struct ResolvedInput {
 }
 pub type ResolveFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ResolvedInput, ChatAssetRefusal>> + Send + 'a>>;
+#[derive(Clone, Copy)]
+pub enum TextReader {
+    AssetCat,
+    Absent,
+}
+
+pub type AssetLines = Box<dyn Iterator<Item = String>>;
+
 pub trait ChatAssetSource: Send + Sync {
+    fn list(&self, reader: TextReader) -> AssetLines;
+
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
 
     fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
@@ -696,7 +706,7 @@ pub struct PreparedRun {
 }
 
 pub struct ChatAssetInputs {
-    source: Arc<dyn ChatAssetSource>,
+    pub(super) source: Arc<dyn ChatAssetSource>,
 }
 impl ChatAssetInputs {
     pub fn new(source: Arc<dyn ChatAssetSource>) -> Self {
@@ -843,6 +853,10 @@ mod tests {
         }
     }
     impl ChatAssetSource for Source {
+        fn list(&self, _: TextReader) -> AssetLines {
+            Box::new(std::iter::empty())
+        }
+
         fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
             let resolved = self
                 .blobs
@@ -906,6 +920,10 @@ mod tests {
         lock: Arc<tokio::sync::Mutex<()>>,
     }
     impl ChatAssetSource for Deriving {
+        fn list(&self, _: TextReader) -> AssetLines {
+            Box::new(std::iter::empty())
+        }
+
         fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
             self.source.resolve_input(id)
         }

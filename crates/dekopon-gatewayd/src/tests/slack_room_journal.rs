@@ -6,7 +6,7 @@ use dekopon_broker_protocol::{RouteKind, SessionRefusal};
 use dekopon_test_support::LoopbackServer;
 
 #[derive(Default)]
-struct RoomDriver(Mutex<Vec<(ReplyTarget, String)>>);
+pub(super) struct RoomDriver(pub(super) Mutex<Vec<(ReplyTarget, String)>>);
 
 #[async_trait]
 impl ChatDriver for RoomDriver {

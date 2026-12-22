@@ -16,7 +16,8 @@ use std::{
 };
 use tracing::{Instrument, instrument::WithSubscriber};
 
-use dekopon_agent::attachment::GeneratedImage;
+pub(crate) use dekopon_agent::attachment::TextReader;
+use dekopon_agent::attachment::{AssetLines, GeneratedImage};
 use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
     prompt::{
@@ -839,12 +840,6 @@ pub(crate) fn arrival_markers(registered: &Registered) -> String {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum TextReader {
-    AssetCat,
-    Absent,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NoteLine {
     Shown,
@@ -1304,6 +1299,78 @@ impl SessionAssets {
         Ok(alias)
     }
 
+    fn can_use(&self, row: &Row, retention: &Retention) -> bool {
+        let asset = &row.asset;
+        if retention.budget == 0 || asset.source.is_none() {
+            return false;
+        }
+        match row.state {
+            Attachment::Resident(_) => true,
+            Attachment::NotStored(_) | Attachment::PlatformGone => false,
+            Attachment::Registered | Attachment::Downloading(_) | Attachment::Evicted => {
+                self.fetcher.is_some()
+                    && asset.is_inbound()
+                    && asset.size.is_none_or(|size| {
+                        size <= byte_limit(&asset.mime, asset.source.as_ref())
+                            && size <= retention.size_limit() as u64
+                    })
+            }
+        }
+    }
+
+    fn command_inventory(&self) -> Vec<AssetRef> {
+        let Some(mut assets) = self.access.with_active(|key| {
+            let mut entries = self.store.entries.lock();
+            let mut retention = self.store.retention.lock();
+            let now = Instant::now();
+            AssetStore::expire(&mut entries, &mut retention, self.store.one_shot_idle, now);
+            AssetStore::refresh_states(&mut entries, &mut retention);
+            let Some(entry) = entries.get_mut(key) else {
+                return Vec::new();
+            };
+            entry.touched = now;
+            entry
+                .assets
+                .iter()
+                .filter(|row| self.can_use(row, &retention))
+                .map(|row| row.asset.clone())
+                .collect()
+        }) else {
+            return Vec::new();
+        };
+        let aliases = self.inventory.lock().job_assets.clone();
+        let local_ids: HashMap<_, _> = aliases
+            .iter()
+            .map(|(&alias, source)| ((&source.access.key, source.id), alias))
+            .collect();
+        for (&alias, source) in &aliases {
+            source.access.with_active(|key| {
+                let mut entries = self.store.entries.lock();
+                if let Some(row) = row_mut(&mut entries, key, source.id)
+                    && let Attachment::Resident(digest) = &row.state
+                    && self
+                        .store
+                        .retention
+                        .lock()
+                        .is_bound(key, &row.asset, digest)
+                {
+                    let mut asset = row.asset.clone();
+                    asset.id = alias;
+                    if let Some(AssetSourceRef::Generated { derivation, .. }) = &mut asset.source
+                        && let Some(derived) = derivation
+                    {
+                        match local_ids.get(&(key, derived.derivation.source)) {
+                            Some(&local) => derived.derivation.source = local,
+                            None => *derivation = None,
+                        }
+                    }
+                    assets.push(asset);
+                }
+            });
+        }
+        assets
+    }
+
     fn scoped(&self, id: u64) -> ScopedBlob {
         self.inventory
             .lock()
@@ -1492,6 +1559,18 @@ impl AssetSource for SessionAssets {
 }
 
 impl ChatAssetSource for SessionAssets {
+    fn list(&self, reader: TextReader) -> AssetLines {
+        let mut assets = self.command_inventory();
+        assets.sort_unstable_by_key(|asset| std::cmp::Reverse(asset.id));
+        let inputs = self.native_inputs;
+        Box::new(assets.into_iter().map(move |asset| {
+            NoteLine::for_asset(&asset, inputs, reader)
+                .render(&asset, false)
+                .trim_start()
+                .replace(['\r', '\n'], " ")
+        }))
+    }
+
     fn derivation_lock(&self, source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.access
             .with_active(|key| {
