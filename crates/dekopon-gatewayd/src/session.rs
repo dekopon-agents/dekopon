@@ -3793,13 +3793,19 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    let watch = turn_calls.as_ref().and_then(|turn_calls| {
-        turn_calls.watch(&message.message_id, &identifiers, route, &progress_sink)
-    });
-    let turn_calls = watch.as_ref().and(turn_calls);
-    if let Some(watch) = watch {
-        leg = leg.with_call_watch(watch);
-    }
+    let mut turn_calls = turn_calls;
+    let running = if let Some(calls) = &mut turn_calls {
+        let running = if chain.is_some() {
+            Some(calls.track(&model_config))
+        } else {
+            calls.select(&model_config);
+            None
+        };
+        leg = leg.with_call_watch(calls.bound(&identifiers, route, Some(&progress_sink)));
+        running
+    } else {
+        None
+    };
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
@@ -4380,6 +4386,7 @@ async fn session_turn(
             }
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,
+                running,
                 current: Mutex::new(failover::Active {
                     step: start,
                     client: Arc::clone(&model),

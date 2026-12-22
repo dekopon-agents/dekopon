@@ -1137,8 +1137,12 @@ impl JobControl for JobContext {
             conversation.id = %self.anchor.conversation().key(),
             subject = %self.anchor.subject().canonical(),
         }, "job.started");
+        let mut context = self.clone();
+        if let Some((calls, _)) = &mut context.calls {
+            calls.freeze_for_job();
+        }
         let started = Started {
-            context: self.clone(),
+            context,
             run,
             seed,
             tree,
@@ -1403,6 +1407,7 @@ pub(crate) mod tests {
         let (attestation, invocation) = job.run();
         let parent = job.parent(&attestation, &invocation);
 
+        assert_eq!(parent.model.name(), "second-model");
         let claim = parent.claim.as_ref().unwrap();
         assert!(attestation == claim.bound_to(invocation.clone()));
         let chat = claim.scope.as_ref().unwrap();

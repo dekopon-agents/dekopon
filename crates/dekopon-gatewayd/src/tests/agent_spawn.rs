@@ -11,13 +11,15 @@ use crate::{
 };
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, SPAWN_OPERATION, SUBAGENTS_PATH,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MODELS_OPERATION, SPAWN_OPERATION,
+    SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{ModelUsage, Tokens};
 use dekopon_test_support::{provider_fixture, shutdown_on};
 
 const INSPECT: &str = "gateway-control.agent.inspect";
+const MODELS: &str = "gateway-control.agent.models";
 const ACTION: &str = "gateway-control.agent.spawn";
 const SECRET: &str = "drn:secret:control/assertion";
 
@@ -56,6 +58,8 @@ fn control_policy() -> String {
         r#"
         @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
         @id("inspect") permit(principal, action == Dekopon::Action::"{INSPECT}", resource);
+        @id("models") permit(principal, action == Dekopon::Action::"{MODELS}", resource)
+            when {{ context.agent == "writer" }};
         @id("spawn") permit(principal, action == Dekopon::Action::"{ACTION}", resource)
             when {{ context.agent == "writer" }};
         @id("assertion") permit(principal, action == Dekopon::Action::"secret.use", resource);
@@ -105,30 +109,114 @@ async fn a_missing_key_list_leaves_the_next_tool_and_chat_reply_available() {
     assert_eq!(driver.replies(), ["Still here."]);
 }
 
+struct Mounted {
+    broker: ResolvedBroker,
+    listener: Listener,
+    verifier: dekopon_broker_protocol::gateway_control::Verifier,
+    authority: String,
+    stop_broker: tokio::sync::oneshot::Sender<()>,
+    broker_task: tokio::task::JoinHandle<()>,
+}
+
+struct Serving {
+    stop_tls: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<()>,
+    stop_broker: tokio::sync::oneshot::Sender<()>,
+    broker_task: tokio::task::JoinHandle<()>,
+    received: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Serving {
+    async fn finish(self, expected: &[(&str, &str)]) {
+        self.stop_tls.send(()).unwrap();
+        self.server.await.unwrap();
+        self.stop_broker.send(()).unwrap();
+        self.broker_task.await.unwrap();
+        let received = self.received.lock();
+        let actual = received
+            .iter()
+            .map(|(method, path)| (method.as_str(), path.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+impl Mounted {
+    async fn new(root: &Path) -> Self {
+        let root = root.canonicalize().unwrap();
+        let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert = write(&root, "cert.pem", tls.cert.pem().as_bytes());
+        let key = write(&root, "key.pem", tls.signing_key.serialize_pem().as_bytes());
+        let listener = Listener::bind_server(
+            "127.0.0.1:0".parse().unwrap(),
+            server_only_config(&cert, &key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let authority = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let jwks = key_list(&root);
+        let config = broker_config(&root, &authority, &cert, &jwks);
+        let (stop_broker, stopped) = tokio::sync::oneshot::channel();
+        let (broker, broker_task) =
+            start_chat_broker(&root, &control_policy(), config, stopped).await;
+        Self {
+            broker,
+            listener,
+            verifier: verifier(&jwks, &format!("https://{authority}")),
+            authority,
+            stop_broker,
+            broker_task,
+        }
+    }
+
+    fn serve(
+        self,
+        generation: &CurrentGeneration,
+        calls: &Arc<LiveCalls>,
+        children: Arc<Children>,
+    ) -> Serving {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&received);
+        let app = crate::control::router(
+            generation.clone(),
+            self.verifier,
+            None,
+            (Arc::clone(calls), children),
+        )
+        .layer(middleware::from_fn(
+            move |request: Request<Body>, next: middleware::Next| {
+                if request.method() == "POST" {
+                    assert_eq!(request.headers()["content-type"], "application/json");
+                }
+                assert_eq!(request.headers()["host"], self.authority);
+                assert_eq!(request.headers().get_all("authorization").iter().count(), 1);
+                observed
+                    .lock()
+                    .push((request.method().to_string(), request.uri().to_string()));
+                next.run(request)
+            },
+        ));
+        let (stop_tls, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(self.listener.serve(app, 16, shutdown_on(stopped)));
+        Serving {
+            stop_tls,
+            server,
+            stop_broker: self.stop_broker,
+            broker_task: self.broker_task,
+            received,
+        }
+    }
+}
+
 #[tokio::test]
 async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let directory = temporary();
-    let root = directory.path().canonicalize().unwrap();
-    let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-    let cert = write(&root, "cert.pem", tls.cert.pem().as_bytes());
-    let key = write(&root, "key.pem", tls.signing_key.serialize_pem().as_bytes());
-    let listener = Listener::bind_server(
-        "127.0.0.1:0".parse().unwrap(),
-        server_only_config(&cert, &key).unwrap(),
-    )
-    .await
-    .unwrap();
-    let authority = format!("localhost:{}", listener.local_addr().unwrap().port());
-    let audience = format!("https://{authority}");
-    let jwks = key_list(&root);
-    let config = broker_config(&root, &authority, &cert, &jwks);
-    let policy = control_policy();
     let (capture, _subscriber) = capture_spans();
-    let (stop_broker, stopped) = tokio::sync::oneshot::channel();
-    let (broker, broker_task) = start_chat_broker(&root, &policy, config, stopped).await;
-    assert_spawn_ungranted(&broker).await;
+    let mounted = Mounted::new(directory.path()).await;
+    assert_spawn_ungranted(&mounted.broker).await;
 
     let writer = ModelScript::new([
+        charged(script_call("dekopon agent models"), 10, 2),
         charged(
             script_call(
                 "printf '%s' 'changed line' | dekopon agent spawn --model local-qwen 'review this'",
@@ -144,12 +232,15 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         charged(script_call("dekopon agent inspect"), 10, 2),
         charged(answer("Review passed."), 10, 2),
     ]);
-    let reviewer = ModelScript::new([charged(answer("No issues found."), 1000, 234)]);
+    let reviewer = ModelScript::new([
+        charged(script_call("dekopon agent models"), 10, 2),
+        charged(answer("No issues found."), 1000, 234),
+    ]);
     let models = Arc::new(Models {
         writer: Arc::clone(&writer),
         reviewer: Arc::clone(&reviewer),
     });
-    let runner = metered_runner(broker, models, "writer", 1_000_000);
+    let runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
     let calls = Arc::new(LiveCalls::default());
     let children = Arc::new(Children::new(
         Arc::clone(&calls),
@@ -161,36 +252,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     ));
     let routes = routes().await;
     let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
-    let received = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&received);
-    let app = crate::control::router(
-        generation.clone(),
-        verifier(&jwks, &audience),
-        None,
-        (Arc::clone(&calls), children),
-    )
-    .layer(middleware::from_fn(
-        move |request: Request<Body>, next: middleware::Next| {
-            match count.fetch_add(1, Ordering::Relaxed) {
-                0 => {
-                    assert_eq!(request.method(), "POST");
-                    assert_eq!(request.uri(), "/v1/subagents/local-qwen");
-                    assert_eq!(request.headers()["content-type"], "application/json");
-                }
-                1 => {
-                    assert_eq!(request.method(), "GET");
-                    assert_eq!(request.uri(), INSPECT_PATH);
-                }
-                _ => panic!("unexpected control request"),
-            }
-            assert_eq!(request.headers()["host"], authority);
-            assert_eq!(request.headers().get_all("authorization").iter().count(), 1);
-            next.run(request)
-        },
-    ));
-    let (stop_tls, stopped) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(listener.serve(app, 16, shutdown_on(stopped)));
-
+    let serving = mounted.serve(&generation, &calls, children);
     let driver = Arc::new(RecordingDriver::default());
     let mut inbound = message("Review my change");
     inbound.subject = dekopon_core::AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap();
@@ -198,9 +260,12 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let writer_id = "writer".parse().unwrap();
     let used = || runner.metering.statuses(&writer_id).unwrap()[0].1.used;
     assert_eq!(used(), Tokens(0));
+    let mut bound = route(&routes, "writer");
+    bound.limits.max_steps = 10;
+    bound.limits.max_capability_calls = 20;
     run_session_serving(
         Arc::clone(&runner),
-        route(&routes, "writer"),
+        bound,
         inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
         (generation.load().serving(Some(&calls)), None, None),
@@ -208,30 +273,55 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     )
     .await;
 
-    stop_tls.send(()).unwrap();
-    server.await.unwrap();
-    stop_broker.send(()).unwrap();
-    broker_task.await.unwrap();
+    serving
+        .finish(&[
+            ("GET", SUBAGENTS_PATH),
+            ("POST", "/v1/subagents/local-qwen"),
+            ("GET", SUBAGENTS_PATH),
+            ("GET", INSPECT_PATH),
+        ])
+        .await;
     runner.thread_owner.drain().await;
 
     assert_eq!(driver.replies(), ["Review passed."]);
-    assert_eq!(tool_message(&writer, 1), "No issues found.\n[exit code: 0]");
+    assert!(
+        writer.tools.lock()[0]
+            .iter()
+            .any(|tool| tool.name == "bash" && tool.description.contains("dekopon agent models"))
+    );
+    let listing = tool_message(&writer, 1);
+    assert!(listing.starts_with("local-qwen    default  qwen3\nsecond-model  low      qwen3: quick lookups [you]\n\nEach subagent gets up to 25 s and 10 steps, and shares your 19 remaining capability calls."), "{listing}");
+    assert!(
+        listing.contains("Tokens left: 999.9k of 1M (5-hour rolling window)."),
+        "{listing}"
+    );
+    let child = tool_message(&reviewer, 1);
+    assert!(
+        child.starts_with(
+            "local-qwen    default  qwen3 [you]\nsecond-model  low      qwen3: quick lookups\n"
+        ),
+        "{child}"
+    );
+    assert!(
+        child.contains("shares your 17 remaining capability calls."),
+        "{child}"
+    );
+    assert_eq!(tool_message(&writer, 2), "No issues found.\n[exit code: 0]");
     assert_eq!(
-        tool_message(&writer, 2),
+        tool_message(&writer, 3),
         format!(
-            "{ACTION}: denied: a rule here refuses POST /v1/subagents/second-model\nthe broker could not send the gateway control request: denied\n[exit code: 126]"
+            "{ACTION}: denied: a rule here refuses POST /v1/subagents/second-model\nrun `dekopon agent models` to see what you can use\n[exit code: 126]"
         )
     );
-    let inspection = tool_message(&writer, 3);
+    let inspection = tool_message(&writer, 4);
     let view: AgentInspection =
         serde_json::from_str(inspection.strip_suffix("\n[exit code: 0]").unwrap()).unwrap();
     assert_eq!(view.agent.as_str(), "writer");
     assert_eq!(view.configured_model, "second-model");
-    assert_eq!(received.load(Ordering::Relaxed), 2);
-    assert_eq!(reviewer.requests(), 1);
+    assert_eq!(reviewer.requests(), 2);
     assert!(reviewer.prompt(0).iter().any(|(role, text)| role == "user"
         && text.contains("review this\n\n[gateway: input]\nchanged line")));
-    assert_eq!(used(), Tokens(4 * 12 + 1234));
+    assert_eq!(used(), Tokens(6 * 12 + 1234));
     let denials = capture.events_where(
         "dekopon_broker::audit",
         &[
@@ -241,6 +331,187 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     );
     assert_eq!(denials.len(), 1);
     assert_eq!(denials[0].field("policy.ids"), Some("review-model"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
+    let directory = temporary();
+    let mounted = Mounted::new(directory.path()).await;
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    let broker = mounted.broker.clone();
+    let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
+    let store = crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    let mut bound = route(&routes, "writer");
+    bound.thread_models = Arc::new(routes.models.clone());
+    bound.script_timeout = Duration::from_secs(20);
+    store
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &bound.agent,
+            serde_json::from_value(json!({"set":{"threadModel":"local-qwen"}})).unwrap(),
+        )
+        .unwrap();
+    let writer = ModelScript::results([Err(InferenceError::DeadlineExceeded)]);
+    let reviewer = ModelScript::new([
+        script_call("dekopon agent models"),
+        answer("Chosen."),
+        script_call("dekopon agent models"),
+        answer("Switched."),
+    ]);
+    let mut runner = Arc::into_inner(runner_with(
+        broker,
+        Arc::new(Models {
+            writer: Arc::clone(&writer),
+            reviewer: Arc::clone(&reviewer),
+        }),
+        1,
+    ))
+    .unwrap();
+    runner.durable = Some(store);
+    let runner = Arc::new(runner);
+    let driver = Arc::new(RecordingDriver::default());
+    for (index, root) in ["1700000000.000001", "1700000000.000002"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut inbound = message_from(SUBJECT, "Check the model.");
+        inbound.conversation = direct("second");
+        if index == 0 {
+            inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+            inbound.message_id = MessageId::Native(root.into());
+            inbound.conversation.thread = Some(root.into());
+            inbound.reply = ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: Some(root.into()),
+            };
+        } else {
+            bound.failover = Some(Arc::new(crate::session::Failover::new(
+                vec![
+                    Arc::clone(&bound.model),
+                    Arc::clone(&routes.models["local-qwen"]),
+                ],
+                None,
+                1,
+            )));
+        }
+        run_session_serving(
+            Arc::clone(&runner),
+            bound.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (generation.load().serving(Some(&fixture.live)), None, None),
+            |_, _| None,
+        )
+        .await;
+        assert_eq!(writer.requests(), index);
+        let page = tool_message(&reviewer, 2 * index + 1);
+        assert!(
+            page.starts_with("local-qwen    default  qwen3 [you]\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("up to 15 s") && !page.contains("Tokens left:"),
+            "{page}"
+        );
+    }
+    runner.thread_owner.drain().await;
+    serving
+        .finish(&[("GET", SUBAGENTS_PATH), ("GET", SUBAGENTS_PATH)])
+        .await;
+    assert_eq!(driver.replies(), ["Chosen.", "Switched."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_turn_lists_and_spawns_and_a_stop_ends_child_inference_and_commands() {
+    use crate::follow::{FollowHome, FollowTable, FollowTicket};
+    let directory = temporary();
+    let mounted = Mounted::new(directory.path()).await;
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let fixture = crate::children::tests::Fixture::new(true, Vec::new(), 1).await;
+    let broker = mounted.broker.clone();
+    let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
+    let mut bound = route(&routes, "writer");
+    bound.follow = true;
+    let driver = Arc::new(RecordingDriver::default());
+    for task in ["[wait]", "[probe]"] {
+        let writer = ModelScript::new([
+            script_call("dekopon agent models"),
+            script_call(&format!("dekopon agent spawn --model local-qwen '{task}'")),
+            answer("Late reply"),
+        ]);
+        let mut runner = Arc::into_inner(runner(broker.clone(), Arc::clone(&writer), 1)).unwrap();
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        runner.follow = Some(Arc::clone(&table));
+        let runner = Arc::new(runner);
+        let mut inbound = message_from(SUBJECT, "Another opinion?");
+        inbound.conversation = direct("second");
+        inbound.conversation.thread = Some("1700000000.000001".into());
+        inbound.addressed = Some(false);
+        let key = bound.follow_key(&inbound.conversation);
+        table
+            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        let FollowTicket::Active { invitation, .. } = table.ticket(&key, SystemTime::now()) else {
+            panic!("inactive invitation")
+        };
+        inbound.message_id = MessageId::Follow("1700000000.000002".into(), invitation);
+        let mut stop = crate::transport::CancelRequest::of(&inbound);
+        stop.subject = "drn:slack:user:t0123abc:u0other"
+            .parse::<dekopon_core::Subject>()
+            .unwrap()
+            .canonical();
+        let turn = run_session_serving(
+            Arc::clone(&runner),
+            bound.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (generation.load().serving(Some(&fixture.live)), None, None),
+            |_, _| None,
+        );
+        let stop_child = async {
+            if task == "[wait]" {
+                fixture.script.entered().await;
+            } else {
+                fixture.broker.held().await;
+            }
+            assert!(table.suspend_invitation(&key, invitation));
+            runner.gate.cancel_invitation(&key, invitation, &stop);
+            table.finish_group_stop(&key, invitation).unwrap();
+        };
+        tokio::join!(turn, stop_child);
+        runner.thread_owner.drain().await;
+        assert!(tool_message(&writer, 1).contains("quick lookups [you]"));
+        assert_eq!(writer.requests(), 2);
+        assert!(driver.replies().is_empty());
+        if task == "[wait]" {
+            assert!(crate::children::tests::settled(|| fixture.script.stopped()).await);
+        } else {
+            assert!(
+                crate::children::tests::settled(|| fixture.broker.closed.load(Ordering::SeqCst))
+                    .await
+            );
+            assert_eq!(fixture.broker.runs().len(), 1);
+        }
+    }
+    serving
+        .finish(&[
+            ("GET", SUBAGENTS_PATH),
+            ("POST", "/v1/subagents/local-qwen"),
+            ("GET", SUBAGENTS_PATH),
+            ("POST", "/v1/subagents/local-qwen"),
+        ])
+        .await;
 }
 
 async fn assert_spawn_ungranted(broker: &ResolvedBroker) {
@@ -259,6 +530,12 @@ async fn assert_spawn_ungranted(broker: &ResolvedBroker) {
         )))
         .await
         .unwrap();
+    let page = &ungranted.command_word_help["dekopon"];
+    assert!(
+        page.contains("dekopon agent models")
+            && page.contains("not granted in this chat: gateway-control.agent.models"),
+        "{page}"
+    );
     assert!(
         !ungranted
             .capabilities
@@ -287,6 +564,10 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
             },
             "destinations": [authority],
             "bindings": [{
+                "id": "models", "operation": MODELS_OPERATION, "capabilities": [MODELS], "sink": "httpBearer",
+                "allowedHosts": [authority], "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "exact", "path": SUBAGENTS_PATH}],
+            }, {
                 "id": "spawn", "operation": SPAWN_OPERATION, "capabilities": [ACTION], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["POST"],
                 "allowedPaths": [{"match": "segmentPrefix", "path": SUBAGENTS_PATH}],
@@ -309,7 +590,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
                 "maxRequestBytes": 4096, "maxResponseBytes": 4096, "propagateTrace": true,
             }},
-            "capabilities": {(ACTION): {}, (INSPECT): {}},
+            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}},
         }},
     })
 }

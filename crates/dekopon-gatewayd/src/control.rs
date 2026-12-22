@@ -159,6 +159,23 @@ pub fn openapi() -> serde_json::Value {
         },
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
+            (SUBAGENTS_PATH): {
+                "get": {
+                    "operationId": "listSubagentModels",
+                    "summary": "List registered subagent models and limits for a live turn or job",
+                    "security": [{"brokerAssertion": []}],
+                    "responses": {
+                        "200": {
+                            "description": "Models, current model and shared budget",
+                            "content": {"application/json": {"schema": inline_schema::<dekopon_broker_protocol::gateway_control::SubagentListing<'_>>()}}
+                        },
+                        "400": {"description": "Unexpected request input"},
+                        "401": {"description": "Missing, invalid, or mismatched broker assertion"},
+                        "404": {"description": "No live call for the assertion's invocation"},
+                        "503": {"description": "The verifier clock is unavailable"}
+                    }
+                }
+            },
             (format!("{SUBAGENTS_PATH}/{{model}}")): subagents::openapi(),
             (INSPECT_PATH): {
                 "get": {
@@ -238,6 +255,7 @@ pub(crate) fn router(
 ) -> Router {
     Router::new()
         .route(INSPECT_PATH, get(inspect))
+        .route(SUBAGENTS_PATH, get(subagents::models))
         .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))
         .route(
             &format!("{SUBAGENTS_PATH}/{{model}}"),

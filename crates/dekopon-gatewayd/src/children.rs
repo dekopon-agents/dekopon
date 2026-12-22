@@ -4,7 +4,10 @@ use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
-use dekopon_broker_protocol::BrokerClient;
+use dekopon_broker_protocol::{
+    BrokerClient,
+    gateway_control::{Standing, SubagentListing, SubagentModel, SubagentRoom, TokenQuota},
+};
 use dekopon_model::{error::InferenceError, model::CompletionOptions};
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads};
@@ -16,6 +19,19 @@ use crate::{
     session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
 };
+
+pub(crate) const MODEL_NAME_BYTES: usize = 64;
+
+pub(crate) fn named(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    segment.len() <= MODEL_NAME_BYTES
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
 
 const CUTOFF_MARGIN: Duration = Duration::from_secs(5);
 const ANSWER_LIMIT: usize = 65_536;
@@ -88,6 +104,67 @@ impl Children {
         }
     }
 
+    pub(crate) fn listing<'a>(&self, parent: &'a ParentCall) -> SubagentListing<'a> {
+        let route = &parent.origin.route;
+        let calls = parent.tree.calls();
+        let quota = self
+            .metering
+            .statuses(&route.agent)
+            .into_iter()
+            .flatten()
+            .map(|(kind, status)| TokenQuota {
+                left: status.remaining.max(0).cast_unsigned(),
+                limit: status.limit.0,
+                window: kind.to_string(),
+            })
+            .collect();
+        SubagentListing {
+            you: named(parent.model.name()).then(|| parent.model.name()),
+            models: self.registered(parent).collect(),
+            room: SubagentRoom {
+                seconds: self.duration(parent, route.script_timeout).as_secs(),
+                steps: route.limits.max_steps,
+                calls_left: calls.maximum().saturating_sub(calls.used()),
+                quota,
+            },
+        }
+    }
+
+    pub(crate) fn registered<'a>(
+        &self,
+        parent: &'a ParentCall,
+    ) -> impl Iterator<Item = SubagentModel<'a>> {
+        parent
+            .origin
+            .routes
+            .models
+            .values()
+            .filter(|model| named(model.name()))
+            .map(|model| SubagentModel {
+                name: model.name(),
+                upstream: model.vendor_model(),
+                description: model.description(),
+                effort: model.effort().map(dekopon_core::Effort::label),
+                standing: if self
+                    .metering
+                    .covers(&parent.origin.route.agent, model.name())
+                {
+                    Standing::Usable
+                } else {
+                    Standing::OutsideBudget
+                },
+            })
+    }
+
+    fn duration(&self, parent: &ParentCall, script: Duration) -> Duration {
+        let budget = script
+            .min(self.broker.frame.io_timeout)
+            .saturating_sub(CUTOFF_MARGIN);
+        parent.cutoff.map_or(budget, |end| {
+            budget.min(end.saturating_duration_since(tokio::time::Instant::now()))
+        })
+    }
+
     async fn supervise(
         &self,
         parent: &ParentCall,
@@ -108,11 +185,7 @@ impl Children {
         {
             return Err(ChildRefusal::UnbudgetedModel);
         }
-        let budget = parent
-            .tree
-            .remaining()
-            .min(self.broker.frame.io_timeout)
-            .saturating_sub(CUTOFF_MARGIN);
+        let budget = self.duration(parent, parent.tree.remaining());
         if budget.is_zero() {
             return Err(ChildRefusal::Deadline(budget));
         }
@@ -125,7 +198,7 @@ impl Children {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => Err(ChildRefusal::Deadline(budget)),
-            answer = self.child(parent, config, task, ticket, signal) => answer,
+            answer = self.child(parent, config, task, ticket, signal, cutoff) => answer,
         }
     }
 
@@ -136,6 +209,7 @@ impl Children {
         task: Task,
         ticket: Ticket,
         signal: CancelSignal,
+        cutoff: tokio::time::Instant,
     ) -> Result<String, ChildRefusal> {
         let mut client = BrokerClient::new(
             &self.broker.socket_path,
@@ -155,9 +229,11 @@ impl Children {
             .map_err(failed)?
             .with_identifiers(parent.origin.identifiers.clone())
             .with_cancel_signal(signal.clone())
-            .with_call_watch(Watch::new(
+            .with_call_watch(Watch::child(
                 Arc::clone(&self.calls),
                 Arc::clone(&parent.origin),
+                Arc::clone(&config),
+                cutoff,
             ));
         let route = &parent.origin.route;
         let limits = PromptLimits {
@@ -280,7 +356,7 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
+    use dekopon_agent::{CallStart, IdSequence};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
@@ -309,7 +385,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        calls::Origin,
+        calls::TurnCalls,
         routes::{BoundRoute, RoutingTable},
         session::{ModelFactory, SessionCancellation, SessionError, SharedModel},
     };
@@ -435,7 +511,7 @@ pub(crate) mod tests {
         pub(crate) socket: PathBuf,
         requests: Arc<Mutex<Vec<RequestEnvelope>>>,
         held: Arc<Notify>,
-        closed: Arc<AtomicBool>,
+        pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -574,6 +650,8 @@ pub(crate) mod tests {
         let mut document = crate::tests::document(directory.path());
         let mut model = document["models"][0].clone();
         model["name"] = json!("second-model");
+        model["description"] = json!("quick lookups");
+        model["effort"] = json!("low");
         document["models"].as_array_mut().unwrap().push(model);
         document["routes"][0]["conversation"]["ids"] = json!(["first"]);
         document["routes"].as_array_mut().unwrap().push(json!({
@@ -670,7 +748,7 @@ pub(crate) mod tests {
         pub(crate) script: Arc<Script>,
         pub(crate) metering: Arc<Metering>,
         owner: Arc<Owner>,
-        broker: Broker,
+        pub(crate) broker: Broker,
         routes: Arc<RoutingTable>,
         threads: ShellThreads,
         declared: Arc<Mutex<Vec<Attestation>>>,
@@ -741,15 +819,14 @@ pub(crate) mod tests {
         ) -> Parent {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
-            let origin = Arc::new(Origin {
-                identifiers: identifiers.clone(),
-                route: route(&self.routes, claim.agent.as_str()),
-                routes: Arc::clone(&self.routes),
-                progress,
-            });
+            let watch = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes)).bound(
+                &identifiers,
+                &route(&self.routes, claim.agent.as_str()),
+                progress.as_ref(),
+            );
             let declared = Arc::clone(&self.declared);
             let work = WorkSink::new(move |claim, _work| declared.lock().push(claim.clone()));
-            let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
+            let registered = watch.begin(CallStart {
                 invocation: &invocation,
                 tree,
                 claim: Some(claim),

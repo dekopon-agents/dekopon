@@ -96,6 +96,7 @@ pub(crate) fn window() -> MemoryWindow {
 
 pub(crate) fn model_config() -> ModelConfig {
     ModelConfig::OpenaiCompatible {
+        description: None,
         effort: None,
         ca_bundles: Default::default(),
         name: "local-qwen".to_owned(),
