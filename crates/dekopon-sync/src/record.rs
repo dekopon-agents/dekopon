@@ -73,7 +73,7 @@ struct Site {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Caller {
+pub(crate) struct Caller {
     file: &'static str,
     line: u32,
 }
@@ -205,6 +205,14 @@ impl Primitive {
 }
 
 impl Take {
+    pub fn caller(self) -> Caller {
+        self.site.caller
+    }
+
+    pub fn behind(&mut self, caller: Option<Caller>) {
+        self.site.blocked_by = caller;
+    }
+
     pub fn slot(self) -> usize {
         self.site.row().map_or(ROW_COUNT, |row| row.slot)
     }
@@ -216,22 +224,32 @@ impl Take {
             .map(|row| row.site.caller);
     }
 
-    pub fn refuse_lock(self, wait: Option<Wait>, waited: Duration) -> crate::Refused {
-        match wait {
-            Some(wait) => wait.refused(waited),
-            None => self.site.count(Outcome::Refused, Some(waited), None),
+    pub fn refuse_lock(self, wait: Option<Wait>, waited: Option<Duration>) -> crate::Refused {
+        let depth = usize::from(waited.is_some());
+        if let Some(wait) = wait {
+            wait.refused(waited.unwrap_or_default());
+        } else {
+            self.site.count(Outcome::Refused, waited, None);
         }
         crate::Refused {
             name: self.site.name,
             kind: self.site.kind,
             capacity: 1,
-            depth: 1,
-            waited,
+            depth,
+            waited: waited.unwrap_or_default(),
         }
     }
 
     pub fn ready(self, waited: Option<Duration>) {
         self.site.count(Outcome::Acquired, waited, None);
+    }
+
+    pub fn acquired(self, wait: Option<Wait>, started: Instant) -> Hold {
+        Hold {
+            take: self,
+            waited: wait.map(|w| w.acquired_at(started)),
+            started,
+        }
     }
 
     pub fn hold(self, waited: Option<Duration>) -> Option<Hold> {
@@ -360,8 +378,13 @@ impl Wait {
         }
     }
 
-    pub fn acquired(mut self) -> Duration {
-        let elapsed = self.elapsed();
+    pub fn acquired(self) -> Duration {
+        let now = (self.now)();
+        self.acquired_at(now)
+    }
+
+    fn acquired_at(mut self, now: Instant) -> Duration {
+        let elapsed = now.duration_since(self.started);
         self.finish(Outcome::Acquired, elapsed);
         elapsed
     }

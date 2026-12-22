@@ -1145,9 +1145,15 @@ async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
             ) && r.field("sync.name") == Some("jwks.cache")
         })
         .collect();
-    assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].field("sync.kind"), Some("async_mutex"));
-    assert!(waits[0].field("sync.blocked_by").is_some());
+    if tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE {
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].field("sync.kind"), Some("async_mutex"));
+        let holder = waits[0].field("sync.blocked_by").unwrap();
+        assert!(holder.contains("gateway_control/jwks.rs:"));
+        assert_eq!(waits[0].field("sync.site"), Some(holder));
+    } else {
+        assert!(waits.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

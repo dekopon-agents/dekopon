@@ -322,7 +322,7 @@ change exists to remove.
 
 Own only what you store; a clone that satisfies the borrow checker is a design smell.
 
-- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<parking_lot::Mutex<Table>>`.
+- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<dekopon_sync::Mutex<Table>>`.
 - No: `fn register(&mut self, content_type: String, blob: &DiskBlob) { … blob.clone() … }`; `Rc`.
 - Yes: fixed lifecycle steps encoded as types or consumed tickets, not a `finished: bool` checked at run time.
 

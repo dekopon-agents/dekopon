@@ -2,58 +2,62 @@ use std::{
     future::poll_fn,
     ops::{Deref, DerefMut},
     pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use crate::{
     Kind, Refused,
-    record::{Hold, Primitive, SPAN_FLOOR, Take, Wait, async_now, recording},
+    record::{Caller, Hold, Primitive, SPAN_FLOOR, Take, Wait, async_now, recording},
 };
 
 #[derive(Debug)]
-struct Lock {
+struct AsyncLock {
     name: &'static str,
-    holder: AtomicUsize,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "serialize each raw attempt with its holder snapshot"
+    )]
+    holder: parking_lot::Mutex<Option<Caller>>,
 }
 
-impl Lock {
+impl AsyncLock {
+    #[expect(clippy::disallowed_types, reason = "one holder slot per named lock")]
     const fn new(name: &'static str) -> Self {
         Self {
             name,
-            holder: AtomicUsize::new(usize::MAX),
+            holder: parking_lot::Mutex::new(None),
         }
     }
 
     #[track_caller]
-    fn take(&self, kind: Kind, now: fn() -> Instant) -> Take {
+    fn take(&self, kind: Kind) -> Take {
         Primitive {
             name: self.name,
             kind,
             hold_threshold: Some(SPAN_FLOOR),
         }
-        .take(now)
+        .take(async_now)
     }
 
-    fn blocked(&self, take: &mut Take) -> Wait {
-        take.blocked_by(self.holder.load(Relaxed));
-        take.wait(None, (take.now)())
-    }
-
-    fn acquired(&self, take: Take, wait: Option<Wait>) -> Option<Hold> {
+    fn attempt<G>(
+        &self,
+        take: &mut Take,
+        attempt: impl FnOnce() -> Option<G>,
+    ) -> Option<(G, Option<Hold>)> {
         if !recording() {
-            return None;
+            return attempt().map(|guard| (guard, None));
         }
-        self.holder.store(take.slot(), Relaxed);
-        take.hold(wait.map(Wait::acquired))
-    }
-
-    fn busy(&self, mut take: Take) -> Refused {
-        take.blocked_by(self.holder.load(Relaxed));
-        take.refuse_lock(None, Duration::ZERO)
+        let mut holder = self.holder.lock();
+        let Some(guard) = attempt() else {
+            take.behind(*holder);
+            return None;
+        };
+        let started = async_now();
+        *holder = Some(take.caller());
+        drop(holder);
+        Some((guard, Some(take.acquired(None, started))))
     }
 
     async fn backpressure<G>(
@@ -62,10 +66,10 @@ impl Lock {
         future: impl Future<Output = G>,
     ) -> AsyncGuard<G> {
         let mut wait = None;
-        let guard = self.acquire(&mut take, &mut wait, future).await;
+        let (guard, started) = self.acquire(&mut take, &mut wait, future).await;
         AsyncGuard {
             guard,
-            _hold: self.acquired(take, wait),
+            _hold: recording().then(|| take.acquired(wait, started)),
             _owner: (),
         }
     }
@@ -77,7 +81,7 @@ impl Lock {
         future: impl Future<Output = G>,
     ) -> Result<AsyncGuard<G>, Refused> {
         if duration.is_zero() {
-            return Err(take.refuse_lock(None, Duration::ZERO));
+            return Err(take.refuse_lock(None, None));
         }
         let mut wait = None;
         let started = async_now();
@@ -85,10 +89,21 @@ impl Lock {
             biased;
             () = tokio::time::sleep(duration) => {
                 let elapsed = async_now().duration_since(started);
-                Err(take.refuse_lock(wait, elapsed))
+                Err(take.refuse_lock(wait, Some(elapsed)))
             }
-            guard = self.acquire(&mut take, &mut wait, future) =>
-                Ok(AsyncGuard { guard, _hold: self.acquired(take, wait), _owner: () }),
+            (guard, acquired) = self.acquire(&mut take, &mut wait, future) => {
+                let elapsed = acquired.duration_since(started);
+                // Tokio rounds the timer up to the next millisecond.
+                if elapsed >= duration {
+                    drop(guard);
+                    return Err(take.refuse_lock(wait, Some(elapsed)));
+                }
+                Ok(AsyncGuard {
+                    guard,
+                    _hold: recording().then(|| take.acquired(wait, acquired)),
+                    _owner: (),
+                })
+            }
         }
     }
 
@@ -97,40 +112,77 @@ impl Lock {
         take: &mut Take,
         wait: &mut Option<Wait>,
         future: impl Future<Output = G>,
-    ) -> G {
-        let mut future = pin!(future);
+    ) -> (G, Instant) {
+        // Charge the poll before Tokio can reserve permits and yield for budget.
+        let mut future = pin!(tokio::task::unconstrained(future));
         let mut timer = pin!(None);
-        poll_fn(|cx| {
-            let result = future.as_mut().poll(cx);
-            if result.is_pending() && recording() {
-                wait.get_or_insert_with(|| self.blocked(take))
-                    .poll_timer(timer.as_mut(), cx);
+        tokio::task::coop::cooperative(poll_fn(|cx| {
+            let mut holder = recording().then(|| self.holder.lock());
+            match future.as_mut().poll(cx) {
+                Poll::Ready(guard) => {
+                    let started = async_now();
+                    if let Some(ref mut slot) = holder {
+                        **slot = Some(take.caller());
+                    }
+                    Poll::Ready((guard, started))
+                }
+                Poll::Pending => {
+                    if let Some(slot) = holder {
+                        let caller = *slot;
+                        drop(slot);
+                        wait.get_or_insert_with(|| {
+                            take.behind(caller);
+                            take.wait(None, async_now())
+                        })
+                        .poll_timer(timer.as_mut(), cx);
+                    }
+                    Poll::Pending
+                }
             }
-            result
-        })
+        }))
         .await
     }
 }
 
-macro_rules! guard {
-    ($name:ident) => {
-        #[must_use]
-        #[derive(Debug)]
-        pub struct $name<G, O = ()> {
-            // Fields drop in order: release the lock before recording the hold.
-            guard: G,
-            _hold: Option<Hold>,
-            _owner: O,
-        }
+#[must_use]
+#[derive(Debug)]
+pub struct AsyncGuard<G, O = ()> {
+    // Fields drop in order: release the lock before recording the hold.
+    guard: G,
+    _hold: Option<Hold>,
+    _owner: O,
+}
 
-        impl<G: Deref, O> Deref for $name<G, O> {
+#[must_use]
+#[derive(Debug)]
+pub struct BlockingGuard<'a, G> {
+    guard: G,
+    // Keep snapshots out until the raw guard has unlocked, then let recording run.
+    releasing: Option<parking_lot::MutexGuard<'a, Holders>>,
+    lock: Option<&'a Blocking>,
+    _hold: Option<Hold>,
+}
+
+impl<G> Drop for BlockingGuard<'_, G> {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock {
+            let mut holders = lock.holders.lock();
+            holders.active -= 1;
+            self.releasing = Some(holders);
+        }
+    }
+}
+
+macro_rules! deref {
+    ($guard:ty $(, $owner:ident)?) => {
+        impl<G: Deref $(, $owner)?> Deref for $guard {
             type Target = G::Target;
             fn deref(&self) -> &Self::Target {
                 &self.guard
             }
         }
 
-        impl<G: DerefMut, O> DerefMut for $name<G, O> {
+        impl<G: DerefMut $(, $owner)?> DerefMut for $guard {
             fn deref_mut(&mut self) -> &mut Self::Target {
                 &mut self.guard
             }
@@ -138,28 +190,161 @@ macro_rules! guard {
     };
 }
 
-guard!(BlockingGuard);
-guard!(AsyncGuard);
+deref!(BlockingGuard<'_, G>);
+deref!(AsyncGuard<G, O>, O);
 
-pub type MutexGuard<'a, T> = BlockingGuard<parking_lot::MutexGuard<'a, T>>;
-pub type RwLockReadGuard<'a, T> = BlockingGuard<parking_lot::RwLockReadGuard<'a, T>>;
-pub type RwLockWriteGuard<'a, T> = BlockingGuard<parking_lot::RwLockWriteGuard<'a, T>>;
+pub type MutexGuard<'a, T> = BlockingGuard<'a, parking_lot::MutexGuard<'a, T>>;
+pub type RwLockReadGuard<'a, T> = BlockingGuard<'a, parking_lot::RwLockReadGuard<'a, T>>;
+pub type RwLockWriteGuard<'a, T> = BlockingGuard<'a, parking_lot::RwLockWriteGuard<'a, T>>;
 
 #[derive(Debug)]
+struct Holders {
+    last: Option<Caller>,
+    active: usize,
+    pending: usize,
+}
+
+#[derive(Debug)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "owner: blocking lock; bound: publication of a raw acquisition"
+)]
+struct Blocking {
+    name: &'static str,
+    holders: parking_lot::Mutex<Holders>,
+    published: parking_lot::Condvar,
+}
+
+impl Blocking {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "serialize holder snapshots with raw acquisition and release"
+    )]
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            holders: parking_lot::Mutex::new(Holders {
+                last: None,
+                active: 0,
+                pending: 0,
+            }),
+            published: parking_lot::Condvar::new(),
+        }
+    }
+
+    #[track_caller]
+    fn take(&self, kind: Kind) -> Take {
+        Primitive {
+            name: self.name,
+            kind,
+            hold_threshold: Some(SPAN_FLOOR),
+        }
+        .take(Instant::now)
+    }
+
+    fn attempt<G>(
+        &self,
+        take: &mut Take,
+        attempt: impl FnOnce() -> Option<G>,
+    ) -> Option<BlockingGuard<'_, G>> {
+        let mut holders = self.holders.lock();
+        if let Some(guard) = attempt() {
+            let started = Instant::now();
+            return Some(self.acquired(holders, guard, *take, None, started));
+        }
+        // A native handoff can reserve the lock before the timed taker publishes its line.
+        if holders.active != 0 {
+            take.behind(holders.last);
+        } else if holders.last.is_some() {
+            while holders.pending != 0 {
+                let timeout = self.published.wait_for(&mut holders, SPAN_FLOOR);
+                if !timeout.timed_out() || holders.active != 0 {
+                    take.behind(holders.last);
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    fn wait<G>(&self, take: Take, timed: impl Fn(Duration) -> Option<G>) -> BlockingGuard<'_, G> {
+        let mut wait = take.wait(None, Instant::now());
+        loop {
+            let slice = wait.tick(wait.elapsed());
+            self.holders.lock().pending += 1;
+            let guard = timed(slice);
+            let started = Instant::now();
+            let mut holders = self.holders.lock();
+            holders.pending -= 1;
+            if let Some(guard) = guard {
+                self.published.notify_all();
+                return self.acquired(holders, guard, take, Some(wait), started);
+            }
+        }
+    }
+
+    fn acquired<G>(
+        &self,
+        mut holders: parking_lot::MutexGuard<'_, Holders>,
+        guard: G,
+        take: Take,
+        wait: Option<Wait>,
+        started: Instant,
+    ) -> BlockingGuard<'_, G> {
+        holders.last = Some(take.caller());
+        holders.active += 1;
+        drop(holders);
+        let mut guard = BlockingGuard {
+            guard,
+            lock: Some(self),
+            releasing: None,
+            _hold: None,
+        };
+        guard._hold = Some(take.acquired(wait, started));
+        guard
+    }
+}
+
+impl<G> BlockingGuard<'_, G> {
+    fn unrecorded(guard: G) -> Self {
+        Self {
+            guard,
+            lock: None,
+            releasing: None,
+            _hold: None,
+        }
+    }
+}
+
 pub struct Mutex<T: ?Sized> {
-    lock: Lock,
+    lock: Blocking,
     #[expect(clippy::disallowed_types, reason = "backing lock for the named mutex")]
     raw: parking_lot::Mutex<T>,
 }
 
-#[derive(Debug)]
 pub struct RwLock<T: ?Sized> {
-    lock: Lock,
+    lock: Blocking,
     #[expect(
         clippy::disallowed_types,
         reason = "backing lock for the named reader-writer lock"
     )]
     raw: parking_lot::RwLock<T>,
+}
+
+impl<T: ?Sized> std::fmt::Debug for Mutex<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mutex")
+            .field("name", &self.lock.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for RwLock<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RwLock")
+            .field("name", &self.lock.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Mutex<T> {
@@ -170,7 +355,7 @@ impl<T> Mutex<T> {
     )]
     pub const fn new(name: &'static str, value: T) -> Self {
         Self {
-            lock: Lock::new(name),
+            lock: Blocking::new(name),
             raw: parking_lot::Mutex::new(value),
         }
     }
@@ -192,7 +377,7 @@ impl<T> RwLock<T> {
     )]
     pub const fn new(name: &'static str, value: T) -> Self {
         Self {
-            lock: Lock::new(name),
+            lock: Blocking::new(name),
             raw: parking_lot::RwLock::new(value),
         }
     }
@@ -204,44 +389,25 @@ macro_rules! blocking {
         #[inline]
         pub fn $method(&self) -> $guard<'_, T> {
             if !recording() {
-                return BlockingGuard {
-                    guard: self.raw.$method(),
-                    _hold: None,
-                    _owner: (),
-                };
+                return BlockingGuard::unrecorded(self.raw.$method());
             }
-            let mut take = self.lock.take(Kind::$kind, Instant::now);
-            let mut waiting = None;
-            let guard = self.raw.$try().unwrap_or_else(|| {
-                let wait = waiting.insert(self.lock.blocked(&mut take));
-                loop {
-                    let slice = wait.tick(wait.elapsed());
-                    if let Some(guard) = self.raw.$timed(slice) {
-                        break guard;
-                    }
-                }
-            });
-            BlockingGuard {
-                guard,
-                _hold: self.lock.acquired(take, waiting),
-                _owner: (),
-            }
+            let mut take = self.lock.take(Kind::$kind);
+            self.lock
+                .attempt(&mut take, || self.raw.$try())
+                .unwrap_or_else(|| self.lock.wait(take, |slice| self.raw.$timed(slice)))
         }
 
         #[track_caller]
         pub fn $try(&self) -> Option<$guard<'_, T>> {
-            let take = self.lock.take(Kind::$kind, Instant::now);
-            let Some(guard) = self.raw.$try() else {
-                if recording() {
-                    self.lock.busy(take);
-                }
-                return None;
-            };
-            Some(BlockingGuard {
-                guard,
-                _hold: self.lock.acquired(take, None),
-                _owner: (),
-            })
+            if !recording() {
+                return self.raw.$try().map(BlockingGuard::unrecorded);
+            }
+            let mut take = self.lock.take(Kind::$kind);
+            let guard = self.lock.attempt(&mut take, || self.raw.$try());
+            if guard.is_none() {
+                take.refuse_lock(None, Some(Duration::ZERO));
+            }
+            guard
         }
     };
 }
@@ -275,7 +441,7 @@ pub struct Backpressure;
 
 #[derive(Debug)]
 pub struct AsyncMutex<T, P> {
-    lock: Lock,
+    lock: AsyncLock,
     policy: P,
     #[expect(
         clippy::disallowed_types,
@@ -286,7 +452,7 @@ pub struct AsyncMutex<T, P> {
 
 #[derive(Debug)]
 pub struct AsyncRwLock<T, P> {
-    lock: Lock,
+    lock: AsyncLock,
     policy: P,
     #[expect(
         clippy::disallowed_types,
@@ -309,7 +475,7 @@ macro_rules! policies {
             )]
             fn new(name: &'static str, policy: P, value: T) -> Self {
                 Self {
-                    lock: Lock::new(name),
+                    lock: AsyncLock::new(name),
                     policy,
                     raw: ($raw)(value),
                 }
@@ -338,22 +504,23 @@ macro_rules! asynchronous {
         impl<T, P> $lock<T, P> {
             #[track_caller]
             pub fn $try(&self) -> Result<$guard<'_, T>, Refused> {
-                let take = self.lock.take(Kind::$kind, async_now);
-                match self.raw.$try() {
-                    Ok(guard) => Ok(AsyncGuard {
-                        guard,
-                        _hold: self.lock.acquired(take, None),
-                        _owner: (),
-                    }),
-                    Err(_busy) => Err(self.lock.busy(take)),
-                }
+                let mut take = self.lock.take(Kind::$kind);
+                let (guard, hold) = self
+                    .lock
+                    .attempt(&mut take, || self.raw.$try().ok())
+                    .ok_or_else(|| take.refuse_lock(None, Some(Duration::ZERO)))?;
+                Ok(AsyncGuard {
+                    guard,
+                    _hold: hold,
+                    _owner: (),
+                })
             }
         }
 
         impl<T> $lock<T, Backpressure> {
             #[track_caller]
             pub fn $method(&self) -> impl Future<Output = $guard<'_, T>> {
-                let take = self.lock.take(Kind::$kind, async_now);
+                let take = self.lock.take(Kind::$kind);
                 self.lock.backpressure(take, self.raw.$method())
             }
         }
@@ -361,7 +528,7 @@ macro_rules! asynchronous {
         impl<T> $lock<T, Deadline> {
             #[track_caller]
             pub fn $method(&self) -> impl Future<Output = Result<$guard<'_, T>, Refused>> {
-                let take = self.lock.take(Kind::$kind, async_now);
+                let take = self.lock.take(Kind::$kind);
                 self.lock.deadline(take, self.policy.0, self.raw.$method())
             }
         }
@@ -387,15 +554,16 @@ asynchronous!(
 impl<T, P> AsyncMutex<T, P> {
     #[track_caller]
     pub fn try_lock_owned(self: Arc<Self>) -> Result<OwnedMutexGuard<T, P>, Refused> {
-        let take = self.lock.take(Kind::AsyncMutex, async_now);
-        match Arc::clone(&self.raw).try_lock_owned() {
-            Ok(guard) => Ok(AsyncGuard {
-                guard,
-                _hold: self.lock.acquired(take, None),
-                // The derivation registry must still be able to upgrade its weak reference.
-                _owner: self,
-            }),
-            Err(_busy) => Err(self.lock.busy(take)),
-        }
+        let mut take = self.lock.take(Kind::AsyncMutex);
+        let (guard, hold) = self
+            .lock
+            .attempt(&mut take, || Arc::clone(&self.raw).try_lock_owned().ok())
+            .ok_or_else(|| take.refuse_lock(None, Some(Duration::ZERO)))?;
+        Ok(AsyncGuard {
+            guard,
+            _hold: hold,
+            // The derivation registry must still be able to upgrade its weak reference.
+            _owner: self,
+        })
     }
 }

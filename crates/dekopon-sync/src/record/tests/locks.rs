@@ -139,7 +139,14 @@ async fn deadline_refuses_a_busy_mutex_and_removes_the_waiter() {
     drop(guard);
     drop(lock.try_lock().unwrap());
     let zero = AsyncMutex::deadline("test.zero", Duration::ZERO, ());
-    assert_eq!(zero.lock().await.unwrap_err().waited, Duration::ZERO);
+    let refused = zero.lock().await.unwrap_err();
+    assert_eq!(refused.waited, Duration::ZERO);
+    assert_eq!(refused.depth, 0);
+    if TRACE_COMPILED_IN {
+        let event = row(&capture, "test.zero").await;
+        assert_eq!(event.field("sync.refused"), Some("1"));
+        assert_eq!(event.field("sync.contended"), Some("0"));
+    }
     drop(zero.try_lock().unwrap());
 }
 
@@ -262,4 +269,177 @@ async fn a_deadline_writer_loses_to_expiry_even_when_the_reader_releases_before_
     if TRACE_COMPILED_IN {
         assert_eq!(values(&capture.records(), "sync.outcome"), ["refused"]);
     }
+}
+
+#[tokio::test]
+async fn simultaneous_tries_always_name_the_winning_line() {
+    let (capture, _guard) = capture();
+    if !TRACE_COMPILED_IN {
+        return;
+    }
+    const ROUNDS: usize = 1024;
+    let start = std::sync::Barrier::new(2);
+    let locks: Vec<_> = (0..ROUNDS)
+        .map(|_| {
+            let lock = Mutex::new("race.mutex", ());
+            let rw = RwLock::new("race.rw", ());
+            let asynchronous = Arc::new(AsyncMutex::backpressure("race.async", ()));
+            let reads = AsyncRwLock::backpressure("race.reads", ());
+            drop(lock.lock());
+            drop(rw.read());
+            drop(asynchronous.try_lock().unwrap());
+            drop(reads.try_read().unwrap());
+            (lock, rw, asynchronous, reads)
+        })
+        .collect();
+    let race = || {
+        for (lock, rw, asynchronous, reads) in &locks {
+            start.wait();
+            let a = lock.try_lock();
+            let b = rw.try_write();
+            let c = Arc::clone(asynchronous).try_lock_owned();
+            let d = reads.try_write();
+            start.wait();
+            drop((a, b, c, d));
+        }
+    };
+    thread::scope(|scope| {
+        scope.spawn(race);
+        race();
+    });
+    for name in ["race.mutex", "race.rw", "race.async", "race.reads"] {
+        emit_rows(name).await;
+        let rows = capture.events_where("sync", &[("sync.name", name)]);
+        let refused: Vec<_> = rows
+            .iter()
+            .filter(|r| r.field("sync.refused") != Some("0"))
+            .collect();
+        assert_eq!(refused.len(), 1, "{name}: {rows:?}");
+        assert_eq!(
+            refused[0]
+                .field("sync.refused")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            ROUNDS
+        );
+        assert_eq!(
+            refused[0].field("sync.blocked_by"),
+            refused[0].field("sync.site"),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_grants_are_refused_before_the_timer_tick() {
+    let (capture, _guard) = capture();
+    let limit = Duration::from_micros(100);
+    let mutex = AsyncMutex::deadline("late.mutex", limit, ());
+    let read = AsyncRwLock::deadline("late.read", limit, ());
+    let write = AsyncRwLock::deadline("late.write", limit, ());
+    let guards = (
+        mutex.try_lock().unwrap(),
+        read.try_write().unwrap(),
+        write.try_read().unwrap(),
+    );
+    let release = async {
+        time::advance(Duration::from_micros(600)).await;
+        drop(guards);
+    };
+    let (m, r, w, ()) = tokio::join!(biased; mutex.lock(), read.read(), write.write(), release);
+    for refused in [m.unwrap_err(), r.unwrap_err(), w.unwrap_err()] {
+        assert_eq!(refused.waited, Duration::from_micros(600));
+        if TRACE_COMPILED_IN {
+            emit_rows(refused.name).await;
+            let rows = capture.events_where(
+                "sync",
+                &[("sync.name", refused.name), ("sync.contended", "1")],
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].field("sync.refused"), Some("1"));
+            assert_eq!(rows[0].field("sync.acquired"), Some("0"));
+        }
+    }
+    drop(mutex.try_lock().unwrap());
+    drop(read.try_write().unwrap());
+    drop(write.try_write().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cooperative_yields_do_not_count_as_lock_contention() {
+    let (capture, _guard) = capture();
+    tokio::spawn(async {
+        let lock = AsyncMutex::backpressure("coop.mutex", ());
+        let rw = AsyncRwLock::backpressure("coop.rw", ());
+        for _ in 0..512 {
+            drop(lock.lock().await);
+            drop(rw.read().await);
+            drop(rw.write().await);
+        }
+    })
+    .await
+    .unwrap();
+    if TRACE_COMPILED_IN {
+        emit_rows("coop.mutex").await;
+        emit_rows("coop.rw").await;
+        let rows = capture.events_where("sync", &[]);
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row.field("sync.contended"), Some("0"));
+            assert_eq!(row.field("sync.acquired"), Some("512"));
+            assert_eq!(row.field("sync.blocked_by"), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_the_wait_span_is_part_of_the_hold() {
+    struct SlowClose;
+    impl<S> tracing_subscriber::Layer<S> for SlowClose
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_close(&self, id: tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+            if cx.span(&id).unwrap().name() == "sync.wait" {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    if !TRACE_COMPILED_IN {
+        return;
+    }
+    drop(report());
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(SlowClose)
+        .with(capture.clone())
+        .set_default();
+    let lock = AsyncMutex::backpressure("test.close", ());
+    let held = lock.lock().await;
+    let caller = format!("{}:{}", file!(), line!() + 1);
+    let waiter = lock.lock();
+    let release = async {
+        time::sleep(Duration::from_millis(5)).await;
+        drop(held);
+    };
+    drop(tokio::join!(biased; waiter, release));
+    emit_rows("test.close").await;
+    let rows = capture.events_where("sync", &[("sync.site", &caller)]);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]
+            .field("sync.hold_us")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= 10_000
+    );
+    assert!(
+        capture
+            .records()
+            .iter()
+            .any(|r| r.field("sync.site") == Some(&caller) && r.field("sync.hold_ms").is_some())
+    );
 }

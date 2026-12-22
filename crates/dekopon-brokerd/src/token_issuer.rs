@@ -84,12 +84,12 @@ impl JwtSource {
                     digest,
                     errors,
                 )?;
-                Ok(Issuer::Control(ControlIssuer {
+                Ok(Issuer::Control(Box::new(ControlIssuer {
                     key: Arc::new(ControlKey::new(signing.key.into_key_pair(), config.iss)),
                     publication: signing.publication,
                     cached: dekopon_sync::Mutex::new("issuer.key", None),
                     operations: Arc::new(config.operations),
-                }))
+                })))
             }
         }
     }
@@ -97,7 +97,7 @@ impl JwtSource {
 
 pub(crate) enum Issuer {
     Persona(Box<SelfSignedIssuer>),
-    Control(ControlIssuer),
+    Control(Box<ControlIssuer>),
 }
 
 pub(crate) struct ControlIssuer {

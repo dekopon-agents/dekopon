@@ -256,7 +256,7 @@ impl Reloading {
 }
 
 enum ListenerTls {
-    Reloading(Reloading),
+    Reloading(Box<Reloading>),
     Fixed(TlsAcceptor),
 }
 
@@ -284,7 +284,7 @@ impl Listener {
         identity: String,
     ) -> Result<Self, ListenError> {
         let reloading = Reloading::new(Source::Mutual { files, identity })?;
-        Self::open(bind, ListenerTls::Reloading(reloading)).await
+        Self::open(bind, ListenerTls::Reloading(Box::new(reloading))).await
     }
 
     pub async fn bind_server_files(
@@ -293,7 +293,7 @@ impl Listener {
         key: PathBuf,
     ) -> Result<Self, ListenError> {
         let reloading = Reloading::new(Source::ServerOnly { cert, key })?;
-        Self::open(bind, ListenerTls::Reloading(reloading)).await
+        Self::open(bind, ListenerTls::Reloading(Box::new(reloading))).await
     }
 
     pub async fn bind_server(
