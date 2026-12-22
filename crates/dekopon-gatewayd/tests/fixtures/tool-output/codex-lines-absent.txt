@@ -1167,5 +1167,5 @@ Total output lines: 3000
 000000000000000000000000000002997
 000000000000000000000000000002998
 000000000000000000000000000002999
-[incomplete: 102,400 bytes, 3,000 lines; not kept: this conversation has no workspace]
+[incomplete: 102,400 bytes, 3,000 lines; not kept: this conversation has no workspace; for a read, the missing part comes back by running it again through grep, head or tail]
 [exit code: 0]

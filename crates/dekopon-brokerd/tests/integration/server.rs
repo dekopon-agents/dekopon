@@ -2755,16 +2755,42 @@ fn aliased_fs_component() -> tempfile::NamedTempFile {
     file
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
-    use dekopon_broker_protocol::{Arg, RunOutcome};
+fn chat_session() -> Attestation {
+    Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+        agent("chat-agent"),
+        ChatScopeClaim {
+            level: None,
+            participant: None,
+            github: None,
+            transport: "example-slack".parse().unwrap(),
+            kind: ChatTransportKind::Slack,
+            conversation: Conversation {
+                kind: ConversationKind::Thread,
+                container: Some("t0123abc".to_owned()),
+                id: "c0123abc".to_owned(),
+                thread: Some("1712345678.000100".to_owned()),
+            },
+            trigger: Trigger::Message,
+            delivery: None,
+        },
+    )
+}
 
+async fn fs_harness(
+    directory: tempfile::TempDir,
+    storage: Option<dekopon_storage_host::StorageHost>,
+) -> RunHarness {
     install_capture();
     dekopon_broker_host::enable_test_component_memoization();
     let component = aliased_fs_component();
-    let registry = BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
-        .await
-        .expect("the aliased provider loads");
+    let registry = BrokerProviderRegistry::load_with_storage(
+        [component.path()],
+        BrokerHostLimits::default(),
+        storage,
+    )
+    .await
+    .expect("the aliased provider loads");
     let capability = |id: &str| id.parse::<CapabilityId>().unwrap();
     let provider = "fs".parse::<ProviderId>().unwrap();
     let world = PolicyWorld::new(
@@ -2785,10 +2811,23 @@ permit(principal == Dekopon::Principal::"cpetersen",
        resource == Dekopon::Provider::"fs")
 when { context.via == "caller" && context.agent == "chat-agent" };
 "#;
-    let set = ConstraintSet {
+    let mut set = ConstraintSet {
         provider: provider.clone(),
         ..probe_constraint_set()
     };
+    if registry.storage_host().is_some() {
+        use dekopon_capability::{
+            StorageAccess, StorageConstraints, StorageInterface, StorageScope,
+        };
+        set.constraints.storage = Some(StorageConstraints {
+            isolation: Default::default(),
+            interface: StorageInterface::Workspace,
+            access: StorageAccess::ReadOnly,
+            scope: StorageScope::SharedConversation,
+            retention: Default::default(),
+            namespace: None,
+        });
+    }
     let broker = Broker::new(
         registry,
         "broker-aliased".parse().unwrap(),
@@ -2799,13 +2838,72 @@ when { context.via == "caller" && context.agent == "chat-agent" };
         BrokerLimits::default(),
     )
     .unwrap();
-    let harness = RunHarness::serve(
-        "caller",
-        "broker-aliased",
-        Arc::new(broker),
-        private_directory(),
-    );
+    RunHarness::serve("caller", "broker-aliased", Arc::new(broker), directory)
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
+    use dekopon_broker_protocol::ERROR_STORAGE_ABSENT;
+    use std::{io::Write as _, os::fd::AsFd as _};
+
+    let directory = private_directory();
+    let root = directory.path().canonicalize().unwrap().join("storage");
+    let storage = dekopon_storage_host::StorageHost::open(&root, Default::default()).unwrap();
+    let harness = fs_harness(directory, Some(storage)).await;
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&vec![b'x'; 100 * 1024]).unwrap();
+    let spool = async |client: &BrokerClient, claim| {
+        client
+            .spool_output(
+                claim,
+                TRACE_PARENT.parse().unwrap(),
+                "result".into(),
+                source.as_fd(),
+                100 * 1024,
+            )
+            .await
+    };
+    assert!(matches!(
+        spool(&harness.client, session()).await,
+        Err(ClientError::Remote { code, .. }) if code == ERROR_UNAUTHENTICATED
+    ));
+    assert!(!root.join("workspace/pools").exists());
+    assert_eq!(
+        spool(&harness.client, chat_session()).await.unwrap(),
+        "spool/result"
+    );
+    harness.stop().await;
+
+    let absent = RunHarness::start("caller", "broker-no-storage").await;
+    assert!(matches!(
+        spool(&absent.client, chat_session()).await,
+        Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_ABSENT
+    ));
+    absent.stop().await;
+    let records = CAPTURE.get().unwrap().records();
+    let outcomes = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Span {
+                name: "broker.workspace.spool",
+                fields,
+                ..
+            } => fields.get("outcome"),
+            Record::Span { .. } | Record::Event { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outcomes,
+        [ERROR_UNAUTHENTICATED, "written", ERROR_STORAGE_ABSENT]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
+    use dekopon_broker_protocol::{Arg, RunOutcome};
+
+    let harness = fs_harness(private_directory(), None).await;
+    let list = "fs.list".parse::<CapabilityId>().unwrap();
     let mut outcomes = Vec::new();
     for (id, word, argv) in [
         ("alias-denied", "ll", &["x"][..]),
@@ -2849,17 +2947,12 @@ when { context.via == "caller" && context.agent == "chat-agent" };
         outcomes[0],
         RunOutcome::Rendered {
             stdout: String::new(),
-            stderr: dekopon_broker_protocol::not_granted_stderr("fs", &capability("fs.list")),
+            stderr: dekopon_broker_protocol::not_granted_stderr("fs", &list),
             status: 127,
         },
         "the alias is refused as `fs ls -l x`, which needs fs.list"
     );
-    assert_eq!(
-        outcomes[1],
-        RunOutcome::NotGranted {
-            capability: capability("fs.list")
-        }
-    );
+    assert_eq!(outcomes[1], RunOutcome::NotGranted { capability: list });
     assert!(
         matches!(&outcomes[2], RunOutcome::Refused { error } if error.code == "command-failed"),
         "{:?}",
@@ -2979,25 +3072,7 @@ async fn an_invoke_over_the_row_bound_is_refused() {
 async fn a_console_scope_refusal_answers_before_the_guest_parses() {
     use dekopon_broker_protocol::{Arg, RunOutcome, RunRequest};
     let harness = RunHarness::start("dekopon-console", "broker-console-scope-refusal").await;
-    let claim = Attestation::for_chat(
-        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
-        agent("chat-agent"),
-        ChatScopeClaim {
-            level: None,
-            participant: None,
-            github: None,
-            transport: "scientist-slack".parse().unwrap(),
-            kind: ChatTransportKind::Slack,
-            conversation: Conversation {
-                kind: ConversationKind::Thread,
-                container: Some("t0123abc".to_owned()),
-                id: "c0123abc".to_owned(),
-                thread: Some("1712345678.000100".to_owned()),
-            },
-            trigger: Trigger::Message,
-            delivery: None,
-        },
-    );
+    let claim = chat_session();
     let (assets, output) = stdio(None);
     let response = harness
         .client

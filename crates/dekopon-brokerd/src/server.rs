@@ -1010,6 +1010,7 @@ async fn handle(
                 subject = %attestation.subjects,
                 agent = %attestation.agent,
                 spool.bytes = bytes,
+                outcome = tracing::field::Empty,
             );
             adopt_trace_parent(&span, trace_parent);
             let spool = OutputSpool {
@@ -1019,10 +1020,13 @@ async fn handle(
             };
             match broker
                 .spool_output(context, peer.attestor.as_ref(), &attestation, spool)
-                .instrument(span)
+                .instrument(span.clone())
                 .await
             {
-                Ok(path) => ResponseEnvelope::spooled(path),
+                Ok(path) => {
+                    span.record("outcome", "written");
+                    ResponseEnvelope::spooled(path)
+                }
                 Err(error) => {
                     let code = match error {
                         SpoolError::AttestationRefused | SpoolError::NotAnAgentChat => {
@@ -1033,6 +1037,7 @@ async fn handle(
                         SpoolError::Quota(_) => ERROR_STORAGE_QUOTA,
                         SpoolError::Task(_) | SpoolError::Failed(_) => ERROR_STORAGE_IO,
                     };
+                    span.record("outcome", code);
                     if code != ERROR_STORAGE_ABSENT {
                         dekopon_core::warn_event!(
                             event: "broker_spool_refused",

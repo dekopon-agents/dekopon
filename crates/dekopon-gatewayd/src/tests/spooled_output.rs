@@ -150,6 +150,22 @@ pub(crate) async fn spool_files(directory: &Path, files: Arc<Mutex<Files>>) -> R
         .0
 }
 
+fn spool_identity(claim: &Attestation) -> dekopon_storage_host::PoolIdentity {
+    use dekopon_storage_host::{AttestedConversation, PoolIdentity, PoolIsolation};
+    let scope = claim.scope.as_ref().unwrap();
+    PoolIdentity::new(
+        claim.agent.as_str(),
+        scope.level.unwrap_or_default(),
+        PoolIsolation::Shared,
+        &AttestedConversation {
+            transport_kind: scope.kind.to_string(),
+            transport: scope.transport.to_string(),
+            channel: scope.conversation.id.clone(),
+            thread: scope.conversation.thread.clone(),
+        },
+    )
+}
+
 fn pool(
     host: &dekopon_storage_host::StorageHost,
     claim: &Attestation,
@@ -276,11 +292,10 @@ async fn recording_broker(
                         .expect("the spooled bytes");
                     let path = format!("spool/{name}");
                     if let Some(host) = &host {
-                        let pool = pool(host, &attestation);
+                        let identity = spool_identity(&attestation);
                         assert_eq!(
-                            host.spool_output(pool.identity(), &name, &file, bytes)
-                                .unwrap(),
-                            dekopon_storage_host::Spooled::Written { path: path.clone() }
+                            host.spool_output(&identity, &name, &file, bytes).unwrap(),
+                            path
                         );
                     }
                     files.lock().entries.push(SpoolInfo {
@@ -351,6 +366,9 @@ async fn with_output(
     while let Ok(spool) = received.try_recv() {
         spools.push(spool);
     }
+    if spools.is_empty() {
+        assert!(!directory.path().join("storage/workspace/pools").exists());
+    }
     (tool_message(&models, 1), spools)
 }
 
@@ -407,7 +425,7 @@ async fn a_big_result_is_spooled_whole_and_every_turn_sees_only_its_first_and_la
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_result_passes_through_and_spools_nothing() {
     let (tool, spools) = one_turn(
-        Workspace::Writes,
+        Workspace::Pools,
         r#"awk 'BEGIN { for (i = 0; i < 128; i++) printf "%031d\n", i }'"#,
     )
     .await;
@@ -421,6 +439,7 @@ async fn a_small_result_passes_through_and_spools_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_spool_reports_every_byte_and_line_and_only_readable_legs_send_requests() {
+    let absent = include_str!("../../tests/fixtures/tool-output/codex-lines-absent.txt");
     for (workspace, requests, reason) in [
         (Workspace::Absent, 1, "this conversation has no workspace"),
         (
@@ -436,13 +455,11 @@ async fn a_refused_spool_reports_every_byte_and_line_and_only_readable_legs_send
             "this agent can't read the workspace",
         ),
     ] {
-        let (tool, spools) = one_turn(workspace, BIG).await;
+        let (tool, spools) = one_turn(workspace, LINES).await;
         assert_eq!(spools.len(), requests);
-        assert!(
-            tool.ends_with(&format!(
-                "[incomplete: 101,992 bytes, 3,000 lines; not kept: {reason}]\n[exit code: 0]"
-            )),
-            "{tool}"
+        assert_eq!(
+            tool,
+            absent.replace("this conversation has no workspace", reason)
         );
     }
 }
@@ -773,6 +790,57 @@ async fn a_group_dm_spool_replays_to_another_speaker_and_is_swept_only_after_for
 }
 
 const LINES: &str = r#"awk 'BEGIN { for(i=0;i<400;i++) printf "%034d\n",i; for(i=400;i<3000;i++) printf "%033d\n",i }'"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_large_result_can_be_listed_and_read_in_full_at_its_receipt_path() {
+    let dir = temporary();
+    let files = Arc::new(Mutex::new(Files::default()));
+    let (broker, mut received) =
+        recording_broker(dir.path(), Workspace::Pools, Arc::clone(&files)).await;
+    let models = ModelScript::new([script_call(LINES), answer("saved")]);
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let run = || {
+        run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            message("run"),
+            Arc::new(RecordingDriver::default()),
+        )
+    };
+    assert!(!dir.path().join("storage/workspace/pools").exists());
+    run().await;
+
+    let spool = received.try_recv().unwrap();
+    let tool = tool_message(&models, 1);
+    let path = tool
+        .split_once("the whole output is in ")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0;
+    assert_eq!(path, format!("spool/{}", spool.name));
+    models.turns.lock().extend([
+        Ok(script_call(&format!("fs ls spool; fs cat {path} | wc -c"))),
+        Ok(answer("read")),
+    ]);
+    run().await;
+    assert_eq!(
+        tool_message(&models, 3),
+        format!("{}\n102400\n[exit code: 0]", spool.name)
+    );
+    let expected = (0..3000)
+        .map(|i| {
+            if i < 400 {
+                format!("{i:034}\n")
+            } else {
+                format!("{i:033}\n")
+            }
+        })
+        .collect::<String>();
+    assert!(files.lock().reads == [expected.as_bytes()]);
+    assert!(received.try_recv().is_err());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn builtins_match_the_model_transcripts_with_and_without_a_workspace() {
@@ -1238,7 +1306,7 @@ async fn configured_windows_cut_the_script_and_spool_only_when_requested() {
             }
             _ => {
                 assert!(copies.is_empty());
-                assert!(receipt.starts_with("not kept: this route's strategy keeps no copy]"));
+                assert!(receipt.starts_with("not kept: this route's strategy keeps no copy; for a read, the missing part comes back by running it again through grep, head or tail]"));
                 let (head,tail) = preview.split_once("\n…23600 tokens truncated…\n").unwrap();
                 assert_eq!(head.split_once("Total output lines: 3000\n").unwrap().1.len(),4000);
                 assert_eq!(tail.len(),3999);
