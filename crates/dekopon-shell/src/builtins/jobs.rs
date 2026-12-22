@@ -1,4 +1,4 @@
-use crate::{JobWait, job::Collection};
+use crate::{JobRead, JobWait, job::Collection};
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
@@ -59,7 +59,8 @@ pub(crate) fn jobs(
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
             use dekopon_core::spool::CopyStatus;
-            let kept = match &result.output.receipt.copy {
+            let receipt = &result.output().receipt;
+            let kept = match &receipt.copy {
                 CopyStatus::Whole { id } => {
                     serde_json::json!({"spool": format!("spool/{id}"), "whole": true})
                 }
@@ -68,19 +69,25 @@ pub(crate) fn jobs(
                 }
                 CopyStatus::NotKept { reason } => serde_json::json!({"nowhere": reason}),
             };
+            let (outcome, finished) = match &result {
+                JobRead::Running(_) => ("running", None),
+                JobRead::Finished(job) => (job.outcome.as_str(), Some(job)),
+            };
             let mut value = serde_json::json!({
                 "id": id.get(),
-                "outcome": result.outcome.as_str(),
-                "exit": result.exit.get(),
+                "outcome": outcome,
+                "exit": finished.map(|job| job.exit.get()),
                 "output": "",
-                "bytes": result.output.receipt.bytes,
-                "lines": result.output.receipt.lines,
+                "bytes": receipt.bytes,
+                "lines": receipt.lines,
                 "kept": kept,
                 "truncated": false,
-                "assets": result.assets.iter().map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
+                "assets": finished.into_iter().flat_map(|job| &job.assets).map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
             });
-            if !result.asset_errors.is_empty() {
-                value["asset_errors"] = serde_json::json!(result.asset_errors);
+            if let Some(job) = finished
+                && !job.asset_errors.is_empty()
+            {
+                value["asset_errors"] = serde_json::json!(job.asset_errors);
             }
             let mut command = CommandResult::value(value);
             command.job = Some(result);

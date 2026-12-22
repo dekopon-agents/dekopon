@@ -261,7 +261,7 @@ impl Builtin {
                     StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
                         &mut result.value,
                         &mut evaluator.output,
-                        &job.output,
+                        job.output(),
                         evaluator.budget.strategy().map(Arc::as_ref),
                     );
                 }
@@ -736,11 +736,7 @@ pub(crate) fn run_seed(
         budget: Budget::start_tree(limits, tree.clone()),
         nesting: nesting::Nesting::root(),
         limits,
-        output: OutputBuffer::new(&limits).spooling(Some(
-            tree.tool_output
-                .clone()
-                .unwrap_or_else(|| Arc::new(crate::limits::byte_strategy(limits.max_output_bytes))),
-        )),
+        output: OutputBuffer::for_job(&limits, seed.progress),
         globals: scope.globals,
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
@@ -1016,7 +1012,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn capture_stderr(&self, sink: &Sink) -> StderrCapture {
-        StderrCapture::new(&self.limits, &self.budget, Destination::for_job(self, sink))
+        let mut destination = Destination::for_job(self, sink);
+        if let Destination::Buffer(_, stream) = &mut destination {
+            *stream = Stream::Stderr;
+        }
+        StderrCapture::new(&self.limits, &self.budget, destination)
     }
 
     fn output_discarded(&self) -> bool {
@@ -2206,6 +2206,11 @@ impl<'a> Evaluator<'a> {
         }
         let files = Arc::default();
         let seed = JobSeed {
+            progress: crate::JobProgress::new(
+                self.budget.tree().tool_output.clone().unwrap_or_else(|| {
+                    Arc::new(crate::limits::byte_strategy(self.limits.max_output_bytes))
+                }),
+            ),
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
             scope: self.scope(&files)?,
@@ -2753,6 +2758,21 @@ impl<'a> Evaluator<'a> {
         if let Some(depth) = restore {
             self.frames.truncate(depth);
         }
+    }
+
+    fn flush_buffer_diagnostics(&mut self, name: &str) -> Result<(), LimitExceeded> {
+        for index in 0..self.stderr_capture.len() {
+            let capture = &mut self.stderr_capture[index];
+            if let Destination::Buffer(target, _) = &capture.destination
+                && target == name
+            {
+                let next =
+                    StderrCapture::new(&self.limits, &self.budget, capture.destination.clone());
+                let pending = std::mem::replace(capture, next).finish();
+                self.append_buffer(name, pending)?;
+            }
+        }
+        Ok(())
     }
 
     fn append_buffer(&mut self, name: &str, bytes: CapturedBytes) -> Result<(), LimitExceeded> {
