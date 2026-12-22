@@ -219,6 +219,7 @@ mod tests {
                         arguments: text("{\"script\":\"ls\"}"),
                     }],
                     reasoning: vec![ReplayReasoning {
+                        prefix: None,
                         model: ModelKey::new(Backend::OpenRouter, "alias"),
                         value: opaque,
                     }],

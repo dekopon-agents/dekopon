@@ -555,7 +555,12 @@ impl ModelKey {
 }
 
 #[derive(Clone, Serialize)]
-pub struct OpaqueReasoning(Box<serde_json::value::RawValue>);
+#[serde(transparent)]
+pub struct OpaqueReasoning {
+    raw: Box<serde_json::value::RawValue>,
+    #[serde(skip)]
+    pub(crate) prefix: Option<crate::openrouter::ReasoningPrefix>,
+}
 
 impl<'de> Deserialize<'de> for OpaqueReasoning {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -568,7 +573,7 @@ impl Eq for OpaqueReasoning {}
 
 impl PartialEq for OpaqueReasoning {
     fn eq(&self, other: &Self) -> bool {
-        self.0.get() == other.0.get()
+        self.raw.get() == other.raw.get() && self.prefix == other.prefix
     }
 }
 
@@ -583,11 +588,18 @@ impl fmt::Debug for OpaqueReasoning {
 
 impl OpaqueReasoning {
     pub fn from_value(value: &Value) -> Result<Self, serde_json::Error> {
-        serde_json::value::to_raw_value(value).map(Self)
+        Ok(Self {
+            raw: serde_json::value::to_raw_value(value)?,
+            prefix: None,
+        })
+    }
+
+    pub fn prefix(&self) -> Option<crate::openrouter::ReasoningPrefix> {
+        self.prefix
     }
 
     pub fn bytes(&self) -> &[u8] {
-        self.0.get().as_bytes()
+        self.raw.get().as_bytes()
     }
 }
 
@@ -652,7 +664,7 @@ impl AssistantTurn {
             Continuation::Codex { items, .. } => {
                 items.iter().map(OpaqueReasoning::from_value).collect()
             }
-            Continuation::OpenRouter { state, .. } => state.opaque_reasoning(),
+            Continuation::OpenRouter { state, .. } => Ok(state.reasoning.clone()),
         }
     }
 

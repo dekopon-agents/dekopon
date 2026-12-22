@@ -512,8 +512,27 @@ impl CacheControl {
 impl<'a> WireMessage<'a> {
     pub(crate) fn chunks(&self, body: &mut crate::body::JsonBody) -> Result<(), serde_json::Error> {
         match self.replay {
-            Some(message) => message.chat(body, None, None),
+            Some(message) => message.chat(body, &[], None),
             None => body.value(self),
+        }
+    }
+
+    pub(crate) fn write_unmarked(
+        &self,
+        writer: impl std::io::Write,
+    ) -> Result<(), serde_json::Error> {
+        if let Some(WireContent::Parts(parts)) = &self.content
+            && let [WirePart::Text { text, .. }] = parts.as_slice()
+        {
+            serde_json::to_writer(
+                writer,
+                &WireMessage {
+                    content: Some(WireContent::Text(text)),
+                    ..*self
+                },
+            )
+        } else {
+            serde_json::to_writer(writer, self)
         }
     }
 

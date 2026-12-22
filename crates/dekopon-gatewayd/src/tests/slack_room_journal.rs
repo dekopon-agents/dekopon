@@ -364,20 +364,6 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
             ],
         )
         .await;
-        let models = InterruptibleModel::at_request(
-            [
-                reasoned_tool_step(),
-                answer("draft"),
-                answer("done"),
-                answer("next"),
-            ],
-            2,
-        );
-        let runner = journaled_runner(
-            broker.clone(),
-            Arc::new(Arc::clone(&models)),
-            journal.path(),
-        );
         let driver = Arc::new(RoomDriver::default());
         let mut route = room_route();
         route.steering = crate::config::Steering::Boundary;
@@ -386,21 +372,51 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
         let mut late = first.clone();
         late.text = QUOTE.into();
         late.slack_room_text = None;
-        let task = tokio::spawn(run_session(
-            Arc::clone(&runner),
+        let active = Arc::new(std::sync::OnceLock::<Arc<SessionRunner>>::new());
+        let session = Arc::clone(&active);
+        let preview = late.clone();
+        let mut step = 0;
+        let server = LoopbackServer::answering(steps as usize, move |_| {
+            step += 1;
+            match step {
+                1 => router_step(json!({
+                    "tool_calls": [router_call("call-0", "bash", "printf ran")],
+                    "reasoning_details": [{"index":0,"type":"reasoning.encrypted","id":"r0",
+                        "format":"opaque","data":"private-reasoning-0"}]
+                })),
+                2 => {
+                    session
+                        .get()
+                        .unwrap()
+                        .gate
+                        .enrich(Box::new(preview.clone()))
+                        .unwrap();
+                    router_response(json!({"content":"draft"}), "stop")
+                }
+                _ => router_answer(),
+            }
+        });
+        let runner = active.get_or_init(|| {
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path())
+        });
+        run_session(
+            Arc::clone(runner),
             route.clone(),
             first.clone(),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        ));
-        models.wait_until_entered().await;
-        runner.gate.enrich(Box::new(late.clone())).unwrap();
-        models.release();
-        task.await.unwrap();
+        )
+        .await;
         assert!(runner.gate.enrich(Box::new(late)).is_err());
         let sent = steps == 3;
-        assert_eq!(models.requests(), steps as usize);
+        let requests = wire_requests(server);
+        assert_eq!(requests.len(), steps as usize);
         assert_eq!(
-            joined(&models.prompt(models.requests() - 1)).contains(QUOTE),
+            requests.last().unwrap().messages.iter().any(|message| {
+                let message: Value = serde_json::from_str(message.get()).unwrap();
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(QUOTE))
+            }),
             sent
         );
         let rows = room_rows(journal.path(), &route, &first);
@@ -417,7 +433,8 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
         assert_eq!(post.contains(MARKER), sent, "{post}");
         assert!(!body.to_string().contains("PRIVATE-TITLE"));
         assert_eq!(body.to_string().contains("private-reasoning-0"), !sent);
-        drop(runner);
+        drop(active);
+        let models = ModelScript::new([answer("next")]);
         let restarted = journaled_runner(
             broker.clone(),
             Arc::new(Arc::clone(&models)),
@@ -430,7 +447,7 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
-        let replay = joined(&models.prompt(steps as usize));
+        let replay = joined(&models.prompt(0));
         assert!(replay.contains(LINK), "{replay}");
         assert_eq!(
             replay.matches(MARKER).count(),
@@ -2700,30 +2717,6 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
     }})
 }
 
-fn reasoned_tool_step() -> AssistantTurn {
-    let server = LoopbackServer::once(&router_step(json!({
-        "tool_calls": [router_call("call-0", "bash", "printf ran")],
-        "reasoning_details": [{"index":0,"type":"reasoning.encrypted","id":"r0",
-            "format":"opaque","data":"private-reasoning-0"}]
-    })));
-    let model = automatic_router(&server)
-        .build_bound(
-            &Arc::new(model_config()),
-            tokio::runtime::Handle::current(),
-            tokio::sync::watch::channel(false).1,
-        )
-        .unwrap();
-    let turn = tokio::task::block_in_place(|| {
-        model
-            .complete(&[], &[], &CompletionOptions::default(), &mut |_| {
-                ControlFlow::Continue(())
-            })
-            .unwrap()
-    });
-    server.join();
-    turn
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_turn_keeps_each_tool_batch_across_restart() {
     for room in [SharedTurn::GroupDm, SharedTurn::PrivateThread] {
@@ -2742,7 +2735,7 @@ async fn a_shared_turn_keeps_the_boundary_where_private_assistant_content_was_re
         .zip(&requests[5].messages)
         .position(|(live, replay)| live.get() != replay.get());
     assert_eq!(first_changed, Some(requests[2].messages.len()));
-    assert_eq!(reasoning_steps(&requests[5]), 3);
+    assert_eq!(reasoning_steps(&requests[5]), 2);
     assert!(
         requests[4]
             .messages
@@ -5736,3 +5729,6 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
         "{sibling:?}"
     );
 }
+
+#[path = "slack_room_journal/reasoning.rs"]
+mod reasoning;

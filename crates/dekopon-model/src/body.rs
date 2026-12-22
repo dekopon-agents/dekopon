@@ -124,24 +124,30 @@ struct SendTimer {
 
 impl SliceBody {
     pub fn new(chunks: &[Chunk]) -> io::Result<Self> {
+        let mut body = Self::untracked(chunks)?;
+        let span = tracing::Span::current();
+        span.record("http.request.body.size", body.remaining);
+        body.timer = Some(SendTimer {
+            created: Instant::now(),
+            started: false,
+            span,
+        });
+        Ok(body)
+    }
+
+    pub(crate) fn untracked(chunks: &[Chunk]) -> io::Result<Self> {
         let remaining = chunks.iter().try_fold(0u64, |total, chunk| {
             total.checked_add(chunk.len()).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "request body length overflow")
             })
         })?;
-        let span = tracing::Span::current();
-        span.record("http.request.body.size", remaining);
         Ok(Self {
             chunks: chunks.iter().cloned().collect(),
             active: None,
             pending: None,
             reusable: Bytes::new(),
             remaining,
-            timer: Some(SendTimer {
-                created: Instant::now(),
-                started: false,
-                span,
-            }),
+            timer: None,
         })
     }
 
@@ -339,6 +345,20 @@ impl JsonBody {
                 .push(Chunk::Literal(Bytes::from(STANDARD.encode(chunk))));
         }
         self.raw(b"\"");
+    }
+
+    pub(crate) fn reasoning_details(&mut self, items: &[OpaqueSource]) {
+        if items.is_empty() {
+            return;
+        }
+        self.raw(br#","reasoning_details":["#);
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.raw(b",");
+            }
+            self.source(item);
+        }
+        self.raw(b"]");
     }
 
     pub(crate) fn source(&mut self, source: &OpaqueSource) {

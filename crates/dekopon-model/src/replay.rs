@@ -8,7 +8,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum Reasoning<'a> {
-    Admit(Option<&'a ModelKey>),
+    Send(&'a [OpaqueSource]),
     Mark,
 }
 
@@ -21,6 +21,7 @@ pub struct ReplayCall {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayReasoning {
+    pub prefix: Option<crate::openrouter::ReasoningPrefix>,
     pub model: ModelKey,
     pub value: OpaqueSource,
 }
@@ -200,10 +201,10 @@ impl ReplayMessage {
     pub(crate) fn chat(
         &self,
         body: &mut JsonBody,
-        model: Option<&ModelKey>,
+        reasoning: &[OpaqueSource],
         cache: Option<&crate::openai::CacheControl>,
     ) -> Result<(), serde_json::Error> {
-        self.encode_chat(body, Reasoning::Admit(model), cache)
+        self.encode_chat(body, Reasoning::Send(reasoning), cache)
     }
 
     pub(crate) fn transcript(&self, body: &mut JsonBody) -> Result<(), serde_json::Error> {
@@ -255,26 +256,21 @@ impl ReplayMessage {
                     }
                     body.raw(b"]");
                 }
-                let mut first = true;
-                for item in reasoning.iter().filter(|item| match reasoning_for {
-                    Reasoning::Admit(model) => model == Some(&item.model),
-                    Reasoning::Mark => true,
-                }) {
-                    if first {
-                        body.raw(b",\"reasoning_details\":[");
-                        first = false;
-                    } else {
-                        body.raw(b",");
-                    }
-                    match reasoning_for {
-                        Reasoning::Admit(_) => body.source(&item.value),
-                        Reasoning::Mark => {
+                match reasoning_for {
+                    Reasoning::Send(items) => body.reasoning_details(items),
+                    Reasoning::Mark => {
+                        for (index, item) in reasoning.iter().enumerate() {
+                            if index == 0 {
+                                body.raw(br#","reasoning_details":["#);
+                            } else {
+                                body.raw(b",");
+                            }
                             body.value(&format!("[opaque {} B]", item.value.len()))?;
                         }
+                        if !reasoning.is_empty() {
+                            body.raw(b"]");
+                        }
                     }
-                }
-                if !first {
-                    body.raw(b"]");
                 }
             }
         }
@@ -481,10 +477,12 @@ mod tests {
                 ],
                 reasoning: vec![
                     super::ReplayReasoning {
+                        prefix: None,
                         model: key.clone(),
                         value: reasoning,
                     },
                     super::ReplayReasoning {
+                        prefix: None,
                         model: key.clone(),
                         value: crate::body::OpaqueSource::owned(b"{\"x\":1}"),
                     },
@@ -548,7 +546,13 @@ mod tests {
         );
         for (sliced, owned) in sliced.into_iter().zip(owned) {
             let mut body = JsonBody::default();
-            owned.chat(&mut body, Some(&key), None).unwrap();
+            let items: Vec<_> = match &owned {
+                ReplayMessage::Assistant { reasoning, .. } => {
+                    reasoning.iter().map(|item| item.value.clone()).collect()
+                }
+                ReplayMessage::User(_) | ReplayMessage::Tool { .. } => Vec::new(),
+            };
+            owned.chat(&mut body, &items, None).unwrap();
             let encoded = crate::body::collect(&body.finish()).await.unwrap();
             serde_json::from_slice::<serde_json::Value>(&encoded).unwrap();
             assert_eq!(owned.encoded_len(), encoded.len());
@@ -656,6 +660,7 @@ mod tests {
             content: None,
             calls: Vec::new(),
             reasoning: vec![super::ReplayReasoning {
+                prefix: None,
                 model: key.clone(),
                 value: OpaqueSource::File {
                     file: Arc::new(file),
