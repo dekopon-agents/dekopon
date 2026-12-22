@@ -1491,7 +1491,7 @@ fn spool_turn(id: &str) -> CapturedTurn {
 }
 
 #[test]
-fn a_window_trims_only_the_preview_or_omits_the_whole_exchange() {
+fn replay_slices_the_preview_and_receipt_together_without_altering_the_journal() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());
     let mut turn = spool_turn("example");
@@ -1529,17 +1529,13 @@ fn a_window_trims_only_the_preview_or_omits_the_whole_exchange() {
     let (_, receipt) = full.split_once('\n').unwrap();
     assert!(receipt.contains("the whole output is in spool/example"));
     let trimmed = result(512);
-    let (preview, rest) = trimmed.split_once('\n').unwrap();
-    assert!(!preview.is_empty() && preview.len() < 1024);
-    assert_eq!(
-        rest,
-        format!(
-            "[trimmed in history: {} of 1024 bytes kept]\n{receipt}",
-            preview.len()
-        )
-    );
-    assert!(trimmed.len() + preview.len() <= 512);
-    assert!(replay(40).is_empty());
+    assert!(trimmed.starts_with('\\') && trimmed.contains(" tokens truncated…"));
+    assert!(trimmed.ends_with(receipt));
+    assert!(trimmed.len() <= 512);
+    assert!(!result(160).contains("the whole output is in spool/example"));
+    assert_eq!(result(4096), full);
+    assert!(result(40).len() <= 40);
+    assert!(replay(1).is_empty());
 }
 
 fn forget_at(journal: &Journal, stem: &str, index: usize) {

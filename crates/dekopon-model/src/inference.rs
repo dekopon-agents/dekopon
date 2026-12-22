@@ -125,6 +125,10 @@ struct Retry {
 
 const RETRY_BUDGET: Duration = Duration::from_secs(80);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
+const BEDROCK_SERVER_ERROR: &str = concat!(
+    "Upstream error from Amazon Bedrock: ",
+    "The server had an error while processing your request. Sorry about that!",
+);
 
 impl InferenceError {
     pub fn allows_failover(&self) -> bool {
@@ -169,6 +173,11 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         }
         InferenceError::Transport(TransportFailure::Http { context, .. })
             if matches!(context.status, Some(200..=299)) =>
+        {
+            context.retry_after
+        }
+        InferenceError::Provider(context)
+            if context.status == Some(200) && context.diagnostic == BEDROCK_SERVER_ERROR =>
         {
             context.retry_after
         }

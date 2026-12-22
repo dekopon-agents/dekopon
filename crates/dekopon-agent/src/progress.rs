@@ -198,6 +198,7 @@ impl FailureClass {
             }
             PromptError::Model(_)
             | PromptError::UnknownTool(_)
+            | PromptError::QuestionNotAllowed
             | PromptError::TooManyToolCalls { .. }
             | PromptError::EmptyToolCallId
             | PromptError::InvalidArguments { .. }

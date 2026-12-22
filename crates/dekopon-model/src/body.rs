@@ -7,6 +7,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
+    time::Instant,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -112,6 +113,13 @@ pub struct SliceBody {
     pending: Option<dekopon_sync::Offload<io::Result<ReadChunk>>>,
     reusable: Bytes,
     remaining: u64,
+    timer: Option<SendTimer>,
+}
+
+struct SendTimer {
+    created: Instant,
+    started: bool,
+    span: tracing::Span,
 }
 
 impl SliceBody {
@@ -121,13 +129,32 @@ impl SliceBody {
                 io::Error::new(io::ErrorKind::InvalidInput, "request body length overflow")
             })
         })?;
+        let span = tracing::Span::current();
+        span.record("http.request.body.size", remaining);
         Ok(Self {
             chunks: chunks.iter().cloned().collect(),
             active: None,
             pending: None,
             reusable: Bytes::new(),
             remaining,
+            timer: Some(SendTimer {
+                created: Instant::now(),
+                started: false,
+                span,
+            }),
         })
+    }
+
+    fn taken(&mut self, bytes: usize) {
+        self.remaining -= bytes as u64;
+        if self.remaining == 0
+            && let Some(timer) = self.timer.take()
+        {
+            timer.span.record(
+                "timing.body_sent_ms",
+                crate::http::millis(timer.created.elapsed()),
+            );
+        }
     }
 
     fn fail(&mut self, error: io::Error) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
@@ -147,6 +174,13 @@ impl Body for SliceBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
+        if let Some(timer) = this.timer.as_mut().filter(|timer| !timer.started) {
+            timer.started = true;
+            timer.span.record(
+                "timing.body_started_ms",
+                crate::http::millis(timer.created.elapsed()),
+            );
+        }
         loop {
             if let Some(pending) = &mut this.pending {
                 let result = ready!(Pin::new(pending).poll(cx));
@@ -159,7 +193,7 @@ impl Body for SliceBody {
                     }
                 };
                 let bytes = std::mem::take(&mut read.bytes);
-                this.remaining -= bytes.len() as u64;
+                this.taken(bytes.len());
                 this.reusable = bytes.clone();
                 if read.remaining > 0 {
                     this.active = Some(read);
@@ -175,7 +209,7 @@ impl Body for SliceBody {
             match this.chunks.pop_front() {
                 Some(Chunk::Literal(bytes) | Chunk::Opaque(OpaqueSource::Owned(bytes))) => {
                     if !bytes.is_empty() {
-                        this.remaining -= bytes.len() as u64;
+                        this.taken(bytes.len());
                         return Poll::Ready(Some(Ok(Frame::data(bytes))));
                     }
                 }

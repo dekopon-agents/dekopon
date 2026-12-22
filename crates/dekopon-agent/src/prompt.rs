@@ -40,7 +40,7 @@ mod notice;
 mod question;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
 pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
-pub use question::Question;
+pub use question::{Question, Questions};
 
 pub use crate::memory::{CapturedTurn, Item};
 pub use crate::{
@@ -65,7 +65,6 @@ pub const DECLINE_REPLY_TOOL_NAME: &str = "decline_chat_reply";
 
 const MAX_TOOL_CALLS_PER_TURN: usize = 10;
 
-const MAX_TEXTUAL_ASSET_BYTES: usize = dekopon_process::DEFAULT_MAX_OUTPUT_BYTES;
 const OPTIONAL_REPLY_INSTRUCTION: &str = "This message was not addressed to you. Default to silence. Only if you can \
 help with a specific, useful contribution, reply. For thanks, side talk, or when you cannot help, call \
 `decline_chat_reply` before doing any capability work. After capability work, report what happened \
@@ -82,6 +81,14 @@ const REQUIRED_REPLY_RESULT: &str = "This turn requires a reply. No tool calls f
 pub const INSPECT_AGENT_CONFIG_CAPABILITY: &str = "gateway-actions.inspect-agent-config";
 
 pub trait ScriptRuntime {
+    fn tool_output(&self) -> Arc<dekopon_core::tool_output::Strategy> {
+        Arc::default()
+    }
+
+    fn asset_cat_available(&self) -> bool {
+        false
+    }
+
     fn authorize_host_action(&self, _capability: &str, _input: Value) -> bool {
         false
     }
@@ -105,6 +112,7 @@ pub trait ScriptRuntime {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct FetchedAsset {
+    pub encoding: dekopon_broker_protocol::AssetEncoding,
     pub name: String,
     pub mime: String,
     pub data: dekopon_model::asset::BlobReference,
@@ -476,7 +484,7 @@ pub struct SessionInputs<'a> {
     steering: Option<&'a dyn SteerSource>,
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
-    question: Option<&'a mut Option<Question>>,
+    questions: Questions<'a>,
     decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
@@ -517,7 +525,7 @@ impl<'a> SessionInputs<'a> {
             steering: None,
             progress: None,
             reply_mode: ReplyMode::Required,
-            question: None,
+            questions: Questions::Unlisted,
             decline_offer: DeclineOffer::OptionalTurns,
             skills: &[],
             progress_notes: false,
@@ -706,8 +714,8 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub fn with_questions(mut self, slot: &'a mut Option<Question>) -> Self {
-        self.question = Some(slot);
+    pub fn with_questions(mut self, questions: Questions<'a>) -> Self {
+        self.questions = questions;
         self
     }
 
@@ -733,7 +741,7 @@ struct SessionExtensions<'a> {
     steering: Option<&'a dyn SteerSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
-    question: Option<&'a mut Option<Question>>,
+    questions: Questions<'a>,
     decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
@@ -771,7 +779,7 @@ where
         steering,
         progress,
         reply_mode,
-        question,
+        questions,
         decline_offer,
         skills,
         progress_notes,
@@ -849,6 +857,7 @@ where
         ),
         None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
     };
+    record.tool_output = runtime.tool_output();
     let result = run_session(
         model,
         runtime,
@@ -871,7 +880,7 @@ where
             steering,
             progress,
             reply_mode,
-            question,
+            questions,
             decline_offer,
             skills,
             progress_notes,
@@ -977,7 +986,7 @@ where
         steering: _,
         progress,
         reply_mode,
-        question,
+        questions,
         decline_offer,
         skills,
         progress_notes,
@@ -1000,7 +1009,7 @@ where
     if !skills.is_empty() {
         model_tools.push(skills::skill_tool());
     }
-    if question.is_some() {
+    if questions.listed() {
         model_tools.push(question::tool());
     }
     let decline_offered = reply_mode.offered(decline_offer);
@@ -1280,7 +1289,7 @@ where
             remaining: turn.tool_calls.len(),
             pending: Vec::new(),
         };
-        let asked = if question.is_some()
+        let asked = if questions.accepted()
             && turn.tool_calls.len() <= MAX_TOOL_CALLS_PER_TURN
             && turn
                 .tool_calls
@@ -1330,7 +1339,7 @@ where
                 Seal::Stopped => return Err(PromptError::Cancelled),
                 Seal::Sealed { .. } => {}
             }
-            let answer = if let (Some(asked), Some(slot)) = (asked, question) {
+            let answer = if let (Some(asked), Questions::Accepted(slot)) = (asked, questions) {
                 let text = asked.text();
                 *slot = Some(asked);
                 text
@@ -1513,13 +1522,15 @@ where
                 wake::wake_into(&mut messages, registrar, call, model_turns, |capability| {
                     !authorize_wakes || runtime.authorize_host_action(capability, json!({}))
                 })
+            } else if name == question::NAME && questions.listed() {
+                Err(PromptError::QuestionNotAllowed.into())
             } else if name == ASSET_TOOL_NAME
                 && let Some(source) = assets
             {
                 match fetch_asset_into(
                     &mut messages,
                     &media,
-                    source,
+                    AssetFetch { source, runtime },
                     call,
                     model_turns,
                     &mut asset_bytes,
@@ -1600,8 +1611,12 @@ where
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let text = if let Some(whole) = outcome.whole.take() {
-                    let kept = runtime.keep_output(&whole, arguments.participant.as_deref());
-                    let (preview, receipt) = whole.settle(kept, outcome.output);
+                    let kept = if whole.copy().is_some() {
+                        runtime.keep_output(&whole, arguments.participant.as_deref())
+                    } else {
+                        Kept::Nowhere
+                    };
+                    let (preview, receipt) = whole.settle(kept);
                     outcome.output = format!("{preview}\n{receipt}");
                     record.exchange_with_receipt(call, &preview, exit, Some(receipt));
                     format_script_outcome(&outcome)
@@ -2163,10 +2178,15 @@ enum AssetResult {
     Media { id: u64, message: ModelMessage },
 }
 
+struct AssetFetch<'a, R: ?Sized> {
+    source: &'a dyn AssetSource,
+    runtime: &'a R,
+}
+
 fn fetch_asset_into(
     messages: &mut Vec<ModelMessage>,
     pending_media: &[ModelMessage],
-    source: &dyn AssetSource,
+    AssetFetch { source, runtime }: AssetFetch<'_, impl ScriptRuntime + ?Sized>,
     call: &ModelToolCall,
     model_turn: u32,
     asset_bytes: &mut AssetBytes,
@@ -2195,7 +2215,12 @@ fn fetch_asset_into(
         }
     };
     let (text, truncated) = if is_textual(&asset.mime) {
-        match textual_asset(&asset.data) {
+        match textual_asset(
+            &asset,
+            id,
+            &runtime.tool_output(),
+            runtime.asset_cat_available(),
+        ) {
             Ok(Textual::Whole(text)) => (Some(text), false),
             Ok(Textual::Truncated(text)) => (Some(text), true),
             Err(error) => {
@@ -2429,23 +2454,20 @@ enum Textual {
 }
 
 fn textual_asset(
-    data: &dekopon_model::asset::BlobReference,
+    asset: &FetchedAsset,
+    id: u64,
+    strategy: &dekopon_core::tool_output::Strategy,
+    readable: bool,
 ) -> Result<Textual, dekopon_model::asset::BlobError> {
-    let total = data.len();
-    let prefix = data.read_prefix(MAX_TEXTUAL_ASSET_BYTES)?;
-    let lossy = String::from_utf8_lossy(&prefix);
-    if total <= MAX_TEXTUAL_ASSET_BYTES && lossy.len() <= MAX_TEXTUAL_ASSET_BYTES {
-        return Ok(Textual::Whole(lossy.into_owned()));
-    }
-    let mut end = lossy.len().min(MAX_TEXTUAL_ASSET_BYTES);
-    while !lossy.is_char_boundary(end) {
-        end -= 1;
-    }
-    let notice = format!("\n[truncated at {end} bytes of {}]", total.max(lossy.len()));
-    let mut text = String::with_capacity(end + notice.len());
-    text.push_str(&lossy[..end]);
-    text.push_str(&notice);
-    Ok(Textual::Truncated(text))
+    let blob = asset.data.pin()?;
+    let mut capture = dekopon_shell::limits::AssetText::new(strategy);
+    crate::attachment::copy_decoded(&blob, asset.encoding, &mut capture)?;
+    let (text, cut) = capture.finish(id, readable);
+    Ok(if cut {
+        Textual::Truncated(text)
+    } else {
+        Textual::Whole(text)
+    })
 }
 
 fn asset_argument(tool: &str, arguments: &str) -> Result<u64, PromptError> {
@@ -2580,6 +2602,8 @@ pub enum PromptError {
     Model(#[from] InferenceError),
     #[error("model requested unknown or unavailable tool {0:?}")]
     UnknownTool(String),
+    #[error("this turn cannot show buttons; ask in the text of your reply instead")]
+    QuestionNotAllowed,
     #[error("model returned {actual} tool calls in one turn; the maximum is {maximum}")]
     TooManyToolCalls { actual: usize, maximum: usize },
     #[error("model returned an empty tool-call ID")]
@@ -2649,6 +2673,7 @@ impl PromptError {
             Self::ZeroSteps => "zero-steps",
             Self::Model(error) => error.kind().as_str(),
             Self::UnknownTool(_) => "unknown-tool",
+            Self::QuestionNotAllowed => "question-not-allowed",
             Self::TooManyToolCalls { .. } => "too-many-tool-calls",
             Self::EmptyToolCallId => "empty-tool-call-id",
             Self::InvalidArguments { .. } => "invalid-json-arguments",
@@ -2719,9 +2744,9 @@ mod tests {
         AudioAsset, BAD_SCRIPT_ARGUMENTS_FEEDBACK, CancellationProbe, CapturedTurn,
         ConversationTurn, DECLINE_AFTER_WORK_RESULT, DECLINE_REPLY_TOOL_NAME, DEFAULT_MAX_BYTES,
         DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset, Handoff, History, HistoryLimits,
-        IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener, MAX_TEXTUAL_ASSET_BYTES,
-        MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError,
-        PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
+        IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener, MAX_TOOL_CALLS_PER_TURN,
+        ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError, PromptLimits, PromptOutcome,
+        Questions, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
         SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
         SessionInputs, Steer, SteerSource, Textual, agent_config_tool, asset_argument,
         format_script_outcome, reject_tool_call, run_prompt, run_prompt_session,
@@ -5682,6 +5707,7 @@ mod tests {
 
     fn text_asset(text: &str) -> FetchedAsset {
         FetchedAsset {
+            encoding: dekopon_broker_protocol::AssetEncoding::Identity,
             name: "attachment.txt".to_owned(),
             mime: "text/plain".to_owned(),
             data: dekopon_model::asset::DiskBlob::from_bytes(text.as_bytes())
@@ -5708,6 +5734,7 @@ mod tests {
     #[test]
     fn recorded_media_fetches_name_the_refetch_while_live_messages_keep_the_media() {
         let file = |name: &str, mime: &str| FetchedAsset {
+            encoding: dekopon_broker_protocol::AssetEncoding::Identity,
             name: name.into(),
             mime: mime.into(),
             data: dekopon_model::asset::DiskBlob::from_bytes(b"media")
@@ -5846,6 +5873,7 @@ mod tests {
     #[test]
     fn media_fetched_by_parallel_calls_follows_every_tool_result() {
         let image = || FetchedAsset {
+            encoding: dekopon_broker_protocol::AssetEncoding::Identity,
             name: "image.png".into(),
             mime: "image/png".into(),
             data: dekopon_model::asset::DiskBlob::from_bytes(b"media")
@@ -6032,6 +6060,7 @@ mod tests {
             source: FixedAssets(vec![
                 text_asset("text attachment"),
                 FetchedAsset {
+                    encoding: dekopon_broker_protocol::AssetEncoding::Identity,
                     name: "photo.png".into(),
                     mime: "image/png".into(),
                     data: dekopon_model::asset::DiskBlob::from_bytes(b"aaa")
@@ -6073,6 +6102,7 @@ mod tests {
                     ("png", "image/png")
                 };
                 FetchedAsset {
+                    encoding: dekopon_broker_protocol::AssetEncoding::Identity,
                     name: format!("photo-{id}.{extension}"),
                     mime: mime.into(),
                     data: dekopon_model::asset::DiskBlob::from_bytes(&[id; 32])
@@ -6140,6 +6170,7 @@ mod tests {
             .set_default();
         let photos = (1..=9)
             .map(|id| FetchedAsset {
+                encoding: dekopon_broker_protocol::AssetEncoding::Identity,
                 name: format!("photo-{id}.png"),
                 mime: "image/png".into(),
                 data: dekopon_model::asset::DiskBlob::from_bytes(&vec![
@@ -6241,7 +6272,7 @@ mod tests {
 
     #[test]
     fn an_oversized_textual_asset_is_clamped_rather_than_ending_the_session() {
-        let text = "☃".repeat(MAX_TEXTUAL_ASSET_BYTES);
+        let text = "☃".repeat(50_000);
         let model = ScriptedModel::new([asset_call(1), answer("The file was too large to read.")]);
         let runtime = RecordingRuntime::new(0);
         let assets = FixedAssets(vec![text_asset(&text)]);
@@ -6258,55 +6289,40 @@ mod tests {
         assert_eq!(outcome.answer, "The file was too large to read.");
         let messages = model.tool_messages();
         assert_eq!(messages.len(), 1);
-        let retained = MAX_TEXTUAL_ASSET_BYTES - MAX_TEXTUAL_ASSET_BYTES % 3;
-        let trailer = format!("\n[truncated at {retained} bytes of {}]", text.len());
-        assert!(messages[0].ends_with(&trailer), "no truncation trailer");
-        assert_eq!(messages[0].len(), retained + trailer.len());
-        assert!(messages[0].starts_with('☃'));
+        assert!(messages[0].starts_with("Warning: truncated output (original token count: 37500)"));
+        assert!(messages[0].ends_with("[incomplete: 150000 bytes, 1 lines; the whole output is in chat-asset:1; asset cat is unavailable]"));
+        assert_eq!(messages[0].matches('☃').count(), 2 * (20_000 / 3));
     }
 
     #[test]
-    fn repeated_fetches_of_a_large_text_attachment_retain_only_the_textual_ceiling() {
-        struct PrefixOnly(Mutex<Vec<usize>>);
-        impl dekopon_model::asset::BlobSource for PrefixOnly {
-            fn pin(
-                &self,
-            ) -> Result<dekopon_model::asset::DiskBlob, dekopon_model::asset::BlobError>
-            {
-                panic!("a textual fetch pinned the whole document")
-            }
-            fn read(&self) -> Result<Vec<u8>, dekopon_model::asset::BlobError> {
-                panic!("a textual fetch read the whole document")
-            }
-            fn read_prefix(
-                &self,
-                limit: usize,
-            ) -> Result<Vec<u8>, dekopon_model::asset::BlobError> {
-                self.0.lock().push(limit);
-                Ok(vec![0xff; limit])
-            }
+    fn a_base64_text_asset_counts_and_shows_decoded_bytes() {
+        use dekopon_core::base64::{Engine as _, STANDARD};
+        let mut document = text_asset(&STANDARD.encode("line\n".repeat(10000)));
+        document.encoding = dekopon_broker_protocol::AssetEncoding::Base64;
+        let Textual::Truncated(text) =
+            textual_asset(&document, 2, &Default::default(), true).unwrap()
+        else {
+            panic!("uncut")
+        };
+        assert!(text.contains("Total output lines: 10000\nline\n"));
+        assert!(text.contains("[incomplete: 50000 bytes, 10000 lines;"));
+    }
+
+    #[test]
+    fn repeated_text_fetches_keep_only_the_route_window_and_name_the_available_reader() {
+        let document = text_asset(&"z".repeat(1_000_000));
+        let strategies = dekopon_core::tool_output::builtins();
+        for (name, expected) in [("pi", 51_200), ("claude", 2_000), ("codex", 40_000)] {
+            let Textual::Truncated(text) =
+                textual_asset(&document, 3, &strategies[name], true).unwrap()
+            else {
+                panic!("uncut")
+            };
+            assert_eq!(text.matches('z').count(), expected);
+            assert!(text.contains("asset cat chat-asset:3 | head"));
+            assert!(!text.contains("spool/"));
+            assert!(text.len() < expected + 400);
         }
-        let source = Arc::new(PrefixOnly(Mutex::new(Vec::new())));
-        let document = dekopon_model::asset::BlobReference::new(
-            Arc::clone(&source) as Arc<dyn dekopon_model::asset::BlobSource>,
-            dekopon_model::asset::MAX_ATTACHMENT_BYTES,
-            1,
-        );
-        let retained: Vec<_> = (0..7)
-            .map(|_| match textual_asset(&document).unwrap() {
-                Textual::Truncated(text) => text,
-                Textual::Whole(_) => panic!("a 100 MiB document was not truncated"),
-            })
-            .collect();
-        for text in &retained {
-            assert!(text.len() <= text.capacity());
-            assert!(
-                text.capacity() <= MAX_TEXTUAL_ASSET_BYTES + 64,
-                "{}",
-                text.capacity()
-            );
-        }
-        assert_eq!(*source.0.lock(), [MAX_TEXTUAL_ASSET_BYTES; 7]);
     }
 
     #[test]
@@ -7315,7 +7331,8 @@ mod tests {
 
         let interactive = ScriptedModel::new([ask()]);
         let mut question = None;
-        let inputs = SessionInputs::new("export", limits(1, 0)).with_questions(&mut question);
+        let inputs = SessionInputs::new("export", limits(1, 0))
+            .with_questions(Questions::Accepted(&mut question));
         let (outcome, _) = run_prompt_session(&interactive, &runtime, inputs, &[]);
         assert!(
             interactive.observed_tools.lock()[0]
@@ -7327,6 +7344,41 @@ mod tests {
             "Which output?\nText / JSON / CSV / XML"
         );
         assert_eq!(question.unwrap().choices, ["Text", "JSON", "CSV", "XML"]);
+    }
+
+    #[test]
+    fn a_turn_that_refuses_questions_lists_the_same_tools_and_still_replies() {
+        let ask = || {
+            tool_call(
+                "ask",
+                "ask_question",
+                json!({"question":"Which output?", "choices":["Text","JSON"]}),
+            )
+        };
+        let runtime = RecordingRuntime::new(0);
+        let accepting = ScriptedModel::new([ask()]);
+        let mut question = None;
+        let inputs = SessionInputs::new("export", limits(2, 0))
+            .with_questions(Questions::Accepted(&mut question));
+        run_prompt_session(&accepting, &runtime, inputs, &[])
+            .0
+            .unwrap();
+        assert!(question.is_some());
+
+        let refusing = ScriptedModel::new([ask(), answer("Text or JSON?")]);
+        let inputs = SessionInputs::new("export", limits(2, 0)).with_questions(Questions::Refused);
+        let outcome = run_prompt_session(&refusing, &runtime, inputs, &[])
+            .0
+            .unwrap();
+        assert_eq!(outcome.answer, "Text or JSON?");
+        assert_eq!(
+            refusing.tool_messages(),
+            [PromptError::QuestionNotAllowed.to_string()]
+        );
+        assert_eq!(
+            refusing.observed_tools.lock()[0],
+            accepting.observed_tools.lock()[0]
+        );
     }
 
     #[test]
@@ -7345,7 +7397,8 @@ mod tests {
         let runtime = RecordingRuntime::new(0);
         let model = ScriptedModel::new([mixed, answer("done")]);
         let mut question = None;
-        let inputs = SessionInputs::new("ask", limits(2, 1)).with_questions(&mut question);
+        let inputs = SessionInputs::new("ask", limits(2, 1))
+            .with_questions(Questions::Accepted(&mut question));
         let (outcome, _) = run_prompt_session(&model, &runtime, inputs, &[]);
         assert_eq!(outcome.unwrap().answer, "done");
         assert!(runtime.scripts.lock().is_empty());
@@ -7372,7 +7425,8 @@ mod tests {
                 answer("done"),
             ]);
             let mut question = None;
-            let inputs = SessionInputs::new("export", limits(3, 0)).with_questions(&mut question);
+            let inputs = SessionInputs::new("export", limits(3, 0))
+                .with_questions(Questions::Accepted(&mut question));
             let (outcome, _) = run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[]);
             assert_eq!(outcome.unwrap().answer, "done");
             assert!(question.is_none());

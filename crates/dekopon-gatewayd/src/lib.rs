@@ -1251,6 +1251,7 @@ fn spawn_tick(
             },
             runner.shell_threads.clone(),
         )
+        .with_tool_output(Arc::clone(&route.tool_output))
     });
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
