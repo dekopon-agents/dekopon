@@ -1875,11 +1875,12 @@ impl BufferedHttpClient {
             {
                 vec![pin.address]
             } else {
-                timeout(remaining, self.resolve(&host, port))
-                    .await
-                    .map_err(|_| {
-                        http_error(ErrorCode::Timeout, "destination resolution timed out")
-                    })??
+                timeout(
+                    remaining,
+                    dekopon_sync::wait("http.dns", self.resolve(&host, port)),
+                )
+                .await
+                .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??
             };
             self.resolved.insert(authority.clone(), answer.clone());
             answer

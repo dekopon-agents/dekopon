@@ -1505,9 +1505,11 @@ impl BrokerWasmProvider {
             && let Some(hold) = hold
             && data.storage.holds_commits()
         {
-            match hold
-                .wait(usage, clock.remaining(operation_timeout, started))
-                .await
+            match dekopon_sync::wait(
+                "broker.held_commit",
+                hold.wait(usage, clock.remaining(operation_timeout, started)),
+            )
+            .await
             {
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {

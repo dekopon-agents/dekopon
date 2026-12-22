@@ -36,7 +36,7 @@ impl SendGate {
                 SendDecision::Pending(pending) => pending,
             };
             drop(permit);
-            let _decision = pending.changed().await;
+            let _decision = dekopon_sync::wait("room.send_pending", pending.changed()).await;
         }
     }
 }
