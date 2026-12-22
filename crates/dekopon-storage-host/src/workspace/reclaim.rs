@@ -102,29 +102,32 @@ impl Workspace {
             tracing::info!(event = "storage_fs_reclaim_busy", "storage.fs.reclaim.busy");
             return reserve();
         };
-        let Err(refusal) = reserve() else {
-            return Ok(());
-        };
-        if refusal.limit != QuotaLimit::TotalBytes || refusal.requested > refusal.cap {
-            return Err(refusal);
-        }
-        let (_, mut idle) = self.candidates(Reason::Budget);
-        idle.sort_unstable_by(|a, b| {
-            a.used
-                .cmp(&b.used)
-                .then_with(|| a.pool.dir.cmp(&b.pool.dir))
-        });
-        for victim in self.reclaim_prefix(&idle, refusal, allocation)? {
-            match self.retire(victim, Reason::Budget) {
-                Ok(Retirement::Removed) => {}
-                Ok(Retirement::InUse) => break,
-                Err(error) => {
-                    crate::trace_io_failure(&error);
-                    break;
-                }
+        let started = std::time::Instant::now();
+        loop {
+            let Err(refusal) = reserve() else {
+                return Ok(());
+            };
+            if refusal.limit != QuotaLimit::TotalBytes || refusal.requested > refusal.cap {
+                return Err(refusal);
             }
+            let (_, mut idle) = self.candidates(Reason::Budget);
+            idle.sort_unstable_by(|a, b| {
+                a.used
+                    .cmp(&b.used)
+                    .then_with(|| a.pool.dir.cmp(&b.pool.dir))
+            });
+            let prefix = self.reclaim_prefix(&idle, refusal, allocation)?;
+            #[cfg(test)]
+            if let Some(open) = tests::BEFORE_RETIRE.take() {
+                open();
+            }
+            match self.retire(prefix, Reason::Budget) {
+                Ok(Retirement::InUse) if started.elapsed() < self.shared.lock_timeout => continue,
+                Ok(Retirement::InUse | Retirement::Removed) => {}
+                Err(error) => crate::trace_io_failure(&error),
+            }
+            return reserve();
         }
-        reserve()
     }
 
     fn reclaim_prefix<'a>(
@@ -165,7 +168,7 @@ impl Workspace {
             ..WorkspaceSweep::default()
         };
         for candidate in idle {
-            match self.retire(&candidate, reason) {
+            match self.retire(std::slice::from_ref(&candidate), reason) {
                 Ok(Retirement::Removed) => summary.deleted += 1,
                 Ok(Retirement::InUse) => {}
                 Err(error) => {
@@ -177,32 +180,47 @@ impl Workspace {
         summary
     }
 
-    fn retire(&self, candidate: &Candidate, reason: Reason<'_>) -> io::Result<Retirement> {
-        let pool = &candidate.pool;
-        let path = {
+    fn retire(&self, candidates: &[Candidate], reason: Reason<'_>) -> io::Result<Retirement> {
+        let mut moved = Vec::with_capacity(candidates.len());
+        let mut result = {
             let mut pools = self.pools.lock();
-            // Only the map and this snapshot may hold the pool, and a completed call may have touched it.
-            if Arc::strong_count(pool) != 2 || pool.last_used() != Some(candidate.used) {
+            // Only the map and this snapshot may hold each pool, and a completed call may have touched it.
+            if candidates.iter().any(|candidate| {
+                Arc::strong_count(&candidate.pool) != 2
+                    || candidate.pool.last_used() != Some(candidate.used)
+                    || candidate.pool.ledger.used() != candidate.bytes
+            }) {
                 return Ok(Retirement::InUse);
             }
-            let path = self.move_aside(pool)?;
-            pools.remove(&pool.identity);
-            path
+            candidates.iter().try_for_each(|candidate| {
+                let path = self.move_aside(&candidate.pool)?;
+                pools.remove(&candidate.pool.identity);
+                moved.push((path, candidate.bytes));
+                Ok(())
+            })
         };
-        #[cfg(test)]
-        if let Some(interrupt) = tests::RETIRED.take() {
-            interrupt(&path);
+        for (path, bytes) in moved {
+            #[cfg(test)]
+            if let Some(interrupt) = tests::RETIRED.take() {
+                interrupt(&path);
+            }
+            if let Err(error) = cleanup(
+                &path,
+                &self.records,
+                Cleanup::Retired {
+                    ledger: &self.shared.ledger,
+                    bytes,
+                    reason,
+                },
+            ) {
+                if result.is_err() {
+                    crate::trace_io_failure(&error);
+                } else {
+                    result = Err(error);
+                }
+            }
         }
-        cleanup(
-            &path,
-            &self.records,
-            Cleanup::Retired {
-                ledger: &self.shared.ledger,
-                bytes: pool.ledger.used(),
-                reason,
-            },
-        )?;
-        Ok(Retirement::Removed)
+        result.map(|()| Retirement::Removed)
     }
 
     fn move_aside(&self, pool: &PoolState) -> io::Result<PathBuf> {
@@ -373,13 +391,13 @@ mod races {
         let candidate = workspace.candidates(Reason::Budget).1.pop().unwrap();
         let opened = channel_pool(&workspace, "old");
         assert!(matches!(
-            workspace.retire(&candidate, Reason::Budget),
+            workspace.retire(std::slice::from_ref(&candidate), Reason::Budget),
             Ok(Retirement::InUse)
         ));
         opened.touch();
         drop(opened);
         assert!(matches!(
-            workspace.retire(&candidate, Reason::Budget),
+            workspace.retire(std::slice::from_ref(&candidate), Reason::Budget),
             Ok(Retirement::InUse)
         ));
         assert_eq!(workspace.used_bytes(), 4);

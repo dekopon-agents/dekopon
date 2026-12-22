@@ -152,6 +152,19 @@ impl Location {
             .map_err(host_failure(path))
     }
 
+    fn write_new(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut file = self.at(
+            &self.name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        file.write_all(bytes).inspect_err(|_| {
+            if let Err(error) = self.unlink(EntryKind::File) {
+                crate::trace_io_failure(&error);
+            }
+        })
+    }
+
     pub(super) fn mkdir(&self) -> io::Result<()> {
         Ok(mkdirat(self.fd(), &self.name, Mode::RWXU)?)
     }
@@ -263,24 +276,14 @@ pub(super) struct Pending {
 struct Reservation {
     pool: Arc<Pool>,
     charge: Option<Charge>,
-    _hold: DiskHold,
 }
 
 impl Reservation {
     fn new(pool: &Arc<Pool>, path: &WsPath, charge: Charge) -> Result<Self, WorkspaceError> {
-        let bytes = charge.counts().bytes;
         BrokerLedger::reserve_entry(&pool.ledger).map_err(|err| pool.refuse(path, err))?;
-        if let Err(error) = pool.reserve_growth(path, 0, 0..bytes) {
-            BrokerLedger::release_entry(&pool.ledger);
-            return Err(error);
-        }
-        let hold = pool
-            .hold_write(path, 0, bytes)
-            .inspect_err(|_| charge.counts().release(pool))?;
         Ok(Self {
             pool: Arc::clone(pool),
             charge: Some(charge),
-            _hold: hold,
         })
     }
 }
@@ -373,12 +376,8 @@ impl Pending {
                 )?);
                 Action::Directory
             }
-            Op::Write { bytes, expect, .. } if inside => {
-                reservation = Some(Reservation::new(
-                    pool,
-                    &path,
-                    Charge::File(bytes.len() as u64),
-                )?);
+            Op::Write { expect, .. } => {
+                reservation = Some(Reservation::new(pool, &path, Charge::File(0))?);
                 Action::Write(Condition::hold(*expect, &path)?, None)
             }
             Op::CreateDirectory(_) => {
@@ -401,11 +400,6 @@ impl Pending {
                     charge: Some(Charge::Tree(Arc::new(Mutex::new(Counts::one(0))))),
                 });
                 Action::Directory
-            }
-            Op::Write { bytes, expect, .. } => {
-                let mut file = pool.stage_file(path, op.path().len(), None)?;
-                file.write_at(0, bytes)?;
-                return Self::write(&mut file.staging, *expect);
             }
             Op::Remove { unchanged, .. } => Action::Remove(Condition::hold(
                 unchanged.map_or(Expect::Any, Expect::Unchanged),
@@ -606,7 +600,32 @@ impl WorkspaceSession {
                         },
                     );
                 }
-                visible.push(item);
+                visible.push((item, op));
+            }
+        }
+        let _hold = reserve_writes(
+            &self.pool,
+            visible
+                .iter_mut()
+                .map(|(item, op)| (item, *op))
+                .chain(private.iter_mut().zip(inputs.iter().copied())),
+        )?;
+        for (item, input) in &mut visible {
+            if let Op::Write { bytes, .. } = input {
+                let mut reservation = item
+                    .reservation
+                    .take()
+                    .ok_or_else(|| WorkspaceError::new(&item.path, Failure::Io))?;
+                let target = Location {
+                    base: None,
+                    name: self.pool.stage_name(),
+                };
+                target.write_new(bytes).map_err(host_failure(&item.path))?;
+                item.staged = Some(Temporary {
+                    pool: Arc::clone(&self.pool),
+                    name: target.name,
+                    charge: reservation.charge.take(),
+                });
             }
         }
         apply_inputs(&self.pool, &roots, &mut private, None, &inputs, changes)?;
@@ -615,9 +634,46 @@ impl WorkspaceSession {
         }
         self.write_bytes += bytes;
         state.roots = roots;
-        self.pending.extend(visible);
+        self.pending
+            .extend(visible.into_iter().map(|(item, _)| item));
         Ok(())
     }
+}
+
+fn reserve_writes<'a>(
+    pool: &Pool,
+    items: impl Iterator<Item = (&'a mut Pending, &'a Op<'a>)>,
+) -> Result<Option<DiskHold>, WorkspaceError> {
+    let mut writes = Vec::new();
+    let mut first = None;
+    let mut total = 0_u64;
+    let mut disk = 0_u64;
+    for (item, input) in items {
+        if let Op::Write { bytes, .. } = input {
+            let len = BrokerLedger::file_growth(&pool.ledger, 0..bytes.len() as u64)
+                .map_err(|err| pool.refuse(&item.path, err))?;
+            let reservation = item
+                .reservation
+                .as_mut()
+                .ok_or_else(|| WorkspaceError::new(&item.path, Failure::Io))?;
+            total += len;
+            disk = disk.saturating_add(allocation(len));
+            first.get_or_insert(&item.path);
+            writes.push((reservation, len));
+        }
+    }
+    let Some(path) = first else {
+        return Ok(None);
+    };
+    pool.workspace
+        .admit(disk, || {
+            pool.shared.ledger.reserve_bytes(&pool.ledger, total)
+        })
+        .map_err(|err| pool.refuse(path, err))?;
+    for (reservation, len) in writes {
+        reservation.charge = Some(Charge::File(len));
+    }
+    pool.hold_write(path, 0, disk).map(Some)
 }
 
 struct Change {
@@ -842,20 +898,7 @@ impl Step {
             let target = temporary.as_ref().unwrap_or(&change.location);
             let kind = match inputs.get(change.op) {
                 Some(Op::Write { bytes, .. }) => {
-                    let mut file = target
-                        .at(
-                            &target.name,
-                            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-                            Mode::RUSR | Mode::WUSR,
-                        )
-                        .map_err(host_failure(&op.path))?;
-                    file.write_all(bytes)
-                        .inspect_err(|_| {
-                            if let Err(error) = target.unlink(EntryKind::File) {
-                                crate::trace_io_failure(&error);
-                            }
-                        })
-                        .map_err(host_failure(&op.path))?;
+                    target.write_new(bytes).map_err(host_failure(&op.path))?;
                     EntryKind::File
                 }
                 Some(Op::CreateDirectory(_)) => {

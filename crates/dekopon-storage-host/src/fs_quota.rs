@@ -284,6 +284,14 @@ impl BrokerLedger {
         pool: &PoolLedger,
         growth: std::ops::Range<u64>,
     ) -> Result<(), QuotaRefusal> {
+        let bytes = Self::file_growth(pool, growth)?;
+        self.reserve_bytes(pool, bytes)
+    }
+
+    pub(crate) fn file_growth(
+        pool: &PoolLedger,
+        growth: std::ops::Range<u64>,
+    ) -> Result<u64, QuotaRefusal> {
         let bytes = growth.end.saturating_sub(growth.start);
         if growth.end > pool.limits.max_file_bytes {
             return Err(QuotaRefusal {
@@ -293,6 +301,10 @@ impl BrokerLedger {
                 requested: bytes,
             });
         }
+        Ok(bytes)
+    }
+
+    pub(crate) fn reserve_bytes(&self, pool: &PoolLedger, bytes: u64) -> Result<(), QuotaRefusal> {
         if bytes == 0 {
             return Ok(());
         }

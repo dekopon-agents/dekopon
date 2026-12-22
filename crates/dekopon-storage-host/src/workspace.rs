@@ -418,6 +418,13 @@ impl Workspace {
             return Err(WorkspaceError::at(&raw, Failure::InvalidPath));
         }
         let path = WsPath::parse(&raw).map_err(|failure| WorkspaceError::at(&raw, failure))?;
+        let meta = source.metadata().map_err(host_failure(&path))?;
+        if !meta.is_file() || meta.len() < len {
+            return Err(WorkspaceError::io(
+                &path,
+                &io::ErrorKind::UnexpectedEof.into(),
+            ));
+        }
         if !self.pools.lock().contains_key(identity) {
             if let Some(root) = self.pools_root.parent() {
                 private_dir(root).map_err(host_failure(&path))?;
@@ -1962,6 +1969,7 @@ mod tests {
     type RemoveRetired = Box<dyn FnOnce(&Path) -> io::Result<()>>;
 
     thread_local! {
+        pub(super) static BEFORE_RETIRE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static RETIRED: std::cell::RefCell<Option<fn(&Path)>> = const { std::cell::RefCell::new(None) };
         pub(super) static REMOVE_RETIRED: std::cell::RefCell<Option<RemoveRetired>> = const { std::cell::RefCell::new(None) };
         pub(super) static LIST_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -2625,6 +2633,184 @@ mod tests {
             },
             ..StorageLimits::default()
         }
+    }
+
+    #[test]
+    fn an_impossible_queue_leaves_idle_files_and_records_untouched() {
+        for (first, second, directory) in [
+            ("a", "b", None),
+            ("d/a", "d/b", Some("d")),
+            ("a", "d/b", Some("d")),
+        ] {
+            for (limit, last) in [
+                (QuotaLimit::TotalBytes, &b"34"[..]),
+                (QuotaLimit::FreeDisk, b"3"),
+                (QuotaLimit::PoolFiles, b"3"),
+                (QuotaLimit::PoolBytes, b"34"),
+                (QuotaLimit::FileBytes, b"3456"),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let mut limits = reclaim_limits();
+                limits.fs.reclaim_budget_bytes = Some(3);
+                match limit {
+                    QuotaLimit::PoolFiles => {
+                        limits.fs.per_pool.max_files = 1 + u64::from(directory.is_some())
+                    }
+                    QuotaLimit::PoolBytes => {
+                        limits.fs.per_pool.max_bytes = 3;
+                        limits.fs.per_pool.max_file_bytes = 3;
+                    }
+                    QuotaLimit::FileBytes => limits.fs.per_pool.max_file_bytes = 3,
+                    QuotaLimit::FreeDisk => limits.fs.min_free_disk_bytes = FLOOR,
+                    QuotaLimit::TotalBytes => {}
+                }
+                let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+                workspace
+                    .shared
+                    .ledger
+                    .fake_free
+                    .store(FLOOR + BLOCK, Ordering::Release);
+                let victim = channel_pool(&workspace, "old");
+                victim.touch();
+                put(&victim, "f", b"old");
+                let path = host(&victim, "f");
+                drop(victim);
+                let mut call = WorkspaceSession::begin(
+                    pool(&workspace),
+                    "queue".parse().unwrap(),
+                    StorageAccess::ReadWrite,
+                    String::new(),
+                    limits,
+                );
+                let mut ops = Vec::new();
+                if let Some(dir) = directory {
+                    ops.push(Op::CreateDirectory(dir));
+                }
+                for (path, bytes) in [(first, &b"12"[..]), (second, last)] {
+                    ops.push(Op::Write {
+                        path,
+                        bytes,
+                        expect: Expect::Any,
+                    });
+                }
+                for _ in 0..2 {
+                    let Err(QueueError::Entry(error)) = call.queue(&ops) else {
+                        panic!("expected {limit:?} for {ops:?}");
+                    };
+                    assert_eq!(refused(error).limit, limit);
+                    assert!(!workspace.records.exists(), "{limit:?} for {ops:?}");
+                    assert_eq!(fs::read(&path).unwrap(), b"old");
+                    assert_eq!(workspace.used_bytes(), 3);
+                    assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_spool_source_cannot_retire_idle_workspaces() {
+        for existing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut limits = reclaim_limits();
+            limits.fs.reclaim_budget_bytes = Some(3);
+            let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+            let victim = channel_pool(&workspace, "old");
+            victim.touch();
+            put(&victim, "f", b"old");
+            let path = host(&victim, "f");
+            drop(victim);
+            let identity = channel_identity("dest");
+            if existing {
+                drop(workspace.pool(&identity).unwrap());
+            }
+            let source = tempfile::tempfile().unwrap();
+            source.set_len(1).unwrap();
+            let error = workspace
+                .spool(&identity, "result", &source, 2)
+                .unwrap_err();
+            assert_eq!(error.failure, Failure::Io);
+            assert!(!workspace.records.exists());
+            assert_eq!(workspace.pools.lock().contains_key(&identity), existing);
+            assert_eq!(fs::read(path).unwrap(), b"old");
+            assert_eq!(workspace.used_bytes(), 3);
+            workspace.spool(&identity, "result", &source, 1).unwrap();
+            assert_eq!(workspace.used_bytes(), 1);
+        }
+    }
+
+    fn fill_budget(workspace: &Arc<Workspace>) {
+        for (index, name) in ["first", "second", "third"].into_iter().enumerate() {
+            let victim = channel_pool(workspace, name);
+            put(&victim, "f", &b"abc"[..=index]);
+            File::create(victim.dir.join("last-used"))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(index as u64))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stale_prefix_is_replanned_before_any_workspace_moves() {
+        for size in [3, 5] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = Workspace::boot(root.path(), &reclaim_limits(), writer_lock()).unwrap();
+            fill_budget(&workspace);
+            let during = Arc::clone(&workspace);
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            BEFORE_RETIRE.set(Some(Box::new(move || {
+                send.send(channel_pool(&during, "second")).unwrap();
+            })));
+            let mut file = pool(&workspace).stage("new", StageFrom::Empty).unwrap();
+            let result = file.write_at(0, &b"12345"[..size]);
+            let opened = receive.try_recv().unwrap();
+            assert_eq!(opened.open("f").unwrap().read_at(0, 3).unwrap(), b"ab");
+            if size == 3 {
+                result.unwrap();
+                assert_eq!(workspace.used_bytes(), 5);
+                assert_eq!(fs::read_dir(&workspace.records).unwrap().count(), 2);
+            } else {
+                assert_eq!(refused(result.unwrap_err()).limit, QuotaLimit::TotalBytes);
+                assert_eq!(workspace.used_bytes(), 6);
+                assert!(!workspace.records.exists());
+            }
+            for name in ["first", "third"] {
+                assert_eq!(
+                    channel_pool(&workspace, name).stat("f").unwrap().is_some(),
+                    size == 5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_whole_prefix_moves_before_cleanup_can_reopen_a_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::boot(root.path(), &reclaim_limits(), writer_lock()).unwrap();
+        fill_budget(&workspace);
+        let during = Arc::clone(&workspace);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        REMOVE_RETIRED.set(Some(Box::new(move |path| {
+            let opened = channel_pool(&during, "second");
+            send.send(opened).unwrap();
+            fs::remove_dir_all(path)
+        })));
+        put(&pool(&workspace), "new", b"123");
+        let reopened = receive.try_recv().unwrap();
+        assert!(reopened.stat("f").unwrap().is_none());
+        assert!(
+            channel_pool(&workspace, "first")
+                .stat("f")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            channel_pool(&workspace, "third")
+                .stat("f")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(workspace.used_bytes(), 6);
+        assert_eq!(fs::read_dir(&workspace.records).unwrap().count(), 2);
     }
 
     #[test]
