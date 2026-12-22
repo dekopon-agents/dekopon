@@ -97,7 +97,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let address = listener.local_addr().unwrap();
     let authority = format!("settings.test:{}", address.port());
     let origin = format!("https://{authority}");
-    let (signer, verifier) = signing_fixture(directory.path(), &origin);
+    let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
     let last_status = Arc::new(AtomicU16::new(0));

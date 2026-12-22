@@ -300,7 +300,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         received_at: tokio::time::Instant::now(),
         native_group: None,
         constituents: Vec::new(),
-        folded: Vec::new(),
+        earlier: Vec::new(),
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {
@@ -1199,11 +1199,6 @@ pub(crate) mod tests {
         assert_eq!(entry.repository.full_name.as_str(), "owner/repo");
         assert_eq!(entry.thread().to_string(), "7");
         assert!(eligible(&entry));
-        assert!(
-            GithubBatch::new(entry)
-                .note()
-                .starts_with("[gateway: unverified")
-        );
         let mut ignored = pr();
         ignored["action"] = json!("edited");
         assert!(!eligible(

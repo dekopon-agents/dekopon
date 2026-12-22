@@ -1398,7 +1398,9 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let certified =
             rcgen::generate_simple_self_signed(vec!["api.fixture.test".to_owned()]).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],
@@ -1884,7 +1886,9 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let hostname = "productionresultssa1.blob.core.windows.net";
         let certified = rcgen::generate_simple_self_signed(vec![hostname.to_owned()]).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],

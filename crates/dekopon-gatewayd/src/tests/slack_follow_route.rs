@@ -82,10 +82,8 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
             .try_into()
             .unwrap();
         assert_eq!(batch.subject, second.subject);
-        assert_eq!(
-            batch.text,
-            "[follow speaker 1]\nfirst text\n\n[follow speaker 2]\nsecond text"
-        );
+        assert_eq!(batch.earlier, ["[message from u9xyz]\nfirst text"]);
+        assert_eq!(batch.text, "second text");
         let driver = Arc::new(RecordingDriver::default());
         let route = fixture.routes.route(&batch).unwrap().clone();
         run_session(
@@ -97,6 +95,11 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         .await;
         assert!(driver.replies().is_empty());
         assert_eq!(models.requests(), 1);
+        let prompt = models.prompt(0);
+        let users: Vec<_> = prompt.iter().filter(|(role, _)| role == "user").collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].1, "[message from u9xyz]\nfirst text");
+        assert!(users[1].1.contains("second text"));
         let request = observed.recv().await.unwrap();
         assert!(
             matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == second.subject)

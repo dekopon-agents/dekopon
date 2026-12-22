@@ -983,6 +983,26 @@ fn follows_and_thread_ownership_survive_a_restart() {
     ));
 }
 
+#[test]
+fn store_errors_preserve_extended_sqlite_codes() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE items (id INTEGER UNIQUE)")
+        .unwrap();
+    let error = db
+        .execute("INSERT INTO items VALUES (1), (1)", [])
+        .unwrap_err();
+    assert!(matches!(
+        StoreError::from(error),
+        StoreError::Sqlite {
+            code: Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+        }
+    ));
+    assert!(matches!(
+        StoreError::from(rusqlite::Error::QueryReturnedNoRows),
+        StoreError::Sqlite { code: None }
+    ));
+}
+
 #[tokio::test]
 async fn a_denied_wake_store_write_yields_one_cause_bearing_exit_and_a_nonzero_status() {
     let directory = temporary();
@@ -1852,7 +1872,7 @@ fn a_live_job_notice_without_a_ticket_still_steers_the_running_turn() {
             notice,
             crate::collection::Dispositions::new(Vec::new())
         ),
-        crate::session::Admit::Steered(_)
+        crate::session::Admit::Steered
     ));
 }
 

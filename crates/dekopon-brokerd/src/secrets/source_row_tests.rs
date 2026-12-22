@@ -465,6 +465,17 @@ secrets:
     )
 }
 
+fn control_issuer(resolver: &MapResolver) -> &crate::token_issuer::ControlIssuer {
+    let Some(Minted::SignedJwt(crate::token_issuer::Issuer::Control(issuer))) = resolver.entries
+        [&ASSERTION_DRN.parse().unwrap()]
+        .minted
+        .as_deref()
+    else {
+        panic!("expected control issuer")
+    };
+    issuer
+}
+
 fn spawn_scope() -> Scope {
     Scope {
         principal: "alice".parse().unwrap(),
@@ -508,15 +519,7 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
 
     let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
     let resolver = loaded.scheduled.resolver.unwrap();
-    let Some(Minted::SignedJwt(source)) = resolver.entries[&ASSERTION_DRN.parse().unwrap()]
-        .minted
-        .as_deref()
-    else {
-        panic!("expected signedJwt");
-    };
-    let crate::token_issuer::Issuer::Control(issuer) = source else {
-        panic!("expected control issuer")
-    };
+    let issuer = control_issuer(&resolver);
     let signer = issuer.confirmed().await.unwrap();
     let issue: AssertionIssuer = Arc::new(move |origin, window, body_sha256| {
         Some(
@@ -640,47 +643,24 @@ async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_re
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn publication_must_still_be_fresh_at_signing_and_refusals_name_the_cause() {
-    use dekopon_broker::SecretResolver as _;
-    use dekopon_broker_protocol::gateway_control::AssertionError;
-    use dekopon_test_support::CaptureLayer;
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
+fn assert_resolution_failure(capture: &dekopon_test_support::CaptureLayer, category: &str) {
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_brokerd::secrets",
+                &[
+                    ("event", "secret_source_resolution_failed"),
+                    ("error.type", category)
+                ]
+            )
+            .len(),
+        1
+    );
+}
 
-    let directory = tempfile::tempdir().unwrap();
-    let key = directory.path().join("signing-key.pem");
-    let jwks = key.with_extension("pem.json");
-    let map = directory.path().join("map.yaml");
-    write(&key, KEY).await;
-    write(
-        &map,
-        assertion_map(&key, "localhost:8443", "[POST]", SUBAGENTS_PREFIX).as_bytes(),
-    )
-    .await;
-    let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
-    let resolver = loaded.scheduled.resolver.unwrap();
-    let drn = ASSERTION_DRN.parse().unwrap();
-    let Some(Minted::SignedJwt(source)) = resolver.entries[&drn].minted.as_deref() else {
-        panic!("expected signedJwt")
-    };
-    let crate::token_issuer::Issuer::Control(issuer) = source else {
-        panic!("expected control issuer")
-    };
-    let (kid, keys) = published();
-    write(&jwks, keys.to_string().as_bytes()).await;
-    let signer = issuer.confirmed().await.unwrap();
-    let sign = || {
-        signer.sign_http(
-            "https://localhost:8443",
-            SPAWN_OPERATION,
-            &spawn_scope(),
-            100..110,
-            Some([5; 32]),
-        )
-    };
+fn assert_control_claims(kid: &str, sign: impl Fn() -> dekopon_core::Redacted<String>) {
     let decode = || {
-        let token = sign().unwrap();
+        let token = sign();
         let mut parts = token.expose().split('.');
         let mut next = || {
             serde_json::from_slice::<serde_json::Value>(
@@ -708,38 +688,109 @@ async fn publication_must_still_be_fresh_at_signing_and_refusals_name_the_cause(
     assert_eq!(first["exp"], 110);
     assert_eq!(first["scope"].as_object().unwrap().len(), 5);
     assert_ne!(first["jti"], decode()["jti"]);
-    write(&jwks, br#"{"keys":[]}"#).await;
-    tokio::time::advance(Duration::from_secs(299)).await;
-    resolver.resolve(&drn).await.unwrap();
-    assert!(sign().is_ok());
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(matches!(sign(), Err(AssertionError::Stale)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_signing_survives_outages_but_removal_also_stops_a_held_signer() {
+    use dekopon_broker::SecretResolver as _;
+    use dekopon_broker_protocol::gateway_control::AssertionError;
+    use dekopon_test_support::CaptureLayer;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("signing-key.pem");
+    let jwks = key.with_extension("pem.json");
+    let map = directory.path().join("map.yaml");
+    write(&key, KEY).await;
+    write(
+        &map,
+        assertion_map(&key, "localhost:8443", "[POST]", SUBAGENTS_PREFIX).as_bytes(),
+    )
+    .await;
+    let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
+    let resolver = loaded.scheduled.resolver.unwrap();
+    let drn = ASSERTION_DRN.parse().unwrap();
+    let issuer = control_issuer(&resolver);
+    let (kid, keys) = published();
+    write(&jwks, keys.to_string().as_bytes()).await;
+    let signer = issuer.confirmed().await.unwrap();
+    let sign = || {
+        signer.sign_http(
+            "https://localhost:8443",
+            SPAWN_OPERATION,
+            &spawn_scope(),
+            100..110,
+            Some([5; 32]),
+        )
+    };
+    assert_control_claims(&kid, || sign().unwrap());
+    std::fs::rename(&jwks, directory.path().join("offline")).unwrap();
     let capture = CaptureLayer::new();
-    for category in ["jwks-kid-not-served", "jwks-unreachable"] {
-        if category == "jwks-unreachable" {
-            std::fs::rename(&jwks, directory.path().join("offline")).unwrap();
-        }
-        let error = resolver
+    let resolve = || {
+        resolver
             .resolve(&drn)
             .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
-            .await
-            .unwrap_err();
-        assert_eq!(error.category, category);
+    };
+    let events = |name: &str| {
+        capture.events_where(
+            "dekopon_broker_protocol::gateway_control::jwks",
+            &[("event", name)],
+        )
+    };
+    tokio::time::advance(Duration::from_secs(299)).await;
+    resolve().await.unwrap();
+    assert!(sign().is_ok());
+    assert!(events("gateway_control_jwks_outage").is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    resolve().await.unwrap();
+    assert!(sign().is_ok());
+
+    let fresh = load_with_bytes(&map, crate::current_uid()).await.unwrap();
+    let fresh = fresh.scheduled.resolver.unwrap();
+    let cold = CaptureLayer::new();
+    let subscriber = tracing_subscriber::registry().with(cold.clone());
+    let error = fresh
+        .resolve(&drn)
+        .with_subscriber(subscriber)
+        .await
+        .unwrap_err();
+    assert_eq!(error.category, "jwks-unreachable");
+    assert_resolution_failure(&cold, error.category);
+    for body in [b"not a key list".as_slice(), &[b' '; 65_537]] {
+        write(&jwks, body).await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        resolve().await.unwrap();
+        assert!(sign().is_ok());
         assert_eq!(
-            capture
-                .events_where(
-                    "dekopon_brokerd::secrets",
-                    &[
-                        ("event", "secret_source_resolution_failed"),
-                        ("error.type", category)
-                    ]
-                )
-                .len(),
-            1
+            fresh.resolve(&drn).await.unwrap_err().category,
+            "jwks-malformed"
         );
     }
+    write(&jwks, br#"{"keys":[]}"#).await;
+    tokio::time::advance(Duration::from_secs(59)).await;
+    resolve().await.unwrap();
+    assert!(sign().is_ok());
+    let outage = events("gateway_control_jwks_outage");
+    assert_eq!(outage.len(), 1);
+    assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
+    assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
+    assert!(events("gateway_control_jwks_recovered").is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(resolve().await.unwrap_err().category, "jwks-kid-not-served");
+    assert!(matches!(sign(), Err(AssertionError::Stale)));
+    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    assert_resolution_failure(&capture, "jwks-kid-not-served");
+    std::fs::rename(&jwks, directory.path().join("removed")).unwrap();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert_eq!(resolve().await.unwrap_err().category, "jwks-kid-not-served");
+    assert!(matches!(sign(), Err(AssertionError::Stale)));
+    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
     write(&jwks, keys.to_string().as_bytes()).await;
-    resolver.resolve(&drn).await.unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    resolve().await.unwrap();
+    assert!(sign().is_ok());
+    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
 }
 
 #[tokio::test]

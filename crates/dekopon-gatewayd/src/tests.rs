@@ -203,7 +203,6 @@ mod transport_config;
 mod transport_startup;
 mod transport_supervision;
 mod voice_notes;
-mod wake_reason;
 #[path = "tests/wakes.rs"]
 mod wakes;
 mod wall_clock_stop;
