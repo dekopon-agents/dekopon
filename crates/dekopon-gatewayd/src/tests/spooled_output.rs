@@ -904,6 +904,23 @@ fn job_json(tool: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wait_fits_the_job_in_the_remaining_output_with_one_receipt_and_one_file() {
+    let script = format!("echo before; {BIG_JOB} wait; wait 1");
+    let (tool, spools) = one_turn(Workspace::Writes, &script).await;
+    assert_eq!(spools.len(), 1);
+    let spool = &spools[0];
+    assert_eq!(spool.trigger, dekopon_broker_protocol::Trigger::Job);
+    assert_eq!(spool.bytes.len(), 307_200);
+    assert!(tool.starts_with("before\n[1]\nWarning: truncated output"));
+    assert!(tool.ends_with("\n[exit code: 0]"));
+    assert_eq!(tool.matches("[incomplete:").count(), 1);
+    assert!(tool.contains(&format!(
+        "[incomplete: 307,200 bytes, 5,000 lines; the whole output is in spool/{};",
+        spool.name
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn job_output_is_readable_only_in_its_conversation() {
     use super::slack_room_journal::room_message;
     let root = "1700000000.000001";
@@ -1013,7 +1030,11 @@ async fn unavailable_job_spools_leave_parseable_json_with_counts_and_cause() {
         (Workspace::NoRead, "this agent can't read the workspace", 0),
         (Workspace::NoWord, "this agent can't read the workspace", 0),
     ] {
-        let (tool, spools) = one_turn(workspace, &format!("{BIG_JOB} wait; jobs --result 1")).await;
+        let (tool, spools) = one_turn(
+            workspace,
+            &format!("{{ {BIG_JOB} wait; }} > preview; jobs --result 1"),
+        )
+        .await;
         let result = job_json(tool.strip_prefix("[1]\n").expect("job id"));
         assert_eq!(spools.len(), writes);
         assert_eq!(result["bytes"], 307200);
@@ -1033,7 +1054,7 @@ async fn unavailable_job_spools_leave_parseable_json_with_counts_and_cause() {
 async fn small_job_output_keeps_the_final_newline_in_its_counts_only() {
     let (tool, spools) = one_turn(
         Workspace::Writes,
-        r#"awk 'BEGIN { printf "%04095d\n", 1 }' & wait; jobs --result 1"#,
+        r#"{ awk 'BEGIN { printf "%04095d\n", 1 }' & wait; } > preview; jobs --result 1"#,
     )
     .await;
     assert!(spools.is_empty());
@@ -1046,7 +1067,7 @@ async fn small_job_output_keeps_the_final_newline_in_its_counts_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_spools_piped_stderr_with_stdout_in_order() {
-    let (tool, spools) = one_turn(Workspace::Writes, r#"{ echo before; awk 'BEGIN { for (i=0; i<200; i++) printf "%01023d\n", i }' | cat >&2; echo after; } & wait; jobs --result 1"#).await;
+    let (tool, spools) = one_turn(Workspace::Writes, r#"{ { echo before; awk 'BEGIN { for (i=0; i<200; i++) printf "%01023d\n", i }' | cat >&2; echo after; } & wait; } > preview; jobs --result 1"#).await;
     assert_eq!(spools.len(), 1);
     let stderr = (0..200).map(|i| format!("{i:01023}\n")).collect::<String>();
     assert!(spools[0].bytes == format!("before\n{stderr}after\n").as_bytes());
@@ -1058,7 +1079,10 @@ async fn a_job_spools_piped_stderr_with_stdout_in_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_beyond_the_file_ceiling_reports_a_prefix_and_counts_the_rest() {
-    let script = format!("{} & wait; jobs --result 1", producer(4200));
+    let script = format!(
+        "{{ {} & wait; }} > preview; jobs --result 1",
+        producer(4200)
+    );
     let (tool, spools) = one_turn(Workspace::Writes, &script).await;
     assert_eq!(spools.len(), 1);
     let spool = &spools[0];

@@ -1,10 +1,13 @@
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use thiserror::Error;
 
 use crate::{ast::Statement, interp::JobScope};
 use dekopon_process::{
-    ExitCode, JOBS_OFF, JobId, JobOutcome, JobSummary, JobWait, LimitExceeded, TreeContext,
+    ExitCode, JOBS_OFF, JobId, JobOutcome, JobSummary, LimitExceeded, TreeContext,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -116,6 +119,12 @@ pub struct JobResult {
     pub asset_errors: Vec<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobWait {
+    Exited(Arc<JobResult>),
+    Interrupted,
+}
+
 pub trait JobControl: Send + Sync {
     /// An external job service must check the caller's current authorization at the shell boundary.
     fn requires_authorization(&self) -> bool {
@@ -162,8 +171,24 @@ impl JobSeed {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+type Files = BTreeMap<String, (crate::interp::CapturedBytes, dekopon_process::RetainedBytes)>;
+pub(crate) type ReturnedFiles = parking_lot::Mutex<Option<Result<Files, LimitExceeded>>>;
+
+pub(crate) struct Started {
+    pub(crate) output: crate::interp::stage_out::StageOut,
+    pub(crate) files: Arc<ReturnedFiles>,
+}
+
+pub(crate) type Waited = (JobId, Arc<JobResult>);
+
+#[derive(Default)]
 pub(crate) struct ScriptJobs {
     pub(crate) started: Vec<JobId>,
     pub(crate) last: Option<JobId>,
+    pub(crate) targets: BTreeMap<JobId, Started>,
+    pub(crate) waited: BTreeSet<JobId>,
+    pub(crate) ready: Vec<Waited>,
+    pub(crate) forwarded: Option<Vec<Waited>>,
+    pub(crate) written: BTreeSet<String>,
+    pub(crate) published: BTreeMap<String, JobId>,
 }

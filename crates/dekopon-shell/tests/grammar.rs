@@ -3,9 +3,7 @@
     clippy::unwrap_used,
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"
 )]
-use dekopon_process::{
-    CallBudget, ExitCode, JOBS_OFF, JobId, JobSummary, JobWait, Limits, TreeContext,
-};
+use dekopon_process::{CallBudget, ExitCode, JOBS_OFF, JobId, JobSummary, Limits, TreeContext};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
@@ -13,7 +11,7 @@ use serde_json::{Value, json};
 
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, Interpreter,
-    JobControl, JobRefusal, JobSeed, ScriptOutcome,
+    JobControl, JobRefusal, JobSeed, JobWait, ScriptOutcome,
 };
 
 const GRAMMAR_TEST: dekopon_process::ThreadName =
@@ -4648,9 +4646,27 @@ fn the_last_stage_copying_shared_globals_is_refunded_at_join() {
 #[derive(Default)]
 struct StubJobs {
     seeds: Mutex<Vec<String>>,
-    outputs: Mutex<Vec<String>>,
-    copies: Mutex<Vec<dekopon_core::spool::CopyStatus>>,
+    outputs: Mutex<Vec<dekopon_shell::JobOutput>>,
     waited: Mutex<Vec<JobId>>,
+}
+
+impl StubJobs {
+    fn inline(&self, output: String) {
+        let receipt = dekopon_core::spool::Receipt {
+            bytes: output.len() as u64,
+            lines: output.lines().count() as u64,
+            copy: dekopon_core::spool::CopyStatus::NotKept {
+                reason: "inline".into(),
+            },
+        };
+        self.outputs
+            .lock()
+            .push(dekopon_shell::JobOutput::inline(output, receipt, None));
+    }
+
+    fn output(&self) -> String {
+        self.outputs.lock()[0].fit(|_| true).unwrap().0
+    }
 }
 
 impl JobControl for StubJobs {
@@ -4665,16 +4681,11 @@ impl JobControl for StubJobs {
             &Fixture::default(),
             &tree,
         );
-        self.outputs.lock().push(outcome.output.render());
-        self.copies.lock().push(
-            outcome
-                .output
-                .settle_job(|_| dekopon_shell::Kept::Spooled {
-                    id: "sample".into(),
-                })
-                .receipt
-                .copy,
-        );
+        self.outputs
+            .lock()
+            .push(outcome.output.settle_job(|_| dekopon_shell::Kept::Spooled {
+                id: "sample".into(),
+            }));
         Ok(id)
     }
 
@@ -4713,7 +4724,7 @@ impl JobControl for StubJobs {
     ) -> Vec<Result<JobWait, JobRefusal>> {
         self.waited.lock().extend_from_slice(ids);
         ids.iter()
-            .map(|_| Ok(JobWait::Exited(ExitCode::SUCCESS)))
+            .map(|&id| self.result(id).map(JobWait::Exited))
             .collect()
     }
 
@@ -4727,17 +4738,7 @@ impl JobControl for StubJobs {
         Ok(std::sync::Arc::new(dekopon_shell::JobResult {
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: ExitCode::SUCCESS,
-            output: dekopon_shell::JobOutput::inline(
-                output.clone(),
-                dekopon_core::spool::Receipt {
-                    bytes: output.len() as u64,
-                    lines: output.lines().count() as u64,
-                    copy: dekopon_core::spool::CopyStatus::NotKept {
-                        reason: "inline".into(),
-                    },
-                },
-                None,
-            ),
+            output,
             assets: Vec::new(),
             asset_errors: Vec::new(),
         }))
@@ -4790,12 +4791,97 @@ fn a_started_job_reports_its_id_on_stderr_and_in_last_job() {
         Interpreter::new(Limits::default(), shell_threads()).run("echo a & echo $!", &invoker);
     assert_eq!(outcome.output, "[1]\n1");
     assert_eq!(*invoker.jobs.seeds.lock(), ["echo a"]);
-    assert_eq!(*invoker.jobs.outputs.lock(), ["a"]);
+    assert_eq!(invoker.jobs.output(), "a");
 
     let invoker = WithJobs::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads())
         .run("echo \"[$!]\"; x=$(true &); echo \"x=$x\"", &invoker);
     assert_eq!(outcome.output, "[]\n[1]\nx=");
+}
+
+#[test]
+fn wait_prints_once_in_requested_order_and_leaves_results_readable() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (waits, expected) in [
+        ("wait", "a\nb"),
+        ("wait 1; wait 2", "a\nb"),
+        ("wait %2 1 2; wait 1; wait", "b\na"),
+    ] {
+        let script = format!("echo a & echo b & {waits}; jobs --result 1");
+        let outcome = shell.run(&script, &WithJobs::default());
+        let (output, json) = outcome.output.rsplit_once('\n').unwrap();
+        assert_eq!(output, format!("[1]\n[2]\n{expected}"), "{script}");
+        let result: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(result["output"], "a");
+        assert_eq!(result["truncated"], false);
+    }
+}
+
+#[test]
+fn wait_writes_to_the_destination_at_job_start() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        ("printf a & echo b & wait", "[1]\n[2]\nab"),
+        (r#"x=$(echo a & wait); echo "got $x""#, "[1]\ngot a"),
+        (
+            r#"x=$(echo a & echo b & wait); echo "got $x""#,
+            "[1]\n[2]\ngot a\nb",
+        ),
+        (
+            r#"x=$(echo a & y=$(wait); echo "inner=$y"); echo "$x""#,
+            "[1]\na\ninner=",
+        ),
+        (
+            r#"x=$(echo a &); y=$(wait); echo "inner=$y""#,
+            "[1]\ninner=",
+        ),
+        (r#"echo a & x=$(wait); echo "got $x!""#, "[1]\na\ngot !"),
+        (
+            "{ echo a & } > out; wait > other; echo after; cat out; cat other",
+            "[1]\nafter\na",
+        ),
+        ("{ echo a & wait; } | sed 's/a/b/'", "b\n[1]"),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn wait_publishes_only_the_named_jobs_writes_and_the_later_start_wins() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        ("echo a > /tmp/x & wait; cat /tmp/x", "[1]\na"),
+        (
+            "echo old > x; echo a >> x & echo b > y & wait 2; cat x y; wait 1; cat x",
+            "[1]\n[2]\nold\nb\nold\na",
+        ),
+        (
+            "echo old > x; echo a > x & echo old > x & wait 2; wait 1; cat x",
+            "[1]\n[2]\nold",
+        ),
+        ("echo a > x & echo b > x & wait 2 1; cat x", "[1]\n[2]\nb"),
+        ("echo a > x & wait; echo b > x; wait 1; cat x", "[1]\nb"),
+        (
+            "echo a > x & true > x & wait; cat x; echo status=$?",
+            "[1]\n[2]\nstatus=0",
+        ),
+        ("echo a > x & { wait; echo ok; } | cat; cat x", "[1]\nok\na"),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn job_help_explains_collection_and_cost() {
+    let wait = run("wait --help").output;
+    assert!(wait.contains("print what each wrote"));
+    assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));
+    let jobs = run("jobs --help").output;
+    assert!(jobs.contains("`wait` prints what it wrote"));
+    assert!(jobs.contains("jobs share this turn's capability calls"));
+    assert!(jobs.contains("--result N"));
 }
 
 #[test]
@@ -4811,10 +4897,10 @@ fn a_pipeline_snapshot_waits_for_the_job_started_before_it() {
 fn collecting_in_a_pipeline_does_not_make_the_next_batch_wait_again() {
     let invoker = WithJobs::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
-        "echo one & { wait; jobs --result 1; } | jq -r .output; echo two & wait",
+        "echo one & { wait; jobs --result 1; } | jq -r '.output | ascii_upcase'; echo two & wait",
         &invoker,
     );
-    assert_eq!(outcome.output, "[1]\none\n[2]");
+    assert_eq!(outcome.output, "[1]\nONE\none\n[2]\ntwo");
     assert_eq!(*invoker.jobs.waited.lock(), [JobId::new(1), JobId::new(2)]);
 }
 
@@ -4833,23 +4919,22 @@ fn child_jobs_inherit_the_route_without_cutting_child_stdout() {
         None, &invoker, &tree);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
     assert!(!outcome.truncated && outcome.whole.is_none());
-    assert_eq!(outcome.output.len(), 50004);
+    let preview = invoker.jobs.output();
+    assert!(preview.starts_with("Warning: truncated output (original token count: 75000)"));
+    assert!(outcome.output.starts_with(&format!("[1]\n{preview}\n")));
+    assert_eq!(outcome.output.len(), 50005 + preview.len());
     assert_eq!(
-        *invoker.jobs.copies.lock(),
-        [CopyStatus::NotKept {
+        invoker.jobs.outputs.lock()[0].receipt.copy,
+        CopyStatus::NotKept {
             reason: "this route's strategy keeps no copy".into()
-        }]
-    );
-    assert!(
-        invoker.jobs.outputs.lock()[0]
-            .starts_with("Warning: truncated output (original token count: 75000)")
+        }
     );
 }
 
 #[test]
 fn repeated_job_results_cannot_extend_the_script_budget() {
     let invoker = WithJobs::default();
-    invoker.jobs.outputs.lock().push("x".repeat(40_000));
+    invoker.jobs.inline("x".repeat(40_000));
     let shell =
         Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
     let outcome = shell.run("jobs --result 1; jobs --result 1", &invoker);
@@ -4867,9 +4952,9 @@ fn a_large_job_result_stays_json_at_the_terminal_and_complete_in_a_pipe() {
         },
         shell_threads(),
     );
-    let text = "\"".repeat(200);
-    let outcome = shell.run(&format!("echo '{text}' & wait; jobs --result 1"), &invoker);
-    let result: Value = serde_json::from_str(outcome.output.lines().nth(1).unwrap()).unwrap();
+    invoker.jobs.inline("\"".repeat(200));
+    let outcome = shell.run("jobs --result 1", &invoker);
+    let result: Value = serde_json::from_str(&outcome.output).unwrap();
     assert_eq!(result["truncated"], true);
     let window = result["output"].as_str().unwrap();
     assert!(window.starts_with('"') && window.ends_with('"'));
@@ -4885,7 +4970,7 @@ fn a_large_job_result_stays_json_at_the_terminal_and_complete_in_a_pipe() {
 fn a_job_result_fits_escaped_unicode_and_keeps_its_metadata_at_tiny_thresholds() {
     let invoker = WithJobs::default();
     let text = "🌱\n\"".repeat(5000);
-    invoker.jobs.outputs.lock().push(text.clone());
+    invoker.jobs.inline(text.clone());
     for threshold in [1, 1024] {
         let strategy = dekopon_core::tool_output::Strategy {
             budget: [(dekopon_core::tool_output::Unit::Bytes, threshold as u64)].into(),
@@ -4953,7 +5038,7 @@ fn a_job_seed_carries_the_functions_and_globals_set_before_it() {
         .run("g=1; f() { echo $g; }; f &", &invoker);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
     assert_eq!(*invoker.jobs.seeds.lock(), ["f"]);
-    assert_eq!(*invoker.jobs.outputs.lock(), ["1"]);
+    assert_eq!(invoker.jobs.output(), "1");
 }
 
 #[test]
@@ -5481,8 +5566,5 @@ printf '[%s]\n' "${a[@]}""#,
     );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "[1]\n[first result]\n[old]\n[parent]");
-    assert_eq!(
-        *invoker.jobs.outputs.lock(),
-        ["[first result]\n[oldchild]\n[]"]
-    );
+    assert_eq!(invoker.jobs.output(), "[first result]\n[oldchild]\n[]");
 }

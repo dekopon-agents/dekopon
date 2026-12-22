@@ -21,7 +21,7 @@ enum Destination {
 }
 
 #[derive(Debug)]
-pub(super) struct StageOut {
+pub(crate) struct StageOut {
     destination: Destination,
     mode: OutputMode,
     deferred: bool,
@@ -38,7 +38,7 @@ pub(super) struct WriteTarget<'a> {
     stderr_capture: &'a mut Vec<StderrCapture>,
     stdout: &'a mut Option<PipeWriter<StageObservation>>,
     reader_gone: &'a mut bool,
-    captures: &'a mut Vec<Vec<CommandResult>>,
+    captures: &'a mut Vec<Substitution>,
     storage: BufferStorage<'a>,
 }
 
@@ -129,6 +129,68 @@ impl StageOut {
         }
     }
 
+    fn terminal(&self) -> bool {
+        match self.destination {
+            Destination::Terminal => true,
+            Destination::Pipe
+            | Destination::Buffer(_)
+            | Destination::Capture
+            | Destination::Discard
+            | Destination::Diagnostics => false,
+        }
+    }
+
+    fn fits_job(
+        &self,
+        text: &str,
+        output: &OutputBuffer,
+        strategy: Option<&dekopon_core::tool_output::Strategy>,
+    ) -> bool {
+        if self.terminal() {
+            output.fits_job(text)
+        } else if let Some(strategy) = strategy {
+            let mut total = crate::window::Counts::default();
+            total.push(text.as_bytes());
+            total.push(b"\n");
+            total.bound(&strategy.budget).is_none()
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn wait_output(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        started: Option<JobId>,
+        job: &crate::JobOutput,
+    ) -> Result<(), FatalError> {
+        let strategy = evaluator.budget.strategy().map(Arc::as_ref);
+        let (text, cut) = match job.fit(|text| self.fits_job(text, &evaluator.output, strategy)) {
+            Ok(fitted) => fitted,
+            Err(error) => {
+                if self.terminal() {
+                    evaluator.output.fit_job_metadata(error.minimum.len() + 1);
+                }
+                (error.minimum, true)
+            }
+        };
+        if !text.is_empty() || (!cut && job.receipt.bytes > 0) {
+            let unterminated = !cut && job.receipt.bytes == text.len() as u64;
+            let mut result = CommandResult::value(Value::String(text));
+            result.suppress_newline = unterminated;
+            if let (Destination::Capture, Some(id)) = (&self.destination, started) {
+                if let Some(capture) = evaluator.captures.iter_mut().find(|c| c.jobs.contains(&id))
+                {
+                    retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
+                    capture.values.push(result);
+                }
+            } else {
+                self.value(evaluator, result)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fit_job_result(
         &self,
         value: &mut Value,
@@ -136,27 +198,9 @@ impl StageOut {
         job: &crate::JobOutput,
         strategy: Option<&dekopon_core::tool_output::Strategy>,
     ) {
-        let terminal = match self.destination {
-            Destination::Terminal => true,
-            Destination::Pipe
-            | Destination::Buffer(_)
-            | Destination::Capture
-            | Destination::Discard
-            | Destination::Diagnostics => false,
-        };
         let fitted = job.fit(|text| {
             value["output"] = Value::String(text.into());
-            let rendered = display(value);
-            if terminal {
-                output.fits_job(&rendered)
-            } else if let Some(strategy) = strategy {
-                let mut total = crate::window::Counts::default();
-                total.push(rendered.as_bytes());
-                total.push(b"\n");
-                total.bound(&strategy.budget).is_none()
-            } else {
-                true
-            }
+            self.fits_job(&display(value), output, strategy)
         });
         match fitted {
             Ok((text, cut)) => {
@@ -166,7 +210,7 @@ impl StageOut {
             Err(error) => {
                 value["output"] = Value::String(error.minimum);
                 value["truncated"] = Value::Bool(true);
-                if terminal {
+                if self.terminal() {
                     output.fit_job_metadata(display(value).len() + 1);
                 }
             }
@@ -179,7 +223,7 @@ impl StageOut {
     ) -> Result<(), LimitExceeded> {
         retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
         if let Some(capture) = evaluator.captures.last_mut() {
-            capture.push(result);
+            capture.values.push(result);
         }
         Ok(())
     }
@@ -391,7 +435,7 @@ impl StageOut {
             let mut result = CommandResult::value(Value::String(text.to_owned())).without_newline();
             result.retained.push(charge);
             if let Some(capture) = evaluator.captures.last_mut() {
-                capture.push(result);
+                capture.values.push(result);
             }
         } else if !captured {
             push_lossy_bytes(evaluator.output, &self.pending[..complete]);
@@ -449,7 +493,7 @@ impl StageOut {
                     CommandResult::value(Value::String(text.to_owned())).without_newline();
                 result.retained.push(charge);
                 if let Some(capture) = evaluator.captures.last_mut() {
-                    capture.push(result);
+                    capture.values.push(result);
                 }
             }
             Destination::Terminal => buffer.write(&mut [], &mut evaluator.output),

@@ -268,7 +268,12 @@ impl Builtin {
                 return Ok(executed);
             }
             Self::Wait => {
-                return evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
+                let executed =
+                    evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input)?;
+                for waited in std::mem::take(&mut evaluator.jobs.ready) {
+                    evaluator.collect_job(waited)?;
+                }
+                return Ok(executed);
             }
             Self::Kill => {
                 return evaluator.run_simple_builtin(builtins::jobs::kill, arguments, input);
@@ -447,6 +452,7 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 }
 
 struct StageOutcome {
+    forwarded: Vec<crate::job::Waited>,
     collected: BTreeSet<JobId>,
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
@@ -719,7 +725,10 @@ pub(crate) fn run_seed(
     tree: &TreeContext,
 ) -> crate::SeedOutcome {
     let JobSeed {
-        statement, scope, ..
+        statement,
+        scope,
+        tree: parent,
+        ..
     } = seed;
     let mut evaluator = Evaluator {
         invoker,
@@ -765,6 +774,26 @@ pub(crate) fn run_seed(
         charged.map_err(FatalError::Limit)?;
         evaluator.execute_statement(&statement)
     });
+    if let Some(files) = scope.files.upgrade()
+        && !evaluator.jobs.written.is_empty()
+    {
+        let mut buffers = Arc::unwrap_or_clone(evaluator.buffers);
+        drop(evaluator.buffer_charges);
+        let written = evaluator
+            .jobs
+            .written
+            .into_iter()
+            .filter_map(|name| {
+                let bytes = buffers.remove(&name)?;
+                Some(
+                    parent
+                        .retain(bytes.prefix.len() as u64)
+                        .map(|charge| (name, (bytes, charge))),
+                )
+            })
+            .collect();
+        *files.lock() = Some(written);
+    }
     crate::SeedOutcome {
         exit_code,
         output: evaluator.output,
@@ -852,6 +881,12 @@ struct ExpansionSpan {
     retained: Vec<dekopon_process::RetainedBytes>,
 }
 
+#[derive(Default)]
+struct Substitution {
+    values: Vec<CommandResult>,
+    jobs: BTreeSet<JobId>,
+}
+
 struct Evaluator<'a> {
     invoker: &'a dyn CapabilityInvoker,
     budget: Budget,
@@ -865,7 +900,7 @@ struct Evaluator<'a> {
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
-    captures: Vec<Vec<CommandResult>>,
+    captures: Vec<Substitution>,
     active_buffer: Option<(String, usize)>,
     discard_capture_depth: Option<usize>,
     diagnostics_depth: Option<usize>,
@@ -918,6 +953,7 @@ struct HeldTail<'a> {
 }
 
 pub(crate) struct JobScope {
+    files: std::sync::Weak<crate::job::ReturnedFiles>,
     globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
     functions: BTreeMap<String, Arc<Program>>,
@@ -1857,6 +1893,9 @@ impl<'a> Evaluator<'a> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(outcome) => {
+                    for waited in outcome.forwarded {
+                        self.collect_job(waited)?;
+                    }
                     if !outcome.collected.is_empty() {
                         self.jobs
                             .started
@@ -2009,6 +2048,7 @@ impl<'a> Evaluator<'a> {
                     collected.remove(&pending);
                 }
                 StageOutcome {
+                    forwarded: stage.jobs.forwarded.unwrap_or_default(),
                     collected,
                     status,
                     diagnostics,
@@ -2095,7 +2135,12 @@ impl<'a> Evaluator<'a> {
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
-            jobs: self.jobs.clone(),
+            jobs: ScriptJobs {
+                started: self.jobs.started.clone(),
+                last: self.jobs.last,
+                forwarded: Some(Vec::new()),
+                ..Default::default()
+            },
             tail: TailHold::Off,
         })
     }
@@ -2112,8 +2157,9 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn scope(&self) -> Result<JobScope, LimitExceeded> {
+    fn scope(&self, files: &Arc<crate::job::ReturnedFiles>) -> Result<JobScope, LimitExceeded> {
         Ok(JobScope {
+            files: Arc::downgrade(files),
             globals: Arc::clone(&self.globals),
             buffers: Arc::clone(&self.buffers),
             functions: self.functions.clone(),
@@ -2140,15 +2186,23 @@ impl<'a> Evaluator<'a> {
             self.write_line("Starting background jobs is not authorized.");
             return Ok(ExitCode::FAILURE);
         }
+        let files = Arc::default();
         let seed = JobSeed {
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
-            scope: self.scope()?,
+            scope: self.scope(&files)?,
             tree: self.budget.tree().clone(),
         };
         Ok(match control.start(seed) {
             Ok(id) => {
                 self.write_line(&format!("[{id}]"));
+                let output = StageOut::new(self, &Sink::Value, OutputMode::Value);
+                self.jobs
+                    .targets
+                    .insert(id, crate::job::Started { output, files });
+                if let Some(capture) = self.captures.last_mut() {
+                    capture.jobs.insert(id);
+                }
                 self.jobs.started.push(id);
                 self.jobs.last = Some(id);
                 ExitCode::SUCCESS
@@ -2158,6 +2212,40 @@ impl<'a> Evaluator<'a> {
                 ExitCode::FAILURE
             }
         })
+    }
+
+    fn collect_job(&mut self, (id, result): crate::job::Waited) -> Result<(), FatalError> {
+        if !self.jobs.waited.insert(id) {
+            return Ok(());
+        }
+        let Some(started) = self.jobs.targets.remove(&id) else {
+            if let Some(forwarded) = &mut self.jobs.forwarded {
+                forwarded.push((id, result));
+                return Ok(());
+            }
+            return StageOut::new(self, &Sink::Value, OutputMode::Value).wait_output(
+                self,
+                None,
+                &result.output,
+            );
+        };
+        let files = started.files.lock().take().transpose()?;
+        for (name, (bytes, charge)) in files.into_iter().flatten() {
+            if self
+                .jobs
+                .published
+                .get(&name)
+                .is_some_and(|newer| *newer > id)
+            {
+                continue;
+            }
+            self.unshare_buffers()?;
+            self.jobs.published.insert(name.clone(), id);
+            self.jobs.written.insert(name.clone());
+            self.buffer_charges.insert(name.clone(), vec![charge]);
+            Arc::make_mut(&mut self.buffers).insert(name, bytes);
+        }
+        started.output.wait_output(self, Some(id), &result.output)
     }
 
     fn copy_stdin(
@@ -2477,11 +2565,11 @@ impl<'a> Evaluator<'a> {
 
     fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), LimitExceeded> {
         for sink in sinks {
-            if let Sink::Buffer {
-                name,
-                append: false,
-            } = sink
-            {
+            if let Sink::Buffer { name, append } = sink {
+                self.jobs.written.insert(name.clone());
+                if *append && self.buffers.contains_key(name) {
+                    continue;
+                }
                 self.unshare_buffers()?;
                 Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
                 self.buffer_charges.remove(name);
@@ -2919,7 +3007,7 @@ impl<'a> Evaluator<'a> {
         let mut context = BuiltinContext {
             invoker: self.invoker,
             budget: &mut self.budget,
-            started_jobs: &mut self.jobs.started,
+            jobs: &mut self.jobs,
         };
         let outcome = run(&mut context, arguments, None);
         self.completed(outcome)
@@ -5057,7 +5145,7 @@ impl<'a> Evaluator<'a> {
             let function_names = this.function_names.clone();
             let options = this.options;
             this.options.errexit = false;
-            this.captures.push(Vec::new());
+            this.captures.push(Substitution::default());
             let flow = this.execute_program(program);
             let flow = match flow {
                 Ok(Flow::Exit(status)) if this.options.errexit => {
@@ -5066,7 +5154,7 @@ impl<'a> Evaluator<'a> {
                 }
                 flow => flow,
             };
-            let captured = this.captures.pop().unwrap_or_default();
+            let captured = this.captures.pop().unwrap_or_default().values;
             let status = this.last_status;
             this.frames = saved_frames;
             this.globals = globals;

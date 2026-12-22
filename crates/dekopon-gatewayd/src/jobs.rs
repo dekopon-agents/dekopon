@@ -12,10 +12,10 @@ use dekopon_core::{
     spool::{CopyStatus, Receipt},
 };
 use dekopon_process::{
-    CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
+    CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
-use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed};
+use dekopon_shell::{Interpreter, JobControl, JobOutput, JobRefusal, JobResult, JobSeed, JobWait};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
@@ -507,7 +507,7 @@ impl Jobs {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, .. } => {
                             row.waited = true;
-                            *answer = Some(Ok(JobWait::Exited(result.exit)));
+                            *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
                         RowState::Running => pending = true,
                     },

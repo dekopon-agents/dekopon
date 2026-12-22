@@ -1,7 +1,8 @@
+use crate::JobWait;
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
-use dekopon_process::{ExitCode, JOBS_OFF, JobId, JobState, JobWait};
+use dekopon_process::{ExitCode, JOBS_OFF, JobId, JobState};
 
 fn id(word: &str) -> Result<JobId, CommandFailure> {
     let digits = word.strip_prefix('%').unwrap_or(word);
@@ -57,7 +58,7 @@ pub(crate) fn jobs(
             let result = control
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
-            context.started_jobs.retain(|started| *started != id);
+            context.jobs.started.retain(|started| *started != id);
             use dekopon_core::spool::CopyStatus;
             let kept = match &result.output.receipt.copy {
                 CopyStatus::Whole { id } => {
@@ -141,10 +142,11 @@ pub(crate) fn wait(
         .collect::<Result<Vec<_>, _>>()?;
     authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
     let ids = if arguments.is_empty() {
-        std::mem::take(context.started_jobs)
+        std::mem::take(&mut context.jobs.started)
     } else {
         context
-            .started_jobs
+            .jobs
+            .started
             .retain(|started| !ids.contains(started));
         ids
     };
@@ -153,9 +155,12 @@ pub(crate) fn wait(
     let answers = control.wait(&ids, &|| {
         !context.budget.tree().is_cancelled() && context.budget.check_deadline().is_ok()
     });
-    for answer in answers {
+    for (id, answer) in ids.into_iter().zip(answers) {
         match answer {
-            Ok(JobWait::Exited(exit)) => status = exit,
+            Ok(JobWait::Exited(result)) => {
+                status = result.exit;
+                context.jobs.ready.push((id, result));
+            }
             Ok(JobWait::Interrupted) => {
                 context.budget.charge_step()?;
                 return Ok(CommandResult::status(status));
