@@ -18,11 +18,11 @@ use axum::{
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
-use dekopon_sync::{Mutex, Refuse, Sender};
+use dekopon_sync::{Mutex, Refuse, Semaphore, Sender};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
 use super::{
@@ -148,7 +148,7 @@ struct StateData {
     limit: Duration,
     boot_nonce: Arc<str>,
     sender: Sender<TransportEvent, Refuse>,
-    running: Arc<Semaphore>,
+    running: Arc<Semaphore<Refuse>>,
     sequence: Arc<AtomicU64>,
     refusals: Arc<Mutex<webhook::RefusalWindow>>,
 }
@@ -199,7 +199,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         Ok(check) => check,
         Err(reason) => return refuse(state, reason),
     };
-    let Ok(held) = Arc::clone(&state.running).try_acquire_owned() else {
+    let Ok(held) = state.running.try_acquire() else {
         return busy(state, "running");
     };
     let permit = match state.sender.try_reserve() {
@@ -346,7 +346,7 @@ impl CheckTransport {
                     .collect::<String>()
                     .into(),
                 sender,
-                running: Arc::new(Semaphore::new(1)),
+                running: Arc::new(Semaphore::refusing("check.running", 1)),
                 sequence: Arc::new(AtomicU64::new(1)),
                 refusals: Arc::new(Mutex::new(
                     "check.refusals",

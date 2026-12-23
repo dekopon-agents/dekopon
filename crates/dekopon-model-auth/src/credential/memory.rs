@@ -1,9 +1,8 @@
 use std::{fmt, future::Future, io, sync::Arc, time::Duration};
 
 use dekopon_core::Redacted;
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Permit};
 use futures_util::future::BoxFuture;
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
     Credential, Failure, LockedStore, Refresh, RefreshOutcome, RefreshRequest, Selection,
@@ -153,11 +152,7 @@ impl<S: Subscription> LockedStore<S> for CredentialMemory<S> {
         }
     }
 
-    async fn acquire_lock(
-        &self,
-        _permit: &Arc<OwnedSemaphorePermit>,
-        _timeout: Duration,
-    ) -> Result<(), Failure> {
+    async fn acquire_lock(&self, _permit: &Arc<Permit>, _timeout: Duration) -> Result<(), Failure> {
         Ok(())
     }
 

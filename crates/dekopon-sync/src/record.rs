@@ -38,6 +38,7 @@ pub enum Kind {
     KeyedLock,
     Pool,
     Queue,
+    Semaphore,
     Wait,
 }
 
@@ -52,6 +53,7 @@ impl Kind {
             Self::AsyncRwLockWrite => "async_rwlock_write",
             Self::Pool => "pool",
             Self::Queue => "queue",
+            Self::Semaphore => "semaphore",
             Self::FileLock => "file_lock",
             Self::KeyedLock => "keyed_lock",
             Self::Wait => "wait",
@@ -173,6 +175,7 @@ impl Site {
                 | Kind::KeyedLock
                 | Kind::Queue
                 | Kind::Pool
+                | Kind::Semaphore
                 | Kind::Mutex
                 | Kind::RwLockRead
                 | Kind::RwLockWrite
@@ -307,6 +310,17 @@ pub(crate) struct Hold {
     take: Take,
     waited: Option<Duration>,
     started: Instant,
+}
+
+impl Hold {
+    // The wait stays with the first part, so one contended take is counted once.
+    pub fn split(&self) -> Self {
+        Self {
+            take: self.take,
+            waited: None,
+            started: self.started,
+        }
+    }
 }
 
 impl Drop for Hold {
@@ -539,6 +553,7 @@ impl Row {
 mod tests {
     mod locks;
     mod queues;
+    mod semaphores;
 
     use super::*;
     use crate::{FileLock, FileLockError, KeyedLock, Pool, wait};

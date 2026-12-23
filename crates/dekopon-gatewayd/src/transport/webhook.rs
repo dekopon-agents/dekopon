@@ -1,4 +1,4 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{io, time::Duration};
 
 use axum::{
     Extension, Router,
@@ -7,10 +7,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use dekopon_sync::Semaphore;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use sha2::Sha256;
-use tokio::sync::Semaphore;
 
 use super::TransportError;
 
@@ -63,7 +63,7 @@ pub(super) async fn listen(
     server.spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let mut refusals = RefusalWindow::default();
-        let connection_limit = Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENCY));
+        let connection_limit = Semaphore::refusing("webhook.connections", MAX_WEBHOOK_CONCURRENCY);
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -102,7 +102,7 @@ pub(super) async fn listen(
                     };
                     let request_deadline = RequestDeadline(tokio::time::Instant::now() + request_timeout);
                     let connection_deadline = request_deadline.0 + Duration::from_secs(1);
-                    let connection_permit = match Arc::clone(&connection_limit).try_acquire_owned() {
+                    let connection_permit = match connection_limit.try_acquire() {
                         Ok(permit) => permit,
                         Err(error) => {
                             if let Some(suppressed) = refusals.admit() {

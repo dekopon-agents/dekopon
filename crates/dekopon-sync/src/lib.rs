@@ -7,6 +7,7 @@ mod lock;
 mod offload;
 mod queue;
 mod record;
+mod semaphore;
 mod wait;
 
 #[cfg(feature = "offload-tracing")]
@@ -19,6 +20,7 @@ pub use keyed_lock::{KeyedLock, KeyedLockGuard};
 pub use lock::*;
 pub use queue::{Queue, Receiver, Sender, Slot};
 pub use record::{Kind, report};
+pub use semaphore::{Closed, Permit, Semaphore, TryAcquireError};
 
 #[derive(Debug)]
 pub struct Refuse;
