@@ -116,6 +116,7 @@ impl GrepConfig {
         budget: &crate::limits::Budget,
     ) -> Result<bool, CommandFailure> {
         for pattern in &self.patterns {
+            budget.check_deadline()?;
             if pattern.matches_charged(line, budget)? {
                 return Ok(!self.invert);
             }
@@ -127,11 +128,21 @@ impl GrepConfig {
         self.number
     }
 
-    pub(crate) fn next_match(&self, line: &str, from: usize) -> Option<std::ops::Range<usize>> {
-        self.patterns
-            .iter()
-            .filter_map(|pattern| pattern.first_match(line, from))
-            .min_by_key(|range| (range.start, std::cmp::Reverse(range.end)))
+    pub(crate) fn next_match(
+        &self,
+        line: &str,
+        from: usize,
+        budget: &crate::limits::Budget,
+    ) -> Result<Option<std::ops::Range<usize>>, dekopon_process::LimitExceeded> {
+        let mut next = None;
+        for pattern in &self.patterns {
+            budget.check_deadline()?;
+            next = next
+                .into_iter()
+                .chain(pattern.first_match(line, from, budget)?)
+                .min_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+        }
+        Ok(next)
     }
 }
 
