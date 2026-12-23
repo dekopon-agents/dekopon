@@ -49,6 +49,13 @@ struct Delta {
 struct Change {
     text: Option<String>,
     tool_use: Option<ToolInput>,
+    reasoning_content: Option<Reasoning>,
+}
+
+#[derive(Deserialize)]
+struct Reasoning {
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -185,10 +192,10 @@ impl Answer {
                                 },
                             },
                         ));
+                        return Ok(StreamEvent::NonText);
                     }
                     None => tracing::trace!("unknown Bedrock block start"),
                 }
-                return Ok(StreamEvent::NonText);
             }
             "contentBlockDelta" => {
                 let delta: Delta = decode(message, secrets)?;
@@ -205,13 +212,18 @@ impl Answer {
                             .filter(|(index, _)| *index == delta.content_block_index)
                             .ok_or(ProtocolFailure::IncompleteToolCall)?;
                         call.function.arguments.push_str(&input);
+                        return Ok(StreamEvent::non_text(!input.is_empty()));
                     }
                     (Some(_), Some(_)) => {
                         return Err(ProtocolFailure::Bedrock(BedrockFailure::AmbiguousDelta).into());
                     }
-                    (None, None) => tracing::trace!("unknown Bedrock delta"),
+                    (None, None) => match delta.delta.reasoning_content {
+                        Some(reasoning) => {
+                            return Ok(StreamEvent::non_text(!reasoning.text.is_empty()));
+                        }
+                        None => tracing::trace!("unknown Bedrock delta"),
+                    },
                 }
-                return Ok(StreamEvent::NonText);
             }
             "contentBlockStop" => {
                 let stop: BlockStop = decode(message, secrets)?;

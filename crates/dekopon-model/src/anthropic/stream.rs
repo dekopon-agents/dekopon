@@ -72,6 +72,10 @@ enum Block {
         name: String,
         input: serde_json::Map<String, serde_json::Value>,
     },
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -84,6 +88,9 @@ enum Change {
     },
     InputJsonDelta {
         partial_json: String,
+    },
+    ThinkingDelta {
+        thinking: String,
     },
     #[serde(other)]
     Unknown,
@@ -138,7 +145,7 @@ impl Answer {
                 if self.usage.is_none() || self.reason.is_some() || self.pending.is_some() {
                     return Err(ORDER.into());
                 }
-                let pending = match content_block {
+                let (pending, seen) = match content_block {
                     Block::Text { text } => {
                         self.pending = Some((index, Pending::Text));
                         return Ok(ControlFlow::Continue(self.text(text)));
@@ -147,7 +154,7 @@ impl Answer {
                         if id.is_empty() || name.is_empty() {
                             return Err(ProtocolFailure::IncompleteToolCall.into());
                         }
-                        Pending::Tool(ModelToolCall {
+                        let call = ModelToolCall {
                             id: id.into(),
                             kind: "function".into(),
                             function: ModelFunctionCall {
@@ -158,15 +165,20 @@ impl Answer {
                                     serde_json::Value::Object(input).to_string()
                                 },
                             },
-                        })
+                        };
+                        (Pending::Tool(call), StreamEvent::NonText)
                     }
+                    Block::Thinking { thinking } => (
+                        Pending::Unknown,
+                        StreamEvent::non_text(!thinking.is_empty()),
+                    ),
                     Block::Unknown => {
                         tracing::trace!("unknown Anthropic content block");
-                        Pending::Unknown
+                        (Pending::Unknown, StreamEvent::Framing)
                     }
                 };
                 self.pending = Some((index, pending));
-                return Ok(ControlFlow::Continue(StreamEvent::NonText));
+                return Ok(ControlFlow::Continue(seen));
             }
             Event::ContentBlockDelta { index, delta } => {
                 let (_, pending) = self
@@ -180,14 +192,21 @@ impl Answer {
                     }
                     (Pending::Tool(call), Change::InputJsonDelta { partial_json }) => {
                         call.function.arguments.push_str(&partial_json);
+                        return Ok(ControlFlow::Continue(StreamEvent::non_text(
+                            !partial_json.is_empty(),
+                        )));
+                    }
+                    (_, Change::ThinkingDelta { thinking }) => {
+                        return Ok(ControlFlow::Continue(StreamEvent::non_text(
+                            !thinking.is_empty(),
+                        )));
                     }
                     (Pending::Unknown, _) | (_, Change::Unknown) => {
-                        tracing::trace!("unknown Anthropic delta")
+                        tracing::trace!("unknown Anthropic delta");
                     }
                     (Pending::Text, Change::InputJsonDelta { .. })
                     | (Pending::Tool(_), Change::TextDelta { .. }) => return Err(BLOCK.into()),
                 }
-                return Ok(ControlFlow::Continue(StreamEvent::NonText));
             }
             Event::ContentBlockStop { index } => {
                 let (_, pending) = self

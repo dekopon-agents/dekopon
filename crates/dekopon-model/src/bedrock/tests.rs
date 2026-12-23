@@ -262,14 +262,36 @@ async fn bedrock_auth_failure_redacts_the_reflected_credential() {
 }
 
 #[tokio::test]
-async fn a_tool_call_is_first_content_and_the_message_frame_is_not() {
+async fn tool_calls_and_reasoning_are_first_content_and_empty_blocks_are_not() {
     let opened = event("messageStart", json!({"role":"assistant"}));
     let tool = event(
         "contentBlockStart",
         json!({"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"call_1","name":"bash"}}}),
     );
     let malformed = event("contentBlockStop", json!("malformed"));
-    for (first, content) in [(Vec::new(), false), (text(""), false), (tool, true)] {
+    let unknown = event(
+        "contentBlockStart",
+        json!({"contentBlockIndex":0,"start":{}}),
+    );
+    let reasoning = |text| {
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"text":text}}}),
+        )
+    };
+    let signature = event(
+        "contentBlockDelta",
+        json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"signed"}}}),
+    );
+    for (first, content) in [
+        (Vec::new(), false),
+        (text(""), false),
+        (unknown, false),
+        (reasoning(""), false),
+        (signature, false),
+        (reasoning("First"), true),
+        (tool, true),
+    ] {
         let server = MockServer::start(vec![MockResponse::event_stream(
             [opened.clone(), first, malformed.clone()].concat(),
         )]);

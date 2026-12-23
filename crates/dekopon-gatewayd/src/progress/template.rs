@@ -91,7 +91,7 @@ const VARIABLES: &[Variable] = &[
     },
     Variable {
         name: "model_time",
-        means: "this agent's model calls added up, without retry_wait",
+        means: "all model calls added up, subagents included, without retry_wait",
         read: |line| measured(line.stats.model_time),
     },
     Variable {

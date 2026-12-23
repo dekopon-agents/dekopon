@@ -436,6 +436,11 @@ impl ModelConfig {
     }
 }
 
+pub(crate) enum Reports {
+    Answering(Arc<crate::progress::ProgressAdapter>),
+    Helping(Arc<dyn dekopon_agent::ProgressSink>),
+}
+
 pub(crate) struct ChatProviderGovernor {
     inner: SharedModel,
     metering: Arc<Metering>,
@@ -443,7 +448,7 @@ pub(crate) struct ChatProviderGovernor {
     reserve: Tokens,
     hint: InputHint,
     seen: AtomicUsize,
-    progress: Option<Arc<crate::progress::ProgressAdapter>>,
+    reports: Option<Reports>,
 }
 
 impl ChatProviderGovernor {
@@ -452,11 +457,11 @@ impl ChatProviderGovernor {
         metering: &Arc<Metering>,
         agent: &AgentId,
         model: &ModelConfig,
-        progress: Option<Arc<crate::progress::ProgressAdapter>>,
+        reports: Option<Reports>,
     ) -> SharedModel {
         Arc::new(Self {
             inner,
-            progress,
+            reports,
             metering: Arc::clone(metering),
             call: Call {
                 agent: agent.clone(),
@@ -518,10 +523,12 @@ impl ChatModel for ChatProviderGovernor {
                 metering: &self.metering,
                 call: &self.call,
                 estimate,
-                report: &|outcome, timing, wait| {
-                    if let Some(progress) = &self.progress {
+                report: &|outcome, timing, wait| match &self.reports {
+                    Some(Reports::Answering(progress)) => {
                         progress.attempt(outcome, timing, wait, options.effort);
                     }
+                    Some(Reports::Helping(progress)) => progress.helper_model(timing.duration),
+                    None => {}
                 },
             },
         );

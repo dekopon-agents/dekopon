@@ -423,6 +423,7 @@ pub(crate) mod tests {
             liveness: None,
             receive_span: receive_span(ChatTransportKind::Whatsapp),
             received_at: Instant::now(),
+            arrival: None,
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),

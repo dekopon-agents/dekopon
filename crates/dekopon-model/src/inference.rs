@@ -415,6 +415,14 @@ pub(crate) enum StreamEvent {
 }
 
 impl StreamEvent {
+    pub(crate) fn non_text(content: bool) -> Self {
+        if content {
+            Self::NonText
+        } else {
+            Self::Framing
+        }
+    }
+
     pub(crate) fn deliver(
         self,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),

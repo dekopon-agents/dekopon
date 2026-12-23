@@ -1007,6 +1007,9 @@ where
     let mut models = Vec::new();
     let mut completed_turns = 0;
     loop {
+        if let Some(progress) = progress {
+            progress.tools_done();
+        }
         if completed_turns == limits.max_steps {
             return Err(PromptError::MaxSteps {
                 maximum: limits.max_steps,

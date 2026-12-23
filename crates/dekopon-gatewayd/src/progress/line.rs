@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use dekopon_agent::ProgressEvent;
 use dekopon_core::Effort;
@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use tokio::time::Instant;
 
 use super::{Footer, template::TemplateSlot};
+use crate::transport::Arrival;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,23 +62,15 @@ impl Default for FooterFields {
 pub(crate) struct TurnTiming {
     started: Instant,
     queue: Duration,
-    received: Instant,
-    arrival: Option<Duration>,
+    arrival: Option<Arrival>,
 }
 
 impl TurnTiming {
-    pub(crate) fn start(admitted: Instant, received: Instant, sent: Option<SystemTime>) -> Self {
+    pub(crate) fn start(admitted: Instant, arrival: Option<Arrival>) -> Self {
         let started = Instant::now();
-        let arrival = sent.map(|sent| {
-            SystemTime::now()
-                .duration_since(sent)
-                .unwrap_or_default()
-                .saturating_sub(received.elapsed())
-        });
         Self {
             started,
             queue: started.duration_since(admitted),
-            received,
             arrival,
         }
     }
@@ -118,10 +111,10 @@ impl ToolClock {
     fn observe(&mut self, event: &ProgressEvent) {
         match event {
             ProgressEvent::Answered { tool_calls, .. } => self.batch = *tool_calls > 0,
-            ProgressEvent::ModelTurn { .. } => self.batch = false,
             ProgressEvent::ToolStarted { .. } => self.calls = self.calls.saturating_add(1),
             ProgressEvent::ToolFinished { .. } => self.calls = self.calls.saturating_sub(1),
             ProgressEvent::Started { .. }
+            | ProgressEvent::ModelTurn { .. }
             | ProgressEvent::Retrying { .. }
             | ProgressEvent::RetryAnswered
             | ProgressEvent::Steered { .. }
@@ -236,6 +229,16 @@ impl Meter {
         self.tools.observe(event);
     }
 
+    pub(super) fn tools_done(&mut self) {
+        self.tools.batch = false;
+        self.tools.settle();
+    }
+
+    pub(super) fn model_time(&mut self, duration: Duration) {
+        let total = self.stats.model_time.get_or_insert_default();
+        *total = total.saturating_add(duration);
+    }
+
     pub(super) fn attempt(
         &mut self,
         outcome: AttemptOutcome,
@@ -243,15 +246,10 @@ impl Meter {
         wait: Option<Duration>,
         effort: Option<Effort>,
     ) {
+        self.model_time(timing.duration);
         let stats = &mut self.stats;
         stats.request = stats.request.or(timing.request_started);
         stats.content = stats.content.or(timing.first_content);
-        stats.model_time = Some(
-            stats
-                .model_time
-                .unwrap_or_default()
-                .saturating_add(timing.duration),
-        );
         let usage = match outcome {
             AttemptOutcome::Succeeded(usage) | AttemptOutcome::Cancelled(usage) => usage,
             AttemptOutcome::Failed(usage) => {
@@ -304,7 +302,7 @@ impl Meter {
             work: timing.started.elapsed(),
             queue: timing.queue,
             stats: &stats,
-            arrival: timing.arrival,
+            arrival: timing.arrival.map(|arrival| arrival.took),
             prepare: stats
                 .request
                 .map(|request| request.saturating_duration_since(timing.started)),
@@ -313,9 +311,7 @@ impl Meter {
                 .zip(stats.request)
                 .map(|(content, request)| content.saturating_duration_since(request)),
             tools: tools.total(),
-            total: timing
-                .arrival
-                .map(|arrival| arrival.saturating_add(timing.received.elapsed())),
+            total: timing.arrival.map(|arrival| arrival.elapsed()),
         };
         if let Some(template) = template.and_then(|slot| slot.current()) {
             match template.render(&reading(if names.is_empty() { "?" } else { names })) {

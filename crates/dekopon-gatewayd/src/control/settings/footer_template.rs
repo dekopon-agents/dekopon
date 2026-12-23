@@ -4,7 +4,7 @@ use std::{
 };
 
 use axum::Router;
-use dekopon_broker_protocol::gateway_control::ConfirmedKey;
+use dekopon_broker_protocol::gateway_control::{ConfirmedKey, SETTINGS_PATH};
 use dekopon_model::{
     ModelText, TurnEvent,
     error::InferenceError,
@@ -25,7 +25,7 @@ use crate::{
         host_action_responses, listings, message, model_config, route, runner_with, script_call,
         slack, slack_handler, spawn_http_mock, temporary,
     },
-    transport::{ChatDriver, ChatTransport as _, InboundMessage, MessageId, ReplyTarget},
+    transport::{Arrival, ChatDriver, ChatTransport as _, InboundMessage, MessageId, ReplyTarget},
 };
 
 use super::{
@@ -33,7 +33,13 @@ use super::{
     *,
 };
 
+type Pause = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 struct Step {
+    pause: Option<Pause>,
     before_content: Duration,
     after_content: Duration,
     turn: AssistantTurn,
@@ -41,6 +47,7 @@ struct Step {
 
 fn step(before_ms: u64, turn: AssistantTurn) -> Step {
     Step {
+        pause: None,
         before_content: Duration::from_millis(before_ms),
         after_content: Duration::from_millis(100),
         turn,
@@ -86,12 +93,18 @@ impl ChatModel for PacedModel {
     ) -> Result<AssistantTurn, InferenceError> {
         self.0.prompts.lock().push(format!("{messages:?}"));
         let step = self.0.steps.lock().pop_front().unwrap();
+        if let Some((reached, resume)) = step.pause {
+            reached.send(()).unwrap();
+            resume.recv().unwrap();
+        }
         std::thread::sleep(step.before_content);
         assert!(on_event(TurnEvent::TextDelta(ModelText::default())).is_continue());
         std::thread::sleep(step.after_content);
         Ok(step.turn)
     }
 }
+
+const MARK: char = '\u{2063}';
 
 struct Chat {
     kind: ChatTransportKind,
@@ -126,6 +139,7 @@ impl Chat {
         let mut inbound = message("question");
         let sent = sent.duration_since(UNIX_EPOCH).unwrap();
         inbound.transport_kind = self.kind;
+        inbound.arrival = Arrival::new(sent, inbound.received_at);
         inbound.conversation.id = conversation.to_owned();
         (inbound.message_id, inbound.reply) = if self.slack_kind() {
             (
@@ -149,6 +163,24 @@ impl Chat {
     }
 
     fn last(&self) -> (String, String) {
+        let (text, line) = self.last_marked();
+        let bare = line
+            .strip_prefix(MARK)
+            .and_then(|line| line.strip_suffix(MARK))
+            .map(str::to_owned);
+        (text, bare.unwrap_or(line))
+    }
+
+    fn last_custom(&self) -> (String, String) {
+        let (text, line) = self.last_marked();
+        if self.slack_kind() {
+            return (text, line);
+        }
+        let line = line.strip_prefix(MARK).unwrap().strip_suffix(MARK).unwrap();
+        (text, line.to_owned())
+    }
+
+    fn last_marked(&self) -> (String, String) {
         let post = self
             .http
             .calls()
@@ -170,10 +202,6 @@ impl Chat {
         } else {
             let content = post["content"].as_str().unwrap();
             let (text, line) = content.rsplit_once("\n\n-# ").unwrap();
-            let line = line
-                .strip_prefix('\u{2063}')
-                .and_then(|line| line.strip_suffix('\u{2063}'))
-                .unwrap_or(line);
             (text.to_owned(), line.to_owned())
         }
     }
@@ -354,7 +382,10 @@ async fn the_next_model_request_holds_the_answer_and_none_of_a_custom_line() {
             )
             .await;
         }
-        assert_eq!(chat.last(), ("Second answer.".into(), "marked line".into()));
+        assert_eq!(
+            chat.last_custom(),
+            ("Second answer.".into(), "marked line".into())
+        );
         let prompts = models.prompts.lock();
         assert!(prompts[1].contains("First answer."), "{}", prompts[1]);
         assert!(!prompts[1].contains("marked line"), "{}", prompts[1]);
@@ -383,6 +414,198 @@ async fn a_template_belongs_to_one_conversation_and_one_gateway() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_template_set_while_the_model_works_is_under_that_answer() {
+    let chat = Chat::discord();
+    let fixture = Fixture::new().await;
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let models = Paced::new([Step {
+        pause: Some((reached, paused)),
+        ..step(0, answer("one"))
+    }]);
+    let runner = fixture.runner(&models, 1).await;
+    let set = async {
+        waiting.await.unwrap();
+        fixture.set(&in_chat(chat.kind), "set mid-turn").await;
+        resume.send(()).unwrap();
+    };
+    tokio::join!(chat.ask(&runner, "first"), set);
+    assert_eq!(chat.last_custom(), ("one".into(), "set mid-turn".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_of_one_group_direct_message_keep_their_own_templates() {
+    let chat = Chat::slack();
+    let fixture = Fixture::new().await;
+    let models = Paced::new([step(0, answer("one")), step(0, answer("two"))]);
+    let runner = fixture.runner(&models, 2).await;
+    let in_thread = |thread: &str| {
+        let mut scope = in_chat(ChatTransportKind::Slack);
+        scope.conversation.kind = ConversationKind::GroupDirectMessage;
+        scope.conversation.container = Some("t0123abc".to_owned());
+        scope.conversation.thread = Some(thread.to_owned());
+        scope
+    };
+    let (first, second) = (
+        in_thread("1700000000.000001"),
+        in_thread("1700000000.000002"),
+    );
+    fixture.set(&first, "first thread").await;
+    assert!(
+        fixture.show(&second).await["footerTemplate"]
+            .get("template")
+            .is_none()
+    );
+    let (status, _) = fixture
+        .patch(&second, json!({"reset":["footerTemplate"]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let ask = async |scope: &Scope| {
+        let mut inbound = chat.incoming("first", SystemTime::now());
+        inbound.conversation = scope.conversation.clone();
+        run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            inbound,
+            Arc::clone(&chat.driver),
+        )
+        .await;
+        chat.last()
+    };
+    assert_eq!(ask(&first).await, ("one".into(), "first thread".into()));
+    let (text, line) = ask(&second).await;
+    assert_eq!(text, "two");
+    assert!(line.contains(" · 1 step · "), "{line}");
+}
+
+#[test]
+fn a_session_spans_threads_only_where_the_route_pools_a_group_direct_message() {
+    let level = |level| crate::config::MemoryWindow {
+        level,
+        ..crate::tests::window()
+    };
+    let one_shot = route(model_config());
+    let by_thread =
+        crate::tests::persistent_route(model_config(), level(crate::config::MemoryLevel::Thread));
+    let pooled =
+        crate::tests::persistent_route(model_config(), level(crate::config::MemoryLevel::Channel));
+    for (route, kind, shared) in [
+        (&one_shot, ConversationKind::GroupDirectMessage, false),
+        (&by_thread, ConversationKind::GroupDirectMessage, false),
+        (&pooled, ConversationKind::GroupDirectMessage, true),
+        (&pooled, ConversationKind::Thread, false),
+    ] {
+        let [first, second] = ["1", "2"].map(|thread| {
+            route.session_key(&dekopon_broker_protocol::Conversation {
+                kind,
+                container: Some("t0123abc".to_owned()),
+                id: "g0123abc".to_owned(),
+                thread: Some(thread.to_owned()),
+            })
+        });
+        assert_eq!(first == second, shared, "{kind:?}");
+    }
+}
+
+struct Voice;
+
+impl crate::transport::AssetFetcher for Voice {
+    fn fetch(
+        &self,
+        _source: &crate::asset::AssetSourceRef,
+        _limit: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, crate::transport::TransportError>>
+    {
+        const VOICE: &[u8] = include_bytes!("../../../tests/fixtures/media/cat-meow-opus.ogg");
+        Box::pin(async { Ok(VOICE.to_vec()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_time_includes_the_model_that_listens_to_audio() {
+    let chat = Chat::discord();
+    let fixture = Fixture::new().await;
+    fixture
+        .set(
+            &in_chat(chat.kind),
+            "{{ model_time }},{{ tool_time }},{{ steps }}",
+        )
+        .await;
+    let mut listen = script_call("");
+    listen.tool_calls[0].function = dekopon_model::model::ModelFunctionCall {
+        name: "listen_to_chat_asset".to_owned(),
+        arguments: json!({"id": 1}).to_string(),
+    };
+    let models = Paced::new([
+        step(0, listen),
+        step(1000, answer("a cat")),
+        step(0, answer("done")),
+    ]);
+    let mut runner = fixture.runner(&models, 1).await;
+    let mut inbound = chat.incoming("first", SystemTime::now());
+    Arc::get_mut(&mut runner)
+        .unwrap()
+        .asset_fetchers
+        .insert(inbound.transport.clone(), Arc::new(Voice));
+    inbound.assets = vec![crate::asset::PendingAsset {
+        name: "note.ogg".to_owned(),
+        mime: "audio/ogg".to_owned(),
+        size: None,
+        source: Some(crate::asset::AssetSourceRef::Telegram {
+            file_id: "note".to_owned(),
+        }),
+    }];
+    let listener: ModelConfig = serde_json::from_value(json!({
+        "kind": "openaiCompatible", "name": "listener", "model": "listener",
+        "endpoint": "http://127.0.0.1:9/v1", "timeoutMs": 60_000,
+        "modalities": [{"audio": ["ogg"]}]
+    }))
+    .unwrap();
+    let route = crate::routes::BoundRoute {
+        listen_model: Some(Arc::new(listener)),
+        ..route(model_config())
+    };
+    run_session(runner, route, inbound, Arc::clone(&chat.driver)).await;
+    let (text, line) = chat.last_custom();
+    assert_eq!(text, "done");
+    let values: Vec<f64> = line.split(',').map(|n| n.parse().unwrap()).collect();
+    let [model_time, tool_time, steps] = values[..] else {
+        panic!("{line}");
+    };
+    assert!(tool_time >= 1.1, "{line}");
+    assert!(model_time >= tool_time.min(1.1) + 0.2 - 0.002, "{line}");
+    assert!((steps - 2.0).abs() < f64::EPSILON, "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_body_that_breaks_off_is_not_called_too_long() {
+    let fixture = Fixture::new().await;
+    let scope = in_chat(ChatTransportKind::Slack);
+    let token = signed(
+        &fixture.signer,
+        SETTINGS_PATCH_OPERATION,
+        scope,
+        Some(b"{}"),
+    );
+    let broken = futures_util::stream::iter([Err::<Vec<u8>, _>(std::io::Error::other("reset"))]);
+    let request = Request::builder()
+        .method(Method::PATCH)
+        .uri(SETTINGS_PATH)
+        .header("authorization", format!("Bearer {}", token.expose()))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(broken))
+        .unwrap();
+    let response = tower_service::Service::call(&mut fixture.router.clone(), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let reply = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(reply, "the patch could not be read; send it again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -546,6 +769,13 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
         };
         let mut inbound = chat.incoming("first", SystemTime::now() - Duration::from_secs(5));
         inbound.received_at -= Duration::from_secs(3);
+        inbound.arrival = inbound.arrival.and_then(|_| {
+            let sent = SystemTime::now() - Duration::from_secs(5);
+            Arrival::new(
+                sent.duration_since(UNIX_EPOCH).unwrap(),
+                inbound.received_at,
+            )
+        });
         let started = Instant::now();
         run_session(runner, route, inbound, Arc::clone(&chat.driver)).await;
         let real = started.elapsed().as_secs_f64();

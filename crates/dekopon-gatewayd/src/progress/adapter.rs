@@ -161,6 +161,18 @@ impl ProgressSink for ProgressAdapter {
         self.models.lock().children.push(upstream.to_owned());
     }
 
+    fn helper_model(&self, duration: std::time::Duration) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.model_time(duration);
+        }
+    }
+
+    fn tools_done(&self) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.tools_done();
+        }
+    }
+
     fn emit(&self, mut event: ProgressEvent) {
         self.tracking.progress(&event);
         if let Some(meter) = &mut self.models.lock().meter {

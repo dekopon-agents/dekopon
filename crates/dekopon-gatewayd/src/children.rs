@@ -16,7 +16,7 @@ use dekopon_process::{Limits as ShellLimits, ShellThreads};
 use crate::{
     calls::{Caller, LiveCalls, Origin, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
-    metering::ChatProviderGovernor,
+    metering::{ChatProviderGovernor, Reports},
     session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
 };
@@ -229,6 +229,7 @@ impl Children {
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
         }
+        let reports = parent.origin.progress.clone().map(Reports::Helping);
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
         let (answer, upstream) = ticket
@@ -237,7 +238,8 @@ impl Children {
                     let model = models
                         .client_bound(&config, model_runtime, child.model_watch())
                         .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
+                    let model =
+                        ChatProviderGovernor::wrap(model, &metering, &agent, &config, reports);
                     let upstream = model.model_key().upstream().to_owned();
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())

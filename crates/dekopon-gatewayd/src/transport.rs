@@ -3,7 +3,7 @@ use std::{
     fmt,
     ops::Range,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -64,10 +64,32 @@ pub(crate) struct InboundMessage {
     pub liveness: Option<LivenessTarget>,
     pub receive_span: tracing::Span,
     pub received_at: tokio::time::Instant,
+    pub arrival: Option<Arrival>,
     pub native_group: Option<String>,
     pub constituents: Vec<tracing::Span>,
     pub earlier: Vec<String>,
     pub tracking: crate::message_status::Tracking,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrival {
+    sent: SystemTime,
+    pub(crate) took: Duration,
+}
+
+impl Arrival {
+    pub(crate) fn new(sent_since_epoch: Duration, received: tokio::time::Instant) -> Option<Self> {
+        let sent = SystemTime::UNIX_EPOCH.checked_add(sent_since_epoch)?;
+        let received = SystemTime::now().checked_sub(received.elapsed())?;
+        Some(Self {
+            sent,
+            took: received.duration_since(sent).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.sent.elapsed().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -94,27 +116,6 @@ impl InboundMessage {
 
     pub(crate) fn slack_authored(&self) -> Option<&str> {
         self.slack_room_text.as_ref().map(SlackRoomText::authored)
-    }
-
-    pub(crate) fn sent_at(&self) -> Option<std::time::SystemTime> {
-        let id = self.message_id.native_id()?;
-        let since_epoch = match self.transport_kind {
-            ChatTransportKind::Slack => {
-                let (seconds, micros) = id.split_once('.')?;
-                Duration::from_secs(seconds.parse().ok()?)
-                    .checked_add(Duration::from_micros(micros.parse().ok()?))?
-            }
-            ChatTransportKind::Discord => {
-                const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-                Duration::from_millis((id.parse::<u64>().ok()? >> 22) + DISCORD_EPOCH_MS)
-            }
-            ChatTransportKind::Fauxlack
-            | ChatTransportKind::Telegram
-            | ChatTransportKind::Whatsapp
-            | ChatTransportKind::Github
-            | ChatTransportKind::Local => return None,
-        };
-        std::time::UNIX_EPOCH.checked_add(since_epoch)
     }
 
     pub(crate) fn is_slack_group_dm(&self) -> bool {

@@ -1608,3 +1608,44 @@ async fn replayed_reasoning_flushes_pre_model_text_and_streams_before_the_termin
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn blank_reasoning_details_are_not_first_content() {
+    for (delta, content) in [
+        (json!({"role":"assistant","content":""}), false),
+        (
+            json!({"reasoning":"","reasoning_details":[{"type":"reasoning.text","text":""}]}),
+            false,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]}),
+            false,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.summary","summary":"First"}]}),
+            true,
+        ),
+        (json!({"reasoning_content":"First"}), true),
+        (
+            json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"run","arguments":""}}]}),
+            true,
+        ),
+    ] {
+        let chunk = json!({"model":"vendor/model","choices":[{"delta":delta}]});
+        let server = MockServer::start(vec![MockResponse::sse(&format!(
+            "data: {chunk}\n\ndata: malformed\n\n"
+        ))]);
+        let mut call = crate::mock::ModelCall::default();
+        call.generate(
+            &crate::inference::ModelClient::OpenRouter(client(&server, Settings::default())),
+            &control(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            call.trace.field("timing.first_content_ms").is_some(),
+            content,
+            "{chunk}"
+        );
+    }
+}

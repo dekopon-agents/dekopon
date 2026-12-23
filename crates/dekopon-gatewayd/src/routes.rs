@@ -101,6 +101,25 @@ impl BoundRoute {
         self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
     }
 
+    pub(crate) fn session_thread<'a>(&self, conversation: &'a Conversation) -> Option<&'a str> {
+        let pooled = conversation.kind == ConversationKind::GroupDirectMessage
+            && self.claim_level() == Some(dekopon_broker_protocol::ConversationLevel::Channel);
+        conversation.thread.as_deref().filter(|_| !pooled)
+    }
+
+    pub(crate) fn session_key(&self, conversation: &Conversation) -> String {
+        let session = Conversation {
+            thread: self.session_thread(conversation).map(str::to_owned),
+            ..conversation.clone()
+        };
+        crate::follow::follow_key(
+            &self.transport,
+            self.agent.as_str(),
+            session.container.as_deref(),
+            &session.key(),
+        )
+    }
+
     pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
         let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
             crate::transport::slack::group_scope(

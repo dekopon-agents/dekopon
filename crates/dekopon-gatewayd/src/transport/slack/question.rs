@@ -2,9 +2,9 @@ use dekopon_agent::prompt::Question;
 use dekopon_core::AgentId;
 
 use super::{
-    AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
+    Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
     LivenessTarget, MessageId, ReplyTarget, SlackReplier, SlackTransport, Span, Subject,
-    TransportError, Value, bound_inbound, canonical_timestamp, json, record_conversation,
+    TransportError, Value, arrival, bound_inbound, canonical_timestamp, json, record_conversation,
 };
 
 const ACTION: &str = "dekopon-answer-";
@@ -34,6 +34,7 @@ pub(super) enum State {
 pub(crate) struct Press {
     pub transport: String,
     pub received: Span,
+    arrival: Option<Arrival>,
     key: String,
     subject: AttestedSubject,
     channel: String,
@@ -101,6 +102,7 @@ impl SlackTransport {
         Ok(Some(Press {
             transport: self.name.clone(),
             received: received.clone(),
+            arrival: arrival(action_ts, tokio::time::Instant::now()),
             key: format!("{channel}:{source}"),
             subject: AttestedSubject::one(subject).map_err(TransportError::Subject)?,
             channel: channel.to_owned(),
@@ -324,6 +326,7 @@ impl SlackReplier {
             },
             receive_span: press.received,
             received_at: tokio::time::Instant::now(),
+            arrival: press.arrival,
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),

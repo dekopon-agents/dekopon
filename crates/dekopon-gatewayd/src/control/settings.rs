@@ -2,8 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json,
-    body::{Body, HttpBody as _},
-    extract::State,
+    body::{Body, Bytes, HttpBody as _},
+    extract::{
+        DefaultBodyLimit, FromRequest as _, State,
+        rejection::{BytesRejection, FailedToBufferBody},
+    },
     http::{Method, Request, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
@@ -61,7 +64,7 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
         )
         .filter(|(_, route)| route.agent == scope.agent)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    let conversation = route.follow_key(&scope.conversation);
+    let conversation = route.session_key(&scope.conversation);
     if scope.transport_kind != ChatTransportKind::Slack
         || scope.conversation.kind != ConversationKind::DirectMessage
     {
@@ -153,7 +156,10 @@ fn invalid(error: &dyn std::error::Error) -> Response {
     text(StatusCode::BAD_REQUEST, line)
 }
 
-pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+pub(super) async fn patch(
+    State(state): State<Arc<Control>>,
+    mut request: Request<Body>,
+) -> Response {
     let assertion = match verify(
         &state,
         request.uri(),
@@ -189,17 +195,24 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let remaining = Duration::from_secs(assertion.expires_at).saturating_sub(now);
-    let bytes = match tokio::time::timeout(
-        remaining,
-        axum::body::to_bytes(request.into_body(), MAX_SETTINGS_BODY_BYTES),
-    )
-    .await
-    {
+    DefaultBodyLimit::max(MAX_SETTINGS_BODY_BYTES).apply(&mut request);
+    let bytes = match tokio::time::timeout(remaining, Bytes::from_request(request, &())).await {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(_error)) => {
+        Ok(Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)))) => {
             return text(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("the patch is over {MAX_SETTINGS_BODY_BYTES} bytes"),
+            );
+        }
+        Ok(Err(error)) => {
+            dekopon_core::warn_event!(
+                event: "control_settings_body_failed",
+                class: "body-read",
+                error: &error
+            );
+            return text(
+                StatusCode::BAD_REQUEST,
+                "the patch could not be read; send it again".to_owned(),
             );
         }
         Err(_elapsed) => {

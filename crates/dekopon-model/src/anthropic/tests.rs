@@ -241,14 +241,49 @@ async fn an_anthropic_stream_error_preserves_partial_usage_and_redacts_the_key()
 }
 
 #[tokio::test]
-async fn a_tool_call_is_first_content_and_the_message_frame_is_not() {
-    const TOOL: &str = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"id","name":"bash","input":{}}}
-
-"#;
-    const MALFORMED: &str = "data: malformed\n\n";
-    for (opened, content) in [("", false), (TOOL, true)] {
+async fn tool_calls_and_reasoning_are_first_content_and_empty_blocks_are_not() {
+    let opened = |block: serde_json::Value| serde_json::json!({"type":"content_block_start","index":0,"content_block":block});
+    let delta = |delta: serde_json::Value| serde_json::json!({"type":"content_block_delta","index":0,"delta":delta});
+    let thinking = opened(serde_json::json!({"type":"thinking","thinking":"","signature":""}));
+    for (events, content) in [
+        (vec![], false),
+        (
+            vec![opened(serde_json::json!({"type":"text","text":""}))],
+            false,
+        ),
+        (
+            vec![opened(serde_json::json!({"type":"later_kind","data":""}))],
+            false,
+        ),
+        (vec![thinking.clone()], false),
+        (
+            vec![
+                thinking.clone(),
+                delta(serde_json::json!({"type":"thinking_delta","thinking":""})),
+                delta(serde_json::json!({"type":"signature_delta","signature":"signed"})),
+            ],
+            false,
+        ),
+        (
+            vec![
+                thinking,
+                delta(serde_json::json!({"type":"thinking_delta","thinking":"First"})),
+            ],
+            true,
+        ),
+        (
+            vec![opened(
+                serde_json::json!({"type":"tool_use","id":"id","name":"bash","input":{}}),
+            )],
+            true,
+        ),
+    ] {
+        let events: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
         let server = MockServer::start(vec![MockResponse::sse(&format!(
-            "{START}{opened}{MALFORMED}"
+            "{START}{events}data: malformed\n\n"
         ))]);
         let mut call = ModelCall::default();
         call.generate(&client(&server), &control())
@@ -257,7 +292,8 @@ async fn a_tool_call_is_first_content_and_the_message_frame_is_not() {
         assert!(call.trace.field("timing.first_event_ms").is_some());
         assert_eq!(
             call.trace.field("timing.first_content_ms").is_some(),
-            content
+            content,
+            "{events}"
         );
     }
 }

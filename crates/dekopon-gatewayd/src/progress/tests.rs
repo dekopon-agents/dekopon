@@ -2973,6 +2973,9 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
         runtime: tokio::runtime::Handle::current(),
     };
     let sink = Arc::clone(&adapter) as Arc<dyn ProgressSink>;
+    adapter.custom_footer(templated(
+        "{{ model }} · {{ steps }} steps · {{ model_time is defined }}",
+    ));
 
     let outcome = tokio::task::spawn_blocking(move || {
         run_prompt_session(
@@ -3003,12 +3006,9 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
     }
     assert_eq!(notes, ["local-qwen is working on it"]);
     let footer = adapter.take_footer().unwrap();
-    assert!(
-        footer
-            .line()
-            .starts_with("parent-upstream + child-upstream · 2 steps · "),
-        "{}",
-        footer.line()
+    assert_eq!(
+        footer.line(),
+        "parent-upstream + child-upstream · 2 steps · True"
     );
 }
 
@@ -3852,11 +3852,66 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
 }
 
 fn listed(fields: &str) -> super::CustomFooter {
-    let now = tokio::time::Instant::now();
     super::CustomFooter {
         fields: Some(serde_json::from_str(fields).unwrap()),
         template: None,
-        timing: super::TurnTiming::start(now, now, None),
+        timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+    }
+}
+
+fn templated(source: &str) -> super::CustomFooter {
+    let templates = Arc::new(super::FooterTemplates::new(1));
+    templates.set("first".to_owned(), source.to_owned().try_into().unwrap());
+    super::CustomFooter {
+        fields: None,
+        template: Some(super::TemplateSlot {
+            templates,
+            conversation: "first".to_owned(),
+        }),
+        timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+    }
+}
+
+#[test]
+fn a_template_wins_over_a_saved_list_which_returns_when_it_fails_or_is_cleared() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    for (source, cleared, line, failed) in [
+        ("templated {{ steps }}", false, "templated 1", false),
+        ("templated {{ steps }}", true, "1 step", false),
+        (
+            "{% if steps == 1 %}{{ model + 1 }}{% endif %}",
+            false,
+            "1 step",
+            true,
+        ),
+    ] {
+        capture.clear();
+        let (adapter, _events, _) = note_adapter();
+        let footer = templated(source);
+        if cleared && let Some(slot) = &footer.template {
+            slot.templates.clear("first");
+        }
+        adapter.custom_footer(super::CustomFooter {
+            fields: listed(r#"["steps"]"#).fields,
+            ..footer
+        });
+        adapter.emit(finished());
+        assert_eq!(adapter.take_footer().unwrap().line(), line, "{source}");
+        let failures: Vec<_> = capture
+            .records()
+            .into_iter()
+            .filter(|record| record.field("event") == Some("footer_template_failed"))
+            .collect();
+        assert_eq!(failures.len(), usize::from(failed), "{source}");
+        if let Some(failure) = failures.first() {
+            assert_eq!(failure.field("error.type"), Some("engine"));
+            assert!(
+                failure
+                    .field("error")
+                    .unwrap()
+                    .contains("invalid operation")
+            );
+        }
     }
 }
 
@@ -3968,19 +4023,9 @@ async fn a_template_reads_exact_waits_without_retry_waits_or_double_counted_tool
     let recorded = |wanted: fn(&ProgressEvent) -> bool| events.iter().find(|e| wanted(e)).unwrap();
     let started = recorded(|event| matches!(event, ProgressEvent::ToolStarted { .. }));
     let ended = recorded(|event| matches!(event, ProgressEvent::ToolFinished { .. }));
-    let templates = Arc::new(super::FooterTemplates::new(1));
     let source = "{{ prepare }} {{ first_token }} {{ model_time }} {{ tool_time }} {{ retry_wait }} {{ work_time }} {{ arrival|default('?') }} {{ total|default('?') }}";
-    templates.set("first".to_owned(), source.to_owned().try_into().unwrap());
     let (adapter, _events, _) = note_adapter();
-    let admitted = Instant::now();
-    adapter.custom_footer(super::CustomFooter {
-        fields: None,
-        template: Some(super::TemplateSlot {
-            templates,
-            conversation: "first".to_owned(),
-        }),
-        timing: super::TurnTiming::start(admitted, admitted, None),
-    });
+    adapter.custom_footer(templated(source));
     let attempt = async |first: Option<u64>, rest: u64, outcome, wait| {
         let start = Instant::now();
         advance(Duration::from_millis(first.unwrap_or_default())).await;
@@ -4012,13 +4057,16 @@ async fn a_template_reads_exact_waits_without_retry_waits_or_double_counted_tool
     adapter.emit(started.clone());
     advance(Duration::from_secs(2)).await;
     adapter.emit(ended.clone());
-    adapter.emit(ProgressEvent::ModelTurn { turn: 2, of: 9 });
+    adapter.tools_done();
     advance(Duration::from_millis(500)).await;
     adapter.emit(ended.clone());
+    advance(Duration::from_secs(4)).await;
+    adapter.emit(ProgressEvent::ModelTurn { turn: 2, of: 9 });
+    adapter.helper_model(Duration::from_secs(10));
     attempt(Some(0), 1000, AttemptOutcome::Succeeded(None), None).await;
     adapter.emit(finished());
     assert_eq!(
         adapter.take_footer().unwrap().line(),
-        "1.2 7.8 2.5 2.5 7.0 13.2 ? ?"
+        "1.2 7.8 12.5 2.5 7.0 17.2 ? ?"
     );
 }

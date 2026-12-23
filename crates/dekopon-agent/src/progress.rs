@@ -263,6 +263,10 @@ pub trait ProgressSink: Send + Sync {
     fn child_started(&self, _model: &str) {}
 
     fn child_answered(&self, _upstream: &str) {}
+
+    fn helper_model(&self, _duration: Duration) {}
+
+    fn tools_done(&self) {}
 }
 
 #[cfg(test)]

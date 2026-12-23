@@ -405,6 +405,49 @@ enum EventKind {
     ReasoningTextDone,
 }
 
+impl EventKind {
+    fn carries_content(self, event: &Value) -> bool {
+        let filled = |value: Option<&Value>| value.is_some_and(crate::openai::has_output);
+        let part = |part: &Value| filled(part.get("text")) || filled(part.get("refusal"));
+        match self {
+            Self::ItemAdded | Self::ItemDone => {
+                let item = &event["item"];
+                match ItemKind::deserialize(&item["type"]) {
+                    Ok(ItemKind::FunctionCall) => true,
+                    Ok(ItemKind::Message | ItemKind::Reasoning) => {
+                        [&item["content"], &item["summary"]]
+                            .into_iter()
+                            .filter_map(Value::as_array)
+                            .flatten()
+                            .any(part)
+                    }
+                    Err(_unknown_kind) => false,
+                }
+            }
+            Self::ContentAdded
+            | Self::ContentDone
+            | Self::ReasoningPartAdded
+            | Self::ReasoningPartDone => part(&event["part"]),
+            Self::TextDelta
+            | Self::RefusalDelta
+            | Self::ArgumentsDelta
+            | Self::ReasoningDelta
+            | Self::ReasoningTextDelta => filled(event.get("delta")),
+            Self::ArgumentsDone => filled(event.get("arguments")),
+            Self::TextDone | Self::ReasoningDone | Self::ReasoningTextDone => {
+                filled(event.get("text"))
+            }
+            Self::Completed
+            | Self::Failed
+            | Self::Incomplete
+            | Self::Error
+            | Self::Created
+            | Self::InProgress
+            | Self::Queued => false,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct WireEvent {
     item: Option<Value>,
@@ -555,6 +598,7 @@ impl CodexReducer<'_> {
         if kind.is_none() && !failed {
             return Ok(ControlFlow::Continue(()));
         }
+        let carries_content = kind.is_some_and(|kind| kind.carries_content(&event));
         let mut event = WireEvent::deserialize(event)
             .map_err(|error| crate::diagnostic::decode_failure(self.secrets, error))?;
         if let Some(usage) = event
@@ -700,7 +744,7 @@ impl CodexReducer<'_> {
                 return Err(invalid_event("failed terminal response"));
             }
         }
-        if observe(StreamEvent::NonText).is_break() {
+        if observe(StreamEvent::non_text(carries_content)).is_break() {
             return Err(InferenceError::Cancelled);
         }
         Ok(ControlFlow::Continue(()))
@@ -2212,6 +2256,72 @@ mod tests {
                     | (InferenceError::Authentication(_), Expected::Authentication)
             ));
             assert_eq!(server.requests.lock().len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_opened_item_or_part_is_content_only_once_it_holds_some() {
+        for (event, content) in [
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"message","id":"m","content":[]}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"r","summary":[],"encrypted_content":"opaque"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"web_search_call"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.content_part.added","part":{"type":"output_text","text":"","annotations":[]}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_text.delta","delta":""}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"c","name":"bash","arguments":""}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"First"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_text.done","text":"First"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.content_part.done","part":{"type":"refusal","refusal":"No"}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"First"}]}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.output_text.delta","delta":"Answer"}"#,
+                true,
+            ),
+        ] {
+            let mut seen = Vec::new();
+            let _open = CodexReducer::default()
+                .apply_replay(event, &mut |event| {
+                    seen.push(match event {
+                        StreamEvent::Text(_) | StreamEvent::NonText => true,
+                        StreamEvent::Framing | StreamEvent::ModelVerified => false,
+                    });
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(seen, [content], "{event}");
         }
     }
 

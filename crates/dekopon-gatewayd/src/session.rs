@@ -61,7 +61,7 @@ use crate::{
         record::{GrantDigest, RoomMessage},
     },
     message_status::{Stage, Tracking},
-    metering::ChatProviderGovernor,
+    metering::{ChatProviderGovernor, Reports},
     progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -2327,11 +2327,7 @@ async fn run_admitted(
         conversation.recalled_turns = tracing::field::Empty,
         conversation.carried_assets = tracing::field::Empty,
     );
-    let timing = crate::progress::TurnTiming::start(
-        admission.admitted_at,
-        message.received_at,
-        message.sent_at(),
-    );
+    let timing = crate::progress::TurnTiming::start(admission.admitted_at, message.arrival);
     let Ended {
         outcome,
         failure,
@@ -2751,7 +2747,7 @@ async fn session_turn(
         (!shared_state && !shared_room).then(|| message.subject.name()),
     );
     let mut seal_key = if shared_room && message.is_slack_group_dm() {
-        key.slack_room(slack_history::room_thread(route, message))
+        key.slack_room(route.session_thread(&message.conversation))
     } else {
         key.clone()
     };
@@ -3151,7 +3147,7 @@ async fn session_turn(
     // The room scopes both replay and record tools. The live leg still belongs to the sender.
     let room = room_message
         .as_ref()
-        .map(|_| key.slack_room(slack_history::room_thread(route, message)));
+        .map(|_| key.slack_room(route.session_thread(&message.conversation)));
     let journal_key = room.as_ref().unwrap_or(&key);
     let grant = GrantDigest::of(&granted);
     let audience = match &room {
@@ -3633,7 +3629,7 @@ async fn session_turn(
     let template = crate::progress::takes_template(message.transport_kind).then(|| {
         crate::progress::TemplateSlot {
             templates: Arc::clone(&runner.footer_templates),
-            conversation: route.follow_key(&message.conversation),
+            conversation: route.session_key(&message.conversation),
         }
     });
     if fields.is_some() || template.is_some() {
@@ -3938,7 +3934,7 @@ async fn session_turn(
                             &metering,
                             &agent_id,
                             config,
-                            Some(Arc::clone(&adapter)),
+                            Some(Reports::Answering(Arc::clone(&adapter))),
                         )
                     })
             };
@@ -4236,7 +4232,13 @@ async fn session_turn(
                 models
                     .client_bound(config, model_runtime.clone(), listen_cancel)
                     .map(|model| {
-                        ChatProviderGovernor::wrap(model, &metering, &agent_id, config, None)
+                        ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent_id,
+                            config,
+                            Some(Reports::Helping(Arc::clone(&progress_sink))),
+                        )
                     })
                     .inspect_err(|error| {
                         dekopon_core::error_event!(
