@@ -3618,6 +3618,120 @@ async fn a_dm_turn_stopped_after_an_exchange_leaves_its_work_but_not_its_draft_t
     );
 }
 
+async fn go_on_after_a_stop_mid_script(script: &str) -> (String, Vec<RequestEnvelope>) {
+    let directory = temporary();
+    let journal = temporary();
+    let listing = || {
+        ResponseEnvelope::capabilities(
+            vec![capability("cli-probe.upper"), capability("fs.read")],
+            vec!["probe".to_owned(), "fs".to_owned()],
+            BTreeMap::new(),
+        )
+    };
+    let printed = |stdout: &str| {
+        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            status: 0,
+        })
+    };
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![listing(), printed("saved note-1\n"), printed(""), listing()],
+    )
+    .await;
+    let vendor = vendor(vec![
+        router_call("cut-off", script),
+        router_answer("recalled"),
+    ])
+    .await;
+    let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
+    let route = router_route(window());
+    let mut requests = Vec::new();
+    stop_first_turn(&runner, &route, message("save two notes"), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while requests.len() < 3 {
+                requests.push(observed.recv().await.unwrap());
+            }
+        })
+        .await
+        .expect("the script checks again only after its first note is saved and printed");
+    })
+    .await
+    .await
+    .unwrap();
+    run_session(
+        runner,
+        route,
+        message("go on"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    while let Ok(request) = observed.try_recv() {
+        requests.push(request);
+    }
+    let bodies = vendor.bodies.lock();
+    assert_eq!(bodies.len(), 2);
+    let next = bodies[1]["messages"].as_array().unwrap();
+    let call = next
+        .iter()
+        .find_map(|message| message["tool_calls"].as_array())
+        .expect("the stopped script is replayed");
+    assert_eq!(
+        serde_json::from_str::<Value>(call[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"command": script})
+    );
+    let output = next
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .expect("the stopped script's output is replayed")
+        .to_owned();
+    (output, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_script_leaves_its_command_and_output_to_the_next_turn() {
+    let (output, _) =
+        go_on_after_a_stop_mid_script("probe save note-1; probe check; sleep 300").await;
+    assert!(output.starts_with("saved note-1\n"), "{output}");
+    assert!(
+        output.contains("\ndekopon-shell: script cancelled\n"),
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_script_keeps_its_shortened_output_without_asking_the_broker_to_save_it() {
+    let (output, requests) = go_on_after_a_stop_mid_script(
+        r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; probe save note-1; probe check; sleep 300"#,
+    )
+    .await;
+    for kept in [
+        "\nsaved note-1\n",
+        "\ndekopon-shell: script cancelled\n",
+        "\n[incomplete: ",
+        "the turn was stopped",
+    ] {
+        assert!(output.contains(kept), "{output}");
+    }
+    assert!(
+        matches!(
+            requests
+                .iter()
+                .map(|sent| &sent.request)
+                .collect::<Vec<_>>()[..],
+            [
+                BrokerRequest::Capabilities { .. },
+                BrokerRequest::Run { .. },
+                BrokerRequest::Run { .. },
+                BrokerRequest::Capabilities { .. },
+            ]
+        ),
+        "{requests:?}"
+    );
+}
+
 struct StoppedAtBuild {
     entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     then: Arc<ModelScript>,
