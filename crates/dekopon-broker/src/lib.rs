@@ -838,6 +838,7 @@ pub struct SecretUseBinding {
     pub capabilities: BTreeSet<CapabilityId>,
     pub sink: SecretSinkKind,
     pub basic_username: Option<String>,
+    pub header: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_methods: Vec<String>,
     pub allowed_paths: Vec<dekopon_capability::HttpPathRule>,
@@ -855,6 +856,7 @@ impl SecretUseBinding {
             secret: self.secret.clone(),
             sink: self.sink,
             basic_username: self.basic_username.clone(),
+            header: self.header.clone(),
             allowed_hosts: self.allowed_hosts.clone(),
             allowed_methods: self.allowed_methods.clone(),
             allowed_paths: self.allowed_paths.clone(),
@@ -874,6 +876,7 @@ impl SecretUseBinding {
                 username: self.basic_username.clone()?,
             }),
             SecretSinkKind::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
+            SecretSinkKind::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => None,
         }
     }
@@ -1112,6 +1115,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition => true,
                     // The runner sends these requests; the capability itself never reaches the host.
                     SecretSinkKind::VmEgressProfile => false,
@@ -3502,6 +3506,7 @@ impl Broker {
                             SecretSinkKind::HttpBearer
                             | SecretSinkKind::HttpBasic
                             | SecretSinkKind::HttpBot
+                            | SecretSinkKind::HttpHeader
                             | SecretSinkKind::VmPrecondition => self
                                 .select_binding(context.actor(), capability, binding)
                                 .is_some_and(|selected| {
@@ -3601,6 +3606,7 @@ impl Broker {
             encoded.text("secretCapability", capability.as_str());
             encoded.text("secretSink", &binding.sink.to_string());
             encoded.optional_text("secretBasicUsername", binding.basic_username.as_deref());
+            encode_secret_header(&mut encoded, binding);
             let mut hosts = binding.allowed_hosts.clone();
             hosts.sort();
             hosts.dedup();
@@ -4113,6 +4119,7 @@ impl Broker {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
             SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant)?,
             SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant)?,
+            SecretSinkKind::HttpHeader => BoundCredential::secret_header(bytes, grant)?,
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => {
                 return Err(CredentialFailure::Binding);
             }
@@ -4852,6 +4859,13 @@ fn risk_tag(value: RiskLevel) -> u8 {
         RiskLevel::Medium => 1,
         RiskLevel::High => 2,
         RiskLevel::Critical => 3,
+    }
+}
+
+// Absence encodes nothing, so a binding without a header keeps the digest its stored history carries.
+fn encode_secret_header(encoded: &mut AuthorityEncoder, binding: &SecretUseBinding) {
+    if let Some(header) = &binding.header {
+        encoded.text("secretHeader", header);
     }
 }
 

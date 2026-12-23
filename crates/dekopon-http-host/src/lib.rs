@@ -521,6 +521,7 @@ pub enum ConfigurationError {
 
 #[derive(Clone)]
 pub struct BoundCredential {
+    header_name: HeaderName,
     header_value: Redacted<String>,
     assertion: Option<HttpAssertion>,
     companion_header: Option<(HeaderName, Redacted<String>)>,
@@ -580,6 +581,7 @@ impl fmt::Debug for BoundCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BoundCredential")
+            .field("header_name", &self.header_name)
             .field("header_value", &self.header_value)
             .field(
                 "companion_header",
@@ -634,6 +636,7 @@ impl BoundCredential {
         let echo_value = SecretBytes::new(secret.expose().as_bytes().to_vec());
         let header_value = Redacted::new(format!("{scheme} {}", secret.expose()));
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value,
             assertion: None,
             companion_header: None,
@@ -664,6 +667,7 @@ impl BoundCredential {
             });
         }
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value: Redacted::new(String::new()),
             assertion: Some(HttpAssertion {
                 method,
@@ -750,19 +754,36 @@ impl BoundCredential {
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
-        Self::secret_token(SecretSinkKind::HttpBearer, "Bearer", secret, grant)
+        Self::secret_token(SecretSinkKind::HttpBearer, "Bearer ", secret, grant)
     }
 
     pub fn secret_bot(
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
-        Self::secret_token(SecretSinkKind::HttpBot, "Bot", secret, grant)
+        Self::secret_token(SecretSinkKind::HttpBot, "Bot ", secret, grant)
+    }
+
+    pub fn secret_header(
+        secret: SecretBytes,
+        grant: &SecretUseGrant,
+    ) -> Result<Self, ConfigurationError> {
+        let header_name = grant
+            .header
+            .as_deref()
+            .and_then(|name| name.parse().ok())
+            .ok_or(ConfigurationError::InvalidCredential {
+                reason: "header secret use requires a valid header name",
+            })?;
+        Ok(Self {
+            header_name,
+            ..Self::secret_token(SecretSinkKind::HttpHeader, "", secret, grant)?
+        })
     }
 
     fn secret_token(
         sink: SecretSinkKind,
-        scheme: &str,
+        prefix: &str,
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
@@ -795,8 +816,9 @@ impl BoundCredential {
                 reason: "token secret must be bounded and free of whitespace or controls",
             });
         }
-        let rendered = format!("{scheme} {token}");
+        let rendered = format!("{prefix}{token}");
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
             assertion: None,
             companion_header: None,
@@ -843,6 +865,7 @@ impl BoundCredential {
         let encoded = STANDARD.encode(&pair);
         let rendered = format!("Basic {encoded}");
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
             assertion: None,
             companion_header: None,
@@ -947,7 +970,7 @@ impl BoundCredential {
         })
     }
 
-    fn render(&self) -> Result<HeaderValue, HttpError> {
+    fn render(&self) -> Result<(HeaderName, HeaderValue), HttpError> {
         #[allow(
             clippy::map_err_ignore,
             reason = "`InvalidHeaderValue` reports only that parsing failed, and `bearer` already \
@@ -957,7 +980,7 @@ impl BoundCredential {
         let mut value = HeaderValue::from_str(self.header_value.expose())
             .map_err(|_| http_error(ErrorCode::Internal, "credential could not be rendered"))?;
         value.set_sensitive(true);
-        Ok(value)
+        Ok((self.header_name.clone(), value))
     }
 
     fn pushes_egress(&self) -> bool {
@@ -1495,7 +1518,8 @@ impl BufferedHttpClient {
             usage: None,
         });
         if let Some(header) = credential_header {
-            prepared.headers.insert(AUTHORIZATION, header?);
+            let (name, value) = header?;
+            prepared.headers.insert(name, value);
             // The companion header is inserted only after accounting, alongside the bearer token,
             // so it never counts against the guest's byte grant.
             if let Some(companion) = self
@@ -1709,7 +1733,12 @@ impl BufferedHttpClient {
             let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
                 http_error(ErrorCode::InvalidHeader, "request header name is invalid")
             })?;
-            if is_forbidden_request_header(&name) {
+            if is_forbidden_request_header(&name)
+                || self
+                    .credential
+                    .as_ref()
+                    .is_some_and(|credential| credential.header_name == name)
+            {
                 return Err(http_error(
                     ErrorCode::InvalidHeader,
                     "request header is broker-owned or hop-by-hop",
@@ -2308,7 +2337,7 @@ fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool
 }
 
 const LATER_HEADERS: usize = [
-    "authorization",
+    "credential",
     "credential companion",
     EGRESS_PUSH_HEADER,
     VM_PRECONDITION_HEADER,
@@ -2347,7 +2376,8 @@ fn user_agent(headers: &HeaderMap) -> Result<HeaderValue, HttpError> {
         .map_err(|_| http_error(ErrorCode::InvalidHeader, "request user agent is invalid"))
 }
 
-fn is_forbidden_request_header(name: &HeaderName) -> bool {
+#[must_use]
+pub fn is_forbidden_request_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "authorization"
@@ -3963,6 +3993,7 @@ mod tests {
             secret: "drn:secret:api/credential".parse().expect("canonical DRN"),
             sink,
             basic_username: username.map(str::to_owned),
+            header: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: vec!["GET".to_owned()],
             allowed_paths: vec![HttpPathRule::Exact {
@@ -5004,6 +5035,68 @@ mod tests {
         let evidence = client.into_evidence();
         assert_eq!(evidence[0].status, Some(200));
         assert!(evidence[0].response_bytes > 0);
+        server.join();
+    }
+
+    fn header_grant(authority: &str) -> SecretUseGrant {
+        SecretUseGrant {
+            header: Some("X-Api-Key".to_owned()),
+            ..secret_grant(authority, SecretSinkKind::HttpHeader, None, "/echo")
+        }
+    }
+
+    #[test]
+    fn a_header_secret_passes_the_bearer_shape_checks() {
+        let grant = header_grant("api.example.test");
+        for secret in [
+            "too-short",
+            "sixteen bytes with spaces",
+            "sixteen-bytes\r\nx: y",
+        ] {
+            let error = BoundCredential::secret_header(SecretBytes::new(secret.into()), &grant)
+                .expect_err("a malformed key is refused");
+            assert!(!error.to_string().contains(secret), "{error}");
+        }
+        BoundCredential::secret_header(SecretBytes::new(b"fixture-header-key".to_vec()), &grant)
+            .expect("a token-shaped key is accepted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_echoed_header_secret_is_discarded() {
+        let server = LoopbackServer::once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\nfixture-header-key",
+        );
+        let authority = server.authority().to_owned();
+        let secret = header_grant(&authority);
+        let credential = BoundCredential::secret_header(
+            SecretBytes::new(b"fixture-header-key".to_vec()),
+            &secret,
+        )
+        .expect("valid fixture credential");
+        let mut client = BufferedHttpClient::authorized_with_secret_credential(
+            grant(authority.clone(), "GET"),
+            secret,
+            credential,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .expect("valid fixture authorization");
+        let error = client
+            .send(Request {
+                method: "GET".to_owned(),
+                uri: format!("http://{authority}/echo"),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("an echoed key is never returned");
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert!(!error.message.contains("fixture-header-key"), "{error}");
+        assert!(
+            server
+                .request_text()
+                .contains("x-api-key: fixture-header-key")
+        );
         server.join();
     }
 

@@ -1104,6 +1104,7 @@ fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLo
             SecretUseProposal::HttpBearer { secret }
         }
         Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
+        Some(SecretUseProposal::HttpHeader { .. }) => SecretUseProposal::HttpHeader { secret },
         Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
             secret,
             username: username.clone(),

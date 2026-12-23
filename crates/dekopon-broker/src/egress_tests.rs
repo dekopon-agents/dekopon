@@ -183,6 +183,7 @@ fn runner_binding(authority: &str) -> SecretUseBinding {
         capabilities: [capability()].into(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.to_owned()],
         allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
         allowed_paths: vec![HttpPathRule::SegmentPrefix {

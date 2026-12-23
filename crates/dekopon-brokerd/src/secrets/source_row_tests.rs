@@ -532,6 +532,7 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
         secret: ASSERTION_DRN.parse().unwrap(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.clone()],
         allowed_methods: vec!["POST".to_owned()],
         allowed_paths: vec![HttpPathRule::SegmentPrefix {

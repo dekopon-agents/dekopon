@@ -117,6 +117,16 @@ As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owne
 (`reader-may-select-archive`) and a binding, or the broker denies the call.
 Refusals conceal which names exist, but a public DRN can reveal its purpose.
 
+When a service takes its key in its own header, name that header in the secret-map binding. The key
+is sent bare.
+
+```yaml
+- id: search
+  capabilities: [search.web]
+  sink: httpHeader
+  header: X-Subscription-Token
+```
+
 `dekopon-brokerd check` prints who may hold each credential, even from a templated secret map.
 
 For two GitHub organizations, install the app in each. Create two `githubApp` entries with

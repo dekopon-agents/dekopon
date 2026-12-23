@@ -1807,6 +1807,7 @@ pub(super) fn secret_binding(
         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![HttpPathRule::Exact {
@@ -2134,6 +2135,7 @@ async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_
                         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                         sink: SecretSinkKind::HttpBearer,
                         basic_username: None,
+                        header: None,
                         allowed_hosts: vec![authority.clone()],
                         allowed_methods: vec!["GET".to_owned()],
                         allowed_paths: vec![HttpPathRule::Exact {
@@ -2251,6 +2253,7 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
                 capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec![authority.clone()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -2363,6 +2366,7 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
                     capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                     sink: SecretSinkKind::HttpBearer,
                     basic_username: None,
+                    header: None,
                     allowed_hosts: vec!["127.0.0.1:9".to_owned()],
                     allowed_methods: vec!["GET".to_owned()],
                     allowed_paths: vec![HttpPathRule::Exact {
@@ -2460,6 +2464,7 @@ fn basic_secret_broker(
                 capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBasic,
                 basic_username: Some(username.to_owned()),
+                header: None,
                 allowed_hosts: vec![authority.to_owned()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
