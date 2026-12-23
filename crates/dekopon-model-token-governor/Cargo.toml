@@ -1,6 +1,6 @@
 [package]
 name = "dekopon-model-token-governor"
-description = "In-memory token budgets and per-call metering for Dekopon model traffic"
+description = "Token budgets and per-call metering for Dekopon model traffic"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 [dependencies]
 dekopon-concurrency.workspace = true
 dekopon-core.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

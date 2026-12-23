@@ -139,9 +139,8 @@ An agent can have a token budget, and its own model calls and its proxied calls 
 reserves an estimate before it's sent and settles to the reported usage, so concurrent sessions
 can't both pass and overspend. A call costs raw input plus output, and cached input counts in full:
 a coding agent re-sends its whole cached context on every request, so size its budget for that, not
-for chat. Budgets live in gateway memory. Restoring them at boot from the telemetry store is best
-effort, under-counts whatever the exporter dropped, and assumes one gateway at a time, which the
-chart guarantees by never running two pods at once.
+for chat. The durable store keeps a row per budgeted call, so a restart hands back nothing already
+spent. A call cut off by a crash is charged its estimate: the provider may have billed it.
 
 ## Accepted implementation decisions
 

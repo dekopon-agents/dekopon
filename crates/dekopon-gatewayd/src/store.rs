@@ -4,6 +4,7 @@ mod mail;
 mod record;
 mod schema;
 mod settings;
+mod spend;
 pub(crate) use mail::{Delivery, Listed, MailAddress, MailStore, MailText, Message};
 pub(crate) use settings::SettingsWriteError;
 
@@ -466,6 +467,21 @@ impl DurableStore {
             )
             .map(drop)
             .map_err(StoreError::from);
+        result.map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
+    #[track_caller]
+    fn serving<T>(
+        &self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreFailed> {
+        if self.fatal.first.lock().is_none() {
+            return Err(StoreFailed);
+        }
+        let result = work(&mut self.connection.lock());
         result.map_err(|error| {
             self.failed(error);
             StoreFailed

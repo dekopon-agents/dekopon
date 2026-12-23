@@ -1748,7 +1748,8 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
                         )
                         | InferenceError::DeadlineExceeded
                         | InferenceError::Cancelled
-                        | InferenceError::OverBudget(_) => None,
+                        | InferenceError::OverBudget(_)
+                        | InferenceError::Unsaved(_) => None,
                     };
                     (error.kind().as_str(), status)
                 }

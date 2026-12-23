@@ -31,11 +31,13 @@ use axum::{
     routing::post,
 };
 use bytes::Bytes;
+use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, Redacted, VM_SESSION_HEADER, VmSession};
 use dekopon_model::wire::{Field, PeekError, RequestPeek};
 use dekopon_model_auth::chatgpt::{CredentialFile, RefreshClient};
 use dekopon_model_token_governor::{
-    Call, Estimate, Metering, ModelUsage, Outcome, Sizes, Tokens, Via,
+    Admission, Call, Estimate, Metering, ModelUsage, NotAdmitted, Outcome, Sizes, Tokens, Unsaved,
+    Via,
 };
 use tracing::{Instrument as _, Span, field::Empty};
 
@@ -49,6 +51,7 @@ const MAX_LABEL_BYTES: usize = 128;
 pub const PING_INTERVAL: Duration = Duration::from_secs(20);
 pub const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ERROR_BYTES: usize = 64 * 1024;
+const UNSAVED: &str = "the gateway could not save this call against its agent's token budget, so the call was not sent. Try it again in a minute.";
 const PASSED_HEADERS: [&str; 3] = ["anthropic-version", "anthropic-beta", "x-request-id"];
 const RETURNED_HEADERS: [&str; 5] = [
     "content-type",
@@ -508,9 +511,9 @@ async fn call(
             None,
             model.reserve,
         );
-        match proxy.metering.admit(call, estimate) {
+        match admit(proxy, dialect, call, estimate, &span.inner).await {
             Ok(admission) => Some(admission),
-            Err(refusal) => return span.refused(dialect.refusal(&refusal)),
+            Err(refusal) => return span.refused(refusal),
         }
     };
     let upstream = match send(&proxy.http, model, dialect, headers, Bytes::from(rewritten)).await {
@@ -534,6 +537,30 @@ async fn call(
         }
     };
     respond(proxy, dialect, upstream, admission, span).await
+}
+
+async fn admit(
+    proxy: &ModelProxy,
+    dialect: Dialect,
+    call: Call,
+    estimate: Estimate,
+    span: &Span,
+) -> Result<Admission, Response> {
+    let metering = Arc::clone(&proxy.metering);
+    let span = span.clone();
+    match offload(move || span.in_scope(|| metering.admit(call, estimate))).await {
+        Ok(Ok(admission)) => Ok(admission),
+        Ok(Err(NotAdmitted::OverBudget(refusal))) => Err(dialect.refusal(&refusal)),
+        Ok(Err(NotAdmitted::Unsaved(Unsaved))) => Err(dialect.sandbox(Problem::Upstream, UNSAVED)),
+        Err(error) => {
+            dekopon_core::error_event!(
+                target: "model",
+                event: "proxy_admission_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
+            Err(dialect.sandbox(Problem::Upstream, UNSAVED))
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -635,7 +662,7 @@ async fn respond(
     proxy: &ModelProxy,
     dialect: Dialect,
     upstream: reqwest::Response,
-    admission: Option<dekopon_model_token_governor::Admission>,
+    admission: Option<Admission>,
     mut span: CallSpan,
 ) -> Response {
     let status = upstream.status();

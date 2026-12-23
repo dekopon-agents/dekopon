@@ -1745,6 +1745,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-test-support",
  "parking_lot 0.13.0",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

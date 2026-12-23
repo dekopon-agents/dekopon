@@ -10,19 +10,6 @@ pub struct Budget {
     models: Option<BTreeSet<String>>,
     meters: Vec<Meter>,
     reserved: Tokens,
-    restoring: Option<Restore>,
-}
-
-#[derive(Clone, Debug)]
-struct Restore {
-    initial: Vec<MeterSpec>,
-    live: Vec<(UnixMillis, Change)>,
-}
-
-#[derive(Clone, Debug)]
-enum Change {
-    Charge(Tokens),
-    Limits(Vec<MeterSpec>),
 }
 
 #[must_use]
@@ -51,7 +38,6 @@ impl Budget {
             models,
             meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
             reserved: Tokens(0),
-            restoring: None,
         }
     }
 
@@ -117,11 +103,6 @@ impl Budget {
         for meter in &mut self.meters {
             meter.charge(at, actual);
         }
-        if actual.0 > 0
-            && let Some(restore) = &mut self.restoring
-        {
-            restore.live.push((at, Change::Charge(actual)));
-        }
     }
 
     pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
@@ -130,9 +111,6 @@ impl Budget {
         }
         for (meter, spec) in self.meters.iter_mut().zip(specs) {
             meter.reload_limits(now, *spec);
-        }
-        if let Some(restore) = &mut self.restoring {
-            restore.live.push((now, Change::Limits(specs.to_vec())));
         }
     }
 
@@ -187,45 +165,17 @@ impl Budget {
             .unwrap_or_default()
     }
 
-    fn restore_snapshot(&self) -> Restore {
-        Restore {
-            initial: self.meters.iter().map(|meter| *meter.spec()).collect(),
-            live: Vec::new(),
+    pub fn restore(&mut self, since: UnixMillis, mut history: Vec<(UnixMillis, Tokens)>) {
+        // A credit meter restarted in the past would come back full, whatever its initial credit.
+        if history.is_empty() {
+            return;
         }
-    }
-
-    pub(crate) fn begin_restore(&mut self) {
-        self.restoring = Some(self.restore_snapshot());
-    }
-
-    pub(crate) fn abandon_restore(&mut self) {
-        self.restoring = None;
-    }
-
-    pub fn restore(
-        &mut self,
-        since: UnixMillis,
-        history: impl Iterator<Item = (UnixMillis, Tokens)>,
-    ) {
-        let mut charges = history.collect::<Vec<_>>();
-        charges.sort_by_key(|(at, _)| *at);
-        let restore = self
-            .restoring
-            .take()
-            .unwrap_or_else(|| self.restore_snapshot());
-        self.meters = restore
-            .initial
-            .into_iter()
-            .map(|spec| Meter::new(spec, since))
-            .collect();
-        for (at, spent) in charges {
+        history.sort_by_key(|(at, _)| *at);
+        for meter in &mut self.meters {
+            *meter = Meter::new(*meter.spec(), since);
+        }
+        for (at, spent) in history {
             self.charge(at, spent);
-        }
-        for (at, change) in restore.live {
-            match change {
-                Change::Charge(spent) => self.charge(at, spent),
-                Change::Limits(specs) => self.reload_limits(at, &specs),
-            }
         }
     }
 }

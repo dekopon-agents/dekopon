@@ -826,6 +826,7 @@ struct Timing {
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
+    token_budget: Option<u64>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
     first_delta_hold: Option<ModelHold>,
@@ -1021,6 +1022,12 @@ async fn boot_with(
     }
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
+    }
+    if let Some(limit) = timing.token_budget {
+        config["sessions"]["durable"] = json!({"path": directory.path().join("state.sqlite")});
+        config["metering"] = json!({"budgets": {AGENT: {
+            "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
+        }}});
     }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
@@ -2403,6 +2410,9 @@ async fn a_healthy_chat_serves_during_peer_recovery_then_fatal_failure_exits_non
     );
     fixture.shutdown().await;
 }
+
+#[path = "gateway/budgets.rs"]
+mod budgets;
 
 #[path = "gateway/env_file.rs"]
 mod env_file;

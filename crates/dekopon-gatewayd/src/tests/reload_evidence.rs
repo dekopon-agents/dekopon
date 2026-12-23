@@ -4,7 +4,7 @@ use super::*;
 async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
     use dekopon_model_token_governor::{
-        Call, Estimate, ModelUsage, Outcome, Tokens, UnixMillis, Via,
+        Call, Estimate, ModelUsage, NotAdmitted, Outcome, Tokens, UnixMillis, Via,
     };
     use dekopon_test_support::BrokerFixture;
 
@@ -57,6 +57,11 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
             },
         )
     };
+    let remaining = |n| match admit(n) {
+        Err(NotAdmitted::OverBudget(refusal)) => refusal.remaining,
+        Err(NotAdmitted::Unsaved(unsaved)) => panic!("{unsaved}"),
+        Ok(_) => panic!("{n} tokens fit"),
+    };
     let balances = || {
         metering
             .statuses(&call.agent)
@@ -72,7 +77,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
         ..Default::default()
     });
     first.settle(Outcome::Succeeded);
-    assert_eq!(admit(20).err().unwrap().remaining, -10);
+    assert_eq!(remaining(20), -10);
 
     config["metering"]["budgets"]["reviewer"]["meters"] = meters(150);
     write_config(root.path(), &config);
@@ -81,7 +86,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     reconcile_to_prepare(&mut gateway, &mut broker).await;
     let held = admit(30).unwrap();
     assert_eq!(balances(), [(150, 110); 4]);
-    assert_eq!(admit(20).err().unwrap().remaining, 10);
+    assert_eq!(remaining(20), 10);
 
     let digest = gateway.digest_for_test();
     fs::write(&path, "metering: [").unwrap();
@@ -93,14 +98,14 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     config["metering"]["budgets"]["reviewer"]["meters"] = meters(100);
     write_config(root.path(), &config);
     reconcile_to_prepare(&mut gateway, &mut broker).await;
-    assert_eq!(admit(20).err().unwrap().remaining, -40);
+    assert_eq!(remaining(20), -40);
     held.observe_usage(ModelUsage {
         input_tokens: Some(15),
         ..Default::default()
     });
     held.settle(Outcome::Succeeded);
     assert_eq!(balances(), [(100, 125); 4]);
-    assert_eq!(admit(20).err().unwrap().remaining, -25);
+    assert_eq!(remaining(20), -25);
 }
 
 #[tokio::test]
