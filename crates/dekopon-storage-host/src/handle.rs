@@ -74,15 +74,6 @@ pub(crate) struct PlannedMutation {
     changes: Vec<PlannedChange>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct OperationEvidence {
-    pub(crate) operations: u64,
-    pub(crate) syncs: u64,
-    pub(crate) quota_denials: u64,
-    pub(crate) read_bytes: u64,
-    pub(crate) write_bytes: u64,
-}
-
 pub struct StorageHandle {
     pub(crate) interface: StorageInterface,
     pub(crate) access: StorageAccess,
@@ -101,7 +92,7 @@ pub struct StorageHandle {
     native_loaded_bytes: u64,
     pub(crate) write_bytes: u64,
     pub(crate) entropy_bytes: u64,
-    pub(crate) evidence: OperationEvidence,
+    pub(crate) evidence: StorageEvidence,
     reservation: Option<Reservation>,
     lease: Option<FileLockGuard>,
     finalized: bool,
@@ -157,7 +148,7 @@ impl StorageHandle {
             native_loaded_bytes: 0,
             write_bytes: 0,
             entropy_bytes: 0,
-            evidence: OperationEvidence::default(),
+            evidence: StorageEvidence::default(),
             reservation: Some(reservation),
             lease: Some(lease),
             finalized: false,
@@ -688,7 +679,7 @@ impl StorageHandle {
         }
         self.finalized = true;
         self.lease.take();
-        self.make_evidence()
+        std::mem::take(&mut self.evidence)
     }
     pub fn finish_read(self) -> Result<StorageEvidence, StorageHostError> {
         if self.failed {
@@ -717,16 +708,6 @@ impl StorageHandle {
         self.handles.clear();
         for _ in 0..count {
             self.ledger.release_handle();
-        }
-    }
-
-    fn make_evidence(&self) -> StorageEvidence {
-        StorageEvidence {
-            operations: self.evidence.operations,
-            syncs: self.evidence.syncs,
-            quota_denials: self.evidence.quota_denials,
-            read_bytes: self.evidence.read_bytes,
-            write_bytes: self.evidence.write_bytes,
         }
     }
 }

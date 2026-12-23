@@ -972,6 +972,7 @@ mod tests {
             secret: "drn:secret:example/granted".parse().expect("valid fixture"),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec!["api.example.test".to_owned()],
             allowed_methods: vec!["GET".to_owned()],
             allowed_paths: vec![HttpPathRule::Exact { path: "/".into() }],
