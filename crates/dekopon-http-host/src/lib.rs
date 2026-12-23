@@ -1952,9 +1952,9 @@ impl BufferedHttpClient {
         } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
         let mut redactor = match metadata {
             ResponseMetadata::Ordinary => None,
-            ResponseMetadata::SignedDownload if status != 302 => {
-                Some(signed_download::ApiRedactor::new(&mut headers)?)
-            }
+            ResponseMetadata::SignedDownload if status != 302 => Some(
+                signed_download::ApiRedactor::new(&mut headers, self.body_reserve.clone())?,
+            ),
             ResponseMetadata::SignedDownload => None,
         };
         let output_head = returned_head_bytes(&headers);

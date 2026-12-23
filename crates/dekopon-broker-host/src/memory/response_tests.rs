@@ -80,7 +80,7 @@ impl Host {
 
     fn arguments(&self, path: usize) -> Value {
         let authority = self.listener.local_addr().unwrap();
-        json!({"uri": format!("http://{authority}/{path}"), "catchError": true})
+        json!({"uri": format!("http://{authority}/{path}")})
     }
 
     fn call(
@@ -125,11 +125,16 @@ impl Host {
     }
 
     async fn accept(&self, body_bytes: usize) -> (usize, TcpStream) {
-        let (mut stream, _) = self.listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
-        }
+        let (mut stream, request) = tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut stream, _) = self.listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            (stream, request)
+        })
+        .await
+        .expect("the call sends its request");
         let path = std::str::from_utf8(&request)
             .unwrap()
             .split(['/', ' '])
@@ -148,6 +153,8 @@ impl Host {
 
     async fn fetch(&self, body_bytes: usize) -> (Outcome, Option<Value>) {
         let (inputs, mut stdout) = piped();
+        let mut arguments = self.arguments(0);
+        arguments["catchError"] = true.into();
         let serve = async {
             let (_, mut stream) = self.accept(body_bytes).await;
             // A refused call hangs up before the whole body is sent.
@@ -158,11 +165,8 @@ impl Host {
             stdout.read_to_string(&mut output).await.unwrap();
             (!output.is_empty()).then(|| serde_json::from_str(&output).unwrap())
         };
-        let (outcome, (), output) = tokio::join!(
-            self.call(self.arguments(0), body_bytes, inputs),
-            serve,
-            read
-        );
+        let (outcome, (), output) =
+            tokio::join!(self.call(arguments, body_bytes, inputs), serve, read);
         (outcome, output)
     }
 }
@@ -262,9 +266,7 @@ async fn a_refused_a_timed_out_a_cancelled_and_a_dropped_call_give_everything_ba
     assert_eq!(host.used(), 0);
 
     let stalled = async |inputs| {
-        let mut arguments = host.arguments(0);
-        arguments["catchError"] = false.into();
-        let call = tokio::spawn(host.call(arguments, 4 * MIB, inputs));
+        let call = tokio::spawn(host.call(host.arguments(0), 4 * MIB, inputs));
         let (_, mut stream) = host.accept(4 * MIB).await;
         let idle = host.used();
         stream.write_all(&vec![b'x'; MIB]).await.unwrap();
@@ -317,8 +319,12 @@ async fn one_large_response_fits_a_large_budget() {
 async fn both_copies_of_a_response_count_while_the_component_takes_it() {
     for (total, fits) in [(40 * MIB, false), (56 * MIB, true)] {
         let host = Host::new(40 * MIB, total).await;
-        let (outcome, _) = host.fetch(24 * MIB).await;
+        let (outcome, output) = host.fetch(24 * MIB).await;
         assert_eq!(outcome.is_ok(), fits, "{outcome:?}");
+        assert_eq!(
+            output.map(|output| output["bodyBytes"].clone()),
+            fits.then(|| json!(24 * MIB))
+        );
         assert_eq!(refused(&outcome), !fits, "{outcome:?}");
     }
 }

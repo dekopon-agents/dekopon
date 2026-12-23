@@ -51,17 +51,25 @@ impl BufferedBody {
         Ok(())
     }
 
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn discard_front(&mut self, count: usize) {
+        self.bytes.drain(..count);
+    }
+
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn body(maximum: u64, budget: usize) -> (BufferedBody, Arc<AtomicUsize>) {
+    pub(crate) fn budgeted(budget: usize) -> (BodyReserve, Arc<AtomicUsize>) {
         let reserved = Arc::new(AtomicUsize::new(0));
         let used = Arc::clone(&reserved);
         let reserve: BodyReserve = Arc::new(move |bytes| {
@@ -71,6 +79,11 @@ mod tests {
             .map(|_| ())
             .map_err(|_used| BodyRefused)
         });
+        (reserve, reserved)
+    }
+
+    fn body(maximum: u64, budget: usize) -> (BufferedBody, Arc<AtomicUsize>) {
+        let (reserve, reserved) = budgeted(budget);
         (BufferedBody::new(maximum, Some(reserve)), reserved)
     }
 
