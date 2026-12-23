@@ -106,7 +106,13 @@ pub(super) fn broker() -> Command {
     for variable in TUNING {
         command.env_remove(variable);
     }
+    for (variable, _) in std::env::vars_os() {
+        if variable.as_encoded_bytes().starts_with(b"OTEL_") {
+            command.env_remove(variable);
+        }
+    }
     command
+        .env_remove("RUST_LOG")
         .env_remove("TOKIO_WORKER_THREADS")
         .env_remove("RAYON_NUM_THREADS")
         .stdin(Stdio::null())
@@ -116,8 +122,12 @@ pub(super) fn broker() -> Command {
 }
 
 pub(super) fn finished(command: &mut Command) -> Output {
+    finished_within(command, Duration::from_secs(20))
+}
+
+pub(super) fn finished_within(command: &mut Command, limit: Duration) -> Output {
     let mut child = command.spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + limit;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= until {
             child.kill().unwrap();

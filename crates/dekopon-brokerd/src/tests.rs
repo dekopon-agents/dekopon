@@ -2074,9 +2074,7 @@ async fn a_configuration_directory_merges_fragments_and_refuses_every_collision(
             "principals": {"cpetersen": {"subjects": ["drn:slack:user:t0123abc:uother"]}}
         }),
     );
-    let Err(config::ConfigError::Fragments(dekopon_core::fragments::FragmentError::Conflicts {
-        conflicts,
-    })) = config::load(&directory, uid).await
+    let Err(config::ConfigError::Conflicts { conflicts, .. }) = config::load(&directory, uid).await
     else {
         panic!("colliding fragments must refuse startup");
     };
@@ -4488,7 +4486,6 @@ async fn check_passes_the_conditional_write_example_in_place() {
 async fn check_reports_a_fragment_collision_an_unknown_group_and_a_missing_field_together() {
     use super::{BrokerdError, capabilities::CapabilityProblem};
     use dekopon_broker::PolicyBuildError;
-    use dekopon_core::fragments::FragmentError;
 
     let uid = current_uid();
     let root = tempfile::tempdir().expect("create configuration fixture");
@@ -4534,7 +4531,7 @@ async fn check_reports_a_fragment_collision_an_unknown_group_and_a_missing_field
 
     assert!(report.problems.iter().any(|problem| matches!(
         problem,
-        BrokerdError::Config(config::ConfigError::Fragments(FragmentError::Conflicts { conflicts }))
+        BrokerdError::Config(config::ConfigError::Conflicts { conflicts, .. })
             if conflicts.iter().any(|conflict| conflict.key == "socketPath")
     )));
     assert!(report.problems.iter().any(|problem| matches!(
@@ -4555,7 +4552,6 @@ async fn check_reports_a_fragment_collision_an_unknown_group_and_a_missing_field
 #[tokio::test]
 async fn check_keeps_going_past_a_collision_and_names_the_stage_it_could_not_run() {
     use super::{BrokerdError, Stage, StartupWarning};
-    use dekopon_core::fragments::FragmentError;
 
     let root = tempfile::tempdir().expect("create configuration fixture");
     let directory = root.path().join("broker.d");
@@ -4580,9 +4576,7 @@ async fn check_keeps_going_past_a_collision_and_names_the_stage_it_could_not_run
         matches!(
             report.problems.as_slice(),
             [
-                BrokerdError::Config(config::ConfigError::Fragments(
-                    FragmentError::Conflicts { .. }
-                )),
+                BrokerdError::Config(config::ConfigError::Conflicts { .. }),
                 BrokerdError::ProviderSetRequired,
             ]
         ),
@@ -4600,9 +4594,7 @@ async fn check_keeps_going_past_a_collision_and_names_the_stage_it_could_not_run
     assert!(matches!(
         materialized.problems.as_slice(),
         [
-            BrokerdError::Config(config::ConfigError::Fragments(
-                FragmentError::Conflicts { .. }
-            )),
+            BrokerdError::Config(config::ConfigError::Conflicts { .. }),
             BrokerdError::ProviderSetRequired,
             BrokerdError::CheckSkipped {
                 stage: Stage::Providers

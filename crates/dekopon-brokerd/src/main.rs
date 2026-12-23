@@ -482,14 +482,20 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                 .config
                 .expect("validate_cli requires daemon configuration");
             let uid = dekopon_brokerd::current_uid();
-            let settings = match dekopon_brokerd::telemetry_settings(&config, uid).await {
-                Ok(settings) => settings,
-                // The server's own load refuses the same configuration and reports why.
-                Err(_) => dekopon_brokerd::refused_config_telemetry(&config, uid)
-                    .await
-                    .ok()
-                    .flatten(),
-            };
+            let (settings, unexported) =
+                match dekopon_brokerd::telemetry_settings(&config, uid).await {
+                    Ok(settings) => (settings, None),
+                    // The server's own load refuses the same configuration and reports why.
+                    Err(refused) => {
+                        match dekopon_brokerd::refused_config_telemetry(&config, uid).await {
+                            Ok(settings) => (settings, None),
+                            Err(error) => {
+                                let distinct = error_chain(&error) != error_chain(&refused);
+                                (None, distinct.then_some(error))
+                            }
+                        }
+                    }
+                };
             // Telemetry setup must never block broker startup: authorization and audit are the
             // service's contract, observability is not, so a telemetry failure costs a missing
             // dashboard, not a working authority boundary.
@@ -516,6 +522,13 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             let serving = execute_server(config, deadline.clone());
             let begun = deadline.clone();
             let work = async {
+                if let Some(error) = &unexported {
+                    dekopon_core::warn_event!(
+                        event: "broker_telemetry_unavailable",
+                        class: "telemetry-configuration",
+                        error: error
+                    );
+                }
                 let result = if exporter.is_some() {
                     tokio::select! {
                         biased;

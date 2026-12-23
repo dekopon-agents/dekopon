@@ -23,7 +23,7 @@ use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
     PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
-    fragments::{self, FragmentError, MergeRules, Selection},
+    fragments::{self, FragmentConflict, FragmentError, MergeRules, Selection},
     projection::{Projection, ProjectionError},
     read_trusted_file,
     yaml::{self, YamlError},
@@ -34,7 +34,9 @@ use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
 
 use crate::{
-    capabilities::ProviderCapabilities, decode_refusal::DecodeRefusal, lock_watch::LoadedLock,
+    capabilities::ProviderCapabilities,
+    decode_refusal::{self, DecodeRefusal, known_key},
+    lock_watch::LoadedLock,
 };
 use thiserror::Error;
 
@@ -150,7 +152,7 @@ pub struct ResolvedTelemetry {
 }
 
 impl TelemetryConfig {
-    fn resolve(&self) -> Result<ExporterSettings, ConfigError> {
+    fn resolve(&self) -> Result<ResolvedTelemetry, ConfigError> {
         ExporterSettings::new(
             &self.endpoint,
             self.transport,
@@ -159,6 +161,7 @@ impl TelemetryConfig {
             env!("CARGO_PKG_VERSION"),
             Duration::from_millis(self.export_timeout_ms),
         )
+        .map(|settings| ResolvedTelemetry { settings })
         .map_err(|source| ConfigError::Telemetry { source })
     }
 }
@@ -193,16 +196,48 @@ pub struct AgentBindingConfig {
 pub struct RetiredCredentialKey {
     pub file: PathBuf,
     pub key: String,
+    pub setting: &'static str,
 }
 
-impl std::fmt::Display for RetiredCredentialKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{}: {} is retired; move it to `agents.<id>.credentials`",
-            self.file.display(),
-            self.key
-        )
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WrittenNames {
+    Shown,
+    Withheld,
+}
+
+fn joined<T>(separator: &str, items: &[T], render: impl FnMut(&T) -> String) -> String {
+    items.iter().map(render).collect::<Vec<_>>().join(separator)
+}
+
+impl WrittenNames {
+    fn retired(self, keys: &[RetiredCredentialKey]) -> String {
+        joined("; ", keys, |key| {
+            let name = match self {
+                Self::Shown => key.key.as_str(),
+                Self::Withheld => key.setting,
+            };
+            format!(
+                "{}: {name} is retired; move it to `agents.<id>.credentials`",
+                key.file.display()
+            )
+        })
+    }
+
+    fn conflicts(self, conflicts: &[FragmentConflict]) -> String {
+        joined("; ", conflicts, |conflict| match self {
+            Self::Shown => conflict.to_string(),
+            Self::Withheld => {
+                let (section, entry) = match conflict.key.split_once('.') {
+                    Some((section, _)) => (section, "an entry under "),
+                    None => (conflict.key.as_str(), ""),
+                };
+                let files = joined(", ", &conflict.files, |file| name(file).to_string());
+                match known_key(section) {
+                    Some(section) => format!("{entry}{section} is set in {files}"),
+                    None => format!("a key dekopon doesn't know is set in {files}"),
+                }
+            }
+        })
     }
 }
 
@@ -218,30 +253,40 @@ fn retired_credential_keys(file: &Path, config: &serde_yaml::Mapping) -> Vec<Ret
     let mut keys = Vec::new();
     for (agent, block) in entries(config.get("agents")) {
         if block.get("secrets").is_some() {
-            keys.push(format!("agents.{agent}.secrets"));
+            keys.push((format!("agents.{agent}.secrets"), "agents.<id>.secrets"));
         }
     }
     for (provider, block) in entries(config.get("capabilities")) {
         if block.get("defaultSecretUse").is_some() {
-            keys.push(format!("capabilities.{provider}.defaultSecretUse"));
+            keys.push((
+                format!("capabilities.{provider}.defaultSecretUse"),
+                "capabilities.<provider>.defaultSecretUse",
+            ));
         }
         for (capability, block) in entries(block.get("capabilities")) {
             let at = format!("capabilities.{provider}.capabilities.{capability}");
             if block.get("defaultSecretUse").is_some() {
-                keys.push(format!("{at}.defaultSecretUse"));
+                keys.push((
+                    format!("{at}.defaultSecretUse"),
+                    "capabilities.<provider>.capabilities.<capability>.defaultSecretUse",
+                ));
             }
             if block
                 .get("egressProfile")
                 .is_some_and(|profile| profile.get("agents").is_some())
             {
-                keys.push(format!("{at}.egressProfile.agents"));
+                keys.push((
+                    format!("{at}.egressProfile.agents"),
+                    "capabilities.<provider>.capabilities.<capability>.egressProfile.agents",
+                ));
             }
         }
     }
     keys.into_iter()
-        .map(|key| RetiredCredentialKey {
+        .map(|(key, setting)| RetiredCredentialKey {
             file: file.to_path_buf(),
             key,
+            setting,
         })
         .collect()
 }
@@ -419,7 +464,7 @@ pub(crate) struct ConfigSnapshot(BTreeMap<String, (Disposition, serde_yaml::Valu
 impl ConfigSnapshot {
     fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigError> {
         let mapping = yaml::from_slice::<serde_yaml::Mapping>(bytes)
-            .map_err(|error| ConfigError::yaml(path, error))?;
+            .map_err(|error| ConfigError::refused(path, error, None))?;
         Ok(Self::from_mapping(&mapping))
     }
 
@@ -780,6 +825,13 @@ pub enum LoadMode<'a> {
 }
 
 impl LoadMode<'_> {
+    fn written_names(self) -> WrittenNames {
+        match self {
+            Self::Boot | Self::Reload { .. } => WrittenNames::Withheld,
+            Self::Check | Self::Diff => WrittenNames::Shown,
+        }
+    }
+
     fn runtime_path(
         self,
         path: PathBuf,
@@ -818,17 +870,21 @@ pub async fn load_in(
         return load_directory(path, projection, expected_uid, mode).await;
     }
     let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-    let config = match yaml::from_slice::<BrokerdConfig>(&bytes) {
+    let config = match decode_refusal::decode::<BrokerdConfig>(&bytes) {
         Ok(config) => config,
-        Err(error) => {
-            let raw = yaml::from_slice::<serde_yaml::Mapping>(&bytes).ok();
-            let keys = raw
-                .as_ref()
-                .map_or_else(Vec::new, |raw| retired_credential_keys(&path, raw));
+        Err((error, place)) => {
+            let raw = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+                Ok(raw) => raw,
+                Err(error) => return Err(ConfigError::refused(&path, error, None)),
+            };
+            let keys = retired_credential_keys(&path, &raw);
             return Err(if keys.is_empty() {
-                ConfigError::refused(&path, error, raw)
+                ConfigError::refused(&path, error, Some(&place))
             } else {
-                ConfigError::RetiredCredentialKeys { keys }
+                ConfigError::RetiredCredentialKeys {
+                    keys,
+                    names: mode.written_names(),
+                }
             });
         }
     };
@@ -840,7 +896,7 @@ pub async fn load_in(
     let mut resolved = resolve(config, path, expected_uid, mode).await?;
     resolved.credential_files.record(
         &file,
-        &yaml::from_slice(&bytes).map_err(|error| ConfigError::yaml(&file, error))?,
+        &yaml::from_slice(&bytes).map_err(|error| ConfigError::refused(&file, error, None))?,
     );
     resolved.snapshot = snapshot;
     resolved.files.push(ConfigFile::at_root(&file, &bytes));
@@ -873,20 +929,6 @@ struct TelemetrySection {
     telemetry: Option<TelemetryConfig>,
 }
 
-impl TelemetrySection {
-    fn read(path: &Path, bytes: &[u8]) -> Result<Option<ResolvedTelemetry>, ConfigError> {
-        yaml::from_slice::<Self>(bytes)
-            .map_err(|error| ConfigError::yaml(path, error))?
-            .telemetry
-            .map(|telemetry| {
-                Ok(ResolvedTelemetry {
-                    settings: telemetry.resolve()?,
-                })
-            })
-            .transpose()
-    }
-}
-
 pub async fn load_telemetry(
     path: impl AsRef<Path>,
     expected_uid: u32,
@@ -894,7 +936,18 @@ pub async fn load_telemetry(
     let path = absolute(path.as_ref())?;
     if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
         let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-        return TelemetrySection::read(&path, &bytes);
+        let section =
+            decode_refusal::decode::<TelemetrySection>(&bytes).map_err(|(error, place)| {
+                match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+                    Ok(_) => ConfigError::refused(&path, error, Some(&place)),
+                    Err(error) => ConfigError::refused(&path, error, None),
+                }
+            })?;
+        return section
+            .telemetry
+            .as_ref()
+            .map(TelemetryConfig::resolve)
+            .transpose();
     }
     let projection = Projection::is_root(&path)
         .then(|| resolve_directory_projection(&path, expected_uid))
@@ -904,24 +957,49 @@ pub async fn load_telemetry(
         None => (path.as_path(), expected_uid, Selection::Matching),
     };
     let [fragments] = fragments::scan_entries(source, owner, [FRAGMENT_EXTENSION], selection)?;
-    let mut refused = None;
-    for fragment in fragments {
-        let section = match read_owner_only(&fragment, owner, HARD_MAX_CONFIG_BYTES).await {
-            Ok(bytes) => TelemetrySection::read(&fragment, &bytes),
-            Err(error) => Err(error),
-        };
-        match section {
-            Ok(None) => {}
-            Ok(Some(telemetry)) => {
-                if let Some(mount) = projection {
-                    mount.confirm()?;
-                }
-                return Ok(Some(telemetry));
+    let mut sections = Vec::new();
+    let mut unread = None;
+    for file in fragments {
+        let read = read_owner_only(&file, owner, HARD_MAX_CONFIG_BYTES)
+            .await
+            .and_then(|bytes| {
+                yaml::from_slice::<serde_yaml::Mapping>(&bytes)
+                    .map_err(|error| ConfigError::refused(&file, error, None))
+            });
+        match read {
+            Ok(mut document) => {
+                sections.extend(document.remove("telemetry").map(|section| (file, section)));
             }
-            Err(error) => refused = Some(error),
+            Err(error) => unread = unread.or(Some(error)),
         }
     }
-    refused.map_or(Ok(None), Err)
+    if let Some(mount) = projection {
+        mount.confirm()?;
+    }
+    // The exporter's credentials come from the environment, so a guess between two destinations
+    // could hand them to the wrong one.
+    if sections.len() > 1 {
+        return Err(ConfigError::Conflicts {
+            conflicts: vec![FragmentConflict {
+                key: "telemetry".to_owned(),
+                files: sections.into_iter().map(|(file, _)| file).collect(),
+            }],
+            names: WrittenNames::Withheld,
+        });
+    }
+    let Some((file, section)) = sections.pop() else {
+        return unread.map_or(Ok(None), Err);
+    };
+    serde_yaml::from_value::<Option<TelemetryConfig>>(section)
+        .map_err(|error| ConfigError::Decode {
+            file,
+            line: None,
+            column: None,
+            refusal: DecodeRefusal::under("telemetry", &error),
+        })?
+        .as_ref()
+        .map(TelemetryConfig::resolve)
+        .transpose()
 }
 
 const MERGE_RULES: MergeRules = MergeRules {
@@ -977,6 +1055,7 @@ async fn load_directory(
         })?;
     let mut files = Vec::with_capacity(fragments.len() + policy_files.len());
     let mut parsed = Vec::with_capacity(fragments.len());
+    let mut sources = Vec::with_capacity(fragments.len());
     let mut credential_files = CredentialFiles::default();
     let mut retired = Vec::new();
     for path in fragments {
@@ -1001,15 +1080,29 @@ async fn load_directory(
             .map_or_else(|| path.clone(), |name| directory.join(name));
         credential_files.record(&file, &mapping);
         retired.extend(retired_credential_keys(&file, &mapping));
-        parsed.push((path, mapping));
+        parsed.push((path.clone(), mapping));
+        sources.push((path, bytes));
     }
     if !retired.is_empty() {
-        return Err(ConfigError::RetiredCredentialKeys { keys: retired });
+        return Err(ConfigError::RetiredCredentialKeys {
+            keys: retired,
+            names: mode.written_names(),
+        });
     }
-    let (merged, refusal) = fragments::merge_reporting(parsed.clone(), &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let refusal = refusal.map(|refusal| match refusal {
+        FragmentError::Conflicts { conflicts } => ConfigError::Conflicts {
+            conflicts,
+            names: mode.written_names(),
+        },
+        refusal @ (FragmentError::InsecureDirectory { .. }
+        | FragmentError::Read { .. }
+        | FragmentError::Unrecognised { .. }
+        | FragmentError::MixedApiVersions) => refusal.into(),
+    });
     let refusal = match (refusal, mode) {
-        (Some(refusal), LoadMode::Boot | LoadMode::Reload { .. }) => return Err(refusal.into()),
-        (refusal, _) => refusal.map(ConfigError::from),
+        (Some(refusal), LoadMode::Boot | LoadMode::Reload { .. }) => return Err(refusal),
+        (refusal, _) => refusal,
     };
     // A later refusal is reported as the collision it may well be caused by.
     let later = |error: ConfigError, refusal: Option<ConfigError>| refusal.unwrap_or(error);
@@ -1017,7 +1110,7 @@ async fn load_directory(
     let config = match serde_yaml::from_value::<BrokerdConfig>(serde_yaml::Value::Mapping(merged)) {
         Ok(config) => config,
         Err(source) => {
-            let error = ConfigError::refused_fragment(&directory, parsed, &source);
+            let error = ConfigError::refused_fragment(&directory, sources, &source);
             return Err(later(error, refusal));
         }
     };
@@ -1682,11 +1775,7 @@ async fn resolve(
     let telemetry = config
         .telemetry
         .as_ref()
-        .map(|telemetry| {
-            Ok::<_, ConfigError>(ResolvedTelemetry {
-                settings: telemetry.resolve()?,
-            })
-        })
+        .map(TelemetryConfig::resolve)
         .transpose()?;
 
     Ok(ResolvedConfig {
@@ -1803,8 +1892,11 @@ pub enum ConfigError {
         "broker configuration {path} has YAML aliases that expand past the {budget}-byte decode budget"
     )]
     Expansion { path: PathBuf, budget: usize },
-    #[error("{}", keys.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
-    RetiredCredentialKeys { keys: Vec<RetiredCredentialKey> },
+    #[error("{}", names.retired(keys))]
+    RetiredCredentialKeys {
+        keys: Vec<RetiredCredentialKey>,
+        names: WrittenNames,
+    },
     #[error("configured path has no parent")]
     MissingParent,
     #[error("configured socket path has no file name")]
@@ -1874,6 +1966,11 @@ pub enum ConfigError {
         file: PathBuf,
         line: Option<usize>,
         column: Option<usize>,
+    },
+    #[error("configuration fragments conflict: {}", names.conflicts(conflicts))]
+    Conflicts {
+        conflicts: Vec<FragmentConflict>,
+        names: WrittenNames,
     },
     #[error(transparent)]
     Fragments(#[from] FragmentError),
@@ -1959,44 +2056,35 @@ fn position(line: Option<usize>, column: Option<usize>) -> String {
 }
 
 impl ConfigError {
-    fn yaml(path: &Path, error: YamlError) -> Self {
-        Self::refused(path, error, None)
-    }
-
-    fn refused(path: &Path, error: YamlError, raw: Option<serde_yaml::Mapping>) -> Self {
-        let source = match error {
-            YamlError::Syntax(source) => source,
-            YamlError::Expansion { budget } => {
-                return Self::Expansion {
-                    path: path.to_path_buf(),
-                    budget,
-                };
+    fn refused(path: &Path, error: YamlError, place: Option<&serde_path_to_error::Path>) -> Self {
+        match error {
+            YamlError::Syntax(source) => {
+                let location = source.location();
+                Self::Decode {
+                    file: path.to_path_buf(),
+                    line: location.as_ref().map(serde_yaml::Location::line),
+                    column: location.as_ref().map(serde_yaml::Location::column),
+                    refusal: place.map_or(DecodeRefusal::Document, |place| {
+                        DecodeRefusal::at(place, &source)
+                    }),
+                }
             }
-        };
-        let location = source.location();
-        // A parsed mapping reads some scalars more strictly than the text does, so its first
-        // refusal names the place only when it is the refusal that stopped the file.
-        let refusal = raw
-            .and_then(|raw| DecodeRefusal::of(&serde_yaml::Value::Mapping(raw)))
-            .filter(|(_, error)| source.to_string().contains(&error.to_string()))
-            .map_or(DecodeRefusal::Document, |(refusal, _)| refusal);
-        Self::Decode {
-            file: path.to_path_buf(),
-            line: location.as_ref().map(serde_yaml::Location::line),
-            column: location.as_ref().map(serde_yaml::Location::column),
-            refusal,
+            YamlError::Expansion { budget } => Self::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            },
         }
     }
 
     fn refused_fragment(
         directory: &Path,
-        fragments: Vec<(PathBuf, serde_yaml::Mapping)>,
+        fragments: Vec<(PathBuf, Vec<u8>)>,
         merged: &serde_yaml::Error,
     ) -> Self {
         let (file, refusal) = fragments
             .into_iter()
-            .find_map(|(file, fragment)| {
-                let (refusal, _) = DecodeRefusal::of(&serde_yaml::Value::Mapping(fragment))?;
+            .find_map(|(file, bytes)| {
+                let refusal = DecodeRefusal::of(&yaml::from_slice(&bytes).ok()?)?;
                 (!refusal.is_missing_from_document()).then_some((file, refusal))
             })
             .unwrap_or_else(|| (directory.to_path_buf(), DecodeRefusal::at_top_level(merged)));
@@ -2053,10 +2141,14 @@ mod decode_diagnostic_tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
     }
 
-    async fn refusal(path: &Path) -> ConfigError {
-        load_in(path, crate::socket::current_uid(), LoadMode::Check)
+    async fn refusal_in(path: &Path, mode: LoadMode<'_>) -> ConfigError {
+        load_in(path, crate::socket::current_uid(), mode)
             .await
             .expect_err("malformed configuration")
+    }
+
+    async fn refusal(path: &Path) -> ConfigError {
+        refusal_in(path, LoadMode::Check).await
     }
 
     async fn single_file(contents: &str) -> ConfigError {
@@ -2066,14 +2158,18 @@ mod decode_diagnostic_tests {
         refusal(&path).await
     }
 
-    async fn directory(fragments: &[(&str, &str)]) -> ConfigError {
+    fn folder(fragments: &[(&str, &str)]) -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("temp dir");
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
             .expect("secure directory");
         for (name, contents) in fragments {
             owner_only(&directory.path().join(name), contents);
         }
-        refusal(directory.path()).await
+        directory
+    }
+
+    async fn directory(fragments: &[(&str, &str)]) -> ConfigError {
+        refusal(folder(fragments).path()).await
     }
 
     #[tokio::test]
@@ -2166,7 +2262,15 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
             ),
             (
                 format!("{NUMBER}: 1\n"),
-                "line 3, column 1: not strict valid YAML/JSON",
+                "line 3, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("\"x: missing field `{WRITTEN}`\": 1\n"),
+                "line 3, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("hostLimits: {{\"x: missing field `{WRITTEN}\": 1}}\n"),
+                "line 3, under hostLimits: a key dekopon doesn't know",
             ),
             (
                 format!("hostLimits:\n  fuel: 1\n  {WRITTEN}: 1\n"),
@@ -2184,7 +2288,15 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
                 format!(
                     "telemetry: {{endpoint: 12, serviceName: a, exportTimeoutMs: 1}}\n{WRITTEN}: 1\n"
                 ),
-                "line 4, column 1: not strict valid YAML/JSON",
+                "line 4, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("identities: [{{uid: 1, principal: {NUMBER}}}, {{uid: 2}}]\n"),
+                "line 3, under identities: missing key principal",
+            ),
+            (
+                format!("{WRITTEN}: 1\nstrict: \"open\n"),
+                "line 5, column 1: not strict valid YAML/JSON",
             ),
         ] {
             let error = single_file(&format!("{base}{settings}")).await;
@@ -2248,6 +2360,38 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
             refusal(&folder).await.to_string(),
             "broker configuration in broker.d, at the top level: missing key socketPath"
         );
+    }
+
+    #[tokio::test]
+    async fn only_check_shows_the_names_a_collision_or_a_retired_key_wrote() {
+        const WRITTEN: &str = "sentinel-7b4e926a";
+        let twice = format!("agents: {{{WRITTEN}: {{}}}}\n{WRITTEN}: 1\nstrict: true\n");
+        let retired = format!(
+            "agents: {{{WRITTEN}: {{secrets: {{}}}}}}\ncapabilities: {{{WRITTEN}: {{defaultSecretUse: {{}}}}}}\n"
+        );
+        for (fragments, withheld) in [
+            (
+                folder(&[("a.yaml", &twice), ("b.yaml", &twice)]),
+                "configuration fragments conflict: \
+                 an entry under agents is set in a.yaml, b.yaml; \
+                 a key dekopon doesn't know is set in a.yaml, b.yaml; \
+                 strict is set in a.yaml, b.yaml",
+            ),
+            (
+                folder(&[("a.yaml", &retired)]),
+                "a.yaml: agents.<id>.secrets is retired; move it to `agents.<id>.credentials`; \
+                 a.yaml: capabilities.<provider>.defaultSecretUse is retired; move it to \
+                 `agents.<id>.credentials`",
+            ),
+        ] {
+            let root = format!("{}/", fragments.path().display());
+            let boot = refusal_in(fragments.path(), LoadMode::Boot)
+                .await
+                .to_string();
+            assert_eq!(boot.replace(&root, ""), withheld);
+            let check = refusal(fragments.path()).await.to_string();
+            assert_eq!(check.matches(WRITTEN).count(), 2, "{check}");
+        }
     }
 
     #[tokio::test]

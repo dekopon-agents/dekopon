@@ -149,10 +149,10 @@ async fn refusals(edit: impl FnOnce(&mut Deployment)) -> (Deployment, [CheckRepo
     (deployment, reports.try_into().expect("boot and reload"))
 }
 
-async fn assert_retired_key(edit: impl FnOnce(&mut Deployment), key: &str) {
+async fn assert_retired_key(edit: impl FnOnce(&mut Deployment), key: &str, setting: &str) {
     let (deployment, reports) = refusals(edit).await;
     for report in reports {
-        let [problem @ BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys })] =
+        let [problem @ BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys, .. })] =
             report.problems.as_slice()
         else {
             panic!("expected one retired-key refusal: {report:?}");
@@ -163,11 +163,12 @@ async fn assert_retired_key(edit: impl FnOnce(&mut Deployment), key: &str) {
         let message = error_chain(problem);
         for part in [
             deployment.config().to_str().expect("UTF-8 path"),
-            key,
+            setting,
             "move it to `agents.<id>.credentials`",
         ] {
             assert!(message.contains(part), "{part}: {message}");
         }
+        assert!(!message.contains(key), "{message}");
     }
 }
 
@@ -204,6 +205,7 @@ async fn a_capability_naming_a_default_credential_is_refused_at_boot_and_reload(
                 default_secret();
         },
         "capabilities.http-probe.capabilities.http-probe.fetch.defaultSecretUse",
+        "capabilities.<provider>.capabilities.<capability>.defaultSecretUse",
     )
     .await;
 }
@@ -216,6 +218,7 @@ async fn a_provider_block_naming_a_default_credential_is_refused_at_boot_and_rel
                 default_secret();
         },
         "capabilities.http-probe.defaultSecretUse",
+        "capabilities.<provider>.defaultSecretUse",
     )
     .await;
 }
@@ -227,6 +230,7 @@ async fn an_agent_swapping_credentials_is_refused_at_boot_and_reload() {
             deployment.document["agents"]["reader"]["secrets"] = json!({ APP_A: APP_B });
         },
         "agents.reader.secrets",
+        "agents.<id>.secrets",
     )
     .await;
 }
@@ -239,6 +243,7 @@ async fn an_egress_profile_naming_agents_is_refused_at_boot_and_reload() {
                 json!({"drn": LOGIN, "agents": ["reader"]});
         },
         "capabilities.http-probe.capabilities.http-probe.fetch.egressProfile.agents",
+        "capabilities.<provider>.capabilities.<capability>.egressProfile.agents",
     )
     .await;
 }
@@ -346,7 +351,7 @@ async fn every_retired_key_is_named_with_the_fragment_that_holds_it() {
 
     let (_, report) = candidate_or_refusal(&directory, Mode::Boot).await;
 
-    let [BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys })] =
+    let [BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys, .. })] =
         report.problems.as_slice()
     else {
         panic!("expected one refusal naming both keys: {report:?}");

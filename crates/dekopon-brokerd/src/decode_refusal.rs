@@ -1,11 +1,12 @@
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
+use dekopon_core::yaml::{self, YamlError};
 use serde::{
-    Deserialize as _, Deserializer,
-    de::{Error as _, Visitor, value::Error},
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, DeserializeSeed, Error as _, Visitor, value::Error},
     forward_to_deserialize_any,
 };
-use serde_path_to_error::Segment;
+use serde_path_to_error::{Path, Segment, Track};
 use serde_yaml::Value;
 
 use crate::config::BrokerdConfig;
@@ -48,29 +49,50 @@ impl fmt::Display for DecodeRefusal {
     }
 }
 
+struct Tracked<'a, T>(&'a mut Track, PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for Tracked<'_, T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, document: D) -> Result<T, D::Error> {
+        T::deserialize(serde_path_to_error::Deserializer::new(document, self.0))
+    }
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, (YamlError, Path)> {
+    let mut track = Track::new();
+    yaml::from_slice_seed(bytes, Tracked(&mut track, PhantomData))
+        .map_err(|error| (error, track.path()))
+}
+
 impl DecodeRefusal {
-    pub(crate) fn of(document: &Value) -> Option<(Self, serde_yaml::Error)> {
+    pub(crate) fn of(document: &Value) -> Option<Self> {
         let error = serde_path_to_error::deserialize::<_, BrokerdConfig>(document).err()?;
-        let refusal = match error.path().iter().next() {
-            None => Self::at_top_level(error.inner()),
-            Some(section) => top_level_keys()
-                .iter()
-                .find(|known| match section {
-                    Segment::Map { key } => key == *known,
-                    Segment::Seq { .. } | Segment::Enum { .. } | Segment::Unknown => false,
-                })
-                .map_or(
-                    Self::Setting {
-                        place: Place::TopLevel,
-                        fault: Fault::UnknownKey,
-                    },
-                    |key| Self::Setting {
-                        place: Place::Under(key),
-                        fault: Fault::of(error.inner()),
-                    },
-                ),
+        Some(Self::at(error.path(), error.inner()))
+    }
+
+    pub(crate) fn at(path: &Path, error: &serde_yaml::Error) -> Self {
+        let Some(section) = path.iter().next() else {
+            return Self::at_top_level(error);
         };
-        Some((refusal, error.into_inner()))
+        let known = match section {
+            Segment::Map { key } => known_key(key),
+            Segment::Seq { .. } | Segment::Enum { .. } | Segment::Unknown => None,
+        };
+        known.map_or(
+            Self::Setting {
+                place: Place::TopLevel,
+                fault: Fault::UnknownKey,
+            },
+            |key| Self::under(key, error),
+        )
+    }
+
+    pub(crate) fn under(section: &'static str, error: &serde_yaml::Error) -> Self {
+        Self::Setting {
+            place: Place::Under(section),
+            fault: Fault::of(error),
+        }
     }
 
     pub(crate) fn at_top_level(error: &serde_yaml::Error) -> Self {
@@ -100,18 +122,35 @@ impl DecodeRefusal {
 }
 
 impl Fault {
-    // Serde offers its verdict only as text, and the rest of that text can quote the file.
+    // Serde offers its verdict only as text, between a path and a position when it read a file,
+    // and everything but the name of a missing key can quote that file.
     fn of(error: &serde_yaml::Error) -> Self {
         let text = error.to_string();
-        if text.starts_with("unknown field `") {
+        let verdict = match error.location() {
+            Some(_) => text
+                .rsplit_once(" at ")
+                .map_or(text.as_str(), |(verdict, _)| verdict),
+            None => &text,
+        };
+        let follows_path = |before: &str| before.is_empty() || before.ends_with(": ");
+        if verdict
+            .match_indices("unknown field `")
+            .any(|(at, _)| follows_path(&verdict[..at]))
+        {
             return Self::UnknownKey;
         }
-        text.strip_prefix("missing field `")
-            .and_then(|rest| rest.split_once('`'))
-            .map_or(Self::Value, |(key, _)| Self::MissingKey {
+        verdict
+            .strip_suffix('`')
+            .and_then(|rest| rest.rsplit_once("missing field `"))
+            .filter(|(before, key)| follows_path(before) && !key.contains('`'))
+            .map_or(Self::Value, |(_, key)| Self::MissingKey {
                 key: key.to_owned(),
             })
     }
+}
+
+pub(crate) fn known_key(key: &str) -> Option<&'static str> {
+    top_level_keys().iter().copied().find(|known| *known == key)
 }
 
 fn top_level_keys() -> &'static [&'static str] {
