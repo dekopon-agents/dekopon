@@ -376,6 +376,7 @@ pub enum BrokerLegError {
 
 #[cfg(unix)]
 pub struct BrokerLeg {
+    workspace_lease: Option<OwnedFd>,
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
     capabilities: BTreeMap<String, CapabilityDescription>,
@@ -409,17 +410,9 @@ impl BrokerLeg {
         client: BrokerClient,
         attestation: Option<Attestation>,
     ) -> Result<Self, BrokerLegError> {
-        let surface = client
-            .session_surface_with_trace(attestation.clone(), current_trace_parent())
+        let (surface, workspace_lease) = client
+            .open_session(attestation.clone(), current_trace_parent())
             .await?;
-        Self::build(client, surface, attestation)
-    }
-
-    fn build(
-        client: BrokerClient,
-        surface: SessionSurface,
-        attestation: Option<Attestation>,
-    ) -> Result<Self, BrokerLegError> {
         let SessionSurface {
             capabilities: available,
             command_words,
@@ -436,6 +429,7 @@ impl BrokerLeg {
             .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
+            workspace_lease,
             client,
             runtime: tokio::runtime::Handle::current(),
             capabilities,
@@ -462,6 +456,25 @@ impl BrokerLeg {
             grants: None,
             watch: None,
         })
+    }
+
+    #[must_use]
+    pub fn system_instructions(&self, authored: Option<String>) -> Option<String> {
+        const WORKSPACE_NOTE: &str = "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes.";
+
+        if self.workspace_lease.is_some()
+            || (self.has_command_word("fs")
+                && (self.is_granted("fs.read") || self.is_granted("fs.write")))
+        {
+            let mut text = authored.unwrap_or_default();
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(WORKSPACE_NOTE);
+            Some(text)
+        } else {
+            authored
+        }
     }
 
     #[must_use]
@@ -2958,6 +2971,7 @@ mod tests {
                 },
             );
             BrokerLeg {
+                workspace_lease: None,
                 client: BrokerClient::new(socket, server_uid(), FrameLimits::default())
                     .expect("stub broker client"),
                 runtime: tokio::runtime::Handle::current(),

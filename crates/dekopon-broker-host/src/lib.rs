@@ -1688,7 +1688,7 @@ impl BrokerWasmProvider {
 #[derive(Clone, Debug)]
 enum Storage {
     Host(StorageHost),
-    Validation(StorageLimits),
+    Validation(Arc<StorageLimits>),
 }
 
 #[derive(Clone, Debug)]
@@ -1823,7 +1823,7 @@ impl BrokerProviderRegistry {
         Self::load_paths(
             sources,
             limits,
-            Some(Storage::Validation(storage_limits)),
+            Some(Storage::Validation(Arc::new(storage_limits))),
             options,
         )
         .await
@@ -1880,7 +1880,7 @@ impl BrokerProviderRegistry {
         Self::load_sources(
             sources.into_iter().map(ProviderSource::from),
             limits,
-            Some(Storage::Validation(storage_limits)),
+            Some(Storage::Validation(Arc::new(storage_limits))),
             options,
         )
         .await

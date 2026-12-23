@@ -579,6 +579,7 @@ pub async fn run_turn(
                 })
                 .collect(),
         );
+        let system = leg.system_instructions(system);
         let inputs = SessionInputs::new(&prompt, options.prompt_limits)
             .with_system(system.as_deref())
             .with_skills(skills)

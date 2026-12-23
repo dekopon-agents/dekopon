@@ -211,7 +211,9 @@ impl Children {
             calls,
             threads: self.threads.clone(),
         };
-        let instructions = route.instructions.clone();
+        let instructions = runtime
+            .invoker
+            .system_instructions(route.instructions.clone());
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
@@ -366,6 +368,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Script {
         tools: Mutex<Vec<Vec<String>>>,
+        workspace_notices: Mutex<Vec<usize>>,
         options: Mutex<Vec<CompletionOptions>>,
         entered: Notify,
         pub(crate) release: Notify,
@@ -425,6 +428,9 @@ pub(crate) mod tests {
         ) -> Result<AssistantTurn, InferenceError> {
             self.script.calls.fetch_add(1, Ordering::SeqCst);
             self.script.options.lock().push(options.clone());
+            self.script.workspace_notices.lock().push(messages.iter().filter(|message| {
+                matches!(message, ModelMessage::System {content} if content.contains("including unpushed changes"))
+            }).count());
             self.script
                 .tools
                 .lock()
@@ -520,6 +526,7 @@ pub(crate) mod tests {
     pub(crate) struct Broker {
         pub(crate) socket: PathBuf,
         requests: Arc<Mutex<Vec<RequestEnvelope>>>,
+        workspace: Arc<AtomicBool>,
         held: Arc<Notify>,
         pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
@@ -539,7 +546,9 @@ pub(crate) mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let held = Arc::new(Notify::new());
             let closed = Arc::new(AtomicBool::new(false));
+            let workspace = Arc::new(AtomicBool::new(false));
             let server = tokio::spawn({
+                let workspace = Arc::clone(&workspace);
                 let requests = Arc::clone(&requests);
                 let held = Arc::clone(&held);
                 let closed = Arc::clone(&closed);
@@ -548,6 +557,7 @@ pub(crate) mod tests {
                         let requests = Arc::clone(&requests);
                         let held = Arc::clone(&held);
                         let closed = Arc::clone(&closed);
+                        let workspace = workspace.load(Ordering::Acquire);
                         tokio::spawn(async move {
                             let mut stream = DescriptorStream::new(stream);
                             let Ok((request, _descriptors)) = stream
@@ -560,8 +570,16 @@ pub(crate) mod tests {
                             requests.lock().push(request);
                             let response = if !run {
                                 ResponseEnvelope::chat_capabilities(
-                                    Vec::new(),
-                                    vec!["probe".to_owned()],
+                                    if workspace {
+                                        vec![crate::tests::capability("fs.read")]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    if workspace {
+                                        vec!["fs".to_owned()]
+                                    } else {
+                                        vec!["probe".to_owned()]
+                                    },
                                     BTreeMap::new(),
                                     None,
                                     Some("alice".parse().unwrap()),
@@ -609,6 +627,7 @@ pub(crate) mod tests {
             });
             Self {
                 socket,
+                workspace,
                 requests,
                 held,
                 closed,
@@ -1301,6 +1320,19 @@ pub(crate) mod tests {
                 .unwrap()
         };
         assert_eq!(trace("prompt.session"), trace("gateway.subagent"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_child_with_workspace_tools_sees_the_workspace_warning() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        for workspace in [true, false] {
+            fixture.broker.workspace.store(workspace, Ordering::Release);
+            fixture
+                .writer(Duration::from_secs(60), task("say hi"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(*fixture.script.workspace_notices.lock(), [1, 0]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -142,6 +142,184 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_turn_or_job_pins_its_workspace_between_broker_calls() {
+    check_workspace_hold(Session::Turn).await;
+    check_workspace_hold(Session::Job).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_surviving_leg_prevents_reclaim_before_and_after_its_next_call() {
+    check_workspace_hold(Session::Restart).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unread_capabilities_reply_pins_opened_files_across_restart_and_sweep() {
+    check_workspace_hold(Session::Pending).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smoke_console_pins_the_resolved_workspace_until_disconnect() {
+    check_workspace_hold(Session::Smoke).await;
+    check_workspace_hold(Session::SmokeRestart).await;
+}
+
+#[derive(Clone, Copy)]
+enum Session {
+    Turn,
+    Job,
+    Restart,
+    Pending,
+    Smoke,
+    SmokeRestart,
+}
+
+async fn check_workspace_hold(session: Session) {
+    use crate::children::tests::{SUBJECT, claim, direct};
+    use dekopon_agent::{BrokerLeg, session_trace_parent};
+    use dekopon_broker_protocol::{ChatTransportKind, ClientError, ERROR_STORAGE_QUOTA, Trigger};
+    use std::os::fd::AsFd as _;
+
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let component = root.join("fs.wasm");
+    fs::write(&component, fs_component()).unwrap();
+    let mut storage = json!(dekopon_storage_host::StorageLimits::default());
+    storage["rootPath"] = json!(root.join("storage"));
+    storage["fs"]["reclaimBudgetBytes"] = json!(2);
+    let config = json!({
+        "providers": [component],
+        "principals": {"alice":{"subjects":[SUBJECT]}},
+        "storage": storage,
+        "capabilities":{"fs":{"constraints":{"timeoutMs":30000},
+            "capabilities":{"fs.read":{"constraints":{"storage":{
+                "interface":"workspace","access":"read-only","scope":"shared-conversation"
+            }}}, "fs.write":{}}}}
+    });
+    let start = |stopped| {
+        start_chat_broker(
+            &root,
+            r#"@id("all") permit(principal, action, resource);"#,
+            config.clone(),
+            stopped,
+        )
+    };
+    let (mut stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, mut task) = start(stopped).await;
+    let client = broker.leg_client().unwrap();
+    let source = tempfile::tempfile().unwrap();
+    source.set_len(2).unwrap();
+    let save = |claim: &Attestation, name: &str, bytes| {
+        client.spool_output(
+            claim.clone(),
+            session_trace_parent(),
+            name.into(),
+            source.as_fd(),
+            bytes,
+        )
+    };
+    {
+        let mut first = claim(
+            "reviewer",
+            ChatTransportKind::Local,
+            direct("d123abc"),
+            None,
+        );
+        let scope = first.scope.as_mut().unwrap();
+        match session {
+            Session::Turn | Session::Restart | Session::Pending => scope.trigger = Trigger::Message,
+            Session::Job => scope.trigger = Trigger::Job,
+            Session::Smoke | Session::SmokeRestart => {
+                scope.transport = "console-smoke".parse().unwrap();
+                scope.conversation = direct("console-smoke");
+            }
+        }
+        let second = claim(
+            "reviewer",
+            ChatTransportKind::Local,
+            direct("d456def"),
+            None,
+        );
+        let (leg, pending) = if let Session::Pending = session {
+            let mut socket = tokio::net::UnixStream::connect(&broker.socket_path)
+                .await
+                .unwrap();
+            dekopon_broker_protocol::write_frame(
+                &mut socket,
+                &RequestEnvelope::capabilities(Some(first.clone()), None),
+                broker.frame,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), socket.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            (None, Some(DescriptorStream::new(socket)))
+        } else {
+            let leg = BrokerLeg::connect(client.clone(), Some(first.clone()))
+                .await
+                .unwrap();
+            (Some(leg), None)
+        };
+        save(&first, "first", 1).await.unwrap();
+        if let Session::Restart | Session::SmokeRestart | Session::Pending = session {
+            stop.send(()).unwrap();
+            task.await.unwrap();
+            check_startup_sweep(&root);
+            let (next, stopped) = tokio::sync::oneshot::channel();
+            (_, task) = start(stopped).await;
+            stop = next;
+        }
+        assert!(
+            matches!(save(&second, "other", 2).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
+        );
+        let lease = if let Some(mut stream) = pending {
+            let (reply, mut leases) = stream
+                .read_frame::<ResponseEnvelope>(broker.frame)
+                .await
+                .unwrap();
+            assert!(matches!(
+                reply.response,
+                dekopon_broker_protocol::BrokerResponse::Capabilities {
+                    workspace_lease: true,
+                    ..
+                }
+            ));
+            assert_eq!(leases.len(), 1);
+            leases.pop()
+        } else {
+            None
+        };
+        save(&first, "next", 1).await.unwrap();
+        assert!(
+            matches!(save(&second, "other", 1).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
+        );
+        drop((leg, lease));
+        save(&second, "other", 2).await.unwrap();
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}
+
+fn check_startup_sweep(root: &Path) {
+    use dekopon_capability::StorageRetention;
+    use dekopon_storage_host::{PoolIsolation, RetentionPolicies, StorageHost, StorageLimits};
+
+    let host = StorageHost::open(root.join("storage"), StorageLimits::default()).unwrap();
+    let mut policies = RetentionPolicies::new();
+    policies.workspace.insert(
+        PoolIsolation::Shared,
+        StorageRetention::IdleTtl(Duration::ZERO),
+    );
+    let summary = host.sweep(&policies).unwrap();
+    assert_eq!(
+        (summary.examined, summary.skipped, summary.errors),
+        (1, 1, 0)
+    );
+    assert_eq!(host.workspace_used_bytes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_command_lists_only_the_speakers_grants_and_the_next_command_runs() {
     let directory = temporary();
     let config = json!({

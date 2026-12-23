@@ -1522,6 +1522,7 @@ impl ResponseEnvelope {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Capabilities {
+                workspace_lease: false,
                 capabilities,
                 command_words,
                 command_word_help,
@@ -1545,6 +1546,7 @@ impl ResponseEnvelope {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Capabilities {
+                workspace_lease: false,
                 capabilities,
                 command_words,
                 command_word_help,
@@ -1651,6 +1653,12 @@ pub enum BrokerResponse {
         outcome: RunOutcome,
     },
     Capabilities {
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            rename = "workspaceLease"
+        )]
+        workspace_lease: bool,
         capabilities: Vec<AvailableCapability>,
         #[serde(default)]
         command_words: Vec<String>,
@@ -2023,6 +2031,19 @@ pub enum ProtocolError {
 }
 
 #[cfg(unix)]
+pub fn workspace_session_key(claim: &Attestation) -> io::Result<String> {
+    use ring::digest::{SHA256, digest};
+    let bytes = serde_json::to_vec(&(&claim.subjects, &claim.agent, &claim.scope))?;
+    let key = digest(&SHA256, &bytes);
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(64);
+    for byte in key.as_ref() {
+        write!(name, "{byte:02x}").map_err(io::Error::other)?;
+    }
+    Ok(name)
+}
+
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct BrokerClient {
     socket: PathBuf,
@@ -2146,11 +2167,22 @@ impl BrokerClient {
         attestation: Option<Attestation>,
         trace_parent: Option<TraceParent>,
     ) -> Result<SessionSurface, ClientError> {
-        match self
-            .exchange(RequestEnvelope::capabilities(attestation, trace_parent))
-            .await?
-        {
+        self.open_session(attestation, trace_parent)
+            .await
+            .map(|(surface, _)| surface)
+    }
+
+    pub async fn open_session(
+        &self,
+        attestation: Option<Attestation>,
+        trace_parent: Option<TraceParent>,
+    ) -> Result<(SessionSurface, Option<OwnedFd>), ClientError> {
+        let (response, mut descriptors) = self
+            .exchange_with_descriptors(RequestEnvelope::capabilities(attestation, trace_parent))
+            .await?;
+        let surface = match response {
             BrokerResponse::Capabilities {
+                workspace_lease: _,
                 capabilities,
                 command_words,
                 command_word_help,
@@ -2188,7 +2220,8 @@ impl BrokerClient {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
-        }
+        }?;
+        Ok((surface, descriptors.pop()))
     }
 
     pub async fn capabilities(&self) -> Result<Vec<AvailableCapability>, ClientError> {
@@ -2600,6 +2633,15 @@ impl BrokerClient {
     }
 
     async fn exchange(&self, request: RequestEnvelope) -> Result<BrokerResponse, ClientError> {
+        self.exchange_with_descriptors(request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn exchange_with_descriptors(
+        &self,
+        request: RequestEnvelope,
+    ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
         let mut stream = self.open(request, &[], None).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
@@ -2607,7 +2649,7 @@ impl BrokerClient {
             .map_err(response_failure)?;
         validate_response_descriptors(&response.response, descriptors.len())
             .map_err(response_failure)?;
-        Ok(response.response)
+        Ok((response.response, descriptors))
     }
 
     async fn open(
@@ -2761,16 +2803,15 @@ async fn refusal_after_write_failure(
 }
 
 #[cfg(unix)]
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
 fn validate_response_descriptors(
     response: &BrokerResponse,
     count: usize,
 ) -> Result<(), ProtocolError> {
-    match response {
-        BrokerResponse::Upcall { stdin, .. } => stdin.check(count)?,
+    let expected = match response {
+        BrokerResponse::Capabilities {
+            workspace_lease, ..
+        } => usize::from(*workspace_lease),
+        BrokerResponse::Upcall { stdin, .. } => return stdin.check(count),
         BrokerResponse::Invocation { attached, .. }
         | BrokerResponse::Ran {
             outcome: RunOutcome::Invoked { attached, .. },
@@ -2783,9 +2824,23 @@ fn validate_response_descriptors(
             {
                 return Err(ProtocolError::DescriptorIndex);
             }
+            return Ok(());
         }
-        _ if count != 0 => return Err(ProtocolError::UnexpectedDescriptors),
-        _ => {}
+        BrokerResponse::Ran {
+            outcome:
+                RunOutcome::Rendered { .. }
+                | RunOutcome::Refused { .. }
+                | RunOutcome::NotFound
+                | RunOutcome::Held { .. },
+        }
+        | BrokerResponse::Spools { .. }
+        | BrokerResponse::CommandRun { .. }
+        | BrokerResponse::LeftWork { .. }
+        | BrokerResponse::Error { .. }
+        | BrokerResponse::Generation { .. } => 0,
+    };
+    if count != expected {
+        return Err(ProtocolError::UnexpectedDescriptors);
     }
     Ok(())
 }

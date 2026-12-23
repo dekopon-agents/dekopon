@@ -3280,8 +3280,9 @@ async fn session_turn(
         | crate::transport::ReplyTarget::WhatsApp { .. } => Some(RESTRICTED_REPLY_ASSETS_NOTE),
         _ => None,
     };
+    let authored = leg.system_instructions(authored_instructions.map(str::to_owned));
     let mut instructions = [
-        authored_instructions,
+        authored.as_deref(),
         memory_surface
             .as_ref()
             .map(|memory| memory.prompt_note.as_str()),
