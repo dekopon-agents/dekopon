@@ -589,6 +589,7 @@ fn visit_each(
     mut visit: impl FnMut(Range<usize>, &mut Budget) -> Result<bool, CommandFailure>,
 ) -> Result<(), CommandFailure> {
     for found in matches {
+        budget.check_deadline()?;
         if !visit(found, budget)? {
             break;
         }

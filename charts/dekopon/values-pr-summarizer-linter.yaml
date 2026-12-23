@@ -1,5 +1,5 @@
 # A realistic override set: the pr-summarizer-linter deployment, moved onto the chart's paths.
-# Slack in, one agent, six narrow gh capabilities, one broker-injected GitHub token, and every broker
+# Slack in, one agent, five narrow gh capabilities, one broker-injected GitHub token, and every broker
 # decision exported as an audit log record.
 #
 # The walkthrough itself lives with the provider it exercises, in dekopon-agents/dekopon-provider-gh.
@@ -9,10 +9,27 @@
 #   helm template dekopon charts/dekopon -f charts/dekopon/values-pr-summarizer-linter.yaml
 
 broker:
+  # The image carries no gh. Before the pod starts, the sync hook fetches the components pinned in
+  # this ConfigMap's providers.yaml onto the state claim. Create the ConfigMap, and the claim named
+  # under `state` below, before installing:
+  #   kubectl create configmap dekopon-providers --from-file=providers.yaml=./providers.yaml
+  # where providers.yaml is, for gh 0.11.1:
+  #   apiVersion: dekopon.dev/provider-set/v1alpha1
+  #   providers:
+  #     - source: ghcr.io/dekopon-agents/provider-gh@sha256:765b06ef26d0bf39278753988a656f3fc4f775f5eb52b016349f65033770672f
+  providerSet:
+    enabled: true
+  providerSync:
+    enabled: true
+    configMap: dekopon-providers
+
   config:
     inline: |
       apiVersion: dekopon.dev/brokerd/v1alpha1
       socketPath: /run/dekopon/broker.sock
+      providerSet:
+        lockPath: /var/lib/dekopon/providers/providers.lock.yaml
+        storePath: /var/lib/dekopon/providers/store
       secretMapPath: /etc/dekopon/secret-map.yaml
       policiesPath: /etc/dekopon/policies.cedar
       strict: true
@@ -40,7 +57,6 @@ broker:
         gh:
           constraints:
             timeoutMs: 10000
-            maxOutputBytes: 262144
             http:
               allowedHosts: [api.github.com]
               allowedMethods: [GET]
@@ -52,25 +68,17 @@ broker:
             gh.content.read: {}
             gh.pull-request.read:
               constraints:
-                maxOutputBytes: 32768
                 http:
                   maxResponseBytes: 262144
-            gh.pull-request.files:
-              constraints:
-                maxOutputBytes: 131072
-                http:
-                  maxResponseBytes: 1048576
             gh.pull-request.diff: {}
             gh.pull-request.status:
               constraints:
-                maxOutputBytes: 131072
                 http:
                   maxRequests: 2
                   maxResponseBytes: 1048576
             gh.pull-request.comment:
               constraints:
                 timeoutMs: 15000
-                maxOutputBytes: 8192
                 http:
                   allowedMethods: [GET, POST]
                   maxRequests: 2
@@ -98,7 +106,6 @@ broker:
       permit(principal == Dekopon::Principal::"maintainer",
              action in [Dekopon::Action::"gh.content.read",
                         Dekopon::Action::"gh.pull-request.read",
-                        Dekopon::Action::"gh.pull-request.files",
                         Dekopon::Action::"gh.pull-request.diff",
                         Dekopon::Action::"gh.pull-request.status",
                         Dekopon::Action::"gh.pull-request.comment"],
@@ -110,7 +117,8 @@ broker:
   #   kubectl create secret generic dekopon-broker-secret-map \
   #     --from-file=secret-map.yaml=./secret-map.yaml
   # Its entry for drn:secret:github/pat binds each gh capability above once, inside its
-  # destinations, and names where the token lives.
+  # destinations, and names where the token lives. A `kind: secureFile` source reads a file inside the
+  # pod: mount it with broker.secretBootstrapFiles.
   secretMap:
     existingSecret: dekopon-broker-secret-map
     existingSecretKey: secret-map.yaml
@@ -127,6 +135,16 @@ broker:
 
 gateway:
   enabled: true
+
+  # Conversations, their attachments and scheduled wakes live on the state claim, so they survive a
+  # restart. Each `sessions` path below sits in the directory its switch mounts.
+  journal:
+    enabled: true
+  assets:
+    enabled: true
+  wakes:
+    enabled: true
+
   config:
     inline: |
       apiVersion: dekopon.dev/gatewayd/v1alpha1
@@ -167,6 +185,12 @@ gateway:
         maxConcurrent: 4
         replyOnBusy: true
         maxConversations: 1024
+        memory:
+          path: /var/lib/dekopon-gatewayd/journal
+        assets:
+          path: /var/lib/dekopon-gatewayd/assets
+        durable:
+          path: /var/lib/dekopon-gatewayd/wakes/state.sqlite
       shutdownGraceMs: 120000
 
   catalog:
@@ -206,5 +230,7 @@ gateway:
           name: dekopon-model
           key: apiKey
 
+# The sync hook runs before Helm creates any claim, so this one must already exist: ReadWriteOnce,
+# 2Gi, in the namespace you install into.
 state:
-  size: 2Gi
+  existingClaim: dekopon-state

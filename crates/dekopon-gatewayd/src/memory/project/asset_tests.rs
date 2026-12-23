@@ -485,3 +485,26 @@ async fn a_text_only_route_cannot_pin_or_replay_a_native_pdf() {
     let restored = project_world(&world, &down.prior, NativeInputs::ALL);
     assert_eq!(restored.assets.rungs.native, 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_pinned_before_its_size_was_known_is_not_replayed_over_the_look_limit() {
+    let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+    for (size, native) in [(limit, 1), (limit + 1, 0)] {
+        let world = World::with_budget(2 * limit);
+        let header = world.arrive(&["image/png"], None, 1);
+        pin(&world, &header, 0, "native");
+        let number = header.arrived[0].number.get();
+        drop(
+            world
+                .store
+                .admit(&world.access, number, &vec![0; size])
+                .unwrap(),
+        );
+        let projected = project_world(&world, &[], NativeInputs::ALL);
+        assert_eq!(projected.assets.rungs.native, native);
+        assert_eq!(
+            projected.assets.native_bytes,
+            u64::from(native) * size as u64
+        );
+    }
+}

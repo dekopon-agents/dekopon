@@ -140,11 +140,12 @@ async fn every_missing_transport_credential_is_named_before_anything_connects() 
     }
 }
 
-#[tokio::test]
-async fn a_permanent_transport_failure_stops_the_gateway_and_preserves_its_cause() {
-    let directory = temporary();
+async fn bootable_with(
+    directory: &Path,
+    transports: Value,
+) -> (PathBuf, mpsc::UnboundedReceiver<RequestEnvelope>) {
     fs::write(
-        directory.path().join("dekopon.yaml"),
+        directory.join("dekopon.yaml"),
         catalog_text(true, Some("reasoning")),
     )
     .expect("write catalog");
@@ -155,51 +156,51 @@ async fn a_permanent_transport_failure_stops_the_gateway_and_preserves_its_cause
             dekopon_broker_protocol::GenerationOutcome::Active,
         )),
     };
-    let (broker, mut observed) = stub_broker(directory.path(), responses).await;
-    let mut document = document(directory.path());
+    let (broker, observed) = stub_broker(directory, responses).await;
+    let mut document = document(directory);
     document["broker"]["serverUid"] = json!(broker.server_uid);
-    let paths = [
-        directory.path().join("first.sock"),
-        directory.path().join("second.sock"),
-    ];
-    for path in &paths {
-        fs::write(path, "not a socket").expect("write protected non-socket fixture");
-    }
-    document["transports"] = json!([
-        { "name": "first", "kind": "local", "socketPath": paths[0] },
-        { "name": "second", "kind": "local", "socketPath": paths[1] }
-    ]);
-    document["routes"][0]["transport"] = json!("first");
-    let path = write_config(directory.path(), &document);
+    document["routes"][0]["transport"] = transports[0]["name"].clone();
+    document["transports"] = transports;
+    (write_config(directory, &document), observed)
+}
+
+#[tokio::test]
+async fn a_permanent_failure_of_the_only_transport_stops_the_gateway_and_preserves_its_cause() {
+    let directory = temporary();
+    let refused = directory.path().join("only.sock");
+    fs::write(&refused, "not a socket").expect("write protected non-socket fixture");
+    let (path, mut observed) = bootable_with(
+        directory.path(),
+        json!([{ "name": "only", "kind": "local", "socketPath": refused }]),
+    )
+    .await;
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         crate::run(&path, std::future::pending(), 32),
     )
     .await
     .expect("startup is bounded")
-    .expect_err("both non-socket paths refuse transport startup");
+    .expect_err("a non-socket path refuses transport startup");
     let crate::GatewaydError::TransportConnect { problems } = &error else {
         panic!("expected a terminal transport refusal: {error:?}");
     };
-    assert_eq!(problems.len(), 1);
+    let [problem] = problems.as_slice() else {
+        panic!("expected one refusal: {problems:?}");
+    };
+    assert!(
+        matches!(&problem.source, TransportError::InsecureSocket { path }
+            if path == &refused.display().to_string())
+    );
     let rendered = error.to_string();
-    for problem in problems {
-        let name = problem.transport.as_str();
-        let path = &paths[usize::from(name == "second")];
-        assert!(
-            matches!(&problem.source, TransportError::InsecureSocket { path: refused }
-            if refused == &path.display().to_string())
-        );
-        assert!(rendered.contains(&format!("chat transport {name} failed")));
-        assert!(
-            rendered.contains(&problem.source.to_string()),
-            "cause is rendered: {rendered}"
-        );
-        assert_eq!(
-            fs::read_to_string(path).expect("fixture survives"),
-            "not a socket"
-        );
-    }
+    assert!(rendered.contains("chat transport only failed"));
+    assert!(
+        rendered.contains(&problem.source.to_string()),
+        "cause is rendered: {rendered}"
+    );
+    assert_eq!(
+        fs::read_to_string(&refused).expect("fixture survives"),
+        "not a socket"
+    );
     assert!(matches!(
         observed.try_recv(),
         Ok(RequestEnvelope {
@@ -218,6 +219,42 @@ async fn a_permanent_transport_failure_stops_the_gateway_and_preserves_its_cause
         observed.try_recv().is_err(),
         "startup sends no retired report"
     );
+}
+
+#[tokio::test]
+async fn a_transport_refused_at_boot_leaves_the_gateway_running_for_the_other() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let refused = directory.path().join("refused.sock");
+    fs::write(&refused, "not a socket").expect("write protected non-socket fixture");
+    let healthy = directory.path().join("healthy.sock");
+    let (path, _observed) = bootable_with(
+        directory.path(),
+        json!([
+            { "name": "healthy", "kind": "local", "socketPath": healthy },
+            { "name": "refused", "kind": "local", "socketPath": refused }
+        ]),
+    )
+    .await;
+    let settled = async {
+        while capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_transport_down"),
+                    ("transport", "refused"),
+                ],
+            )
+            .is_empty()
+            || tokio::net::UnixStream::connect(&healthy).await.is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), crate::run(&path, settled, 32))
+        .await
+        .expect("the healthy transport listens and the refused one is reported")
+        .expect("the gateway ends only when it is asked to");
 }
 
 #[tokio::test]
