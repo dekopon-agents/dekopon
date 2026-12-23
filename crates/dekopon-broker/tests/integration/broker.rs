@@ -1973,11 +1973,23 @@ async fn an_http_bot_default_injects_a_bot_authorization_header() {
     server.join();
 }
 
+#[derive(Debug)]
+struct SecretResolverByDrn(BTreeMap<SecretDrn, &'static str>);
+
+#[async_trait]
+impl SecretResolver for SecretResolverByDrn {
+    async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
+        Ok(SecretMaterial::new(self.0[secret].as_bytes().to_vec()))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
     dekopon_broker_host::enable_test_component_memoization();
     const APP_A: &str = "drn:secret:example/app-a";
     const APP_B: &str = "drn:secret:example/app-b";
+    const TOKEN_A: &str = "app-a-private-sentinel";
+    const TOKEN_B: &str = "app-b-private-sentinel";
     let server = LoopbackServer::serving(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
         4,
@@ -2014,7 +2026,10 @@ async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
                 secret_binding("app-a", APP_A, &authority, "/api/v1/thing"),
                 secret_binding("app-b", APP_B, &authority, "/api/v1/thing"),
             ],
-            Arc::new(StaticSecretResolver(b"default-private-sentinel")),
+            Arc::new(SecretResolverByDrn(BTreeMap::from([
+                (drn(APP_A), TOKEN_A),
+                (drn(APP_B), TOKEN_B),
+            ]))),
         )
         .expect("catalog"),
     )
@@ -2044,7 +2059,8 @@ async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
         .expect("a refusal is a result");
         assert_eq!(outcome(refused), Denied, "{agent_name} naming {named}");
     }
-    for (agent_name, default) in [("reader", APP_A), ("archivist", APP_B)] {
+    for (agent_name, default, token) in [("reader", APP_A, TOKEN_A), ("archivist", APP_B, TOKEN_B)]
+    {
         for (suffix, secret) in [("omits", None), ("names", Some(default))] {
             let served = invoke_as(
                 &broker,
@@ -2059,10 +2075,10 @@ async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
                 Succeeded,
                 "{agent_name} {suffix} {default}"
             );
+            let wire = server.request_text();
             assert!(
-                server
-                    .request_text()
-                    .contains("authorization: Bearer default-private-sentinel")
+                wire.contains(&format!("authorization: Bearer {token}")),
+                "{agent_name} {suffix} {default}: {wire}"
             );
         }
     }

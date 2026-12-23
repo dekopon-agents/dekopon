@@ -4,7 +4,7 @@ use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
-use dekopon_broker_protocol::BrokerClient;
+use dekopon_broker_protocol::{BrokerClient, ClientError};
 use dekopon_core::{Effort, RemoteText};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
@@ -161,6 +161,14 @@ impl Children {
         }
     }
 
+    pub(crate) fn client(&self) -> Result<BrokerClient, ClientError> {
+        BrokerClient::new(
+            &self.broker.socket_path,
+            self.broker.server_uid,
+            self.broker.frame,
+        )
+    }
+
     async fn child(
         &self,
         parent: &ParentCall,
@@ -169,12 +177,7 @@ impl Children {
         ticket: Ticket,
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
-        let mut client = BrokerClient::new(
-            &self.broker.socket_path,
-            self.broker.server_uid,
-            self.broker.frame,
-        )
-        .map_err(failed)?;
+        let mut client = self.client().map_err(failed)?;
         if let Some(gate) = &parent.gate {
             client.set_send_gate(gate.clone());
         }
@@ -669,6 +672,7 @@ pub(crate) mod tests {
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
+                    | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::SpoolOutput { .. } => None,
                 })
                 .collect()
@@ -699,9 +703,14 @@ pub(crate) mod tests {
             .unwrap();
         let base = crate::tests::catalog_text(true, Some("reasoning"));
         let second = base.replace("name: reviewer", "name: writer");
-        let catalog =
-            LocalCatalog::from_str(Path::new("catalog.yaml"), &format!("{base}\n---\n{second}"))
-                .unwrap();
+        let unrouted = base
+            .replace("name: reviewer", "name: helper")
+            .replace("Reviews things", "Helps out");
+        let catalog = LocalCatalog::from_str(
+            Path::new("catalog.yaml"),
+            &format!("{base}\n---\n{second}\n---\n{unrouted}"),
+        )
+        .unwrap();
         Arc::new(RoutingTable::bind(&config, &catalog).unwrap())
     }
 
@@ -759,6 +768,7 @@ pub(crate) mod tests {
             transport_kind: chat.kind,
             conversation: chat.conversation.clone(),
             invocation: invocation.clone(),
+            provider: None,
         }
     }
 
@@ -1052,7 +1062,7 @@ pub(crate) mod tests {
             for stop in [Stop::ParentCancel, Stop::Dropped, Stop::Cutoff] {
                 let fixture = Fixture::new(true, Vec::new(), 1).await;
                 let timeout = match stop {
-                    Stop::Cutoff => CUTOFF_MARGIN + Duration::from_secs(2),
+                    Stop::Cutoff => CUTOFF_MARGIN + Duration::from_secs(1),
                     Stop::ParentCancel | Stop::Dropped => Duration::from_secs(60),
                 };
                 let (cancel, signal) = CancelSignal::pair();
@@ -1276,6 +1286,43 @@ pub(crate) mod tests {
         assert_eq!(trace_parent.trace(), parent.identifiers.trace());
         assert_eq!(admitted.load(Ordering::SeqCst), 1);
         assert!(*fixture.declared.lock() == [parent_claim.bound_to(invocation.clone())]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_childs_command_runs_whatever_participant_its_model_names() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        for participant in ["", "p9"] {
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let mut call = crate::tests::script_call("probe asker");
+            call.tool_calls[0].function.arguments =
+                json!({"command": "probe asker", "as": participant}).to_string();
+            let model = crate::tests::ModelScript::new([call, crate::tests::answer("done")]);
+            Arc::get_mut(&mut fixture.children).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+
+            let answer = fixture
+                .writer(Duration::from_secs(60), task("count the files"))
+                .await;
+
+            assert_eq!(answer.unwrap(), "done");
+            assert_eq!(
+                crate::tests::tool_message(&model, 1),
+                "probed\n[exit code: 0]"
+            );
+            assert_eq!(fixture.broker.runs().len(), 1);
+        }
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_agent",
+                    &[
+                        ("tool_call.ignored_arguments", "as"),
+                        ("reason", "unmapped-route"),
+                    ],
+                )
+                .len(),
+            2
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

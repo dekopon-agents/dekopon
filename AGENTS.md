@@ -98,8 +98,8 @@ Audits and plans default to over-building, and the owner reels them back. Before
 - **Enforcement is compiler-native only:** `clippy.toml` `disallowed-*` with a `reason`, a site
   `#[expect(..., reason)]`, workspace lints. No CI checker scripts, grep gates, exception
   registries, negative-fixture suites or per-boundary inventory docs. The exceptions are the
-  dependency-boundary gates and the documentation word budget ([Documentation](#documentation)),
-  which no compiler can enforce.
+  dependency-boundary gates, the documentation word budget ([Documentation](#documentation)) and
+  the check that both locks name the same Wasmtime version, which no compiler can enforce.
   A report-only workflow that never fails a PR is not a checker script.
 - **Fail fast, one rich trace record, a reset path.** No quarantine, integrity MACs or detection
   that cannot fix anything ([non-goals](docs/design.md#non-goals)).
