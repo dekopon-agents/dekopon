@@ -291,8 +291,6 @@ impl LocalTransport {
                     liveness: native.then_some(LivenessTarget::Local { connection }),
                     receive_span: received,
                     received_at: tokio::time::Instant::now(),
-                    native_group: None,
-                    constituents: Vec::new(),
                     earlier: Vec::new(),
                     tracking: Default::default(),
                     asset_overflow: false,

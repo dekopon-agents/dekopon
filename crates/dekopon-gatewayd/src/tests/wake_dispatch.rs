@@ -49,7 +49,6 @@ impl Serving {
             receiver,
             async { stopped.await.unwrap().send(()).unwrap() },
             GRACE,
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             gate,

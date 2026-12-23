@@ -1089,7 +1089,6 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             shutdown_rx.await.expect("shutdown signal");
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
         while !store.list(anchor().subject(), SystemTime::now()).is_empty() {

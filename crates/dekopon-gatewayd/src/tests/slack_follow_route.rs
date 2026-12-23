@@ -73,9 +73,8 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         );
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, first);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, second.clone());
+        gateway.dispatch(&mut sessions, &mut pending, first);
+        gateway.dispatch(&mut sessions, &mut pending, second.clone());
         assert!(sessions.is_empty(), "follow text waits instead of steering");
         let [batch] = pending
             .due(tokio::time::Instant::now() + Duration::from_secs(31))
@@ -187,15 +186,14 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
         for _ in 0..2 {
             let line = next_message(&mut transport).await;
-            gateway.dispatch(&mut sessions, &mut collector, &mut pending, line);
+            gateway.dispatch(&mut sessions, &mut pending, line);
         }
         assert!(sessions.is_empty());
         let mention = next_message(&mut transport).await;
         let asker = mention.subject.clone();
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, mention);
+        gateway.dispatch(&mut sessions, &mut pending, mention);
         assert_eq!(sessions.len(), 1);
         assert!(
             pending.deadline().is_none(),
@@ -339,8 +337,7 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, owned);
+        gateway.dispatch(&mut sessions, &mut pending, owned);
         if ticket {
             assert!(sessions.is_empty(), "an Active ticket still debounces");
             assert!(pending.deadline().is_some());
@@ -394,8 +391,7 @@ async fn a_slack_follow_dispatch_without_a_ticket_starts_only_an_inherited_conti
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, message);
+        gateway.dispatch(&mut sessions, &mut pending, message);
         assert_eq!(sessions.len(), usize::from(inherited));
         assert!(pending.deadline().is_none());
         while let Some(result) = sessions.join_next().await {

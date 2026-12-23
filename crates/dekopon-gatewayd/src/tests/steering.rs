@@ -8,7 +8,7 @@ use crate::{
 use dekopon_agent::prompt::CancellationProbe;
 
 fn admit(gate: &SessionGate, route: &BoundRoute, message: InboundMessage) -> Admit {
-    let receipts = Dispositions::new(message.constituents.clone());
+    let receipts = Dispositions::new(vec![message.receive_span.clone()]);
     gate.admit(route, message, receipts)
 }
 
@@ -349,8 +349,7 @@ fn a_deleted_queued_route_disposes_its_receipt_without_starting_a_turn() {
     let gate = SessionGate::new(1);
     let old = route(model_config());
     let admission = held(&gate, &old);
-    let mut queued = message_from("drn:tel:number::999", "orphan");
-    queued.constituents.push(queued.receive_span.clone());
+    let queued = message_from("drn:tel:number::999", "orphan");
     assert!(matches!(admit(&gate, &old, queued), Admit::Queued));
     assert!(
         admission

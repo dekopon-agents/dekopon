@@ -282,8 +282,6 @@ impl SlackTransport {
                 liveness: None,
                 receive_span: received.clone(),
                 received_at: Instant::now(),
-                native_group: None,
-                constituents: Vec::new(),
                 earlier: Vec::new(),
                 tracking: Default::default(),
             })));

@@ -803,8 +803,6 @@ impl DiscordTransport {
             }),
             receive_span: received,
             received_at: Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             tracking: Default::default(),
             asset_overflow,
