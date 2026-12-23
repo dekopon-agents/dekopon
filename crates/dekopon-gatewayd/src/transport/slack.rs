@@ -1344,6 +1344,22 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
     })
 }
 
+fn is_refused_login(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Service { code }
+            if matches!(
+                code.as_str(),
+                "account_inactive"
+                    | "invalid_auth"
+                    | "not_allowed_token_type"
+                    | "not_authed"
+                    | "token_expired"
+                    | "token_revoked"
+            )
+    )
+}
+
 impl ChatTransport for SlackTransport {
     fn name(&self) -> &str {
         &self.name
@@ -1362,12 +1378,8 @@ impl ChatTransport for SlackTransport {
         })
     }
 
-    fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
-        Box::pin(async move {
-            self.socket = None;
-            self.open().await?;
-            Ok(self.identity.clone())
-        })
+    fn retryable(&self, error: &TransportError) -> bool {
+        !is_refused_login(error)
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
