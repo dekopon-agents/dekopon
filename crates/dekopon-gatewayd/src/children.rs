@@ -11,10 +11,10 @@ use dekopon_model::{
     model::CompletionOptions,
 };
 use dekopon_model_token_governor::{Metering, Refusal};
-use dekopon_process::{CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads};
+use dekopon_process::{Limits as ShellLimits, ShellThreads};
 
 use crate::{
-    calls::{LiveCalls, ParentCall, Watch},
+    calls::{Caller, LiveCalls, Origin, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
     metering::ChatProviderGovernor,
     session::{ModelCache, session_conversation},
@@ -76,15 +76,11 @@ pub(crate) enum ChildRefusal {
     Failed(String),
 }
 
-struct ChildCancel(CancelHandle);
-
-impl Drop for ChildCancel {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
+mod subagent;
+pub(crate) use subagent::{Refused, Subagent};
 
 pub(crate) struct Children {
+    pub(crate) jobs: Arc<crate::jobs::Jobs>,
     calls: Arc<LiveCalls>,
     broker: ResolvedBroker,
     models: Arc<ModelCache>,
@@ -94,36 +90,15 @@ pub(crate) struct Children {
 }
 
 impl Children {
-    pub(crate) const fn new(
-        calls: Arc<LiveCalls>,
-        broker: ResolvedBroker,
-        models: Arc<ModelCache>,
-        metering: Arc<Metering>,
-        owner: Arc<Owner>,
-        threads: ShellThreads,
-    ) -> Self {
+    pub(crate) fn new(calls: Arc<LiveCalls>, runner: &crate::session::SessionRunner) -> Self {
         Self {
+            jobs: Arc::clone(&runner.jobs),
             calls,
-            broker,
-            models,
-            metering,
-            owner,
-            threads,
-        }
-    }
-
-    pub(crate) fn run<'a>(
-        &'a self,
-        parent: Arc<ParentCall>,
-        model: &'a str,
-        task: Task,
-    ) -> impl Future<Output = Result<String, ChildRefusal>> + Send + 'a {
-        let (handle, signal) = CancelSignal::pair();
-        let cancel = ChildCancel(handle);
-        async move {
-            let answer = self.supervise(&parent, model, task, signal).await;
-            drop(cancel);
-            answer
+            broker: runner.broker.clone(),
+            models: Arc::clone(&runner.models),
+            metering: Arc::clone(&runner.metering),
+            owner: Arc::clone(&runner.thread_owner),
+            threads: runner.shell_threads.clone(),
         }
     }
 
@@ -145,12 +120,11 @@ impl Children {
             })
     }
 
-    async fn supervise(
+    pub(crate) async fn run(
         &self,
-        parent: &ParentCall,
+        parent: Arc<ParentCall>,
         model: &str,
         task: Task,
-        signal: CancelSignal,
     ) -> Result<String, ChildRefusal> {
         let config = parent
             .origin
@@ -178,11 +152,12 @@ impl Children {
             .owner
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
+        let running = Subagent::start(model, cutoff.into_std());
         tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => Err(ChildRefusal::Deadline(budget)),
-            answer = self.child(parent, config, task, ticket, signal) => answer,
+            answer = self.child(&parent, config, task, ticket, &running) => answer,
         }
     }
 
@@ -192,7 +167,7 @@ impl Children {
         config: Arc<ModelConfig>,
         task: Task,
         ticket: Ticket,
-        signal: CancelSignal,
+        running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
         let mut client = BrokerClient::new(
             &self.broker.socket_path,
@@ -207,14 +182,18 @@ impl Children {
             client.set_work_sink(work.clone());
         }
         let calls = parent.tree.calls().clone();
+        let job = parent.origin.caller.job();
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(parent.origin.identifiers.clone())
-            .with_cancel_signal(signal.clone())
+            .with_cancel_signal(running.signal.clone())
             .with_call_watch(Watch::child(
                 Arc::clone(&self.calls),
-                Arc::clone(&parent.origin),
+                Arc::new(Origin {
+                    caller: Caller::Subagent(job),
+                    ..(*parent.origin).clone()
+                }),
                 Arc::clone(&config),
             ));
         let route = &parent.origin.route;
@@ -248,18 +227,25 @@ impl Children {
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
         }
+        let jobs = Arc::clone(&self.jobs);
+        let child = Arc::clone(&running.child);
         let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
                 span.in_scope(|| {
                     let model = models
-                        .client_bound(&config, model_runtime, signal.watch())
+                        .client_bound(&config, model_runtime, child.model_watch())
                         .map_err(failed)?;
                     let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
                     let upstream = model.model_key().upstream().to_owned();
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
                         .with_skills(&skills)
+                        .with_steering(child.as_ref())
+                        .with_cancellation(child.as_ref())
                         .with_options(&options);
+                    if let Some(id) = job {
+                        jobs.attach(id, &child);
+                    }
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
@@ -357,7 +343,7 @@ pub(crate) mod tests {
         },
     };
     use dekopon_model_token_governor::{Budget, ModelUsage};
-    use dekopon_process::{CallBudget, TreeContext};
+    use dekopon_process::{CallBudget, CancelSignal, TreeContext};
     use parking_lot::Mutex;
     use serde_json::json;
     use tokio::{
@@ -382,6 +368,8 @@ pub(crate) mod tests {
         tools: Mutex<Vec<Vec<String>>>,
         options: Mutex<Vec<CompletionOptions>>,
         entered: Notify,
+        pub(crate) release: Notify,
+        pub(crate) prompts: Mutex<Vec<String>>,
         stopped: AtomicBool,
         calls: AtomicUsize,
     }
@@ -442,6 +430,7 @@ pub(crate) mod tests {
                 .lock()
                 .push(tools.iter().map(|tool| tool.name.clone()).collect());
             let prompt = serde_json::to_string(messages).unwrap();
+            self.script.prompts.lock().push(prompt.clone());
             let usage = Some(ModelUsage {
                 input_tokens: Some(1000),
                 output_tokens: Some(234),
@@ -485,7 +474,23 @@ pub(crate) mod tests {
                     }],
                     usage,
                 ))
-            } else if prompt.contains("[wait]") {
+            } else if prompt.contains("[pause]")
+                && !prompt.contains("[message from your parent agent]")
+            {
+                self.script.entered.notify_one();
+                self.runtime.block_on(async {
+                    tokio::time::timeout(WAIT, self.script.release.notified())
+                        .await
+                        .unwrap();
+                });
+                Ok(AssistantTurn::new(
+                    Some("first".to_owned()),
+                    Vec::new(),
+                    usage,
+                ))
+            } else if prompt.contains("[wait]")
+                && !prompt.contains("[message from your parent agent]")
+            {
                 self.script.entered.notify_one();
                 let mut cancel = self.cancel.clone();
                 let stopped = self.runtime.block_on(async move {
@@ -494,6 +499,13 @@ pub(crate) mod tests {
                         .is_ok_and(|seen| seen.is_ok())
                 });
                 self.script.stopped.store(stopped, Ordering::SeqCst);
+                if prompt.contains("[hold cancellation]") {
+                    self.runtime.block_on(async {
+                        tokio::time::timeout(WAIT, self.script.release.notified())
+                            .await
+                            .unwrap();
+                    });
+                }
                 Err(InferenceError::Cancelled)
             } else {
                 Ok(AssistantTurn::new(
@@ -768,18 +780,19 @@ pub(crate) mod tests {
             let metering = Arc::new(Metering::new(budgets, Metering::system_clock()));
             let threads = ShellThreads::new(8, Handle::current());
             let owner = Owner::new(slots);
-            let children = Arc::new(Children::new(
-                Arc::clone(&live),
-                ResolvedBroker {
+            let children = Arc::new(Children {
+                jobs: Arc::new(crate::jobs::Jobs::new(8, Owner::new(8))),
+                calls: Arc::clone(&live),
+                broker: ResolvedBroker {
                     socket_path: broker.socket.clone(),
                     server_uid: crate::current_uid(),
                     frame: FrameLimits::default(),
                 },
-                Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
-                Arc::clone(&metering),
-                Arc::clone(&owner),
-                threads.clone(),
-            ));
+                models: Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
+                metering: Arc::clone(&metering),
+                owner: Arc::clone(&owner),
+                threads: threads.clone(),
+            });
             Self {
                 live,
                 children,
@@ -792,6 +805,12 @@ pub(crate) mod tests {
                 declared: Arc::default(),
                 _directory: directory,
             }
+        }
+
+        pub(crate) async fn drain(&self) {
+            tokio::time::timeout(WAIT, self.owner.drain())
+                .await
+                .unwrap();
         }
 
         pub(crate) async fn with_vendor(endpoint: &str) -> Self {
@@ -882,18 +901,19 @@ pub(crate) mod tests {
 
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {
         let live = Arc::new(LiveCalls::default());
-        let children = Arc::new(Children::new(
-            Arc::clone(&live),
-            ResolvedBroker {
+        let children = Arc::new(Children {
+            jobs: Arc::new(crate::jobs::Jobs::new(1, Owner::new(0))),
+            calls: Arc::clone(&live),
+            broker: ResolvedBroker {
                 socket_path: PathBuf::from("/nonexistent/broker.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
             },
-            Arc::new(ModelCache::new(Arc::new(Arc::new(Script::default())))),
-            Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
-            Owner::new(0),
-            ShellThreads::new(0, Handle::current()),
-        ));
+            models: Arc::new(ModelCache::new(Arc::new(Arc::new(Script::default())))),
+            metering: Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
+            owner: Owner::new(0),
+            threads: ShellThreads::new(0, Handle::current()),
+        });
         (live, children)
     }
 

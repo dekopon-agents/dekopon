@@ -278,14 +278,7 @@ async fn a_subagent_has_no_files_to_list() {
         &tree,
         None,
     );
-    let children = Children::new(
-        Arc::clone(&fixture.live),
-        runner.broker.clone(),
-        Arc::clone(&runner.models),
-        Arc::clone(&runner.metering),
-        Arc::clone(&runner.thread_owner),
-        runner.shell_threads.clone(),
-    );
+    let children = Children::new(Arc::clone(&fixture.live), &runner);
     children
         .run(fixture.call(&parent), "local-qwen", task("List files"))
         .await

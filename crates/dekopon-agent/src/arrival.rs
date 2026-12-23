@@ -36,6 +36,7 @@ pub enum Lands {
 
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
+    ParentAgent,
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -49,6 +50,7 @@ pub enum Words {
 impl Speaker {
     pub fn render(&self, text: &str) -> String {
         match self {
+            Self::ParentAgent => format!("[message from your parent agent]\n{text}"),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
         }

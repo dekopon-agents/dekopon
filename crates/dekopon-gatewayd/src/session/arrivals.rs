@@ -1,6 +1,46 @@
 use super::*;
 use dekopon_agent::arrival::{Fact, Speaker, Words};
 
+#[derive(Clone, Copy, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(from = "bool")]
+pub(crate) enum When {
+    #[default]
+    NextStep,
+    Interrupt,
+}
+
+impl From<bool> for When {
+    fn from(steer: bool) -> Self {
+        if steer {
+            Self::Interrupt
+        } else {
+            Self::NextStep
+        }
+    }
+}
+
+pub(crate) struct FromParent {
+    pub(crate) who: RunsAs,
+    pub(crate) text: String,
+    pub(crate) when: When,
+}
+
+impl Arrival for FromParent {
+    fn lands(&self) -> Lands {
+        match self.when {
+            When::NextStep => Lands::NextStep(self.who.clone()),
+            When::Interrupt => Lands::Interrupt(self.who.clone()),
+        }
+    }
+
+    fn words(self) -> Words {
+        Words::Said {
+            by: Speaker::ParentAgent,
+            text: self.text,
+        }
+    }
+}
+
 struct Post {
     who: RunsAs,
     text: String,
@@ -312,7 +352,7 @@ impl Plan {
     pub(super) fn speaker(&self) -> Option<&Subject> {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
-            Voice::Result | Voice::Fact => None,
+            Voice::Said(Speaker::ParentAgent) | Voice::Result | Voice::Fact => None,
         }
     }
 

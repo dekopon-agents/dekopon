@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -24,6 +24,7 @@ use dekopon_sync::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
 use crate::{
     asset::{AssetAccess, SessionAssets},
     calls::TurnCalls,
+    children::{Refused, Subagent},
     config::ResolvedBroker,
     left_work::{LeftWork, WorkScope},
     routes::BoundRoute,
@@ -60,7 +61,10 @@ enum Stop {
 }
 
 enum RowState {
-    Running(JobProgress),
+    Running {
+        subagents: Vec<Weak<Subagent>>,
+        progress: JobProgress,
+    },
     Finished {
         result: Arc<JobResult>,
         scope: Option<Arc<AssetAccess>>,
@@ -95,7 +99,10 @@ impl Row {
 
     fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
         match self.state {
-            RowState::Running(_) => {
+            RowState::Running { .. } => {
+                for child in self.live() {
+                    child.stop();
+                }
                 self.stopped_by_owner |= by_owner;
                 self.stop.get_or_insert(stop);
                 if let Some(handle) = &self.cancel {
@@ -107,11 +114,20 @@ impl Row {
         }
     }
 
+    fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
+        let children = match &self.state {
+            RowState::Running { subagents, .. } => subagents.as_slice(),
+            RowState::Finished { .. } => &[],
+        };
+        children.iter().filter_map(Weak::upgrade)
+    }
+
     fn summary(&self, now: Instant) -> JobSummary {
         JobSummary {
             id: self.id,
+            subagents: self.live().filter_map(|child| child.summary(now)).collect(),
             state: match &self.state {
-                RowState::Running(_) => JobState::Running {
+                RowState::Running { .. } => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
                 },
                 RowState::Finished { result, ended, .. } => JobState::Finished {
@@ -168,7 +184,7 @@ impl Table {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, row)| match row.state {
-                        RowState::Running(_) => None,
+                        RowState::Running { .. } => None,
                         RowState::Finished { ended, .. } => Some((index, ended, row.waiters)),
                     });
             if finished.clone().count() <= FINISHED_JOBS {
@@ -347,7 +363,10 @@ impl Jobs {
             &anchor,
             text,
             Instant::now(),
-            RowState::Running(progress),
+            RowState::Running {
+                subagents: Vec::new(),
+                progress,
+            },
         );
         row.invitation = invitation.cloned();
         row.cancel = Some(handle);
@@ -497,7 +516,7 @@ impl Jobs {
     ) -> Result<JobRead, JobRefusal> {
         let mut table = self.table.lock();
         let (mut result, scope) = match &table.owned(owner, id)?.state {
-            RowState::Running(progress) => {
+            RowState::Running { progress, .. } => {
                 let progress = progress.clone();
                 drop(table);
                 return Ok(JobRead::Running(Box::new(progress.snapshot())));
@@ -565,7 +584,7 @@ impl Jobs {
                             row.waited = true;
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
-                        RowState::Running(_) => pending = true,
+                        RowState::Running { .. } => pending = true,
                     },
                     Err(refusal) => *answer = Some(Err(refusal)),
                 }
@@ -639,17 +658,116 @@ impl Jobs {
     pub(crate) fn kill(&self, owner: &JobOwner, id: JobId) -> Result<(), JobRefusal> {
         let mut table = self.table.lock();
         let row = table.owned(owner, id)?;
-        match row.state {
-            RowState::Finished { .. } => Err(JobRefusal::Finished(id)),
-            RowState::Running(_) => {
-                row.stop.get_or_insert(Stop::Killed);
-                if let Some(handle) = &row.cancel {
-                    handle.cancel();
-                }
-                Ok(())
-            }
+        if row.stop_running(Stop::Killed, false) {
+            Ok(())
+        } else {
+            Err(JobRefusal::Finished(id))
         }
     }
+
+    pub(crate) fn attach(&self, id: JobId, child: &Arc<Subagent>) {
+        let mut table = self.table.lock();
+        match table.rows.iter_mut().find(|row| row.id == id) {
+            Some(Row {
+                state: RowState::Running { subagents, .. },
+                stop: None,
+                ..
+            }) => {
+                subagents.retain(|entry| entry.strong_count() != 0);
+                subagents.push(Arc::downgrade(child));
+            }
+            Some(_) | None => child.stop(),
+        }
+    }
+
+    pub(crate) fn message(
+        &self,
+        scope: &dekopon_broker_protocol::gateway_control::Scope,
+        id: JobId,
+        message: crate::session::FromParent,
+    ) -> Result<Reached, MessageRefusal> {
+        use dekopon_agent::arrival::{Arrival as _, Shown};
+        if message.text.trim().is_empty() {
+            return Err(MessageRefusal::MissingText);
+        }
+        let owner = JobOwner {
+            transport: scope.transport.to_string(),
+            conversation: scope.conversation.key(),
+            subject: scope.subject.canonical(),
+        };
+        let children: Vec<_> = {
+            let mut table = self.table.lock();
+            let Ok(row) = table.owned(&owner, id) else {
+                let now = Instant::now();
+                let mut ids: Vec<_> = table
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        row.owner == owner && row.live().any(|child| child.summary(now).is_some())
+                    })
+                    .map(|row| row.id.to_string())
+                    .collect();
+                let hint = match ids.pop() {
+                    None => "no subagents are running; check jobs".to_owned(),
+                    Some(last) if ids.is_empty() => format!("a subagent is running in job {last}"),
+                    Some(last) => format!(
+                        "subagents are running in jobs {} and {last}",
+                        ids.join(", ")
+                    ),
+                };
+                return Err(MessageRefusal::NotYours(id, hint));
+            };
+            match &row.state {
+                RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
+                RowState::Running { subagents, .. } if subagents.is_empty() => {
+                    return Err(MessageRefusal::NotStarted(id));
+                }
+                RowState::Running { .. } => row.live().collect(),
+            }
+        };
+        let lands = message.lands();
+        let text = Shown::new(
+            message
+                .words()
+                .at_arrival()
+                .ok_or(MessageRefusal::MissingText)?,
+        );
+        let mut accepted = 0;
+        let mut full = 0;
+        for child in children {
+            match child.arrive(&lands, &text) {
+                Ok(()) => accepted += 1,
+                Err(Refused::Full) => full += 1,
+                Err(Refused::Finished) => {}
+            }
+        }
+        match (accepted, full) {
+            (0, 0) => Err(MessageRefusal::SubagentEnded(id)),
+            (0, _) => Err(MessageRefusal::Full(id)),
+            _ => Ok(Reached { accepted, full }),
+        }
+    }
+}
+
+pub(crate) struct Reached {
+    pub(crate) accepted: usize,
+    pub(crate) full: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MessageRefusal {
+    #[error("job {0} is not one of this conversation's jobs; {1}")]
+    NotYours(JobId, String),
+    #[error("job {0} has finished; read it with jobs --result {0}")]
+    JobEnded(JobId),
+    #[error("job {0} has not started a subagent yet; send this again in a moment")]
+    NotStarted(JobId),
+    #[error("the subagent in job {0} has finished; job {0} is still running")]
+    SubagentEnded(JobId),
+    #[error("the subagent in job {0} has too many messages waiting; send this again in a moment")]
+    Full(JobId),
+    #[error("the message is empty; include text after the job number")]
+    MissingText,
 }
 
 pub(crate) struct Admitted {
@@ -1202,7 +1320,7 @@ impl JobControl for JobContext {
         }, "job.started");
         let mut context = self.clone();
         if let Some((calls, _)) = &mut context.calls {
-            calls.freeze_for_job();
+            calls.freeze_for_job(id);
         }
         let started = Started {
             context,
@@ -1336,7 +1454,6 @@ pub(crate) mod tests {
             ChildRefusal,
             tests::{Broker, Fixture, SUBJECT, direct, route, routes, scope_of, settled, task},
         },
-        threads::Owner,
     };
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -1416,8 +1533,8 @@ pub(crate) mod tests {
         }
     }
 
-    struct Job {
-        fixture: Fixture,
+    pub(crate) struct Job {
+        pub(crate) fixture: Fixture,
         broker: Broker,
         jobs: Arc<Jobs>,
         owner: JobOwner,
@@ -1426,6 +1543,12 @@ pub(crate) mod tests {
     }
 
     impl Job {
+        pub(crate) async fn with_call() -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
+            let job = Self::start(quiet(), |context| context).await;
+            let (claim, invocation) = job.run();
+            (job, scope_of(&claim, "alice", &invocation))
+        }
+
         async fn start(
             dispatch: tracing::Dispatch,
             context: impl FnOnce(JobContext) -> JobContext,
@@ -1433,7 +1556,7 @@ pub(crate) mod tests {
             let fixture = Fixture::new(false, Vec::new(), 2).await;
             let directory = crate::tests::temporary();
             let broker = Broker::serve(directory.path(), true);
-            let jobs = Arc::new(Jobs::new(2, Owner::new(8)));
+            let jobs = Arc::clone(&fixture.children.jobs);
             let routes = routes().await;
             let route = route(&routes, "writer");
             let (anchor, message) = asked(SUBJECT);
@@ -1491,7 +1614,7 @@ pub(crate) mod tests {
                 .unwrap()
         }
 
-        async fn stop(self) {
+        pub(crate) async fn stop(self) {
             for row in self.jobs.list(&self.owner) {
                 assert!(matches!(
                     self.jobs.kill(&self.owner, row.id),
@@ -1582,6 +1705,41 @@ pub(crate) mod tests {
         let parent = job.parent(&attestation, &invocation);
         assert_eq!(parent.model.name(), "local-qwen");
         assert!(turn.unwrap().is_closed(), "the job still follows the turn");
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_stop_wins_over_a_pending_steer() {
+        use dekopon_agent::arrival::{Cause, RunsAs};
+        let (job, scope) = Job::with_call().await;
+        let parent = job.fixture.live.parent(&scope).unwrap();
+        let children = Arc::clone(&job.fixture.children);
+        let child = tokio::spawn(async move {
+            children
+                .run(parent, "local-qwen", task("[wait] [hold cancellation]"))
+                .await
+        });
+        job.fixture.script.entered().await;
+        let id = job.jobs.list(&job.owner)[0].id;
+        let message = crate::session::FromParent {
+            who: RunsAs {
+                person: scope.subject.clone(),
+                agent: scope.agent.clone(),
+                cause: Cause::Asked,
+            },
+            text: "redirect".into(),
+            when: crate::session::When::Interrupt,
+        };
+        assert_eq!(job.jobs.message(&scope, id, message).unwrap().accepted, 1);
+        assert!(settled(|| job.fixture.script.stopped()).await);
+        job.jobs.kill(&job.owner, id).unwrap();
+        job.fixture.script.release.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(WAIT, child).await.unwrap().unwrap(),
+            Err(ChildRefusal::Cancelled)
+        ));
+        job.fixture.drain().await;
+        assert_eq!(job.fixture.script.prompts.lock().len(), 1);
         job.stop().await;
     }
 

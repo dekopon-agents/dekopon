@@ -17,8 +17,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
     gateway_control::{
-        ConfirmedKey, ControlKey, MODELS_OPERATION, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
-        Scope, thumbprint,
+        ConfirmedKey, ControlKey, MESSAGE_OPERATION, MODELS_OPERATION, SPAWN_OPERATION,
+        SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
     },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
@@ -858,17 +858,11 @@ impl Subagents {
         }
     }
 
-    fn token(&self, scope: Scope, signed: &[u8]) -> String {
+    fn token(&self, operation: &str, scope: Scope, signed: &[u8]) -> String {
         let now = unix_seconds();
         let digest = <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(signed));
         self.signer
-            .sign_http(
-                &self.origin,
-                SPAWN_OPERATION,
-                &scope,
-                now..now + 15,
-                Some(digest),
-            )
+            .sign_http(&self.origin, operation, &scope, now..now + 15, Some(digest))
             .unwrap()
             .expose()
             .clone()
@@ -878,9 +872,23 @@ impl Subagents {
         let response = self
             .client
             .post(format!("{}{SUBAGENTS_PATH}/{model}", self.origin))
-            .bearer_auth(self.token(scope, signed))
+            .bearer_auth(self.token(SPAWN_OPERATION, scope, signed))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    async fn message(&self, scope: &Scope, job: &str, body: serde_json::Value) -> (u16, String) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let response = self
+            .client
+            .post(format!("{}{MESSAGE_PATH}/{job}", self.origin))
+            .bearer_auth(self.token(MESSAGE_OPERATION, scope.clone(), &bytes))
+            .header("content-type", "application/json")
+            .body(bytes)
             .send()
             .await
             .unwrap();
@@ -1293,13 +1301,11 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
         401
     );
     let oversized = vec![b' '; SUBAGENT_MAX_REQUEST_BYTES + 1];
+    let token = subagents.token(SPAWN_OPERATION, writer_scope, &oversized);
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!("{SUBAGENTS_PATH}/local-qwen"))
-        .header(
-            AUTHORIZATION,
-            format!("Bearer {}", subagents.token(writer_scope, &oversized)),
-        )
+        .header(AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(oversized))
         .unwrap();
     let mut router = subagents.router.clone();
@@ -1619,4 +1625,242 @@ async fn verification_distinguishes_bad_signatures_issuers_times_and_digests() {
             Some(reason)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_message_needs_only_its_owners_scope_and_a_steer_interrupts_the_reply() {
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let listener = Subagents::serve(&job.fixture).await;
+    let sender = scope("writer", "second");
+    assert!(job.fixture.live.parent(&sender).is_none());
+    let message = json!({"text":"first"});
+    assert_eq!(
+        listener.message(&sender, "1", message.clone()).await,
+        (
+            409,
+            "job 1 has not started a subagent yet; send this again in a moment".into()
+        )
+    );
+    let script = &job.fixture.script;
+    let (reply, ()) = tokio::join!(listener.spawn(parent, "local-qwen", "[wait]"), async {
+        script.entered().await;
+        for foreign in [
+            Scope {
+                subject: "drn:slack:user:t0123abc:u0other".parse().unwrap(),
+                ..sender.clone()
+            },
+            Scope {
+                transport: "elsewhere".parse().unwrap(),
+                ..sender.clone()
+            },
+            scope("writer", "elsewhere"),
+        ] {
+            assert_eq!(listener.message(&foreign, "1", message.clone()).await,
+                    (404, "job 1 is not one of this conversation's jobs; no subagents are running; check jobs".into()));
+        }
+        assert_eq!(
+            listener.message(&sender, "9", message.clone()).await,
+            (
+                404,
+                "job 9 is not one of this conversation's jobs; a subagent is running in job 1"
+                    .into()
+            )
+        );
+        assert_eq!(listener.message(&sender, "1", message.clone()).await.0, 200);
+        assert_eq!(
+            listener
+                .message(&sender, "1", json!({"text":"wrap it up","steer":true}))
+                .await
+                .0,
+            200
+        );
+    });
+    assert_eq!(reply, (200, "child answer".into()));
+    assert!(script.stopped());
+    {
+        let prompts = script.prompts.lock();
+        assert_eq!(prompts.len(), 2);
+        let first = prompts[1]
+            .find(r"[message from your parent agent]\nfirst")
+            .unwrap();
+        let second = prompts[1]
+            .find(r"[message from your parent agent]\nwrap it up")
+            .unwrap();
+        assert!(first < second);
+    }
+    assert_eq!(
+        listener.message(&sender, "1", message.clone()).await,
+        (
+            409,
+            "the subagent in job 1 has finished; job 1 is still running".into()
+        )
+    );
+    job.stop().await;
+    assert_eq!(
+        listener.message(&sender, "1", message).await,
+        (
+            409,
+            "job 1 has finished; read it with jobs --result 1".into()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_racing_the_final_reply_is_read_or_refused() {
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let listener = Subagents::serve(&job.fixture).await;
+    let script = &job.fixture.script;
+    let sender = scope("writer", "second");
+    let (reply, (status, _)) =
+        tokio::join!(listener.spawn(parent, "local-qwen", "[pause]"), async {
+            script.entered().await;
+            let (result, ()) = tokio::join!(
+                listener.message(&sender, "1", json!({"text":"race"})),
+                async {
+                    script.release.notify_one();
+                }
+            );
+            result
+        });
+    match status {
+        200 => {
+            assert_eq!(reply, (200, "child answer".into()));
+            assert!(script.prompts.lock()[1].contains(r"[message from your parent agent]\nrace"));
+        }
+        409 => {
+            assert_eq!(reply, (200, "first".into()));
+            assert_eq!(script.prompts.lock().len(), 1);
+        }
+        _ => panic!("unexpected message status {status}"),
+    }
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_fans_out_and_reports_a_full_subagent_without_losing_the_other_delivery() {
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let listener = Subagents::serve(&job.fixture).await;
+    let script = &job.fixture.script;
+    let sender = scope("writer", "second");
+    let (first, second) = tokio::join!(
+        listener.spawn(parent.clone(), "local-qwen", "[pause]"),
+        async {
+            script.entered().await;
+            for _ in 1..crate::session::MAILBOX_CAPACITY {
+                assert_eq!(
+                    listener
+                        .message(&sender, "1", json!({"text":"queued"}))
+                        .await
+                        .0,
+                    200
+                );
+            }
+            let (second, ()) =
+                tokio::join!(listener.spawn(parent, "second-model", "[pause]"), async {
+                    script.entered().await;
+                    assert_eq!(
+                        listener.message(&sender, "1", json!({"text":"both"})).await,
+                        (200, "job 1: 2 subagents accepted the message".into())
+                    );
+                    assert_eq!(
+                        listener.message(&sender, "1", json!({"text":"one"})).await,
+                        (
+                            200,
+                            "job 1: 1 of 2 running subagents accepted the message; 1 had no room"
+                                .into()
+                        )
+                    );
+                    script.release.notify_waiters();
+                });
+            second
+        }
+    );
+    assert_eq!(first, (200, "child answer".into()));
+    assert_eq!(second, first);
+    {
+        let prompts = script.prompts.lock();
+        assert_eq!(prompts.len(), 4);
+        assert!(
+            prompts[2..]
+                .iter()
+                .all(|p| p.contains(r"[message from your parent agent]\nboth"))
+        );
+        assert_eq!(
+            prompts
+                .iter()
+                .filter(|p| p.contains(r"[message from your parent agent]\none"))
+                .count(),
+            1
+        );
+    }
+    job.stop().await;
+}
+
+#[tokio::test]
+async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
+    let fixture = crate::children::tests::Fixture::new(false, vec![], 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    let sender = scope("writer", "second");
+    let valid = br#"{"text":"hello"}"#;
+    for (operation, signed, body, status) in [
+        (SPAWN_OPERATION, valid.as_slice(), valid.as_slice(), 401),
+        (MESSAGE_OPERATION, b"{}", valid, 401),
+        (
+            MESSAGE_OPERATION,
+            br#"{"text":"a","text":"b"}"#,
+            br#"{"text":"a","text":"b"}"#,
+            400,
+        ),
+    ] {
+        let result = listener
+            .client
+            .post(format!("{}{MESSAGE_PATH}/1", listener.origin))
+            .bearer_auth(listener.token(operation, sender.clone(), signed))
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status().as_u16(), status);
+    }
+    for id in ["0", "01", "%31", "+1", "invalid"] {
+        assert_eq!(
+            listener
+                .message(&sender, id, json!({"text":"test"}))
+                .await
+                .0,
+            400
+        );
+    }
+    for body in [
+        json!({"text":" \t"}),
+        json!({"text":"hi","steer":"true"}),
+        json!({"text":"hi","job":2}),
+        json!(["text", true]),
+    ] {
+        assert_eq!(listener.message(&sender, "1", body).await.0, 400);
+    }
+    let escaped = "\"".repeat(4095);
+    assert_eq!(
+        listener
+            .message(&sender, "1", json!({"text":escaped}))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        listener
+            .message(&sender, "1", json!({"text":escaped + "a"}))
+            .await,
+        (
+            400,
+            "the message is over 8192 bytes as JSON; shorten it".into()
+        )
+    );
+    let api = openapi();
+    let post = &api["paths"][format!("{MESSAGE_PATH}/{{job}}")]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["properties"]["steer"]["type"],
+        "boolean"
+    );
+    assert!(post["responses"]["429"].is_object());
 }

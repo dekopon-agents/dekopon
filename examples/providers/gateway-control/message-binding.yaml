@@ -1,0 +1,9 @@
+id: message
+operation: agent.message
+capabilities: [gateway-control.agent.message]
+sink: httpBearer
+allowedHosts: [gateway.example]
+allowedMethods: [POST]
+allowedPaths:
+  - match: segmentPrefix
+    path: /v1/arrivals/message

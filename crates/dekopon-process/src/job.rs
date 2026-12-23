@@ -63,7 +63,14 @@ pub enum JobState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubagentSummary {
+    pub model: String,
+    pub remaining: Duration,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobSummary {
+    pub subagents: Vec<SubagentSummary>,
     pub id: JobId,
     pub state: JobState,
     pub text: Arc<str>,

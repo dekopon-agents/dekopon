@@ -406,14 +406,7 @@ where
     let control_store = durable.clone();
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
-    let children = Arc::new(children::Children::new(
-        Arc::clone(&live_calls),
-        config.broker.clone(),
-        Arc::clone(&models),
-        Arc::clone(&metering),
-        Arc::clone(&thread_owner),
-        runner_threads.clone(),
-    ));
+    let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
     if config
         .transports
         .iter()

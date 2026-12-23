@@ -1218,8 +1218,14 @@ pub enum RunOutcome {
 
 #[must_use]
 pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
-    if capability == "gateway-control.agent.spawn" {
-        reason.push_str("\nrun `dekopon agent models` to see what you can use");
+    match capability {
+        "gateway-control.agent.spawn" => {
+            reason.push_str("\nrun `dekopon agent models` to see what you can use")
+        }
+        "gateway-control.agent.message" => {
+            reason.push_str("\nuse jobs to check progress while you wait for the answer")
+        }
+        _ => {}
     }
     reason
 }

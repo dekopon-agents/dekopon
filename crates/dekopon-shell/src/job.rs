@@ -299,7 +299,18 @@ impl JobControl for LocalJobs {
         if rows.len() == FINISHED_JOBS {
             rows.pop_first();
         }
-        rows.insert(id, (JobSummary { id, text, state }, Arc::clone(&result)));
+        rows.insert(
+            id,
+            (
+                JobSummary {
+                    id,
+                    text,
+                    state,
+                    subagents: Vec::new(),
+                },
+                Arc::clone(&result),
+            ),
+        );
         drop(rows);
         tracing::info!(name: "job.finished", target: "job", {
             job.id = %id, job.foreground = true, job.outcome = result.outcome.as_str(),

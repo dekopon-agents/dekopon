@@ -1,6 +1,6 @@
 # Authorization
 
-From the checkout, list prompt and tool access per route.
+List prompt and tool access per route.
 
 ```console
 cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
@@ -21,16 +21,14 @@ A capability without a constraint set is denied before Cedar runs. A watch probe
 only read because they run unattended. Storage needs a chat scope. Space storage requires a mapped
 channel. Agent and instance storage are unavailable in mapped channels and their wakes.
 
-Cedar validates types, not instances, so the broker refuses a policy naming a principal, group or
-secret it didn't declare. Agents aren't declared (the catalog belongs to the gateway), so a
-misspelled agent loads and matches nothing.
+The broker rejects undeclared principals, groups and secrets. The gateway owns the catalog,
+so a misspelled agent loads and matches nothing.
 
 ## Subjects, attestation and principals
 
-The broker authenticates the gateway by Unix peer UID. The gateway attests to the sender
-(`drn:slack:user:t0123abc:u9xyz`), the agent and the chat scope. Its grant must cover every
-subject form. The [subject map](../crates/dekopon-brokerd/src/config.rs) must match at least
-one form and resolve all matches to one principal.
+The broker checks the gateway's Unix peer UID. The gateway attests to sender, agent and chat.
+Its grant must cover every subject form. The [subject map](../crates/dekopon-brokerd/src/config.rs)
+must match at least one and resolve all matches to one principal.
 
 Pin the gateway (`context.via`) and agent (`context.agent`) so a second gateway or agent inherits
 nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's schema check.
@@ -127,6 +125,14 @@ as the default and the other under `pick`, and grant `secret.use` for the pick. 
 `--secret`. The [GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
 covers `githubApp` and `--secret`.
 
+## Message running subagents
+
+Add `gateway-control.agent.message` to provider constraints and the
+[binding](../examples/providers/gateway-control/message-binding.yaml) to the control signing key.
+Adapt both [permits](../examples/providers/gateway-control/message.cedar).
+Injected text can redirect every running subagent of that person's job in this conversation,
+within existing grants.
+
 ## Give one agent's VMs a login
 
 [`examples/vm-login`](../examples/vm-login/) is the whole configuration, with a made-up token: only
@@ -153,8 +159,7 @@ when the request names no valid owner, as in `/repositories/<id>`. GraphQL names
 `variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
 effect, so deny `/graphql` where the owner must hold.
 
-The check sees what the provider sends, not what the API does with it. The token's own scope
-upstream stays the final boundary.
+Cedar sees the request. Upstream token scope bounds what the endpoint does.
 
 ## Example
 

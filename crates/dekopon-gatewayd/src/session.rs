@@ -74,7 +74,7 @@ use crate::{
 };
 
 mod arrivals;
-pub(crate) use arrivals::JobOrigin;
+pub(crate) use arrivals::{FromParent, JobOrigin, When};
 use arrivals::{Plan, TurnParticipation, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
