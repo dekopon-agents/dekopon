@@ -129,13 +129,14 @@ type Alone = MutexGuard<'static, ()>;
 
 fn measured(
     _alone: &Alone,
+    max_value_bytes: u64,
     script: &str,
     measure: impl FnOnce() -> usize,
 ) -> (ScriptOutcome, usize) {
     let threads = shell_threads();
     let interpreter = Interpreter::new(
         Limits {
-            max_value_bytes: BUDGET,
+            max_value_bytes,
             max_steps: STEPS,
             ..Limits::default()
         },
@@ -149,14 +150,18 @@ fn measured(
 }
 
 fn peak_growth(alone: &Alone, script: &str) -> (ScriptOutcome, usize) {
-    measured(alone, script, || {
+    peak_growth_within(alone, BUDGET, script)
+}
+
+fn peak_growth_within(alone: &Alone, max_value_bytes: u64, script: &str) -> (ScriptOutcome, usize) {
+    measured(alone, max_value_bytes, script, || {
         PEAK.load(Ordering::Relaxed)
             .saturating_sub(MARK.load(Ordering::Relaxed))
     })
 }
 
 fn allocated_since_mark(alone: &Alone, script: &str) -> (ScriptOutcome, usize) {
-    measured(alone, script, || {
+    measured(alone, BUDGET, script, || {
         ALLOCATED
             .load(Ordering::Relaxed)
             .saturating_sub(ALLOCATED_MARK.load(Ordering::Relaxed))
@@ -442,5 +447,53 @@ fn indexed_appends_allocate_linearly() {
     assert!(
         twice < 3 * once,
         "2,000 appends allocated {once} bytes and 4,000 allocated {twice}"
+    );
+}
+
+fn assert_small_objects_stay_text(alone: &Alone, script: &str, check: impl FnOnce(&str)) {
+    let _already_set = dekopon_shell::set_jq_worker_executable(
+        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
+    );
+    let (outcome, growth) = peak_growth_within(alone, 4 * 1024 * 1024, script);
+    let shown = script.get(..40).unwrap_or(script);
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::SUCCESS,
+        "{shown}: peak heap growth {growth} bytes"
+    );
+    check(&outcome.output);
+    assert!(
+        growth < 16_000_000,
+        "{shown}: peak heap growth {growth} bytes"
+    );
+}
+
+#[test]
+fn small_objects_printed_by_jq_are_held_as_text() {
+    let alone = SERIAL.lock();
+    assert_small_objects_stay_text(&alone, "jq -n '[range(100000)|{a:0}]' | wc -c", |output| {
+        assert_eq!(output.trim(), "800002");
+    });
+}
+
+#[test]
+fn small_objects_slurped_by_jq_are_held_as_text() {
+    let alone = SERIAL.lock();
+    let documents = "{\"a\":0}\n".repeat(65_536);
+    assert_small_objects_stay_text(
+        &alone,
+        &format!("jq -s length <<'EOF'\n{documents}EOF"),
+        |output| assert_eq!(output, "65536"),
+    );
+}
+
+#[test]
+fn small_objects_given_to_local_are_held_as_text() {
+    let alone = SERIAL.lock();
+    let array = format!("[{}]", vec!["{\"a\":0}"; 65_536].join(","));
+    assert_small_objects_stay_text(
+        &alone,
+        &format!("f() {{ local x='{array}'; echo ${{#x}}; }}; f"),
+        |output| assert_eq!(output, array.len().to_string()),
     );
 }
