@@ -53,6 +53,8 @@ enum ChatError {
     Encode(#[from] serde_json::Error),
     #[error("the connection to the gateway broke")]
     Connection(#[source] io::Error),
+    #[error("could not relay every request")]
+    Requests(#[source] io::Error),
     #[error(
         "the gateway closed the connection before the turn ended; look for the trace id in its log"
     )]
@@ -85,7 +87,11 @@ impl ChatError {
             | Self::NoSubject
             | Self::Out { .. }
             | Self::Encode(_) => 2,
-            Self::Connection(_) | Self::Unfinished | Self::Line(_) | Self::Stdout(_) => 1,
+            Self::Connection(_)
+            | Self::Requests(_)
+            | Self::Unfinished
+            | Self::Line(_)
+            | Self::Stdout(_) => 1,
         }
     }
 }
@@ -160,21 +166,24 @@ async fn pipe(args: &ChatArgs) -> Result<u8, ChatError> {
         let sent = tokio::io::copy(&mut tokio::io::stdin(), &mut to_gateway).await;
         // The half-close tells the gateway that no more requests come; answers still do.
         let closed = to_gateway.shutdown().await;
-        if let Err(error) = sent.and(closed) {
-            eprintln!("dekopon-gatewayd: stopped sending: {error}");
-        }
-        std::future::pending().await
+        sent.and(closed)
     };
+    let mut relayed = std::pin::pin!(relay(from_gateway));
     tokio::select! {
-        code = requests => code,
-        code = relay(from_gateway) => code,
+        sent = requests => {
+            let code = relayed.await?;
+            sent.map_err(ChatError::Requests)?;
+            Ok(code)
+        }
+        // The gateway closes first only when it stops or drops this connection.
+        ended = &mut relayed => ended.and(Err(ChatError::Unfinished)),
     }
 }
 
 async fn relay(from_gateway: OwnedReadHalf) -> Result<u8, ChatError> {
     let mut lines = tokio::io::BufReader::new(from_gateway);
     let mut line = Vec::new();
-    let mut code = 0;
+    let mut code = None;
     loop {
         line.clear();
         let read = lines
@@ -182,17 +191,22 @@ async fn relay(from_gateway: OwnedReadHalf) -> Result<u8, ChatError> {
             .await
             .map_err(ChatError::Connection)?;
         if read == 0 {
-            return Ok(code);
+            return code.ok_or(ChatError::Unfinished);
         }
         print(&line).await?;
         let line: Ending = serde_json::from_slice(&line).map_err(ChatError::Line)?;
-        code = line.outcome.map_or(code, exit_code);
+        code = match line.outcome {
+            Some(outcome) => Some(exit_code(outcome)),
+            None if line.cancel.is_some_and(|cancel| cancel.acked) => Some(0),
+            None => code,
+        };
     }
 }
 
 #[derive(Deserialize)]
 struct Ending {
     outcome: Option<Outcome>,
+    cancel: Option<Cancel>,
 }
 
 struct Attachment {
@@ -274,6 +288,7 @@ async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
         traced: false,
         progress: String::new(),
         replies: Vec::new(),
+        unsaved: false,
     };
     // Reading while sending ends a refused upload at the refusal.
     tokio::select! {
@@ -290,7 +305,7 @@ fn request(
 ) -> Request {
     Request {
         subject,
-        conversation: conversation(args.conversation.clone()),
+        conversation: conversation(args.conversation.to_ascii_lowercase()),
         text,
         files: attachments
             .iter()
@@ -380,6 +395,7 @@ struct Listener<'a> {
     traced: bool,
     progress: String,
     replies: Vec<String>,
+    unsaved: bool,
 }
 
 impl Listener<'_> {
@@ -433,7 +449,7 @@ impl Listener<'_> {
         if !self.json {
             self.finish(outcome, line.reply).await?;
         }
-        Ok(Some(exit_code(outcome)))
+        Ok(Some(exit_code(outcome).max(self.unsaved.into())))
     }
 
     fn show(&mut self, trace: Option<String>, progress: Option<String>) {
@@ -474,7 +490,7 @@ impl Listener<'_> {
 
     // The turn is paid for and its answer may still come, so a file that cannot be kept is reported
     // and the wait goes on.
-    async fn keep(&self, file: ReturnedFile) {
+    async fn keep(&mut self, file: ReturnedFile) {
         let ReturnedFile { filename, data } = file;
         let name = safe_name(&filename);
         let Some(out) = self.out else {
@@ -485,7 +501,10 @@ impl Listener<'_> {
         };
         match save(out.to_owned(), name.clone(), data).await {
             Ok(path) => eprintln!("saved {}", path.display()),
-            Err(error) => eprintln!("dekopon-gatewayd: could not save {name}: {error}"),
+            Err(error) => {
+                eprintln!("dekopon-gatewayd: could not save {name}: {error}");
+                self.unsaved = true;
+            }
         }
     }
 }
@@ -508,11 +527,20 @@ fn safe_name(filename: &str) -> String {
 async fn save(directory: PathBuf, name: String, data: String) -> io::Result<PathBuf> {
     dekopon_concurrency::offload(move || {
         let (path, mut file) = create(&directory, &name)?;
-        io::copy(
+        let copied = io::copy(
             &mut DecoderReader::new(data.as_bytes(), &STANDARD),
             &mut file,
-        )?;
-        Ok(path)
+        );
+        match copied {
+            Ok(_) => Ok(path),
+            Err(error) => Err(match std::fs::remove_file(&path) {
+                Ok(()) => error,
+                Err(left) => io::Error::other(format!(
+                    "{error}; {} is incomplete and could not be removed: {left}",
+                    path.display()
+                )),
+            }),
+        }
     })
     .await
     .map_err(io::Error::other)?
@@ -556,6 +584,19 @@ mod tests {
         ] {
             assert_eq!(safe_name(sent), kept);
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_saved_whole_leaves_nothing() {
+        let out = crate::tests::temporary();
+        let mut data = STANDARD.encode([7; 30_000]);
+        data.push('!');
+        assert!(
+            save(out.path().to_owned(), "plot.png".to_owned(), data)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

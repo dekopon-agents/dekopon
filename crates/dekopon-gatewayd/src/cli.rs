@@ -110,8 +110,8 @@ steers that turn, and the first command prints the answer. Interrupting this com
 the turn; --stop does.
 
 Exit codes:
-  0  answered, joined a running turn, or stop delivered
-  1  the turn failed, or the gateway went away
+  0  answered, joined a running turn, or --stop delivered
+  1  the turn failed, the gateway went away, or a returned file was not saved
   2  refused, malformed, or no gateway
   3  the gateway is full
   4  stopped
@@ -131,6 +131,7 @@ pub struct ChatArgs {
     #[arg(long = "as", value_name = "SUBJECT", required_unless_present = "pipe")]
     pub subject: Option<Subject>,
     /// Conversation to start or carry on; its history and its running turn go by this name.
+    /// Letters, digits and . - _ : only, and capitals count as small letters.
     #[arg(
         short = 'c',
         long = "conversation",

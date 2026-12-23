@@ -427,6 +427,15 @@ def validate(binaries, directory):
         traces["chat"] = re.match(r"trace ([0-9a-f]{32})\n", stderr).group(1)
         return traces["chat"]
 
+    def chat_json():
+        stdout, stderr = chat("--json", "shout hello").communicate(timeout=60)
+        lines = [json.loads(line) for line in stdout.splitlines()]
+        expect(lines and lines[-1].get("outcome") == "answered", f"unexpected lines {stdout!r} {stderr!r}")
+        named = {line.get("traceId") for line in lines}
+        expect(len(named) == 1 and None not in named, f"one turn named {named}")
+        traces["json"] = named.pop()
+        return traces["json"]
+
     def held_turn():
         model.held.clear()
         model.release.clear()
@@ -488,7 +497,8 @@ def validate(binaries, directory):
         expect(not any(r.get("trace_id") == traces["unlisted"] for r in broker),
                "unlisted subject reached the broker")
         for name, outcome in (("unmapped", "unauthorized"), ("hello", "answered"),
-                              ("recall", "answered"), ("failure", "failed"), ("chat", "answered")):
+                              ("recall", "answered"), ("failure", "failed"), ("chat", "answered"),
+                              ("json", "answered")):
             trace = traces[name]
             expect(any(r.get("trace_id") == trace and r.get("audit.event") == "reply.delivered"
                        and r.get("outcome") == outcome for r in gateway), f"{name}: missing gateway reply")
@@ -522,6 +532,7 @@ def validate(binaries, directory):
         run.step("journal recall survives the restart", survived)
         run.step("model failure returns a trace ID", failed_turn)
         run.step("chat: a question with a file is answered", chat_with_file)
+        run.step("chat: --json gives every line of a turn one trace id", chat_json)
         run.step("chat: a second terminal steers the running turn", chat_steers)
         run.step("chat: --stop ends the turn with exit 4", chat_stops)
         run.step("chat: every refusal says why, exits 2 and asks no model", chat_refuses)

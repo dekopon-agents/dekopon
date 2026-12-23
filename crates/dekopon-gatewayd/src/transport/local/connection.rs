@@ -5,7 +5,7 @@ use std::{
 
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::ChatTransportKind;
-use dekopon_concurrency::{Backpressure, Refuse, Semaphore, Sender};
+use dekopon_concurrency::{Backpressure, Permit, Refuse, Semaphore, Sender};
 use dekopon_core::{AttestedSubject, Subject, SubjectError};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _},
@@ -36,6 +36,8 @@ enum Refusal {
         MAX_TEXT_BYTES / 1024
     )]
     LineTooLong,
+    #[error("This line is blank; a request is one JSON object on a line.")]
+    Blank,
     #[error("This line is not UTF-8: {0}.")]
     NotUtf8(#[from] std::str::Utf8Error),
     #[error("This line is not a request: {0}.")]
@@ -54,6 +56,11 @@ enum Refusal {
 
 #[derive(Debug, thiserror::Error)]
 enum Problem {
+    #[error(
+        "The conversation's id, and its container if it has one, may hold only a-z, 0-9 and . - _ : \
+         and at most 256 characters, and a thread goes in the id. Choose another name."
+    )]
+    Conversation,
     #[error("The text is {actual} bytes and may be at most {MAX_TEXT_BYTES}; send it as a file.")]
     TextTooLong { actual: usize },
     #[error("There are {actual} files and a message may carry at most {MAX_ASSETS_PER_MESSAGE}.")]
@@ -75,6 +82,7 @@ impl Refusal {
     const fn reason(&self) -> &'static str {
         match self {
             Self::LineTooLong => "line-too-long",
+            Self::Blank => "blank-line",
             Self::NotUtf8(_) => "not-utf8",
             Self::Malformed(_) => "malformed-request",
             Self::NotListed(_) => "subject-not-allowed",
@@ -89,6 +97,7 @@ impl Refusal {
         match self {
             Self::Busy => Outcome::Busy,
             Self::LineTooLong
+            | Self::Blank
             | Self::NotUtf8(_)
             | Self::Malformed(_)
             | Self::NotListed(_)
@@ -118,6 +127,7 @@ struct Message {
     subject: AttestedSubject,
     conversation: dekopon_broker_protocol::Conversation,
     text: String,
+    held: Permit,
 }
 
 pub(super) struct Connection {
@@ -196,9 +206,6 @@ impl Connection {
     }
 
     async fn take(&mut self, line: &[u8]) -> Result<(), Hangup> {
-        if line.trim_ascii().is_empty() {
-            return Ok(());
-        }
         match std::mem::replace(&mut self.intake, Intake::Requests) {
             Intake::Receiving(receiving) => self.receive(receiving, line).await,
             Intake::Discarding if serde_json::from_slice::<FileChunk<'_>>(line).is_ok() => {
@@ -217,11 +224,20 @@ impl Connection {
     }
 
     fn open(&self, line: &[u8], received: &tracing::Span) -> Result<Opened, Refusal> {
+        if line.trim_ascii().is_empty() {
+            return Err(Refusal::Blank);
+        }
         let request: Request = serde_json::from_str(std::str::from_utf8(line)?)?;
         if !self.allowed_subjects.contains(&request.subject) {
             return Err(Refusal::NotListed(request.subject));
         }
         let mut problems = Vec::new();
+        if !request
+            .conversation
+            .is_canonical_for(ChatTransportKind::Local, &request.subject)
+        {
+            problems.push(Problem::Conversation);
+        }
         let text = request.text.unwrap_or_default();
         if request.stop && !(text.is_empty() && request.files.is_empty()) {
             problems.push(Problem::StopWithMessage);
@@ -252,12 +268,17 @@ impl Connection {
                 via: CancelVia::StopReply,
             }));
         }
+        let held = self.turns.try_acquire().map_err(|error| {
+            received.in_scope(|| tracing::debug!(error = %error, "gateway.local.turns"));
+            Refusal::Busy
+        })?;
         Ok(Opened::Message(Box::new(Receiving {
             message: Message {
                 received: received.clone(),
                 subject,
                 conversation: request.conversation,
                 text,
+                held,
             },
             upload,
         })))
@@ -295,14 +316,8 @@ impl Connection {
             subject,
             conversation,
             text,
+            held,
         } = message;
-        let held = match self.turns.try_acquire() {
-            Ok(held) => held,
-            Err(error) => {
-                tracing::debug!(error = %error, "gateway.local.turns");
-                return self.refuse(&received, Refusal::Busy).await;
-            }
-        };
         self.sequence += 1;
         let message_id = format!("{}-{}-{}", self.boot_nonce, self.id, self.sequence);
         received.record("message.id", message_id.as_str());
@@ -377,6 +392,7 @@ impl Connection {
                 "gateway.local.request.rejected"
             ),
             Refusal::LineTooLong
+            | Refusal::Blank
             | Refusal::NotUtf8(_)
             | Refusal::Malformed(_)
             | Refusal::Subject(_)

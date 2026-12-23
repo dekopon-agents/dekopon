@@ -50,6 +50,8 @@ struct Spool {
     written: u64,
     head: Vec<u8>,
     file: tokio::fs::File,
+    // The broker refuses a writable descriptor, and a command is handed this one.
+    finished: std::fs::File,
 }
 
 impl Upload {
@@ -127,17 +129,18 @@ impl Upload {
 
 impl Spool {
     async fn open(FileHeader { name, bytes }: FileHeader) -> Result<Self, UploadError> {
-        let opened = dekopon_concurrency::offload(tempfile::tempfile)
+        let opened = dekopon_concurrency::offload(spool)
             .await
             .map_err(|error| std::io::Error::other(dekopon_core::TaskOutcome::from(error)))
             .flatten();
         match opened {
-            Ok(file) => Ok(Self {
+            Ok((file, finished)) => Ok(Self {
                 name,
                 bytes,
                 written: 0,
                 head: Vec::new(),
                 file: tokio::fs::File::from_std(file),
+                finished,
             }),
             Err(error) => Err(UploadError::Spool {
                 name,
@@ -189,14 +192,12 @@ impl Spool {
         if let Err(error) = self.file.flush().await {
             return Err(self.spool_error(error));
         }
-        let file = self.file.into_std().await;
-        let blob =
-            DiskBlob::from_descriptor(file.into(), self.written as usize).map_err(|source| {
-                UploadError::Spool {
-                    name: self.name.clone(),
-                    source,
-                }
-            })?;
+        let blob = DiskBlob::from_descriptor(self.finished.into(), self.written as usize).map_err(
+            |source| UploadError::Spool {
+                name: self.name.clone(),
+                source,
+            },
+        )?;
         Ok(PendingAsset {
             name: self.name,
             mime,
@@ -206,6 +207,14 @@ impl Spool {
             }),
         })
     }
+}
+
+fn spool() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    let named = tempfile::NamedTempFile::new()?;
+    let finished = std::fs::File::open(named.path())?;
+    let (file, path) = named.into_parts();
+    path.close()?;
+    Ok((file, finished))
 }
 
 fn shown_name(name: &str) -> String {

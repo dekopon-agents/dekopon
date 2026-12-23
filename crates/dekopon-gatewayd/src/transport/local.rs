@@ -324,6 +324,14 @@ impl LocalDriver {
         let Some(writer) = connections.get_mut(&connection) else {
             return;
         };
+        while let Some(finished) = writer.tasks.try_join_next() {
+            if let Err(error) = finished {
+                dekopon_core::error_event!(
+                    event: "gateway_local_task_failed",
+                    class: dekopon_core::TaskOutcome::from_join_error(error).category()
+                );
+            }
+        }
         writer.open_turns += 1;
         writer.tasks.spawn(
             async move {
@@ -838,7 +846,10 @@ mod unit_tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    use super::{LocalDriver, LocalTransport, LocalWrite, OUTBOUND_BUFFER, WRITE_TIMEOUT};
+    use super::{
+        LocalDriver, LocalTransport, LocalWrite, MessageOutcome, OUTBOUND_BUFFER, Semaphore,
+        WRITE_TIMEOUT,
+    };
     use crate::{
         config::{LivenessMode, LivenessSettings},
         progress::ProgressText,
@@ -919,6 +930,45 @@ mod unit_tests {
             serde_json::from_value::<dekopon_core::TraceId>(trace).expect("a trace id");
         }
         lines
+    }
+
+    #[tokio::test]
+    async fn a_long_connection_keeps_no_finished_watchers() {
+        let driver = Arc::new(LocalDriver::default());
+        let lines = connect(&driver, 7);
+        for sent in 1..=3 {
+            let (answer, ended) = tokio::sync::oneshot::channel();
+            answer.send(MessageOutcome::Answered.into()).unwrap();
+            driver.watch(7, ended, tracing::Span::none());
+            while driver.connections.lock()[&7].open_turns > 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(lines.lock().len(), sent);
+        }
+        assert_eq!(driver.connections.lock()[&7].tasks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_gateway_refuses_before_a_file_is_sent() {
+        let directory = private_directory();
+        let path = directory.path().join("dev.sock");
+        let mut transport = transport(path.clone());
+        transport.turns = Arc::new(Semaphore::refusing("local.turns", 1));
+        let _held = transport.turns.try_acquire().unwrap();
+        transport.connect().await.unwrap();
+        let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let request = json!({"subject": SUBJECT, "files": [{"name": "a.txt", "bytes": 4}]});
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let line = tokio::select! {
+            line = lines.next_line() => line.unwrap().unwrap(),
+            event = transport.next() => panic!("a refused message was delivered: {event:?}"),
+        };
+        let line: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["outcome"], "busy");
     }
 
     #[tokio::test]

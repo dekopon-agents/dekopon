@@ -9,8 +9,8 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    Audit, Fixture, MAPPED_SUBJECT, ModelHold, Timing, UNMAPPED_SUBJECT, boot, boot_held,
-    boot_with, field, final_answer, has, temporary,
+    Audit, Fixture, MAPPED_SUBJECT, ModelHold, Timing, UNMAPPED_SUBJECT, bash_tool_call, boot,
+    boot_held, boot_with, field, final_answer, has, temporary,
 };
 
 const STRANGER: &str = "drn:tel:number::15550000009";
@@ -123,6 +123,85 @@ async fn a_file_reaches_the_agent_and_only_the_answer_reaches_stdout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_command_takes_a_sent_file_on_a_gateway_that_stores_none() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![
+        bash_tool_call("call-1", "probe upper --text chat-asset:1 && echo took it"),
+        final_answer("Done."),
+    ])
+    .await;
+    let file = fixture.directory.path().join("logo.svg");
+    std::fs::write(&file, "<svg/>").expect("the file is written");
+    let mut command = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    command.arg("--file").arg(&file).arg("use it");
+    let output = finish(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+    let result = fixture.tool_result("call-1");
+    assert!(result.contains("took it"), "{result}");
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_name_in_capitals_is_the_same_conversation() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![final_answer("one"), final_answer("two")]).await;
+    for (name, said) in [
+        ("PR-1445", "first question"),
+        ("pr-1445", "second question"),
+    ] {
+        let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, name);
+        asked.arg(said);
+        let answered = finish(asked).await;
+        assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
+    }
+    let second = fixture.prompt(1);
+    assert!(
+        second
+            .iter()
+            .any(|(_, text)| text.contains("first question")),
+        "{second:?}"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_exits_1_and_keeps_stdout_empty() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![
+        json!({"choices": [{"message": {"role": "assistant"}}]}),
+    ])
+    .await;
+    let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    asked.arg("hello");
+    let failed = finish(asked).await;
+    assert_eq!(failed.status.code(), Some(1), "{}", err(&failed));
+    assert_eq!(out(&failed), "");
+    assert_eq!(trace(&failed).len(), 32);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_the_gateway_leaves_unanswered_exits_1() {
+    let directory = temporary();
+    let socket = directory.path().join("dev.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+    let gateway = tokio::task::spawn_blocking(move || {
+        let (mut stream, _) = listener.accept().expect("the relay connects");
+        let mut request = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut request)
+            .expect("a request");
+        stream
+            .write_all(b"{\"status\":\"working\",\"traceId\":\"0\"}\n")
+            .expect("progress is written");
+    });
+    let (code, lines) = pipe(&socket, b"{}\n".to_vec()).await;
+    gateway.await.expect("the gateway joins");
+    assert_eq!(code, Some(1));
+    assert_eq!(lines.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_terminal_steers_the_turn_and_the_first_prints_the_answer() {
     let audit = Audit::exclusive().await;
     let hold = ModelHold::new();
@@ -170,6 +249,15 @@ async fn a_second_terminal_steers_the_turn_and_the_first_prints_the_answer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_ends_the_turn_another_terminal_is_waiting_for() {
+    stop_from_another_terminal("--stop", 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_only_says_stop_ends_as_stopped() {
+    stop_from_another_terminal("stop", 4).await;
+}
+
+async fn stop_from_another_terminal(word: &str, code: i32) {
     let _audit = Audit::exclusive().await;
     let hold = ModelHold::new();
     let fixture = boot_held(vec![final_answer("never sent")], &hold).await;
@@ -181,10 +269,10 @@ async fn stop_ends_the_turn_another_terminal_is_waiting_for() {
         .expect("the first terminal starts");
     hold.wait_until_entered().await;
 
-    let mut stop = command(&socket, MAPPED_SUBJECT, "review");
-    stop.arg("--stop");
+    let mut stop = command(&socket, MAPPED_SUBJECT, "Review");
+    stop.arg(word);
     let stopping = finish(stop).await;
-    assert_eq!(stopping.status.code(), Some(0), "{}", err(&stopping));
+    assert_eq!(stopping.status.code(), Some(code), "{}", err(&stopping));
 
     let stopped = wait(first).await;
     hold.release();
@@ -276,7 +364,13 @@ async fn a_refused_message_says_why_and_asks_no_model() {
 
     let mut unmapped = command(&socket, UNMAPPED_SUBJECT, "review");
     unmapped.arg("hello");
-    refused(&fixture, unmapped, "").await;
+    refused(&fixture, unmapped, "my operator has let in").await;
+
+    for word in ["hello", "--stop"] {
+        let mut misnamed = command(&socket, MAPPED_SUBJECT, "my review");
+        misnamed.arg(word);
+        refused(&fixture, misnamed, "may hold only a-z, 0-9").await;
+    }
 
     for bytes in [16 * 1024, 100 * 1024] {
         let mut long = command(&socket, MAPPED_SUBJECT, "review");
@@ -311,6 +405,13 @@ async fn the_relay_answers_every_line_and_keeps_the_connection_after_a_refusal()
     let input = [
         json!({"subject": MAPPED_SUBJECT, "text": "hi", "colour": "red"}).to_string(),
         "not json".to_owned(),
+        " ".to_owned(),
+        json!({"subject": MAPPED_SUBJECT, "text": "hi",
+            "conversation": {"kind": "directMessage", "id": "PR-1445"}})
+        .to_string(),
+        json!({"subject": MAPPED_SUBJECT, "text": "hi",
+            "conversation": {"kind": "thread", "id": "review", "thread": "1"}})
+        .to_string(),
         "x".repeat(70 * 1024),
         json!({"subject": MAPPED_SUBJECT, "text": "hi", "stop": true}).to_string(),
         json!({"subject": MAPPED_SUBJECT, "text": "hi",
@@ -326,13 +427,13 @@ async fn the_relay_answers_every_line_and_keeps_the_connection_after_a_refusal()
     assert_eq!(code, Some(0));
     assert!(lines.iter().all(|line| line["traceId"].is_string()));
     let endings = endings(&lines);
-    assert_eq!(endings.len(), 7, "{lines:?}");
+    assert_eq!(endings.len(), 10, "{lines:?}");
     assert_eq!(
         endings
             .iter()
             .filter(|outcome| **outcome == "refused")
             .count(),
-        6
+        9
     );
     let said: Vec<_> = lines
         .iter()
@@ -341,6 +442,8 @@ async fn the_relay_answers_every_line_and_keeps_the_connection_after_a_refusal()
     for reason in [
         "colour",
         "not a request",
+        "line is blank",
+        "may hold only a-z, 0-9",
         "over 64 KiB",
         "A stop carries no text",
         "No route takes this conversation",
@@ -360,7 +463,7 @@ async fn the_relay_answers_every_line_and_keeps_the_connection_after_a_refusal()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn json_prints_the_connections_lines_with_one_trace() {
+async fn json_prints_the_connections_own_lines() {
     let _audit = Audit::exclusive().await;
     let fixture = boot(vec![final_answer("Two would.")]).await;
     let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
@@ -380,6 +483,7 @@ async fn json_prints_the_connections_lines_with_one_trace() {
         .map(|line| serde_json::from_str(&line.expect("a line")).expect("every line is JSON"))
         .collect();
     assert_eq!(endings(&lines), ["answered"]);
+    assert!(lines.iter().all(|line| line["traceId"].is_string()));
     assert!(lines.iter().any(|line| line["reply"] == "Two would."));
     let (_, prompt) = fixture.prompt(0).pop().expect("a prompt");
     assert!(prompt.contains("would the tests catch it?"), "{prompt}");

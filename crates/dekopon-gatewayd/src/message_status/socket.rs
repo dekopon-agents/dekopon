@@ -194,6 +194,10 @@ pub(crate) async fn chats(directory: &Path) -> io::Result<BTreeMap<PathBuf, Unix
             // A socket path can be longer than the kernel accepts for a direct connection, and the
             // short link to it is not.
             if let Some(stream) = reach(&link.path()).await? {
+                if let Err(error) = check_peer(&stream, current_uid()) {
+                    tracing::debug!(%error, "gateway.message_status.foreign_socket");
+                    continue;
+                }
                 found.insert(tokio::fs::read_link(link.path()).await?, stream);
             }
         }

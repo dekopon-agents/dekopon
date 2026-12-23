@@ -952,7 +952,7 @@ impl Gateway {
                         .instrument(receipt),
                     );
                 } else {
-                    message.tracking.finished(MessageOutcome::Steered);
+                    message.tracking.finished(MessageOutcome::Cancelled);
                 }
                 return;
             }
@@ -964,7 +964,7 @@ impl Gateway {
                         via = "stop-reply",
                         "gateway.session.stop.requested"
                     );
-                    message.tracking.finished(MessageOutcome::Steered);
+                    message.tracking.finished(MessageOutcome::Cancelled);
                     return;
                 }
                 outcome @ (CancelOutcome::AlreadyCancelled | CancelOutcome::Completing) => {
@@ -974,7 +974,7 @@ impl Gateway {
                         reason = outcome.ignored_reason(),
                         "gateway.session.stop.ignored"
                     );
-                    message.tracking.finished(MessageOutcome::Steered);
+                    message.tracking.finished(MessageOutcome::Cancelled);
                     return;
                 }
                 CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
@@ -991,6 +991,8 @@ impl Gateway {
                         }
                         .instrument(receipt),
                     );
+                } else {
+                    message.tracking.finished(MessageOutcome::Cancelled);
                 }
                 return;
             }
