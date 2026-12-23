@@ -246,6 +246,7 @@ fn fetch_token_catalog(authority: &str) -> SecretCatalog {
             capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: vec!["GET".to_owned()],
             allowed_paths: vec![HttpPathRule::SegmentPrefix {

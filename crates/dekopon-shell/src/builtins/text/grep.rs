@@ -1,6 +1,8 @@
 use clap::{Arg, ArgAction, Command};
 
-use crate::builtins::{CommandFailure, parse_flags, text::lines::parse_count};
+use crate::builtins::{
+    CommandFailure, files, named_files, parse_flags_or, text::lines::parse_count, unsupported_flag,
+};
 
 use super::{Pattern, check_extended_length, check_list_entries};
 
@@ -8,7 +10,14 @@ use super::{Pattern, check_extended_length, check_list_entries};
 pub(crate) enum GrepMode {
     Lines,
     Count,
+    Names,
     Quiet,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ContextFlag {
+    Absent,
+    Given,
 }
 
 #[derive(Clone, Copy)]
@@ -26,11 +35,15 @@ pub(crate) struct GrepConfig {
     pub(crate) mode: GrepMode,
     pub(crate) before: usize,
     pub(crate) after: usize,
+    pub(crate) context: ContextFlag,
     patterns: Vec<Pattern>,
 }
 
 impl GrepConfig {
-    pub(crate) fn parse(arguments: &[String]) -> Result<(Self, Option<String>), CommandFailure> {
+    pub(crate) fn parse(
+        arguments: &[String],
+        directory_search: Option<&str>,
+    ) -> Result<(Self, Vec<String>), CommandFailure> {
         let mut grammar = Command::new("grep");
         for (id, short, long) in [
             ("invert", 'v', "invert-match"),
@@ -41,6 +54,7 @@ impl GrepConfig {
             ("fixed", 'F', "fixed-strings"),
             ("only", 'o', "only-matching"),
             ("quiet", 'q', "quiet"),
+            ("names", 'l', "files-with-matches"),
         ] {
             grammar = grammar.arg(
                 Arg::new(id)
@@ -57,13 +71,21 @@ impl GrepConfig {
         ] {
             grammar = grammar.arg(Arg::new(id).short(short).long(long).num_args(1));
         }
-        let matches = parse_flags(
-            grammar
-                .arg(Arg::new("pattern").required(true))
-                .arg(Arg::new("input")),
+        let matches = parse_flags_or(
+            grammar.arg(Arg::new("pattern").required(true)).arg(files()),
             arguments,
             "grep",
-            crate::builtins::Builtin::Grep.help(),
+            |flag| match (flag, directory_search) {
+                (
+                    "-r" | "-R" | "--recursive" | "--dereference-recursive",
+                    Some(directory_search),
+                ) => CommandFailure::usage(format!(
+                    "grep: option not yet supported: {flag}; {directory_search}"
+                )),
+                (_, Some(_) | None) => {
+                    unsupported_flag("grep", flag, crate::builtins::Builtin::Grep.help())
+                }
+            },
         )?;
         let pattern = matches
             .get_one::<String>("pattern")
@@ -93,20 +115,32 @@ impl GrepConfig {
         };
         Ok((
             Self {
-                mode: match (matches.get_flag("quiet"), matches.get_flag("count")) {
-                    (true, _) => GrepMode::Quiet,
-                    (false, true) => GrepMode::Count,
-                    (false, false) => GrepMode::Lines,
+                mode: if matches.get_flag("quiet") {
+                    GrepMode::Quiet
+                } else if matches.get_flag("names") {
+                    GrepMode::Names
+                } else if matches.get_flag("count") {
+                    GrepMode::Count
+                } else {
+                    GrepMode::Lines
                 },
                 before: side("before")?,
                 after: side("after")?,
+                context: if ["after", "before", "context"]
+                    .iter()
+                    .any(|id| matches.contains_id(id))
+                {
+                    ContextFlag::Given
+                } else {
+                    ContextFlag::Absent
+                },
                 invert: matches.get_flag("invert"),
                 number: matches.get_flag("number"),
                 only_matching: matches.get_flag("only"),
                 max_count: count("max")?.unwrap_or(usize::MAX),
                 patterns: compile_patterns(pattern, matches.get_flag("ignore"), matcher)?,
             },
-            matches.get_one::<String>("input").cloned(),
+            named_files(&matches),
         ))
     }
 

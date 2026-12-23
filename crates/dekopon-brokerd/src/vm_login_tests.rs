@@ -309,6 +309,9 @@ permit(principal == Dekopon::Principal::"alice",
         SecretUseProposal::HttpBot {
             secret: secret.clone(),
         },
+        SecretUseProposal::HttpHeader {
+            secret: secret.clone(),
+        },
         SecretUseProposal::HttpBasic {
             secret,
             username: "claude".to_owned(),
