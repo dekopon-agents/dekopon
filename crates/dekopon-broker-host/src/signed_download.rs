@@ -41,6 +41,7 @@ impl wit::Host for StoreState {
             .client
             .signed_download(request.api_uri, window, &directory)
             .await;
+        self.limits.check_responses()?;
         let response = match response {
             Ok(response) => response,
             Err(error) => {

@@ -780,7 +780,7 @@ impl RejectedCommand {
                 "`bg` is excluded: jobs run detached and report when they finish; use `wait %N`"
             }
             Self::Declare => {
-                "`declare` is excluded: arrays and maps are real JSON values here, so `declare -A` has nothing to declare"
+                "`declare` is excluded: make an array with `a=(x y)`; there are no maps, so keep JSON text in a variable and read a field with `echo \"$m\" | jq -r .key`"
             }
             Self::Export => "`export` is excluded: there is no process environment to export into",
         }

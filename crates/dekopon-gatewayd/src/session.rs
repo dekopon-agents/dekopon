@@ -65,7 +65,7 @@ use crate::{
     metering::ChatProviderGovernor,
     progress::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
-        UndeliveredAnswer, Visibility,
+        UndeliveredAnswer, Visibility, stopped_partway,
     },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -78,8 +78,8 @@ use crate::{
 };
 
 mod arrivals;
-pub(crate) use arrivals::{FromParent, JobOrigin, When};
-use arrivals::{Plan, TurnParticipation, Voice};
+pub(crate) use arrivals::{FromParent, JobOrigin, TurnParticipation, When};
+use arrivals::{Plan, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
 pub(crate) use failover::Failover;
@@ -639,6 +639,17 @@ impl Mailbox {
         if !turn.cancellation.running() {
             return Taken::Sealed(Seal::Stopped);
         }
+        self.line.retain(|part| {
+            let withdrawn = match part.plan.voice {
+                // Its message is a copy of the turn's opening, which can be a stopped job's question.
+                Voice::Mail => false,
+                Voice::Said(_) | Voice::Result | Voice::Fact => part.message.message_id.withdrawn(),
+            };
+            if withdrawn {
+                crate::collection::disposition(&part.message.receive_span, "stopped");
+            }
+            !withdrawn
+        });
         let selected: Vec<_> = turn.selections(&self.line).collect();
         if mode.seals()
             && !self.line.iter().zip(&selected).any(|(part, selection)| {
@@ -691,6 +702,7 @@ impl Attendance {
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Follow(..) => Self::Unattended,
         }
     }
@@ -825,7 +837,10 @@ impl Running {
                 Lands::Interrupt(who) | Lands::NextStep(who)
                     if compatible && self.company.accepts(&part.plan.voice) && !(post && held) =>
                 {
-                    if self.lead == *who || (part.scope == JoinScope::CurrentTurn && self.has(who))
+                    if self.lead == *who
+                        || (part.scope == JoinScope::CurrentTurn
+                            && !part.plan.needs_its_lead()
+                            && self.has(who))
                     {
                         Selection::Take
                     } else if post
@@ -1023,6 +1038,7 @@ pub(crate) fn record_admission(
         | MessageId::QuestionAnswer(_)
         | MessageId::Follow(..)
         | MessageId::Wake { .. }
+        | MessageId::Subagent { .. }
         | MessageId::Job { .. } => None,
     };
     let emit = || {
@@ -1129,6 +1145,7 @@ impl SessionGate {
             }
             return Admit::Queued;
         };
+        plan.open(&mut message);
         let admission = self.start(mailbox, key, permit, admitted_at, running);
         Admit::Admitted(admission, message, receipts)
     }
@@ -1360,7 +1377,7 @@ impl Mailbox {
         let mut keep = true;
         self.line.retain_mut(|followup| {
             if followup.scope != JoinScope::WithPost {
-                keep = followup.plan.speaker().is_none_or(|by| {
+                keep = followup.plan.asks_for().is_none_or(|by| {
                     !scope.includes(
                         followup.message.received_at.into_std(),
                         followup.plan.following(),
@@ -1574,6 +1591,7 @@ impl SessionAdmission {
                 rider.scope = JoinScope::CurrentTurn;
                 rider.plan.lands = Lands::RidesWith(running.lead.clone());
             }
+            next.plan.open(&mut next.message);
             next.route = route;
             let admission = gate.start(mailbox, key.clone(), permit, next.admitted_at, running);
             ready.push(ResolvedFollowUp {
@@ -2147,7 +2165,7 @@ pub(crate) fn run_session_resolving(
                 digest,
                 calls: None,
             },
-            ticket,
+            ticket.map(Asker::Github),
             delivery,
         ),
         move |message, queued| {
@@ -2169,11 +2187,7 @@ pub(crate) fn run_session_serving(
     route: BoundRoute,
     message: InboundMessage,
     driver: Arc<dyn ChatDriver>,
-    (serving, ticket, delivery): (
-        Serving,
-        Option<crate::transport::github::AdmissionTicket>,
-        Option<crate::wake::DeliveryTicket>,
-    ),
+    (serving, asker, delivery): (Serving, Option<Asker>, Option<crate::wake::DeliveryTicket>),
     resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
     let receipts = match &message.message_id {
@@ -2182,13 +2196,14 @@ pub(crate) fn run_session_serving(
         | MessageId::QuestionAnswer(_)
         | MessageId::Follow(..)
         | MessageId::Wake { .. }
+        | MessageId::Subagent { .. }
         | MessageId::Job { .. } => Dispositions::new(message.constituents.clone()),
     }
     .with_delivery(delivery);
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
-    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, ticket));
+    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, asker));
     async move {
         let held_by = dekopon_telemetry::span_trace_context(&span);
         let admission = execute(&runner, &route, admitting, &driver, &serving)
@@ -2231,6 +2246,35 @@ pub(crate) fn run_session_serving(
     }
 }
 
+pub(crate) enum Asker {
+    Github(crate::transport::github::AdmissionTicket),
+    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+}
+
+impl Asker {
+    fn answer(self, admitted: &Admit) {
+        use crate::{jobs::Landed, transport::github::Acked};
+        match self {
+            Self::Github(ticket) => ticket.answer(match admitted {
+                Admit::Admitted(..) => Acked::Admitted,
+                Admit::Queued => Acked::Queued,
+                Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
+            }),
+            Self::Subagent(landed) => {
+                let place = match admitted {
+                    Admit::Admitted(..) => Landed::NewTurn,
+                    Admit::Steered => Landed::NextStep,
+                    Admit::Queued => Landed::NextTurn,
+                    Admit::Full(..) | Admit::Saturated(..) => return,
+                };
+                if landed.send(place).is_err() {
+                    tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
+                }
+            }
+        }
+    }
+}
+
 struct Admitting {
     admitted: Admit,
     liveness: Option<crate::transport::LivenessTarget>,
@@ -2244,7 +2288,7 @@ fn admit(
     route: &BoundRoute,
     message: InboundMessage,
     receipts: Dispositions,
-    ticket: Option<crate::transport::github::AdmissionTicket>,
+    asker: Option<Asker>,
 ) -> Admitting {
     if message.constituents.is_empty() {
         crate::collection::record_received(&message);
@@ -2254,14 +2298,8 @@ fn admit(
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
     let admitted = runner.gate.admit(route, message, receipts);
-    if let Some(ticket) = ticket {
-        use crate::transport::github::Acked;
-        let answer = match &admitted {
-            Admit::Admitted(..) => Acked::Admitted,
-            Admit::Queued => Acked::Queued,
-            Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
-        };
-        ticket.answer(answer);
+    if let Some(asker) = asker {
+        asker.answer(&admitted);
     }
     Admitting {
         admitted,
@@ -2333,7 +2371,10 @@ async fn execute(
                 "gateway.session.rejected"
             );
             let can_reply = match &message.message_id {
-                MessageId::Github(_) | MessageId::Follow(..) | MessageId::Wake { .. } => false,
+                MessageId::Github(_)
+                | MessageId::Follow(..)
+                | MessageId::Subagent { .. }
+                | MessageId::Wake { .. } => false,
                 MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Job { .. } => true,
             };
             if can_reply
@@ -2663,6 +2704,7 @@ impl SessionSteers {
                 }
             }
             MessageId::Job { .. }
+            | MessageId::Subagent { .. }
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Wake { .. } => String::new(),
@@ -2891,7 +2933,10 @@ async fn session_turn(
     if message.is_slack_room()
         && matches!(
             message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..)
+            MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
+                | MessageId::Follow(..)
+                | MessageId::Subagent { .. }
         )
         && let Some(table) = follow
     {
@@ -2899,9 +2944,23 @@ async fn session_turn(
             .wait_for_group_stop(&route.follow_key(&message.conversation))
             .await;
     }
-    let invitation = if let MessageId::Follow(_, id) = &message.message_id {
-        let key = route.follow_key(&message.conversation);
-        let Some(invitation) = follow.and_then(|table| table.running_invitation(key, *id)) else {
+    if message.message_id.withdrawn() {
+        return MessageOutcome::Cancelled.into();
+    }
+    let invited = match &message.message_id {
+        MessageId::Follow(_, id) => Some((route.follow_key(&message.conversation), *id)),
+        MessageId::Subagent { .. } => message
+            .message_id
+            .asked_under()
+            .map(|(key, id)| (key.to_owned(), id)),
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. } => None,
+    };
+    let invitation = if let Some((key, id)) = invited {
+        let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {
             tracing::info!(
                 audit.event = "gateway.follow",
                 operation = "refused",
@@ -4965,6 +5024,11 @@ async fn session_turn(
         };
         runner.pending_notices.lock().insert(key.clone(), notice);
     }
+    if answered && let Delivery::Stopped { confirmed } = &delivery {
+        let by = cancellation.source().unwrap_or(CancelSource::Operator);
+        let notice = PendingNotice::of(stopped_partway(by, *confirmed));
+        runner.pending_notices.lock().insert(key.clone(), notice);
+    }
     let delivered = delivery.accepted();
     if delivered {
         reply_delivered(completed_outcome);
@@ -5494,6 +5558,7 @@ async fn personal_settings(
             MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Job { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Wake { .. } => true,
             MessageId::Follow(..) | MessageId::Github(_) => false,
         };
@@ -5717,6 +5782,7 @@ fn chat_claim_for(
                 }
                 MessageId::Native(_)
                 | MessageId::QuestionAnswer(_)
+                | MessageId::Subagent { .. }
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => None,
@@ -5724,6 +5790,7 @@ fn chat_claim_for(
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
                 MessageId::Native(_)
+                | MessageId::Subagent { .. }
                 | MessageId::QuestionAnswer(_)
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
