@@ -16,11 +16,11 @@ pub(crate) const HELP: &str = "wake COMMAND
   subscriptions                       List this channel's PR subscriptions.
   subscriptions cancel ID             Cancel a PR subscription.
 
-WHEN is a delay like 'in 2h'. T takes s, m, h or d. Scripts are read-only. $PREV holds the previous output.
+WHEN is a delay like 'in 2h'. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
 SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either. For a pull request's checks:
 
-    wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 5m --for 6h 'Say how the checks on #42 went.'
+    wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 10m --for 6h 'Say how the checks on #42 went.'
 
 NOTE is what you'll be told when you wake. You get one ordinary turn here, with this conversation.
 
