@@ -13,8 +13,8 @@ use std::{
 };
 
 use dekopon_core::env_file::JQ_WORKER_MARKER;
-use dekopon_process::Limits;
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+use dekopon_process::{LimitExceeded, Limits};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ScriptOutcome};
 use serde_json::{Value, json};
 
 const JQ_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("jq-test");
@@ -196,6 +196,26 @@ fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
     let rest = format!("{object}\n[\"x\"]\nnull\n1.5\n1e+20\n-0.0");
     assert_eq!(run("-r").output, format!("a\n\"é\n{rest}\n"));
     assert_eq!(run("-c").output, format!("\"a\\n\\\"é\"\n{rest}\n\"\""));
+}
+
+#[test]
+fn a_raw_string_is_charged_as_json_until_decoded_and_then_as_text() {
+    worker();
+    let run = |max_value_bytes| {
+        let limits = Limits {
+            max_value_bytes,
+            ..Limits::default()
+        };
+        Interpreter::new(limits, shell_threads())
+            .run(r#"jq -n -r '"\n" * 1500' > saved; wc -c saved"#, &Invoker)
+    };
+    let fits = run(4096);
+    assert_eq!(fits.exit_code.get(), 0, "{fits:?}");
+    assert_eq!(fits.output.trim(), "1501");
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: 2048 });
+    let outcome = run(2048);
+    assert_eq!(outcome.exit_code, refused.exit_code, "{outcome:?}");
+    assert_eq!(outcome.output, refused.output);
 }
 
 #[test]

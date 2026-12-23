@@ -190,6 +190,7 @@ fn collect(
                     budget.charge_step()?;
                     let mut result = std::mem::take(&mut line);
                     if raw && result.starts_with(b"\"") {
+                        let encoded = result.len();
                         result = serde_json::from_slice::<String>(&result)
                             .map_err(|error| {
                                 CommandFailure::failed(format!(
@@ -197,6 +198,7 @@ fn collect(
                                 ))
                             })?
                             .into_bytes();
+                        charge.shrink((encoded - result.len()) as u64);
                     }
                     if !emit(&result)? || !emit(b"\n")? {
                         return Ok(false);
@@ -645,8 +647,20 @@ mod tests {
     }
 
     #[test]
+    fn a_result_is_charged_before_its_newline_arrives() {
+        assert_eq!(
+            collect_chunks(&[b"[1,2]"], 4),
+            Err(LimitExceeded::ValueBytes { maximum: 4 }.into())
+        );
+    }
+
+    #[test]
     fn a_result_cut_off_before_its_newline_is_an_error() {
-        let failure = collect_chunks(&[b"[1,2]\n", b"[3"], 64).expect_err("half a result");
-        assert!(format!("{failure:?}").contains("middle of a result"));
+        assert_eq!(
+            collect_chunks(&[b"[1,2]\n", b"[3"], 64),
+            Err(CommandFailure::failed(
+                "jq: invalid worker output: it stopped in the middle of a result"
+            ))
+        );
     }
 }
