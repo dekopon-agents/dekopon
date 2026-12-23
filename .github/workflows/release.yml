@@ -659,7 +659,7 @@ jobs:
               3) prefix="3/${index_name:0:1}" ;;
               *) prefix="${index_name:0:2}/${index_name:2:2}" ;;
             esac
-            deadline=$((SECONDS + 300))
+            deadline=$((SECONDS + 900))
             while (( (remaining = deadline - SECONDS) > 0 )); do
               if index=$(curl --silent --fail --user-agent "dekopon-release-workflow" \
                 --max-time "$remaining" "https://index.crates.io/$prefix/$index_name") \
@@ -671,7 +671,7 @@ jobs:
                 sleep "$((remaining < 10 ? remaining : 10))"
               fi
             done
-            printf 'Timed out waiting for %s %s in the crates.io sparse index after 5 minutes.\n' \
+            printf 'Timed out waiting for %s %s in the crates.io sparse index after 15 minutes.\n' \
               "$crate" "$version" >&2
             return 1
           }
