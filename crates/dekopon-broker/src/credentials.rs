@@ -226,6 +226,8 @@ pub struct CredentialRow {
 pub struct BoundCapability {
     pub capability: CapabilityId,
     pub effect: EffectKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -254,6 +256,9 @@ impl CredentialRow {
                 EffectKind::LocalWrite | EffectKind::ExternalWrite => {
                     formatter.write_str("\twrite")?;
                 }
+            }
+            if let Some(header) = &bound.header {
+                write!(formatter, "\t{} {header}", SecretSinkKind::HttpHeader)?;
             }
         }
         for capability in &self.egress_profiles {
@@ -404,7 +409,8 @@ impl SecretCatalog {
                 && match binding.sink {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
-                    | SecretSinkKind::HttpBot => true,
+                    | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader => true,
                     SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
                 }
         })
@@ -648,18 +654,22 @@ impl Broker {
     }
 
     fn credential_row(&self, secret: &SecretDrn, agents: Vec<CredentialListing>) -> CredentialRow {
-        let capabilities = self
-            .secrets
-            .bindings
-            .iter()
-            .filter(|binding| &binding.secret == secret)
-            .flat_map(|binding| &binding.capabilities)
-            .collect::<BTreeSet<_>>()
+        let mut headers = BTreeMap::<&CapabilityId, Option<&String>>::new();
+        for binding in &self.secrets.bindings {
+            if &binding.secret == secret {
+                for capability in &binding.capabilities {
+                    let header = headers.entry(capability).or_default();
+                    *header = header.or(binding.header.as_ref());
+                }
+            }
+        }
+        let capabilities = headers
             .into_iter()
-            .filter_map(|capability| {
+            .filter_map(|(capability, header)| {
                 Some(BoundCapability {
                     capability: capability.clone(),
                     effect: self.constraints.get(capability)?.effect,
+                    header: header.cloned(),
                 })
             })
             .collect();
