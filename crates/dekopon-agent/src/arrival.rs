@@ -1,5 +1,8 @@
-use dekopon_core::{AgentId, Subject, github::GithubId};
-use std::collections::{BTreeMap, BTreeSet};
+use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunsAs {
@@ -64,8 +67,10 @@ impl Words {
             Self::Returned(text) => Some(text),
             Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
-            // GitHub facts are rendered after coalescing, inside the session span.
-            Self::Fact(Fact::GithubBatch) => None,
+            Self::Fact(Fact::Unread(mail)) => Some(mail.render()),
+            // GitHub facts are rendered after coalescing, inside the session span, and landed mail
+            // when the turn takes it, so the notice never lists mail the turn has since read.
+            Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
         }
     }
 }
@@ -73,7 +78,90 @@ impl Words {
 pub enum Fact {
     Opening(Opening),
     GithubBatch,
+    MailLanded,
+    Unread(UnreadMail),
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailId(i64);
+
+impl MailId {
+    #[must_use]
+    pub const fn new(row: i64) -> Self {
+        Self(row)
+    }
+
+    #[must_use]
+    pub const fn row(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for MailId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Correspondent {
+    SamePerson(AgentId),
+    Across(AgentId, PrincipalId),
+}
+
+impl fmt::Display for Correspondent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SamePerson(agent) => write!(formatter, "{agent}"),
+            Self::Across(agent, person) => write!(formatter, "{agent}@{person}"),
+        }
+    }
+}
+
+// The notice is built from this alone, so a field for the sender's words would put them in a prompt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Envelope {
+    pub id: MailId,
+    pub from: Correspondent,
+    pub bytes: u32,
+}
+
+#[derive(Debug)]
+pub struct UnreadMail {
+    first: Envelope,
+    rest: Vec<Envelope>,
+}
+
+impl UnreadMail {
+    const SHOWN: usize = 10;
+
+    #[must_use]
+    pub fn new(unread: Vec<Envelope>) -> Option<Self> {
+        let mut unread = unread.into_iter();
+        Some(Self {
+            first: unread.next()?,
+            rest: unread.collect(),
+        })
+    }
+
+    fn render(&self) -> String {
+        let shown = std::iter::once(&self.first)
+            .chain(&self.rest)
+            .take(Self::SHOWN)
+            .map(|Envelope { id, from, bytes }| format!("{id} from {from} ({bytes} bytes)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let count = self.rest.len() + 1;
+        let more = match count.saturating_sub(Self::SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!(
+            "[gateway: {count} unread mail: {shown}{more}; read one with `mail read {}`]",
+            self.first.id
+        )
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

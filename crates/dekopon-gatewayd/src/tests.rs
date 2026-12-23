@@ -133,6 +133,7 @@ mod liveness;
 mod local_transport;
 #[path = "tests/lost_task.rs"]
 mod lost_task;
+mod mail;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;

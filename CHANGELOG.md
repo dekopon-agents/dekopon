@@ -7,6 +7,78 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.128.0] - 2026-12-23
+
+### Added
+
+- Set storage.fs.reclaimBudgetBytes to reclaim the least recently used idle workspaces when writes need room.
+- Agents with workspace tools see that disk pressure can discard unpushed changes.
+- List running subagents in jobs and queue or steer messages to them with dekopon agent message.
+- Choose reasoning effort for one subagent with `dekopon agent spawn --effort LEVEL`.
+- Turns with `turso.team-exec` show recent shared note keys and dates so agents can read relevant notes on demand.
+- VM boots can carry multiple independently authorized test logins with the caller’s runner bearer.
+- Read a running job's bounded output with `jobs --result N`.
+- Compare serving gateway and broker files with GitHub blob IDs using `dekopon agent inspect --config`.
+- Discover subagent models with `dekopon agent models`. Allow GET, grant `gateway-control.agent.models` and its `secret.use` permit, and add a second token binding for operation `agent.models`, GET, exact path `/v1/subagents`.
+- Agent openSkills includes selected skill text and file listings from the first model request.
+- Agents with the asset.ls grant can list usable chat files and recover from a wrong file number.
+- Plugin help lists capabilities the current chat lacks.
+- Each daemon reports hourly how often each call site takes a lock, queue or wait and how long it spends holding and waiting.
+
+### Changed
+
+- **Breaking:** `dekopon:storage` is 0.2.0, and the broker refuses any plugin that imports `workspace@0.1.x` when it loads it. The released fs, git and ripgrep plugins do: rebuild them against this release's SDK and deploy them with this broker. Plugins importing only `jsonl` or `durable-files` keep loading.
+- Upgrade brokerd, gatewayd, the console and the gateway-actions and gateway-control plugins together. A 0.127.0 gateway or console rejects this broker's replies for sessions with a workspace and for external work started with a login.
+- Storage invocation and spool limits report what they admitted and refused, by call site.
+- Each semaphore reports its takes, holds, waits and refusals by call site.
+- Named queues report how long items sat and how long senders waited. In dekopon-broker-host, AssetInputs::upcalls now holds an optional dekopon_concurrency::Sender<UpcallRequest, Backpressure>.
+- Async lock contention reports `handing over` while a queued successor has yet to take the lock.
+- In-process locks report takes, holds and waits by call site. SendGate::new takes a named AsyncRwLock and ChatAssetSource::derivation_lock returns an optional named AsyncMutex.
+- Command refusals list this chat’s available alternatives and point to the next command.
+- HTTP request limit failures show the grant’s allowance and when to ask an operator to raise it.
+- Routes now default to `steering: boundary` so the model finishes its call and sees which reply or question was withheld. Set `steering: abort` to keep the previous default.
+- Run jobs in the foreground when background capacity is unavailable, retain 256 finished results and show remaining capacity in `jobs`.
+- Print uncollected output from finished jobs before reporting a script limit, including through pipelines.
+- Replace the wake and ask_question tools with wake and ask shell commands. Buttons require gateway-actions.ask.
+- Show the first watch result and register only watches that are still waiting.
+- `wait` preserves output order in shared logs before the next command runs.
+- Journaled turns outside Slack rooms replay opening notes and file lists as sent.
+- Shell wait prints background output once and makes redirected files available to the script.
+- Spawn refusals suggest usable names or point to the list. Untagged replies in followed threads can list and spawn under existing grants.
+- Group consecutive waiting posts by speaker in group DMs and identify earlier speakers in followed threads.
+- Gateway controls keep using the last published key list during outages and honor key removals on the next successful refresh.
+- GitHub webhook turns open with complete event facts in delivery order.
+- Update rusqlite to 0.44, Cedar to 4.16 and rustls to 0.23.49 while retaining ring.
+- Slow replies, upcall waits, group-stop waits and DNS lookups are traced while they last.
+- read_skill lists the agent's mounted names in its schema.
+- Denied plugin HTTP requests show the method, query-free path, reason and available plugin advice, and exit with status 126.
+- A slow wake query no longer delays new messages. The gateway exits if the query task fails.
+- During graceful shutdown, the gateway tells people when it stops active or queued requests, including over local sockets.
+- A workspace call that waits longer than the storage lock timeout for another writer's path fails with `io`, and the wait is traced.
+
+### Removed
+
+- The disabled VM stdin login path, helper pin and reserved runner credentials.
+- The wake_reason tool is no longer offered on any turn.
+
+### Fixed
+
+- Stop cancels external work with the login that started it, even when a later wait names the default differently, and keeps identical jobs under different logins separate.
+- Log and trace events are no longer lost when a call site is first reached while a subscriber is being registered.
+- Provider child scripts keep up to 8 MiB of output without display markers and report dropped bytes on stderr.
+- The broker no longer starts with a non-root secret segmentPrefix ending in a slash. Startup, reload and check show the corrected path.
+- Clients can connect as soon as the broker publishes its socket without a transient unsafe-permissions error.
+- Journaled stop and delivery notices survive gateway restarts.
+- Bare cat reads its input when an enclosing command redirects output.
+- Preserve refused posts, job context, attachment order and interrupted turns. Keep link previews from interrupting answers.
+- Background job results shown during a turn stay in conversation history for follow-up questions.
+
+## [dekopon-chart-0.99.17] - 2026-12-23
+
+### Changed
+
+- Chart 0.99.17 targets core v0.128.0 and renders the `v0.128.0` image tag.
+
 ## [0.127.0] - 2026-12-22
 
 ### Added

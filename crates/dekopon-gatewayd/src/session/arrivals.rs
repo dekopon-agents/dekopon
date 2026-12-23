@@ -185,6 +185,7 @@ pub(super) enum Voice {
     Said(Speaker),
     Result,
     Fact,
+    Mail,
 }
 
 pub(super) struct Plan {
@@ -270,6 +271,7 @@ impl Plan {
         let (voice, text) = match input.words() {
             Words::Said { by, text } => (Voice::Said(by), Some(text)),
             Words::Returned(text) => (Voice::Result, Some(text)),
+            Words::Fact(Fact::MailLanded) => (Voice::Mail, None),
             words @ Words::Fact(_) => (Voice::Fact, words.at_arrival()),
         };
         if let Some(text) = text {
@@ -352,7 +354,7 @@ impl Plan {
     pub(super) fn speaker(&self) -> Option<&Subject> {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
-            Voice::Said(Speaker::ParentAgent) | Voice::Result | Voice::Fact => None,
+            Voice::Said(Speaker::ParentAgent) | Voice::Result | Voice::Fact | Voice::Mail => None,
         }
     }
 
@@ -367,6 +369,7 @@ impl Plan {
                 Queued::Speech(message)
             }
             Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Mail => Queued::Mail,
         }
     }
 }

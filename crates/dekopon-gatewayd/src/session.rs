@@ -80,6 +80,8 @@ use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsA
 mod failover;
 pub(crate) use failover::Failover;
 mod learned;
+mod mail;
+pub(crate) use mail::MailRoom;
 mod participants;
 mod slack_history;
 mod slack_messages;
@@ -515,7 +517,10 @@ impl Mailbox {
         } else {
             self.line.len()
         };
-        if let Some(tail) = self.line.back_mut()
+        if let Some(tail) = self
+            .line
+            .iter_mut()
+            .rfind(|part| part.plan.voice != Voice::Mail)
             && let Lands::NextTurn(who) = &entry.plan.lands
             && tail.plan.starts() == Some(who)
             && tail.route.route_index == entry.route.route_index
@@ -701,6 +706,7 @@ struct Running {
     joined: BTreeSet<Subject>,
     refused: BTreeSet<Subject>,
     turn: VecDeque<TurnId>,
+    reader: Option<mail::Reader>,
 }
 
 struct TurnId {
@@ -713,6 +719,7 @@ pub(crate) enum Queued {
     Notice(InboundMessage),
     Enrichment(InboundMessage, Subject),
     Speech(InboundMessage),
+    Mail,
 }
 
 #[cfg(test)]
@@ -723,6 +730,7 @@ impl Queued {
             | Self::Notice(message)
             | Self::Enrichment(message, _)
             | Self::Speech(message) => message,
+            Self::Mail => panic!("a mail notice is written when it is shown"),
         }
     }
 }
@@ -845,7 +853,7 @@ impl Running {
             Lands::OwnTurn(_) => Company::Alone,
             Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
                 Voice::Result => Company::Results,
-                Voice::Said(_) | Voice::Fact => Company::Open,
+                Voice::Said(_) | Voice::Fact | Voice::Mail => Company::Open,
             },
             Lands::RidesWith(_) | Lands::Rides => return None,
         };
@@ -863,6 +871,7 @@ impl Running {
             joined: BTreeSet::new(),
             refused: BTreeSet::new(),
             turn: turn_ids(message),
+            reader: None,
         })
     }
 }
@@ -1801,6 +1810,7 @@ pub(crate) struct SessionRunner {
     pub thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>>,
     pub wakes: Option<Arc<crate::wake::WakeStore>>,
     pub durable: Option<Arc<crate::store::DurableStore>>,
+    pub mail: Arc<crate::store::MailStore>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub metering: Arc<dekopon_model_token_governor::Metering>,
     pub shell_threads: ShellThreads,
@@ -2453,6 +2463,7 @@ struct SessionSteers {
     stop_notice: Option<String>,
     participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
+    mail: Option<mail::TurnMail>,
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
@@ -2503,6 +2514,7 @@ impl SessionSteers {
             Queued::Enrichment(late, by) => participants::Authorized::Preview(late, by),
             Queued::Speech(message) => participants::Authorized::Speech(message),
             Queued::Notice(notice) => participants::Authorized::Notice(notice),
+            Queued::Mail => participants::Authorized::Mail,
         }))
     }
 
@@ -2546,6 +2558,12 @@ impl SessionSteers {
                     }
                     self.raw_texts.lock().push(TakenSteer::Notice);
                     shown.push(Shown::new(notice.text));
+                }
+                participants::Authorized::Mail => {
+                    if let Some(notice) = self.mail.as_ref().and_then(mail::TurnMail::landed) {
+                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        shown.push(Shown::new(notice));
+                    }
                 }
             }
         }
@@ -3479,6 +3497,13 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
+    let mail = mail::TurnMail::of(runner, route, &leg);
+    if let Some(mail) = &mail
+        && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
+    {
+        text.push_str("\n\n");
+        text.push_str(&notice);
+    }
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
         && room_message
@@ -3533,6 +3558,7 @@ async fn session_turn(
         stop_notice,
         participant: participant.clone(),
         participants: participant_drain,
+        mail,
         received_at: message.received_at,
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
