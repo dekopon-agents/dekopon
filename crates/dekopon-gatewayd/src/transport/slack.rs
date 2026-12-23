@@ -2,6 +2,7 @@ mod message;
 pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
+mod request;
 
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
@@ -225,7 +226,8 @@ impl SlackTransport {
     async fn auth_test(&mut self) -> Result<(String, String), TransportError> {
         let body = post_form(
             &self.http,
-            &format!("{}/api/auth.test", self.endpoint),
+            &self.endpoint,
+            "auth.test",
             self.replier.bot_token.expose(),
         )
         .await?;
@@ -250,7 +252,8 @@ impl SlackTransport {
     async fn open(&mut self) -> Result<(), TransportError> {
         let body = post_form(
             &self.http,
-            &format!("{}/api/apps.connections.open", self.endpoint),
+            &self.endpoint,
+            "apps.connections.open",
             self.app_token.expose(),
         )
         .await?;
@@ -1119,7 +1122,7 @@ impl SlackTransport {
         if self.replier.progress_cooldown().is_some() {
             return Err(ChannelKindLookupError::RateLimited);
         }
-        let response = self
+        let request = self
             .http
             .get(format!(
                 "{}/api/conversations.info?channel={channel}",
@@ -1128,17 +1131,17 @@ impl SlackTransport {
             .header(
                 "authorization",
                 format!("Bearer {}", self.replier.bot_token.expose()),
-            )
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
-            .send()
+            );
+        let response = request::send("conversations.info", LIVENESS_REQUEST_TIMEOUT, request)
             .await
             .map_err(ChannelKindLookupError::Request)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.replier.begin_cooldown(retry_after(response.headers()));
+            self.replier.begin_cooldown("conversations.info", &response);
             return Err(ChannelKindLookupError::RateLimited);
         }
         let status = response.status();
-        let body = read_json(response)
+        let body = response
+            .json()
             .await
             .map_err(ChannelKindLookupError::Response)?;
         if let Err(error) = check_status(status, &body) {
@@ -2008,8 +2011,9 @@ impl ChatHistory for SlackReplier {
         const MAX_METADATA_BYTES: usize = 512 * 1024;
         let status = response.status();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
+        while let Some(chunk) = response.chunk().await? {
             if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
+                response.too_large();
                 return Err(TransportError::AssetTooLarge {
                     size: bytes.len().saturating_add(chunk.len()) as u64,
                     limit: MAX_METADATA_BYTES as u64,
@@ -2017,7 +2021,7 @@ impl ChatHistory for SlackReplier {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let page = serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)?;
+        let page = response.parse(&bytes)?;
         check_status(status, &page)?;
         Ok(thread_attachment(&page, root, message_ts, file_id))
     }
@@ -2374,7 +2378,7 @@ impl SlackReplier {
             if stop.is_cancelled() {
                 return Err(PostFailure::Stopped);
             }
-            let answered = self
+            let request = self
                 .http
                 .post(format!("{}/api/chat.postMessage", self.endpoint))
                 .header(
@@ -2382,9 +2386,8 @@ impl SlackReplier {
                     format!("Bearer {}", self.bot_token.expose()),
                 )
                 .header("content-type", "application/json; charset=utf-8")
-                .body(encoded.clone())
-                .send()
-                .await;
+                .body(encoded.clone());
+            let answered = request::send("chat.postMessage", SLACK_REQUEST_TIMEOUT, request).await;
             let delay = match answered {
                 Err(error) => match (send_fate(&error), connect_retries.next()) {
                     (PostFate::Refused, Some((retry, delay))) => {
@@ -2631,15 +2634,16 @@ impl SlackReplier {
         super::hydration::validate_file_type(&image.media_type)?;
         let filename = image.filename;
         let length = image.bytes.len().to_string();
+        let request = self
+            .http
+            .post(format!("{}/api/files.getUploadURLExternal", self.endpoint))
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            )
+            .form(&[("filename", filename.as_str()), ("length", length.as_str())]);
         let described = check_ok(
-            self.http
-                .post(format!("{}/api/files.getUploadURLExternal", self.endpoint))
-                .header(
-                    "authorization",
-                    format!("Bearer {}", self.bot_token.expose()),
-                )
-                .form(&[("filename", filename.as_str()), ("length", length.as_str())])
-                .send()
+            request::send("files.getUploadURLExternal", SLACK_REQUEST_TIMEOUT, request)
                 .await
                 .map_err(super::request_failed)?,
         )
@@ -2655,12 +2659,12 @@ impl SlackReplier {
         if !is_slack_upload_url(upload_url, &self.endpoint) {
             return Err(TransportError::Response);
         }
-        let uploaded = self
+        let request = self
             .http
             .post(upload_url)
             .header("content-type", image.media_type)
-            .body(image.bytes)
-            .send()
+            .body(image.bytes);
+        let mut uploaded = request::send("file.upload", SLACK_REQUEST_TIMEOUT, request)
             .await
             .map_err(super::request_failed)?;
         if !uploaded.status().is_success() {
@@ -2671,6 +2675,7 @@ impl SlackReplier {
                 ),
             });
         }
+        uploaded.accepted();
         Ok(UploadedFile {
             id,
             title: filename,
@@ -2708,7 +2713,7 @@ impl SlackReplier {
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(&body).map_err(|_| refused(TransportError::Response))?;
-        let response = self
+        let request = self
             .http
             .post(format!(
                 "{}/api/files.completeUploadExternal",
@@ -2719,10 +2724,14 @@ impl SlackReplier {
                 format!("Bearer {}", self.bot_token.expose()),
             )
             .header("content-type", "application/json; charset=utf-8")
-            .body(encoded)
-            .send()
-            .await
-            .map_err(|error| (send_fate(&error), super::request_failed(error)))?;
+            .body(encoded);
+        let response = request::send(
+            "files.completeUploadExternal",
+            SLACK_REQUEST_TIMEOUT,
+            request,
+        )
+        .await
+        .map_err(|error| (send_fate(&error), super::request_failed(error)))?;
         let completed = judge_answer(response).await?;
         let shared = completed["files"].as_array();
         let confirmed = files.iter().all(|file| {
@@ -2865,8 +2874,17 @@ impl SlackReplier {
         Value::Array(blocks)
     }
 
-    fn begin_cooldown(&self, wait: Duration) {
+    fn begin_cooldown(&self, method: &str, refused: &request::Answer) {
+        let wait = retry_after(refused.headers());
         *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
+        refused.span().in_scope(|| {
+            dekopon_core::warn_event!(
+                event: "gateway_slack_cooldown_started",
+                class: "rate-limited",
+                slack.method = method,
+                cooldown_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+            );
+        });
     }
 
     async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {
@@ -2874,7 +2892,7 @@ impl SlackReplier {
             .http
             .get(format!("{}/api/{method}", self.endpoint))
             .query(query);
-        self.liveness_request(request).await
+        self.liveness_request(method, request).await
     }
 
     async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
@@ -2889,7 +2907,7 @@ impl SlackReplier {
             .post(format!("{}/api/{method}", self.endpoint))
             .header("content-type", "application/json; charset=utf-8")
             .body(encoded);
-        self.liveness_request(request).await
+        self.liveness_request(method, request).await
     }
 
     // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
@@ -2901,9 +2919,7 @@ impl SlackReplier {
             source: Box::new(source),
         };
         if self.progress_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "ratelimited".into(),
-            });
+            return Err(TransportError::ProgressCooldown);
         }
         #[allow(
             clippy::map_err_ignore,
@@ -2911,7 +2927,7 @@ impl SlackReplier {
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let sent = self
+        let request = self
             .http
             .post(format!("{}/api/{method}", self.endpoint))
             .header("content-type", "application/json; charset=utf-8")
@@ -2919,11 +2935,8 @@ impl SlackReplier {
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
             )
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
-            .body(encoded)
-            .send()
-            .await;
-        let response = match sent {
+            .body(encoded);
+        let response = match request::send(method, LIVENESS_REQUEST_TIMEOUT, request).await {
             Err(error) => {
                 return Err(match send_fate(&error) {
                     PostFate::Refused => super::request_failed(error),
@@ -2931,7 +2944,7 @@ impl SlackReplier {
                 });
             }
             Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                self.begin_cooldown(retry_after(response.headers()));
+                self.begin_cooldown(method, &response);
                 return Err(TransportError::Service {
                     code: "ratelimited".into(),
                 });
@@ -2947,24 +2960,21 @@ impl SlackReplier {
 
     async fn liveness_request(
         &self,
+        method: &str,
         request: reqwest::RequestBuilder,
     ) -> Result<Value, TransportError> {
         if self.progress_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "ratelimited".into(),
-            });
+            return Err(TransportError::ProgressCooldown);
         }
-        let response = request
-            .header(
-                "authorization",
-                format!("Bearer {}", self.bot_token.expose()),
-            )
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
-            .send()
+        let request = request.header(
+            "authorization",
+            format!("Bearer {}", self.bot_token.expose()),
+        );
+        let response = request::send(method, LIVENESS_REQUEST_TIMEOUT, request)
             .await
             .map_err(super::request_failed)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.begin_cooldown(retry_after(response.headers()));
+            self.begin_cooldown(method, &response);
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
@@ -3234,25 +3244,25 @@ impl SlackReplier {
         &self,
         method: &str,
         query: &[(&str, &str)],
-    ) -> Result<reqwest::Response, TransportError> {
+    ) -> Result<request::Answer, TransportError> {
         if self.progress_cooldown().is_some() {
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
         }
-        let response = self
+        let request = self
             .http
             .get(format!("{}/api/{method}", self.endpoint))
             .query(query)
             .header(
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
-            )
-            .send()
+            );
+        let response = request::send(method, SLACK_REQUEST_TIMEOUT, request)
             .await
             .map_err(super::request_failed)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.begin_cooldown(retry_after(response.headers()));
+            self.begin_cooldown(method, &response);
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
@@ -3267,12 +3277,9 @@ impl SlackReplier {
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
-    let seconds = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map_or(DEFAULT_PROGRESS_COOLDOWN, Duration::from_secs);
-    seconds.min(MAX_PROGRESS_COOLDOWN)
+    request::requested_wait(headers)
+        .unwrap_or(DEFAULT_PROGRESS_COOLDOWN)
+        .min(MAX_PROGRESS_COOLDOWN)
 }
 
 fn answer_blocks(
@@ -3511,6 +3518,7 @@ impl PermanentReactionError {
             | TransportError::MalformedResponse(_)
             | TransportError::ReplyRefused { .. }
             | TransportError::RestCooldown
+            | TransportError::ProgressCooldown
             | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
             | TransportError::ConnectTimeout
@@ -4077,6 +4085,7 @@ impl AssetFetcher for SlackReplier {
                     .and_then(|value| value.to_str().ok())
                     .ok_or(TransportError::Response)?
                     .to_owned();
+                drop(response);
                 response = self.get_file(&location).await?;
             }
             if !response.status().is_success() {
@@ -4091,9 +4100,10 @@ impl AssetFetcher for SlackReplier {
             // at all, so only the cutoff applied while reading each chunk actually bounds it.
             let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
             let mut body = asset_buffer(response.content_length(), limit);
-            while let Some(chunk) = response.chunk().await.map_err(super::request_failed)? {
+            while let Some(chunk) = response.chunk().await? {
                 let size = body.len().saturating_add(chunk.len()) as u64;
                 if size > max_bytes {
+                    response.too_large();
                     return Err(TransportError::AssetTooLarge {
                         size,
                         limit: max_bytes,
@@ -4102,23 +4112,22 @@ impl AssetFetcher for SlackReplier {
                 reserve_for_chunk(&mut body, chunk.len(), limit);
                 body.extend_from_slice(&chunk);
             }
+            response.accepted();
             Ok(body)
         })
     }
 }
 
 impl SlackReplier {
-    async fn get_file(&self, url: &str) -> Result<reqwest::Response, TransportError> {
+    async fn get_file(&self, url: &str) -> Result<request::Answer, TransportError> {
         if !is_slack_file_url(url, &self.endpoint) {
             return Err(TransportError::Response);
         }
-        self.http
-            .get(url)
-            .header(
-                "authorization",
-                format!("Bearer {}", self.bot_token.expose()),
-            )
-            .send()
+        let request = self.http.get(url).header(
+            "authorization",
+            format!("Bearer {}", self.bot_token.expose()),
+        );
+        request::send("file.download", SLACK_REQUEST_TIMEOUT, request)
             .await
             .map_err(super::request_failed)
     }
@@ -4169,15 +4178,16 @@ pub(crate) fn is_slack_upload_url(url: &str, endpoint: &str) -> bool {
 
 async fn post_form(
     http: &reqwest::Client,
-    url: &str,
+    endpoint: &str,
+    method: &str,
     token: &str,
 ) -> Result<Value, TransportError> {
-    let response = http
-        .post(url)
+    let request = http
+        .post(format!("{endpoint}/api/{method}"))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(Vec::new())
-        .send()
+        .body(Vec::new());
+    let response = request::send(method, SLACK_REQUEST_TIMEOUT, request)
         .await
         .map_err(super::request_failed)?;
     check_ok(response).await
@@ -4239,7 +4249,7 @@ async fn timed<T>(
     deadline: tokio::time::Instant,
     request: impl std::future::Future<Output = Result<T, TransportError>>,
 ) -> Result<Option<T>, TransportError> {
-    match tokio::time::timeout_at(deadline, request).await {
+    match super::deadline::by(deadline, request).await {
         Ok(answered) => answered.map(Some),
         Err(_elapsed) => Ok(None),
     }
@@ -4290,7 +4300,7 @@ fn canonical_timestamp(value: &str) -> bool {
 
 // Judges the response to a post, edit or file share of an answer: refused when Slack turned it
 // down, and unconfirmed when it may have taken it.
-async fn judge_answer(response: reqwest::Response) -> Result<Value, (PostFate, TransportError)> {
+async fn judge_answer(response: request::Answer) -> Result<Value, (PostFate, TransportError)> {
     let status = response.status();
     if !status.is_success() {
         let code = dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16()));
@@ -4301,7 +4311,8 @@ async fn judge_answer(response: reqwest::Response) -> Result<Value, (PostFate, T
         };
         return Err((fate, TransportError::Service { code }));
     }
-    let body = read_json(response)
+    let body = response
+        .json()
         .await
         .map_err(|error| (PostFate::Unconfirmed, error))?;
     match body["ok"].as_bool() {
@@ -4343,16 +4354,11 @@ fn send_fate(error: &reqwest::Error) -> PostFate {
     }
 }
 
-async fn check_ok(response: reqwest::Response) -> Result<Value, TransportError> {
+async fn check_ok(response: request::Answer) -> Result<Value, TransportError> {
     let status = response.status();
-    let body = read_json(response).await?;
+    let body = response.json().await?;
     check_status(status, &body)?;
     Ok(body)
-}
-
-async fn read_json(response: reqwest::Response) -> Result<Value, TransportError> {
-    let bytes = response.bytes().await.map_err(super::request_failed)?;
-    serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)
 }
 
 fn check_status(status: reqwest::StatusCode, body: &Value) -> Result<(), TransportError> {
@@ -5706,7 +5712,7 @@ mod driver_tests {
             "{throttled:?}"
         );
         assert!(
-            matches!(&suppressed, TransportError::Service { code } if code == "ratelimited"),
+            matches!(&suppressed, TransportError::ProgressCooldown),
             "{suppressed:?}"
         );
         assert_eq!(
@@ -5810,7 +5816,8 @@ mod driver_tests {
             transport.identity.user_id = Some(BOT_USER.to_owned());
             transport.team_id = Some(TEAM.to_owned());
             if case == "cooldown" {
-                transport.replier.begin_cooldown(Duration::from_secs(60));
+                *transport.replier.progress_cooldown_until.lock() =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(60));
             }
             transport
                 .replier

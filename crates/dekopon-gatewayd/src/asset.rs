@@ -39,7 +39,7 @@ use tokio::{
 
 use crate::{
     conversation::ConversationKey,
-    transport::{AssetFetcher, MediaRefusal},
+    transport::{AssetFetcher, MediaRefusal, deadline::within},
 };
 
 pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
@@ -1833,7 +1833,7 @@ impl Attempt {
         if !self.ticket.access.is_active() {
             return Err(AssetFailure::Refused(ChatAssetRefusal::Revoked));
         }
-        let data = tokio::time::timeout(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
+        let data = within(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
             .await
             .map_err(|_elapsed| AssetFailure::TimedOut)?
             .map_err(|error| {
