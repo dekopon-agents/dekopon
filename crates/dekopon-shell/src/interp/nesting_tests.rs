@@ -92,6 +92,7 @@ fn assert_recursion_refusal(error: super::FatalError) {
         other @ (super::FatalError::Limit(_)
         | super::FatalError::Unsupported(_)
         | super::FatalError::IncompleteCapture { .. }
+        | super::FatalError::Asked
         | super::FatalError::Assertion(_)) => {
             panic!("expected typed recursion refusal, got {other:?}")
         }
@@ -202,11 +203,12 @@ fn refused_substitution_keeps_its_enclosing_capture() {
             ..Limits::default()
         },
     );
-    evaluator
-        .captures
-        .push(vec![crate::builtins::CommandResult::value(
-            serde_json::json!("outer"),
-        )]);
+    evaluator.captures.push(super::Substitution {
+        values: vec![crate::builtins::CommandResult::value(serde_json::json!(
+            "outer"
+        ))],
+        jobs: BTreeSet::new(),
+    });
     let error = evaluator
         .run_substitution(&program)
         .expect_err("admission refused");
@@ -219,6 +221,9 @@ fn refused_substitution_keeps_its_enclosing_capture() {
         }
     }
     assert_eq!(evaluator.captures.len(), 1);
-    assert_eq!(evaluator.captures[0].len(), 1);
-    assert_eq!(evaluator.captures[0][0].value, serde_json::json!("outer"));
+    assert_eq!(evaluator.captures[0].values.len(), 1);
+    assert_eq!(
+        evaluator.captures[0].values[0].value,
+        serde_json::json!("outer")
+    );
 }

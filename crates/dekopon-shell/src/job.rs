@@ -1,26 +1,55 @@
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use thiserror::Error;
 
 use crate::{ast::Statement, interp::JobScope};
 use dekopon_process::{
-    ExitCode, JOBS_OFF, JobId, JobOutcome, JobSummary, JobWait, LimitExceeded, TreeContext,
+    ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, TreeContext,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum JobRefusal {
     #[error("shell thread admission refused: {0:?}")]
     Limit(LimitExceeded),
-    #[error("{maximum} jobs are already running, the most this gateway allows (sessions.maxJobs)")]
+    #[error("all {maximum} background slots are busy")]
     Full { maximum: usize },
-    #[error("no job of this person has that id")]
-    NotYours,
-    #[error("the job is still running")]
-    Running,
-    #[error("no such job")]
-    Finished,
-    #[error("{}", JOBS_OFF)]
+    #[error("no job {0} of yours in this chat. `jobs` lists them.")]
+    NotYours(JobId),
+    #[error("job {0} already finished. `jobs --result {0}` has its output.")]
+    Finished(JobId),
+    #[error("background jobs are unavailable")]
     Off,
+}
+
+impl From<LimitExceeded> for JobRefusal {
+    fn from(limit: LimitExceeded) -> Self {
+        Self::Limit(limit)
+    }
+}
+
+impl JobRefusal {
+    pub(crate) fn foreground_reason(self) -> Option<String> {
+        match self {
+            Self::Full { maximum: 0 } => Some("no background slots here".to_owned()),
+            Self::Full { maximum: 1 } => Some("the only background slot is busy".to_owned()),
+            Self::Full { .. } => Some(self.to_string()),
+            Self::Limit(LimitExceeded::ShellThreads { .. }) => Some("no thread is free".to_owned()),
+            Self::Off => Some("the gateway is shutting down".to_owned()),
+            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) => None,
+        }
+    }
+}
+
+pub const FINISHED_JOBS: usize = 256;
+
+pub struct JobRoom {
+    pub free: usize,
+    pub maximum: usize,
+    pub runtime: Duration,
 }
 
 pub const START_JOB_CAPABILITY: &str = "gateway-actions.start-job";
@@ -62,12 +91,50 @@ impl JobOutput {
         }
     }
 
-    pub fn fit(&self, mut fits: impl FnMut(&str) -> bool) -> Result<(String, bool), crate::NoRoom> {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.text {
+            JobText::Inline(text, _) => text.len(),
+            JobText::Cut(window) => window.retained_bytes(),
+        }
+    }
+
+    pub(crate) fn inline_size(&self) -> Option<crate::window::Counts> {
+        match &self.text {
+            JobText::Inline(text, _) => {
+                let mut size = crate::window::Counts::default();
+                size.push(text.as_bytes());
+                if self.terminated(text) {
+                    size.push(b"\n");
+                }
+                Some(size)
+            }
+            JobText::Cut(_) => None,
+        }
+    }
+
+    fn terminated(&self, text: &str) -> bool {
+        self.receipt.bytes > text.len() as u64
+    }
+
+    pub fn fit(&self, fits: impl FnMut(&str) -> bool) -> Result<(String, bool), crate::NoRoom> {
+        self.fit_for(None, fits)
+    }
+
+    pub(crate) fn fit_for(
+        &self,
+        wait: Option<JobId>,
+        mut fits: impl FnMut(&str) -> bool,
+    ) -> Result<(String, bool), crate::NoRoom> {
         let fallback;
         let window = match &self.text {
             JobText::Cut(window) => window,
             JobText::Inline(text, strategy) => {
-                if fits(text) {
+                if wait.is_some() && self.terminated(text) {
+                    let line = format!("{text}\n");
+                    if fits(&line) {
+                        return Ok((line, false));
+                    }
+                } else if fits(text) {
                     return Ok((text.clone(), false));
                 }
                 let mut total = crate::window::Counts::default();
@@ -86,10 +153,19 @@ impl JobOutput {
             }
         };
         let path = crate::limits::path(&self.receipt);
-        let receipt = match &self.text {
-            JobText::Inline(_, None) => String::new(),
-            JobText::Cut(_) | JobText::Inline(_, Some(_)) => format!("\n{}", self.receipt),
+        let mut receipt = match (&self.text, wait) {
+            (JobText::Inline(..), Some(id)) => format!("\n[see jobs --result {id}]"),
+            (JobText::Inline(_, None), None) => String::new(),
+            (JobText::Cut(_), Some(id)) if self.receipt.spool().is_none() => {
+                format!("\n{}\n[see jobs --result {id}]", self.receipt)
+            }
+            (JobText::Cut(_), _) | (JobText::Inline(_, Some(_)), None) => {
+                format!("\n{}", self.receipt)
+            }
         };
+        if wait.is_some() {
+            receipt.push('\n');
+        }
         match window.fit(path.as_deref(), |s| fits(&format!("{s}{receipt}"))) {
             Ok(mut text) => {
                 text.push_str(&receipt);
@@ -116,6 +192,27 @@ pub struct JobResult {
     pub asset_errors: Vec<String>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum JobRead {
+    Running(Box<JobOutput>),
+    Finished(Arc<JobResult>),
+}
+
+impl JobRead {
+    pub(crate) fn output(&self) -> &JobOutput {
+        match self {
+            Self::Running(output) => output,
+            Self::Finished(result) => &result.output,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobWait {
+    Exited(Arc<JobResult>),
+    Interrupted,
+}
+
 pub trait JobControl: Send + Sync {
     /// An external job service must check the caller's current authorization at the shell boundary.
     fn requires_authorization(&self) -> bool {
@@ -128,6 +225,31 @@ pub trait JobControl: Send + Sync {
 
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
 
+    fn keep_output(
+        &self,
+        _invoker: &dyn crate::CapabilityInvoker,
+        _whole: &crate::WholeOutput,
+    ) -> crate::Kept {
+        crate::Kept::Nowhere
+    }
+
+    fn file(
+        &self,
+        _text: Arc<str>,
+        _started: Instant,
+        _result: Arc<JobResult>,
+    ) -> Result<JobId, JobRefusal> {
+        Err(JobRefusal::Off)
+    }
+
+    fn room(&self, tree: &TreeContext) -> JobRoom {
+        JobRoom {
+            free: 0,
+            maximum: 0,
+            runtime: tree.remaining(),
+        }
+    }
+
     fn list(&self) -> Vec<JobSummary>;
 
     fn wait(
@@ -136,14 +258,105 @@ pub trait JobControl: Send + Sync {
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>>;
 
-    fn result(&self, _id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
-        Err(JobRefusal::Off)
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
+        Err(JobRefusal::NotYours(id))
     }
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal>;
 }
 
+pub(crate) struct LocalJobs {
+    rows: dekopon_sync::Mutex<BTreeMap<JobId, (JobSummary, Arc<JobResult>)>>,
+}
+
+impl Default for LocalJobs {
+    fn default() -> Self {
+        Self {
+            rows: dekopon_sync::Mutex::new("shell.jobs", BTreeMap::new()),
+        }
+    }
+}
+
+impl JobControl for LocalJobs {
+    fn start(&self, _: JobSeed) -> Result<JobId, JobRefusal> {
+        Err(JobRefusal::Full { maximum: 0 })
+    }
+
+    fn file(
+        &self,
+        text: Arc<str>,
+        started: Instant,
+        result: Arc<JobResult>,
+    ) -> Result<JobId, JobRefusal> {
+        let mut rows = self.rows.lock();
+        let id = JobId::new(rows.last_key_value().map_or(1, |(last, _)| last.get() + 1));
+        let after = started.elapsed();
+        let state = JobState::Finished {
+            outcome: result.outcome,
+            exit: result.exit,
+            after,
+        };
+        if rows.len() == FINISHED_JOBS {
+            rows.pop_first();
+        }
+        rows.insert(id, (JobSummary { id, text, state }, Arc::clone(&result)));
+        drop(rows);
+        tracing::info!(name: "job.finished", target: "job", {
+            job.id = %id, job.foreground = true, job.outcome = result.outcome.as_str(),
+            job.exit_code = result.exit.get(), duration_ms = after.as_millis() as u64,
+        }, "job.finished");
+        Ok(id)
+    }
+
+    fn list(&self) -> Vec<JobSummary> {
+        self.rows
+            .lock()
+            .values()
+            .map(|(row, _)| row.clone())
+            .collect()
+    }
+
+    fn wait(&self, ids: &[JobId], _: &dyn Fn() -> bool) -> Vec<Result<JobWait, JobRefusal>> {
+        let rows = self.rows.lock();
+        ids.iter()
+            .map(|id| {
+                rows.get(id)
+                    .map(|(_, result)| JobWait::Exited(Arc::clone(result)))
+                    .ok_or(JobRefusal::NotYours(*id))
+            })
+            .collect()
+    }
+
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
+        self.rows
+            .lock()
+            .get(&id)
+            .map(|(_, result)| JobRead::Finished(Arc::clone(result)))
+            .ok_or(JobRefusal::NotYours(id))
+    }
+
+    fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
+        self.result(id)?;
+        Err(JobRefusal::Finished(id))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct JobCompletion(Arc<std::sync::OnceLock<std::sync::Weak<JobResult>>>);
+
+impl JobCompletion {
+    pub fn publish(&self, result: &Arc<JobResult>) {
+        self.0.get_or_init(|| Arc::downgrade(result));
+    }
+
+    pub(crate) fn finished(&self) -> Option<Arc<JobResult>> {
+        self.0.get()?.upgrade()
+    }
+}
+
 pub struct JobSeed {
+    pub completion: JobCompletion,
+    pub(crate) progress: crate::JobProgress,
     pub(crate) statement: Arc<Statement>,
     pub(crate) text: Arc<str>,
     pub(crate) scope: JobScope,
@@ -151,6 +364,11 @@ pub struct JobSeed {
 }
 
 impl JobSeed {
+    #[must_use]
+    pub fn progress(&self) -> crate::JobProgress {
+        self.progress.clone()
+    }
+
     #[must_use]
     pub fn text(&self) -> &Arc<str> {
         &self.text
@@ -162,8 +380,45 @@ impl JobSeed {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+type Files = BTreeMap<String, (crate::interp::CapturedBytes, dekopon_process::RetainedBytes)>;
+pub(crate) type ReturnedFiles = std::sync::OnceLock<Result<Files, LimitExceeded>>;
+
+pub(crate) struct Started {
+    pub(crate) completion: JobCompletion,
+    pub(crate) output: Option<crate::interp::stage_out::Destination>,
+    pub(crate) files: Arc<ReturnedFiles>,
+}
+
+impl Started {
+    pub(crate) fn inherited(&self) -> Self {
+        Self {
+            completion: self.completion.clone(),
+            output: None,
+            files: Arc::clone(&self.files),
+        }
+    }
+}
+
+pub(crate) enum Collection {
+    Exited(Arc<JobResult>),
+    Evicted,
+    Collected {
+        files: Arc<ReturnedFiles>,
+        terminal: Option<Arc<JobResult>>,
+    },
+}
+
+pub(crate) type Waited = (JobId, Collection);
+
+#[derive(Default)]
 pub(crate) struct ScriptJobs {
-    pub(crate) started: Vec<JobId>,
+    pub(crate) local: Arc<LocalJobs>,
     pub(crate) last: Option<JobId>,
+    pub(crate) targets: BTreeMap<JobId, Started>,
+    pub(crate) printed: BTreeSet<JobId>,
+    pub(crate) ready: Vec<Waited>,
+    pub(crate) at_join: Option<Vec<Waited>>,
+    pub(crate) forwarded: Option<Vec<Waited>>,
+    pub(crate) written: BTreeSet<String>,
+    pub(crate) published: BTreeMap<String, JobId>,
 }

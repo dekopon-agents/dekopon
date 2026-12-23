@@ -12,9 +12,9 @@ use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, TraceParent, Trigger,
 };
 use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
-use dekopon_process::ExitCode;
 use dekopon_process::Limits as ShellLimits;
-use dekopon_shell::{CapabilityInvoker, Interpreter, ScriptOutcome};
+use dekopon_process::{ExitCode, TreeContext};
+use dekopon_shell::{CapabilityInvoker, Interpreter, ProbeRun, ScriptOutcome};
 
 use crate::{
     calls::TurnCalls,
@@ -154,6 +154,7 @@ impl ReviewSubscriptions {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Anchor {
+    origin: crate::session::JobOrigin,
     transport: TransportId,
     kind: ChatTransportKind,
     subject: AttestedSubject,
@@ -216,6 +217,7 @@ impl Anchor {
 
     pub(crate) fn for_job(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
         Some(Self {
+            origin: crate::session::JobOrigin::live(route, message),
             transport: message.transport.parse().ok()?,
             kind: message.transport_kind,
             subject: message.subject.clone(),
@@ -277,6 +279,7 @@ impl Anchor {
     ) -> InboundMessage {
         self.inbound_message(
             MessageId::Job {
+                origin: self.origin.clone(),
                 receipt: None,
                 id,
                 agent: self.agent.clone(),
@@ -339,7 +342,7 @@ impl Anchor {
             received_at: tokio::time::Instant::now(),
             native_group: None,
             constituents: Vec::new(),
-            folded: Vec::new(),
+            earlier: Vec::new(),
             tracking: Default::default(),
         }
     }
@@ -401,6 +404,12 @@ impl CheckOutput {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Baseline {
+    Watch,
+    Recurring,
+}
+
 impl Probe {
     const DIGEST_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -426,6 +435,8 @@ impl Probe {
     }
 
     pub(crate) fn baseline(
+        baseline: Baseline,
+        tree: &TreeContext,
         script: String,
         leg: &dyn CapabilityInvoker,
         shell: &Interpreter,
@@ -435,8 +446,11 @@ impl Probe {
         } else {
             script
         };
-        let prev = match Verdict::from(shell.run_probe(&script, None, leg)) {
-            Verdict::Fire { output } => CheckOutput::success(output),
+        let prev = match Verdict::from(shell.run_probe(&script, ProbeRun::Initial(tree), leg)) {
+            Verdict::Fire { output } => match baseline {
+                Baseline::Watch => return Err(WakeRefusal::AlreadyReady { output }),
+                Baseline::Recurring => CheckOutput::success(output),
+            },
             Verdict::Wait { output } => CheckOutput::Waiting(output),
             Verdict::Failed { exit, output } => {
                 return Err(WakeRefusal::Broken {
@@ -453,7 +467,7 @@ impl Probe {
     }
 
     pub(crate) fn tick(&self, leg: &dyn CapabilityInvoker, shell: &Interpreter) -> Verdict {
-        Verdict::from(shell.run_probe(&self.script, Some(self.prev.text()), leg))
+        Verdict::from(shell.run_probe(&self.script, ProbeRun::Tick(self.prev.text()), leg))
     }
 }
 
@@ -554,7 +568,13 @@ impl SessionWakes {
             .ok_or(WakeRefusal::MappedChannelRequired)
     }
 
-    fn baseline(&self, anchor: &Anchor, script: String) -> Result<Probe, WakeRefusal> {
+    fn baseline(
+        &self,
+        anchor: &Anchor,
+        script: String,
+        baseline: Baseline,
+        tree: &TreeContext,
+    ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
             .probe_leg(&self.broker, &self.runtime)
             .ok_or(WakeRefusal::Unavailable)?;
@@ -577,7 +597,9 @@ impl SessionWakes {
                 .with_calls(self.calls.clone()),
             ));
         }
-        Probe::baseline(script, &leg, &self.shell)
+        let result = Probe::baseline(baseline, tree, script, &leg, &self.shell);
+        tree.check_active().map_err(WakeRefusal::Interrupted)?;
+        result
     }
 
     #[expect(
@@ -613,7 +635,11 @@ impl WakeRegistrar for SessionWakes {
     fn cancel_subscription(&self, id: WakeId) -> Result<(), WakeRefusal> {
         self.store.cancel_subscription(&self.space_anchor()?, id)
     }
-    fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal> {
+    fn schedule(
+        &self,
+        request: WakeRequest,
+        tree: &TreeContext,
+    ) -> Result<WakeSummary, WakeRefusal> {
         if !self.space_access
             && self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
         {
@@ -640,7 +666,7 @@ impl WakeRegistrar for SessionWakes {
                 self.store.check_repeat(&anchor, every_seconds)?;
                 self.check(&note, Duration::ZERO)?;
                 let probe = script
-                    .map(|script| self.baseline(&anchor, script))
+                    .map(|script| self.baseline(&anchor, script, Baseline::Recurring, tree))
                     .transpose()?;
                 self.store.register(
                     anchor,
@@ -681,7 +707,12 @@ impl WakeRegistrar for SessionWakes {
                 if every < minimum || every > until {
                     return Err(WakeRefusal::Interval { minimum });
                 }
-                let probe = self.baseline(&self.anchor, script)?;
+                let baseline = if digest {
+                    Baseline::Recurring
+                } else {
+                    Baseline::Watch
+                };
+                let probe = self.baseline(&self.anchor, script, baseline, tree)?;
                 let probe = if digest { probe.into_digest() } else { probe };
                 self.store.register(
                     anchor,

@@ -2,7 +2,7 @@ mod storage;
 pub(crate) use storage::{Publication, Retention, StoredKey};
 use storage::{RefetchOutcome, StoreFailure};
 
-use parking_lot::Mutex;
+use dekopon_sync::{AsyncMutex, Deadline, Mutex};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -167,7 +167,7 @@ pub(crate) const FIRST_ROOM_ASSET_ID: u64 = 1001;
 impl AssetFence {
     pub fn new() -> Self {
         Self {
-            gate: Mutex::new(()),
+            gate: Mutex::new("asset.gate", ()),
             active: AtomicBool::new(true),
             next_asset_id: AtomicU64::new(1),
             grant: Arc::new(String::new()),
@@ -313,7 +313,7 @@ pub(crate) struct AssetStore {
 
 struct ConversationAssets {
     assets: Vec<Row>,
-    derivation_locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+    derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
     delivery_failed: bool,
@@ -414,11 +414,11 @@ impl AssetStore {
     pub fn with_retention(_conversations: usize, one_shot_idle: Duration, budget: usize) -> Self {
         Self {
             one_shot_idle,
-            entries: Mutex::new(HashMap::new()),
-            retention: Arc::new(Mutex::new(Retention::new(budget))),
+            entries: Mutex::new("asset.entries", HashMap::new()),
+            retention: Arc::new(Mutex::new("asset.retention", Retention::new(budget))),
             downloads: Downloads {
                 permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
-                tasks: Mutex::new(JoinSet::new()),
+                tasks: Mutex::new("asset.downloads", JoinSet::new()),
                 attempts: AtomicU64::new(1),
             },
             next_one_shot_id: AtomicU64::new(1),
@@ -427,7 +427,10 @@ impl AssetStore {
 
     pub(crate) fn with_storage(mut self, path: &std::path::Path) -> Result<Self, BlobError> {
         let budget = self.retention.lock().budget;
-        self.retention = Arc::new(Mutex::new(Retention::open(path, budget)?));
+        self.retention = Arc::new(Mutex::new(
+            "asset.retention",
+            Retention::open(path, budget)?,
+        ));
         Ok(self)
     }
 
@@ -521,6 +524,16 @@ impl AssetStore {
         arriving: Vec<PendingAsset>,
         now: Instant,
     ) -> Registered {
+        self.register_assets(access, arriving, now, Listing::Conversation)
+    }
+
+    pub(crate) fn register_assets(
+        &self,
+        access: &AssetAccess,
+        arriving: Vec<PendingAsset>,
+        now: Instant,
+        listing: Listing,
+    ) -> Registered {
         access
             .with_active(|state_key| {
                 let mut entries = self.entries.lock();
@@ -548,7 +561,14 @@ impl AssetStore {
 
                 let inventory = entries.get_mut(state_key).map_or_else(Vec::new, |entry| {
                     entry.touched = now;
-                    entry.assets.iter().map(|row| row.asset.clone()).collect()
+                    let start = match listing {
+                        Listing::Arrivals => entry.assets.len() - arrived.len(),
+                        Listing::Conversation => 0,
+                    };
+                    entry.assets[start..]
+                        .iter()
+                        .map(|row| row.asset.clone())
+                        .collect()
                 });
                 Registered { inventory, arrived }
             })
@@ -1155,6 +1175,12 @@ pub(crate) struct Registered {
     pub arrived: Vec<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Listing {
+    Arrivals,
+    Conversation,
+}
+
 impl Registered {
     fn empty() -> Self {
         Self {
@@ -1254,7 +1280,7 @@ impl SessionAssets {
             runtime,
             native_inputs,
             requester: None,
-            inventory: Arc::default(),
+            inventory: Arc::new(Mutex::new("asset.inventory", InventoryUsage::default())),
         }
     }
 
@@ -1571,7 +1597,7 @@ impl ChatAssetSource for SessionAssets {
         }))
     }
 
-    fn derivation_lock(&self, source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    fn derivation_lock(&self, source: u64) -> Option<Arc<AsyncMutex<(), Deadline>>> {
         self.access
             .with_active(|key| {
                 let mut entries = self.store.entries.lock();
@@ -1582,7 +1608,11 @@ impl ChatAssetSource for SessionAssets {
                     .retain(|_, lock| lock.strong_count() != 0);
                 let slot = entry.derivation_locks.entry(digest).or_default();
                 Some(slot.upgrade().unwrap_or_else(|| {
-                    let lock = Arc::default();
+                    let lock = Arc::new(AsyncMutex::deadline(
+                        "asset.derivations",
+                        Duration::ZERO,
+                        (),
+                    ));
                     *slot = Arc::downgrade(&lock);
                     lock
                 }))
@@ -2691,12 +2721,16 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
     }
 }
 impl AssetStore {
-    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<&'static str> {
-        access.with_active(|key| {
-            let mut entries = self.entries.lock();
-            let entry = entries.get_mut(key)?;
-            std::mem::take(&mut entry.delivery_failed).then_some("[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]")
-        }).flatten()
+    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<String> {
+        access
+            .with_active(|key| {
+                let mut entries = self.entries.lock();
+                let entry = entries.get_mut(key)?;
+                std::mem::take(&mut entry.delivery_failed)
+                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed)
+            })
+            .flatten()
+            .and_then(dekopon_agent::arrival::companion)
     }
 }
 
@@ -2767,6 +2801,7 @@ mod resolve_tests;
 #[cfg(test)]
 pub(crate) mod retention_tests {
     use super::*;
+    use parking_lot::Mutex;
 
     fn inventory_rows(session: &SessionAssets) -> Vec<AssetRow> {
         session
@@ -3147,7 +3182,8 @@ pub(crate) mod retention_tests {
         fn granted(&self) -> Vec<String> {
             match self.provider {
                 CatProvider::ReadsSvg | CatProvider::RefusesSvg => vec!["asset.cat".to_owned()],
-                CatProvider::Absent | CatProvider::Denied => vec![],
+                CatProvider::Denied => vec!["asset.ls".to_owned()],
+                CatProvider::Absent => vec![],
             }
         }
 
@@ -3175,7 +3211,7 @@ pub(crate) mod retention_tests {
                 return render_command(
                     streams,
                     "",
-                    "dekopon-shell: asset: requires capability asset.cat, which is not granted in this session\n".to_owned(),
+                    "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows command syntax.\n".to_owned(),
                     127,
                 );
             }
@@ -3503,7 +3539,7 @@ pub(crate) mod retention_tests {
                 CatProvider::Denied,
                 TextReader::Absent,
                 "not readable here; a command can take it as chat-asset:1",
-                "dekopon-shell: asset: requires capability asset.cat, which is not granted in this session",
+                "dekopon-shell: asset: asset.cat isn't granted in this chat. Granted here: asset.ls. `asset --help` shows command syntax.",
             ),
             (
                 CatProvider::RefusesSvg,
@@ -5905,7 +5941,7 @@ pub(crate) mod retention_tests {
             "local".to_owned(),
         );
         assert!(slot.take().is_empty(), "attach never sends");
-        slot.receive(vec![], vec![], vec![], vec![id], "asset.send", "send-1");
+        slot.receive([], vec![], vec![id], ("asset.send", "send-1"), None);
         assert_eq!(slot.remaining(), 3);
         assert_eq!(slot.take().pop().unwrap().bytes().unwrap(), png);
         slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
@@ -5914,7 +5950,7 @@ pub(crate) mod retention_tests {
             Arc::<SessionAssets>::clone(&session),
             "local".to_owned(),
         );
-        next.receive(vec![], vec![], vec![], vec![id], "asset.send", "send-2");
+        next.receive([], vec![], vec![id], ("asset.send", "send-2"), None);
         assert_eq!(next.remaining(), 4, "duplicate in next turn costs nothing");
         assert!(next.take().is_empty());
         assert_eq!(session.remove(id), Err(BlobError::Unauthorized));
@@ -5998,8 +6034,8 @@ pub(crate) mod retention_tests {
         let original_lock = first_turn
             .derivation_lock(source)
             .unwrap()
-            .lock_owned()
-            .await;
+            .try_lock_owned()
+            .unwrap();
         let reimport_lock = next_turn.derivation_lock(reimport).unwrap();
         assert!(reimport_lock.try_lock().is_err());
         assert!(
@@ -6278,12 +6314,11 @@ pub(crate) mod retention_tests {
             let label = "a".repeat(length);
             let (fd, metadata) = received(b"\x89PNG\r\n\x1a\n", &label, AssetEncoding::Identity);
             let note = slot.receive(
-                vec![metadata],
-                vec![fd],
+                [(metadata, fd)],
                 vec![],
                 vec![],
-                "image.edit",
-                "invocation",
+                ("image.edit", "invocation"),
+                None,
             );
             assert!(note.contains(&"a".repeat(128)));
             assert!(!note.contains(&"a".repeat(129)));
@@ -6329,7 +6364,7 @@ pub(crate) mod retention_tests {
             let id = session
                 .register(fd, &metadata, "asset.attach", "invocation")
                 .unwrap();
-            let note = slot.receive(vec![], vec![], vec![], vec![id], "asset.send", "send");
+            let note = slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
             let expected = if index <= 10 {
                 format!(
                     "[gateway: chat-asset:{id} queued ({index} of 10 for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n"
@@ -6373,7 +6408,7 @@ pub(crate) mod retention_tests {
                 session,
                 "local".to_owned(),
             );
-            slot.receive(vec![], vec![], vec![], vec![id], "asset.send", "send");
+            slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
             if disposition != AssetDeliveryDisposition::Abandoned {
                 drop(slot.take());
             }

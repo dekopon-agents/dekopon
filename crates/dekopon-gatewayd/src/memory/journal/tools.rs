@@ -8,7 +8,7 @@ use std::{
 use dekopon_agent::memory_tools::{
     AttachmentTargets, Forgetting, Forgotten, MemoryRefusal, MemoryTools, Rung, Target,
 };
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 
 use super::{
     Journal, JournalError, millis,
@@ -60,10 +60,10 @@ impl<'a> JournalMemoryTools<'a> {
             journal,
             stem,
             admission,
-            queued: Mutex::new(Vec::new()),
+            queued: Mutex::new("tools.queued", Vec::new()),
             assets: None,
             forget: None,
-            found: Mutex::new(BTreeMap::new()),
+            found: Mutex::new("tools.found", BTreeMap::new()),
         }
     }
 

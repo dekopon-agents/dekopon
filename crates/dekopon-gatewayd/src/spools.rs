@@ -5,16 +5,22 @@ use std::{
 };
 
 use dekopon_broker_protocol::{BrokerClient, ClientError, SpoolOperation};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use tokio::runtime::Handle;
 use tracing::Instrument as _;
 
 use crate::journal::Journal;
 
-static LIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+static LIVE: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new("spools.live", HashSet::new()));
 
-#[derive(Default)]
 pub(crate) struct Live(Mutex<Pending>);
+
+impl Default for Live {
+    fn default() -> Self {
+        Self(Mutex::new("spools.pending", Pending::default()))
+    }
+}
 
 #[derive(Default)]
 struct Pending {
@@ -29,11 +35,11 @@ pub(crate) fn spool_id(value: u128) -> String {
 impl Live {
     pub(crate) fn keep(
         &self,
-        leg: &dekopon_agent::BrokerLeg,
+        leg: &dyn dekopon_shell::CapabilityInvoker,
         whole: &dekopon_shell::WholeOutput,
     ) -> dekopon_shell::Kept {
         match self.mint() {
-            Ok(id) => leg.keep_output(whole, id),
+            Ok(id) => leg.spool_output(whole, id),
             Err(error) => dekopon_shell::Kept::Failed {
                 reason: format!("could not mint spool id ({error})"),
             },

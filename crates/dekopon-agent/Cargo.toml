@@ -14,7 +14,7 @@ categories = ["development-tools"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
-parking_lot.workspace = true
+dekopon-sync.workspace = true
 dekopon-broker-protocol.workspace = true
 dekopon-process.workspace = true
 # Loaded skills: the session shows a model text `dekopon-config` already read and bounded.
@@ -32,10 +32,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-url.workspace = true
 
 [dev-dependencies]
-dekopon-sync.workspace = true
+parking_lot.workspace = true
 time = { workspace = true, features = ["parsing"] }
 dekopon-model-auth.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
-#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+#![allow(clippy::disallowed_types, reason = "test fixtures use raw locks")]
 
 mod assets;
 mod conformance;

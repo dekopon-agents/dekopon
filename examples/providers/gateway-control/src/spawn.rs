@@ -44,9 +44,6 @@ enum Effort {
 }
 
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
-#[command(
-    after_help = "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'"
-)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnInput {
     #[arg(long, value_parser = |name: &str| Model::try_from(name.to_owned()))]
@@ -143,7 +140,7 @@ pub(super) fn refusal(response: Response) -> ControlError {
         }
         _ => return ControlError::Refused(status),
     };
-    ControlError::SpawnRefused(status, reason)
+    ControlError::OperationRefused(status, reason)
 }
 
 #[cfg(test)]

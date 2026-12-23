@@ -51,6 +51,7 @@ use thiserror::Error;
 use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
+pub mod arrival;
 pub mod attachment;
 pub mod grant;
 pub mod improvement;
@@ -60,7 +61,7 @@ pub mod meta;
 pub mod progress;
 pub mod prompt;
 pub mod skills;
-pub mod wake;
+pub use dekopon_shell::wake;
 
 pub use crate::progress::{
     BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
@@ -104,6 +105,10 @@ impl<I: CapabilityInvoker> ShellRuntime<I> {
 }
 
 impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.invoker.questions()
+    }
+
     fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
         let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
             .with_cancel(self.invoker.cancel_signals());
@@ -384,7 +389,7 @@ pub struct BrokerLeg {
     participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
-    script_tree: parking_lot::Mutex<Option<TreeContext>>,
+    script_tree: dekopon_sync::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
     reuse: dekopon_broker_protocol::Reuse,
@@ -444,7 +449,7 @@ impl BrokerLeg {
             participant,
             space,
             cancel: CancelSignal::never(),
-            script_tree: parking_lot::Mutex::new(None),
+            script_tree: dekopon_sync::Mutex::new("agent.script_tree", None),
             attachments: None,
             asset_inputs: None,
             reuse,
@@ -807,6 +812,10 @@ impl CapabilityInvoker for BrokerLeg {
         if self.notes_enabled {
             self.emit_note(text, eta);
         }
+    }
+
+    fn spool_output(&self, whole: &WholeOutput, name: String) -> Kept {
+        self.keep_output(whole, name)
     }
 
     fn job_control(&self) -> Option<&dyn JobControl> {
@@ -1414,12 +1423,6 @@ impl BrokerLeg {
                 format!("dekopon-shell: {word}: command not found\n"),
                 127,
             ),
-            RunOutcome::NotGranted { capability } => render_command(
-                streams,
-                "",
-                dekopon_broker_protocol::not_granted_stderr(word, &capability),
-                127,
-            ),
             RunOutcome::Invoked {
                 capability,
                 input,
@@ -1440,7 +1443,8 @@ impl BrokerLeg {
                     },
                     capability.as_str(),
                     invocation_text,
-                    Some((&input, streams, tree)),
+                    tree,
+                    Some((&input, streams)),
                 );
                 RunResult::Invoked {
                     capability: capability.to_string(),
@@ -1517,11 +1521,11 @@ impl BrokerLeg {
                     },
                     capability.as_str(),
                     invocation,
+                    tree,
                     None,
                 ),
                 RunOutcome::Rendered { .. }
                 | RunOutcome::Refused { .. }
-                | RunOutcome::NotGranted { .. }
                 | RunOutcome::NotFound
                 | RunOutcome::Held { .. } => CapabilityCallResult::Failed {
                     error: "the broker answered a held write without its outcome".to_owned(),
@@ -1536,19 +1540,19 @@ impl BrokerLeg {
         outcome: dekopon_broker_protocol::AssetInvocationOutcome,
         capability: &str,
         invocation: &str,
-        receipt: Option<(&Value, dekopon_shell::Streams, &TreeContext)>,
+        tree: &TreeContext,
+        receipt: Option<(&Value, dekopon_shell::Streams)>,
     ) -> CapabilityCallResult {
         let result = outcome.result;
         let result = match result.outcome {
             InvocationOutcome::Succeeded => {
                 let note = if let Some(slot) = &self.attachments {
                     slot.receive(
-                        outcome.attached,
-                        outcome.descriptors,
+                        outcome.attached.into_iter().zip(outcome.descriptors),
                         outcome.removed,
                         outcome.sent,
-                        capability,
-                        invocation,
+                        (capability, invocation),
+                        tree.job_assets.as_ref(),
                     )
                 } else if !outcome.attached.is_empty()
                     || !outcome.removed.is_empty()
@@ -1576,11 +1580,15 @@ impl BrokerLeg {
                 }
             }
             InvocationOutcome::Denied => CapabilityCallResult::Denied {
-                reason: result
-                    .detail
-                    .map(|detail| detail.message)
-                    .or(result.error)
-                    .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                reason: match result.detail {
+                    Some(detail) => detail.message,
+                    None => dekopon_broker_protocol::pre_execution_denial(
+                        capability,
+                        result
+                            .error
+                            .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                    ),
+                },
             },
             InvocationOutcome::Failed => match result.exit_status {
                 Some(status) => CapabilityCallResult::Exited {
@@ -1598,7 +1606,7 @@ impl BrokerLeg {
                 },
             },
         };
-        let (Some(action), Some((input, streams, tree))) = (GatewayAction::of(capability), receipt)
+        let (Some(action), Some((input, streams))) = (GatewayAction::of(capability), receipt)
         else {
             return result;
         };
@@ -1732,10 +1740,10 @@ impl BrokerLeg {
             Some(Ok((Ok(outcome), invocation))) => {
                 record_usage(tree, outcome.result.usage);
                 let receipt = match receipt {
-                    Some((ref input, output)) => Some((input, output, tree)),
+                    Some((ref input, output)) => Some((input, output)),
                     None => None,
                 };
-                self.receive_outcome(outcome, capability, &invocation, receipt)
+                self.receive_outcome(outcome, capability, &invocation, tree, receipt)
             }
             Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
                 reason: "session-cancelled".to_owned(),
@@ -2285,11 +2293,11 @@ mod tests {
             &self,
             ids: &[dekopon_process::JobId],
             _keep_waiting: &dyn Fn() -> bool,
-        ) -> Vec<Result<dekopon_process::JobWait, dekopon_shell::JobRefusal>> {
+        ) -> Vec<Result<dekopon_shell::JobWait, dekopon_shell::JobRefusal>> {
             ids.iter()
                 .map(|id| {
                     self.calls.lock().push(format!("wait {id}"));
-                    Ok(dekopon_process::JobWait::Interrupted)
+                    Ok(dekopon_shell::JobWait::Interrupted)
                 })
                 .collect()
         }
@@ -2337,7 +2345,7 @@ mod tests {
         assert!(jobs.list().is_empty());
         assert_eq!(
             jobs.wait(&[id], &|| false),
-            [Ok(dekopon_process::JobWait::Interrupted)]
+            [Ok(dekopon_shell::JobWait::Interrupted)]
         );
         assert_eq!(jobs.kill(id), Ok(()));
         assert_eq!(
@@ -2603,7 +2611,7 @@ mod tests {
             assert_exhausted_word_admission(
                 dekopon_broker_protocol::RunOutcome::Rendered {
                     stdout: String::new(),
-                    stderr: "dekopon-shell: ssh: not granted in this conversation\n".to_owned(),
+                    stderr: "dekopon-shell: ssh: nothing in ssh is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                     status: 127,
                 },
                 "ssh",
@@ -2963,7 +2971,7 @@ mod tests {
                 participant: None,
                 space: None,
                 cancel: CancelSignal::never(),
-                script_tree: parking_lot::Mutex::new(None),
+                script_tree: dekopon_sync::Mutex::new("agent.script_tree", None),
                 attachments: None,
                 asset_inputs: None,
                 reuse: dekopon_broker_protocol::Reuse::Never,
@@ -3165,7 +3173,8 @@ mod tests {
                         },
                         &format!("chat.slack.message.{verb}"),
                         "invoke-stub",
-                        Some((&json!({"ts": "1", "text": "hi"}), streams().0, &tree)),
+                        &tree,
+                        Some((&json!({"ts": "1", "text": "hi"}), streams().0)),
                     );
                     assert!(
                         matches!(&answered, CapabilityCallResult::Exited { stderr, .. }
@@ -3989,7 +3998,7 @@ mod tests {
                     &self,
                     _ids: &[dekopon_process::JobId],
                     _keep_waiting: &dyn Fn() -> bool,
-                ) -> Vec<Result<dekopon_process::JobWait, dekopon_shell::JobRefusal>>
+                ) -> Vec<Result<dekopon_shell::JobWait, dekopon_shell::JobRefusal>>
                 {
                     Vec::new()
                 }
@@ -4911,8 +4920,12 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_proposal_the_script_never_invokes_finishes_failed_before_the_script_returns() {
             let directory = private_broker_directory();
-            let (leg, sink) =
-                reporting_probe_leg(directory.path(), vec![proposal_of("gh.pr-merge")]).await;
+            let refusal = ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+                stdout: String::new(),
+                stderr: "dekopon-shell: probe: http-probe.purge isn't granted in this chat. Granted here: http-probe.fetch. `probe --help` shows command syntax.\n".to_owned(),
+                status: 127,
+            });
+            let (leg, sink) = reporting_probe_leg(directory.path(), vec![refusal]).await;
             let calls = leg.calls.clone();
             let runtime = ShellRuntime {
                 invoker: crate::SessionInvoker {
@@ -4925,7 +4938,7 @@ mod tests {
             };
 
             let outcome =
-                tokio::task::spawn_blocking(move || runtime.run_script("probe merge 7", None))
+                tokio::task::spawn_blocking(move || runtime.run_script("probe purge 7", None))
                     .await
                     .expect("blocking dispatch completes");
 

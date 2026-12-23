@@ -1,0 +1,303 @@
+use dekopon_process::{CallBudget, Limits, TreeContext};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Questions, Streams};
+use serde_json::json;
+use std::time::Duration;
+
+use super::{
+    DECLINE_AFTER_WORK_RESULT, Item, Mutex, ReplyDisposition, ScriptedModel, SessionInputs, answer,
+    decline, limits, run_prompt_session, script_call,
+};
+use crate::{
+    ShellRuntime,
+    wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+};
+
+#[derive(Default)]
+struct Chat {
+    pending: Mutex<Option<WakeSummary>>,
+    questions: Questions,
+    invoked: Mutex<Vec<String>>,
+}
+
+impl CapabilityInvoker for Chat {
+    fn granted(&self) -> Vec<String> {
+        [
+            "gateway-actions.ask",
+            "gateway-actions.schedule-wake",
+            "gateway-actions.list-wakes",
+            "gateway-actions.cancel-wake",
+        ]
+        .map(str::to_owned)
+        .into()
+    }
+
+    fn questions(&self) -> Option<&Questions> {
+        Some(&self.questions)
+    }
+
+    fn wakes(&self) -> Option<&dyn WakeRegistrar> {
+        Some(self)
+    }
+
+    fn invoke(
+        &self,
+        proposal: CommandProposal,
+        _: Streams,
+        _: &TreeContext,
+    ) -> CapabilityCallResult {
+        assert_eq!(proposal.input, json!({}));
+        self.invoked.lock().push(proposal.capability);
+        CapabilityCallResult::Succeeded
+    }
+}
+
+impl WakeRegistrar for Chat {
+    fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal> {
+        Ok(Vec::new())
+    }
+
+    fn cancel_subscription(&self, _id: WakeId) -> Result<(), WakeRefusal> {
+        Err(WakeRefusal::NotFound)
+    }
+
+    fn schedule(&self, request: WakeRequest, _: &TreeContext) -> Result<WakeSummary, WakeRefusal> {
+        let (note, after) = match request {
+            WakeRequest::Once { note, after } => (note, after),
+            WakeRequest::Repeat { .. } | WakeRequest::Watch { .. } | WakeRequest::Digest { .. } => {
+                panic!("only a one-shot wake should reach the registrar");
+            }
+        };
+        let mut pending = self.pending.lock();
+        if pending.is_some() {
+            return Err(WakeRefusal::Full { maximum: 1 });
+        }
+        let summary = WakeSummary {
+            id: WakeId(1),
+            note,
+            due_in: after,
+            watch: None,
+        };
+        *pending = Some(summary.clone());
+        Ok(summary)
+    }
+
+    fn list(&self) -> Vec<WakeSummary> {
+        self.pending.lock().iter().cloned().collect()
+    }
+
+    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
+        let mut pending = self.pending.lock();
+        if pending.as_ref().is_some_and(|wake| wake.id == id) {
+            *pending = None;
+            Ok(())
+        } else {
+            Err(WakeRefusal::NotFound)
+        }
+    }
+}
+
+fn runtime() -> ShellRuntime<Chat> {
+    ShellRuntime {
+        invoker: Chat::default(),
+        limits: Limits::default(),
+        calls: CallBudget::new(4),
+        threads: dekopon_test_support::shell_threads(),
+    }
+}
+
+#[test]
+fn asking_stops_even_a_nested_script_but_sibling_calls_finish_before_the_turn_ends() {
+    for script in [
+        "ask 'Which output?' Text JSON CSV XML; wake at 1s wrong",
+        "choose() { ask 'Which output?' Text JSON CSV XML; }; choose && wake at 1s wrong",
+        "echo $(ask 'Which output?' Text JSON CSV XML); wake at 1s wrong",
+        "ask 'Which output?' Text JSON CSV XML | cat; wake at 1s wrong",
+    ] {
+        let runtime = runtime();
+        let mut batch = script_call("ask", script);
+        batch
+            .tool_calls
+            .extend(script_call("beside", "wake at 'in 2h' later").tool_calls);
+        let model = ScriptedModel::new([batch]);
+        let inputs = SessionInputs::new("export", limits(1, 4));
+        let (result, captured) = run_prompt_session(&model, &runtime, inputs, &[]);
+        let outcome = result.unwrap();
+        assert_eq!(outcome.answer, "Which output?\nText / JSON / CSV / XML");
+        assert_eq!(outcome.script_calls, 2);
+        assert_eq!(outcome.capability_invocations, 2);
+        assert_eq!(
+            *runtime.invoker.invoked.lock(),
+            ["gateway-actions.ask", "gateway-actions.schedule-wake"]
+        );
+        assert_eq!(runtime.invoker.list()[0].note, "later");
+        assert_eq!(runtime.invoker.list()[0].due_in, Duration::from_secs(7200));
+        assert_eq!(
+            captured
+                .unwrap()
+                .original
+                .iter()
+                .filter(|item| matches!(item, Item::Exchange(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            runtime.invoker.questions.take().unwrap().choices,
+            ["Text", "JSON", "CSV", "XML"]
+        );
+    }
+}
+
+#[test]
+fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
+    let runtime = runtime();
+    runtime.calls.charge().unwrap();
+    let model = ScriptedModel::new([decline(json!({}))]);
+    let inputs = SessionInputs::new("side talk", limits(4, 4)).with_optional_reply();
+    let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+    assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
+    assert_eq!(outcome.capability_invocations, 1);
+}
+
+#[test]
+fn a_wake_authorized_as_a_host_action_cannot_be_followed_by_a_silent_decline() {
+    for spent in 0..=1 {
+        let runtime = runtime();
+        for _ in 0..spent {
+            runtime.calls.charge().unwrap();
+        }
+        let model = ScriptedModel::new([
+            script_call("reminder", "wake at 120s 'probe ping'"),
+            decline(json!({})),
+            answer("Scheduled a reminder."),
+        ]);
+        let inputs = SessionInputs::new("maybe remind me", limits(4, 4)).with_optional_reply();
+        let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+        assert_eq!(outcome.disposition, ReplyDisposition::Send);
+        assert_eq!(outcome.capability_invocations, spent + 1);
+        assert_eq!(runtime.invoker.list().len(), 1);
+        assert!(
+            model
+                .tool_messages()
+                .iter()
+                .any(|message| message == DECLINE_AFTER_WORK_RESULT)
+        );
+    }
+}
+
+#[test]
+fn invalid_arguments_never_reach_the_broker() {
+    use super::ScriptRuntime as _;
+    let runtime = runtime();
+    for script in [
+        "ask '?' one",
+        "ask '?' a b c d e",
+        "ask '?' a ' a '",
+        "ask '?' a ' '",
+        "ask ' ' a b",
+        "ask '?' a b --link javascript:bad",
+        "ask '?' a b --link https://name@example.org/",
+        "ask '?' a b --user other",
+        "ask '?' 'two\nlines' b",
+        &format!("ask '?' a {}", "b".repeat(76)),
+        &format!("ask '?' a b --snippet {}", "s".repeat(1501)),
+        &format!("ask {} a b", "q".repeat(1001)),
+        "wake list extra",
+        "wake cancel -1",
+        "wake at 'in 0s' test",
+        "wake at 18446744073709551615d test",
+        "wake when true --every 1m test",
+        "wake every 4294967296s test",
+        "wake subscriptions cancel",
+    ] {
+        let result = runtime.run_script(script, None);
+        assert_eq!(
+            result.exit_code,
+            dekopon_process::ExitCode::SYNTAX,
+            "{script}: {result:?}"
+        );
+        assert!(result.output.contains("--help"), "{script}: {result:?}");
+    }
+    assert!(runtime.invoker.invoked.lock().is_empty());
+    assert!(runtime.invoker.questions.take().is_none());
+}
+
+#[test]
+fn a_script_can_list_and_cancel_its_reminder() {
+    use super::ScriptRuntime as _;
+    let runtime = runtime();
+    let result = runtime.run_script(
+        "wake at 'in 2h' 'Ask whether the import finished.'; wake list; wake cancel 1; wake list",
+        None,
+    );
+    assert_eq!(result.exit_code, dekopon_process::ExitCode::SUCCESS);
+    assert_eq!(
+        result
+            .output
+            .matches("Ask whether the import finished.")
+            .count(),
+        2
+    );
+    assert!(
+        result
+            .output
+            .ends_with("Cancelled wake 1.\nNo pending wakes."),
+        "{result:?}"
+    );
+    assert_eq!(
+        *runtime.invoker.invoked.lock(),
+        [
+            "gateway-actions.schedule-wake",
+            "gateway-actions.list-wakes",
+            "gateway-actions.cancel-wake",
+            "gateway-actions.list-wakes"
+        ]
+    );
+    assert!(runtime.invoker.list().is_empty());
+}
+
+#[test]
+fn a_second_question_cannot_replace_the_first() {
+    use super::ScriptRuntime as _;
+    let runtime = runtime();
+    let help = runtime.run_script("ask --help", None);
+    assert_eq!(help.exit_code, dekopon_process::ExitCode::SUCCESS);
+    let example = help
+        .output
+        .lines()
+        .find_map(|line| line.strip_prefix("Example: "))
+        .unwrap();
+    let result = runtime.run_script(example, None);
+    assert_eq!(result.exit_code, dekopon_process::ExitCode::SUCCESS);
+    let duplicate = runtime.run_script("ask Replace? Yes No", None);
+    assert_eq!(duplicate.exit_code, dekopon_process::ExitCode::SYNTAX);
+    assert!(duplicate.output.contains("a question is already pending"));
+    assert_eq!(
+        runtime.invoker.questions.take().unwrap().choices,
+        ["November", "December so far"]
+    );
+}
+
+#[test]
+fn spending_the_last_call_does_not_turn_a_grant_into_a_denial() {
+    use super::ScriptRuntime as _;
+    for command in ["ask Decide Yes No", "wake list"] {
+        let mut runtime = runtime();
+        runtime.calls = CallBudget::new(1);
+        let result = runtime.run_script(&format!("wake list; {command}"), None);
+        assert_eq!(
+            result.exit_code,
+            dekopon_process::ExitCode::SYNTAX,
+            "{result:?}"
+        );
+        assert!(
+            result
+                .output
+                .contains("capability-call budget of 1 is spent")
+        );
+        assert_eq!(
+            *runtime.invoker.invoked.lock(),
+            ["gateway-actions.list-wakes"]
+        );
+        assert!(runtime.invoker.questions.take().is_none());
+    }
+}

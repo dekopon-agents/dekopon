@@ -8,7 +8,7 @@ use std::{
 };
 
 use dekopon_core::{AgentId, VmSession};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 
 use crate::{
     ModelUsage,
@@ -205,7 +205,7 @@ impl Metering {
         Self {
             budgets: budgets
                 .into_iter()
-                .map(|budget| (budget.agent().clone(), Mutex::new(budget)))
+                .map(|budget| (budget.agent().clone(), Mutex::new("tokens.budgets", budget)))
                 .collect(),
             now,
         }
@@ -267,7 +267,7 @@ impl Metering {
             call,
             estimate,
             reservation,
-            observed: Mutex::new(Observed::default()),
+            observed: Mutex::new("tokens.observed", Observed::default()),
             metering: Arc::clone(self),
             settled: false,
         })
@@ -303,7 +303,7 @@ impl Metering {
                 output_reserve: Tokens(0),
             }),
             reservation,
-            observed: Mutex::new(Observed::default()),
+            observed: Mutex::new("tokens.observed", Observed::default()),
             metering: Arc::clone(self),
             settled: false,
         })

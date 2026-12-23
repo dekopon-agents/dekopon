@@ -35,12 +35,12 @@ async fn missing_replayed_suggestion_receipts_do_not_imply_the_calls_did_not_run
         models.prompt(3),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\nsend two suggestions"
             ),
             ("assistant", "I sent two suggestions."),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\ndid you send them?"
@@ -91,9 +91,9 @@ async fn a_persistent_route_replays_the_previous_exchange_into_the_next_prompt()
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", "[gateway: unmapped participant]\nwhat broke?"),
             ("assistant", "Two things broke."),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\nand the second one?"
@@ -275,7 +275,7 @@ async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_
     );
     let second = models.prompt(1);
     assert_eq!(
-        second[2],
+        second[1],
         (
             "user".to_owned(),
             "[gateway: unmapped participant]\nwhat is this?\n[gateway: attached chat-asset:1 — shot.png]".to_owned()
@@ -283,7 +283,7 @@ async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_
         "the recorded turn keeps the arrival and drops the inventory note"
     );
     assert_eq!(
-        second[3],
+        second[2],
         ("assistant".to_owned(), "A screenshot.".to_owned())
     );
     assert!(second[4].1.starts_with(
@@ -380,8 +380,8 @@ async fn a_failed_session_records_the_question_it_could_not_answer() {
         models.prompt(1),
         transcript(&[
             ("system", &expected_instructions()),
-            ("system", FIDELITY_NOTICE),
             ("user", "[gateway: unmapped participant]\nwhat broke?"),
+            ("system", FIDELITY_NOTICE),
             (
                 "user",
                 "[gateway: unmapped participant]\n[gateway: the previous turn stopped before answering: the model call failed (protocol). Capability calls already made were not undone.]\ntry again"

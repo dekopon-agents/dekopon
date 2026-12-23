@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dekopon_broker_protocol::Streams;
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
@@ -210,10 +210,19 @@ pub(crate) fn admit(descriptor: OwnedFd) -> Result<UnixStream, StdioAdmissionErr
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkClock(Arc<WorkClockInner>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WorkClockInner {
     parked: Mutex<Parked>,
     changed: Notify,
+}
+
+impl Default for WorkClockInner {
+    fn default() -> Self {
+        Self {
+            parked: Mutex::new("work.parked", Parked::default()),
+            changed: Notify::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

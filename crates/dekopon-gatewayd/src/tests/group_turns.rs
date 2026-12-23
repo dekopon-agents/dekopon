@@ -16,6 +16,7 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     };
     let mut job = group_turn("u1", "a");
     job.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
@@ -42,6 +43,7 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
     };
     let mut job = group_turn("u1", "same");
     job.message_id = MessageId::Job {
+        origin: crate::session::JobOrigin::live(&owner, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: owner.agent.clone(),
@@ -73,6 +75,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         };
         let mut job = group_turn("u2", "later");
         job.message_id = MessageId::Job {
+            origin: crate::session::JobOrigin::live(&original, &job),
             receipt: None,
             id: dekopon_process::JobId::new(1),
             agent: original.agent.clone(),
@@ -173,15 +176,23 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
         let expected = group_turn(user, ts);
         assert_eq!(queued.message.subject, expected.subject);
         assert_eq!(queued.message.message_id, expected.message_id);
+        assert_eq!(queued.message.text, expected.text);
+        assert_eq!(queued.message.assets, expected.assets);
         if ts == "3" {
-            assert_eq!(queued.message.text, "3\nlate attachment");
-            assert_eq!(
-                queued.message.assets,
-                [expected.assets[0].clone(), pending("late", "image/png", 16)]
+            let key = (
+                expected.transport.clone(),
+                crate::transport::slack::group_scope(
+                    expected.conversation.container.as_deref().unwrap(),
+                    &expected.conversation.id,
+                ),
             );
-        } else {
-            assert_eq!(queued.message.text, expected.text);
-            assert_eq!(queued.message.assets, expected.assets);
+            let parts = gate.take_steers(&key);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].message().text, "late attachment");
+            assert_eq!(
+                parts[0].message().assets,
+                [pending("late", "image/png", 16)]
+            );
         }
         assert_eq!(queued.message.reply, expected.reply);
         assert_eq!(queued.message.conversation, expected.conversation);
@@ -237,10 +248,8 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         .try_into()
         .unwrap();
     assert_eq!(fired.subject, later.subject);
-    assert_eq!(
-        fired.text,
-        "[follow speaker 1]\nfirst\n\n[follow speaker 2]\nnewest"
-    );
+    assert_eq!(fired.earlier, ["[message from 123456789012345678]\nfirst"]);
+    assert_eq!(fired.text, "newest");
     assert!(pending.offer("key".into(), 0, later.clone(), first));
     for second in [29, 58, 87, 116] {
         assert!(pending.offer(
@@ -259,4 +268,31 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         assert!(pending.offer(index.to_string(), 0, later.clone(), first));
     }
     assert!(!pending.offer("overflow".into(), 0, later, first));
+}
+
+#[test]
+fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_post() {
+    let mut batch = crate::follow::Debounce::default();
+    let now = tokio::time::Instant::now();
+    let texts = [
+        "a".repeat(9000),
+        "b".repeat(9000),
+        "third".into(),
+        "🟣".repeat(5000),
+    ];
+    for text in &texts {
+        assert!(batch.offer("key".into(), 1, message(text), now));
+    }
+    for index in texts.len()..crate::session::MAILBOX_CAPACITY {
+        assert!(batch.offer("key".into(), 1, message(&index.to_string()), now));
+    }
+    assert!(!batch.offer("key".into(), 1, message("overflow"), now));
+    let [fired] = batch.due(now + Duration::from_secs(30)).try_into().unwrap();
+    assert_eq!(fired.text, "99");
+    assert_eq!(fired.earlier.len(), 99);
+    for (line, text) in fired.earlier.iter().zip(&texts[..3]) {
+        assert!(line.ends_with(text));
+    }
+    assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
 }

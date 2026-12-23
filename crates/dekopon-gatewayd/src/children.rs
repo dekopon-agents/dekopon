@@ -21,6 +21,19 @@ use crate::{
     threads::{Owner, Ticket, Work},
 };
 
+pub(crate) const MODEL_NAME_BYTES: usize = 64;
+
+pub(crate) fn named(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    segment.len() <= MODEL_NAME_BYTES
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
 const CUTOFF_MARGIN: Duration = Duration::from_secs(5);
 const ANSWER_LIMIT: usize = 65_536;
 const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
@@ -114,6 +127,24 @@ impl Children {
         }
     }
 
+    pub(crate) fn available<'a>(
+        &self,
+        parent: &'a ParentCall,
+    ) -> impl Iterator<Item = &'a ModelConfig> {
+        parent
+            .origin
+            .routes
+            .models
+            .values()
+            .map(AsRef::as_ref)
+            .filter(|model| {
+                named(model.name())
+                    && self
+                        .metering
+                        .covers(&parent.origin.route.agent, model.name())
+            })
+    }
+
     async fn supervise(
         &self,
         parent: &ParentCall,
@@ -181,9 +212,10 @@ impl Children {
             .map_err(failed)?
             .with_identifiers(parent.origin.identifiers.clone())
             .with_cancel_signal(signal.clone())
-            .with_call_watch(Watch::new(
+            .with_call_watch(Watch::child(
                 Arc::clone(&self.calls),
                 Arc::clone(&parent.origin),
+                Arc::clone(&config),
             ));
         let route = &parent.origin.route;
         let limits = PromptLimits {
@@ -308,7 +340,7 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
+    use dekopon_agent::{CallStart, IdSequence};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
@@ -337,7 +369,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        calls::Origin,
+        calls::TurnCalls,
         routes::{BoundRoute, RoutingTable},
         session::{ModelFactory, SessionCancellation, SessionError, SharedModel},
     };
@@ -415,9 +447,13 @@ pub(crate) mod tests {
                 output_tokens: Some(234),
                 ..ModelUsage::default()
             });
-            let answered = messages
-                .iter()
-                .any(|message| matches!(message, ModelMessage::ToolResults { .. }));
+            let output = messages.iter().find_map(|message| match message {
+                ModelMessage::ToolResults { content, .. } => Some(content),
+                ModelMessage::System { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::Journal { .. } => None,
+            });
             if prompt.contains("[fail]") {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
@@ -426,7 +462,17 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[probe]") && !answered {
+            } else if prompt.contains("[jobs]")
+                && let Some(output) = output
+            {
+                Ok(AssistantTurn::new(Some(output.clone()), Vec::new(), usage))
+            } else if (prompt.contains("[probe]") || prompt.contains("[jobs]")) && output.is_none()
+            {
+                let command = if prompt.contains("[jobs]") {
+                    "echo first & echo second & wait"
+                } else {
+                    "probe"
+                };
                 Ok(AssistantTurn::new(
                     None,
                     vec![ModelToolCall {
@@ -434,7 +480,7 @@ pub(crate) mod tests {
                         kind: "function".to_owned(),
                         function: ModelFunctionCall {
                             name: "bash".to_owned(),
-                            arguments: json!({"command": "probe"}).to_string(),
+                            arguments: json!({"command": command}).to_string(),
                         },
                     }],
                     usage,
@@ -463,7 +509,7 @@ pub(crate) mod tests {
         pub(crate) socket: PathBuf,
         requests: Arc<Mutex<Vec<RequestEnvelope>>>,
         held: Arc<Notify>,
-        closed: Arc<AtomicBool>,
+        pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -601,7 +647,13 @@ pub(crate) mod tests {
         let directory = crate::tests::temporary();
         let mut document = crate::tests::document(directory.path());
         let mut model = document["models"][0].clone();
+        model["name"] = json!("vendor/model");
+        document["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(model.clone());
         model["name"] = json!("second-model");
+        model["description"] = json!("quick lookups");
         document["models"].as_array_mut().unwrap().push(model);
         document["routes"][0]["conversation"]["ids"] = json!(["first"]);
         document["routes"].as_array_mut().unwrap().push(json!({
@@ -698,8 +750,8 @@ pub(crate) mod tests {
         pub(crate) children: Arc<Children>,
         pub(crate) script: Arc<Script>,
         pub(crate) metering: Arc<Metering>,
-        owner: Arc<Owner>,
-        broker: Broker,
+        pub(crate) owner: Arc<Owner>,
+        pub(crate) broker: Broker,
         routes: Arc<RoutingTable>,
         threads: ShellThreads,
         declared: Arc<Mutex<Vec<Attestation>>>,
@@ -787,15 +839,14 @@ pub(crate) mod tests {
         ) -> Parent {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
-            let origin = Arc::new(Origin {
-                identifiers: identifiers.clone(),
-                route: route(&self.routes, claim.agent.as_str()),
-                routes: Arc::clone(&self.routes),
-                progress,
-            });
+            let watch = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes)).bound(
+                &identifiers,
+                &route(&self.routes, claim.agent.as_str()),
+                progress.as_ref(),
+            );
             let declared = Arc::clone(&self.declared);
             let work = WorkSink::new(move |claim, _work| declared.lock().push(claim.clone()));
-            let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
+            let registered = watch.begin(CallStart {
                 invocation: &invocation,
                 tree,
                 claim: Some(claim),
@@ -935,8 +986,8 @@ pub(crate) mod tests {
                         thread: Some(thread.to_owned()),
                     },
                 )
-                // The prompt loop adds its own cache markers to the options it is given.
                 .with_stable_system(1)
+                .with_instruction_prefix(1)
                 .with_stable_prefix(1);
             assert_eq!(
                 seen.iter().filter(|options| **options == expected).count(),
@@ -1099,10 +1150,15 @@ pub(crate) mod tests {
         assert_eq!(jobs.free_permits(), 0);
 
         let answer = fixture
-            .writer(Duration::from_secs(60), task("say hi"))
+            .writer(Duration::from_secs(60), task("[jobs]"))
             .await;
 
-        assert_eq!(answer.unwrap(), "child answer");
+        let output = answer.unwrap();
+        assert!(
+            output.contains("[2]\nfirst\nsecond\n[exit code: 0]"),
+            "{output}"
+        );
+        assert_eq!(output.matches("runs in the foreground").count(), 2);
         drop(job);
     }
 
@@ -1142,10 +1198,13 @@ pub(crate) mod tests {
         let admitted = Arc::new(AtomicUsize::new(0));
         let gate = {
             let admitted = Arc::clone(&admitted);
-            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
-                admitted.fetch_add(1, Ordering::SeqCst);
-                SendDecision::Admit
-            })
+            SendGate::new(
+                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                move || {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                    SendDecision::Admit
+                },
+            )
         };
         let tree = fixture.tree(Duration::from_secs(60));
         let parent = fixture.register(&parent_claim, &tree, Some(&gate));

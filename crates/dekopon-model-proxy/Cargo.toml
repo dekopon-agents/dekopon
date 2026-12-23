@@ -14,6 +14,7 @@ categories = ["web-programming::http-server"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
+dekopon-sync.workspace = true
 axum.workspace = true
 bytes.workspace = true
 dekopon-core = { workspace = true, features = ["tls"] }
@@ -24,7 +25,6 @@ futures-util.workspace = true
 http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-parking_lot.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -36,6 +36,7 @@ tracing.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 arc-swap.workspace = true
 dekopon-telemetry = { workspace = true, features = ["exporter"] }
 dekopon-test-support = { path = "../dekopon-test-support" }

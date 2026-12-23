@@ -1,5 +1,5 @@
 use super::*;
-use dekopon_process::{ExitCode, JobId, JobSummary, JobWait};
+use dekopon_process::{JobId, JobSummary};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 
@@ -106,7 +106,7 @@ fn concurrent_stages_cannot_overrun_the_call_budget() {
     #[derive(Default)]
     struct Probe {
         runs: Arc<Mutex<usize>>,
-        job: Mutex<Option<std::thread::JoinHandle<ExitCode>>>,
+        job: Mutex<Option<std::thread::JoinHandle<SeedOutcome>>>,
         started: std::sync::atomic::AtomicBool,
     }
     impl JobControl for Probe {
@@ -121,7 +121,6 @@ fn concurrent_stages_cannot_overrun_the_call_budget() {
             *self.job.lock() = Some(std::thread::spawn(move || {
                 Interpreter::new(Limits::default(), crate::test_threads())
                     .run_seed(seed, &probe, &tree)
-                    .exit_code
             }));
             Ok(JobId::new(1))
         }
@@ -131,7 +130,14 @@ fn concurrent_stages_cannot_overrun_the_call_budget() {
         fn wait(&self, ids: &[JobId], _: &dyn Fn() -> bool) -> Vec<Result<JobWait, JobRefusal>> {
             assert_eq!(ids, [JobId::new(1)]);
             let job = self.job.lock().take().unwrap();
-            vec![Ok(JobWait::Exited(job.join().unwrap()))]
+            let outcome = job.join().unwrap();
+            vec![Ok(JobWait::Exited(Arc::new(JobResult {
+                outcome: dekopon_process::JobOutcome::Succeeded,
+                exit: outcome.exit_code,
+                output: outcome.output.settle_job(|_| Kept::Nowhere),
+                assets: Vec::new(),
+                asset_errors: Vec::new(),
+            })))]
         }
         fn kill(&self, _: JobId) -> Result<(), JobRefusal> {
             panic!("this script waits for its job")

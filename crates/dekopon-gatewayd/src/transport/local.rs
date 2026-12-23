@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -288,7 +288,7 @@ impl LocalTransport {
                     received_at: tokio::time::Instant::now(),
                     native_group: None,
                     constituents: Vec::new(),
-                    folded: Vec::new(),
+                    earlier: Vec::new(),
                     tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: None,
@@ -360,10 +360,18 @@ impl ChatTransport for LocalTransport {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct LocalDriver {
     connections: Mutex<BTreeMap<u64, LocalWriter>>,
     messages: AtomicU64,
+}
+
+impl Default for LocalDriver {
+    fn default() -> Self {
+        Self {
+            connections: Mutex::new("local.connections", BTreeMap::new()),
+            messages: AtomicU64::default(),
+        }
+    }
 }
 
 struct LocalWriter {

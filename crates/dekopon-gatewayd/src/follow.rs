@@ -6,20 +6,21 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words, companion};
 use dekopon_broker_protocol::{SendDecision, SendGate};
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
-use parking_lot::Mutex;
+use dekopon_sync::{AsyncRwLock, Backpressure, Mutex};
 use sha2::{Digest, Sha256};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 use crate::{
     journal::FollowMarker,
     store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
-    transport::{InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId},
+    transport::{InboundMessage, MessageId},
 };
 
 const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -28,11 +29,24 @@ const QUIET: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
 
+pub(crate) struct Overheard<'a>(pub &'a mut InboundMessage);
+
+impl Arrival for Overheard<'_> {
+    fn lands(&self) -> Lands {
+        Lands::Rides
+    }
+
+    fn words(self) -> Words {
+        Words::Said {
+            by: Speaker::Person(self.0.subject.name().clone()),
+            text: std::mem::take(&mut self.0.text),
+        }
+    }
+}
+
 struct Pending {
     invitation: u64,
     message: InboundMessage,
-    speakers: Vec<dekopon_core::Subject>,
-    text: String,
     first: tokio::time::Instant,
     latest: tokio::time::Instant,
 }
@@ -58,25 +72,15 @@ impl Debounce {
             self.pending.remove(&key);
         }
         if let Some(pending) = self.pending.get_mut(&key) {
-            let speaker = pending
-                .speakers
-                .iter()
-                .position(|subject| subject == message.subject.name());
-            let label = speaker.unwrap_or(pending.speakers.len()) + 1;
-            if pending.text.len() < MAX_INBOUND_TEXT_BYTES {
-                if speaker.is_none() {
-                    pending.speakers.push(message.subject.name().clone());
-                }
-                pending
-                    .text
-                    .push_str(&format!("\n\n[follow speaker {label}]\n{}", message.text));
-                let end = crate::transport::floor_boundary(
-                    &pending.text,
-                    MAX_INBOUND_TEXT_BYTES.min(pending.text.len()),
-                );
-                pending.text.truncate(end);
+            if pending.message.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
+                return false;
             }
-            let previous = std::mem::replace(&mut pending.message, message);
+            let Some(line) = companion(Overheard(&mut pending.message)) else {
+                return false;
+            };
+            let mut previous = std::mem::replace(&mut pending.message, message);
+            pending.message.earlier = std::mem::take(&mut previous.earlier);
+            pending.message.earlier.push(line);
             pending.message.tracking.absorb(previous.tracking);
             pending.latest = now;
             return true;
@@ -88,11 +92,6 @@ impl Debounce {
             key,
             Pending {
                 invitation,
-                speakers: vec![message.subject.name().clone()],
-                text: crate::transport::bound_inbound(&format!(
-                    "[follow speaker 1]\n{}",
-                    message.text
-                )),
                 message,
                 first: now,
                 latest: now,
@@ -132,7 +131,6 @@ impl Debounce {
         keys.into_iter()
             .filter_map(|key| self.pending.remove(&key))
             .map(|mut pending| {
-                pending.message.text = pending.text;
                 if let MessageId::Native(id) = pending.message.message_id {
                     pending.message.message_id = MessageId::Follow(id, pending.invitation);
                 }
@@ -178,7 +176,7 @@ struct Marked {
     marker: FollowMarker,
     seq: MarkerSeq,
     home: FollowHome,
-    writes: Arc<RwLock<()>>,
+    writes: Arc<AsyncRwLock<(), Backpressure>>,
     stopping: Weak<watch::Sender<()>>,
     cancel: CancelHandle,
     signal: CancelSignal,
@@ -193,7 +191,7 @@ pub(crate) struct RunningInvitation {
 }
 
 pub(crate) struct GroupStop {
-    writes: Arc<RwLock<()>>,
+    writes: Arc<AsyncRwLock<(), Backpressure>>,
     pub(crate) invitation: u64,
     _pending: Arc<watch::Sender<()>>,
 }
@@ -207,7 +205,7 @@ impl GroupStop {
         &'a self,
         table: &FollowTable,
         key: &str,
-    ) -> Option<tokio::sync::RwLockWriteGuard<'a, ()>> {
+    ) -> Option<dekopon_sync::AsyncRwLockWriteGuard<'a, ()>> {
         let exclusive = self.writes.write().await;
         table
             .suspend_invitation(key, self.invitation)
@@ -374,7 +372,7 @@ impl FollowTable {
                     marker: row.marker,
                     seq,
                     home,
-                    writes: Arc::default(),
+                    writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
                     stopping: Weak::new(),
                     cancel,
                     signal,
@@ -384,10 +382,10 @@ impl FollowTable {
         }
         Self {
             next_seq: std::sync::atomic::AtomicU64::new(resident.len() as u64),
-            resident: Mutex::new(resident),
-            written: Mutex::new(written),
-            leaving: Mutex::new(HashMap::new()),
-            disk: Mutex::new(()),
+            resident: Mutex::new("follow.resident", resident),
+            written: Mutex::new("follow.written", written),
+            leaving: Mutex::new("follow.leaving", HashMap::new()),
+            disk: Mutex::new("follow.disk", ()),
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
             store,
@@ -433,7 +431,7 @@ impl FollowTable {
             marker: FollowMarker { at_ms, until_ms },
             seq,
             home,
-            writes: Arc::default(),
+            writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
             stopping: Weak::new(),
             cancel,
             signal,
@@ -757,6 +755,8 @@ impl LeaveTarget {
 }
 
 pub(crate) struct FollowInvoker<I> {
+    wakes: Option<crate::wake::SessionWakes>,
+    questions: Option<dekopon_shell::Questions>,
     inner: I,
     ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
     admission: Option<u64>,
@@ -774,10 +774,22 @@ impl<I> FollowInvoker<I> {
             inner,
             ticket,
             admission: None,
-            leave: Arc::default(),
-            pending: PendingFollows::default(),
+            leave: Arc::new(Mutex::new("follow.leave", None)),
+            pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
+            wakes: None,
+            questions: None,
             subscriptions: None,
         }
+    }
+
+    pub(crate) fn with_chat_actions(
+        mut self,
+        wakes: Option<crate::wake::SessionWakes>,
+        questions: Option<dekopon_shell::Questions>,
+    ) -> Self {
+        self.wakes = wakes;
+        self.questions = questions;
+        self
     }
 
     pub(crate) fn with_subscriptions(
@@ -925,6 +937,24 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn script_finished(&self) {
         self.inner.script_finished();
     }
+    fn spool_output(
+        &self,
+        whole: &dekopon_shell::WholeOutput,
+        name: String,
+    ) -> dekopon_shell::Kept {
+        self.inner.spool_output(whole, name)
+    }
+
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.questions.as_ref()
+    }
+
+    fn wakes(&self) -> Option<&dyn dekopon_shell::wake::WakeRegistrar> {
+        self.wakes
+            .as_ref()
+            .map(|wakes| wakes as &dyn dekopon_shell::wake::WakeRegistrar)
+    }
+
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.inner.job_control()
     }
@@ -1298,10 +1328,10 @@ mod tests {
         assert_unresolved_follow_refusal(
             dekopon_broker_protocol::RunOutcome::Rendered {
                 stdout: String::new(),
-                stderr: "dekopon-shell: follow: not granted in this conversation\n".to_owned(),
+                stderr: "dekopon-shell: follow: nothing in follow is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                 status: 127,
             },
-            "dekopon-shell: follow: not granted in this conversation",
+            "dekopon-shell: follow: nothing in follow is granted in this chat. `cap --list` shows what is.",
         )
         .await;
     }
@@ -1390,7 +1420,7 @@ mod tests {
                 invitation: seq,
                 seq,
                 home: home(),
-                writes: Arc::default(),
+                writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
                 stopping: Weak::new(),
                 cancel,
                 signal,

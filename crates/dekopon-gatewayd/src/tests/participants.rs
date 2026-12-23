@@ -84,36 +84,36 @@ async fn slack_previews_follow_intervening_people_and_identify_their_posts() {
         .into_iter()
         .filter_map(|(role, text)| (role == "user").then_some(text))
         .collect::<Vec<_>>();
-    let [opening, link, question, first_preview, second_preview] = users.as_slice() else {
+    let [
+        first_join,
+        opening,
+        second_join,
+        link,
+        second_preview,
+        question,
+        first_preview,
+    ] = users.as_slice()
+    else {
         panic!("unexpected contributions {users:?}");
     };
+    for fact in [first_join, second_join] {
+        assert!(fact.starts_with("[gateway: participant joined"));
+    }
     assert!(opening.contains("first link"));
     assert!(link.contains("bob, handle p2") && link.contains("second link"));
     assert!(link.contains("Slack post 1700000000.000002"));
     assert!(
         question.contains("one more question") && question.contains("sent while you were working")
     );
-    for (preview, target, title) in [
-        (
-            first_preview,
-            "the opening post (1700000000.000001)",
-            "first title",
-        ),
-        (
-            second_preview,
-            "Slack post 1700000000.000002",
-            "second title",
-        ),
-    ] {
-        assert!(
-            preview.starts_with(&format!(
-                "[gateway: Slack added a link preview to {target},"
-            )),
-            "{preview}"
-        );
-        assert!(preview.contains(title));
-        assert!(!preview.contains("sent while you were working"));
-    }
+    assert!(!link.contains("second title"));
+    assert!(second_preview.contains("[preview of a message from u2xyz]\n[quoted Slack forward]"));
+    assert!(second_preview.contains("second title"));
+    assert!(second_preview.contains("Slack post 1700000000.000002"));
+    assert!(first_preview.starts_with(
+        "[gateway: Slack added a link preview to the opening post (1700000000.000001),"
+    ));
+    assert!(first_preview.contains("first title"));
+    assert!(!first_preview.contains("sent while you were working"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -193,13 +193,18 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         .map(|(_, text)| text)
         .collect::<Vec<_>>();
     assert_eq!(ana.len(), 2);
-    assert_eq!(
-        ana.iter()
-            .filter(|text| text.contains("participant joined"))
-            .count(),
-        1
-    );
-    assert!(ana[0].contains("channel-downscoped capabilities: cli-probe: read"));
+    let users = prompt
+        .iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>();
+    assert_eq!(users.len(), 5);
+    assert!(users[0].starts_with("[gateway: participant joined"));
+    assert!(users[1].contains("asker request"));
+    assert!(users[2].starts_with("[gateway: participant joined"));
+    assert!(users[2].contains("channel-downscoped capabilities: cli-probe: read"));
+    assert_eq!(&users[3..], ana.as_slice());
+    assert!(ana.iter().all(|text| !text.contains("participant joined")));
     assert!(ana[0].contains("Ana's request"));
     assert!(ana[1].contains("Ana's followup"));
     assert!(prompt.iter().any(|(role, text)| role == "user"
@@ -265,7 +270,14 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
         let directory = temporary();
         let (broker, mut observed) = stub_broker(
             directory.path(),
-            vec![listing("asker", true), refused, listing("asker", true)],
+            vec![
+                listing("asker", true),
+                refused,
+                ResponseEnvelope::session_refused(&SessionRefusal::AgentDenied {
+                    principal: "ana".parse().unwrap(),
+                }),
+                listing("asker", true),
+            ],
         )
         .await;
         let models = InterruptibleModel::new([answer("final"), answer("next")]);
@@ -298,7 +310,10 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
         models.release();
         finish(task).await;
         assert_eq!(models.requests(), 1);
-        assert_eq!(driver.replies(), ["final"]);
+        assert_eq!(
+            driver.replies(),
+            ["final", crate::session::UNAUTHORIZED_REPLY]
+        );
         run_session(
             Arc::clone(&runner),
             route,
@@ -306,7 +321,7 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
-        assert_eq!(capability_listings(&mut observed), 3);
+        assert_eq!(capability_listings(&mut observed), 4);
         let admissions = capture.events_where(
             "dekopon_gatewayd::audit",
             &[
@@ -331,15 +346,14 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn overflow_participants_are_authorized_and_refused_before_text_is_injected() {
+async fn the_ninth_participant_gets_an_independent_turn_and_handle() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let responses = (1..=9)
         .map(|index| listing(&format!("person{index}"), true))
-        .chain([ResponseEnvelope::session_refused(&SessionRefusal::Other)])
         .collect();
     let (broker, mut observed) = stub_broker(directory.path(), responses).await;
-    let models = InterruptibleModel::new([answer("draft"), answer("final")]);
+    let models = InterruptibleModel::new([answer("draft"), answer("final"), answer("ninth")]);
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
     let driver = Arc::new(RecordingDriver::default());
     let route = shared_route();
@@ -353,7 +367,7 @@ async fn overflow_participants_are_authorized_and_refused_before_text_is_injecte
         .with_current_subscriber(),
     );
     models.wait_until_entered().await;
-    for index in 2..=10 {
+    for index in 2..=9 {
         run_session(
             Arc::clone(&runner),
             route.clone(),
@@ -365,40 +379,32 @@ async fn overflow_participants_are_authorized_and_refused_before_text_is_injecte
     models.release();
     finish(task).await;
     let prompt = models.prompt(1);
-    assert!(prompt.iter().any(|(_, text)| {
-        text.starts_with("[gateway: authenticated participant: person9]\n")
-            && text.contains("text from 9")
-    }));
-    assert!(!prompt.iter().any(|(_, text)| text.contains("text from 10")));
-    assert_eq!(capability_listings(&mut observed), 10);
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd::audit",
-                &[
-                    ("audit.event", "gateway.admission"),
-                    ("busy.cause", "participant-limit")
-                ]
-            )
-            .len(),
-        1
+    assert!(
+        prompt
+            .iter()
+            .any(|(_, text)| text.contains("person8, handle p8") && text.contains("text from 8"))
     );
-    assert_eq!(
-        capture
+    assert!(!prompt.iter().any(|(_, text)| text.contains("text from 9")));
+    assert!(
+        models
+            .prompt(2)
+            .iter()
+            .any(|(_, text)| text.contains("person9, handle p1") && text.contains("text from 9"))
+    );
+    assert_eq!(driver.replies(), ["final", "ninth"]);
+    assert_eq!(capability_listings(&mut observed), 9);
+    assert!(
+        !capture
             .events_where(
                 "dekopon_gatewayd::audit",
-                &[
-                    ("audit.event", "gateway.admission"),
-                    ("outcome", "unauthorized")
-                ]
+                &[("busy.cause", "participant-limit")]
             )
-            .len(),
-        1
+            .is_empty()
     );
 }
 
 #[test]
-fn mapping_resolution_promotes_pending_messages_and_keeps_unmapped_routes_queued() {
+fn mapping_resolution_alone_never_authorizes_a_waiting_speaker() {
     for mapped in [true, false] {
         let (capture, _guard) = capture_spans();
         let asker_receipt = tracing::info_span!(parent: None, "gateway.asker.receipt");
@@ -425,12 +431,10 @@ fn mapping_resolution_promotes_pending_messages_and_keeps_unmapped_routes_queued
             "dekopon_gatewayd::audit",
             &[("audit.event", "gateway.admission"), ("outcome", "queued")],
         );
-        assert_eq!(admissions.len(), usize::from(!mapped));
-        if !mapped {
-            assert_eq!(admissions[0].parent(), Some("gateway.queued.receipt"));
-        }
-        assert_eq!(gate.take_steers(&key).len(), usize::from(mapped));
-        assert_eq!(admission.next_or_release().is_some(), !mapped);
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0].parent(), Some("gateway.queued.receipt"));
+        assert!(gate.take_steers(&key).is_empty());
+        assert!(admission.next_or_release().is_some());
     }
 }
 
@@ -456,7 +460,7 @@ fn github_transport_never_steers_even_with_a_native_message_id_on_a_mapped_route
 }
 
 #[test]
-fn direct_messages_keep_other_senders_as_followups_and_threads_take_their_steers() {
+fn other_senders_wait_in_direct_messages_and_mapped_threads_until_authorized() {
     for direct in [true, false] {
         let gate = SessionGate::new(1);
         let route = shared_route();
@@ -474,18 +478,14 @@ fn direct_messages_keep_other_senders_as_followups_and_threads_take_their_steers
         };
         gate.resolve_mapping(&key, &admission.cancellation(), true);
         let admitted = gate.admit(&route, second, Dispositions::new(Vec::new()));
-        if direct {
-            assert!(matches!(admitted, Admit::Queued));
-            assert!(gate.take_steers(&key).is_empty());
-            assert!(admission.next_or_release().is_some());
-        } else {
-            assert!(matches!(admitted, Admit::Steered(_)));
-        }
+        assert!(matches!(admitted, Admit::Queued));
+        assert!(gate.take_steers(&key).is_empty());
+        assert!(admission.next_or_release().is_some());
     }
 }
 
 #[test]
-fn only_the_askers_native_chat_steer_interrupts_a_mapped_turn() {
+fn an_asker_never_interrupts_past_a_waiting_participant() {
     let gate = SessionGate::new(1);
     let route = shared_route();
     let first = speaker(9, "first");
@@ -503,7 +503,7 @@ fn only_the_askers_native_chat_steer_interrupts_a_mapped_turn() {
             speaker(8, "other participant"),
             Dispositions::new(Vec::new())
         ),
-        Admit::Steered(_)
+        Admit::Queued
     ));
     assert!(!*model.borrow());
     let mut github = speaker(9, "same subject Github");
@@ -519,9 +519,9 @@ fn only_the_askers_native_chat_steer_interrupts_a_mapped_turn() {
             speaker(9, "asker steer"),
             Dispositions::new(Vec::new())
         ),
-        Admit::Steered(_)
+        Admit::Queued
     ));
-    assert!(*model.borrow());
+    assert!(!*model.borrow());
     assert!(!cancellation.is_cancelled());
 }
 
@@ -1006,7 +1006,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
         fixture.directory.path(),
         vec![
             listing("alice", true),
-            proposal(),
+            refused_command("dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax.\n"),
             ResponseEnvelope::chat_capabilities(
                 vec![
                     capability("cli-probe.upper"),
@@ -1076,7 +1076,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
     let requests = std::iter::from_fn(|| observed.try_recv().ok()).collect::<Vec<_>>();
     assert!(models.prompt(2).iter().any(|(role, text)| role == "tool"
         && text.contains("cli-probe.reverse")
-        && text.contains("not granted")));
+        && text.contains("isn't granted in this chat")));
     assert_eq!(requests.len(), 3);
     assert!(
         matches!(&requests[0].request,BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == first.subject)
@@ -1091,13 +1091,11 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_forward_reaches_a_mapped_thread_turn_through_the_participant_drain() {
-    for (flavor, turns) in [
-        (crate::config::Steering::Abort, vec![answer("seen")]),
-        (
-            crate::config::Steering::Boundary,
-            vec![answer("draft"), answer("seen")],
-        ),
+    for flavor in [
+        crate::config::Steering::Abort,
+        crate::config::Steering::Boundary,
     ] {
+        let turns = [script_call("printf ready"), answer("seen")];
         let (capture, _guard) = capture_spans();
         let directory = temporary();
         let (broker, _observed) = stub_broker(
@@ -1132,9 +1130,7 @@ async fn a_late_forward_reaches_a_mapped_thread_turn_through_the_participant_dra
             .gate
             .enrich(Box::new(late))
             .expect("the mapped turn holds the message");
-        if flavor == crate::config::Steering::Boundary {
-            models.release();
-        }
+        models.release();
         finish(task).await;
 
         assert_eq!(driver.replies(), ["seen"], "{flavor:?}");
@@ -1208,4 +1204,114 @@ async fn a_stopped_participants_late_forward_never_enters_another_senders_turn()
             .flat_map(|index| models.prompt(index))
             .all(|(_, text)| !text.contains("[quoted Slack forward"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_withdrawn_during_broker_lookup_never_enters_the_step() {
+    let directory = temporary();
+    let (broker, reached, release) = parked_broker(
+        directory.path(),
+        vec![listing("alice", true)],
+        listing("bob", true),
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("finished")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let route = shared_route();
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let task = tokio::spawn(run(speaker(1, "first")));
+    models.wait_until_entered().await;
+    let second = speaker(2, "withdrawn");
+    run(second.clone()).await;
+    models.release();
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    let stop = runner.gate.cancel(&CancelRequest {
+        transport: second.transport,
+        place: crate::transport::StopPlace::Conversation(second.conversation),
+        subject: second.subject.name().canonical(),
+        via: CancelVia::StopReply,
+    });
+    release.notify_one();
+    finish(task).await;
+    assert!(stop.dropped);
+    assert_eq!(stop.running, CancelOutcome::OtherSubject);
+    assert_eq!(models.requests(), 1);
+    assert_eq!(driver.replies(), ["finished"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_speaker_gets_ordinary_admission_including_a_silent_stranger_policy() {
+    for (response, requests) in [
+        (listing("bob", true), 3),
+        (
+            ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject),
+            2,
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, mut observed) = stub_broker(
+            directory.path(),
+            vec![
+                listing("alice", true),
+                ResponseEnvelope::session_refused(&SessionRefusal::Other),
+                response,
+            ],
+        )
+        .await;
+        let models = InterruptibleModel::new([
+            script_call("printf ready"),
+            answer("Done."),
+            answer("Separate."),
+        ]);
+        let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+        let driver = Arc::new(RecordingDriver::default());
+        let mut route = shared_route();
+        let first = speaker(1, "first request");
+        route.indicators.insert(
+            first.conversation.kind,
+            Arc::new(ResolvedLiveness {
+                strangers: crate::config::StrangerReply::Silent,
+                ..ResolvedLiveness::default()
+            }),
+        );
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        let task = tokio::spawn(run(first));
+        models.wait_until_entered().await;
+        run(speaker(2, "second request")).await;
+        models.release();
+        finish(task).await;
+        assert_eq!(capability_listings(&mut observed), 3);
+        assert!(
+            !models
+                .prompt(1)
+                .iter()
+                .any(|(_, text)| text.contains("second request"))
+        );
+        assert_eq!(models.requests(), requests);
+        if requests == 3 {
+            assert!(models.prompt(2).iter().any(
+                |(_, text)| text.contains("second request") && text.contains("bob, handle p1")
+            ));
+            assert_eq!(driver.replies(), ["Done.", "Separate."]);
+        } else {
+            assert_eq!(driver.replies(), ["Done."]);
+        }
+    }
 }

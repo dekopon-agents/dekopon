@@ -26,7 +26,6 @@ use crate::{
 };
 
 pub(crate) const KEY: &[u8] = include_bytes!("../../tests/fixture/github-app-test-only.pem");
-const HELPER_BYTES: &[u8] = b"login helper fixture";
 const RUNNER: &str = "runner.example.test";
 const ISSUER: &str = "https://issuer.example.test";
 const SECOND_ISSUER: &str = "https://issuer.example.test/alternate";
@@ -38,17 +37,6 @@ const SESSION: &str = "fixture-session";
 const UNREACHABLE_JWKS: &str = "http://127.0.0.1:1/jwks";
 const OK: &str =
     r#"{"outcome":"executed","stdout":"ok","stderr":"","exitCode":0,"truncated":false}"#;
-
-fn helper_path(directory: &Path) -> String {
-    directory.join("login-fixture").display().to_string()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
 
 pub(crate) fn published() -> (String, Value) {
     let key = GithubAppKey::from_pem(KEY).expect("fixture key");
@@ -80,8 +68,6 @@ async fn secret_map_with(
     mode: u32,
     jwks_uri: &str,
 ) -> std::path::PathBuf {
-    let helper = directory.join("login-fixture");
-    write(&helper, HELPER_BYTES).await;
     let key = directory.join("signing.pem");
     write(&key, KEY).await;
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -95,23 +81,19 @@ async fn secret_map_with(
       kind: signedJwt
       privateKey: {key}
       jwksUri: "{jwks_uri}"
-      helper: {{ path: {helper}, sha256: {helper_sha} }}
       iss: "{iss}"
       aud: "{aud}"
       ttl: {ttl}
-      runnerSecret: {RUNNER_DRN}
       claims: {{ sub: user-fixture, org: org-fixture, role: reviewer-fixture, email: email-fixture@example.test }}
     bindings:
       - id: {id}
         capabilities: [vm.exec]
-        sink: vmExecStdin
+        sink: vmPrecondition
         allowedHosts: [{RUNNER}]
         allowedMethods: [POST]
         allowedPaths: [{{ match: exact, path: /prefix/v1/sessions/{SESSION}/exec }}]
 "#,
             key = key.display(),
-            helper = helper.display(),
-            helper_sha = sha256_hex(HELPER_BYTES),
         )
     };
     let document = format!(
@@ -217,11 +199,7 @@ async fn duplicate_personas_report_every_signed_jwt_conflict() {
     let directory = tempfile::tempdir().unwrap();
     let path = secret_map(directory.path(), 301, "", 0o600).await;
     let document = tokio::fs::read_to_string(&path).await.unwrap();
-    let document = document.replace(SECOND_PERSONA, PERSONA).replacen(
-        &format!("runnerSecret: {RUNNER_DRN}"),
-        "runnerSecret: drn:secret:login/missing",
-        1,
-    );
+    let document = document.replace(SECOND_PERSONA, PERSONA);
     write(&path, document.as_bytes()).await;
 
     let error = load(&path, rustix::process::geteuid().as_raw())
@@ -245,10 +223,6 @@ async fn duplicate_personas_report_every_signed_jwt_conflict() {
     assert!(jwt_problems.iter().any(|problem| {
         problem.secret.as_str() == PERSONA
             && matches!(problem.source, SignedJwtConfigError::Audience)
-    }));
-    assert!(jwt_problems.iter().any(|problem| {
-        problem.secret.as_str() == PERSONA
-            && matches!(problem.source, SignedJwtConfigError::RunnerBinding)
     }));
 }
 
@@ -284,44 +258,49 @@ async fn signed_jwt_boot_requires_an_absolute_https_issuer() {
 }
 
 #[tokio::test]
-async fn signed_jwt_requires_runner_coverage_for_each_configured_capability() {
+async fn obsolete_login_settings_are_all_named_on_load_and_check() {
     let directory = tempfile::tempdir().unwrap();
     let path = secret_map(directory.path(), 300, "https://alpha.example.test", 0o600).await;
-    let document = tokio::fs::read_to_string(&path).await.unwrap();
+    let text = tokio::fs::read_to_string(&path).await.unwrap();
     let uid = rustix::process::geteuid().as_raw();
-    let covered = document.replace("[vm.exec]", "[vm.exec, vm.login]");
-    write(&path, covered.as_bytes()).await;
-    load(&path, uid).await.unwrap();
-
-    let uncovered = covered.replacen("[vm.exec, vm.login]", "[vm.exec]", 1);
-    write(&path, uncovered.as_bytes()).await;
-    let error = load(&path, uid).await.unwrap_err();
-    let SecretMapError::SignedJwtValidation { jwt_problems, .. } = error else {
-        panic!("expected a typed runner binding error: {error}");
-    };
-    assert_eq!(
-        jwt_problems
-            .iter()
-            .map(|problem| problem.secret.as_str())
-            .collect::<Vec<_>>(),
-        [PERSONA, SECOND_PERSONA],
-    );
-    assert!(
-        jwt_problems
-            .iter()
-            .all(|problem| matches!(problem.source, SignedJwtConfigError::RunnerBinding))
-    );
+    for key in ["runnerSecret", "helper", "vmExecStdin"] {
+        let invalid = if key == "vmExecStdin" {
+            text.replace("vmPrecondition", key)
+        } else {
+            text.replace(
+                "kind: signedJwt",
+                &format!("kind: signedJwt\n      {key}: null"),
+            )
+        };
+        write(&path, invalid.as_bytes()).await;
+        for error in [
+            load(&path, uid).await.unwrap_err(),
+            super::load_shapes(&path, uid, None, &mut Vec::new())
+                .await
+                .unwrap_err(),
+        ] {
+            let SecretMapError::SignedJwtValidation { jwt_problems, .. } = error else {
+                panic!("expected login diagnostics")
+            };
+            assert_eq!(jwt_problems.len(), 2);
+            for problem in jwt_problems {
+                assert!(matches!(
+                    (key, problem.source),
+                    ("runnerSecret", SignedJwtConfigError::RunnerRemoved)
+                        | ("helper", SignedJwtConfigError::HelperRemoved)
+                        | ("vmExecStdin", SignedJwtConfigError::StdinRemoved)
+                ));
+            }
+        }
+    }
 }
 
 async fn issuer(directory: &Path, jwks_uri: &str) -> SelfSignedIssuer {
     let key = directory.join("signing.pem");
     write(&key, KEY).await;
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let helper = directory.join("login-fixture");
-    write(&helper, HELPER_BYTES).await;
     let config: SignedJwtConfig = serde_json::from_value(json!({
-        "privateKey": key, "runnerSecret": RUNNER_DRN, "jwksUri": jwks_uri,
-        "helper": {"path": helper, "sha256": sha256_hex(HELPER_BYTES)},
+        "privateKey": key, "jwksUri": jwks_uri,
         "iss": ISSUER, "aud": "https://alpha.example.test", "ttl": 300,
         "claims": {"sub": "user-fixture", "org": "org-fixture", "role": "reviewer-fixture", "email": "email-fixture@example.test"},
     }))
@@ -383,7 +362,7 @@ async fn removed_signed_jwt_fields_are_refused_before_new_required_fields() {
         serde_yaml::Value::from("receipt-key"),
         serde_yaml::Value::Null,
     ] {
-        for missing in [&[][..], &["jwksUri"], &["helper"], &["jwksUri", "helper"]] {
+        for missing in [&[][..], &["jwksUri"]] {
             let mut candidate = document.clone();
             for persona in &mut candidate["secrets"].as_sequence_mut().unwrap()[1..] {
                 let source = persona["source"].as_mapping_mut().unwrap();
@@ -411,50 +390,44 @@ async fn removed_signed_jwt_fields_are_refused_before_new_required_fields() {
 }
 
 #[tokio::test]
-async fn a_signer_without_jwks_uri_or_helper_pin_is_refused() {
+async fn a_signer_without_jwks_uri_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let path = secret_map(directory.path(), 300, "https://alpha.example.test", 0o600).await;
     let document = tokio::fs::read_to_string(&path).await.unwrap();
     let uid = rustix::process::geteuid().as_raw();
-    for (prefix, field) in [("      jwksUri:", "jwksUri"), ("      helper:", "helper")] {
-        let line = document
-            .lines()
-            .find(|line| line.starts_with(prefix))
-            .unwrap();
-        let missing = document.replacen(&format!("{line}\n"), "", 2);
-        write(&path, missing.as_bytes()).await;
-        let error = load(&path, uid).await.unwrap_err();
-        assert!(matches!(
-            error,
-            SecretMapError::Decode { diagnostic }
-                if diagnostic.starts_with("missing field") && diagnostic.ends_with(&format!("({field})"))
-        ));
-    }
+    let prefix = "      jwksUri:";
+    let line = document
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap();
+    let missing = document.replacen(&format!("{line}\n"), "", 2);
+    write(&path, missing.as_bytes()).await;
+    let error = load(&path, uid).await.unwrap_err();
+    assert!(matches!(
+        error,
+        SecretMapError::Decode { diagnostic }
+            if diagnostic.starts_with("missing field") && diagnostic.ends_with("(jwksUri)")
+    ));
 }
 
 #[tokio::test]
-async fn an_unusable_jwks_uri_or_helper_pin_is_a_typed_config_error() {
+async fn an_unusable_jwks_uri_is_a_typed_config_error() {
     let directory = tempfile::tempdir().unwrap();
     let path = secret_map(directory.path(), 300, "https://alpha.example.test", 0o600).await;
     let document = tokio::fs::read_to_string(&path).await.unwrap();
     let uid = rustix::process::geteuid().as_raw();
-    let helper_sha = sha256_hex(HELPER_BYTES);
-    for (from, to, expected) in [
-        (UNREACHABLE_JWKS, "http://jwks.example.test/jwks", 0),
-        (UNREACHABLE_JWKS, "/jwks", 0),
-        (helper_sha.as_str(), "not-a-digest", 1),
-        (&helper_path(directory.path()), "login-fixture", 1),
-    ] {
-        let invalid = document.replace(from, to);
+    for to in ["http://jwks.example.test/jwks", "/jwks"] {
+        let invalid = document.replace(UNREACHABLE_JWKS, to);
         write(&path, invalid.as_bytes()).await;
         let error = load(&path, uid).await.unwrap_err();
         let SecretMapError::SignedJwtValidation { jwt_problems, .. } = error else {
             panic!("expected a typed config error: {error}");
         };
-        assert!(jwt_problems.iter().any(|problem| match expected {
-            0 => matches!(problem.source, SignedJwtConfigError::JwksUri),
-            _ => matches!(problem.source, SignedJwtConfigError::Helper),
-        }));
+        assert!(
+            jwt_problems
+                .iter()
+                .any(|problem| matches!(problem.source, SignedJwtConfigError::VmJwksUri))
+        );
     }
 }
 
@@ -464,7 +437,7 @@ async fn signing_is_refused_while_the_jwks_is_unreachable() {
     let capture = CaptureLayer::new();
     let unreachable = issuer(directory.path(), UNREACHABLE_JWKS).await;
     let error = unreachable
-        .issue_with_verified_helper_for_test()
+        .issue()
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
         .await;
     assert!(matches!(error, Err(IssueError::JwksUnreachable)));
@@ -486,7 +459,7 @@ async fn signing_is_refused_while_the_jwks_is_unreachable() {
     );
     let not_found = issuer(directory.path(), &format!("{}/jwks", missing.url())).await;
     let error = not_found
-        .issue_with_verified_helper_for_test()
+        .issue()
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
         .await;
     assert!(matches!(error, Err(IssueError::JwksUnreachable)));
@@ -513,7 +486,7 @@ async fn signing_is_refused_while_the_jwks_serves_another_kid() {
     let stale = LoopbackServer::once(&http_json(&jwks));
     let issuer_stale = issuer(directory.path(), &format!("{}/jwks", stale.url())).await;
     assert!(matches!(
-        issuer_stale.issue_with_verified_helper_for_test().await,
+        issuer_stale.issue().await,
         Err(IssueError::JwksKidNotServed)
     ));
 
@@ -522,14 +495,14 @@ async fn signing_is_refused_while_the_jwks_serves_another_kid() {
     let forged = LoopbackServer::once(&http_json(&forged));
     let issuer_forged = issuer(directory.path(), &format!("{}/jwks", forged.url())).await;
     assert!(matches!(
-        issuer_forged.issue_with_verified_helper_for_test().await,
+        issuer_forged.issue().await,
         Err(IssueError::JwksKidNotServed)
     ));
 
     let empty = LoopbackServer::once(&http_json(&json!({"keys": []})));
     let issuer_empty = issuer(directory.path(), &format!("{}/jwks", empty.url())).await;
     assert!(matches!(
-        issuer_empty.issue_with_verified_helper_for_test().await,
+        issuer_empty.issue().await,
         Err(IssueError::JwksKidNotServed)
     ));
 }
@@ -541,7 +514,7 @@ async fn signing_is_refused_on_a_malformed_jwks() {
     let issuer = issuer(directory.path(), &format!("{}/jwks", server.url())).await;
     let capture = CaptureLayer::new();
     let error = issuer
-        .issue_with_verified_helper_for_test()
+        .issue()
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
         .await;
     assert!(matches!(error, Err(IssueError::JwksMalformed)));
@@ -565,14 +538,10 @@ async fn a_rotation_signs_only_after_the_new_kid_is_published() {
     let server = LoopbackServer::sequence([http_json(&previous), http_json(&jwks)]);
     let issuer = issuer(directory.path(), &format!("{}/jwks", server.url())).await;
     assert!(matches!(
-        issuer.issue_with_verified_helper_for_test().await,
+        issuer.issue().await,
         Err(IssueError::JwksKidNotServed)
     ));
-    let issued = issuer
-        .issue_with_verified_helper_for_test()
-        .await
-        .ok()
-        .unwrap();
+    let issued = issuer.issue().await.ok().unwrap();
     assert_jwt(
         std::str::from_utf8(issued.token.expose()).unwrap(),
         "https://alpha.example.test",
@@ -581,7 +550,7 @@ async fn a_rotation_signs_only_after_the_new_kid_is_published() {
     );
 }
 
-fn assert_jwt(token: &str, aud: &str, iss: &str, kid: &str) {
+fn assert_jwt(token: &str, aud: &str, iss: &str, kid: &str) -> Value {
     let (input, signature) = token.rsplit_once('.').expect("JWT signature");
     let key = GithubAppKey::from_pem(KEY).expect("fixture key");
     UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key.public_key())
@@ -608,84 +577,99 @@ fn assert_jwt(token: &str, aud: &str, iss: &str, kid: &str) {
             "sub": "user-fixture", "org": "org-fixture", "role": "reviewer-fixture", "email": "email-fixture@example.test"
         })
     );
+    claims
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one family test follows the real broker and HTTP host to the runner transport"
-)]
-async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
-    let captured = CaptureLayer::workspace();
-    let subscriber = tracing_subscriber::registry().with(captured.clone());
-    async {
-        let directory = tempfile::tempdir().unwrap();
-        let (_, jwks) = published();
-        let server = LoopbackServer::pooled(&http_json(&jwks), 2);
-        let jwks_uri = format!("{}/jwks", server.url());
-        let issuer = issuer(directory.path(), &jwks_uri).await;
-        let issuance = issuer.issue().await;
-        let helper = helper_path(directory.path());
-        let map = secret_map_with(
-            directory.path(),
-            300,
-            "https://alpha.example.test",
-            0o600,
-            &jwks_uri,
-        )
-        .await;
-        let catalog = load(&map, rustix::process::geteuid().as_raw())
-            .await
-            .unwrap();
-        let replies = [
-            Response {
-                status: 201,
-                headers: Vec::new(),
-                body: json!({"sessionId": SESSION}).to_string().into_bytes(),
-            },
-            Response {
-                status: 200,
-                headers: Vec::new(),
-                body: OK.as_bytes().to_vec(),
-            },
-        ];
-        let transport = Transport::new(
-            (RUNNER.to_owned(), replies.to_vec()),
-            ("unused.example.test".to_owned(), replies[0].clone()),
-            2,
-        );
-        let component = directory.path().join("vm.wasm");
-        std::fs::write(&component, vm_component(&helper)).unwrap();
-        let registry = BrokerProviderRegistry::load([component], BrokerHostLimits::default())
-            .await
-            .unwrap()
-            .with_test_http_transport(transport.clone());
-        let capability = "vm.exec".parse().unwrap();
-        let provider = "vm".parse().unwrap();
-        let caller: dekopon_core::PrincipalId = "caller".parse().unwrap();
-        let subject: dekopon_core::Subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
-        let world = PolicyWorld::new([caller.clone()], [(capability, provider)])
-            .unwrap()
-            .with_secrets(catalog.drns().cloned());
-        let policy = PolicyEngine::new(
-            r#"
+const SECOND_RUNNER: &str = "drn:secret:login/other-runner";
+const SECOND_BEARER: &str = "other-fixture-bearer";
+
+async fn vm_broker(directory: &Path, jwks_uri: &str, policy_suffix: &str) -> (Broker, Transport) {
+    vm_broker_with(directory, jwks_uri, policy_suffix, |_| {}).await
+}
+
+async fn vm_broker_with(
+    directory: &Path,
+    jwks_uri: &str,
+    policy_suffix: &str,
+    configure: impl FnOnce(&mut Value),
+) -> (Broker, Transport) {
+    let map = secret_map_with(
+        directory,
+        300,
+        "https://alpha.example.test",
+        0o600,
+        jwks_uri,
+    )
+    .await;
+    let other = directory.join("other-runner");
+    write(&other, SECOND_BEARER.as_bytes()).await;
+    let mut document: Value =
+        serde_yaml::from_slice(&tokio::fs::read(&map).await.unwrap()).unwrap();
+    configure(&mut document["secrets"]);
+    let mut binding = document["secrets"][0].clone();
+    binding["drn"] = json!(SECOND_RUNNER);
+    binding["source"]["path"] = json!(other);
+    binding["bindings"][0]["id"] = json!("other-runner");
+    document["secrets"].as_array_mut().unwrap().push(binding);
+    write(&map, &serde_json::to_vec(&document).unwrap()).await;
+    let catalog = load(&map, rustix::process::geteuid().as_raw())
+        .await
+        .unwrap();
+    let replies = [
+        Response {
+            status: 201,
+            headers: Vec::new(),
+            body: json!({"sessionId": SESSION}).to_string().into_bytes(),
+        },
+        Response {
+            status: 200,
+            headers: Vec::new(),
+            body: OK.as_bytes().to_vec(),
+        },
+    ];
+    let transport = Transport::api_only(
+        (
+            RUNNER.to_owned(),
+            replies.iter().cycle().take(4).cloned().collect(),
+        ),
+        4,
+    );
+    let component = directory.join("vm.wasm");
+    std::fs::write(&component, vm_component()).unwrap();
+    let registry = BrokerProviderRegistry::load([component], BrokerHostLimits::default())
+        .await
+        .unwrap()
+        .with_test_http_transport(transport.clone());
+    let capability = "vm.exec".parse().unwrap();
+    let provider = "vm".parse().unwrap();
+    let caller: dekopon_core::PrincipalId = "caller".parse().unwrap();
+    let other: dekopon_core::PrincipalId = "other".parse().unwrap();
+    let world = PolicyWorld::new([caller.clone(), other.clone()], [(capability, provider)])
+        .unwrap()
+        .with_secrets(catalog.drns().cloned());
+    let policy = PolicyEngine::new(
+            &format!(r#"
             @id("allow-agent")
-            permit(principal == Dekopon::Principal::"caller",
-                   action == Dekopon::Action::"agent.prompt",
+            permit(principal, action == Dekopon::Action::"agent.prompt",
                    resource == Dekopon::Agent::"agent");
             @id("allow-exec")
-            permit(principal == Dekopon::Principal::"caller",
-                   action == Dekopon::Action::"vm.exec",
+            permit(principal, action == Dekopon::Action::"vm.exec",
                    resource == Dekopon::Provider::"vm");
-            @id("allow-secret")
-            permit(principal == Dekopon::Principal::"caller",
-                   action == Dekopon::Action::"secret.use", resource)
-            when { context.sink == "vmExecStdin" || context.sink == "httpBearer" };
-        "#,
+            @id("allow-login")
+            permit(principal, action == Dekopon::Action::"secret.use", resource)
+            when {{ context.sink == "vmPrecondition" }};
+            @id("caller-runner")
+            permit(principal == Dekopon::Principal::"caller", action == Dekopon::Action::"secret.use",
+                   resource == Dekopon::Secret::"{RUNNER_DRN}");
+            @id("other-runner")
+            permit(principal == Dekopon::Principal::"other", action == Dekopon::Action::"secret.use",
+                   resource == Dekopon::Secret::"{SECOND_RUNNER}");
+            {policy_suffix}
+        "#),
             &world,
         )
         .unwrap();
-        let constraints = ConstraintCatalog::new([(
+    let constraints = ConstraintCatalog::new([(
             "vm.exec".parse().unwrap(),
             ConstraintSet {
                 egress_profile: None,
@@ -695,7 +679,7 @@ async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
                 risk: RiskLevel::High,
                 constraints: ExecutionConstraints {
                     http: Some(HttpConstraints {
-                        allowed_hosts: vec![RUNNER.to_owned()],
+                        allowed_hosts: vec![RUNNER.to_owned(), "other.example.test".into()],
                         allowed_methods: vec!["POST".to_owned()],
                         max_requests: 2,
                         max_request_bytes: 64 * 1024,
@@ -711,118 +695,120 @@ async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
         )])
         .unwrap()
         .with_agent_credentials(
-            serde_json::from_value(json!({"agent": {"vm": {"pick": [PERSONA, SECOND_PERSONA]}}}))
+            serde_json::from_value(json!({"agent": {"vm": {"pick": [PERSONA, SECOND_PERSONA, RUNNER_DRN, SECOND_RUNNER]}}}))
                 .unwrap(),
         );
-        let broker = Broker::new(
-            registry,
-            "broker-test".parse().unwrap(),
-            policy,
-            constraints,
-            IdentityDirectory::new([(subject.clone(), caller)]).unwrap(),
-            BrokerLimits::default(),
-        )
-        .unwrap();
-        let actor = AuthenticatedContext::new(
-            "gateway".parse().unwrap(),
-            Actor::Service {
-                principal: "gateway".parse().unwrap(),
-            },
-        )
-        .unwrap();
-        let attestor = AttestorGrant { namespaces: None };
-        let attestation = Attestation::for_subject(
-            AttestedSubject::one(subject).unwrap(),
-            "agent".parse().unwrap(),
-        );
-        let broker = broker.with_secret_catalog(catalog).unwrap();
-        let CommandRunOutcome::Proposed {
-            capability,
-            input,
-            secret_use: Some(secret_use),
-        } = broker
-            .run_command(
-                &actor,
-                Some(&attestor),
-                Some(&attestation),
-                "ssh",
-                &[helper],
-                false,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected the vm proposal")
-        };
-        let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        let invocation = "unattested-helper"
-            .parse::<dekopon_core::InvocationId>()
-            .unwrap();
-        let claim = attestation.bound_to(invocation.clone());
-        let request = InvocationRequest {
-            id: invocation,
-            capability,
-            trace_parent: "00-0000000000000000000000000000f1c7-00000000000000f1-00"
-                .parse()
-                .unwrap(),
-            input,
-            secret_use: Some(secret_use),
-        };
-        let outcome = broker
-            .invoke(
-                &actor,
-                Some(&attestor),
-                Some(&claim),
-                request,
-                AssetInputs {
-                    streams: Some(Streams {
-                        stdin: None,
-                        stdout: host.into(),
-                    }),
-                    ..AssetInputs::default()
-                },
-            )
-            .await
-            .unwrap();
-        let mut stdout = Vec::new();
-        reader.read_to_end(&mut stdout).unwrap();
-
-        assert_eq!(
-            (
-                issuance.err().map(|cause| cause.category()),
-                outcome.result.outcome,
-                outcome.result.error.as_deref(),
-                server.recorded().len(),
-                transport.requests().len(),
-                stdout.len(),
-            ),
-            (
-                Some("runner-helper-unattested"),
-                InvocationOutcome::Failed,
-                Some("secret-resolution"),
-                0,
-                0,
-                0,
-            )
-        );
-        assert_eq!(
-            captured
-                .events_where(
-                    "dekopon_broker",
-                    &[
-                        ("event", "broker_secret_resolution_failed"),
-                        ("error.type", "runner-helper-unattested"),
-                    ],
-                )
-                .len(),
-            1
-        );
-    }
-    .with_subscriber(subscriber)
-    .await;
+    let broker = Broker::new(
+        registry,
+        "broker-test".parse().unwrap(),
+        policy,
+        constraints,
+        IdentityDirectory::new([(subject("u123"), caller), (subject("u456"), other)]).unwrap(),
+        BrokerLimits::default(),
+    )
+    .unwrap();
+    (broker.with_secret_catalog(catalog).unwrap(), transport)
 }
 
-fn vm_component(helper: &str) -> Vec<u8> {
+fn subject(user: &str) -> dekopon_core::Subject {
+    format!("drn:slack:user:t0123abc:{user}").parse().unwrap()
+}
+
+async fn boot(
+    broker: &Broker,
+    user: &str,
+    runner: &str,
+    change: impl FnOnce(&mut Vec<dekopon_core::VmPrecondition>),
+) -> (dekopon_capability::InvocationResult, Vec<u8>) {
+    let actor = AuthenticatedContext::new(
+        "gateway".parse().unwrap(),
+        Actor::Service {
+            principal: "gateway".parse().unwrap(),
+        },
+    )
+    .unwrap();
+    let attestor = AttestorGrant { namespaces: None };
+    let attestation = Attestation::for_subject(
+        AttestedSubject::one(subject(user)).unwrap(),
+        "agent".parse().unwrap(),
+    );
+    let CommandRunOutcome::Proposed {
+        capability,
+        input,
+        secret_use: Some(mut secret_use),
+    } = broker
+        .run_command(
+            &actor,
+            Some(&attestor),
+            Some(&attestation),
+            "ssh",
+            &["true".into()],
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected the vm proposal")
+    };
+    let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let dekopon_core::SecretUseProposal::VmPreconditions {
+        secret,
+        preconditions,
+    } = &mut secret_use
+    else {
+        panic!("expected VM preconditions")
+    };
+    assert_eq!(secret.as_str(), RUNNER_DRN);
+    *secret = runner.parse().unwrap();
+    change(preconditions);
+    let invocation = format!("vm-boot-{user}")
+        .parse::<dekopon_core::InvocationId>()
+        .unwrap();
+    let claim = attestation.bound_to(invocation.clone());
+    let request = InvocationRequest {
+        id: invocation,
+        capability,
+        trace_parent: "00-0000000000000000000000000000f1c7-00000000000000f1-00"
+            .parse()
+            .unwrap(),
+        input,
+        secret_use: Some(secret_use),
+    };
+    let outcome = broker
+        .invoke(
+            &actor,
+            Some(&attestor),
+            Some(&claim),
+            request,
+            AssetInputs {
+                streams: Some(Streams {
+                    stdin: None,
+                    stdout: host.into(),
+                }),
+                ..AssetInputs::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut stdout = Vec::new();
+    reader.read_to_end(&mut stdout).unwrap();
+
+    (outcome.result, stdout)
+}
+
+#[test]
+fn vm_proposals_accept_only_login_references_and_reject_the_removed_sink() {
+    for proposal in [
+        json!({"kind":"vmExecStdin","secret":PERSONA}),
+        json!({"kind":"vmPreconditions","secret":RUNNER_DRN,"preconditions":[
+            {"name":"site","secret":PERSONA,"value":"inline"}
+        ]}),
+    ] {
+        assert!(serde_json::from_value::<dekopon_core::SecretUseProposal>(proposal).is_err());
+    }
+}
+
+fn vm_component() -> Vec<u8> {
     let manifest = json!({
         "apiVersion": "dekopon.dev/provider/v1alpha1", "id": "vm",
         "description": "VM exec fixture", "commandWords": ["ssh"],
@@ -833,14 +819,16 @@ fn vm_component(helper: &str) -> Vec<u8> {
     }).to_string();
     let proposal = json!({
         "outcome": "proposed", "capability": "vm.exec",
-        "input": {"profile":"fixture","name":"default","argv":[helper],"deadlineMs":25000},
-        "secretUse": {"kind":"vmExecStdin","secret": PERSONA}
+        "input": {"profile":"fixture","name":"default","argv":["true"],"deadlineMs":25000},
+        "secretUse": {"kind":"vmPreconditions","secret": RUNNER_DRN, "preconditions":[
+            {"name":"site","secret":PERSONA}, {"name":"admin","secret":SECOND_PERSONA}
+        ]}
     })
     .to_string();
     let create_uri = format!("https://{RUNNER}/prefix/v1/sessions");
     let exec_uri = format!("{create_uri}/{SESSION}/exec");
     let create = r#"{"profile":"fixture","name":"default"}"#;
-    let exec = json!({"argv":[helper],"deadlineMs":25000}).to_string();
+    let exec = json!({"argv":["true"],"deadlineMs":25000}).to_string();
     let hex = |bytes: &[u8]| {
         bytes
             .iter()
@@ -932,4 +920,365 @@ fn vm_component(helper: &str) -> Vec<u8> {
         create_uri_len = create_uri.len(), exec_uri_len = exec_uri.len(),
         create_len = create.len(), exec_len = exec.len(),
     )).unwrap()
+}
+
+#[tokio::test]
+async fn two_callers_boot_with_their_own_bearers_and_the_same_two_logins() {
+    let (kid, jwks) = published();
+    let server = LoopbackServer::sequence(vec![http_json(&jwks); 4]);
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) =
+        vm_broker(directory.path(), &format!("{}/jwks", server.url()), "").await;
+    let mut receipts = std::collections::BTreeSet::new();
+    for (index, (user, runner, bearer)) in [
+        ("u123", RUNNER_DRN, RUNNER_BEARER),
+        ("u456", SECOND_RUNNER, SECOND_BEARER),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let captured = CaptureLayer::workspace();
+        let (result, stdout) = boot(&broker, user, runner, |_| {})
+            .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
+            .await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        assert_eq!(stdout, OK.as_bytes());
+        let requests = transport.requests();
+        assert_eq!(requests.len(), (index + 1) * 2);
+        let [create, exec] = &requests[index * 2..] else {
+            panic!("expected a reservation and an exec")
+        };
+        assert_eq!(
+            create.sent.uri,
+            format!("https://{RUNNER}/prefix/v1/sessions")
+        );
+        assert_eq!(
+            exec.sent.uri,
+            format!("https://{RUNNER}/prefix/v1/sessions/{SESSION}/exec")
+        );
+        let header = "x-dekopon-vm-precondition";
+        for request in [create, exec] {
+            assert_eq!(request.sent.method, "POST");
+            assert_eq!(request.sent.body, request.guest.body);
+            assert!(
+                request
+                    .guest
+                    .headers
+                    .iter()
+                    .all(|h| h.name != "authorization" && h.name != header)
+            );
+            let mut auth = request
+                .sent
+                .headers
+                .iter()
+                .filter(|h| h.name == "authorization");
+            assert!(
+                auth.next()
+                    .is_some_and(|h| h.value == format!("Bearer {bearer}").as_bytes())
+            );
+            assert!(auth.next().is_none());
+        }
+        assert!(create.sent.headers.iter().all(|h| h.name != header));
+        let mut values = exec.sent.headers.iter().filter(|h| h.name == header);
+        let encoded = std::str::from_utf8(&values.next().unwrap().value).unwrap();
+        assert!(values.next().is_none());
+        assert!(encoded.len() <= 16_384);
+        let decoded = URL_SAFE_NO_PAD
+            .decode(encoded.strip_prefix("v1.").unwrap())
+            .unwrap();
+        let entries: Vec<Value> = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(entries.len(), 2);
+        let seen = format!(
+            "{}{result:?}{}{:?}{:?}",
+            captured.text(),
+            String::from_utf8(stdout).unwrap(),
+            create.guest,
+            exec.guest
+        );
+        assert!(!seen.contains(encoded) && !seen.contains(bearer));
+        for (entry, (name, aud, iss, drn)) in entries.iter().zip([
+            ("site", "https://alpha.example.test", ISSUER, PERSONA),
+            (
+                "admin",
+                "https://beta.example.test",
+                SECOND_ISSUER,
+                SECOND_PERSONA,
+            ),
+        ]) {
+            assert!(captured.records().iter().any(|record| {
+                record.field("slot") == Some(name) && record.field("secret") == Some(drn)
+            }));
+            assert_eq!(entry.as_object().unwrap().len(), 5);
+            assert_eq!(entry["name"], name);
+            assert_eq!(entry["kind"], "jwt");
+            let token = entry["value"].as_str().unwrap();
+            let claims = assert_jwt(token, aud, iss, &kid);
+            assert_eq!(entry["id"], claims["jti"]);
+            assert_eq!(entry["expiresAt"], claims["exp"]);
+            let id = entry["id"].as_str().unwrap();
+            assert!(receipts.insert(id.to_owned()));
+            assert!(captured.text().contains(id));
+            assert!(!seen.contains(token));
+        }
+    }
+    assert_eq!(server.recorded().len(), 4);
+    server.join();
+}
+
+#[tokio::test]
+async fn disjoint_login_scopes_stop_before_reserving_a_session() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::once(&http_json(&jwks));
+    for (field, scope, names) in [
+        ("allowedHosts", json!(["other.example.test"]), "admin"),
+        (
+            "allowedPaths",
+            json!([{"match":"segmentPrefix","path":"/prefix/v1/sessions-other"}]),
+            "admin",
+        ),
+        (
+            "allowedPaths",
+            json!([{"match":"exact","path":"/prefix/v1/sessions"}]),
+            "admin",
+        ),
+        (
+            "allowedPaths",
+            json!([{"match":"exact","path":"/prefix/v1/sessions/another/exec"}]),
+            "site, admin",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (broker, transport) = vm_broker_with(
+            directory.path(),
+            &format!("{}/jwks", server.url()),
+            "",
+            |secrets| {
+                let admin = &mut secrets[2];
+                if field == "allowedHosts" {
+                    admin["destinations"] = scope.clone();
+                }
+                admin["bindings"][0][field] = scope;
+            },
+        )
+        .await;
+        let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+        assert!(transport.requests().is_empty(), "{field}");
+        assert!(server.recorded().is_empty());
+        assert!(stdout.is_empty());
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(
+            result.detail.unwrap().message,
+            format!("{names}: no shared exec scope with runner bearer (retryable=false)")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_slow_second_key_lookup_names_only_the_expired_login() {
+    let (_, jwks) = published();
+    for (second_keys, expected) in [
+        (
+            jwks.clone(),
+            "site: login expired before exec (retryable=true)",
+        ),
+        (
+            json!({"keys":[]}),
+            "admin: jwks-kid-not-served (retryable=false); site: login expired before exec (retryable=true)",
+        ),
+    ] {
+        let mut first = Some(http_json(&jwks));
+        let server = LoopbackServer::answering(2, move |_| {
+            first.take().unwrap_or_else(|| {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                http_json(&second_keys)
+            })
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let (broker, transport) = vm_broker_with(
+            directory.path(),
+            &format!("{}/jwks", server.url()),
+            "",
+            |secrets| {
+                secrets[1]["source"]["ttl"] = json!(1);
+            },
+        )
+        .await;
+        let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+        assert!(transport.requests().is_empty());
+        assert!(stdout.is_empty());
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.detail.unwrap().message, expected);
+        server.join();
+    }
+}
+
+#[tokio::test]
+async fn exec_names_only_the_login_outside_the_actual_session() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::serving(&http_json(&jwks), 2);
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker_with(
+        directory.path(),
+        &format!("{}/jwks", server.url()),
+        "",
+        |secrets| {
+            secrets[1]["bindings"][0]["allowedPaths"] =
+                json!([{"match":"segmentPrefix","path":"/prefix/v1/sessions"}]);
+            secrets[2]["bindings"][0]["allowedPaths"][0]["path"] =
+                json!("/prefix/v1/sessions/another/exec");
+        },
+    )
+    .await;
+    let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+    assert_eq!(transport.requests().len(), 1);
+    assert!(stdout.is_empty());
+    assert_eq!(result.outcome, InvocationOutcome::Denied);
+    assert_eq!(
+        result.detail.unwrap().message,
+        format!(
+            "POST /prefix/v1/sessions/{SESSION}/exec: admin: exec outside login binding (retryable=false)"
+        )
+    );
+    server.join();
+}
+
+#[tokio::test]
+async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::once(&http_json(&jwks));
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker(directory.path(), &format!("{}/jwks", server.url()), r#"
+        @id("deny-admin")
+        forbid(principal, action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:login/beta");"#).await;
+    let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+    assert_eq!(result.outcome, InvocationOutcome::Denied);
+    assert_eq!(
+        result.detail.unwrap().message,
+        "admin: secret-denied (retryable=false)"
+    );
+    assert!(stdout.is_empty());
+    let (result, _) = boot(&broker, "u123", SECOND_RUNNER, |slots| {
+        slots[1].name = "site".into()
+    })
+    .await;
+    assert_eq!(result.outcome, InvocationOutcome::Denied);
+    assert_eq!(
+        result.detail.unwrap().message,
+        "runner bearer: secret-denied (retryable=false); site: duplicate slot (retryable=false); site: secret-denied (retryable=false)"
+    );
+    let (long, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
+        slots.clear();
+        for index in 1..=200 {
+            slots.push(dekopon_core::VmPrecondition {
+                name: format!("admin-{index}"),
+                secret: SECOND_PERSONA.parse().unwrap(),
+            });
+        }
+    })
+    .await;
+    assert_eq!(
+        long.detail.unwrap().message,
+        "secret-denied (retryable=false): #1-#200"
+    );
+    assert!(transport.requests().is_empty());
+    assert!(server.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn an_unpublished_key_stops_the_whole_boot_and_names_every_failed_login() {
+    let (_, jwks) = published();
+    let missing = http_json(&json!({"keys":[]}));
+    let server = LoopbackServer::sequence([
+        http_json(&jwks),
+        missing.clone(),
+        missing,
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) =
+        vm_broker(directory.path(), &format!("{}/jwks", server.url()), "").await;
+    for expected in [
+        "admin: jwks-kid-not-served (retryable=false)",
+        "site: jwks-kid-not-served (retryable=false); admin: jwks-unreachable (retryable=true)",
+    ] {
+        let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.detail.unwrap().message, expected);
+        assert!(stdout.is_empty());
+        assert!(transport.requests().is_empty());
+    }
+    server.join();
+}
+
+#[tokio::test]
+async fn invalid_or_duplicate_slots_and_a_foreign_bearer_each_block_an_otherwise_allowed_boot() {
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker(directory.path(), UNREACHABLE_JWKS, "").await;
+    let (foreign, _) = boot(&broker, "u123", SECOND_RUNNER, |_| {}).await;
+    assert_eq!(foreign.outcome, InvocationOutcome::Denied);
+    assert_eq!(
+        foreign.detail.unwrap().message,
+        "runner bearer: secret-denied (retryable=false)"
+    );
+    for (name, reason) in [
+        ("site", "site: duplicate slot (retryable=false)"),
+        (
+            "bad slot",
+            "#2: use 1-255 ASCII letters, digits, - or _ (retryable=false)",
+        ),
+    ] {
+        let (result, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
+            slots[1].name = name.into()
+        })
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Denied);
+        assert_eq!(result.detail.unwrap().message, reason);
+    }
+    let (empty, _) = boot(&broker, "u123", RUNNER_DRN, Vec::clear).await;
+    assert_eq!(empty.outcome, InvocationOutcome::Denied);
+    assert_eq!(
+        empty.detail.unwrap().message,
+        "specify at least one VM login (retryable=false)"
+    );
+    assert!(transport.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_login_set_never_reaches_the_runner() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, jwks) = published();
+    let server = LoopbackServer::pooled(&http_json(&jwks), 24);
+    let (broker, transport) =
+        vm_broker(directory.path(), &format!("{}/jwks", server.url()), "").await;
+    let (result, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
+        for index in 2..24 {
+            slots.push(dekopon_core::VmPrecondition {
+                name: format!("test-{index}"),
+                secret: PERSONA.parse().unwrap(),
+            });
+        }
+    })
+    .await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert_eq!(
+        result.detail.unwrap().message,
+        "reduce VM logins to fit the 16384-byte header (retryable=false)"
+    );
+    assert!(transport.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_unusable_bearer_and_failed_logins_reach_the_caller_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker(directory.path(), UNREACHABLE_JWKS, "").await;
+    write(&directory.path().join("runner"), b"short").await;
+    let (result, output) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert_eq!(
+        result.detail.unwrap().message,
+        "runner bearer: bound credential is invalid: token secret is shorter than the 16-byte minimum (retryable=false); site, admin: jwks-unreachable (retryable=true)"
+    );
+    assert!(output.is_empty());
+    assert!(transport.requests().is_empty());
 }

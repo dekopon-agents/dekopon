@@ -6,6 +6,7 @@ too-many-arguments-threshold = 6
 # Tracing span guards are RAII handles on a thread-local stack. Holding one across `.await`
 # reparents every span opened by whatever task the executor resumes on that thread.
 await-holding-invalid-types = [
+    { path = "dekopon_sync::BlockingGuard", reason = "release blocking Mutex and RwLock guards before awaiting", allow-invalid = true },
     { path = "dekopon_sync::KeyedLockGuard", reason = "release blocking keyed locks before awaiting", allow-invalid = true },
     { path = "tracing::span::Entered", reason = "guard across .await corrupts trace parenting; use span.in_scope(..) or .instrument(span)" },
     { path = "tracing::span::EnteredSpan", reason = "use tracing::Instrument instead of entering a span across .await" },
@@ -49,9 +50,13 @@ disallowed-macros = [
 ]
 
 disallowed-types = [
-    { path = "std::sync::Mutex", reason = "parking_lot is the workspace mutex: no poisoning (owner, 2026-09-30)" },
-    { path = "std::sync::RwLock", reason = "parking_lot is the workspace mutex: no poisoning (owner, 2026-09-30)" },
-    { path = "std::sync::Condvar", reason = "parking_lot is the workspace mutex: no poisoning (owner, 2026-09-30)" },
+    { path = "parking_lot::Mutex", reason = "use the named dekopon_sync lock", allow-invalid = true },
+    { path = "parking_lot::RwLock", reason = "use the named dekopon_sync lock", allow-invalid = true },
+    { path = "tokio::sync::Mutex", reason = "use the named dekopon_sync lock", allow-invalid = true },
+    { path = "tokio::sync::RwLock", reason = "use the named dekopon_sync lock", allow-invalid = true },
+    { path = "std::sync::Mutex", reason = "use dekopon_sync::Mutex for bookkeeping" },
+    { path = "std::sync::RwLock", reason = "use dekopon_sync::Mutex for bookkeeping" },
+    { path = "std::sync::Condvar", reason = "use dekopon_sync::Mutex for bookkeeping" },
     { path = "parking_lot::Condvar", reason = "a condvar wait has no deadline owner; prefer a bounded channel, watch or oneshot", allow-invalid = true },
     { path = "reqwest::blocking::Client", reason = "the blocking client runs its own runtime thread; name its owner and bound", allow-invalid = true },
 

@@ -101,3 +101,40 @@ impl ModelCall {
         }
     }
 }
+
+pub(crate) async fn assert_turn_instructions(
+    encode: impl AsyncFnOnce(crate::inference::GenerateRequest<'_>) -> Vec<crate::body::Chunk>,
+) {
+    use crate::{
+        inference::GenerateRequest,
+        model::{CompletionOptions, ModelMessage},
+    };
+    use serde_json::Value;
+    let messages = [
+        ModelMessage::system("fixed"),
+        ModelMessage::system("first notice"),
+        ModelMessage::user("history"),
+        ModelMessage::system("next notice"),
+        ModelMessage::user("question"),
+    ];
+    let request = GenerateRequest {
+        messages: &messages,
+        tools: &[],
+        options: &CompletionOptions::default()
+            .with_instruction_prefix(1)
+            .with_stable_prefix(3),
+    };
+    let chunks = encode(request).await;
+    let body: Value =
+        serde_json::from_slice(&crate::body::collect(&chunks).await.unwrap()).unwrap();
+    assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    assert_eq!(body["system"][0]["text"], "fixed");
+    assert_eq!(body["messages"][0]["role"], "user");
+    let content = &body["messages"][0]["content"];
+    for (index, expected) in ["first notice", "history", "next notice", "question"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(content[index]["text"], *expected);
+    }
+}

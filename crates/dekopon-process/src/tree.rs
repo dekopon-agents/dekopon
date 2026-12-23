@@ -53,6 +53,29 @@ impl CallBudget {
 }
 
 #[derive(Clone, Debug)]
+pub struct JobAssets(Arc<dekopon_sync::Mutex<Vec<u64>>>);
+
+impl Default for JobAssets {
+    fn default() -> Self {
+        Self(Arc::new(dekopon_sync::Mutex::new("job.assets", Vec::new())))
+    }
+}
+
+impl JobAssets {
+    pub fn record(&self, id: u64) {
+        self.0.lock().push(id);
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.0.lock().retain(|number| *number != id);
+    }
+
+    pub fn take(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct TreeContext {
     cancel: Vec<CancelSignal>,
     cancel_deadline: Option<Arc<Pin<Box<Sleep>>>>,
@@ -63,6 +86,7 @@ pub struct TreeContext {
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
+    pub job_assets: Option<JobAssets>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
 }
 
@@ -118,8 +142,20 @@ impl TreeContext {
             limits,
             threads,
             usage: UsageMeter::default(),
+            job_assets: None,
             tool_output: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(deadline) = Instant::now().checked_add(timeout)
+            && deadline < self.deadline
+        {
+            self.deadline = deadline;
+            self.limits.timeout = timeout;
+        }
+        self
     }
 
     pub fn with_usage(mut self, usage: UsageMeter) -> Self {
@@ -214,6 +250,13 @@ impl TreeContext {
         self.retained.load(Ordering::Relaxed)
     }
 
+    pub fn check_active(&self) -> Result<(), LimitExceeded> {
+        if self.is_cancelled() {
+            return Err(LimitExceeded::Cancelled);
+        }
+        self.check_deadline()
+    }
+
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
         if Instant::now() >= self.deadline || self.script_timer_elapsed() {
             Err(LimitExceeded::Deadline {
@@ -237,14 +280,14 @@ impl TreeContext {
 
     #[must_use]
     pub fn remaining(&self) -> Duration {
-        self.cancel_deadline.as_ref().map_or_else(
-            || self.deadline.saturating_duration_since(Instant::now()),
-            |timer| {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        self.cancel_deadline.as_ref().map_or(remaining, |timer| {
+            remaining.min(
                 timer
                     .deadline()
-                    .saturating_duration_since(tokio::time::Instant::now())
-            },
-        )
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            )
+        })
     }
 
     #[must_use]

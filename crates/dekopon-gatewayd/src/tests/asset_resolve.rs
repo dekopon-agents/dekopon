@@ -3,6 +3,7 @@ use crate::transport::TransportError;
 use dekopon_agent::attachment::GeneratedAssetStore;
 use dekopon_core::TaskOutcome;
 use futures_util::future::BoxFuture;
+use parking_lot::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 struct Gate {

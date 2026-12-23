@@ -698,6 +698,11 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
     assert!(vendor.requests.lock().is_empty());
+    document["models"][0]["description"] = json!("quick lookups");
+    write_config(root.path(), &document);
+    let report = probed(&path, &scope, &vendor).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(vendor.requests.lock().is_empty());
     document["routes"][0]["model"] = json!("second");
     write_config(root.path(), &document);
     let report = probed(&path, &scope, &vendor).await;

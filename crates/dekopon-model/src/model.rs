@@ -717,6 +717,7 @@ pub struct CompletionOptions {
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
+    instruction_prefix: Option<usize>,
     pub(crate) session: Option<CompletionSession>,
 }
 
@@ -782,6 +783,16 @@ impl CompletionOptions {
     #[must_use]
     pub const fn stable_system(&self) -> Option<usize> {
         self.stable_system
+    }
+
+    #[must_use]
+    pub const fn with_instruction_prefix(mut self, messages: usize) -> Self {
+        self.instruction_prefix = Some(messages);
+        self
+    }
+
+    pub(crate) fn instruction_prefix(&self) -> usize {
+        self.instruction_prefix.unwrap_or(usize::MAX)
     }
 }
 

@@ -102,6 +102,9 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
         }
         for edit in 0..3 {
             assert!(
+                tool_message(&models, edit * 4 + 2).contains(&format!("chat-asset:{}", edit + 2))
+            );
+            assert!(
                 models
                     .prompt(edit * 4)
                     .iter()

@@ -145,6 +145,96 @@ fn models(url: &str) -> Arc<dyn ModelFactory> {
     )))
 }
 
+struct MixedModels {
+    primary: crate::tests::task_time::WireModels,
+    fallback: Arc<dyn ModelFactory>,
+}
+
+impl ModelFactory for MixedModels {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        if model.vendor_model() == MODEL {
+            self.fallback.build_bound(model, runtime, cancel)
+        } else {
+            self.primary.build_bound(model, runtime, cancel)
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sticky_openrouter_retry_replays_thinking_after_an_anthropic_attempt() {
+    let directory = temporary();
+    let journal = temporary();
+    let first = LoopbackServer::sequence([crate::tests::failover::response(402, json!({}))]);
+    let primary = dekopon_model::anthropic::AnthropicClient::new(
+        "primary",
+        "primary",
+        "synthetic-key".into(),
+        Duration::from_secs(5),
+        &[],
+    )
+    .unwrap()
+    .with_loopback_endpoint(&first.url())
+    .unwrap();
+    let vendor = Arc::new(Mutex::new(Vendor::default()));
+    let server = Arc::clone(&vendor);
+    let url = serve_http(move |_, _, body| {
+        server
+            .lock()
+            .reply(Case::Pause, serde_json::from_str(body).unwrap())
+    });
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(
+        broker,
+        Arc::new(MixedModels {
+            primary: crate::tests::task_time::WireModels(Arc::new(
+                dekopon_model::inference::ModelClient::Anthropic(primary),
+            )),
+            fallback: models(&url),
+        }),
+        journal.path(),
+    );
+    let mut route = journal_route();
+    let mut fallback = model_config();
+    if let ModelConfig::OpenaiCompatible { name, model, .. } = &mut fallback {
+        *name = "fallback".into();
+        *model = MODEL.into();
+    }
+    route.failover = Some(Arc::new(crate::session::Failover::new(
+        vec![Arc::clone(&route.model), Arc::new(fallback)],
+        Some(crate::config::FailoverSticky::Conversation),
+        1,
+    )));
+    let driver = Arc::new(RecordingDriver::default());
+    for turn in 0..2 {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            question(Case::Pause, turn),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = first.recorded();
+    first.join();
+    assert_eq!(requests.len(), 1);
+    let request = std::str::from_utf8(&requests[0]).unwrap();
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["messages"][0]["role"], "user");
+    let note = &body["messages"][0]["content"][0]["text"];
+    assert!(note.as_str().unwrap().starts_with("[gateway: memory]"));
+    assert_eq!(driver.replies(), ["done", "done"]);
+    let vendor = vendor.lock();
+    assert!(vendor.rejected.is_empty());
+    assert_eq!(vendor.sent, [vec![], vec![0], vec![0, 1], vec![0, 1, 2]]);
+    assert_eq!(vendor.blocks[0].messages[1]["role"], "system");
+    assert_eq!(&vendor.blocks[0].messages[1]["content"], note);
+}
+
 fn previous_format(directory: &Path) {
     let stem =
         private_conversation_key("dev", &message("").conversation.key(), SUBJECT).journal_stem();
@@ -217,7 +307,7 @@ fn question(case: Case, turn: usize) -> InboundMessage {
         inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
         if case == Case::ChannelFile {
             inbound.conversation.kind = ConversationKind::Channel;
-            if turn == 2 {
+            if turn == 0 {
                 inbound.assets = vec![pending("shot.png", "image/png", 10)];
             }
         }
@@ -345,13 +435,16 @@ async fn drive(case: Case) -> Vec<Vec<usize>> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn temporary_notes_keep_only_blocks_with_unchanged_prefixes() {
-    let paused = drive(Case::Pause).await;
-    assert_eq!(paused[6], [0, 1, 2, 3]);
-    assert_eq!(paused[8], [0, 1, 2, 3, 6, 7]);
-    let files = drive(Case::ChannelFile).await;
-    assert_eq!(files[6], [0, 1, 2, 3]);
-    assert_eq!(files[8], [0, 1, 2, 3]);
+async fn a_pause_and_channel_file_preserve_every_thinking_block_through_the_next_tool_step() {
+    for case in [Case::Pause, Case::ChannelFile] {
+        for (index, blocks) in drive(case).await.into_iter().enumerate() {
+            assert_eq!(
+                blocks,
+                (0..index).collect::<Vec<_>>(),
+                "{case:?} step {index}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![cfg(unix)]
 
 use std::sync::Arc;

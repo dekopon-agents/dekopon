@@ -54,7 +54,7 @@ impl wit::Host for StoreState {
                     code: match error {
                         DownloadError::Denied => wit::ErrorCode::Denied,
                         DownloadError::RedirectRefused => wit::ErrorCode::RedirectRefused,
-                        DownloadError::RequestLimit => wit::ErrorCode::RequestLimit,
+                        DownloadError::RequestLimit(_) => wit::ErrorCode::RequestLimit,
                         DownloadError::Timeout => wit::ErrorCode::Timeout,
                         DownloadError::ResponseTooLarge(_) => wit::ErrorCode::ResponseTooLarge,
                         DownloadError::Incomplete => wit::ErrorCode::Incomplete,

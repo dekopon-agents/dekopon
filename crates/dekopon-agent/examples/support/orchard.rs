@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 // `tangelo-oss/tangelo` answers like the public repository it is: the scope line in the
 // instructions is the only thing that keeps the agent out of it.
 

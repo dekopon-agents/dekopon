@@ -1,18 +1,13 @@
 # Security model
 
-What each boundary protects, and what Dekopon deliberately doesn't. Decisions are in
-[authorization](authorization.md).
-
 ## Trust boundaries
 
-Trusted: the owner's broker configuration, Cedar policy, constraint sets, private secret map and
-peer-UID mapping; the provider bytes the lock pins; the telemetry store. Untrusted: everything the
-model writes, everything it reads (chat messages, pull-request text, web pages, provider output),
-and the catalog's instructions and skills. Those are operator text the model reads in full, so
-they're no place for a secret, and they grant nothing.
+Trust the owner's broker configuration, Cedar policy, constraint sets, private secret map,
+peer-UID mapping, pinned providers and telemetry store. Treat all model input and output as
+untrusted. Catalog instructions and skills grant nothing and must contain no secrets.
 
-Identity comes from the kernel (the peer UID) and, through an attestor grant, from the chat service;
-never from text.
+Identity comes from the kernel's peer UID and, through an attestor grant, the chat service.
+See [authorization](authorization.md).
 
 ## Current local process boundary
 
@@ -30,6 +25,8 @@ deny-by-default scoping, not separation.
 
 ## What each process holds
 
+[VM test logins](#vm-test-logins) are the exception.
+
 | Process | Holds | Never holds |
 |---|---|---|
 | `dekopon-gatewayd` | chat tokens, model keys, conversation history and journals, the model proxy's TLS key | provider credentials, policy, constraint sets |
@@ -40,16 +37,19 @@ deny-by-default scoping, not separation.
 
 ## Endpoint trust
 
-The endpoint you authorize receives the credential; that's the point of sending it. The native HTTP
-engine injects a credential only for a destination inside that credential's binding, rejects a
-provider-supplied `authorization` header instead of overwriting it, and refuses a response that
-contains the raw credential (`crates/dekopon-http-host/src/lib.rs`). Plaintext HTTP reaches only
-loopback and hosts the owner lists as plaintext (`crates/dekopon-brokerd/src/config.rs`).
+The [HTTP host](../crates/dekopon-http-host/src/lib.rs) checks the destination against the
+credential binding, rejects provider-supplied authorization and refuses raw credential echoes.
+Plaintext HTTP reaches only loopback and [listed hosts](../crates/dekopon-brokerd/src/config.rs).
 
-Allowlist a host that reflects headers back in another encoding (base64, JSON escapes) and the token
-walks out through the provider's output to the model. Basic authentication hands the endpoint the
-password. An endpoint that logs requests keeps your token. Pick your hosts, and give each credential
-the narrowest upstream scope.
+Trust the endpoint. It can log your token or return it re-encoded to the model. Basic authentication
+sends the password. Give each credential the narrowest upstream scope.
+
+### VM test logins
+
+Each login has fixed claims for one site and lasts at most five minutes. The broker and host
+keep it out of proposals, refusals, logs, traces, provider memory and the boot exec reply.
+Any guest program can read or print it. Later output, job results and artifacts reach the model
+without a search for logins.
 
 ## Prompt injection
 
@@ -118,8 +118,9 @@ API offers on a granted model. The budget bounds the spend.
 - Dependency or compiler compromise, side channels, and denial of service from model endpoints or
   component compilation are out of scope.
 - Runner logins require helper attestation. Runner-session isolation is out of scope.
-- Gateway controls identify the calling principal and agent. Cached keys delay revocation.
-  Once caches expire, a key-list outage stops controls but leaves chat and other tools available.
+- Gateway controls identify the calling principal and agent. During an outage, each daemon
+  trusts its last key list. Revocation waits until it fetches a list without the key.
+- Agent inspection exposes deployment-wide `config` paths. Rendering can change Git blob IDs.
 - Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).
 - Whoever reads the telemetry store reads every conversation.
 - If something hostile already runs as root or as the broker's user, you've lost.

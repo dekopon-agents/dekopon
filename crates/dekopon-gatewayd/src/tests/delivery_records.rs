@@ -244,7 +244,10 @@ async fn model_failure_and_partial_delivery_never_record_the_gateways_failure_te
 async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_once() {
     const NOTICE: &str = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
     const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
-    for kind in [ConversationKind::DirectMessage, ConversationKind::Channel] {
+    for (kind, stored) in [ConversationKind::DirectMessage, ConversationKind::Channel]
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
         let shared = kind == ConversationKind::Channel;
         let at = |mut inbound: InboundMessage| {
             inbound.conversation.kind = kind;
@@ -273,7 +276,12 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
             answer("noted"),
             answer("next"),
         ]);
-        let runner = runner(broker, Arc::<ModelScript>::clone(&models), 4);
+        let journal = temporary();
+        let runner = if stored {
+            journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path())
+        } else {
+            runner(broker, Arc::clone(&models), 4)
+        };
         let route = persistent_route(model_config(), window());
         let failed =
             Arc::new(RecordingDriver::default().failing_replies_from(0, FailureKind::Response));
@@ -340,6 +348,7 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
         )
         .await;
         let following = models.prompt(5);
+        assert!(following.iter().any(|(_, text)| text == current));
         assert!(
             !following.last().unwrap().1.contains(NOTICE),
             "no fresh notice after consumption"

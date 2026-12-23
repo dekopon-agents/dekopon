@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 #[path = "support/freshness.rs"]
