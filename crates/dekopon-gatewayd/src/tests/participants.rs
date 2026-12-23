@@ -1243,7 +1243,7 @@ async fn a_post_withdrawn_during_broker_lookup_never_enters_the_step() {
     });
     release.notify_one();
     finish(task).await;
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     assert_eq!(stop.running, CancelOutcome::OtherSubject);
     assert_eq!(models.requests(), 1);
     assert_eq!(driver.replies(), ["finished"]);

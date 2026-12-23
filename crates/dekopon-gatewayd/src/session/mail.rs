@@ -111,8 +111,8 @@ impl SessionGate {
         message: &InboundMessage,
         address: &MailAddress,
     ) {
-        let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(&admission_key(message))
+        let mut floor = self.in_flight.lock();
+        if let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&admission_key(message))
             && let Some(running) = mailbox.turn(cancellation)
         {
             running.reader = Some(Reader {
@@ -131,7 +131,7 @@ impl SessionGate {
     }
 
     fn mail_landed(&self, to: &MailAddress) {
-        for holder in self.in_flight.lock().values_mut() {
+        for holder in self.in_flight.lock().holders.values_mut() {
             match holder {
                 Holder::Session(mailbox) => mailbox.mail_landed(to),
                 Holder::Probe => {}

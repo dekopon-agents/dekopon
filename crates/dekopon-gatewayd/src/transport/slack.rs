@@ -5063,6 +5063,7 @@ mod driver_tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
+            sign: None,
         }
     }
 

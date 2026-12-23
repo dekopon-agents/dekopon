@@ -475,7 +475,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
         )
         .await;
     }
-    assert_eq!(driver.replies(), [BUSY_REPLY]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY]);
     let events = capture.events();
     let admission = events
         .iter()
@@ -496,7 +496,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
     ));
     models.release();
     finish_run(held).await;
-    assert_eq!(driver.replies(), [BUSY_REPLY, "finished"]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY, "finished"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -525,7 +525,7 @@ async fn a_user_stop_discards_a_boundary_steer_without_starting_a_followup() {
     .await;
     let stopped = runner.gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
     assert_eq!(stopped.running, CancelOutcome::Cancelled);
-    assert!(stopped.dropped);
+    assert!(!stopped.dropped.is_empty());
     finish_run(held).await;
     assert_eq!(driver.replies(), [STOPPED_REPLY]);
     assert_eq!(models.requests(), 1);

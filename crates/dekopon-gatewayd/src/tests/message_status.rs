@@ -186,7 +186,7 @@ async fn slack_links_track_mentions_and_follows_while_the_only_session_is_busy()
                 .unwrap(),
         )
         .unwrap();
-        assert!(runner.gate.cancel(&stop).dropped);
+        assert!(!runner.gate.cancel(&stop).dropped.is_empty());
         assert!(lookup(3).await.starts_with("finished (cancelled) since "));
         assert_eq!(model.requests(), 1);
         model.release();

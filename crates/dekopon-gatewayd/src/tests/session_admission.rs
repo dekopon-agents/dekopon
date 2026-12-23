@@ -1,10 +1,11 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
+async fn a_saturated_gateway_keeps_the_message_and_answers_it_when_a_place_frees() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let models = ModelScript::new([]);
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("reviewed")]);
     let runner = runner(broker, Arc::clone(&models), 1);
     let held = runner
         .gate
@@ -12,22 +13,25 @@ async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
         .expect("the first session is admitted");
     let driver = Arc::new(RecordingDriver::default());
 
-    run_session(
+    let waiting = tokio::spawn(run_session(
         Arc::clone(&runner),
         route(model_config()),
         message("Please review https://example.com/owner/repo/pull/42"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(
-        driver.replies(),
-        [
-            "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included."
-        ]
-    );
+    ));
+    assert!(driver.replies().is_empty());
     assert_eq!(models.requests(), 0);
     drop(held);
+    waiting.await.unwrap();
+    assert_eq!(driver.replies(), ["reviewed"]);
+    assert!(
+        models
+            .prompt(0)
+            .last()
+            .unwrap()
+            .1
+            .contains("https://example.com/owner/repo/pull/42")
+    );
     assert!(
         runner
             .gate

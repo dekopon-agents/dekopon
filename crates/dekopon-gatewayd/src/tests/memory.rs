@@ -2360,12 +2360,12 @@ fn dev_follow_key(route: &crate::routes::BoundRoute) -> String {
     )
 }
 
-struct Held {
+pub(super) struct Held {
     release: std::sync::mpsc::Sender<()>,
     holder: std::thread::JoinHandle<()>,
 }
 
-fn hold_journal(journal: &Arc<crate::journal::Journal>) -> Held {
+pub(super) fn hold_journal(journal: &Arc<crate::journal::Journal>) -> Held {
     let (held, holding) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let journal = Arc::clone(journal);
@@ -2379,7 +2379,7 @@ fn hold_journal(journal: &Arc<crate::journal::Journal>) -> Held {
 }
 
 impl Held {
-    fn release(self) {
+    pub(super) fn release(self) {
         self.release.send(()).unwrap();
         self.holder.join().unwrap();
     }

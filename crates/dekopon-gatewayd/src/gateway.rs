@@ -778,13 +778,14 @@ impl Gateway {
                             if collector.cancel(&request) {
                                 tracing::info!(event = "gateway_input_stop_requested", transport = %request.transport, via = via_label(request.via), "gateway.input.stop.requested");
                             }
-                            cancel_session(&self.runner, &request);
+                            cancel_session(&self.runner, &self.drivers, &mut controls, &request);
                         },
                     }
                 }
             }
         }
 
+        self.runner.gate.close_line();
         drop(wake_query);
         let deadline = tokio::time::Instant::now() + grace;
         let reply_budget = (grace / 5).min(Duration::from_secs(5));
@@ -933,17 +934,14 @@ impl Gateway {
                 transport::OwnerStop::All
             };
             let stopped = self.runner.gate.cancel_owner_work(&request, scope);
-            let pending_cancelled = collector.cancel_owner_work(&request, scope) || stopped.dropped;
+            let pending_cancelled =
+                collector.cancel_owner_work(&request, scope) || !stopped.dropped.is_empty();
             let active_outcome = stopped.running;
             let jobs_stopped = self.runner.jobs.cancel_owner_work(&request, scope);
             let questions_stopped = self.cancel_questions(sessions, &request, scope);
             if pending_cancelled {
-                if matches!(
-                    active_outcome,
-                    CancelOutcome::NoSession
-                        | CancelOutcome::OtherSubject
-                        | CancelOutcome::Completing
-                ) && let Some(driver) = self.drivers.get(&message.transport).cloned()
+                if !stopped.running_turn_answers()
+                    && let Some(driver) = self.drivers.get(&message.transport).cloned()
                     && let Some(reply) = self.runner.gate.refusal()
                 {
                     let receipt = message.receive_span.clone();
@@ -1389,14 +1387,15 @@ impl Gateway {
             )
             && store.matches_subscription(&route.agent, batch.lead())
         {
-            let Some(permit) = self
-                .runner
-                .gate
-                .admit_probe((message.transport.clone(), message.conversation.key()))
-            else {
+            let Ok(mut waiting) = self.runner.gate.wait_for_subscription_check() else {
                 session::record_admission(&message, "busy", 0, Some("subscription-admission"));
                 ticket.answer(transport::github::Acked::Busy);
                 return;
+            };
+            let ticket = if waiting.has_place() {
+                ticket
+            } else {
+                ticket.queued()
             };
             let runner = Arc::clone(&self.runner);
             let active = Arc::clone(&self.active);
@@ -1408,6 +1407,10 @@ impl Gateway {
             let receipt = message.receive_span.clone();
             let span = receipt.clone();
             sessions.spawn(async move {
+                if waiting.subscription_check().await.is_err() {
+                    session::record_admission(&message, "busy", 0, Some("subscription-admission"));
+                    return;
+                }
                 match session::connect(&runner, &route, &message).await {
                     Ok(leg) => drop(leg),
                     Err(error) => {
@@ -1445,7 +1448,7 @@ impl Gateway {
                         return;
                     }
                 };
-                drop(permit);
+                drop(waiting);
                 if !delivery.matched && closed
                 {
                     session::record_admission(&message, "ignored", 0, None);

@@ -38,6 +38,9 @@ use crate::{
     },
 };
 
+mod sign;
+pub(crate) use sign::{Shown, SignInputs, WaitingSign};
+
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 const MAX_EDITS: u32 = 60;
 const RETRY_REFRESH: Duration = Duration::from_secs(15);
@@ -314,6 +317,7 @@ pub(crate) struct ProgressInputs {
     pub cancellation: SessionCancellation,
     pub max_duration: Option<Duration>,
     pub visibility: Visibility,
+    pub sign: Option<WaitingSign>,
 }
 
 fn active_stream<'a>(
@@ -894,6 +898,7 @@ struct Live {
     status_text: StatusTextState,
     reaction: Reaction,
     sent: Option<String>,
+    sign: Option<WaitingSign>,
 }
 
 impl Live {
@@ -955,6 +960,7 @@ impl Live {
             status_text: StatusTextState::Waiting,
             reaction: Reaction::Idle,
             sent: None,
+            sign: inputs.sign,
         }
     }
 
@@ -1112,6 +1118,9 @@ impl Live {
         } else {
             self.open_status_and_typing().await;
             self.fallback_reaction().await;
+        }
+        if let Some(sign) = self.sign.take() {
+            sign.hand_over();
         }
     }
 
@@ -2112,6 +2121,9 @@ impl Live {
         self.clear_status_text().await;
         if !self.streaming {
             self.discard().await;
+        }
+        if let Some(sign) = self.sign.take() {
+            sign.clear().await;
         }
         if !self.native() {
             return;

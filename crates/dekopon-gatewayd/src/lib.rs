@@ -1322,9 +1322,29 @@ fn spawn_tick(
     Ok(())
 }
 
-fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
+fn cancel_session(
+    runner: &SessionRunner,
+    drivers: &BTreeMap<String, Arc<dyn ChatDriver>>,
+    replies: &mut JoinSet<()>,
+    request: &CancelRequest,
+) {
     runner.jobs.cancel_owner(request);
-    match runner.gate.cancel(request).running.ignored_reason() {
+    let stopped = runner.gate.cancel(request);
+    let answered = stopped.running_turn_answers();
+    if let Some(waited) = stopped.dropped.into_iter().next().filter(|_| !answered)
+        && let Some(driver) = drivers.get(&request.transport).cloned()
+        && let Some(reply) = runner.gate.refusal()
+    {
+        let receipt = waited.message.receive_span.clone();
+        replies.spawn(tracing::Instrument::instrument(
+            async move {
+                let _reply = reply;
+                waited.stopped(driver).await;
+            },
+            receipt,
+        ));
+    }
+    match stopped.running.ignored_reason() {
         None => tracing::info!(
             event = "gateway_session_stop_requested",
             transport = %request.transport,

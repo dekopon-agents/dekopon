@@ -408,7 +408,7 @@ async fn a_burst_at_one_pull_request_runs_as_one_coalesced_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_delivery_past_the_global_limit_is_refused_and_redelivers() {
+async fn a_delivery_past_the_global_limit_waits_and_runs_when_a_place_frees() {
     let model = Arc::new(dekopon_test_support::ScriptedStreamModel::scripted(
         Vec::new(),
         answer("report"),
@@ -441,22 +441,13 @@ async fn a_delivery_past_the_global_limit_is_refused_and_redelivers() {
             &body("issue_comment", 9, 1)
         )
         .await,
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
+        axum::http::StatusCode::OK,
+        "GitHub is told the delivery is kept, not to send it again"
     );
-    sessions.join_next().await.unwrap().unwrap();
+    assert_eq!(fixture.broker.recorded().len(), 8);
     model.release_next();
     sessions.join_next().await.unwrap().unwrap();
-    assert_eq!(
-        post(
-            &mut fixture,
-            &mut sessions,
-            "ninth",
-            "issue_comment",
-            &body("issue_comment", 9, 1)
-        )
-        .await,
-        axum::http::StatusCode::OK
-    );
+    model.wait_until_asked().await;
     for _ in 0..8 {
         model.release_next();
     }
@@ -478,14 +469,14 @@ async fn a_delivery_past_the_global_limit_is_refused_and_redelivers() {
     );
     assert_eq!(
         fixture.broker.recorded().len(),
-        9,
-        "same GUID executes exactly once after redelivery"
+        1,
+        "the ninth runs once, and its redelivery not at all"
     );
     let records = admissions.0.lock();
     assert!(
         records
             .iter()
-            .any(|row| row["outcome"] == "busy" && row["github.deliveries"] == json!(["ninth"]))
+            .any(|row| row["outcome"] == "queued" && row["github.deliveries"] == json!(["ninth"]))
     );
     assert!(
         records
@@ -941,6 +932,47 @@ async fn a_full_anchored_mailbox_returns_503_and_leaves_the_subscription_guid_re
         axum::http::StatusCode::OK
     );
     assert!(fixture.transport.try_delivery_for_test().is_err());
+}
+
+#[tokio::test]
+async fn a_subscription_push_past_the_global_limit_waits_and_reaches_its_anchor() {
+    let models = ModelScript::new([decline_reply()]);
+    let mut fixture = fixture_with_subscriptions(
+        Arc::new(Arc::clone(&models)),
+        1,
+        &[owned_slack_message("anchor", false)],
+    )
+    .await;
+    let held = fixture
+        .gate
+        .admit_probe(("other".into(), "other".into()))
+        .unwrap();
+    let mut sessions = tokio::task::JoinSet::new();
+    let mut push = body("pull_request", 7, 1);
+    push["action"] = json!("synchronize");
+    assert_eq!(
+        post(
+            &mut fixture,
+            &mut sessions,
+            "waiting-push",
+            "pull_request",
+            &push
+        )
+        .await,
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(fixture.broker.recorded().len(), 0);
+    assert!(
+        fixture
+            .gate
+            .admit_probe(("another".into(), "another".into()))
+            .is_none()
+    );
+    drop(held);
+    while let Some(result) = sessions.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(models.requests(), 1);
 }
 
 #[tokio::test]

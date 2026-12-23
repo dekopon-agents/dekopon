@@ -91,6 +91,7 @@ impl Fixture {
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility: Visibility::Normal,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".into(),

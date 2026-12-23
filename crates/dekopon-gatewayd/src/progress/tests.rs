@@ -612,6 +612,7 @@ fn inputs(
         cancellation,
         max_duration,
         visibility: crate::progress::Visibility::Normal,
+        sign: None,
     }
 }
 
