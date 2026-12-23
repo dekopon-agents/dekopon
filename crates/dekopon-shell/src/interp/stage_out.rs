@@ -31,6 +31,11 @@ pub(crate) struct StageOut {
     truncated: bool,
 }
 
+pub(super) struct Mark {
+    bytes: usize,
+    charges: usize,
+}
+
 pub(super) struct WriteTarget<'a> {
     budget: &'a Budget,
     limits: &'a Limits,
@@ -158,6 +163,42 @@ impl StageOut {
             charges: Vec::new(),
             pending: Vec::new(),
             truncated: false,
+        }
+    }
+
+    pub(super) fn collecting() -> Self {
+        Self::with_destination(Destination::Capture, OutputMode::Lines, true)
+    }
+
+    pub(super) fn into_collected(self) -> (Vec<u8>, Vec<dekopon_process::RetainedBytes>) {
+        (self.bytes, self.charges)
+    }
+
+    pub(super) fn mark(&self) -> Mark {
+        Mark {
+            bytes: self.bytes.len(),
+            charges: self.charges.len(),
+        }
+    }
+
+    pub(super) fn roll_back(&mut self, mark: Mark) {
+        self.bytes.truncate(mark.bytes);
+        self.bytes.shrink_to_fit();
+        self.charges.truncate(mark.charges);
+    }
+
+    pub(super) fn end_file(&mut self) -> Result<(), CommandFailure> {
+        match self.destination {
+            Destination::Capture if !self.pending.is_empty() => {
+                self.pending.clear();
+                Err(invalid_utf8())
+            }
+            Destination::Capture
+            | Destination::Discard
+            | Destination::Diagnostics
+            | Destination::Buffer(..)
+            | Destination::Pipe
+            | Destination::Terminal => Ok(()),
         }
     }
 

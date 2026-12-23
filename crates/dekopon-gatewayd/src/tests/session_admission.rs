@@ -37,7 +37,7 @@ async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_saturated_follow_does_not_post_the_busy_reply() {
+async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let models = ModelScript::forbidden();
@@ -49,18 +49,41 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
     let driver = Arc::new(RecordingDriver::default());
     let mut followed = message("ambient");
     followed.message_id = MessageId::Follow("native-id".into(), 0);
+    let anchor = crate::wake::Anchor::for_job(&message(""), &journal_route()).unwrap();
+    let id = dekopon_process::JobId::new(1);
+    let question =
+        anchor.question_inbound(id, "which release?".to_owned(), None, CancelSignal::never());
+    let (landed, answer) = tokio::sync::oneshot::channel();
 
-    run_session(
-        Arc::clone(&runner),
-        route(model_config()),
-        followed,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
+    for (inbound, asker) in [
+        (followed, None),
+        (question, Some(crate::session::Asker::Subagent(landed))),
+    ] {
+        crate::session::run_session_serving(
+            Arc::clone(&runner),
+            route(model_config()),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (
+                crate::session::Serving {
+                    digest: Default::default(),
+                    calls: None,
+                },
+                asker,
+                None,
+            ),
+            |_, _| None,
+        )
+        .await;
+    }
 
     assert!(
+        answer.await.is_err(),
+        "the subagent hears that nobody took it"
+    );
+    assert!(
         driver.replies().is_empty(),
-        "follow admission is silent even with reply_on_busy enabled"
+        "admission is silent even with reply_on_busy enabled"
     );
     assert_eq!(models.requests(), 0);
 }

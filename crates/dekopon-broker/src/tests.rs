@@ -2491,6 +2491,7 @@ fn http_probe_binding() -> super::SecretUseBinding {
         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
         sink: dekopon_core::SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec!["127.0.0.1:1".to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![dekopon_capability::HttpPathRule::Exact {
@@ -3111,6 +3112,7 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
         secret: SECRET_DRN.parse().expect("secret"),
         sink: dekopon_core::SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec!["127.0.0.1:1".to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![dekopon_capability::HttpPathRule::Exact {
@@ -5176,6 +5178,49 @@ async fn the_paranoid_fingerprint_ignores_operational_artifact_and_unrelated_cha
         }
     }
     assert_eq!(paranoid_surface(&timeouts.build().await), baseline);
+}
+
+#[tokio::test]
+async fn a_secret_header_is_authority_and_its_absence_leaves_both_fingerprints_alone() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let mut fingerprints = Vec::new();
+    for (dir, header) in dirs
+        .iter()
+        .zip([None, Some("x-api-key"), Some("x-subscription-token")])
+    {
+        let mut binding = http_probe_binding();
+        if let Some(header) = header {
+            binding.sink = dekopon_core::SecretSinkKind::HttpHeader;
+            binding.header = Some(header.to_owned());
+        }
+        let broker = SurfaceBroker::new(dir.path(), &permitted)
+            .with_memory()
+            .with_identities([(MEMBER, "maintainer")])
+            .with_binding(binding)
+            .with_secret(true, None)
+            .build()
+            .await;
+        fingerprints.push([surface(&broker, true), paranoid_surface(&broker)]);
+    }
+    let [plain, api_key, subscription] = &fingerprints[..] else {
+        panic!("three brokers");
+    };
+    for version in 0..2 {
+        assert!(contains_label(&plain[version], "secretBasicUsername"));
+        assert!(
+            !contains_label(&plain[version], "secretHeader"),
+            "a deployment without a header keeps its remembered history"
+        );
+        assert_ne!(api_key[version], subscription[version]);
+    }
+}
+
+fn contains_label(surface: &[u8], label: &str) -> bool {
+    surface
+        .windows(label.len())
+        .any(|window| window == label.as_bytes())
 }
 
 #[tokio::test]

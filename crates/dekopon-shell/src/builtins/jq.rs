@@ -15,7 +15,7 @@ use jaq_core::{
 use jaq_json::{Num, Val};
 use serde_json::Value;
 
-use super::{CommandFailure, parse_flags};
+use super::{CommandFailure, files, named_files, parse_flags};
 use crate::{
     jq_worker::{WorkerChild, executable},
     limits::Budget,
@@ -34,7 +34,7 @@ const FLAGS: &str = flags!();
 pub(crate) const HELP: &str = concat!(
     flags!(),
     " (long forms: --raw-output --compact-output --null-input --slurp)\n",
-    "Input comes from the pipe, or from one FILE operand after the filter.\n",
+    "Input comes from the pipe, or from the FILE operands after the filter, read as one stream.\n",
     "Unlike jq: each JSON result prints on one line, with or without -c; ",
     "integers past 64 bits can lose precision (100000000000000000001 prints 1e+20); ",
     "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
@@ -56,6 +56,12 @@ pub(crate) struct Options {
     slurp: bool,
 }
 
+impl Options {
+    pub(crate) fn reads_input(&self) -> bool {
+        !self.null_input
+    }
+}
+
 fn request_header(
     opts: &mut Options,
     budget: &Budget,
@@ -69,7 +75,7 @@ fn request_header(
     Ok((header, charge))
 }
 
-pub(crate) fn options(arguments: &[String]) -> Result<(Options, Option<String>), CommandFailure> {
+pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), CommandFailure> {
     let mut grammar = ClapCommand::new("jq");
     for (id, short, long) in [
         ("raw", 'r', "raw-output"),
@@ -94,7 +100,7 @@ pub(crate) fn options(arguments: &[String]) -> Result<(Options, Option<String>),
                     .action(ArgAction::Append),
             )
             .arg(Arg::new("filter").required(true))
-            .arg(Arg::new("input")),
+            .arg(files()),
         arguments,
         "jq",
         FLAGS,
@@ -122,7 +128,7 @@ pub(crate) fn options(arguments: &[String]) -> Result<(Options, Option<String>),
             null_input: matches.get_flag("null"),
             slurp: matches.get_flag("slurp"),
         },
-        matches.get_one::<String>("input").cloned(),
+        named_files(&matches),
     ))
 }
 
