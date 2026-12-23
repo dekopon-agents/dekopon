@@ -80,6 +80,7 @@ impl ParentCall {
             transport_kind: _,
             conversation,
             invocation: _,
+            provider: _,
         } = scope;
         self.principal.as_ref() == Some(principal)
             && self.claim.as_ref().is_some_and(|claim| {

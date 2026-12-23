@@ -1,0 +1,32 @@
+name: macOS descriptors
+
+# Release archives ship aarch64-apple-darwin, whose kernel passes SCM_RIGHTS differently from Linux:
+# run the one crate that owns recvmsg natively there.
+# After the merge, because GitHub often has no macOS runner to give and a pull request would wait for one.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/dekopon-broker-protocol/**"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos_descriptors:
+    name: broker-protocol descriptors (macOS)
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Test broker-protocol descriptor passing
+        run: cargo test -p dekopon-broker-protocol --all-features --locked

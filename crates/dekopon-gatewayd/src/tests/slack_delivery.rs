@@ -392,3 +392,138 @@ async fn slack_and_telegram_never_accept_non_success_http_statuses() {
             .is_err()
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Remembered {
+    Resident,
+    Journal,
+    Nothing,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
+    for (error, line, refused) in [
+        ("not_in_channel", "I couldn't deliver my answer.", true),
+        (
+            "internal_error",
+            "I may not have delivered my answer.",
+            false,
+        ),
+    ] {
+        for (remembered, same_grants) in [
+            (Remembered::Resident, true),
+            (Remembered::Resident, false),
+            (Remembered::Journal, true),
+            (Remembered::Journal, false),
+            (Remembered::Nothing, true),
+        ] {
+            let case = format!("{error}, {remembered:?}, same grants: {same_grants}");
+            let directory = temporary();
+            let journal = temporary();
+            let second_grant = if same_grants {
+                "cli-probe.upper"
+            } else {
+                "cli-probe.reverse"
+            };
+            let (broker, _) = host_action_responses(
+                directory.path(),
+                ["cli-probe.upper", second_grant]
+                    .map(|grant| listings(1, &[grant]).remove(0))
+                    .into(),
+                &["gateway-actions.ask"],
+            )
+            .await;
+            let models = ModelScript::new([
+                script_call("ask 'Which format?' Text JSON"),
+                answer("second answer"),
+            ]);
+            let mut route = persistent_route(model_config(), window());
+            let runner = match remembered {
+                Remembered::Resident => runner(broker, Arc::clone(&models), 4),
+                Remembered::Journal => {
+                    journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path())
+                }
+                Remembered::Nothing => {
+                    route.memory = MemoryPolicy::OneShot;
+                    runner(broker, Arc::clone(&models), 4)
+                }
+            };
+            route.transport = "scientist-slack".to_owned();
+            let http = spawn_http_mock(move |path, body| {
+                if path == "/api/chat.postMessage" && body.contains("dekopon-answer-0") {
+                    json!({"ok": false, "error": error})
+                } else {
+                    json!({"ok": true, "channel": "C0123ABC", "ts": "1700000000.000100"})
+                }
+            });
+            let mut first = owned_slack_message("first question", false);
+            first.liveness = Some(LivenessTarget::Slack {
+                channel_id: "C0123ABC".into(),
+                thread_ts: "1700000000.000001".into(),
+                message_ts: "1700000000.000002".into(),
+                initiator_user_id: "U9XYZ".into(),
+                conversation_id: first.conversation.key(),
+            });
+            let mut second = owned_slack_message("second question", false);
+            // Without memory each speaker has their own conversation, so the same person returns.
+            if !matches!(remembered, Remembered::Nothing) {
+                second.subject = dekopon_core::AttestedSubject::one(
+                    "drn:slack:user:t0123abc:u8xyz".parse().expect("subject"),
+                )
+                .expect("second speaker");
+            }
+            second.message_id = MessageId::Native("1700000000.000003".to_owned());
+            second.thread_continuation = None;
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                first,
+                slack(&http.base).driver(),
+            )
+            .await;
+            run_session(runner, route, second, Arc::new(RecordingDriver::default())).await;
+
+            let quoted = match remembered {
+                Remembered::Resident | Remembered::Journal => same_grants,
+                Remembered::Nothing => false,
+            };
+            let what = if quoted {
+                r#"it was the question "Which format?""#
+            } else {
+                "it was a question"
+            };
+            let notice = if refused {
+                format!(
+                    "[gateway: Your previous answer was not delivered ({what}; Slack said {error}). The person has not seen it.]"
+                )
+            } else {
+                format!(
+                    "[gateway: Your previous answer may not have been delivered ({what}; Slack said {error}). The person may have seen it.]"
+                )
+            };
+            let prompt = models.prompt(1);
+            // The journal gives another grant neither the history nor its notice.
+            let told = !matches!((remembered, same_grants), (Remembered::Journal, false));
+            assert_eq!(
+                prompt.last().unwrap().1.contains(&notice),
+                told,
+                "{case}: {prompt:?}"
+            );
+            assert_eq!(
+                prompt
+                    .iter()
+                    .any(|(_, text)| text.contains("Which format?")),
+                quoted,
+                "{case}: {prompt:?}"
+            );
+            let shown = http
+                .calls()
+                .into_iter()
+                .filter(|(path, _)| path == "/api/chat.postMessage" || path == "/api/chat.update")
+                .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+                .filter(|body| body["text"] == line)
+                .count();
+            assert_eq!(shown, 1, "{case}: {:?}", http.calls());
+        }
+    }
+}

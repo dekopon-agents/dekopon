@@ -19,7 +19,7 @@ use std::{
 };
 
 use dekopon_concurrency::Mutex;
-use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, ffi, params};
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -42,10 +42,17 @@ const FIRST_SERVED: &str = "first-served";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("could not read or write the durable store")]
-    Io { kind: io::ErrorKind },
-    #[error("the durable store refused a statement")]
-    Sqlite { code: Option<i32> },
+    #[error("{}", io_failure(path.as_deref(), *kind))]
+    Io {
+        path: Option<PathBuf>,
+        kind: io::ErrorKind,
+    },
+    #[error("{}", sqlite_failure(path.as_deref(), *code, reason))]
+    Sqlite {
+        path: Option<PathBuf>,
+        code: Option<i32>,
+        reason: String,
+    },
     #[error("another gateway owns the durable store at {path}")]
     Owned { path: PathBuf },
     #[error("the durable store schema {found} is newer than this gateway's {known}")]
@@ -86,18 +93,72 @@ impl StoreError {
             Self::Corrupt { .. } => "corrupt",
         }
     }
+
+    fn at(mut self, file: &Path) -> Self {
+        match &mut self {
+            Self::Io { path, .. } | Self::Sqlite { path, .. } => {
+                path.get_or_insert_with(|| file.to_path_buf());
+            }
+            Self::Owned { .. }
+            | Self::SchemaTooNew { .. }
+            | Self::MigrationFailed { .. }
+            | Self::Unupgradable { .. }
+            | Self::LegacyWakes { .. }
+            | Self::Corrupt { .. } => {}
+        }
+        self
+    }
+}
+
+fn io_failure(path: Option<&Path>, kind: io::ErrorKind) -> String {
+    match (path, kind) {
+        (Some(path), io::ErrorKind::StorageFull) => disk_full(path),
+        (Some(path), kind) => format!("could not read or write {}: {kind}", path.display()),
+        (None, kind) => format!("could not read or write the in-memory store: {kind}"),
+    }
+}
+
+fn sqlite_failure(path: Option<&Path>, code: Option<i32>, reason: &str) -> String {
+    let Some(path) = path else {
+        return format!("the in-memory store failed: {reason}");
+    };
+    // The low byte of an extended SQLite code is its primary code.
+    match code.map(|code| code & 0xff) {
+        Some(ffi::SQLITE_FULL) => disk_full(path),
+        Some(ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB) => format!(
+            "the durable store at {} is damaged ({reason}). Move it and any {}-wal beside it away, \
+             then restore a copy, or start without what it held: pending wakes, jobs, followed \
+             threads, settings and mail.",
+            path.display(),
+            path.file_name().unwrap_or_default().display()
+        ),
+        Some(_) | None => format!("the durable store at {} failed: {reason}", path.display()),
+    }
+}
+
+fn disk_full(path: &Path) -> String {
+    format!(
+        "the durable store at {} can't be written: the disk is full. Free some space, then start \
+         the gateway again.",
+        path.display()
+    )
 }
 
 impl From<io::Error> for StoreError {
     fn from(error: io::Error) -> Self {
-        Self::Io { kind: error.kind() }
+        Self::Io {
+            path: None,
+            kind: error.kind(),
+        }
     }
 }
 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite {
+            path: None,
             code: error.sqlite_error().map(|error| error.extended_code.get()),
+            reason: error.to_string(),
         }
     }
 }
@@ -140,6 +201,7 @@ pub(crate) enum Persistence {
 
 pub(crate) struct DurableStore {
     _owner: dekopon_concurrency::FileLockGuard,
+    path: PathBuf,
     connection: Mutex<rusqlite::Connection>,
     migrated: bool,
     fatal: StoreFatal,
@@ -212,6 +274,14 @@ impl DurableStore {
         legacy: &LegacyInputs,
         steps: &[Step],
     ) -> Result<Acquired, StoreError> {
+        Self::open(settings, legacy, steps).map_err(|error| error.at(&settings.path))
+    }
+
+    fn open(
+        settings: &DurableSettings,
+        legacy: &LegacyInputs,
+        steps: &[Step],
+    ) -> Result<Acquired, StoreError> {
         let path = &settings.path;
         if let Some(parent) = path
             .parent()
@@ -220,7 +290,8 @@ impl DurableStore {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(parent)?;
+                .create(parent)
+                .map_err(|error| StoreError::from(error).at(parent))?;
         }
         let owner = lock::sidecar(path)?;
         OpenOptions::new()
@@ -257,6 +328,7 @@ impl DurableStore {
         Ok(Acquired {
             store: Arc::new(Self {
                 _owner: owner,
+                path: path.clone(),
                 connection: Mutex::new("gateway.store", connection),
                 migrated: migration.is_some(),
                 fatal: StoreFatal {
@@ -273,6 +345,10 @@ impl DurableStore {
     }
 
     pub(crate) fn restore(&self, now: SystemTime) -> Result<Restored, StoreError> {
+        self.read_back(now).map_err(|error| error.at(&self.path))
+    }
+
+    fn read_back(&self, now: SystemTime) -> Result<Restored, StoreError> {
         let now_ms = millis(now);
         let retention_ms = u64::try_from(RETENTION.as_millis()).unwrap_or(u64::MAX);
         let mut connection = self.connection.lock();
@@ -489,6 +565,7 @@ impl DurableStore {
     }
 
     fn failed(&self, error: StoreError) {
+        let error = error.at(&self.path);
         dekopon_core::error_event!(
             event: "gateway_store_failed",
             class: error.category(),
@@ -547,7 +624,7 @@ fn upgrade(
             return Err(StoreError::MigrationFailed {
                 from: found,
                 backup,
-                source: Box::new(source),
+                source: Box::new(source.at(path)),
             });
         }
         (Err(source), None) => return Err(source),
@@ -582,11 +659,13 @@ fn backup(
     partial.push(".partial");
     let partial = PathBuf::from(partial);
     match fs::remove_file(&partial) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(StoreError::from(error).at(&partial));
+        }
         _ => {}
     }
     connection.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
-    fs::rename(&partial, &backup)?;
+    fs::rename(&partial, &backup).map_err(|error| StoreError::from(error).at(&backup))?;
     Ok(backup)
 }
 

@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -3326,10 +3326,32 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
     }
 }
 
-async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
-    use dekopon_capability::{
-        StorageAccess, StorageConstraints, StorageInterface, StorageIsolation, StorageScope,
-    };
+struct WorkspaceServer {
+    root: PathBuf,
+    socket: PathBuf,
+    limits: FrameLimits,
+    claim: Attestation,
+    client: BrokerClient,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), ServerError>>,
+    _directory: tempfile::TempDir,
+}
+
+fn spawn_script(
+    leg: &Arc<BrokerLeg>,
+    script: &'static str,
+) -> tokio::task::JoinHandle<dekopon_shell::ScriptOutcome> {
+    let leg = Arc::clone(leg);
+    tokio::task::spawn_blocking(move || {
+        Interpreter::new(Limits::default(), dekopon_test_support::shell_threads()).run(script, &leg)
+    })
+}
+
+async fn serve_workspace(
+    writes: workspace_component::Writes,
+    interface: dekopon_capability::StorageInterface,
+) -> WorkspaceServer {
+    use dekopon_capability::{StorageAccess, StorageConstraints, StorageIsolation, StorageScope};
     use workspace_component::{CAPABILITY, PROVIDER};
     let uid = current_uid();
     let directory = private_directory();
@@ -3364,7 +3386,7 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation: StorageIsolation::Shared,
-                interface: StorageInterface::Workspace,
+                interface,
                 access: StorageAccess::ReadWrite,
                 scope: StorageScope::SharedConversation,
                 namespace: None,
@@ -3435,9 +3457,32 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
             delivery: None,
         },
     );
-    abandon_workspace_write(&socket, &claim, limits.frame).await;
+    WorkspaceServer {
+        root,
+        client: BrokerClient::new(&socket, uid, limits.frame).unwrap(),
+        socket,
+        limits: limits.frame,
+        claim,
+        stop,
+        task,
+        _directory: directory,
+    }
+}
+
+async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
+    use workspace_component::CAPABILITY;
+    let WorkspaceServer {
+        root,
+        socket,
+        limits,
+        claim,
+        client,
+        stop,
+        task,
+        _directory,
+    } = serve_workspace(writes, dekopon_capability::StorageInterface::Workspace).await;
+    abandon_workspace_write(&socket, &claim, limits).await;
     assert!(published(&root).is_empty());
-    let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
     seed_workspace_write(&client, &claim).await;
     let paths = published(&root);
     assert_eq!(paths.len(), files);
@@ -3450,13 +3495,7 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
     let prompt = leg.system_instructions(None).unwrap();
     assert!(prompt.contains("including unpushed changes"));
-    let run = |script: &'static str| {
-        let leg = Arc::clone(&leg);
-        tokio::task::spawn_blocking(move || {
-            Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
-                .run(script, &leg)
-        })
-    };
+    let run = |script| spawn_script(&leg, script);
 
     let failed =
         run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
@@ -3477,4 +3516,73 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_whose_storage_will_not_open_says_nothing_ran() {
+    dekopon_broker_host::enable_test_component_memoization();
+    let served = serve_workspace(
+        workspace_component::Writes::Staged,
+        dekopon_capability::StorageInterface::Workspace,
+    )
+    .await;
+    let leg = Arc::new(
+        BrokerLeg::connect(served.client, Some(served.claim))
+            .await
+            .unwrap(),
+    );
+    let pools = served.root.join("workspace");
+    fs::rename(&pools, served.root.join("moved")).unwrap();
+    fs::write(&pools, b"not a directory").unwrap();
+
+    let refused = spawn_script(&leg, "echo first | put").await.unwrap();
+    assert_eq!(
+        refused.output,
+        "put: failed: nothing ran: the broker couldn't open this chat's storage (storage-io). Tell the operator if it happens again."
+    );
+    assert_eq!(refused.exit_code, ExitCode::FAILURE);
+    assert!(published(&served.root).is_empty());
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_finds_damaged_storage_says_to_run_it_again() {
+    dekopon_broker_host::enable_test_component_memoization();
+    let served = serve_workspace(
+        workspace_component::Writes::Staged,
+        dekopon_capability::StorageInterface::Jsonl,
+    )
+    .await;
+    let leg = Arc::new(
+        BrokerLeg::connect(served.client, Some(served.claim))
+            .await
+            .unwrap(),
+    );
+    let opened = spawn_script(&leg, "put").await.unwrap();
+    assert!(!opened.output.contains("nothing ran"), "{}", opened.output);
+    let only_directory = |parent: &Path| {
+        fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap()
+    };
+    let namespace = only_directory(&served.root.join("namespaces"));
+    let stray = only_directory(&namespace).join("data").join("stray");
+    fs::write(&stray, b"stray").unwrap();
+    fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let reset = spawn_script(&leg, "put").await.unwrap();
+    assert_eq!(
+        reset.output,
+        "put: failed: nothing ran: the storage was damaged and has been reset. Run it again."
+    );
+    assert_eq!(reset.exit_code, ExitCode::FAILURE);
+    let retried = spawn_script(&leg, "put").await.unwrap();
+    assert_eq!(retried.output, opened.output);
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
 }

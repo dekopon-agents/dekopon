@@ -1,6 +1,6 @@
 use super::*;
 
-fn fs_component() -> Vec<u8> {
+pub(super) fn fs_component() -> Vec<u8> {
     use dekopon_capability::EffectKind;
 
     let capability = |id: &str, effect: EffectKind| {

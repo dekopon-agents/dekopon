@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use dekopon_agent::arrival::{Correspondent, Envelope, MailId, UnreadMail};
 use dekopon_concurrency::Mutex;
@@ -17,6 +17,22 @@ const HELD: i64 = 100;
 pub(crate) struct MailAddress {
     pub(crate) agent: AgentId,
     pub(crate) principal: PrincipalId,
+}
+
+impl MailAddress {
+    pub(crate) fn as_seen_by(&self, person: &PrincipalId) -> Correspondent {
+        if self.principal == *person {
+            Correspondent::SamePerson(self.agent.clone())
+        } else {
+            Correspondent::Across(self.agent.clone(), self.principal.clone())
+        }
+    }
+}
+
+impl fmt::Display for MailAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}@{}", self.agent, self.principal)
+    }
 }
 
 #[derive(Debug)]
@@ -126,6 +142,23 @@ impl MailStore {
                 params![by.agent.as_str(), by.principal.as_str()],
             )?;
             unread(connection, by)
+        })
+    }
+
+    pub(crate) fn others(&self, than: &MailAddress) -> Result<Vec<MailAddress>, StoreFailed> {
+        self.run(|connection| {
+            let others = connection
+                .prepare_cached(
+                    "SELECT agent, principal FROM agent_mailbox
+                     WHERE NOT (agent = ?1 AND principal = ?2)
+                     ORDER BY principal <> ?2, principal, agent",
+                )?
+                .query_map(
+                    params![than.agent.as_str(), than.principal.as_str()],
+                    |row| address(row, 0),
+                )?
+                .collect::<Result<_, _>>()?;
+            Ok(others)
         })
     }
 
@@ -268,12 +301,13 @@ fn sender(
     column: usize,
     reader: &MailAddress,
 ) -> Result<Correspondent, rusqlite::Error> {
-    let agent: AgentId = identifier(row, column)?;
-    let principal: PrincipalId = identifier(row, column + 1)?;
-    Ok(if principal == reader.principal {
-        Correspondent::SamePerson(agent)
-    } else {
-        Correspondent::Across(agent, principal)
+    Ok(address(row, column)?.as_seen_by(&reader.principal))
+}
+
+fn address(row: &Row<'_>, column: usize) -> Result<MailAddress, rusqlite::Error> {
+    Ok(MailAddress {
+        agent: identifier(row, column)?,
+        principal: identifier(row, column + 1)?,
     })
 }
 

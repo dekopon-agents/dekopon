@@ -5,11 +5,11 @@ use std::{
 
 use dekopon_core::Backoff;
 use futures_util::future::BoxFuture;
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep};
 
 use super::{
     AssetFetcher, ChatDriver, ChatTransport, RECONNECT_JITTER_MS, ThreadOwnership, TransportError,
-    TransportEvent, TransportIdentity, jitter_below, reconnect_backoff,
+    TransportEvent, TransportIdentity, deadline::within, jitter_below, reconnect_backoff,
 };
 
 const DOWN_AFTER: u32 = 10;
@@ -99,7 +99,7 @@ impl RecoveringTransport {
         } else {
             self.inner.connect()
         };
-        match timeout(CONNECT_TIMEOUT, attempt).await {
+        match within(CONNECT_TIMEOUT, attempt).await {
             Ok(result) => result,
             Err(_) => Err(TransportError::ConnectTimeout),
         }
@@ -140,9 +140,6 @@ impl RecoveringTransport {
                     failures: self.failures,
                     source: Box::new(error),
                 };
-                if self.identity.is_none() {
-                    return Err(exhausted);
-                }
                 let outage = down.get_or_insert_with(|| Down::new(self));
                 result = tokio::select! {
                     never = outage.report(&exhausted) => never,
@@ -236,6 +233,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use async_trait::async_trait;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::transport::{OutboundReply, ReplyTarget};
@@ -307,20 +305,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn initial_failure_counts_and_exponential_backoff_caps_before_exhaustion() {
+    async fn a_first_connection_is_retried_past_ten_failures_at_a_capped_backoff() {
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let mut transport = RecoveringTransport::new(Box::new(Scripted {
-            opens: vec![(Duration::ZERO, false); 10].into(),
+            opens: [(Duration::ZERO, false); 12]
+                .into_iter()
+                .chain([(Duration::ZERO, true)])
+                .collect(),
             reads: VecDeque::new(),
             attempts: Arc::clone(&attempts),
             driver: Arc::new(NoWrites),
         }));
-        let error = transport.connect().await.expect_err("ten failures exhaust");
-        assert!(
-            matches!(error, TransportError::RecoveryExhausted { failures: 10, ref source } if matches!(**source, TransportError::Closed))
-        );
+        transport.connect().await.expect("the thirteenth connects");
         let attempts = attempts.lock();
-        assert_eq!(attempts.len(), 10);
+        assert_eq!(attempts.len(), 13);
         for (index, pair) in attempts.windows(2).enumerate() {
             let floor = Duration::from_millis(500)
                 .saturating_mul(1 << index)
@@ -334,18 +332,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_hung_connection_attempt_has_a_deadline_and_a_finite_budget() {
-        let mut transport = scripted([], vec![]);
-        let start = Instant::now();
-        let error = transport
-            .connect()
-            .await
-            .expect_err("hung attempts exhaust too");
-        assert!(
-            matches!(error, TransportError::RecoveryExhausted { failures: 10, ref source } if matches!(**source, TransportError::ConnectTimeout))
+    async fn a_hung_first_connection_has_a_deadline_and_is_retried() {
+        let mut transport = scripted(
+            [(CONNECT_TIMEOUT * 2, true); 11]
+                .into_iter()
+                .chain([(Duration::ZERO, true)]),
+            vec![],
         );
-        assert!(start.elapsed() >= CONNECT_TIMEOUT * 10);
-        assert!(start.elapsed() < Duration::from_secs(550));
+        let start = Instant::now();
+        transport.connect().await.expect("the twelfth connects");
+        assert_eq!(transport.failures, 11);
+        assert!(start.elapsed() >= CONNECT_TIMEOUT * 11);
+        assert!(start.elapsed() < Duration::from_secs(650));
     }
 
     #[tokio::test(start_paused = true)]
@@ -416,42 +414,6 @@ mod tests {
         let transport = scripted([], vec![]);
         assert!(Arc::ptr_eq(&transport.driver(), &transport.inner.driver()));
     }
-    #[tokio::test(start_paused = true)]
-    async fn a_service_that_never_starts_stops_the_gateway_beside_a_healthy_one() {
-        let (sender, mut events) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
-        let mut readers = tokio::task::JoinSet::new();
-        readers.spawn(crate::read_transport(
-            Box::new(scripted([(Duration::ZERO, true)], vec![])),
-            sender.clone(),
-        ));
-        readers.spawn(crate::read_transport(
-            Box::new(scripted(vec![(Duration::ZERO, false); 10], vec![])),
-            sender,
-        ));
-        assert!(
-            matches!(events.recv().await, Some(TransportEvent::Connected { .. })),
-            "healthy reader becomes available while its peer retries"
-        );
-        let error = crate::supervise_transports(&mut readers, std::future::pending())
-            .await
-            .expect_err("a service that never starts stops the gateway");
-        let crate::GatewaydError::TransportConnect { problems } = error else {
-            panic!("expected transport failure");
-        };
-        assert!(matches!(
-            problems[0].source,
-            TransportError::RecoveryExhausted { failures: 10, .. }
-        ));
-        assert_eq!(
-            readers.len(),
-            1,
-            "healthy reader was not the reason supervision stopped"
-        );
-        readers.abort_all();
-        while let Some(result) = readers.join_next().await {
-            assert!(result.expect_err("aborted healthy reader").is_cancelled());
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn down_services_repeat_why_every_five_minutes_while_reconnecting() {
@@ -466,6 +428,7 @@ mod tests {
                 vec![Duration::from_secs(1)],
             )),
             sender,
+            crate::StartRefusal::StaysDown,
         ));
         let mut supervision = std::pin::pin!(crate::supervise_transports(
             &mut readers,
