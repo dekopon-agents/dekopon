@@ -53,8 +53,8 @@ use dekopon_broker_protocol::{
     Generation, GenerationOutcome, ResponseEnvelope, gateway_control::ConfigFile,
 };
 use dekopon_capability::EffectKind;
+use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
-use dekopon_sync::offload;
 use thiserror::Error;
 
 pub use config::{
@@ -282,7 +282,7 @@ where
     )
     .await;
     if let Some(workspace) = workspace {
-        drop(dekopon_sync::offload(move || workspace.flush_workspace()).await);
+        drop(dekopon_concurrency::offload(move || workspace.flush_workspace()).await);
     }
     let drained = self_reload::drain_bounded(&deadline, limits.shutdown_grace, &mut reload).await;
 
@@ -606,8 +606,8 @@ enum Loaded {
 
 struct Coordination {
     config_path: PathBuf,
-    loading: dekopon_sync::Semaphore<dekopon_sync::Backpressure>,
-    state: dekopon_sync::Mutex<GenerationState>,
+    loading: dekopon_concurrency::Semaphore<dekopon_concurrency::Backpressure>,
+    state: dekopon_concurrency::Mutex<GenerationState>,
 }
 
 struct GenerationState {
@@ -663,8 +663,8 @@ impl Coordination {
         active.ready.scheduled.log_chatgpt_loads(None);
         Self {
             config_path,
-            loading: dekopon_sync::Semaphore::backpressure("broker.generation_load", 1),
-            state: dekopon_sync::Mutex::new(
+            loading: dekopon_concurrency::Semaphore::backpressure("broker.generation_load", 1),
+            state: dekopon_concurrency::Mutex::new(
                 "broker.generation",
                 GenerationState {
                     active_files: Arc::clone(&active.files),

@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::Router;
-use dekopon_sync::{Mutex, Semaphore};
+use dekopon_concurrency::{Mutex, Semaphore};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,

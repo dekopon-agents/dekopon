@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use thiserror::Error;
@@ -136,7 +136,7 @@ pub(crate) enum Persistence {
 }
 
 pub(crate) struct DurableStore {
-    _owner: dekopon_sync::FileLockGuard,
+    _owner: dekopon_concurrency::FileLockGuard,
     connection: Mutex<rusqlite::Connection>,
     migrated: bool,
     fatal: StoreFatal,
@@ -676,7 +676,9 @@ pub(crate) fn millis(at: SystemTime) -> u64 {
 #[cfg(test)]
 impl DurableStore {
     #[track_caller]
-    pub(crate) fn hold_for_test(&self) -> dekopon_sync::MutexGuard<'_, rusqlite::Connection> {
+    pub(crate) fn hold_for_test(
+        &self,
+    ) -> dekopon_concurrency::MutexGuard<'_, rusqlite::Connection> {
         self.connection.lock()
     }
 

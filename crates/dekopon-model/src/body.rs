@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use dekopon_sync::offload;
+use dekopon_concurrency::offload;
 use http_body::{Body, Frame, SizeHint};
 
 #[derive(Debug, thiserror::Error)]
@@ -110,7 +110,7 @@ struct ReadChunk {
 pub struct SliceBody {
     chunks: VecDeque<Chunk>,
     active: Option<ReadChunk>,
-    pending: Option<dekopon_sync::Offload<io::Result<ReadChunk>>>,
+    pending: Option<dekopon_concurrency::Offload<io::Result<ReadChunk>>>,
     reusable: Bytes,
     remaining: u64,
     timer: Option<SendTimer>,

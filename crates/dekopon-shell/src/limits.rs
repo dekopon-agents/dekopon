@@ -7,10 +7,10 @@ use std::{
 };
 
 use crate::window::{Counts, Window, ceiling};
+use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
 use dekopon_process::{JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
-use dekopon_sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug)]
 enum Audience {

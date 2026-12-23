@@ -254,7 +254,7 @@ async fn inbound_starts_while_reconcile_waits_for_broker_prepare() {
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     drivers.insert("dev".to_owned(), Arc::new(RecordingDriver::default()));
     let gateway = reloading_gateway(runner, path, candidate, drivers);
-    let (tx, rx) = dekopon_sync::Queue::backpressure("gateway.inbound", 2);
+    let (tx, rx) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 2);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(gateway.serve(
         rx,

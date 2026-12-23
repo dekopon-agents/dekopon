@@ -1,7 +1,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
-use dekopon_sync::{Pool, offload};
+use dekopon_concurrency::{Pool, offload};
 use dekopon_test_support::{CaptureLayer, Record};
 use tokio::sync::oneshot;
 use tracing_subscriber::prelude::*;

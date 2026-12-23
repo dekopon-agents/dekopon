@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, VmSession};
 use dekopon_model_token_governor::{
     Admission, Call, Metering, ModelUsage, Outcome, Refusal, Tokens, Via,
 };
-use dekopon_sync::Mutex;
 use thiserror::Error;
 
 const MAX_OPEN_GRANTS: usize = 4;

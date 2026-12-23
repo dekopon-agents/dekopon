@@ -1299,11 +1299,11 @@ async fn note_placeholders_remain_literal_and_detailed_counters_still_append() {
 
 fn note_adapter() -> (
     ProgressAdapter,
-    dekopon_sync::Receiver<QueuedEvent>,
+    dekopon_concurrency::Receiver<QueuedEvent>,
     Arc<super::adapter::ProgressCounters>,
 ) {
     let (events, receiver) =
-        dekopon_sync::Queue::refusing("progress.events", super::adapter::EVENT_QUEUE);
+        dekopon_concurrency::Queue::refusing("progress.events", super::adapter::EVENT_QUEUE);
     let (text, _receiver) = tokio::sync::watch::channel(StreamedText::default());
     let counters = Arc::new(super::adapter::ProgressCounters::default());
     (

@@ -1,5 +1,5 @@
 [package]
-name = "dekopon-sync"
+name = "dekopon-concurrency"
 description = "Blocking work and concurrency tracing for Dekopon"
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation = "https://docs.rs/dekopon-sync"
+documentation = "https://docs.rs/dekopon-concurrency"
 keywords = ["async", "tokio", "tracing"]
 categories = ["asynchronous", "concurrency"]
 include = ["src/**", "Cargo.toml"]

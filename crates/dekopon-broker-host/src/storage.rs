@@ -1,16 +1,16 @@
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use dekopon_concurrency::offload;
 use dekopon_core::CallUsage;
 use dekopon_storage_host::{
     Durability, Expect, FileStat, Op, OpenOptions, QueueError, QuotaLimit, StagedFile,
     StorageEvidence, StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile,
     WorkspaceSession,
 };
-use dekopon_sync::offload;
 use wasmtime::component::{Resource, ResourceTable};
 
 use crate::{StorageRejection, StoreState, bindings};
@@ -477,8 +477,8 @@ fn ws_stat(stat: dekopon_storage_host::EntryStat) -> ws::EntryStat {
 
 pub(super) fn offload_storage<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> dekopon_sync::Offload<T> {
-    let trace = dekopon_sync::OffloadTrace::capture(Some(tracing::Span::current()));
+) -> dekopon_concurrency::Offload<T> {
+    let trace = dekopon_concurrency::OffloadTrace::capture(Some(tracing::Span::current()));
     offload(move || trace.in_scope(work))
 }
 

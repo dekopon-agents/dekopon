@@ -1239,7 +1239,10 @@ pub(crate) mod tests {
         let gate = {
             let admitted = Arc::clone(&admitted);
             SendGate::new(
-                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
+                    "room.writes",
+                    (),
+                )),
                 move || {
                     admitted.fetch_add(1, Ordering::SeqCst);
                     SendDecision::Admit

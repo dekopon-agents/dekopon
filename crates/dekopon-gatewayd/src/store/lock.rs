@@ -1,6 +1,6 @@
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 
-use dekopon_sync::{FileLock, FileLockError, FileLockGuard};
+use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard};
 use rusqlite::{ErrorCode, TransactionBehavior};
 
 use super::{StoreError, SyncMode};

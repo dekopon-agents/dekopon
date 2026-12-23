@@ -5,7 +5,7 @@ use std::{
 };
 
 use dekopon_broker_protocol::{BrokerClient, ClientError, SpoolOperation};
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use tokio::runtime::Handle;
 use tracing::Instrument as _;
 
@@ -218,7 +218,7 @@ pub(crate) async fn sweep(
         let mut marked = LIVE.lock().clone();
         if let Some(journal) = journal {
             let journal = Arc::clone(journal);
-            match dekopon_sync::offload(move || journal.marked_spools()).await {
+            match dekopon_concurrency::offload(move || journal.marked_spools()).await {
                 Ok(Ok(stored)) => marked.extend(stored),
                 Ok(Err(error)) => {
                     dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: error.label(), error: &error);

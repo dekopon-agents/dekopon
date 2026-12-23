@@ -1,7 +1,7 @@
 use std::{future::poll_fn, io, sync::Arc};
 
+use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore};
 use dekopon_process::{LimitExceeded, ShellThreads, ThreadName, ThreadPermit};
-use dekopon_sync::{Mutex, Permit, Refuse, Semaphore};
 use tokio::{sync::oneshot, task::JoinSet};
 use tracing::Instrument as _;
 

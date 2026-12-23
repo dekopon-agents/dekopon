@@ -210,7 +210,7 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
     let path = dir.path().join("record.json");
     write_record(&path, u64::MAX);
     let (file, _) = dekopon_core::private_file::open_lock_file(&path).unwrap();
-    let holder = dekopon_sync::FileLock::new("test.holder", Duration::ZERO, None)
+    let holder = dekopon_concurrency::FileLock::new("test.holder", Duration::ZERO, None)
         .try_acquire(file, None)
         .unwrap();
     let capture = CaptureLayer::new();
@@ -237,7 +237,7 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
         tokio::time::timeout(Duration::from_secs(5), async {
             assert!(matches!(resolve().await, Err(SourceError::Io)));
             assert!(started.elapsed() >= Duration::from_millis(30));
-            dekopon_sync::offload(|| ()).await.unwrap();
+            dekopon_concurrency::offload(|| ()).await.unwrap();
         })
         .await
         .expect("the resolver and its blocking thread finish with the lock still held");
@@ -248,7 +248,10 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
                     &[
                         ("event", "secret_source_cause_classified"),
                         ("category", "io"),
-                        ("cause_type", std::any::type_name::<dekopon_sync::Refused>()),
+                        (
+                            "cause_type",
+                            std::any::type_name::<dekopon_concurrency::Refused>()
+                        ),
                     ]
                 )
                 .len(),

@@ -887,8 +887,8 @@ async fn concurrent_callers_spend_one_refresh_token() {
     );
 }
 
-fn hold_credential(path: &Path) -> dekopon_sync::FileLockGuard {
-    dekopon_sync::FileLock::new("test.holder", Duration::ZERO, None)
+fn hold_credential(path: &Path) -> dekopon_concurrency::FileLockGuard {
+    dekopon_concurrency::FileLock::new("test.holder", Duration::ZERO, None)
         .try_acquire(open_lock_file(path).unwrap().0, None)
         .unwrap()
 }
@@ -899,7 +899,7 @@ async fn a_busy_publish_preserves_the_old_login_and_reports_the_refusal() {
     let path = temp.path().join("auth.json");
     save_credentials(&path, &credential_fixture("acct-old", "refresh-old", 0)).unwrap();
     let holder = hold_credential(&path);
-    let publish = dekopon_sync::offload({
+    let publish = dekopon_concurrency::offload({
         let path = path.clone();
         move || {
             credential::publish::<ChatGpt>(&path, &credential_fixture("acct-new", "refresh-new", 0))
@@ -916,7 +916,7 @@ async fn a_busy_publish_preserves_the_old_login_and_reports_the_refusal() {
         matches!(result, Err(ChatGptError::LockAuth { path: sibling, source })
         if sibling == credential_lock_path(&path).unwrap()
             && source.kind() == io::ErrorKind::TimedOut
-            && source.get_ref().and_then(|error| error.downcast_ref::<dekopon_sync::Refused>())
+            && source.get_ref().and_then(|error| error.downcast_ref::<dekopon_concurrency::Refused>())
                 .is_some_and(|refused| refused.name == "credential.publish" && refused.waited >= super::LOGIN_REQUEST_TIMEOUT))
     );
     assert_eq!(
@@ -944,7 +944,7 @@ async fn a_busy_refresh_returns_the_client_timeout_without_sending_a_request() {
     let result = credential.current(&client).await;
     assert!(matches!(result, Err(ChatGptError::RefreshTask(source))
         if source.kind() == io::ErrorKind::TimedOut && source.get_ref()
-            .is_some_and(|error| error.is::<dekopon_sync::Refused>())));
+            .is_some_and(|error| error.is::<dekopon_concurrency::Refused>())));
     assert_eq!(started.elapsed(), client.timeout);
     assert!(credential.tasks.lock().is_empty());
     assert!(server.requests().is_empty());
@@ -974,7 +974,7 @@ async fn draining_stops_a_refresh_waiting_for_the_file_without_spending_the_toke
 async fn a_refresh_waiting_for_the_file_never_waits_on_itself_and_ends_at_shutdown() {
     use tracing_subscriber::prelude::*;
 
-    drop(dekopon_sync::report());
+    drop(dekopon_concurrency::report());
     let capture = dekopon_test_support::CaptureLayer::new();
     let _guard = tracing_subscriber::registry()
         .with(capture.clone())

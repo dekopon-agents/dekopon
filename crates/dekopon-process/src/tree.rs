@@ -53,11 +53,14 @@ impl CallBudget {
 }
 
 #[derive(Clone, Debug)]
-pub struct JobAssets(Arc<dekopon_sync::Mutex<Vec<u64>>>);
+pub struct JobAssets(Arc<dekopon_concurrency::Mutex<Vec<u64>>>);
 
 impl Default for JobAssets {
     fn default() -> Self {
-        Self(Arc::new(dekopon_sync::Mutex::new("job.assets", Vec::new())))
+        Self(Arc::new(dekopon_concurrency::Mutex::new(
+            "job.assets",
+            Vec::new(),
+        )))
     }
 }
 

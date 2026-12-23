@@ -4,8 +4,8 @@ use std::{
 };
 
 use dekopon_capability::{StorageRetention, StorageScope};
+use dekopon_concurrency::{FileLock, FileLockError};
 use dekopon_core::ProviderId;
-use dekopon_sync::{FileLock, FileLockError};
 
 use crate::{
     PoolIsolation, StorageHost, StorageHostError,

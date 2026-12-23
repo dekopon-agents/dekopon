@@ -5,9 +5,9 @@ use dekopon_agent::attachment::{
     ResolveFuture, ResolvedInput, TextReader,
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, NewAsset};
+use dekopon_concurrency::Mutex;
 use dekopon_core::base64::{Engine as _, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
-use dekopon_sync::Mutex;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 16;

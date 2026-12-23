@@ -4,6 +4,7 @@ use dekopon_broker_protocol::{
     NewAsset,
 };
 use dekopon_capability::AssetConstraints;
+use dekopon_concurrency::offload;
 use dekopon_core::{
     AssetNumber,
     base64::{self, Validator},
@@ -14,7 +15,6 @@ use dekopon_http_host::{
     read_decoded,
 };
 use dekopon_provider_sdk::asset::{AssetError, AssetErrorCode};
-use dekopon_sync::offload;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
@@ -63,7 +63,9 @@ pub struct AssetInputs {
     pub sends_remaining: u8,
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    pub upcalls: Option<dekopon_sync::Sender<crate::UpcallRequest, dekopon_sync::Backpressure>>,
+    pub upcalls: Option<
+        dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
+    >,
     pub hold: Option<crate::CommitHold>,
 }
 

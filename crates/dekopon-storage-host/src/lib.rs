@@ -33,8 +33,8 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use dekopon_sync::Mutex;
-use dekopon_sync::{KeyedLock, Refused};
+use dekopon_concurrency::Mutex;
+use dekopon_concurrency::{KeyedLock, Refused};
 use std::{
     collections::BTreeSet,
     fmt,

@@ -22,7 +22,7 @@ dekopon-process = { workspace = true }
 clap.workspace = true
 base64.workspace = true
 dekopon-core = { workspace = true, features = ["spawn-lock"] }
-dekopon-sync.workspace = true
+dekopon-concurrency.workspace = true
 jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true

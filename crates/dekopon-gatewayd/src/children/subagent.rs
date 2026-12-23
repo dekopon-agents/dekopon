@@ -4,8 +4,8 @@ use dekopon_agent::{
     arrival::{Lands, Shown},
     prompt::{ArrivalSource, CancellationProbe, Handoff, Seal},
 };
+use dekopon_concurrency::Mutex;
 use dekopon_process::{CancelHandle, CancelSignal, SubagentSummary};
-use dekopon_sync::Mutex;
 use tokio::sync::watch;
 
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};

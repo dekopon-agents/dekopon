@@ -39,7 +39,7 @@ pub struct OpenRouterClient {
     name: String,
     token: Redacted<String>,
     settings: Settings,
-    identity: dekopon_sync::RwLock<ModelKey>,
+    identity: dekopon_concurrency::RwLock<ModelKey>,
 }
 
 impl OpenRouterClient {
@@ -64,7 +64,7 @@ impl OpenRouterClient {
             http: InferenceHttp::new(timeout, extra_ca_bundles)?,
             endpoint: ENDPOINT.into(),
             name: model.clone(),
-            identity: dekopon_sync::RwLock::new(
+            identity: dekopon_concurrency::RwLock::new(
                 "openrouter.identity",
                 ModelKey::new(crate::model::Backend::OpenRouter, &model)
                     .with_reported(Some(model.clone())),

@@ -178,14 +178,14 @@ mod tests {
         };
         assert!(matches!(declare(None).await, Err(StopTrap::Unavailable)));
 
-        let (send, receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
+        let (send, receive) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
         drop(receive);
         assert!(matches!(
             declare(Some(send)).await,
             Err(StopTrap::ConversationClosed)
         ));
 
-        let (send, mut receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
+        let (send, mut receive) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
         let gateway = async {
             match receive.recv().await.expect("a declaration") {
                 UpcallRequest::LeftWork {

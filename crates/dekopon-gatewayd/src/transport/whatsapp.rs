@@ -4,7 +4,7 @@ pub(crate) mod tests_media;
 #[cfg(test)]
 mod tests_redelivery;
 
-use dekopon_sync::{Mutex, Permit, Refuse, Semaphore, Sender};
+use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender};
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
@@ -62,7 +62,7 @@ pub(crate) struct WhatsappTransport {
     bind: std::net::SocketAddr,
     callback_path: String,
     state: WebhookState,
-    receiver: dekopon_sync::Receiver<QueuedDelivery>,
+    receiver: dekopon_concurrency::Receiver<QueuedDelivery>,
     pending: VecDeque<QueuedDelivery>,
     driver: Arc<WhatsappDriver>,
     server: tokio::task::JoinSet<()>,
@@ -186,7 +186,7 @@ impl WhatsappTransport {
         liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         let (sender, receiver) =
-            dekopon_sync::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
+            dekopon_concurrency::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
         let http = credential_client(GRAPH_REQUEST_TIMEOUT)
             .dns_resolver(Arc::new(media::WhatsappResolver))
             .build()
@@ -251,7 +251,7 @@ impl WhatsappTransport {
 
 async fn next_delivery(
     pending: &mut VecDeque<QueuedDelivery>,
-    receiver: &mut dekopon_sync::Receiver<QueuedDelivery>,
+    receiver: &mut dekopon_concurrency::Receiver<QueuedDelivery>,
 ) -> Result<TransportEvent, TransportError> {
     loop {
         if let Some(delivery) = pending.front_mut() {
@@ -1083,8 +1083,9 @@ mod tests {
         state_and_receiver().0
     }
 
-    pub(super) fn state_and_receiver() -> (WebhookState, dekopon_sync::Receiver<QueuedDelivery>) {
-        let (sender, receiver) = dekopon_sync::Queue::refusing("whatsapp.deliveries", 4);
+    pub(super) fn state_and_receiver()
+    -> (WebhookState, dekopon_concurrency::Receiver<QueuedDelivery>) {
+        let (sender, receiver) = dekopon_concurrency::Queue::refusing("whatsapp.deliveries", 4);
         (
             WebhookState {
                 name: "wa".to_owned(),
@@ -1094,11 +1095,11 @@ mod tests {
                 phone_number_id: "456".to_owned(),
                 native: true,
                 sender,
-                seen: Arc::new(dekopon_sync::Mutex::new(
+                seen: Arc::new(dekopon_concurrency::Mutex::new(
                     "whatsapp.seen",
                     SeenIds::new(RECENT_MESSAGES),
                 )),
-                refusals: Arc::new(dekopon_sync::Mutex::new(
+                refusals: Arc::new(dekopon_concurrency::Mutex::new(
                     "whatsapp.refusals",
                     RefusalLog::new(),
                 )),

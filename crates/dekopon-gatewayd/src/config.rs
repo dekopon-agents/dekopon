@@ -16,13 +16,13 @@ use dekopon_broker_protocol::{
     DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError, ResolvedBrokerSocket, RouteKind,
     gateway_control::ConfigFile,
 };
+use dekopon_concurrency::offload;
 use dekopon_config::{Projection, ProjectionError};
 use dekopon_core::{
     AgentId, AttestedSubject, FileHygieneError, FileTier, Subject,
     fragments::{self, FragmentError, MergeRules},
     read_trusted_file,
 };
-use dekopon_sync::offload;
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
@@ -3541,7 +3541,7 @@ fn resolve_with_service(
     if config.sessions.max_concurrent == 0 {
         problems.push(ConfigProblem::InvalidSessionLimits);
     }
-    if config.sessions.max_concurrent > dekopon_sync::Semaphore::MAX_PERMITS {
+    if config.sessions.max_concurrent > dekopon_concurrency::Semaphore::MAX_PERMITS {
         problems.push(ConfigProblem::MaxConcurrentTooLarge);
     }
     if config.sessions.max_conversations == 0 {
@@ -4265,7 +4265,7 @@ pub enum ConfigProblem {
     InvalidSessionLimits,
     #[error(
         "sessions.maxConcurrent must be at most {}",
-        dekopon_sync::Semaphore::MAX_PERMITS
+        dekopon_concurrency::Semaphore::MAX_PERMITS
     )]
     MaxConcurrentTooLarge,
     #[error("sessions.maxJobs must be positive; omit it for the {DEFAULT_MAX_JOBS} default")]
