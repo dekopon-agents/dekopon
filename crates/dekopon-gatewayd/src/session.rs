@@ -630,6 +630,13 @@ impl Mailbox {
         if !turn.cancellation.running() {
             return Taken::Sealed(Seal::Stopped);
         }
+        self.line.retain(|part| {
+            let withdrawn = part.message.message_id.withdrawn();
+            if withdrawn {
+                crate::collection::disposition(&part.message.receive_span, "stopped");
+            }
+            !withdrawn
+        });
         let selected: Vec<_> = turn.selections(&self.line).collect();
         if mode.seals()
             && !self.line.iter().zip(&selected).any(|(part, selection)| {
@@ -814,7 +821,10 @@ impl Running {
                 Lands::Interrupt(who) | Lands::NextStep(who)
                     if compatible && self.company.accepts(&part.plan.voice) && !(post && held) =>
                 {
-                    if self.lead == *who || (part.scope == JoinScope::CurrentTurn && self.has(who))
+                    if self.lead == *who
+                        || (part.scope == JoinScope::CurrentTurn
+                            && !part.plan.needs_its_lead()
+                            && self.has(who))
                     {
                         Selection::Take
                     } else if post
@@ -2811,7 +2821,10 @@ async fn session_turn(
     if message.is_slack_room()
         && matches!(
             message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..)
+            MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
+                | MessageId::Follow(..)
+                | MessageId::Subagent { .. }
         )
         && let Some(table) = follow
     {
@@ -2819,21 +2832,20 @@ async fn session_turn(
             .wait_for_group_stop(&route.follow_key(&message.conversation))
             .await;
     }
+    if message.message_id.withdrawn() {
+        return MessageOutcome::Cancelled.into();
+    }
     let invited = match &message.message_id {
         MessageId::Follow(_, id) => Some((route.follow_key(&message.conversation), *id)),
-        MessageId::Subagent {
-            origin: JobOrigin::Live { cause, .. },
-            ..
-        } => cause.invitation().map(|(key, id)| (key.to_owned(), id)),
+        MessageId::Subagent { .. } => message
+            .message_id
+            .asked_under()
+            .map(|(key, id)| (key.to_owned(), id)),
         MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)
         | MessageId::Wake { .. }
-        | MessageId::Job { .. }
-        | MessageId::Subagent {
-            origin: JobOrigin::Restored,
-            ..
-        } => None,
+        | MessageId::Job { .. } => None,
     };
     let invitation = if let Some((key, id)) = invited {
         let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {

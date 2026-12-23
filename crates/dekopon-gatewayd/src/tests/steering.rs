@@ -722,11 +722,16 @@ fn stop_takes_back_only_the_stoppers_posts() {
 }
 
 fn question(from: &InboundMessage, job: u64) -> InboundMessage {
+    question_until(from, job, CancelSignal::never())
+}
+
+fn question_until(from: &InboundMessage, job: u64, stopped: CancelSignal) -> InboundMessage {
     let anchor = crate::wake::Anchor::for_job(from, &journal_route()).unwrap();
     anchor.question_inbound(
         dekopon_process::JobId::new(job),
         "which release?".to_owned(),
         None,
+        stopped,
     )
 }
 
@@ -765,6 +770,39 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     };
     assert_eq!(started.text, opened);
     assert!(active.next_or_release().is_none());
+}
+
+#[tokio::test]
+async fn a_stopped_jobs_question_reaches_no_turn() {
+    let gate = SessionGate::new(1);
+    let bound = route(model_config());
+    let key = (message("").transport, message("").conversation.key());
+    let active = held(&gate, &bound);
+    let (kill, stopped) = CancelSignal::pair();
+    let asked = question_until(&message(""), 3, stopped);
+    assert!(matches!(
+        admit(&gate, &bound, asked.clone()),
+        Admit::Steered
+    ));
+    kill.cancel();
+    assert!(matches!(
+        gate.seal_or_take(&key, &active.cancellation()),
+        crate::session::Taken::Sealed(dekopon_agent::prompt::Seal::Sealed { leftover: 0 })
+    ));
+    assert!(active.next_or_release().is_none());
+
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker(directory.path(), Vec::new()).await;
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner(broker, ModelScript::forbidden(), 1),
+        bound,
+        asked,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert!(observed.try_recv().is_err());
+    assert!(driver.replies().is_empty());
 }
 
 #[test]

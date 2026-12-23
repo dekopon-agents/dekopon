@@ -166,20 +166,11 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
     let jobs = &state.children.jobs;
     let caller = state.calls.parent(&scope).map(|call| call.origin.caller);
     let sent = match (target, caller) {
-        (Target::Parent, Some(Caller::Subagent(parent))) => match (parent, message.steer) {
-            (Parent::Blocked(_), When::NextStep | When::Interrupt) => {
-                Err(MessageRefusal::ParentWaiting)
-            }
-            (Parent::Free(_), When::Interrupt) => Err(MessageRefusal::SteeredParent),
-            (Parent::Free(job), When::NextStep) => {
-                return match ask(jobs, &scope, job, message.text, asked_in).await {
-                    Ok(landed) => text(StatusCode::OK, landed.report().to_owned()),
-                    Err(reason) => refused(&reason),
-                };
-            }
-        },
-        (Target::Parent, Some(Caller::Turn | Caller::Job(_)) | None) => {
-            Err(MessageRefusal::NoParent)
+        (Target::Parent, caller) => {
+            return match ask(jobs, &scope, caller, message, asked_in).await {
+                Ok(landed) => text(StatusCode::OK, landed.report().to_owned()),
+                Err(reason) => refused(&reason),
+            };
         }
         (Target::Job(_), Some(Caller::Subagent(Parent::Free(job)))) => {
             Err(jobs.only_the_parent(job))
@@ -210,11 +201,25 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
 async fn ask(
     jobs: &Jobs,
     scope: &Scope,
-    job: JobId,
-    text: String,
+    caller: Option<Caller>,
+    message: Message,
     asked_in: Option<TraceParent>,
 ) -> Result<Landed, MessageRefusal> {
-    let landed = match jobs.ask(job, text, asked_in) {
+    let sent = match (caller, message.steer) {
+        (Some(Caller::Subagent(Parent::Blocked(_))), When::NextStep | When::Interrupt) => {
+            Err(MessageRefusal::ParentWaiting)
+        }
+        (Some(Caller::Subagent(Parent::Free(_))), When::Interrupt) => {
+            Err(MessageRefusal::SteeredParent)
+        }
+        (Some(Caller::Subagent(Parent::Free(job))), When::NextStep) => {
+            jobs.ask(job, message.text, asked_in)
+        }
+        (Some(Caller::Turn | Caller::Job(_)) | None, When::NextStep | When::Interrupt) => {
+            Err(MessageRefusal::NoParent)
+        }
+    };
+    let landed = match sent {
         // The gateway drops the reply when no turn takes the question.
         Ok(answer) => dekopon_concurrency::wait("jobs.question", answer)
             .await
@@ -222,7 +227,7 @@ async fn ask(
         Err(reason) => Err(reason),
     };
     tracing::info!(name: "job.question", target: "job", {
-        job.id = %job,
+        job.id = caller.and_then(Caller::job).map(tracing::field::display),
         job.question.delivery = landed.as_ref().map_or("refused", |landed| landed.delivery()),
         job.question.refusal = landed.as_ref().err().map(tracing::field::display),
         agent = %scope.agent,

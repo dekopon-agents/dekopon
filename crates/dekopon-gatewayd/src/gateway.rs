@@ -578,8 +578,7 @@ impl Gateway {
         let mut follow_pending = follow::Debounce::default();
         let mut ticks = JoinSet::new();
         let mut wake_query = None;
-        let mut notices = self.runner.jobs.take_notices();
-        let mut questions = self.runner.jobs.take_questions();
+        let mut arrivals = self.runner.jobs.take_arrivals();
         tokio::pin!(shutdown);
         let mut outcome = ServeOutcome::Shutdown;
         let mut store_fatal = self.store_fatal.take();
@@ -705,39 +704,16 @@ impl Gateway {
                         }
                     }
                 },
-                Some(message) = notices.recv() => {
-                    let MessageId::Job { agent, .. } = &message.message_id else {
-                        continue;
-                    };
-                    let generation = self.active.load();
-                    let answering = generation.routes.route(&message).is_some_and(|route| {
-                        &route.agent == agent
-                    });
-                    if answering && self.drivers.contains_key(&message.transport) {
-                        self.start_session(&mut sessions, &generation, message);
-                    } else if let Some(notice) = jobs::Notice::of(&message) {
-                        notice.record("dropped");
+                Some(arrived) = arrivals.recv() => match arrived {
+                    jobs::Arrived::Finished(message) => {
+                        let generation = self.active.load();
+                        if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
+                            self.start_session(&mut sessions, &generation, message);
+                        } else if let Some(notice) = jobs::Notice::of(&message) {
+                            notice.record("dropped");
+                        }
                     }
-                },
-                Some(jobs::Question { message, landed }) = questions.recv() => {
-                    let generation = self.active.load();
-                    let answering = match &message.message_id {
-                        MessageId::Subagent { agent, .. } => generation
-                            .routes
-                            .route(&message)
-                            .is_some_and(|route| &route.agent == agent),
-                        MessageId::Native(_)
-                        | MessageId::QuestionAnswer(_)
-                        | MessageId::Github(_)
-                        | MessageId::Follow(..)
-                        | MessageId::Wake { .. }
-                        | MessageId::Job { .. } => false,
-                    };
-                    if answering {
-                        self.start_session_with_ticket(&mut sessions, &generation, message, Some(session::Asker::Subagent(landed)), None);
-                    } else {
-                        collection::disposition(&message.receive_span, "route-lost");
-                    }
+                    jobs::Arrived::Asked(question) => self.start_question(&mut sessions, question),
                 },
                 event = receiver.recv(), if controls.len() < crate::INBOUND_BUFFER => {
                     let Some(event) = event else {
@@ -815,8 +791,7 @@ impl Gateway {
         {
             outcome = ended;
         }
-        drop(notices);
-        drop(questions);
+        drop(arrivals);
         collector.shutdown();
         drop(follow_pending);
         self.runner.jobs.seal();
@@ -1524,6 +1499,46 @@ impl Gateway {
         );
     }
 
+    fn start_question(
+        &self,
+        sessions: &mut JoinSet<()>,
+        jobs::Question { message, landed }: jobs::Question,
+    ) {
+        let generation = self.active.load();
+        let refused = if message.message_id.withdrawn() {
+            Some("stopped")
+        } else if !answers(&generation, &message) {
+            Some("route-lost")
+        } else if self.invitation_lapsed(&message) {
+            Some("follow-inactive")
+        } else {
+            None
+        };
+        match refused {
+            Some(reason) => collection::disposition(&message.receive_span, reason),
+            None => self.start_session_with_ticket(
+                sessions,
+                &generation,
+                message,
+                Some(session::Asker::Subagent(landed)),
+                None,
+            ),
+        }
+    }
+
+    fn invitation_lapsed(&self, message: &InboundMessage) -> bool {
+        message
+            .message_id
+            .asked_under()
+            .is_some_and(|(key, invitation)| {
+                self.runner.follow.as_ref().is_none_or(|table| {
+                    table
+                        .running_invitation(key.to_owned(), invitation)
+                        .is_none()
+                })
+            })
+    }
+
     fn start_session(
         &self,
         sessions: &mut JoinSet<()>,
@@ -1623,11 +1638,7 @@ impl Gateway {
             None,
         );
         let generation = self.active.load();
-        let answering = generation
-            .routes
-            .route(&message)
-            .is_some_and(|route| &route.agent == anchor.agent());
-        if answering && self.drivers.contains_key(&message.transport) {
+        if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
             self.start_session_with_ticket(sessions, &generation, message, None, Some(ticket));
         } else {
             if let Some(notice) = jobs::Notice::of(&message) {
@@ -1671,6 +1682,21 @@ fn persist_follow_leave(
             ),
         }
     }
+}
+
+fn answers(generation: &ServingGeneration, message: &InboundMessage) -> bool {
+    let agent = match &message.message_id {
+        MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => agent,
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Follow(..)
+        | MessageId::Wake { .. } => return false,
+    };
+    generation
+        .routes
+        .route(message)
+        .is_some_and(|route| &route.agent == agent)
 }
 
 async fn run_routed_delivery(

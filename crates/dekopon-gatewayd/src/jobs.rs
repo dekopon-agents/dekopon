@@ -91,6 +91,7 @@ struct Row {
     ended_by_invitation: bool,
     unstopped_work: Option<Arc<WorkScope>>,
     cancel: Option<CancelHandle>,
+    stopped: CancelSignal,
     stop: Option<Stop>,
     stopped_by_owner: bool,
     waiters: usize,
@@ -212,6 +213,7 @@ impl Table {
             ended_by_invitation: false,
             unstopped_work: None,
             cancel: None,
+            stopped: CancelSignal::never(),
             stop: None,
             stopped_by_owner: false,
             waiters: 0,
@@ -260,10 +262,8 @@ pub(crate) struct Jobs {
     permits: Semaphore<Refuse>,
     maximum: usize,
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
-    notices: Sender<InboundMessage, Refuse>,
-    notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<InboundMessage>>>,
-    questions: Sender<Question, Refuse>,
-    question_receiver: Mutex<Option<dekopon_concurrency::Receiver<Question>>>,
+    notices: Sender<Arrived, Refuse>,
+    notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<Arrived>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
 }
@@ -302,8 +302,9 @@ impl Jobs {
         reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
-        let (notices, receiver) = dekopon_concurrency::Queue::refusing("jobs.notices", maximum);
-        let (questions, asked) = dekopon_concurrency::Queue::refusing("jobs.questions", maximum);
+        // Every running job can have a question and then its result waiting.
+        let (notices, receiver) =
+            dekopon_concurrency::Queue::refusing("jobs.notices", maximum.saturating_mul(2));
         Self {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
@@ -316,8 +317,6 @@ impl Jobs {
             thread_owner,
             notices,
             notice_receiver: Mutex::new("jobs.notice_receiver", Some(receiver)),
-            questions,
-            question_receiver: Mutex::new("jobs.question_receiver", Some(asked)),
             durable: None,
             left_work: Arc::default(),
         }
@@ -347,18 +346,16 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn take_notices(&self) -> dekopon_concurrency::Receiver<InboundMessage> {
+    pub(crate) fn take_arrivals(&self) -> dekopon_concurrency::Receiver<Arrived> {
         self.notice_receiver
             .lock()
             .take()
             .expect("one serve loop owns job notices")
     }
 
-    pub(crate) fn take_questions(&self) -> dekopon_concurrency::Receiver<Question> {
-        self.question_receiver
-            .lock()
-            .take()
-            .expect("one serve loop owns subagent questions")
+    #[cfg(test)]
+    pub(crate) fn take_notices(&self) -> tests::Notices {
+        tests::Notices(self.take_arrivals())
     }
 
     #[cfg(test)]
@@ -424,6 +421,7 @@ impl Jobs {
         );
         row.invitation = invitation.cloned();
         row.cancel = Some(handle);
+        row.stopped = signal.clone();
         let id = row.id;
         drop(table);
         Ok(Admitted {
@@ -532,9 +530,11 @@ impl Jobs {
                 if let MessageId::Job { receipt, .. } = &mut message.message_id {
                     *receipt = Some(JobNotice { result, metadata });
                 }
-                if let Err(error) = self.notices.try_send(message)
-                    && let Some(notice) = Notice::of(&error.into_inner())
+                let notice = Notice::of(&message);
+                if let Err(error) = self.notices.try_send(Arrived::Finished(message))
+                    && let Some(notice) = notice
                 {
+                    tracing::debug!(%error, job.id = %id, "gateway.job.notice.unsent");
                     notice.record("dropped");
                 }
             }
@@ -755,7 +755,7 @@ impl Jobs {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
         }
-        let anchor = {
+        let (anchor, stopped) = {
             let table = self.table.lock();
             let row = table
                 .rows
@@ -763,17 +763,19 @@ impl Jobs {
                 .find(|row| row.id == id)
                 .ok_or(MessageRefusal::ParentBusy)?;
             row.takes_questions()?;
-            row.anchor.clone()
+            (row.anchor.clone(), row.stopped.clone())
         };
         let (landed, answer) = oneshot::channel();
         let question = Question {
-            message: anchor.question_inbound(id, text, asked_in),
+            message: anchor.question_inbound(id, text, asked_in, stopped),
             landed,
         };
-        self.questions.try_send(question).map_err(|error| {
-            tracing::debug!(%error, job.id = %id, "gateway.question.unsent");
-            MessageRefusal::ParentBusy
-        })?;
+        self.notices
+            .try_send(Arrived::Asked(question))
+            .map_err(|error| {
+                tracing::debug!(%error, job.id = %id, "gateway.question.unsent");
+                MessageRefusal::ParentBusy
+            })?;
         Ok(answer)
     }
 
@@ -895,6 +897,11 @@ pub(crate) enum MessageRefusal {
         "the invitation your parent agent worked under has ended; put this in your final answer"
     )]
     InvitationEnded,
+}
+
+pub(crate) enum Arrived {
+    Finished(InboundMessage),
+    Asked(Question),
 }
 
 pub(crate) struct Question {
@@ -1691,6 +1698,34 @@ pub(crate) mod tests {
 
         fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
             CapabilityCallResult::Succeeded
+        }
+    }
+
+    pub(crate) struct Notices(pub(crate) dekopon_concurrency::Receiver<Arrived>);
+
+    impl Notices {
+        pub(crate) async fn question(&mut self) -> Question {
+            match self.0.recv().await.expect("a question") {
+                Arrived::Asked(question) => question,
+                Arrived::Finished(notice) => panic!("a result: {}", notice.text),
+            }
+        }
+
+        fn finished(arrived: Arrived) -> InboundMessage {
+            match arrived {
+                Arrived::Finished(notice) => notice,
+                Arrived::Asked(question) => panic!("a question: {}", question.message.text),
+            }
+        }
+
+        pub(crate) async fn recv(&mut self) -> Option<InboundMessage> {
+            self.0.recv().await.map(Self::finished)
+        }
+
+        pub(crate) fn try_recv(
+            &mut self,
+        ) -> Result<InboundMessage, tokio::sync::mpsc::error::TryRecvError> {
+            self.0.try_recv().map(Self::finished)
         }
     }
 

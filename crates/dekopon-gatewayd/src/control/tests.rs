@@ -1807,7 +1807,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
     let no_jobs = "a subagent has no jobs of its own; put this in your final answer";
     let nobody = "no agent started you, so 0 reaches nobody; use a job number from jobs";
     let (job, parent) = crate::jobs::tests::Job::with_call().await;
-    let mut questions = job.fixture.children.jobs.take_questions();
+    let mut questions = job.fixture.children.jobs.take_notices();
     let listener = Subagents::serve(&job.fixture).await;
     let ask = json!({"text":"which release?"});
     let child = job.fixture.subagent_of(&parent);
@@ -1831,7 +1831,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
         ),
     ] {
         let (reply, ()) = tokio::join!(listener.message(&child.scope, "0", ask.clone()), async {
-            let question = questions.recv().await.unwrap();
+            let question = questions.question().await;
             assert_eq!(question.message.text, "which release?");
             assert_eq!(question.message.subject.name(), &child.scope.subject);
             assert!(matches!(
@@ -1844,7 +1844,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
         assert_eq!(reply, (200, report.to_owned()));
     }
     let (reply, ()) = tokio::join!(listener.message(&child.scope, "0", ask.clone()), async {
-        drop(questions.recv().await.unwrap());
+        drop(questions.question().await);
     });
     assert_eq!(reply, (429, busy.to_owned()));
 
@@ -1899,6 +1899,58 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
         listener.message(&child.scope, "0", ask).await,
         (429, busy.to_owned())
     );
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_question_is_recorded_with_where_it_landed_or_why_not() {
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let mut questions = job.fixture.children.jobs.take_notices();
+    let listener = Subagents::serve(&job.fixture).await;
+    let child = job.fixture.subagent_of(&parent);
+    let nested = job.fixture.subagent_of(&child.scope);
+    let tree = job.fixture.tree(Duration::from_secs(60));
+    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let foreground = job.fixture.subagent_of(&turn.scope);
+    let waiting =
+        "the script that started you is waiting for you to finish; put this in your final answer";
+    let steer = "--steer reaches only a subagent; send this to 0 without it";
+    let (ask, steered) = (
+        json!({"text":"which release?"}),
+        json!({"text":"which release?", "steer":true}),
+    );
+    for (sender, body, id, delivery, refusal) in [
+        (&child.scope, &ask, Some("1"), "new-turn", None),
+        (&child.scope, &steered, Some("1"), "refused", Some(steer)),
+        (&nested.scope, &ask, Some("1"), "refused", Some(waiting)),
+        (&foreground.scope, &ask, None, "refused", Some(waiting)),
+    ] {
+        let bytes = serde_json::to_vec(body).unwrap();
+        let token = listener.token(MESSAGE_OPERATION, sender.clone(), &bytes);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{MESSAGE_PATH}/0"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(bytes))
+            .unwrap();
+        let (capture, _guard) = crate::tests::capture_spans();
+        let mut router = listener.router.clone();
+        let answer = async {
+            if refusal.is_none() {
+                let question = questions.question().await;
+                question.landed.send(crate::jobs::Landed::NewTurn).unwrap();
+            }
+        };
+        let (response, ()) =
+            tokio::join!(tower_service::Service::call(&mut router, request), answer);
+        assert_eq!(response.unwrap().status().is_success(), refusal.is_none());
+        let records = capture.events_where("job", &[("message", "job.question")]);
+        assert_eq!(records.len(), 1, "{delivery} {refusal:?}");
+        assert_eq!(records[0].field("job.id"), id);
+        assert_eq!(records[0].field("job.question.delivery"), Some(delivery));
+        assert_eq!(records[0].field("job.question.refusal"), refusal);
+    }
     job.stop().await;
 }
 

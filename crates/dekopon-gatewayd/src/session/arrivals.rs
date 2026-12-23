@@ -395,6 +395,16 @@ impl Plan {
         }
     }
 
+    // Its answer goes out as the turn's lead, who can message only their own jobs.
+    pub(super) fn needs_its_lead(&self) -> bool {
+        match &self.voice {
+            Voice::Said(Speaker::Subagent(_)) => true,
+            Voice::Said(Speaker::Person(_) | Speaker::PreviewOf(_) | Speaker::ParentAgent(_))
+            | Voice::Result
+            | Voice::Fact => false,
+        }
+    }
+
     pub(super) fn asks_for(&self) -> Option<&Subject> {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),

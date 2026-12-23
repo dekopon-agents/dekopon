@@ -167,10 +167,62 @@ pub(crate) enum MessageId {
         origin: crate::session::JobOrigin,
         job: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
+        asked: std::time::SystemTime,
+        stopped: dekopon_process::CancelSignal,
     },
 }
 
 impl MessageId {
+    pub(crate) fn withdrawn(&self) -> bool {
+        match self {
+            Self::Subagent { stopped, .. } => stopped.is_cancelled(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. }
+            | Self::Job { .. } => false,
+        }
+    }
+
+    pub(crate) fn asked_under(&self) -> Option<(&str, u64)> {
+        use crate::session::JobOrigin;
+        match self {
+            Self::Subagent {
+                origin: JobOrigin::Live { cause, .. },
+                ..
+            } => cause.invitation(),
+            Self::Subagent {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) fn room_id(&self) -> Option<String> {
+        match self {
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
+            Self::Subagent { job, asked, .. } => {
+                // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
+                let at = asked
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                Some(format!(
+                    "{}.{:06}-job-{job}",
+                    at.as_secs(),
+                    at.subsec_micros()
+                ))
+            }
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+        }
+    }
+
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
