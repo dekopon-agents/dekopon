@@ -248,9 +248,8 @@ fn quoting_an_array_renders_into_one_buffer() {
     let (outcome, growth) = peak_growth(
         &alone,
         &format!(
-            "{}; a=$(printf '[{}]' {}); mark; y=\"$a\"; echo reached",
+            "{}; a=({}); mark; y=\"${{a[@]}}\"; echo reached",
             doubled(15),
-            ["\"%s\""; 8].join(","),
             "\"$s\" ".repeat(8),
         ),
     );
@@ -339,16 +338,12 @@ fn nested_prefix_appends_hold_no_copy_while_their_word_runs() {
 }
 
 #[test]
-fn an_amplifying_json_capture_is_refused_before_its_tree_is_built() {
+fn a_json_capture_costs_its_text() {
     let alone = SERIAL.lock();
-    let text = format!("[{}0]", "0,".repeat(256 * 1024));
-    let (outcome, growth) = peak_growth(&alone, &format!("x=$(echo '{text}'); echo reached"));
-    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
-    assert_eq!(
-        (outcome.exit_code, outcome.output.as_str()),
-        (refused.exit_code, refused.output.as_str()),
-        "{outcome:?}"
-    );
+    let text = format!("[{}0]", "0,".repeat(128 * 1024));
+    let (outcome, growth) = peak_growth(&alone, &format!("x=$(echo '{text}'); echo ${{#x}}"));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, text.len().to_string());
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
 }
 
@@ -356,14 +351,12 @@ fn an_amplifying_json_capture_is_refused_before_its_tree_is_built() {
 fn reading_an_element_or_the_count_does_not_copy_the_array() {
     let alone = SERIAL.lock();
     const ELEMENTS: usize = 20_000;
-    let array = format!("[{}]", vec!["0"; ELEMENTS].join(","));
-    let copy = ELEMENTS * size_of::<serde_json::Value>();
+    let array = vec!["0"; ELEMENTS].join(" ");
+    let copy = ELEMENTS * size_of::<Option<String>>();
     for read in ["${x[0]}", "${#x[@]}", "${#x}"] {
         let reads = vec![format!("y={read}"); 1000].join(" ");
-        let (outcome, allocated) = allocated_since_mark(
-            &alone,
-            &format!("x=$(echo '{array}'); mark; {reads}; echo reached"),
-        );
+        let (outcome, allocated) =
+            allocated_since_mark(&alone, &format!("x=({array}); mark; {reads}; echo reached"));
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
         assert_eq!(outcome.output, "reached");
         assert!(
