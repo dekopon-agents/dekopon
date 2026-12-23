@@ -23,7 +23,11 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
-- **Breaking:** a shell variable that holds JSON is plain text, as in Bash. `x=$(command)` then `${x[name]}` used to read a field; it now reads index 0, returns the whole JSON and reports no error, so a check like `[ "${x[isDraft]}" = true ]` never passes. Use `echo "$x" | jq -r .name` instead, and `echo "$x" | jq -rc '.[]' | while IFS= read -r item; do ...; done` where a script looped over `"${x[@]}"`.
+- **Breaking:** `$(command)` keeps the text a command printed, as in Bash, where it used to keep parsed JSON. Scripts that relied on the old value change without an error:
+  - `[ -z "$x" ]` and `${x:-none}` no longer treat `[]` or `{}` as empty, and `${#x}` counts characters. Use `echo "$x" | jq length`.
+  - `for i in $x` and `"${x[@]}"` no longer run once per item of a JSON list. Use `echo "$x" | jq -r '.[]'`, or `echo "$x" | jq -rc '.[]' | while IFS= read -r item; do ...; done` when items hold spaces or objects.
+  - `${x[name]}` returns the whole JSON, so `[ "${x[isDraft]}" = true ]` never passes. Use `echo "$x" | jq -r .name`.
+  - In a function, `local x=$(... | jq -r .id)` keeps `null` where it used to become empty. Use `jq -r '.id // empty'`.
 - `grep` refuses more than 65,536 patterns and `cut` more than 65,536 positions, and says so.
 - Agents see the `wake` and `ask` help pages in the shell tool's text where they hold the grants, and the tool shows a more useful example, names `awk` and explains exit code 126 better.
 - `dekopon --help` ends with worked examples for settings, listing models and starting a subagent, and `wake --help` covers time zones and repeating checks.
