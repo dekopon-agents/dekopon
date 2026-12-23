@@ -1155,9 +1155,11 @@ impl Gateway {
         let Some(slack) = driver.slack() else {
             return false;
         };
-        let edits = slack.cancel_questions(request, scope);
-        if edits.is_empty() {
+        let Some(edits) = slack.cancel_questions(request, scope) else {
             return false;
+        };
+        if edits.is_empty() {
+            return true;
         }
         if let Some(permit) = self.runner.gate.refusal() {
             tasks.spawn(
