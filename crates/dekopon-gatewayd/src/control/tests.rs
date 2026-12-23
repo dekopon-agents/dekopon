@@ -704,6 +704,7 @@ async fn mounted_broker(
     pin: LoopbackHttpsPin,
     signer: ConfirmedKey,
 ) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
     let capability: CapabilityId = CAPABILITY.parse().unwrap();
     let actor = "alice".parse::<PrincipalId>().unwrap();
     let provider = "gateway-control"
@@ -928,6 +929,7 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
 
 #[tokio::test]
 async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
+    dekopon_broker_host::enable_test_component_memoization();
     let provider = BrokerProviderRegistry::load(
         [dekopon_test_support::provider_fixture(
             "gateway-control-provider.wasm",

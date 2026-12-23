@@ -1,2 +1,7 @@
 [patch.crates-io]
 wasmtime = { git = "https://github.com/dekopon-agents/wasmtime", rev = "5c6c4e61bacf8467b65a2bdc6be4279da8c0510e" }
+
+# The fork patches Cranelift, so its own tests keep the assertions the workspace profile turns off.
+[profile.dev.package.cranelift-codegen]
+debug-assertions = true
+overflow-checks = true
