@@ -1,7 +1,8 @@
 use super::*;
 use dekopon_agent::prompt::ScriptRuntime;
 use dekopon_broker_protocol::WorkSink;
-use tokio::sync::{mpsc, oneshot};
+use dekopon_sync::{Backpressure, Sender};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber as _;
 
@@ -274,7 +275,7 @@ pub(super) struct Request {
 }
 
 pub(super) struct Drain {
-    requests: mpsc::Sender<Request>,
+    requests: Sender<Request, Backpressure>,
     runtime: tokio::runtime::Handle,
     cancellation: SessionCancellation,
 }
@@ -304,11 +305,11 @@ impl Drain {
 pub(super) fn channel(
     mapped: bool,
     cancellation: &SessionCancellation,
-) -> (Option<Drain>, Option<mpsc::Receiver<Request>>) {
+) -> (Option<Drain>, Option<dekopon_sync::Receiver<Request>>) {
     if !mapped {
         return (None, None);
     }
-    let (requests, receiver) = mpsc::channel(1);
+    let (requests, receiver) = dekopon_sync::Queue::backpressure("participants.drain", 1);
     (
         Some(Drain {
             requests,
@@ -344,7 +345,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn start(requests: Option<mpsc::Receiver<Request>>, inputs: Inputs) -> Self {
+    pub(super) fn start(requests: Option<dekopon_sync::Receiver<Request>>, inputs: Inputs) -> Self {
         let mut tasks = JoinSet::new();
         let stop = requests.map(|mut requests| {
             let (stop, stopped) = oneshot::channel();
@@ -680,7 +681,7 @@ mod tests {
             calls: CallBudget::new(4),
             progress: Arc::new(Quiet),
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
-            work: WorkSink::new(|_, _| {}),
+            work: WorkSink::new(|_, _, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
         let threads = ShellThreads::new(2, tokio::runtime::Handle::current());

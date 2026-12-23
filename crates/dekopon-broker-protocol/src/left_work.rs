@@ -1,13 +1,12 @@
 use std::{fmt, sync::Arc};
 
-use dekopon_core::CapabilityId;
+use dekopon_core::{CapabilityId, SecretDrn, SecretUseProposal};
 pub use dekopon_provider_sdk::provider::WorkPhase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Attestation;
 
-// The capability and its input both end the work and name it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LeftWork {
@@ -16,18 +15,27 @@ pub struct LeftWork {
     pub input: Value,
 }
 
-type Declare = dyn Fn(&Attestation, LeftWork) + Send + Sync;
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkLogin {
+    Default(SecretDrn),
+    Named(SecretUseProposal),
+}
+
+type Declare = dyn Fn(&Attestation, LeftWork, Option<WorkLogin>) + Send + Sync;
 
 #[derive(Clone)]
 pub struct WorkSink(Arc<Declare>);
 
 impl WorkSink {
-    pub fn new(declare: impl Fn(&Attestation, LeftWork) + Send + Sync + 'static) -> Self {
+    pub fn new(
+        declare: impl Fn(&Attestation, LeftWork, Option<WorkLogin>) + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(declare))
     }
 
-    pub(super) fn declare(&self, claim: &Attestation, work: LeftWork) {
-        (self.0)(claim, work);
+    pub(super) fn declare(&self, claim: &Attestation, work: LeftWork, login: Option<WorkLogin>) {
+        (self.0)(claim, work, login);
     }
 }
 

@@ -4,7 +4,7 @@ pub(crate) mod tests_media;
 #[cfg(test)]
 mod tests_redelivery;
 
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Permit, Refuse, Semaphore, Sender};
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
@@ -27,7 +27,6 @@ use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind}
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{Instrument as _, Span};
 
 use crate::{
@@ -63,7 +62,7 @@ pub(crate) struct WhatsappTransport {
     bind: std::net::SocketAddr,
     callback_path: String,
     state: WebhookState,
-    receiver: mpsc::Receiver<QueuedDelivery>,
+    receiver: dekopon_sync::Receiver<QueuedDelivery>,
     pending: VecDeque<QueuedDelivery>,
     driver: Arc<WhatsappDriver>,
     server: tokio::task::JoinSet<()>,
@@ -77,11 +76,11 @@ struct WebhookState {
     waba_id: String,
     phone_number_id: String,
     native: bool,
-    sender: mpsc::Sender<QueuedDelivery>,
+    sender: Sender<QueuedDelivery, Refuse>,
     seen: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
-    queue_capacity: Arc<Semaphore>,
-    concurrency: Arc<Semaphore>,
+    queue_capacity: Arc<Semaphore<Refuse>>,
+    concurrency: Arc<Semaphore<Refuse>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,7 +164,7 @@ fn refuse(state: &WebhookState, refusal: Refusal, status: StatusCode) -> Respons
 
 struct QueuedDelivery {
     messages: VecDeque<InboundMessage>,
-    _capacity: OwnedSemaphorePermit,
+    _capacity: Permit,
 }
 
 impl WhatsappTransport {
@@ -186,7 +185,8 @@ impl WhatsappTransport {
         access_token: String,
         liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
-        let (sender, receiver) = mpsc::channel(WEBHOOK_QUEUE);
+        let (sender, receiver) =
+            dekopon_sync::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
         let http = credential_client(GRAPH_REQUEST_TIMEOUT)
             .dns_resolver(Arc::new(media::WhatsappResolver))
             .build()
@@ -213,8 +213,14 @@ impl WhatsappTransport {
                 sender,
                 seen: Arc::new(Mutex::new("whatsapp.seen", SeenIds::new(RECENT_MESSAGES))),
                 refusals: Arc::new(Mutex::new("whatsapp.refusals", RefusalLog::new())),
-                queue_capacity: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGES)),
-                concurrency: Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENCY)),
+                queue_capacity: Arc::new(Semaphore::refusing(
+                    "whatsapp.queued",
+                    MAX_QUEUED_MESSAGES,
+                )),
+                concurrency: Arc::new(Semaphore::refusing(
+                    "whatsapp.concurrency",
+                    MAX_WEBHOOK_CONCURRENCY,
+                )),
             },
             receiver,
             pending: VecDeque::new(),
@@ -245,7 +251,7 @@ impl WhatsappTransport {
 
 async fn next_delivery(
     pending: &mut VecDeque<QueuedDelivery>,
-    receiver: &mut mpsc::Receiver<QueuedDelivery>,
+    receiver: &mut dekopon_sync::Receiver<QueuedDelivery>,
 ) -> Result<TransportEvent, TransportError> {
     loop {
         if let Some(delivery) = pending.front_mut() {
@@ -334,7 +340,7 @@ async fn verify_subscription(
 }
 
 async fn receive_webhook(State(state): State<WebhookState>, request: Request) -> Response {
-    let Ok(permit) = Arc::clone(&state.concurrency).try_acquire_owned() else {
+    let Ok(permit) = state.concurrency.try_acquire() else {
         return refuse(&state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
     };
     let received = receive_span(ChatTransportKind::Whatsapp);
@@ -352,7 +358,7 @@ async fn receive_webhook(State(state): State<WebhookState>, request: Request) ->
 async fn process_webhook(
     state: &WebhookState,
     request: Request,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: Permit,
     received: &Span,
 ) -> Response {
     let body = match webhook::verified_body(request, state.app_secret.expose()).await {
@@ -392,8 +398,7 @@ async fn process_webhook(
         return content_free(StatusCode::OK);
     }
     let permit_count = u32::try_from(messages.len()).expect("delivery bound fits u32");
-    let Ok(capacity) = Arc::clone(&state.queue_capacity).try_acquire_many_owned(permit_count)
-    else {
+    let Ok(capacity) = state.queue_capacity.try_acquire_many(permit_count) else {
         return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
     };
     let Ok(sender_permit) = state.sender.try_reserve() else {
@@ -1078,8 +1083,8 @@ mod tests {
         state_and_receiver().0
     }
 
-    pub(super) fn state_and_receiver() -> (WebhookState, mpsc::Receiver<QueuedDelivery>) {
-        let (sender, receiver) = mpsc::channel(4);
+    pub(super) fn state_and_receiver() -> (WebhookState, dekopon_sync::Receiver<QueuedDelivery>) {
+        let (sender, receiver) = dekopon_sync::Queue::refusing("whatsapp.deliveries", 4);
         (
             WebhookState {
                 name: "wa".to_owned(),
@@ -1097,8 +1102,11 @@ mod tests {
                     "whatsapp.refusals",
                     RefusalLog::new(),
                 )),
-                queue_capacity: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGES)),
-                concurrency: Arc::new(Semaphore::new(1)),
+                queue_capacity: Arc::new(Semaphore::refusing(
+                    "whatsapp.queued",
+                    MAX_QUEUED_MESSAGES,
+                )),
+                concurrency: Arc::new(Semaphore::refusing("whatsapp.concurrency", 1)),
             },
             receiver,
         )
@@ -1164,10 +1172,7 @@ mod tests {
         let first = process_webhook(
             &state,
             signed_request(&body),
-            Arc::clone(&state.concurrency)
-                .acquire_owned()
-                .await
-                .expect("permit"),
+            state.concurrency.try_acquire().expect("permit"),
             &received(),
         )
         .await;
@@ -1183,10 +1188,7 @@ mod tests {
                 .header("x-hub-signature-256", signature(b"secret", &body))
                 .body(Body::from(changed))
                 .expect("request"),
-            Arc::clone(&state.concurrency)
-                .acquire_owned()
-                .await
-                .expect("permit"),
+            state.concurrency.try_acquire().expect("permit"),
             &received(),
         )
         .await;
@@ -1200,10 +1202,7 @@ mod tests {
                 .header("x-hub-signature-256", signature(b"secret", &body))
                 .body(Body::from(body.clone()))
                 .expect("request"),
-            Arc::clone(&state.concurrency)
-                .acquire_owned()
-                .await
-                .expect("permit"),
+            state.concurrency.try_acquire().expect("permit"),
             &received(),
         )
         .await;
@@ -1222,10 +1221,7 @@ mod tests {
             let response = process_webhook(
                 &state,
                 builder.body(Body::from(body.clone())).expect("request"),
-                Arc::clone(&state.concurrency)
-                    .acquire_owned()
-                    .await
-                    .expect("permit"),
+                state.concurrency.try_acquire().expect("permit"),
                 &received(),
             )
             .await;
@@ -1245,27 +1241,21 @@ mod tests {
         }))
         .expect("json");
         let (mut state, mut receiver) = state_and_receiver();
-        state.queue_capacity = Arc::new(Semaphore::new(0));
+        state.queue_capacity = Arc::new(Semaphore::refusing("whatsapp.queued", 0));
         let saturated = process_webhook(
             &state,
             signed_request(&body),
-            Arc::clone(&state.concurrency)
-                .acquire_owned()
-                .await
-                .expect("permit"),
+            state.concurrency.try_acquire().expect("permit"),
             &received(),
         )
         .await;
         assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        state.queue_capacity.add_permits(1);
+        state.queue_capacity.resize(1);
         let retried = process_webhook(
             &state,
             signed_request(&body),
-            Arc::clone(&state.concurrency)
-                .acquire_owned()
-                .await
-                .expect("permit"),
+            state.concurrency.try_acquire().expect("permit"),
             &received(),
         )
         .await;
@@ -1295,10 +1285,7 @@ mod tests {
         let response = process_webhook(
             &state,
             signed_request(&body),
-            Arc::clone(&state.concurrency)
-                .acquire_owned()
-                .await
-                .expect("permit"),
+            state.concurrency.try_acquire().expect("permit"),
             &received(),
         )
         .await;

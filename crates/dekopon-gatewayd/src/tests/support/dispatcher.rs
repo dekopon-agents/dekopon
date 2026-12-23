@@ -10,7 +10,7 @@ pub(crate) async fn serve<F>(
     identities: Arc<BTreeMap<String, TransportIdentity>>,
     drivers: Arc<BTreeMap<String, Arc<dyn ChatDriver>>>,
     stop_words: Arc<Vec<String>>,
-    receiver: mpsc::Receiver<TransportEvent>,
+    receiver: dekopon_sync::Receiver<TransportEvent>,
     shutdown: F,
     grace: Duration,
     collector: crate::collection::Collector,

@@ -1861,7 +1861,7 @@ impl BrokerLeg {
             Err(limit) => {
                 let refused = ScriptOutcome::refused(limit);
                 let exit = exited(refused.exit_code.get(), "");
-                deliver_stdout(stdout, refused.output).await;
+                deliver_stdout(stdout, refused.output.as_bytes()).await;
                 return exit;
             }
         };
@@ -1911,8 +1911,14 @@ impl BrokerLeg {
             );
             return exited(CHILD_PANICKED, "dekopon-shell: the child script panicked");
         };
-        let exit = exited(outcome.exit_code.get(), "");
-        deliver_stdout(stdout, outcome.output).await;
+        let mut exit = exited(outcome.exit_code.get(), "");
+        if outcome.dropped_bytes != 0 {
+            exit.stderr = format!(
+                "dekopon-shell: child output truncated, dropped {} bytes",
+                outcome.dropped_bytes
+            );
+        }
+        deliver_stdout(stdout, &outcome.output).await;
         exit
     }
 }
@@ -1932,11 +1938,8 @@ fn upcall_scope<'env, T>(
 }
 
 #[cfg(unix)]
-async fn deliver_stdout(stdout: OwnedFd, mut text: String) {
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    if let Err(error) = write_child_stdout(stdout, text.as_bytes()).await {
+async fn deliver_stdout(stdout: OwnedFd, bytes: &[u8]) {
+    if let Err(error) = write_child_stdout(stdout, bytes).await {
         tracing::debug!(
             event = "gateway_child_stdout_unread",
             error = %error,
@@ -1992,7 +1995,11 @@ async fn pump_child_stdin(source: OwnedFd, sink: std::os::unix::net::UnixStream)
 async fn write_child_stdout(stdout: OwnedFd, bytes: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     let mut stdout = nonblocking(std::os::unix::net::UnixStream::from(stdout))?;
-    stdout.write_all(bytes).await
+    stdout.write_all(bytes).await?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        stdout.write_all(b"\n").await?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -3254,7 +3261,7 @@ mod tests {
                 BrokerClient, BrokerRequest, BrokerResponse, CallUsage, ChatScopeClaim,
                 ChatTransportKind, ChildUsage, Conversation, ConversationKind, DescriptorStream,
                 FrameLimits, InvocationOutcome, InvocationResult, ProtocolVersion, RequestEnvelope,
-                ResponseEnvelope, TraceParent, Trigger, UpcallStdin,
+                ResponseEnvelope, TraceParent, Trigger, UpcallExit, UpcallStdin,
             };
             use dekopon_process::CancelSignal;
             use dekopon_process::ExitCode;
@@ -3341,14 +3348,11 @@ mod tests {
                 }
 
                 async fn child_exit(&mut self, stdout: UnixStream) -> (String, u8) {
-                    let (text, status, _) = self.child_exit_usage(stdout).await;
-                    (text, status)
+                    let (text, exit) = self.child_result(stdout).await;
+                    (text, exit.status)
                 }
 
-                async fn child_exit_usage(
-                    &mut self,
-                    mut stdout: UnixStream,
-                ) -> (String, u8, ChildUsage) {
+                async fn child_result(&mut self, mut stdout: UnixStream) -> (String, UpcallExit) {
                     let mut text = String::new();
                     stdout
                         .read_to_string(&mut text)
@@ -3359,10 +3363,22 @@ mod tests {
                         .read_frame::<RequestEnvelope>(FrameLimits::default())
                         .await
                         .expect("the gateway answers the upcall");
-                    let BrokerRequest::UpcallResult { status, usage, .. } = request.request else {
+                    let BrokerRequest::UpcallResult {
+                        status,
+                        stderr,
+                        usage,
+                    } = request.request
+                    else {
                         panic!("expected an upcall result");
                     };
-                    (text, status, usage)
+                    (
+                        text,
+                        UpcallExit {
+                            status,
+                            stderr,
+                            usage,
+                        },
+                    )
                 }
 
                 async fn answer(self, outcome: InvocationOutcome, stdout: &str) {
@@ -3549,6 +3565,53 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn child_stdout_keeps_long_lines_and_reports_only_dropped_bytes_on_stderr() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = async {
+                    let mut parent = accept(&listener).await;
+                    let script =
+                        r#"awk 'BEGIN { for(i=0;i<2304;i++) printf "%04096d",i }'; exit 17"#;
+                    let stdout = parent.upcall(script, None).await;
+                    let (text, exit) = parent.child_result(stdout).await;
+                    assert_eq!(exit.status, 17);
+                    assert_eq!(
+                        exit.stderr,
+                        "dekopon-shell: child output truncated, dropped 1048576 bytes"
+                    );
+                    let (chunks, rest) = text.as_bytes().as_chunks::<4096>();
+                    assert_eq!(chunks.len(), 2048);
+                    assert_eq!(rest, b"\n");
+                    for (i, chunk) in chunks.iter().enumerate() {
+                        assert_eq!(chunk, format!("{i:04096}").as_bytes());
+                    }
+
+                    for (script, expected) in [
+                        (
+                            "awk 'BEGIN { for(i=1;i<=5000;i++) print i }'",
+                            (1..=5000).map(|i| format!("{i}\n")).collect::<String>(),
+                        ),
+                        (
+                            r#"awk 'BEGIN { for(i=0;i<300;i++) printf "%01000d",0 }'"#,
+                            format!("{}\n", "0".repeat(300_000)),
+                        ),
+                        ("echo warning >&2; echo done", "warning\ndone\n".into()),
+                    ] {
+                        let stdout = parent.upcall(script, None).await;
+                        let (text, exit) = parent.child_result(stdout).await;
+                        assert_eq!(exit.status, 0);
+                        assert!(exit.stderr.is_empty());
+                        assert_eq!(text.len(), expected.len());
+                        assert!(text == expected);
+                    }
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                };
+                let (result, ()) = tokio::join!(invoke_in(leg), broker);
+                assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn nested_thread_asset_import_writes_a_handle_only_after_broker_success() {
                 use crate::attachment::ThreadAssetImport;
                 use std::sync::{
@@ -3635,22 +3698,22 @@ mod tests {
                         .await
                         .answer_costing(InvocationOutcome::Succeeded, cost(7, 90))
                         .await;
-                    let (_, _, grandchild) = nest.child_exit_usage(inner).await;
+                    let (_, grandchild) = nest.child_result(inner).await;
                     nest.answer_costing(InvocationOutcome::Succeeded, cost(100, 20))
                         .await;
                     accept(&listener)
                         .await
                         .answer_costing(InvocationOutcome::Failed, cost(1_000, 30))
                         .await;
-                    let (_, status, first) = parent.child_exit_usage(stdout).await;
-                    assert_ne!(status, 0, "the last call failed");
+                    let (_, first) = parent.child_result(stdout).await;
+                    assert_ne!(first.status, 0, "the last call failed");
 
                     let stdout = parent.upcall("sleep 0.05; printf x", None).await;
-                    let (_, _, second) = parent.child_exit_usage(stdout).await;
+                    let (_, second) = parent.child_result(stdout).await;
                     parent
                         .answer_costing(InvocationOutcome::Succeeded, cost(1 << 40, 1 << 40))
                         .await;
-                    (grandchild, first, second)
+                    (grandchild.usage, first.usage, second.usage)
                 });
                 let calls = CallBudget::new(64);
                 let shared = tree(&calls);

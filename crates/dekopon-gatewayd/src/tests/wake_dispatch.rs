@@ -8,7 +8,7 @@ const GRACE: Duration = Duration::from_secs(5);
 
 struct Serving {
     gate: SessionGate,
-    sender: mpsc::Sender<TransportEvent>,
+    sender: dekopon_sync::Sender<TransportEvent, dekopon_sync::Backpressure>,
     shutdown: oneshot::Sender<oneshot::Sender<()>>,
     task: JoinHandle<ServeOutcome>,
 }
@@ -43,7 +43,7 @@ impl Serving {
             Arc::default(),
         )
         .with_durable(None, None, Some(replay));
-        let (sender, receiver) = mpsc::channel(1);
+        let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 1);
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
             receiver,

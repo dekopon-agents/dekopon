@@ -28,7 +28,7 @@ mod descriptor;
 mod left_work;
 #[cfg(unix)]
 mod send_gate;
-pub use left_work::{LeftWork, WorkPhase, WorkSink};
+pub use left_work::{LeftWork, WorkLogin, WorkPhase, WorkSink};
 #[cfg(unix)]
 pub use send_gate::{SendDecision, SendGate};
 pub mod gateway_control;
@@ -1695,6 +1695,8 @@ pub enum BrokerResponse {
     // Unlike an upcall, the gateway sends no answer.
     LeftWork {
         work: LeftWork,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        login: Option<WorkLogin>,
     },
     Error {
         code: String,
@@ -2408,9 +2410,9 @@ impl BrokerClient {
                     trace_parent,
                     stdin,
                 } => (parent, script, trace_parent, stdin),
-                BrokerResponse::LeftWork { work } => {
+                BrokerResponse::LeftWork { work, login } => {
                     if let (Some(sink), Some(claim)) = (&self.work_sink, claim) {
-                        sink.declare(claim, work);
+                        sink.declare(claim, work, login);
                     }
                     continue;
                 }

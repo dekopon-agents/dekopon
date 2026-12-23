@@ -1431,7 +1431,13 @@ impl BrokerWasmProvider {
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
             spawn::SpawnState::invoke(assets.upcalls.take(), self.runtime.limits.max_input_bytes);
-        store.data_mut().stop = stop::StopState::invoke(&self.manifest.capabilities);
+        store.data_mut().stop = stop::StopState::invoke(
+            &self.manifest.capabilities,
+            constraints
+                .secret_use
+                .as_ref()
+                .map(|grant| grant.secret.clone()),
+        );
         store.data_mut().assets = asset::AssetState::invoke(
             assets,
             constraints.asset.clone().unwrap_or_default(),

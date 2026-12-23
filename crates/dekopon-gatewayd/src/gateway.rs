@@ -19,7 +19,6 @@ use dekopon_sync::offload;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::{
-    sync::mpsc,
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -562,7 +561,7 @@ impl Gateway {
     )]
     pub(crate) async fn serve<F>(
         mut self,
-        mut receiver: mpsc::Receiver<TransportEvent>,
+        mut receiver: dekopon_sync::Receiver<TransportEvent>,
         shutdown: F,
         grace: Duration,
         mut collector: collection::Collector,

@@ -17,17 +17,18 @@ use dekopon_broker_protocol::{
     ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT,
     ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, Generation,
     GenerationOutcome, InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope,
-    ResponseEnvelope, Streams, TraceParent, UpcallExit, write_frame,
+    ResponseEnvelope, Streams, TraceParent, UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
-    retryable_accept_error,
+    SecretDrn, SecretUseProposal, retryable_accept_error,
 };
+use dekopon_sync::{Refuse, Semaphore};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -154,7 +155,7 @@ impl BrokerServer {
     where
         F: Future<Output = ()> + Send,
     {
-        let semaphore = Arc::new(Semaphore::new(self.limits.max_connections));
+        let semaphore = Semaphore::refusing("broker.connections", self.limits.max_connections);
         let mut tasks = JoinSet::new();
         let mut backoff = accept_backoff();
         let refusal = capacity_refusal(self.limits.frame)
@@ -217,11 +218,11 @@ impl BrokerServer {
     fn admit(
         &self,
         stream: UnixStream,
-        semaphore: &Arc<Semaphore>,
+        semaphore: &Semaphore<Refuse>,
         refusal: &[u8],
         tasks: &mut ConnectionTasks,
     ) {
-        let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() else {
+        let Ok(permit) = semaphore.try_acquire() else {
             let refused = refuse_over_capacity(stream, refusal);
             dekopon_core::warn_event!(
                 event: "broker_connection_rejected",
@@ -272,7 +273,7 @@ impl BrokerServer {
     fn admit_backlog(
         &self,
         listener: UnixListener,
-        semaphore: &Arc<Semaphore>,
+        semaphore: &Semaphore<Refuse>,
         refusal: &[u8],
         tasks: &mut ConnectionTasks,
     ) {
@@ -798,7 +799,7 @@ async fn handle(
             }
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = mpsc::channel(1);
+            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
             let (hold, held) = if hold_commit {
                 let (held, signal) = oneshot::channel();
                 let (write, decision) = oneshot::channel();
@@ -837,6 +838,7 @@ async fn handle(
                 .instrument(span.clone());
             let upcaller = Upcaller {
                 parent: &parent,
+                secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
             };
@@ -877,8 +879,9 @@ async fn handle(
             let span = invocation_span(&invocation, attestation.as_ref());
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
+            let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = mpsc::channel(1);
+            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
                 .invoke(
                     context,
@@ -898,6 +901,7 @@ async fn handle(
                 .instrument(span.clone());
             let upcaller = Upcaller {
                 parent: &parent,
+                secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
             };
@@ -1088,8 +1092,23 @@ async fn handle(
 
 struct Upcaller<'a> {
     parent: &'a InvocationId,
+    secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
+}
+
+fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
+    WorkLogin::Named(match proposal {
+        None => return WorkLogin::Default(secret),
+        Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
+            SecretUseProposal::HttpBearer { secret }
+        }
+        Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
+        Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
+            secret,
+            username: username.clone(),
+        },
+    })
 }
 
 impl Upcaller<'_> {
@@ -1097,7 +1116,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        requests: mpsc::Receiver<UpcallRequest>,
+        requests: dekopon_sync::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
     ) -> F::Output {
         self.converse_holding(stream, operation, requests, cancel, None)
@@ -1110,7 +1129,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        mut requests: mpsc::Receiver<UpcallRequest>,
+        mut requests: dekopon_sync::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
         mut held: Option<HeldReply>,
     ) -> F::Output {
@@ -1239,10 +1258,17 @@ impl Upcaller<'_> {
             reply,
         } = match request {
             UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork { work, delivered } => {
+            UpcallRequest::LeftWork {
+                work,
+                login,
+                delivered,
+            } => {
                 let frame = ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
-                    response: dekopon_broker_protocol::BrokerResponse::LeftWork { work },
+                    response: dekopon_broker_protocol::BrokerResponse::LeftWork {
+                        work,
+                        login: login.map(|secret| work_login(secret, self.secret_use)),
+                    },
                 };
                 stream
                     .write_frame(&frame, &[], self.limits)
@@ -1322,7 +1348,7 @@ struct HeldReply {
     write: oneshot::Sender<dekopon_broker_protocol::HeldWrite>,
     capability: CapabilityId,
     input: serde_json::Value,
-    secret_use: Option<dekopon_core::SecretUseProposal>,
+    secret_use: Option<SecretUseProposal>,
 }
 
 async fn held_signal(
@@ -1502,6 +1528,22 @@ impl ReceivedRequest {
             streams,
         })
     }
+}
+
+#[test]
+fn vm_work_keeps_only_the_runner_login_for_stop() {
+    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
+    let proposal = SecretUseProposal::VmPreconditions {
+        secret: secret.clone(),
+        preconditions: vec![dekopon_core::VmPrecondition {
+            name: "site".into(),
+            secret: "drn:secret:farm/site".parse().unwrap(),
+        }],
+    };
+    assert_eq!(
+        work_login(secret.clone(), Some(&proposal)),
+        WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
+    );
 }
 
 #[cfg(test)]

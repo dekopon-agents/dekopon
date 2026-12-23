@@ -359,6 +359,10 @@ fn evaluate(
                 excerpt
             })
             .map_err(unstarted)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: jq output reader; bound: zero-slot rendezvous with the turn-budgeted collector, unsupported by Tokio"
+        )]
         let (sender, receiver) = sync_channel(0);
         let maximum = budget.max_value_bytes();
         let reader = reader_permit

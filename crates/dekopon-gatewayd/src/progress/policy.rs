@@ -14,7 +14,7 @@ use dekopon_agent::{
 use dekopon_model::ModelText;
 use futures_util::future::BoxFuture;
 use tokio::{
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{Notify, oneshot, watch},
     time::Instant,
 };
 
@@ -299,7 +299,7 @@ impl ProgressPolicy {
             session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
             ..ProgressCounters::default()
         });
-        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
+        let (events_tx, events_rx) = dekopon_sync::Queue::refusing("progress.events", EVENT_QUEUE);
         let card = active_stream(
             inputs.driver.as_ref(),
             inputs.settings,
@@ -1955,7 +1955,7 @@ impl Live {
         Delivery::of(result)
     }
 
-    fn drain_plan(&mut self, events: &mut mpsc::Receiver<QueuedEvent>) {
+    fn drain_plan(&mut self, events: &mut dekopon_sync::Receiver<QueuedEvent>) {
         let Some(plan) = &mut self.plan else { return };
         // The terminal request can overtake the last authorized step in the progress queue.
         events.close();
@@ -2138,7 +2138,7 @@ fn ended(partial: &str, ending: &str) -> String {
 
 async fn run(
     pending: Pending,
-    mut events: mpsc::Receiver<QueuedEvent>,
+    mut events: dekopon_sync::Receiver<QueuedEvent>,
     text: watch::Receiver<StreamedText>,
     mut terminal: oneshot::Receiver<TerminalRequest>,
     cancellation: SessionCancellation,
@@ -2213,7 +2213,7 @@ async fn run(
 
 async fn run_live(
     mut surface: Live,
-    mut events: mpsc::Receiver<QueuedEvent>,
+    mut events: dekopon_sync::Receiver<QueuedEvent>,
     mut text: watch::Receiver<StreamedText>,
     mut terminal: oneshot::Receiver<TerminalRequest>,
     cancellation: &SessionCancellation,

@@ -36,6 +36,7 @@ parking_lot.workspace = true
 dekopon-core = { workspace = true, features = ["tls"] }
 # Cargo drops this path-only entry when it packages the crate.
 dekopon-model-auth = { path = ".", features = ["test-support"] }
+dekopon-test-support = { path = "../dekopon-test-support" }
 rcgen.workspace = true
 rustls.workspace = true
 tempfile.workspace = true

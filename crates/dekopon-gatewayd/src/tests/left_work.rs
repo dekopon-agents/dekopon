@@ -5,17 +5,20 @@ use super::{
 use axum::{
     Router,
     extract::{Path as Segment, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::post,
 };
 use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld,
+    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits};
-use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints};
-use dekopon_core::{Actor, CapabilityId, PrincipalId, ProviderId, RiskLevel};
+use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
+use dekopon_core::{
+    Actor, CapabilityId, PrincipalId, ProviderId, RiskLevel, SecretDrn, SecretSinkKind,
+};
 use dekopon_test_support::{CaptureLayer, Record, shutdown_on};
 use opentelemetry::trace::TracerProvider as _;
 use tracing::instrument::WithSubscriber as _;
@@ -23,6 +26,58 @@ use tracing_subscriber::prelude::*;
 
 const LONG: Duration = Duration::from_secs(3600);
 const SOON: Duration = Duration::from_secs(20);
+
+const LOGINS: [(&str, &str); 2] = [("ann", "a"), ("ben", "b")];
+
+fn login(id: &str) -> SecretDrn {
+    format!("drn:secret:farm/{id}").parse().unwrap()
+}
+
+fn bearer(id: &str) -> String {
+    format!("fixture-farm-bearer-{id}")
+}
+
+#[derive(Debug)]
+struct Logins;
+
+impl Logins {
+    fn catalog(authority: &str) -> SecretCatalog {
+        let bindings = LOGINS.map(|(_, id)| SecretUseBinding {
+            binding_id: format!("farm-{id}"),
+            secret: login(id),
+            capabilities: ALL.iter().map(|id| id.parse().unwrap()).collect(),
+            sink: SecretSinkKind::HttpBearer,
+            basic_username: None,
+            allowed_hosts: vec![authority.to_owned()],
+            allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
+            allowed_paths: vec![HttpPathRule::SegmentPrefix {
+                path: "/jobs".to_owned(),
+            }],
+            allow_query: false,
+            max_injections: 1,
+        });
+        SecretCatalog::new(bindings.into(), Arc::new(Self)).unwrap()
+    }
+}
+
+#[async_trait]
+impl SecretResolver for Logins {
+    async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
+        let (_, id) = LOGINS.iter().find(|(_, id)| login(id) == *secret).unwrap();
+        Ok(SecretMaterial::new(bearer(id).into_bytes()))
+    }
+}
+
+fn farm_job(headers: &HeaderMap, job: String) -> String {
+    let Some(header) = headers.get(AUTHORIZATION) else {
+        return job;
+    };
+    let (_, id) = LOGINS
+        .iter()
+        .find(|(_, id)| header == format!("Bearer {}", bearer(id)).as_str())
+        .expect("known bearer");
+    format!("{id}/{job}")
+}
 
 // Where the test plugin's jobs run: outside Dekopon, so only a request of the plugin's ends one.
 #[derive(Default)]
@@ -44,17 +99,30 @@ impl Farm {
         self.cancels.lock().clone()
     }
 
-    async fn start(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) {
-        farm.running.lock().insert(job);
+    async fn start(
+        State(farm): State<Arc<Self>>,
+        Segment(job): Segment<String>,
+        headers: HeaderMap,
+    ) {
+        farm.running.lock().insert(farm_job(&headers, job));
         farm.starts.fetch_add(1, Ordering::SeqCst);
     }
 
-    async fn wait(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) {
-        farm.waits.lock().push(job);
+    async fn wait(
+        State(farm): State<Arc<Self>>,
+        Segment(job): Segment<String>,
+        headers: HeaderMap,
+    ) {
+        farm.waits.lock().push(farm_job(&headers, job));
         std::future::pending().await
     }
 
-    async fn cancel(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) -> StatusCode {
+    async fn cancel(
+        State(farm): State<Arc<Self>>,
+        Segment(job): Segment<String>,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        let job = farm_job(&headers, job);
         farm.cancels.lock().push(job.clone());
         if farm.hung.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -67,7 +135,6 @@ impl Farm {
     }
 }
 
-// `farm start|wait|cancel <two-letter job>`; each is one request, declared before it is sent.
 fn farm_component(authority: &str) -> Vec<u8> {
     let hex = |text: &str| -> String { text.bytes().map(|byte| format!("\\{byte:02x}")).collect() };
     let capability = |verb: &str, effect: EffectKind| {
@@ -94,6 +161,7 @@ fn farm_component(authority: &str) -> Vec<u8> {
     let proposal = |verb: &str| {
         format!(r#"{{"input":{{"job":"??"}},"outcome":"proposed","capability":"farm.{verb}"}}"#)
     };
+    let named = r#","secretUse":{"kind":"httpBearer","secret":"drn:secret:farm/?"}}"#;
     let uri = format!("http://{authority}/jobs/??");
     wat::parse_str(format!(
         r#"(component
@@ -134,6 +202,7 @@ fn farm_component(authority: &str) -> Vec<u8> {
         (data (i32.const 4096) "{start}")
         (data (i32.const 4352) "{wait}")
         (data (i32.const 4608) "{cancel}")
+        (data (i32.const 4864) "{named}")
         (data (i32.const 5120) "{uri}")
         (data (i32.const 5376) "POST")
         (data (i32.const 5384) "GET")
@@ -143,10 +212,17 @@ fn farm_component(authority: &str) -> Vec<u8> {
             i32.const 0 local.get 0 i32.store
             i32.const 4 local.get 1 i32.store
             i32.const 0)
-        (func $propose (param $argv i32) (param $at i32) (param $len i32) (result i32)
+        (func $propose (param $argv i32) (param $argc i32) (param $at i32) (param $len i32) (result i32)
             local.get $at i32.const 17 i32.add
             local.get $argv i32.load offset=8 i32.load16_u
             i32.store16
+            local.get $argc i32.const 3 i32.eq
+            if
+                i32.const {login_at} local.get $argv i32.load offset=16 i32.load8_u i32.store8
+                local.get $at local.get $len i32.add i32.const 1 i32.sub
+                i32.const 4864 i32.const {named_len} memory.copy
+                local.get $len i32.const {extra} i32.add local.set $len
+            end
             local.get $at local.get $len call $answer)
         (func $request (param $method i32) (param $len i32) (result i32)
             local.get $method local.get $len i32.const 5120 i32.const {uri_len}
@@ -158,10 +234,10 @@ fn farm_component(authority: &str) -> Vec<u8> {
         (func (export "run-command") (param i32 i32 i32) (result i32) (local $verb i32)
             local.get 0 i32.load i32.load8_u local.set $verb
             local.get $verb i32.const 115 i32.eq
-            if local.get 0 i32.const 4096 i32.const {start_len} call $propose return end
+            if local.get 0 local.get 1 i32.const 4096 i32.const {start_len} call $propose return end
             local.get $verb i32.const 119 i32.eq
-            if local.get 0 i32.const 4352 i32.const {wait_len} call $propose return end
-            local.get 0 i32.const 4608 i32.const {cancel_len} call $propose)
+            if local.get 0 local.get 1 i32.const 4352 i32.const {wait_len} call $propose return end
+            local.get 0 local.get 1 i32.const 4608 i32.const {cancel_len} call $propose)
         (func (export "invoke") (param i32 i32 i32 i32) (result i32) (local $verb i32) (local $failed i32)
             i32.const {uri_job} local.get 2 i32.load16_u offset=8 i32.store16
             local.get 0 i32.load8_u offset=5 local.set $verb
@@ -199,6 +275,10 @@ fn farm_component(authority: &str) -> Vec<u8> {
         wait_len = proposal("wait").len(),
         cancel = hex(&proposal("cancel")),
         cancel_len = proposal("cancel").len(),
+        named = hex(named),
+        named_len = named.len(),
+        extra = named.len() - 1,
+        login_at = 4864 + named.find('?').unwrap(),
         uri = hex(&uri),
         uri_len = uri.len(),
         uri_job = 5120 + uri.len() - 2,
@@ -249,6 +329,29 @@ impl Room {
     }
 
     async fn open_for(granted: &[&str], cancellers: &[&str]) -> Self {
+        Self::with_logins(granted, cancellers, &[]).await
+    }
+
+    async fn with_logins(granted: &[&str], cancellers: &[&str], logins: &[(&str, &str)]) -> Self {
+        Self::with_credentials(
+            granted,
+            cancellers,
+            logins,
+            json!({"pick": LOGINS.map(|(_, id)| login(id))}),
+        )
+        .await
+    }
+
+    async fn with_default() -> Self {
+        Self::with_credentials(ALL, &["ann"], &LOGINS, json!([login("a"), login("b")])).await
+    }
+
+    async fn with_credentials(
+        granted: &[&str],
+        cancellers: &[&str],
+        logins: &[(&str, &str)],
+        credentials: Value,
+    ) -> Self {
         dekopon_broker_host::enable_test_component_memoization();
         let capture = CaptureLayer::workspace();
         let (provider, spans) = exporting_provider();
@@ -295,14 +398,16 @@ impl Room {
         })
         .collect();
         let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
+        let names = LOGINS.map(|(_, id)| login(id));
         let world = PolicyWorld::new(
             people.clone(),
             capabilities
                 .iter()
                 .map(|(id, set)| (id.clone(), set.provider.clone())),
         )
-        .unwrap();
-        let policy: String = ["agent.prompt", "gateway-actions.start-job"]
+        .unwrap()
+        .with_secrets(names.clone());
+        let mut policy: String = ["agent.prompt", "gateway-actions.start-job"]
             .iter()
             .chain(granted)
             .flat_map(|action| {
@@ -325,15 +430,31 @@ impl Room {
                 })
             })
             .collect();
+        for (person, id) in logins {
+            use std::fmt::Write as _;
+            writeln!(
+                policy,
+                r#"@id("login-{id}") permit(principal == Dekopon::Principal::"{person}",
+                action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{}");"#,
+                login(id)
+            )
+            .unwrap();
+        }
         let broker = Broker::new(
             registry,
             "broker".parse().unwrap(),
             PolicyEngine::new(&policy, &world).expect("policy"),
-            ConstraintCatalog::new(capabilities).unwrap(),
+            ConstraintCatalog::new(capabilities)
+                .unwrap()
+                .with_agent_credentials(
+                    serde_json::from_value(json!({"reviewer": {"farm": credentials}})).unwrap(),
+                ),
             IdentityDirectory::new(["a", "b"].into_iter().map(subject_named).zip(people)).unwrap(),
             BrokerLimits::default(),
         )
-        .expect("broker starts");
+        .expect("broker starts")
+        .with_secret_catalog(Logins::catalog(&authority))
+        .unwrap();
         let gateway: PrincipalId = "gateway".parse().unwrap();
         let peers = BTreeMap::from([(
             crate::current_uid(),
@@ -483,6 +604,233 @@ const ALL: &[&str] = &["farm.start", "farm.wait", "farm.cancel"];
 
 fn stopped(driver: &RecordingDriver) -> bool {
     driver.replies() == [crate::session::STOPPED_REPLY]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_invocation_distinguishes_named_default_and_absent_logins_without_values() {
+    use dekopon_broker_protocol::{InvocationRequest, StreamDescriptors};
+    use dekopon_core::SecretUseProposal;
+    use std::os::fd::AsFd as _;
+
+    let room = Room::with_logins(ALL, &["ann"], &LOGINS).await;
+    let default = Room::with_default().await;
+    let ids = dekopon_agent::IdSequence::for_session();
+    let claim = Attestation::for_subject(from("a", "start").subject, "reviewer".parse().unwrap());
+    for (broker, secret_use, declared) in [
+        (&room.broker, None, None),
+        (&default.broker, None, Some(json!({"default":login("a")}))),
+        (
+            &default.broker,
+            Some(SecretUseProposal::HttpBearer { secret: login("a") }),
+            Some(json!({"named":{"kind":"httpBearer","secret":login("a")}})),
+        ),
+    ] {
+        let mut expected = json!({
+            "type": "leftWork",
+            "work": {"phase": "started", "capability": "farm.cancel", "input": {"job": "j1"}}
+        });
+        if let Some(login) = declared {
+            expected["login"] = login;
+        }
+        let invocation = InvocationRequest {
+            id: ids.next_invocation(),
+            trace_parent: ids.trace_parent(),
+            capability: "farm.start".parse().unwrap(),
+            input: json!({"job":"j1"}),
+            secret_use,
+        };
+        let request = RequestEnvelope::invoke(
+            Some(claim.bound_to(invocation.id.clone())),
+            invocation,
+            vec![],
+            0,
+            Some(StreamDescriptors { stdin: false }),
+        );
+        let mut stream = DescriptorStream::new(
+            tokio::net::UnixStream::connect(&broker.socket_path)
+                .await
+                .unwrap(),
+        );
+        let (_read, stdout) = tokio::net::UnixStream::pair().unwrap();
+        let frame = broker.frame;
+        stream
+            .write_frame(&request, &[stdout.as_fd()], frame)
+            .await
+            .unwrap();
+        let (declaration, descriptors) = stream.read_frame::<Value>(frame).await.unwrap();
+        assert!(descriptors.is_empty());
+        assert_eq!(
+            declaration,
+            json!({"apiVersion":"dekopon.dev/broker/v1alpha2","response":expected})
+        );
+        let (done, _) = stream.read_frame::<ResponseEnvelope>(frame).await.unwrap();
+        assert!(matches!(
+            done.response,
+            dekopon_broker_protocol::BrokerResponse::Invocation {
+                result: InvocationResult {
+                    outcome: InvocationOutcome::Succeeded,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+    default.close().await;
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_matches_the_default_login_whether_start_or_wait_names_it() {
+    let room = Room::with_default().await;
+    let runner = room.runner([
+        script_call("farm start j1; farm start j2 a"),
+        answer("running"),
+        script_call("farm wait j1 a"),
+        script_call("farm wait j2"),
+    ]);
+    Room::finish_turn(&runner, from("a", "start")).await;
+    for job in ["a/j1", "a/j2"] {
+        assert!(room.farm.runs(job));
+        room.stop_turn(&runner, from("a", "wait"), |farm| {
+            farm.waits.lock().last().is_some_and(|wait| wait == job)
+        })
+        .await;
+        room.settle(&runner).await;
+    }
+    assert_eq!(room.farm.cancels(), ["a/j1", "a/j2"]);
+    assert!(!room.farm.runs("a/j1"));
+    assert!(!room.farm.runs("a/j2"));
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_replays_only_the_starting_proposal_after_the_default_is_removed() {
+    for (start, wait, expected) in [
+        ("farm start j1", "farm wait j1 a", "j1"),
+        ("farm start j1 a", "farm wait j1", "a/j1"),
+    ] {
+        let without_default = Room::with_logins(ALL, &["ann"], &LOGINS).await;
+        let room = Room::with_default().await;
+        let runner = room.runner([script_call(start), answer("running"), script_call(wait)]);
+        Room::finish_turn(&runner, from("a", "start")).await;
+        assert!(room.farm.runs("a/j1"));
+        room.stop_turn(&runner, from("a", "wait"), |farm| {
+            if farm.waits.lock().is_empty() {
+                return false;
+            }
+            fs::rename(
+                &without_default.broker.socket_path,
+                &room.broker.socket_path,
+            )
+            .unwrap();
+            true
+        })
+        .await;
+        room.settle(&runner).await;
+        assert_eq!(without_default.farm.cancels(), [expected]);
+        room.close().await;
+        without_default.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_starts_and_endings_share_the_default_login() {
+    let room = Room::with_default().await;
+    let runner = room.runner([script_call(
+        "farm start j1 a; farm start j1; farm start j2; farm cancel j2 a; farm wait xx",
+    )]);
+    room.stop_turn(&runner, from("a", "start"), |farm| {
+        !farm.waits.lock().is_empty()
+    })
+    .await;
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["a/j2", "a/j1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_one_login_leaves_the_same_owners_other_job_stoppable() {
+    let room = Room::with_logins(ALL, &["ann"], &[("ann", "a"), ("ann", "b")]).await;
+    let runner = room.runner([script_call(
+        "farm start j1 a; farm start j1 b; farm cancel j1 b; farm wait xx",
+    )]);
+    room.stop_turn(&runner, from("a", "start"), |farm| {
+        !farm.waits.lock().is_empty()
+    })
+    .await;
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["b/j1", "a/j1"]);
+    assert!(!room.farm.runs("a/j1"));
+    assert!(!room.farm.runs("b/j1"));
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_uses_each_persons_named_login_for_identical_jobs() {
+    let room = Room::with_logins(ALL, &["ann", "ben"], &LOGINS).await;
+    let runner = room.runner([
+        script_call("farm start j1 b"),
+        answer("running"),
+        script_call("farm start j1 a; sleep 3600"),
+        script_call("farm wait j1 b"),
+    ]);
+    Room::finish_turn(&runner, from("b", "start")).await;
+    assert!(room.farm.runs("b/j1"));
+    let driver = room
+        .stop_turn(&runner, from("a", "start"), |farm| farm.runs("a/j1"))
+        .await;
+    room.settle(&runner).await;
+    assert!(stopped(&driver));
+    assert_eq!(room.farm.cancels(), ["a/j1"]);
+    assert!(!room.farm.runs("a/j1"));
+    assert!(room.farm.runs("b/j1"));
+
+    let driver = room
+        .stop_turn(&runner, from("b", "wait"), |farm| {
+            *farm.waits.lock() == ["b/j1"]
+        })
+        .await;
+    room.settle(&runner).await;
+    assert!(stopped(&driver));
+    assert_eq!(room.farm.cancels(), ["a/j1", "b/j1"]);
+    assert!(!room.farm.runs("b/j1"));
+    assert!(room.events("gateway_left_work_cancel_failed").is_empty());
+    let records = room.capture.text();
+    let spans = format!("{:?}", room.spans.0.lock());
+    for (_, id) in LOGINS {
+        assert!(!records.contains(&bearer(id)));
+        assert!(!spans.contains(&bearer(id)));
+    }
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_is_denied_after_the_named_login_is_withdrawn() {
+    let revoked = Room::open(ALL).await;
+    let room = Room::with_logins(ALL, &["ann"], &LOGINS).await;
+    let runner = room.runner([script_call("farm start j1 a; sleep 3600")]);
+    let driver = room
+        .stop_turn(&runner, from("a", "start"), |farm| {
+            if !farm.runs("a/j1") {
+                return false;
+            }
+            fs::rename(&revoked.broker.socket_path, &room.broker.socket_path).unwrap();
+            true
+        })
+        .await;
+    room.settle(&runner).await;
+    assert!(stopped(&driver));
+    assert!(room.farm.runs("a/j1"));
+    assert!(room.farm.cancels().is_empty());
+    assert!(revoked.farm.cancels().is_empty());
+    let failures = room.events("gateway_left_work_cancel_failed");
+    let [failure] = failures.as_slice() else {
+        panic!("expected one refusal")
+    };
+    assert_eq!(failure.field("error.type"), Some("denied"));
+    assert_eq!(failure.field("reason"), Some("secret-denied"));
+    room.close().await;
+    revoked.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

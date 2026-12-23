@@ -1075,7 +1075,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         fatal,
         ..
     } = acquired;
-    let (_sender, receiver) = mpsc::channel(4);
+    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
     let serving = tokio::spawn(
         crate::gateway::Gateway::new(
             Arc::new(runner),
@@ -1456,7 +1456,7 @@ async fn a_restored_delivery_without_a_route_is_settled_silently() {
     ))
     .unwrap();
     runner.wakes = Some(Arc::clone(&store));
-    let (_sender, receiver) = mpsc::channel(4);
+    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(
         crate::gateway::Gateway::new(
@@ -1905,7 +1905,7 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     ))
     .unwrap();
     runner.wakes = Some(Arc::clone(&store));
-    let (_sender, receiver) = mpsc::channel(4);
+    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(
         crate::gateway::Gateway::new(

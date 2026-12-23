@@ -9,8 +9,7 @@ use dekopon_core::{
     Redacted,
     private_file::{self, TemporarySweep},
 };
-use dekopon_sync::{FileLock, FileLockError, FileLockGuard, offload};
-use tokio::sync::OwnedSemaphorePermit;
+use dekopon_sync::{FileLock, FileLockError, FileLockGuard, Permit, offload};
 
 use super::{
     CredentialExport, Failure, LOGIN_REQUEST_TIMEOUT, Report, Subscription, offload_failure,
@@ -47,7 +46,7 @@ impl FileStore {
 
     pub(super) async fn acquire(
         self,
-        permit: Arc<OwnedSemaphorePermit>,
+        permit: Arc<Permit>,
         timeout: Duration,
     ) -> Result<LockedFile, Failure> {
         let deadline = tokio::time::Instant::now().checked_add(timeout);

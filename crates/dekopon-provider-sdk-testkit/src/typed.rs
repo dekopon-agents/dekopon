@@ -452,7 +452,7 @@ impl<P: Provider> Run<P> {
             Some((end, feeder)) => (Some(end.into()), Some(feeder)),
             None => (None, None),
         };
-        let (upcalls, answers) = tokio::sync::mpsc::channel(1);
+        let (upcalls, answers) = dekopon_sync::Queue::backpressure("testkit.upcalls", 1);
         assets.streams = Some(dekopon_broker_host::Streams {
             stdin: stdin_end,
             stdout: host_end.into(),
@@ -565,7 +565,7 @@ struct Answered {
 }
 
 async fn answer_upcalls(
-    mut upcalls: tokio::sync::mpsc::Receiver<UpcallRequest>,
+    mut upcalls: dekopon_sync::Receiver<UpcallRequest>,
     mut scripts: VecDeque<ChildScript>,
 ) -> Result<Answered, HarnessError> {
     let mut answered = Answered::default();
@@ -577,7 +577,9 @@ async fn answer_upcalls(
             reply,
         } = match request {
             UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork { work, delivered } => {
+            UpcallRequest::LeftWork {
+                work, delivered, ..
+            } => {
                 answered.left_work.push(work);
                 delivered.send(()).ok();
                 continue;

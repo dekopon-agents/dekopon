@@ -18,11 +18,11 @@ use axum::{
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Refuse, Semaphore, Sender};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
 use super::{
@@ -147,8 +147,8 @@ struct StateData {
     subject: AttestedSubject,
     limit: Duration,
     boot_nonce: Arc<str>,
-    sender: mpsc::Sender<TransportEvent>,
-    running: Arc<Semaphore>,
+    sender: Sender<TransportEvent, Refuse>,
+    running: Arc<Semaphore<Refuse>>,
     sequence: Arc<AtomicU64>,
     refusals: Arc<Mutex<webhook::RefusalWindow>>,
 }
@@ -199,7 +199,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         Ok(check) => check,
         Err(reason) => return refuse(state, reason),
     };
-    let Ok(held) = Arc::clone(&state.running).try_acquire_owned() else {
+    let Ok(held) = state.running.try_acquire() else {
         return busy(state, "running");
     };
     let permit = match state.sender.try_reserve() {
@@ -316,7 +316,7 @@ pub(crate) struct CheckTransport {
     name: String,
     bind: std::net::SocketAddr,
     state: StateData,
-    receiver: mpsc::Receiver<TransportEvent>,
+    receiver: dekopon_sync::Receiver<TransportEvent>,
     server: tokio::task::JoinSet<()>,
 }
 
@@ -331,7 +331,7 @@ impl CheckTransport {
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|source| TransportError::Io(std::io::Error::other(source)))?;
-        let (sender, receiver) = mpsc::channel(QUEUE);
+        let (sender, receiver) = dekopon_sync::Queue::refusing("check.queue", QUEUE);
         Ok(Self {
             name: name.clone(),
             bind,
@@ -346,7 +346,7 @@ impl CheckTransport {
                     .collect::<String>()
                     .into(),
                 sender,
-                running: Arc::new(Semaphore::new(1)),
+                running: Arc::new(Semaphore::refusing("check.running", 1)),
                 sequence: Arc::new(AtomicU64::new(1)),
                 refusals: Arc::new(Mutex::new(
                     "check.refusals",
@@ -367,8 +367,8 @@ impl CheckTransport {
     }
 
     #[cfg(test)]
-    pub(crate) fn events_for_test(&mut self) -> mpsc::Receiver<TransportEvent> {
-        let (_sender, closed) = mpsc::channel(1);
+    pub(crate) fn events_for_test(&mut self) -> dekopon_sync::Receiver<TransportEvent> {
+        let (_sender, closed) = dekopon_sync::Queue::refusing("check.queue", 1);
         std::mem::replace(&mut self.receiver, closed)
     }
 }

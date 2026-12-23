@@ -970,6 +970,43 @@ async fn draining_stops_a_refresh_waiting_for_the_file_without_spending_the_toke
     assert!(server.requests().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refresh_waiting_for_the_file_never_waits_on_itself_and_ends_at_shutdown() {
+    use tracing_subscriber::prelude::*;
+
+    drop(dekopon_sync::report());
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _guard = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let server = MockServer::start(Vec::new());
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let credential = refresh_fixture(&path, &server);
+    let _holder = hold_credential(&path);
+    let client = refresh_client();
+    let mut waiter = Box::pin(credential.current(&client));
+    assert!(
+        tokio::time::timeout(client.timeout / 2, &mut waiter)
+            .await
+            .is_err()
+    );
+    credential.drain().await;
+    let Err(ChatGptError::RefreshTask(source)) = waiter.await else {
+        panic!("closing the semaphore ends the refresh");
+    };
+    assert_eq!(source.to_string(), "credential refresh owner shut down");
+    let records = capture.records();
+    let waits = |name| {
+        records
+            .iter()
+            .filter(|record| record.field("sync.name") == Some(name))
+            .count()
+    };
+    assert!(waits("credential.file") > 0);
+    assert_eq!(waits("credential.refresh"), 0);
+}
+
 #[tokio::test]
 async fn cancelling_lock_acquisition_leaves_no_refresh_task_or_request() {
     let server = MockServer::start(vec![rotation_response()]);
