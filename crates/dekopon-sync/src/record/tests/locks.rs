@@ -443,3 +443,160 @@ async fn closing_the_wait_span_is_part_of_the_hold() {
             .any(|r| r.field("sync.site") == Some(&caller) && r.field("sync.hold_ms").is_some())
     );
 }
+
+macro_rules! at_site {
+    ($take:expr) => {
+        (format!("{}:{}", file!(), line!()), $take)
+    };
+}
+
+async fn check_handoff<A, B: Future, C: Future>(
+    first: impl Fn() -> (String, A),
+    queued: impl Fn() -> (String, B),
+    arriving: impl Fn() -> (String, C),
+    busy: impl Fn() -> (String, crate::Refused),
+) {
+    use std::task::{Context, Waker};
+
+    for cancel in [false, true] {
+        let (capture, _guard) = capture();
+        let mut cx = Context::from_waker(Waker::noop());
+        let (a, held) = first();
+        let (b, second) = queued();
+        let mut second = Box::pin(second);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+        let (c, third) = arriving();
+        let mut third = std::pin::pin!(third);
+        assert!(third.as_mut().poll(&mut cx).is_pending());
+        let (attempt, refused) = busy();
+        assert_eq!(refused.waited, Duration::ZERO);
+        assert!(capture.spans().is_empty());
+        time::advance(Duration::from_millis(5)).await;
+        if !cancel {
+            assert!(second.as_mut().poll(&mut cx).is_ready());
+        }
+        drop(second);
+        assert!(third.as_mut().poll(&mut cx).is_ready());
+        if !TRACE_COMPILED_IN {
+            assert!(capture.records().is_empty());
+            continue;
+        }
+
+        let waits: Vec<_> = capture
+            .records()
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Record::Span {
+                        name: "sync.wait",
+                        ..
+                    }
+                )
+            })
+            .collect();
+        let outcome = if cancel { "cancelled" } else { "acquired" };
+        assert_eq!(values(&waits, "sync.outcome"), [outcome, "acquired"]);
+        assert_eq!(values(&waits, "sync.site"), [b.as_str(), c.as_str()]);
+        assert_eq!(
+            values(&waits, "sync.blocked_by"),
+            [a.as_str(), "handing over"]
+        );
+        emit_rows(refused.name).await;
+        let rows = capture.events_where("sync", &[("sync.name", refused.name)]);
+        assert_eq!(rows.len(), 4);
+        for (site, blocker, acquired, refused) in [
+            (&b, a.as_str(), if cancel { "0" } else { "1" }, "0"),
+            (&c, "handing over", "1", "0"),
+            (&attempt, "handing over", "0", "1"),
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.field("sync.site") == Some(site))
+                .unwrap();
+            assert_eq!(row.field("sync.blocked_by"), Some(blocker));
+            assert_eq!(row.field("sync.contended"), Some("1"));
+            assert_eq!(row.field("sync.acquired"), Some(acquired));
+            assert_eq!(row.field("sync.refused"), Some(refused));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn backpressure_mutex_handoff_attributes_waits_and_busy_tries() {
+    let lock = AsyncMutex::backpressure("handoff.mutex", ());
+    check_handoff(
+        || at_site!(lock.try_lock().unwrap()),
+        || at_site!(lock.lock()),
+        || at_site!(lock.lock()),
+        || at_site!(lock.try_lock().unwrap_err()),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_mutex_handoff_attributes_waits_and_busy_tries() {
+    let lock = Arc::new(AsyncMutex::deadline("handoff.mutex.deadline", SLICE, ()));
+    check_handoff(
+        || at_site!(Arc::clone(&lock).try_lock_owned().unwrap()),
+        || at_site!(lock.lock()),
+        || at_site!(lock.lock()),
+        || at_site!(lock.try_lock().unwrap_err()),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn backpressure_rwlock_handoff_attributes_waits_and_busy_tries() {
+    let lock = AsyncRwLock::backpressure("handoff.rw", ());
+    check_handoff(
+        || at_site!(lock.try_read().unwrap()),
+        || at_site!(lock.write()),
+        || at_site!(lock.read()),
+        || at_site!(lock.try_read().unwrap_err()),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_rwlock_handoff_attributes_waits_and_busy_tries() {
+    let lock = AsyncRwLock::deadline("handoff.rw.deadline", SLICE, ());
+    check_handoff(
+        || at_site!(lock.try_write().unwrap()),
+        || at_site!(lock.write()),
+        || at_site!(lock.write()),
+        || at_site!(lock.try_write().unwrap_err()),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_names_the_remaining_reader_in_either_release_order() {
+    let lock = AsyncRwLock::backpressure("handoff.readers", ());
+    for first_leaves in [false, true] {
+        let (capture, _guard) = capture();
+        let first = at_site!(lock.read().await);
+        let second = at_site!(lock.read().await);
+        let (leaving, (site, held)) = if first_leaves {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        drop(leaving);
+        let release = async {
+            time::advance(Duration::from_millis(5)).await;
+            drop(held);
+        };
+        drop(tokio::join!(biased; lock.write(), release));
+        if TRACE_COMPILED_IN {
+            assert_eq!(
+                values(&capture.records(), "sync.blocked_by"),
+                [site.as_str()]
+            );
+            emit_rows("handoff.readers").await;
+            let rows = capture.events_where("sync", &[("sync.kind", "async_rwlock_write")]);
+            assert_eq!(values(&rows, "sync.blocked_by"), [site.as_str()]);
+        }
+    }
+}
