@@ -117,15 +117,11 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
         if participant.is_some() {
-            return ScriptOutcome {
-                output: "Unknown participant handle: this runtime has no participant table."
-                    .to_owned(),
-                exit_code: ExitCode::from(2),
-                truncated: false,
-                capability_calls: 0,
-                steps: 0,
-                whole: None,
-            };
+            tracing::info!(
+                tool_call.ignored_arguments = "as",
+                reason = "unmapped-route",
+                "Ignoring participant selection on an unmapped route"
+            );
         }
         self.execute(script, None)
     }
