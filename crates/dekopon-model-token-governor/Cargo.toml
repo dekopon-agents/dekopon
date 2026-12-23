@@ -16,6 +16,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 [dependencies]
 dekopon-concurrency.workspace = true
 dekopon-core.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -512,7 +512,7 @@ async fn call(
             model.reserve,
         );
         match admit(proxy, dialect, call, estimate, &span.inner).await {
-            Ok(admission) => Some(admission),
+            Ok(admission) => admission,
             Err(refusal) => return span.refused(refusal),
         }
     };
@@ -539,17 +539,32 @@ async fn call(
     respond(proxy, dialect, upstream, admission, span).await
 }
 
+// The row can be written after the VM has gone, and then nobody is left to send the call.
+struct Unsent(Option<Admission>);
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if let Some(admission) = self.0.take() {
+            admission.settle_with_kind(Outcome::NotSent, "cancelled");
+        }
+    }
+}
+
 async fn admit(
     proxy: &ModelProxy,
     dialect: Dialect,
     call: Call,
     estimate: Estimate,
     span: &Span,
-) -> Result<Admission, Response> {
+) -> Result<Option<Admission>, Response> {
     let metering = Arc::clone(&proxy.metering);
     let span = span.clone();
-    match offload(move || span.in_scope(|| metering.admit(call, estimate))).await {
-        Ok(Ok(admission)) => Ok(admission),
+    let admitted = offload(move || {
+        span.in_scope(|| metering.admit(call, estimate))
+            .map(|admission| Unsent(Some(admission)))
+    });
+    match admitted.await {
+        Ok(Ok(mut unsent)) => Ok(unsent.0.take()),
         Ok(Err(NotAdmitted::OverBudget(refusal))) => Err(dialect.refusal(&refusal)),
         Ok(Err(NotAdmitted::Unsaved(Unsaved))) => Err(dialect.sandbox(Problem::Upstream, UNSAVED)),
         Err(error) => {

@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::{
     budget::Refusal,
     meter::{Tokens, UnixMillis},
+    metering::Metering,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,13 +22,13 @@ pub enum NotAdmitted {
     Unsaved(Unsaved),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct AdmittedCall<'a> {
     pub agent: &'a AgentId,
     pub model: &'a str,
     pub at: UnixMillis,
     pub estimate: Tokens,
-    pub keep_since: UnixMillis,
+    pub metering: &'a Metering,
 }
 
 pub type SaveAdmitted = Box<dyn Fn(AdmittedCall<'_>) -> Result<RowId, Unsaved> + Send + Sync>;

@@ -15,8 +15,8 @@ use tracing_subscriber::{Layer, layer::SubscriberExt as _, util::SubscriberInitE
 
 use crate::{
     Budget, Call, Estimate, HistoryRow, InputHint, Ledger, Meter, MeterKind, MeterSpec, Metering,
-    ModelUsage, NotAdmitted, Outcome, Refusal, Retry, RowId, Sizes, Tokens, UnixMillis, Unsaved,
-    Verdict, Via,
+    ModelUsage, NotAdmitted, Openings, Outcome, Refusal, Retry, RowId, Sizes, Tokens, UnixMillis,
+    Unsaved, Verdict, Via,
 };
 
 const MINUTE: i64 = 60_000;
@@ -294,7 +294,7 @@ fn a_credit_meter_without_history_keeps_its_initial_credit() {
         initial: Tokens(5),
     };
     let mut budget = Budget::new(agent(), None, &[spec], at(10 * HOUR));
-    budget.restore(at(0), Vec::new());
+    budget.restore(at(10 * HOUR), &[], &[]);
     assert_eq!(budget.statuses(at(10 * HOUR))[0].1.remaining, 5);
 }
 
@@ -303,7 +303,7 @@ fn restore_never_clamps_history_to_boot() {
     let boot = 10 * HOUR;
     let mut budget = budget(&specs()[1..2]);
     let old = boot - 4 * HOUR;
-    budget.restore(at(boot - 6 * HOUR), vec![(at(old), Tokens(50))]);
+    budget.restore(at(boot), &[], &[(at(old), Tokens(50))]);
     let reservation = budget.reserve(at(boot), Tokens(10)).unwrap();
     budget.settle(reservation, at(boot), Tokens(10));
     assert_eq!(budget.statuses(at(boot))[0].1.used, Tokens(60));
@@ -326,9 +326,15 @@ impl Seeded {
 
 #[test]
 fn restored_history_plus_the_live_tail_matches_live_charging_within_tolerance() {
+    let slow_credit = MeterSpec::Credit {
+        capacity: Tokens(100),
+        refill: Tokens(20),
+        per: hours(1),
+        initial: Tokens(30),
+    };
     for seed in 0..50 {
         let mut random = Seeded(seed);
-        for spec in specs() {
+        for spec in specs().into_iter().chain([slow_credit]) {
             let boot = 40 * HOUR;
             let mut live = Meter::new(spec, at(0));
             let mut restored = budget(&[spec]);
@@ -351,46 +357,72 @@ fn restored_history_plus_the_live_tail_matches_live_charging_within_tolerance() 
                     tail.push((at(now), spent));
                 }
             }
-            let since = boot - i64::try_from(spec_lookback(spec).as_millis()).unwrap();
-            if let MeterSpec::Session { length, .. } = spec {
-                let length = i64::try_from(length.as_millis()).unwrap();
-                let fetched = history
-                    .iter()
-                    .filter(|(time, _)| time.0 >= since)
-                    .map(|(time, _)| time.0)
-                    .collect::<Vec<_>>();
-                if !fetched.windows(2).any(|pair| pair[1] - pair[0] >= length) {
-                    continue;
-                }
-            }
-            restored.restore(
-                at(since),
-                history
-                    .into_iter()
-                    .filter(|(time, _)| time.0 >= since)
-                    .collect(),
-            );
+            let since = boot - i64::try_from(restored.horizon(at(boot)).as_millis()).unwrap();
+            let kept = history.partition_point(|(time, _)| time.0 < since);
+            let started = restored.openings_after(at(0), &[], &[]);
+            let openings = restored.openings_after(at(boot), &started, &history[..kept]);
+            restored.restore(at(boot), &openings, &history[kept..]);
             for (time, spent) in tail {
                 restored.charge(time, spent);
             }
-            let expected = live.status(at(now)).used.0;
-            let got = restored.statuses(at(now))[0].1.used.0;
-            let tolerance = match spec {
-                MeterSpec::Fixed { .. } | MeterSpec::Rolling { .. } | MeterSpec::Session { .. } => {
-                    0
-                }
-                MeterSpec::Credit { .. } => 100,
-            };
-            assert!(
-                expected.abs_diff(got) <= tolerance,
-                "seed {seed} {spec:?}: live {expected}, restored {got}"
+            assert_eq!(
+                restored.statuses(at(now))[0].1,
+                live.status(at(now)),
+                "seed {seed} {spec:?}"
             );
         }
     }
 }
 
-fn spec_lookback(spec: MeterSpec) -> Duration {
-    Meter::new(spec, at(0)).horizon(at(40 * HOUR))
+#[test]
+fn a_restored_credit_meter_keeps_what_is_owed_when_its_capacity_or_period_changes() {
+    let credit = |capacity, refill, per| MeterSpec::Credit {
+        capacity: Tokens(capacity),
+        refill: Tokens(refill),
+        per: hours(per),
+        initial: Tokens(capacity),
+    };
+    let mut live = budget(&[credit(100, 10, 1)]);
+    live.charge(at(0), Tokens(130));
+    let openings = live.openings_after(at(0), &[], &[(at(0), Tokens(130))]);
+    for (spec, remaining) in [
+        (credit(100, 10, 1), -10),
+        (credit(400, 10, 1), 290),
+        (credit(100, 20, 2), -10),
+    ] {
+        let mut restored = budget(&[spec]);
+        restored.restore(at(2 * HOUR), &openings, &[]);
+        assert_eq!(restored.statuses(at(2 * HOUR))[0].1.remaining, remaining);
+    }
+}
+
+#[test]
+fn each_restored_meter_takes_the_opening_of_its_own_kind_and_length() {
+    let session = |length| MeterSpec::Session {
+        limit: Tokens(100),
+        length: hours(length),
+    };
+    let first = budget(&[session(1), specs()[3], session(5)]);
+    let openings = first.openings_after(at(0), &[], &[(at(0), Tokens(60))]);
+    let mut restored = budget(&[session(5), session(2), specs()[3]]);
+    restored.restore(at(HOUR), &openings, &[(at(4 * HOUR), Tokens(30))]);
+    let used = |now| {
+        restored
+            .statuses(at(now))
+            .into_iter()
+            .map(|(_, status)| status.used.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(used(4 * HOUR), [30, 30, 30]);
+    assert_eq!(used(5 * HOUR), [0, 30, 0]);
+}
+
+#[test]
+fn a_call_settled_after_the_clock_goes_back_is_recorded_when_it_was_charged() {
+    let mut budget = budget(&specs()[1..2]);
+    budget.charge(at(HOUR), Tokens(10));
+    let reservation = budget.reserve(at(0), Tokens(10)).unwrap();
+    assert_eq!(budget.settle(reservation, at(0), Tokens(10)), at(HOUR));
 }
 
 fn refusal(meter: MeterKind, limit: u64, remaining: i64, requested: u64, retry: Retry) -> Refusal {
@@ -749,7 +781,7 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
         at: at(0),
         tokens: Tokens(tokens),
     });
-    metering.restore(at(0), &rows);
+    metering.restore(&Openings::new(), &rows);
     assert_eq!(records.len(), 1);
     assert_eq!(records.field(0, "event"), "meter.restore");
     assert_eq!(records.field(0, "agent"), "gylmar");
@@ -782,7 +814,7 @@ fn the_restore_record_gives_the_used_amount_of_the_meter_nearest_its_limit() {
         at: at(time),
         tokens: Tokens(tokens),
     };
-    metering.restore(at(0), &[row(HOUR, 500), row(24 * HOUR, 60)]);
+    metering.restore(&Openings::new(), &[row(HOUR, 500), row(24 * HOUR, 60)]);
     assert_eq!(records.field(0, "used_tokens"), "i64:60");
 }
 

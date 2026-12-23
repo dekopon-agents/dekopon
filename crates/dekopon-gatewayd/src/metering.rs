@@ -323,9 +323,8 @@ pub(crate) fn at_boot(
     let Some(store) = durable else {
         return Ok(metering);
     };
-    let now = metering.now();
-    let since = now.saturating_sub(metering.lookback(now));
-    metering.restore(since, &store.restore_spend(now, since)?);
+    let (openings, rows) = store.restore_spend(&metering)?;
+    metering.restore(&openings, &rows);
     let settling = Arc::clone(&store);
     Ok(metering.with_ledger(Ledger {
         admitted: Box::new(move |call| store.call_admitted(call).map_err(|StoreFailed| Unsaved)),

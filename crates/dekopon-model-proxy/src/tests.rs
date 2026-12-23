@@ -6,7 +6,9 @@ use std::{
 
 use dekopon_core::{Redacted, VM_SESSION_HEADER};
 use dekopon_model::wire::Field;
-use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis, Unsaved};
+use dekopon_model_token_governor::{
+    Budget, Call, Estimate, MeterSpec, Metering, RowId, Tokens, UnixMillis, Unsaved, Via,
+};
 use dekopon_test_support::{CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TWO_DELTAS};
 use parking_lot::Mutex;
 use tokio::{
@@ -16,6 +18,7 @@ use tokio::{
 
 use crate::{
     CurrentProxy, Grant, Granted, MAX_BODY_BYTES, ModelProxy, ProxyModel, SUBJECT_HEADER, Upstream,
+    dialect::Dialect,
 };
 
 const SUBJECT: &str = "dekopon:gylmar-vm";
@@ -843,6 +846,44 @@ async fn a_call_whose_budget_row_cannot_be_saved_is_not_sent_and_does_not_read_a
     assert_eq!(used(&running.metering), 0);
     let connected = std::future::poll_fn(|cx| std::task::Poll::Ready(upstream.poll_accept(cx)));
     assert!(connected.await.is_pending(), "nothing reached the upstream");
+}
+
+#[tokio::test]
+async fn a_call_whose_vm_leaves_while_its_row_is_written_is_not_charged() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let (settled, mut settlements) = tokio::sync::mpsc::unbounded_channel();
+    let metering = Arc::into_inner(metering(100_000)).unwrap().with_ledger(
+        dekopon_model_token_governor::Ledger {
+            admitted: Box::new(move |_| {
+                released.lock().recv().unwrap();
+                Ok(RowId(7))
+            }),
+            settled: Box::new(move |row, _, tokens| settled.send((row, tokens)).unwrap()),
+        },
+    );
+    let proxy = ModelProxy::new(Vec::new(), HashMap::new(), Arc::new(metering)).unwrap();
+    let call = Call {
+        agent: "gylmar".parse().unwrap(),
+        model: "claude-opus".to_owned(),
+        backend: "anthropic",
+        via: Via::Proxy { session: None },
+        effort: None,
+    };
+    let estimate = Estimate {
+        input: Tokens(500),
+        output_reserve: Tokens(10),
+    };
+    let span = tracing::Span::none();
+    let admission = crate::admit(&proxy, Dialect::Messages, call, estimate, &span);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, admission)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    assert_eq!(settlements.recv().await, Some((RowId(7), Tokens(0))));
+    assert_eq!(used(&proxy.metering), 0);
 }
 
 async fn sandbox_refusal(

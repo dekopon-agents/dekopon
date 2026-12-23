@@ -1,8 +1,8 @@
 use std::sync::atomic::AtomicI64;
 
 use dekopon_model_token_governor::{
-    Admission, Call, Estimate, MeterSpec, Metering, ModelUsage, NotAdmitted, Outcome, Tokens,
-    UnixMillis, Unsaved, Via,
+    Admission, Call, Estimate, Meter, MeterSpec, Metering, ModelUsage, NotAdmitted, Outcome,
+    Tokens, UnixMillis, Unsaved, Via,
 };
 
 use super::*;
@@ -23,6 +23,15 @@ fn rolling(limit: u64) -> MeterSpec {
     MeterSpec::Rolling {
         limit: Tokens(limit),
         period: hours(5),
+    }
+}
+
+fn credit(capacity: u64, refill: u64, initial: u64) -> MeterSpec {
+    MeterSpec::Credit {
+        capacity: Tokens(capacity),
+        refill: Tokens(refill),
+        per: hours(1),
+        initial: Tokens(initial),
     }
 }
 
@@ -190,10 +199,15 @@ fn a_call_open_when_the_process_dies_is_charged_its_estimate_once() {
     let left = pod.killed();
     drop(open);
     left.wait(HOUR);
+    let first_restart = left.now();
     for _ in 0..3 {
         let restarted = left.start();
         assert_eq!(restarted.used(), [700]);
         assert_eq!(restarted.rows(), 2);
+        assert_eq!(
+            restarted.sql("SELECT settled_ms FROM budgeted_calls WHERE tokens = 600"),
+            first_restart
+        );
         drop(restarted);
         left.wait(MINUTE);
     }
@@ -209,34 +223,137 @@ fn a_call_that_settled_before_the_process_dies_is_charged_what_it_used() {
 }
 
 #[test]
-fn every_meter_kind_reads_the_same_after_a_restart() {
-    let limit = Tokens(1_000);
-    let pod = Pod::new(&[
+fn every_meter_kind_under_steady_use_matches_one_that_never_restarted() {
+    let limit = Tokens(2_000);
+    let specs = [
         MeterSpec::Fixed {
             limit,
-            period: hours(24),
+            period: hours(7),
         },
-        rolling(1_000),
+        rolling(2_000),
         MeterSpec::Session {
             limit,
             length: hours(5),
         },
-        MeterSpec::Credit {
-            capacity: limit,
-            refill: Tokens(100),
-            per: hours(1),
-            initial: limit,
-        },
-    ]);
+        credit(2_000, 160, 400),
+    ];
+    for spec in specs {
+        let pod = Pod::new(&[spec]);
+        let mut gateway = pod.start();
+        let mut never_stopped = Meter::new(spec, UnixMillis(START));
+        for call in 0..200_i64 {
+            let tokens = 40 + call.unsigned_abs() * 37 % 90;
+            gateway.spend(tokens);
+            never_stopped.charge(UnixMillis(pod.now()), Tokens(tokens));
+            pod.wait((10 + call * 23 % 50) * MINUTE);
+            if call % 3 == 0 {
+                drop(gateway);
+                gateway = pod.start();
+            }
+            let status = never_stopped.status(UnixMillis(pod.now()));
+            assert_eq!(gateway.used(), [status.used.0], "call {call} {spec:?}");
+        }
+        assert!(gateway.rows() < 60, "old rows went: {spec:?}");
+    }
+}
+
+#[test]
+fn a_busy_session_keeps_the_time_it_opened_when_older_rows_go() {
+    let session = MeterSpec::Session {
+        limit: Tokens(100_000),
+        length: hours(1),
+    };
+    for pruned_while_serving in [false, true] {
+        let pod = Pod::new(&[session]);
+        let gateway = pod.start();
+        for (wait, tokens) in [(0, 10_000), (45, 10_000), (55, 90_000), (10, 5_000)] {
+            pod.wait(wait * MINUTE);
+            gateway.spend(tokens);
+        }
+        pod.wait(20 * MINUTE);
+        if pruned_while_serving {
+            gateway.spend(0);
+            assert_eq!(gateway.rows(), 4);
+        }
+        let before = gateway.refusal(50_000);
+        assert!(before.contains("5,000 tokens left"), "{before}");
+        drop(gateway);
+        assert_eq!(pod.start().refusal(50_000), before);
+    }
+}
+
+#[test]
+fn a_busy_credit_meter_keeps_its_balance_when_older_rows_go() {
+    for pruned_while_serving in [false, true] {
+        let pod = Pod::new(&[credit(100_000, 100_000, 100_000)]);
+        let gateway = pod.start();
+        gateway.spend(100_000);
+        for _ in 0..10 {
+            pod.wait(6 * MINUTE);
+            gateway.spend(10_000);
+        }
+        pod.wait(MINUTE);
+        if pruned_while_serving {
+            gateway.spend(0);
+            assert_eq!(gateway.rows(), 11);
+        }
+        let before = gateway.refusal(50_000);
+        assert!(before.contains("1,666 tokens left"), "{before}");
+        drop(gateway);
+        assert_eq!(pod.start().refusal(50_000), before);
+    }
+}
+
+#[test]
+fn a_credit_meter_keeps_its_debt_and_its_low_start_across_restarts() {
+    let pod = Pod::new(&[credit(1_000, 100, 200)]);
     let mut gateway = pod.start();
-    for tokens in [90, 40, 130, 70, 20, 60] {
-        gateway.spend(tokens);
-        pod.wait(100 * MINUTE);
-        let before = gateway.used();
+    for used in [600, 400] {
+        pod.wait(2 * HOUR);
         drop(gateway);
         gateway = pod.start();
-        assert_eq!(gateway.used(), before);
+        assert_eq!(gateway.used(), [used]);
     }
+    gateway.spend(3_600);
+    for used in [3_000, 2_000, 1_000, 0] {
+        pod.wait(10 * HOUR);
+        drop(gateway);
+        gateway = pod.start();
+        assert_eq!(gateway.used(), [used]);
+    }
+    assert_eq!(gateway.rows(), 0, "the debt outlived its row");
+}
+
+#[test]
+fn an_admission_that_cannot_be_written_keeps_the_old_rows_and_what_they_carry_together() {
+    let pod = Pod::new(&[credit(1_000, 100, 1_000)]);
+    let gateway = pod.start();
+    gateway.spend(1_900);
+    pod.wait(11 * HOUR);
+    gateway.deny("INSERT");
+    assert_eq!(gateway.admit(0).err(), Some(NotAdmitted::Unsaved(Unsaved)));
+    assert_eq!(gateway.rows(), 1);
+    let left = pod.killed();
+    drop(gateway);
+    assert_eq!(left.start().used(), [800]);
+}
+
+#[test]
+fn a_count_past_the_signed_range_comes_back_whole() {
+    let pod = Pod::new(&[rolling(u64::MAX)]);
+    let gateway = pod.start();
+    gateway.spend(u64::MAX - 10);
+    drop(gateway);
+    assert_eq!(pod.start().used(), [u64::MAX - 10]);
+}
+
+#[test]
+fn the_largest_credit_meter_comes_back_whole() {
+    let pod = Pod::new(&[credit(u64::MAX, 1_000, 0)]);
+    let gateway = pod.start();
+    pod.wait(HOUR);
+    drop(gateway);
+    assert_eq!(pod.start().used(), [u64::MAX - 1_000]);
 }
 
 #[test]

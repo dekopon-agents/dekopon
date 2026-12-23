@@ -96,7 +96,11 @@ pub(crate) const STEPS: &[Step] = &[
             tokens INTEGER,
             CHECK ((settled_ms IS NULL) = (tokens IS NULL))
         ) STRICT;
-        CREATE INDEX budgeted_calls_settled ON budgeted_calls (settled_ms);",
+        CREATE INDEX budgeted_calls_settled ON budgeted_calls (settled_ms);
+        CREATE TABLE budget_openings (
+            agent TEXT PRIMARY KEY NOT NULL,
+            meters TEXT NOT NULL
+        ) STRICT;",
     },
 ];
 

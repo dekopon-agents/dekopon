@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 
 use dekopon_core::AgentId;
 
-use crate::meter::{Meter, MeterKind, MeterSpec, Tokens, UnixMillis, Verdict, grouped};
+use crate::meter::{Meter, MeterKind, MeterSpec, Opening, Tokens, UnixMillis, Verdict, grouped};
 
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -94,15 +94,22 @@ impl Budget {
         }
     }
 
-    pub fn settle(&mut self, reservation: Reservation, at: UnixMillis, actual: Tokens) {
+    pub fn settle(
+        &mut self,
+        reservation: Reservation,
+        at: UnixMillis,
+        actual: Tokens,
+    ) -> UnixMillis {
         self.reserved = Tokens(self.reserved.0.saturating_sub(reservation.tokens.0));
-        self.charge(at, actual);
+        self.charge(at, actual)
     }
 
-    pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) {
-        for meter in &mut self.meters {
+    // The time returned is the one charged, which a clock set back does not move back.
+    pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) -> UnixMillis {
+        self.meters.iter_mut().fold(at, |charged, meter| {
             meter.charge(at, actual);
-        }
+            charged.max(meter.last_seen())
+        })
     }
 
     pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
@@ -165,18 +172,58 @@ impl Budget {
             .unwrap_or_default()
     }
 
-    pub fn restore(&mut self, since: UnixMillis, mut history: Vec<(UnixMillis, Tokens)>) {
-        // A credit meter restarted in the past would come back full, whatever its initial credit.
-        if history.is_empty() {
-            return;
-        }
+    pub fn restore(
+        &mut self,
+        now: UnixMillis,
+        openings: &[Opening],
+        history: &[(UnixMillis, Tokens)],
+    ) {
+        self.meters = self.replayed(now, openings, history);
+    }
+
+    #[must_use]
+    pub fn openings_after(
+        &self,
+        now: UnixMillis,
+        openings: &[Opening],
+        history: &[(UnixMillis, Tokens)],
+    ) -> Vec<Opening> {
+        self.replayed(now, openings, history)
+            .iter()
+            .filter_map(Meter::opening)
+            .collect()
+    }
+
+    fn replayed(
+        &self,
+        now: UnixMillis,
+        openings: &[Opening],
+        history: &[(UnixMillis, Tokens)],
+    ) -> Vec<Meter> {
+        let mut openings = openings.to_vec();
+        let mut history = history.to_vec();
         history.sort_by_key(|(at, _)| *at);
-        for meter in &mut self.meters {
-            *meter = Meter::new(*meter.spec(), since);
-        }
-        for (at, spent) in history {
-            self.charge(at, spent);
-        }
+        self.meters
+            .iter()
+            .map(|meter| {
+                let spec = *meter.spec();
+                let resumed = openings.iter().enumerate().find_map(|(index, opening)| {
+                    Meter::resumed(spec, *opening).map(|meter| (index, meter))
+                });
+                let mut meter = match resumed {
+                    Some((index, meter)) => {
+                        openings.remove(index);
+                        meter
+                    }
+                    None => Meter::unrecorded(spec, now),
+                };
+                let opened = meter.last_seen();
+                for (at, spent) in history.iter().filter(|(at, _)| *at >= opened) {
+                    meter.charge(*at, *spent);
+                }
+                meter
+            })
+            .collect()
     }
 }
 

@@ -554,11 +554,12 @@ impl DurableStore {
         &self,
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreFailed> {
+        // Checked and marked under the connection lock, so no write follows a failed one.
+        let mut connection = self.connection.lock();
         if self.fatal.first.lock().is_none() {
             return Err(StoreFailed);
         }
-        let result = work(&mut self.connection.lock());
-        result.map_err(|error| {
+        work(&mut connection).map_err(|error| {
             self.failed(error);
             StoreFailed
         })

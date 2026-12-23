@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -14,7 +14,7 @@ use crate::{
     ModelUsage,
     budget::{Budget, Refusal, Reservation},
     ledger::{AdmittedCall, Ledger, NotAdmitted, RowId},
-    meter::{MeterSpec, Tokens, UnixMillis},
+    meter::{MeterSpec, Opening, Tokens, UnixMillis},
 };
 
 pub type Clock = Arc<dyn Fn() -> UnixMillis + Send + Sync>;
@@ -328,7 +328,7 @@ impl Metering {
             model: &call.model,
             at,
             estimate: reservation.tokens(),
-            keep_since: at.saturating_sub(self.lookback(at)),
+            metering: self,
         });
         match saved {
             Ok(row) => Ok(Some(Held {
@@ -358,17 +358,29 @@ impl Metering {
             .unwrap_or_default()
     }
 
-    pub fn restore(&self, since: UnixMillis, rows: &[HistoryRow]) {
+    #[must_use]
+    pub fn openings_after(
+        &self,
+        now: UnixMillis,
+        openings: &Openings,
+        rows: &[HistoryRow],
+    ) -> Openings {
+        self.budgets
+            .iter()
+            .filter_map(|(agent, budget)| {
+                let budget = budget.lock();
+                let next = budget.openings_after(now, of(openings, agent), &covered(&budget, rows));
+                (!next.is_empty()).then(|| (agent.clone(), next))
+            })
+            .collect()
+    }
+
+    pub fn restore(&self, openings: &Openings, rows: &[HistoryRow]) {
         let now = self.now();
         for (agent, budget) in &self.budgets {
             let mut budget = budget.lock();
-            let history = rows
-                .iter()
-                .filter(|row| &row.agent == agent && budget.covers(&row.model))
-                .map(|row| (row.at, row.tokens))
-                .collect::<Vec<_>>();
-            let read = history.len();
-            budget.restore(since, history);
+            let history = covered(&budget, rows);
+            budget.restore(now, of(openings, agent), &history);
             let used = budget
                 .statuses(now)
                 .into_iter()
@@ -379,7 +391,7 @@ impl Metering {
                 target: "meter",
                 event = "meter.restore",
                 agent = agent.as_str(),
-                rows = read,
+                rows = history.len(),
                 used_tokens = int(used),
                 "meter.restore"
             );
@@ -398,16 +410,27 @@ impl Metering {
         let Some(budget) = self.budgets.get(&call.agent) else {
             return;
         };
-        let now = {
+        let at = {
             let mut budget = budget.lock();
-            let now = self.now();
-            budget.settle(held.reservation, now, actual);
-            now
+            budget.settle(held.reservation, self.now(), actual)
         };
         if let (Some(ledger), Some(row)) = (&self.ledger, held.row) {
-            (ledger.settled)(row, now, actual);
+            (ledger.settled)(row, at, actual);
         }
     }
+}
+
+pub type Openings = BTreeMap<AgentId, Vec<Opening>>;
+
+fn of<'a>(openings: &'a Openings, agent: &AgentId) -> &'a [Opening] {
+    openings.get(agent).map_or(&[], Vec::as_slice)
+}
+
+fn covered(budget: &Budget, rows: &[HistoryRow]) -> Vec<(UnixMillis, Tokens)> {
+    rows.iter()
+        .filter(|row| &row.agent == budget.agent() && budget.covers(&row.model))
+        .map(|row| (row.at, row.tokens))
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
