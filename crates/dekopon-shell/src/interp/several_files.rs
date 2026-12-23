@@ -56,7 +56,7 @@ impl Evaluator<'_> {
                         printed: &mut headed,
                     };
                     let parsed = ParsedStream::Headed(selection, heading);
-                    evaluator.run_operand(command, Some(file), parsed, input, &mut output)?;
+                    evaluator.run_one_of(command, file, parsed, input, &mut output)?;
                     Ok(ControlFlow::Continue(()))
                 })
                 .map(status_of)
@@ -92,7 +92,7 @@ impl Evaluator<'_> {
                 grouped: &mut grouped,
             };
             let parsed = ParsedStream::TextIn(operation, place);
-            let status = evaluator.run_operand(command, Some(file), parsed, input, output)?;
+            let status = evaluator.run_one_of(command, file, parsed, input, output)?;
             matched |= status == ExitCode::SUCCESS;
             Ok(if matched && operation.stops_at_a_match() {
                 ControlFlow::Break(())
@@ -120,7 +120,7 @@ impl Evaluator<'_> {
         let mut total = WcCounts::default();
         let failed = self.each_file(command, files, input, |evaluator, file, input| {
             let parsed = ParsedStream::WcRow(columns, file, &mut total);
-            evaluator.run_operand(command, Some(file), parsed, input, output)?;
+            evaluator.run_one_of(command, file, parsed, input, output)?;
             Ok(ControlFlow::Continue(()))
         })?;
         if !self.reader_gone {
@@ -139,21 +139,24 @@ impl Evaluator<'_> {
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
         let files = if options.reads_input() { files } else { &[] };
-        let mut documents = Vec::new();
-        let mut charges = Vec::new();
+        let mut whole = StageOut::collecting();
         let failed = self.each_file(command, files, input, |evaluator, file, input| {
-            let mut whole = StageOut::collecting();
+            let before = whole.mark();
             let parsed = ParsedStream::Cat(&[]);
-            evaluator.run_operand(command, Some(file), parsed, input, &mut whole)?;
-            let (bytes, charge) = whole.into_collected();
-            documents.extend_from_slice(&bytes);
+            if let Err(failure) =
+                evaluator.run_operand(command, Some(file), parsed, input, &mut whole)
+            {
+                whole.roll_back(before);
+                return Err(failure);
+            }
+            let (_, mut target) = WriteTarget::split(evaluator);
             // Two numbers in two files stay two numbers.
-            documents.push(b'\n');
-            charges.push(charge);
+            whole.write(&mut target, b"\n")?;
             Ok(ControlFlow::Continue(()))
         })?;
+        let (documents, _charges) = whole.into_collected();
         if let Some(status) = failed
-            && charges.is_empty()
+            && documents.is_empty()
         {
             return Ok(status);
         }
@@ -166,6 +169,21 @@ impl Evaluator<'_> {
             &mut |bytes| output.write(&mut target, bytes),
         )?;
         Ok(status_of(failed))
+    }
+
+    // Bytes a capture is still holding would be blamed on the next file.
+    pub(super) fn run_one_of(
+        &mut self,
+        command: &str,
+        file: &str,
+        parsed: ParsedStream<'_>,
+        input: StageInput,
+        output: &mut StageOut,
+    ) -> Result<ExitCode, CommandFailure> {
+        let ran = self.run_operand(command, Some(file), parsed, input, output);
+        let ended = output.end_file();
+        let status = ran?;
+        ended.map(|()| status)
     }
 
     pub(super) fn each_file<S: AsRef<str>>(

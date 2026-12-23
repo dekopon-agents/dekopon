@@ -15,6 +15,12 @@ pub(crate) enum GrepMode {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ContextFlag {
+    Absent,
+    Given,
+}
+
+#[derive(Clone, Copy)]
 enum Matcher {
     Basic,
     Extended,
@@ -29,6 +35,7 @@ pub(crate) struct GrepConfig {
     pub(crate) mode: GrepMode,
     pub(crate) before: usize,
     pub(crate) after: usize,
+    pub(crate) context: ContextFlag,
     patterns: Vec<Pattern>,
 }
 
@@ -119,6 +126,14 @@ impl GrepConfig {
                 },
                 before: side("before")?,
                 after: side("after")?,
+                context: if ["after", "before", "context"]
+                    .iter()
+                    .any(|id| matches.contains_id(id))
+                {
+                    ContextFlag::Given
+                } else {
+                    ContextFlag::Absent
+                },
                 invert: matches.get_flag("invert"),
                 number: matches.get_flag("number"),
                 only_matching: matches.get_flag("only"),

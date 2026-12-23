@@ -3231,7 +3231,7 @@ impl<'a> Evaluator<'a> {
         let outcome = self
             .each_file("cat", names, input, |evaluator, file, input| {
                 let parsed = ParsedStream::Number(&mut numbers);
-                evaluator.run_operand("cat", Some(file), parsed, input, &mut output)?;
+                evaluator.run_one_of("cat", file, parsed, input, &mut output)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             })
             .map(status_of);

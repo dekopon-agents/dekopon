@@ -580,6 +580,10 @@ const GREPS: &[(&str, &str, u8)] = &[
     ("grep -on hit one.rs two.rs", "one.rs:2:hit\none.rs:5:hit\ntwo.rs:1:hit", 0),
     ("grep -n -C 1 hit one.rs two.rs", "one.rs-1-x\none.rs:2:hit 1\none.rs-3-y\none.rs-4-z\none.rs:5:hit 2\n--\ntwo.rs:1:hit b\ntwo.rs-2-q", 0),
     ("grep -A 1 hit none.rs two.rs one.rs", "two.rs:hit b\ntwo.rs-q\n--\none.rs:hit 1\none.rs-y\n--\none.rs:hit 2", 0),
+    ("grep -n -C 0 hit one.rs two.rs", "one.rs:2:hit 1\n--\none.rs:5:hit 2\n--\ntwo.rs:1:hit b", 0),
+    ("grep -A 0 hit one.rs two.rs", "one.rs:hit 1\n--\none.rs:hit 2\n--\ntwo.rs:hit b", 0),
+    ("grep -B 0 hit one.rs two.rs", "one.rs:hit 1\n--\none.rs:hit 2\n--\ntwo.rs:hit b", 0),
+    ("grep -c -C 0 hit one.rs two.rs", "one.rs:2\ntwo.rs:1", 0),
     ("printf 'no\nhit c' > buf; grep -n hit buf two.rs", "buf:2:hit c\ntwo.rs:1:hit b", 0),
     ("printf 'no\nhit c' > buf; grep -c hit two.rs buf", "two.rs:1\nbuf:1", 0),
     ("echo hit | grep -c hit - two.rs", "(standard input):1\ntwo.rs:1", 0),
@@ -613,6 +617,7 @@ const SEVERAL: &[(&str, &str, u8)] = &[
     ("jq -c . a.json gone.json big.json", "jq: fs: gone.json: not found\n{\"a\":1}\n{\"a\":2}", 1),
     ("jq -s -c 'map(.a)' a.json big.json", "[1,2]", 0),
     ("jq -s length a.json gone.json big.json", "jq: fs: gone.json: not found\n2", 1),
+    ("jq -s length cut-off.txt seven", "jq: fs: cut-off.txt: read failed at byte 8\n1", 1),
     ("jq -s length gone.json lost.json", "jq: fs: gone.json: not found\njq: fs: lost.json: not found", 1),
     ("jq . seven eight", "7\n8", 0),
     ("jq .a a.json --arg x y big.json", "1\n2", 0),
@@ -706,16 +711,63 @@ fn files_after_the_answer_are_not_read() {
 
 #[test]
 fn jq_holds_several_files_within_the_retained_value_budget() {
-    let limits = Limits {
-        max_value_bytes: 64 * 1024,
-        ..Limits::default()
+    let run = |script: &str, max_value_bytes: usize| {
+        let limits = Limits {
+            max_value_bytes: max_value_bytes as u64,
+            ..Limits::default()
+        };
+        Interpreter::new(limits, shell_threads()).run(script, &Workspace::default())
     };
-    let outcome = Interpreter::new(limits, shell_threads()).run(
-        "jq -s length big.txt seven; echo unreached",
-        &Workspace::default(),
-    );
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("unreached"), "{outcome:?}");
+    let one = big_text().len();
+    let blank = format!(": > e; jq -s length{}", " e".repeat(100));
+    let cut_off = format!("jq -s length{} seven", " cut-off.txt".repeat(20));
+    for (script, limit, fits) in [
+        ("jq -s length big.txt seven", one * 3 / 2, true),
+        ("jq -s length big.txt big.txt", one * 3 / 2, false),
+        (&blank, 200, true),
+        (&blank, 100, false),
+        (&cut_off, 100, true),
+    ] {
+        let outcome = run(&format!("{script}; echo reached"), limit);
+        assert_eq!(
+            !outcome.output.contains("bytes of values"),
+            fits,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.output.ends_with("reached"),
+            fits,
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_capture_names_the_file_with_bad_bytes_and_keeps_the_next_one() {
+    for (what, bytes) in [("an invalid byte", "/w=="), ("half a character", "ww==")] {
+        for (command, kept) in [
+            ("head", "==> good <==\nok"),
+            ("head -c 1", "==> good <==\no"),
+            ("tail", "==> good <==\nok"),
+            ("cat -n", "\tok"),
+        ] {
+            let name = command.split(' ').next().unwrap();
+            let (outcome, _) = run(&format!(
+                "printf {bytes} | base64 -d > bad; echo ok > good; x=$({command} bad good); echo \"$? $x\""
+            ));
+            assert_eq!(
+                outcome.output.matches("not valid UTF-8").count(),
+                1,
+                "{command} on {what}: {outcome:?}"
+            );
+            assert!(
+                outcome.output.starts_with(&format!("{name}: bad: "))
+                    && outcome.output.contains("\n1 ")
+                    && outcome.output.ends_with(kept),
+                "{command} on {what}: {outcome:?}"
+            );
+        }
+    }
 }
 
 #[test]
