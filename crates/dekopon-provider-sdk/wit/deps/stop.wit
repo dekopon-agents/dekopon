@@ -15,9 +15,10 @@ interface work {
     }
 
     /// `capability` is one this provider implements and `input-json` is its input, an object of at
-    /// most 4096 bytes. Together they end the work and name it: a later declaration with the same
-    /// pair is about the same work. Stop makes that call as the same person and agent, so it needs
-    /// the grant it always needs, and it may arrive after the work has ended by itself.
+    /// most 4096 bytes. They identify work within the login the broker selected. Use that same
+    /// login to wait on or end the work, whether named or selected by default. Stop calls as the
+    /// same person and agent, naming the login only if the start did. It needs the usual grants
+    /// and may arrive after the work has ended by itself.
     ///
     /// Work belongs to whoever started it first until they declare it ended, and only their Stop
     /// ends it. Give each piece of work a name of its own and never use one again: the gateway

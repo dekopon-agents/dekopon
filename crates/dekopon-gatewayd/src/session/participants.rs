@@ -681,7 +681,7 @@ mod tests {
             calls: CallBudget::new(4),
             progress: Arc::new(Quiet),
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
-            work: WorkSink::new(|_, _| {}),
+            work: WorkSink::new(|_, _, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
         let threads = ShellThreads::new(2, tokio::runtime::Handle::current());

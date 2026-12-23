@@ -31,6 +31,7 @@ pub enum UpcallRequest {
     Script(ScriptRequest),
     LeftWork {
         work: LeftWork,
+        login: Option<dekopon_core::SecretDrn>,
         delivered: oneshot::Sender<()>,
     },
 }

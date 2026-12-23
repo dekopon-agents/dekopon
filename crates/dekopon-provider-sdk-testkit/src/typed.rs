@@ -577,7 +577,9 @@ async fn answer_upcalls(
             reply,
         } = match request {
             UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork { work, delivered } => {
+            UpcallRequest::LeftWork {
+                work, delivered, ..
+            } => {
                 answered.left_work.push(work);
                 delivered.send(()).ok();
                 continue;

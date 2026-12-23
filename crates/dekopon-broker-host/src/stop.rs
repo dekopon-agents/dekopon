@@ -1,5 +1,5 @@
 use dekopon_broker_protocol::{LeftWork, WorkPhase};
-use dekopon_core::CapabilityId;
+use dekopon_core::{CapabilityId, SecretDrn};
 use dekopon_provider_sdk::ProviderCapability;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -27,11 +27,13 @@ pub(crate) enum StopTrap {
 #[derive(Debug, Default)]
 pub(crate) struct StopState {
     capabilities: Vec<CapabilityId>,
+    login: Option<SecretDrn>,
 }
 
 impl StopState {
-    pub(crate) fn invoke(capabilities: &[ProviderCapability]) -> Self {
+    pub(crate) fn invoke(capabilities: &[ProviderCapability], login: Option<SecretDrn>) -> Self {
         Self {
+            login,
             capabilities: capabilities
                 .iter()
                 .map(|capability| capability.id.clone())
@@ -82,7 +84,11 @@ impl wit::Host for StoreState {
         let (delivered, delivery) = oneshot::channel();
         let parked = self.stdio.clock.park();
         let queued = upcalls
-            .send(UpcallRequest::LeftWork { work, delivered })
+            .send(UpcallRequest::LeftWork {
+                work,
+                login: self.stop.login.clone(),
+                delivered,
+            })
             .await;
         let delivery = match queued {
             Ok(()) => delivery
@@ -111,6 +117,7 @@ mod tests {
     fn state() -> StopState {
         StopState {
             capabilities: vec!["farm.cancel".parse().unwrap()],
+            login: None,
         }
     }
 
@@ -181,7 +188,9 @@ mod tests {
         let (send, mut receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
         let gateway = async {
             match receive.recv().await.expect("a declaration") {
-                UpcallRequest::LeftWork { work, delivered } => {
+                UpcallRequest::LeftWork {
+                    work, delivered, ..
+                } => {
                     delivered.send(()).expect("the guest waits");
                     work
                 }
