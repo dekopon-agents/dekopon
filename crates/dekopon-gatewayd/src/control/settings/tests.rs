@@ -72,6 +72,7 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
         routes().await,
         verifier,
         stores(Some(Arc::clone(&store))),
+        crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
@@ -359,6 +360,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
         routes_with_authored_prompt(AUTHORED, true).await,
         verifier,
         stores(Some(Arc::clone(&store))),
+        crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
@@ -477,6 +479,7 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
         generation.clone(),
         verifier,
         stores(Some(Arc::clone(&store))),
+        crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");

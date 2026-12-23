@@ -237,6 +237,7 @@ impl Fixture {
                 durable: None,
                 templates: Arc::clone(&templates),
             },
+            crate::session::MailRoom::idle(),
             crate::children::tests::idle(),
         );
         Self {
@@ -688,6 +689,7 @@ async fn outside_a_slack_direct_message_only_the_template_is_read_or_set() {
             routes().await,
             verifier,
             stores,
+            crate::session::MailRoom::idle(),
             crate::children::tests::idle(),
         ),
         signer,

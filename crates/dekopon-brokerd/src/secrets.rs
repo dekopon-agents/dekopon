@@ -3924,6 +3924,63 @@ secrets:
     }
 
     #[tokio::test]
+    async fn the_example_mail_bindings_pass_check_and_name_the_gateways_operations_and_routes() {
+        use dekopon_broker_protocol::gateway_control as gateway;
+
+        let bindings: Vec<super::Binding> = serde_yaml::from_str(include_str!(
+            "../../../examples/providers/gateway-control/mail-bindings.yaml"
+        ))
+        .expect("the example decodes");
+        let signed: Vec<_> = bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.operation.as_deref(),
+                    binding.allowed_paths[0].path(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            signed,
+            [
+                (Some(gateway::MAIL_LIST_OPERATION), gateway::MAIL_PATH),
+                (Some(gateway::MAIL_READ_OPERATION), gateway::MAIL_READ_PATH),
+                (Some(gateway::MAIL_SEND_OPERATION), gateway::MAIL_SEND_PATH),
+                (
+                    Some(gateway::MAIL_SEND_ACROSS_OPERATION),
+                    gateway::MAIL_SEND_ACROSS_PATH
+                ),
+            ]
+        );
+
+        let document: serde_json::Value = serde_yaml::from_str(include_str!(
+            "../../../examples/providers/gateway-control/mail-bindings.yaml"
+        ))
+        .expect("the example is YAML");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        let entry = serde_json::json!({
+            "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+            "mapRevision": "test",
+            "secrets": [{
+                "drn": "drn:secret:control/assertion",
+                "source": {
+                    "kind": "signedJwt",
+                    "privateKey": "/absent/control.pem",
+                    "iss": "https://issuer.example",
+                    "jwksUri": "/absent/jwks.json"
+                },
+                "destinations": ["gateway.example"],
+                "bindings": document
+            }]
+        });
+        write(&map, &serde_json::to_vec(&entry).expect("map serializes")).await;
+        super::load_shapes(&map, uid(), None, &mut Vec::new())
+            .await
+            .expect("the example bindings pass check");
+    }
+
+    #[tokio::test]
     async fn check_refuses_the_binding_shapes_serve_refuses_under_a_templated_source() {
         let directory = tempfile::tempdir().expect("tempdir");
         let map = directory.path().join("map.yaml");

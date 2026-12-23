@@ -132,6 +132,7 @@ pub(crate) fn journaled_runner(
         wakes: None,
         durable: None,
         footer_templates: Arc::new(crate::progress::FooterTemplates::new(1024)),
+        mail: Arc::new(crate::store::MailStore::at_boot(None).expect("mail in memory")),
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
             Arc::clone(&thread_owner),

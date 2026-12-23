@@ -349,6 +349,7 @@ where
         journal.attach_spools(broker_client.clone());
     }
     let thread_owner = threads::Owner::new(shell_threads);
+    let mail = Arc::new(store::MailStore::at_boot(durable.as_ref())?);
     let runner = Arc::new(SessionRunner {
         pending_notices: dekopon_concurrency::Mutex::new(
             "session.pending_notices",
@@ -377,6 +378,7 @@ where
         footer_templates: Arc::new(progress::FooterTemplates::new(
             config.sessions.max_conversations,
         )),
+        mail,
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
                 .with_durable(durable.clone(), reserved_jobs),
@@ -414,6 +416,7 @@ where
         durable: durable.clone(),
         templates: Arc::clone(&runner.footer_templates),
     };
+    let mail_room = session::MailRoom::of(&runner);
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
@@ -452,6 +455,7 @@ where
             .listen(
                 generation.clone(),
                 control_stores,
+                mail_room,
                 (live_calls, children),
                 &mut owned_tasks,
             )

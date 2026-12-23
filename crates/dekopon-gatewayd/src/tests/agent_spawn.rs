@@ -187,6 +187,7 @@ impl Mounted {
             generation.clone(),
             self.verifier,
             crate::control::tests::stores(None),
+            crate::session::MailRoom::idle(),
             (Arc::clone(calls), children),
         )
         .layer(middleware::from_fn(

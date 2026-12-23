@@ -1,3 +1,4 @@
+mod mail;
 mod settings;
 mod subagents;
 
@@ -21,8 +22,9 @@ use axum::{
     routing::{get, post},
 };
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MESSAGE_PATH, Refusal, RequestBody,
-    SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MAIL_PATH, MAIL_READ_PATH,
+    MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MESSAGE_PATH, Refusal, RequestBody, SETTINGS_PATH,
+    SUBAGENTS_PATH, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
@@ -33,7 +35,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     calls::LiveCalls, children::Children, gateway::CurrentGeneration, progress::FooterTemplates,
-    store::DurableStore,
+    session::MailRoom, store::DurableStore,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -131,6 +133,7 @@ impl ResolvedControl {
         self,
         generation: CurrentGeneration,
         stores: Stores,
+        mail: MailRoom,
         (calls, children): (Arc<LiveCalls>, Arc<Children>),
         tasks: &mut JoinSet<()>,
     ) -> Result<(), ListenError> {
@@ -144,6 +147,7 @@ impl ResolvedControl {
                 PublishedKeys::new(self.location, self.client),
             ),
             stores,
+            mail,
             (calls, children),
         );
         tasks.spawn(listener.serve(app, 16, pending()));
@@ -163,6 +167,10 @@ pub fn openapi() -> serde_json::Value {
         },
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
+            (MAIL_PATH): mail::list_openapi(),
+            (format!("{MAIL_READ_PATH}/{{id}}")): mail::read_openapi(),
+            (format!("{MAIL_SEND_PATH}/{{agent}}")): mail::send_openapi(),
+            (format!("{MAIL_SEND_ACROSS_PATH}/{{agent}}@{{person}}")): mail::send_across_openapi(),
             (format!("{MESSAGE_PATH}/{{job}}")): subagents::message_openapi(),
             (SUBAGENTS_PATH): {
                 "get": {
@@ -256,6 +264,7 @@ pub(crate) fn router(
     generation: CurrentGeneration,
     verifier: Verifier,
     stores: Stores,
+    mail: MailRoom,
     (calls, children): (Arc<LiveCalls>, Arc<Children>),
 ) -> Router {
     Router::new()
@@ -267,10 +276,18 @@ pub(crate) fn router(
             &format!("{SUBAGENTS_PATH}/{{model}}"),
             post(subagents::spawn),
         )
+        .route(MAIL_PATH, get(mail::list))
+        .route(&format!("{MAIL_READ_PATH}/{{id}}"), post(mail::read))
+        .route(&format!("{MAIL_SEND_PATH}/{{agent}}"), post(mail::send))
+        .route(
+            &format!("{MAIL_SEND_ACROSS_PATH}/{{recipient}}"),
+            post(mail::send_across),
+        )
         .with_state(Arc::new(Control {
             generation,
             verifier,
             stores,
+            mail,
             calls,
             children,
         }))
@@ -285,6 +302,7 @@ struct Control {
     generation: CurrentGeneration,
     verifier: Verifier,
     stores: Stores,
+    mail: MailRoom,
     calls: Arc<LiveCalls>,
     children: Arc<Children>,
 }
