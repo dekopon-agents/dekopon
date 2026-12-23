@@ -3154,7 +3154,7 @@ mod tests {
                 {
                     unreachable!("nothing is sent")
                 }
-                fn delivery_failed(&self) {}
+                fn delivery_failed(&self, _: Vec<String>) {}
             }
             let acted = Arc::new(AtomicU32::new(0));
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));

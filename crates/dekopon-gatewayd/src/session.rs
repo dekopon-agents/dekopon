@@ -2009,11 +2009,11 @@ impl PromptFrame<'_> {
             InventoryPath::Steer => text,
         };
         let text = match path {
-            InventoryPath::Turn => match self.delivery {
+            InventoryPath::Turn | InventoryPath::Follow => match self.delivery {
                 Some(notice) => bound_inbound(&format!("{notice}\n{text}")),
                 None => text,
             },
-            InventoryPath::Follow | InventoryPath::Steer => text,
+            InventoryPath::Steer => text,
         };
         attributed_prompt(self.participant, &text)
     }
@@ -4825,9 +4825,10 @@ async fn session_turn(
         revoke_thread_ownership(runner, message).await;
     }
     let answered = matches!(terminal, Terminal::Answered(_));
+    let replying = answered || matches!(terminal, Terminal::Question(_));
     let delivery = progress.terminal(terminal).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
-    if answered && let Delivery::Undelivered { answer, .. } = &delivery {
+    if replying && let Delivery::Undelivered { answer, .. } = &delivery {
         runner
             .pending_notices
             .lock()
@@ -6220,7 +6221,13 @@ mod inventory_prompt_tests {
             principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
             github_login: None,
         };
-        let delivery = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
+        let delivery = companion(Opening::AssetSendFailed(
+            (1..=11)
+                .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
+                .collect(),
+        ))
+        .unwrap();
+        assert!(delivery.contains("asset-10.png (chat-asset:10) and 1 more. Sent"));
         let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();
         let text = if empty {
             String::new()
@@ -6236,7 +6243,7 @@ mod inventory_prompt_tests {
         let prompt = PromptFrame {
             inventory: None,
             participant: Some(&participant),
-            delivery: Some(delivery),
+            delivery: Some(&delivery),
             stop: Some(&stop),
         }
         .inventory(
@@ -6261,17 +6268,13 @@ mod inventory_prompt_tests {
             )
         );
         match path {
-            InventoryPath::Turn => {
-                assert!(prompt.contains(delivery));
-                assert!(prompt.contains(&stop));
-            }
-            InventoryPath::Follow => {
-                assert!(!prompt.contains(delivery));
+            InventoryPath::Turn | InventoryPath::Follow => {
+                assert!(prompt.contains(&delivery));
                 assert!(prompt.contains(&stop));
             }
             InventoryPath::Steer => {
                 assert!(prompt.contains("[gateway: sent while you were working, +123s]"));
-                assert!(!prompt.contains(delivery));
+                assert!(!prompt.contains(&delivery));
                 assert!(!prompt.contains(&stop));
             }
         }

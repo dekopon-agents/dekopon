@@ -1568,16 +1568,16 @@ impl Live {
                     self.clear_status_text().await
                 }
             }
-            let answered = matches!(terminal, Terminal::Answered(_));
+            let replying = matches!(terminal, Terminal::Answered(_) | Terminal::Question(_));
             let delivery = self
                 .deliver_with_status(async |live| {
                     live.send_terminal(terminal, generation, streamed).await
                 })
                 .await;
             self.coordination.accept(&delivery, self.sent.take());
-            // Only an answer is reported here: a stop or failure line that couldn't be posted keeps
-            // the cause it already has.
-            if answered
+            // Only an answer or question is reported here: a stop or failure line that couldn't be
+            // posted keeps the cause it already has.
+            if replying
                 && matches!(
                     delivery,
                     Delivery::Undelivered { .. } | Delivery::Stopped { .. }
@@ -1649,7 +1649,12 @@ impl Live {
                     return Delivery::NotDelivered;
                 };
                 self.sent = Some(task.question.text());
-                Delivery::of(slack.ask(target, task).await)
+                let asked = excerpt(&task.question.question);
+                let mut delivery = Delivery::of(slack.ask(target, task).await);
+                if let Delivery::Undelivered { answer, .. } = &mut delivery {
+                    answer.said = format!("it was the question {asked:?}; {}", answer.said);
+                }
+                delivery
             }
             Terminal::Failed(line) if self.visibility.defers_activity() => {
                 self.finalize(OutboundReply::text(line), generation, Finalizing::Line)
@@ -1895,7 +1900,11 @@ impl Live {
         thread: &ReplyTarget,
         images: Vec<dekopon_agent::attachment::GeneratedImage>,
     ) -> Delivery {
-        let count = images.len();
+        let names: Vec<_> = images
+            .iter()
+            .enumerate()
+            .map(|(index, image)| image.filename(index))
+            .collect();
         let sent = self
             .driver
             .reply(thread, OutboundReply::with_images(String::new(), images))
@@ -1907,10 +1916,24 @@ impl Live {
                 failed_attachments: failed,
                 ..
             } => Delivery::MissingAttachments(failed),
+            Delivery::Undelivered {
+                answer:
+                    UndeliveredAnswer {
+                        fate: PostFate::Unconfirmed,
+                        ..
+                    },
+                ..
+            } => {
+                let line = format!("I may not have attached: {}.", names.join(", "));
+                Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
+                Delivery::MissingAttachments((0..names.len()).collect())
+            }
             Delivery::NotDelivered
             | Delivery::Failed { .. }
             | Delivery::Stopped { .. }
-            | Delivery::Undelivered { .. } => Delivery::MissingAttachments((0..count).collect()),
+            | Delivery::Undelivered { .. } => {
+                Delivery::MissingAttachments((0..names.len()).collect())
+            }
         }
     }
 
@@ -2048,6 +2071,15 @@ impl Live {
             Err(category) => breaker.failed(&self.transport, primitive, category),
         }
     }
+}
+
+fn excerpt(question: &str) -> String {
+    const SHOWN: usize = 200;
+    let mut shown: String = question.chars().take(SHOWN).collect();
+    if shown.len() < question.len() {
+        shown.push('…');
+    }
+    shown
 }
 
 fn next_status(every: Duration, outcome: Result<(), &'static str>) -> Instant {

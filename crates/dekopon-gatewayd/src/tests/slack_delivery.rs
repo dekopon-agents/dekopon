@@ -392,3 +392,78 @@ async fn slack_and_telegram_never_accept_non_success_http_statuses() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_question_slack_refuses_is_reported_to_the_person_and_named_to_the_next_turn() {
+    for (error, line, notice) in [
+        (
+            "not_in_channel",
+            "I couldn't deliver my answer.",
+            r#"[gateway: Your previous answer was not delivered (it was the question "Which format?"; Slack said not_in_channel). The person has not seen it.]"#,
+        ),
+        (
+            "internal_error",
+            "I may not have delivered my answer.",
+            r#"[gateway: Your previous answer may not have been delivered (it was the question "Which format?"; Slack said internal_error). The person may have seen it.]"#,
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _) = host_action_responses(
+            directory.path(),
+            listings(2, &["cli-probe.upper"]),
+            &["gateway-actions.ask"],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("ask 'Which format?' Text JSON"),
+            answer("second answer"),
+        ]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let route = persistent_route(model_config(), window());
+        let http = spawn_http_mock(move |path, body| {
+            if path == "/api/chat.postMessage" && body.contains("dekopon-answer-0") {
+                json!({"ok": false, "error": error})
+            } else {
+                json!({"ok": true, "channel": "C1", "ts": "1700000000.000100"})
+            }
+        });
+        let mut first = message("first question");
+        first.reply = ReplyTarget::Slack {
+            channel: "C1".into(),
+            thread_ts: Some("1700000000.000001".into()),
+        };
+        first.liveness = Some(LivenessTarget::Slack {
+            channel_id: "C1".into(),
+            thread_ts: "1700000000.000001".into(),
+            message_ts: "1700000000.000001".into(),
+            initiator_user_id: "U1".into(),
+            conversation_id: first.conversation.key(),
+        });
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            first,
+            slack(&http.base).driver(),
+        )
+        .await;
+        run_session(
+            runner,
+            route,
+            message("second question"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        assert_eq!(
+            models.prompt(1).last().unwrap().1,
+            format!("[gateway: unmapped participant]\n{notice}\nsecond question")
+        );
+        let shown = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage" || path == "/api/chat.update")
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .filter(|body| body["text"] == line)
+            .count();
+        assert_eq!(shown, 1, "{error}: {:?}", http.calls());
+    }
+}

@@ -1512,16 +1512,7 @@ impl TextPosts<'_> {
             };
             match posted {
                 Ok(()) => confirmed = part.source.end,
-                Err(PostFailure::Stopped) => {
-                    return Err(TransportError::AnswerStopped { confirmed });
-                }
-                Err(PostFailure::Lost(fate, source)) => {
-                    return Err(TransportError::Undelivered {
-                        confirmed,
-                        fate,
-                        source: Box::new(source),
-                    });
-                }
+                Err(failure) => return Err(failure.after(confirmed)),
             }
         }
         Ok(())
@@ -1590,6 +1581,19 @@ enum Formatting<'a> {
 enum PostFailure {
     Stopped,
     Lost(PostFate, TransportError),
+}
+
+impl PostFailure {
+    fn after(self, confirmed: usize) -> TransportError {
+        match self {
+            Self::Stopped => TransportError::AnswerStopped { confirmed },
+            Self::Lost(fate, source) => TransportError::Undelivered {
+                confirmed,
+                fate,
+                source: Box::new(source),
+            },
+        }
+    }
 }
 
 // Refusals of the blocks alone: the same text without them can still post.
@@ -2340,12 +2344,30 @@ impl TextPosts<'_> {
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
         }
+        let timestamp = self.driver.post_message(channel, &body, stop).await?;
+        self.driver
+            .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
+        self.driver
+            .remember_posted(channel, thread_ts.as_deref(), &timestamp);
+        sent.messages.push(timestamp);
+        Ok(())
+    }
+}
+
+impl SlackReplier {
+    async fn post_message(
+        &self,
+        channel: &str,
+        body: &Value,
+        stop: &CancelSignal,
+    ) -> Result<String, PostFailure> {
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map \
                       keys and serde_json::Number rejects non-finite floats"
         )]
-        let encoded = serde_json::to_vec(&body).map_err(|_| refused(TransportError::Response))?;
+        let encoded = serde_json::to_vec(body)
+            .map_err(|_| PostFailure::Lost(PostFate::Refused, TransportError::Response))?;
         let mut connect_retries = CONNECT_RETRY_DELAYS.iter().enumerate();
         let mut rate_limit = super::RateLimitRetry::Once;
         let response = loop {
@@ -2353,12 +2375,11 @@ impl TextPosts<'_> {
                 return Err(PostFailure::Stopped);
             }
             let answered = self
-                .driver
                 .http
-                .post(format!("{}/api/chat.postMessage", self.driver.endpoint))
+                .post(format!("{}/api/chat.postMessage", self.endpoint))
                 .header(
                     "authorization",
-                    format!("Bearer {}", self.driver.bot_token.expose()),
+                    format!("Bearer {}", self.bot_token.expose()),
                 )
                 .header("content-type", "application/json; charset=utf-8")
                 .body(encoded.clone())
@@ -2417,16 +2438,9 @@ impl TextPosts<'_> {
                 TransportError::Response,
             ));
         }
-        self.driver
-            .remember_answer(channel, timestamp, text, self.reply.slack_turn.as_ref());
-        self.driver
-            .remember_posted(channel, thread_ts.as_deref(), timestamp);
-        sent.messages.push(timestamp.to_owned());
-        Ok(())
+        Ok(timestamp.to_owned())
     }
-}
 
-impl SlackReplier {
     pub(crate) async fn post_now(
         &self,
         target: &ReplyTarget,
@@ -2500,25 +2514,17 @@ impl SlackReplier {
     async fn upload_attachments(
         &self,
         target: &ReplyTarget,
-        reply: OutboundReply,
+        mut reply: OutboundReply,
         stop: &CancelSignal,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
-        let OutboundReply {
-            text,
-            images,
-            footer,
-            ..
-        } = reply;
-        super::hydration::validate_file_types(&images)?;
-        let mut images = super::hydration::ImageQueue::new(images);
+        let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
         let ReplyTarget::Slack { channel, thread_ts } = target else {
             return Err(TransportError::Response);
         };
         let names = images.filenames();
         let mut uploaded = Vec::with_capacity(names.len());
         let mut missing = Vec::new();
-        let mut cause = None;
         while let Some(read) = images.next().await {
             if stop.is_cancelled() {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
@@ -2539,34 +2545,33 @@ impl SlackReplier {
                         attachment.index = index
                     );
                     missing.push(index);
-                    cause.get_or_insert(error);
                 }
             }
         }
         if uploaded.is_empty() {
-            return Err(cause.unwrap_or(TransportError::Response));
+            return self
+                .send_unattached(target, reply, &names, stop, sent)
+                .await;
         }
-        let mut comment = text;
-        if !missing.is_empty() {
+        let comment = if missing.is_empty() {
+            reply.text.clone()
+        } else {
             let absent: Vec<&str> = missing
                 .iter()
                 .filter_map(|index| names.get(*index).map(String::as_str))
                 .collect();
-            if !comment.is_empty() {
-                comment.push_str("\n\n");
-            }
-            comment.push_str(&format!("Not attached: {}", absent.join(", ")));
-        }
+            not_attached(&reply.text, &absent.join(", "))
+        };
         if stop.is_cancelled() {
             return Err(TransportError::AnswerStopped { confirmed: 0 });
         }
-        if let Err(error) = self
+        if let Err((fate, error)) = self
             .share_files(
                 channel,
                 thread_ts.as_deref(),
                 &comment,
                 &uploaded,
-                footer.as_ref(),
+                reply.footer.as_ref(),
             )
             .await
         {
@@ -2580,10 +2585,17 @@ impl SlackReplier {
                     class: error.category(),
                     error: &error,
                     transport = "slack",
-                    attachment.index = index
+                    attachment.index = index,
+                    attachment.may_have_posted = fate == PostFate::Unconfirmed
                 );
             }
-            return Err(error);
+            return match fate {
+                PostFate::Refused => {
+                    self.send_unattached(target, reply, &names, stop, sent)
+                        .await
+                }
+                PostFate::Unconfirmed => Err(PostFailure::Lost(fate, error).after(0)),
+            };
         }
         sent.share = uploaded.into_iter().next().map(|file| file.id);
         if missing.is_empty() {
@@ -2593,10 +2605,30 @@ impl SlackReplier {
         }
     }
 
+    async fn send_unattached(
+        &self,
+        target: &ReplyTarget,
+        mut reply: OutboundReply,
+        names: &[String],
+        stop: &CancelSignal,
+        sent: &mut Sent,
+    ) -> Result<(), TransportError> {
+        reply.text = not_attached(&reply.text, &names.join(", "));
+        let parts = TextPosts {
+            driver: self,
+            reply: &reply,
+        };
+        parts.send_into(target, stop, sent).await?;
+        Err(TransportError::AttachmentsMissing {
+            failed: (0..names.len()).collect(),
+        })
+    }
+
     async fn upload_file(
         &self,
         image: super::hydration::HydratedImage,
     ) -> Result<UploadedFile, TransportError> {
+        super::hydration::validate_file_type(&image.media_type)?;
         let filename = image.filename;
         let length = image.bytes.len().to_string();
         let described = check_ok(
@@ -2652,7 +2684,8 @@ impl SlackReplier {
         comment: &str,
         files: &[UploadedFile],
         footer: Option<&crate::progress::Footer>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), (PostFate, TransportError)> {
+        let refused = |error| (PostFate::Refused, error);
         let mut body = json!({
             "files": files
                 .iter()
@@ -2661,7 +2694,7 @@ impl SlackReplier {
             "channel_id": channel,
         });
         if footer.is_some() {
-            let blocks = answer_blocks(comment, footer, footer_uuid)?;
+            let blocks = answer_blocks(comment, footer, footer_uuid).map_err(refused)?;
             body["blocks"] = Value::String(blocks.to_string());
         } else if !comment.is_empty() {
             body["initial_comment"] = Value::String(comment.to_owned());
@@ -2674,32 +2707,37 @@ impl SlackReplier {
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
                       and serde_json::Number rejects non-finite floats"
         )]
-        let completed = check_ok(
-            self.http
-                .post(format!(
-                    "{}/api/files.completeUploadExternal",
-                    self.endpoint
-                ))
-                .header(
-                    "authorization",
-                    format!("Bearer {}", self.bot_token.expose()),
-                )
-                .header("content-type", "application/json; charset=utf-8")
-                .body(serde_json::to_vec(&body).map_err(|_| TransportError::Response)?)
-                .send()
-                .await
-                .map_err(super::request_failed)?,
-        )
-        .await?;
+        let encoded = serde_json::to_vec(&body).map_err(|_| refused(TransportError::Response))?;
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/files.completeUploadExternal",
+                self.endpoint
+            ))
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            )
+            .header("content-type", "application/json; charset=utf-8")
+            .body(encoded)
+            .send()
+            .await
+            .map_err(|error| (send_fate(&error), super::request_failed(error)))?;
+        let completed = judge_answer(response).await?;
         let shared = completed["files"].as_array();
         let confirmed = files.iter().all(|file| {
             shared.is_some_and(|shared| shared.iter().any(|entry| entry["id"] == file.id.as_str()))
         });
         if !confirmed {
-            return Err(TransportError::Response);
+            return Err((PostFate::Unconfirmed, TransportError::Response));
         }
         Ok(())
     }
+}
+
+fn not_attached(text: &str, names: &str) -> String {
+    let gap = if text.is_empty() { "" } else { "\n\n" };
+    format!("{text}{gap}Not attached: {names}")
 }
 
 struct UploadedFile {
@@ -4250,8 +4288,8 @@ fn canonical_timestamp(value: &str) -> bool {
     })
 }
 
-// Judges the response to a post or edit of an answer: refused when Slack turned it down, and
-// unconfirmed when it may have taken it.
+// Judges the response to a post, edit or file share of an answer: refused when Slack turned it
+// down, and unconfirmed when it may have taken it.
 async fn judge_answer(response: reqwest::Response) -> Result<Value, (PostFate, TransportError)> {
     let status = response.status();
     if !status.is_success() {
@@ -4599,7 +4637,7 @@ mod driver_tests {
         )
     }
 
-    // A status of 0 closes the connection after reading the request, without an answer.
+    // Neither answers: a status of 0 closes the connection after reading the request, and 1 holds it.
     #[allow(
         clippy::let_underscore_must_use,
         reason = "a mock that cannot finish writing its canned response leaves the call under test \
@@ -4640,6 +4678,9 @@ mod driver_tests {
                     let (status, response) = handler(&path, &body);
                     if status == 0 {
                         return;
+                    }
+                    if status == 1 {
+                        std::future::pending::<()>().await;
                     }
                     let payload = serde_json::to_vec(&response).expect("mock response serializes");
                     let mut head = format!(
@@ -5364,11 +5405,19 @@ mod driver_tests {
                 OutboundReply::with_images(String::new(), vec![png(), png()]),
             )
             .await
-            .expect_err("Slack refused the share");
+            .expect_err("Slack may not have taken the share");
 
+            let TransportError::Undelivered {
+                confirmed: 0,
+                fate: super::PostFate::Unconfirmed,
+                source,
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
             assert!(
-                matches!(&error, TransportError::Service { code } if code == "internal_error"),
-                "{error:?}"
+                matches!(&**source, TransportError::Service { code } if code == "internal_error"),
+                "{source:?}"
             );
             let file = |title: &str| json!({ "id": "F0123", "title": title });
             let mut share = match refused_upload {
@@ -5397,6 +5446,244 @@ mod driver_tests {
                 [Some("0"), Some("1")],
                 "refused upload: {refused_upload:?}"
             );
+            assert_eq!(
+                failed[1].field("attachment.may_have_posted"),
+                Some("true"),
+                "refused upload: {refused_upload:?}"
+            );
+        }
+    }
+
+    fn spawn_files_mock(
+        handler: impl Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync + 'static,
+    ) -> SlackMock {
+        let base = Arc::new(Mutex::new(String::new()));
+        let upload_base = Arc::clone(&base);
+        let mock = spawn_slack_mock(move |path, body| {
+            handler(path, body).unwrap_or_else(|| match path {
+                "/api/files.getUploadURLExternal" => (
+                    200,
+                    json!({ "ok": true, "file_id": "F0123",
+                        "upload_url": format!("{}/upload", upload_base.lock()) }),
+                ),
+                "/api/files.completeUploadExternal" => {
+                    (200, json!({ "ok": true, "files": body["files"] }))
+                }
+                path if path.starts_with("/api/files.info") => (
+                    200,
+                    json!({ "ok": true, "file": { "shares": { "public": { CHANNEL: [
+                        { "ts": STREAM_TS, "thread_ts": INBOUND_TS }
+                    ] } } } }),
+                ),
+                _ => accepting(path, body),
+            })
+        });
+        base.lock().clone_from(&mock.base);
+        mock
+    }
+
+    fn two_kittens() -> OutboundReply {
+        OutboundReply {
+            images: vec![png(), png()],
+            ..footed("Two kittens.")
+        }
+    }
+
+    fn shares(mock: &SlackMock) -> usize {
+        mock.calls()
+            .iter()
+            .filter(|(path, _)| path == "/api/files.completeUploadExternal")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_files_slack_refuses_arrives_once_and_names_them() {
+        for (refused, status) in [
+            ("/api/files.getUploadURLExternal", 200),
+            ("/upload", 403),
+            ("/api/files.completeUploadExternal", 200),
+            ("/api/files.completeUploadExternal", 429),
+        ] {
+            let mock = spawn_files_mock(move |path, _| {
+                (path == refused)
+                    .then(|| (status, json!({ "ok": false, "error": "access_denied" })))
+            });
+            let error = ChatDriver::reply(
+                &replier(&mock.base, SlackExperience::Classic),
+                &answer_target(),
+                two_kittens(),
+            )
+            .await
+            .expect_err("the files are missing");
+            assert!(
+                matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
+                "{refused}: {error:?}"
+            );
+            let posts = answer_posts(&mock);
+            let [post] = posts.as_slice() else {
+                panic!("{refused}: {posts:?}");
+            };
+            assert_eq!(
+                post["text"], "Two kittens.\n\nNot attached: asset-1.png, asset-2.png",
+                "{refused}"
+            );
+            assert_eq!(post["thread_ts"], INBOUND_TS);
+            assert_eq!(post["blocks"][1]["type"], "context", "the footer stays");
+            assert_eq!(
+                shares(&mock),
+                usize::from(refused == "/api/files.completeUploadExternal")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_no_usable_type_is_named_beside_the_one_that_arrives() {
+        let mock = spawn_files_mock(|_, _| None);
+        let mut reply = two_kittens();
+        reply.images[0] = GeneratedImage::new(
+            dekopon_model::asset::DiskBlob::from_bytes(b"bytes").unwrap(),
+            "not a type".to_owned(),
+            dekopon_broker_protocol::AssetEncoding::Identity,
+        );
+        let error = ChatDriver::reply(
+            &replier(&mock.base, SlackExperience::Classic),
+            &answer_target(),
+            reply,
+        )
+        .await
+        .expect_err("one file is missing");
+        assert!(
+            matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0]),
+            "{error:?}"
+        );
+        let share = mock.body("/api/files.completeUploadExternal");
+        assert_eq!(share["files"][0]["title"], "asset-2.png");
+        let blocks: Value = serde_json::from_str(share["blocks"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            blocks[0]["text"],
+            "Two kittens.\n\nNot attached: asset-1.bin"
+        );
+        assert!(answer_posts(&mock).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_share_that_may_have_landed_posts_nothing_again_and_the_person_is_told() {
+        use crate::progress::{Delivery, ProgressPolicy, Terminal};
+        for (status, response, said) in [
+            (1, Value::Null, "request"),
+            (0, Value::Null, "request"),
+            (503, json!({ "ok": false }), "Slack said http-503"),
+            (
+                200,
+                json!({ "ok": false, "error": "internal_error" }),
+                "Slack said internal_error",
+            ),
+            (
+                200,
+                json!({ "ok": false, "error": "fatal_error" }),
+                "Slack said fatal_error",
+            ),
+            (200, json!({ "ok": true }), "response"),
+        ] {
+            let mock = spawn_files_mock(move |path, _| {
+                (path == "/api/files.completeUploadExternal").then(|| (status, response.clone()))
+            });
+            let mut transport = transport(&mock.base, SlackExperience::Classic);
+            if status == 1 {
+                Arc::get_mut(&mut transport.replier)
+                    .expect("nothing else holds the driver yet")
+                    .http = credential_client(Duration::from_secs(1)).build().unwrap();
+            }
+            let (mut policy, _sink) =
+                ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
+            let delivery = policy.terminal(Terminal::Answered(two_kittens())).await;
+            let Delivery::Undelivered {
+                confirmed: 0,
+                answer,
+                ..
+            } = &delivery
+            else {
+                panic!("{status} {said}: {delivery:?}");
+            };
+            assert_eq!(answer.fate, super::PostFate::Unconfirmed, "{said}");
+            assert_eq!(answer.said, said);
+            assert_eq!(shares(&mock), 1, "{status} {said}");
+            assert_eq!(
+                posted_texts(&mock),
+                ["I may not have delivered my answer."],
+                "{status} {said}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn files_under_a_finalized_answer_get_one_line_when_they_do_not_arrive() {
+        const SHARE: &str = "/api/files.completeUploadExternal";
+        const DESCRIBE: &str = "/api/files.getUploadURLExternal";
+        for (failing, times, error, missing, line) in [
+            (DESCRIBE, 1, "access_denied", vec![0], None),
+            (
+                DESCRIBE,
+                2,
+                "access_denied",
+                vec![0, 1],
+                Some("Not attached: asset-1.png, asset-2.png"),
+            ),
+            (
+                SHARE,
+                1,
+                "access_denied",
+                vec![0, 1],
+                Some("Not attached: asset-1.png, asset-2.png"),
+            ),
+            (
+                SHARE,
+                1,
+                "internal_error",
+                vec![0, 1],
+                Some("I may not have attached: asset-1.png, asset-2.png."),
+            ),
+        ] {
+            let case = format!("{failing} {times} {error}");
+            let failed = AtomicUsize::new(0);
+            let mock = spawn_files_mock(move |path, _| {
+                (path == failing && failed.fetch_add(1, Ordering::SeqCst) < times)
+                    .then(|| (200, json!({ "ok": false, "error": error })))
+            });
+            let delivery = finish_after_progress(
+                &mock,
+                crate::session::SessionCancellation::new(),
+                crate::progress::Terminal::Answered(two_kittens()),
+            )
+            .await;
+            assert_eq!(
+                delivery,
+                crate::progress::Delivery::MissingAttachments(missing),
+                "{case}"
+            );
+            assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
+            let posts = answer_posts(&mock);
+            assert_eq!(
+                posts[1..]
+                    .iter()
+                    .map(|post| post["text"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                line.into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+            assert!(
+                posts[1..]
+                    .iter()
+                    .all(|post| post["thread_ts"] == INBOUND_TS),
+                "{case}"
+            );
+            if line.is_none() {
+                assert_eq!(
+                    mock.body(SHARE)["initial_comment"],
+                    "Not attached: asset-1.png",
+                    "{case}"
+                );
+            }
         }
     }
 
@@ -5477,6 +5764,96 @@ mod driver_tests {
                 .get(&format!("{CHANNEL}:{INBOUND_TS}")),
             Some(super::question::State::Closed)
         ));
+    }
+
+    fn which_format() -> Box<super::question::Pending> {
+        Box::new(super::question::Pending {
+            question: dekopon_agent::prompt::Question {
+                question: "Which format?".to_owned(),
+                choices: vec!["Text".to_owned(), "JSON".to_owned()],
+                snippet: None,
+                diff_url: None,
+            },
+            request: "Format the result".to_owned(),
+            agent: "reviewer".parse().unwrap(),
+            received: std::time::Instant::now(),
+            conversation: thread_conversation(),
+            subject: SUBJECT.parse().unwrap(),
+            room: false,
+            private_follow: false,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_outlasts_a_slow_post_a_429_and_another_calls_cooldown_and_its_buttons_work()
+    {
+        let directory = crate::tests::temporary();
+        let generation = slack_generation(
+            directory.path(),
+            json!([{"transport": "scientist-slack", "conversation": {"kind": "any"},
+                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+        )
+        .await;
+        for case in ["slow", "429", "cooldown"] {
+            let tries = AtomicUsize::new(0);
+            let mock = spawn_slack_mock(move |path, body| {
+                if path == "/api/chat.postMessage" && tries.fetch_add(1, Ordering::SeqCst) == 0 {
+                    match case {
+                        "slow" => std::thread::sleep(Duration::from_secs(4)),
+                        "429" => return (429, json!({ "ok": false })),
+                        _ => {}
+                    }
+                }
+                accepting(path, body)
+            });
+            let mut transport = transport(&mock.base, SlackExperience::Classic);
+            transport.identity.user_id = Some(BOT_USER.to_owned());
+            transport.team_id = Some(TEAM.to_owned());
+            if case == "cooldown" {
+                transport.replier.begin_cooldown(Duration::from_secs(60));
+            }
+            transport
+                .replier
+                .ask(&target(), which_format())
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(
+                answer_posts(&mock).len(),
+                if case == "429" { 2 } else { 1 },
+                "{case}"
+            );
+            let button = answer_posts(&mock)[0]["blocks"][1]["elements"][1].clone();
+            let press = transport
+                .question_press(
+                    &json!({
+                        "type": "interactive",
+                        "envelope_id": "envelope-9",
+                        "payload": {
+                            "type": "block_actions",
+                            "team": { "id": TEAM },
+                            "user": { "id": USER },
+                            "channel": { "id": CHANNEL },
+                            "message": {
+                                "ts": POSTED_TS, "thread_ts": INBOUND_TS, "user": BOT_USER
+                            },
+                            "actions": [{
+                                "action_id": button["action_id"],
+                                "value": button["value"],
+                                "action_ts": STREAM_TS,
+                            }],
+                        },
+                    }),
+                    &Span::none(),
+                )
+                .unwrap()
+                .expect("the press is a question's");
+            let resumed = transport
+                .replier
+                .answer_question(press, &generation.load().routes)
+                .and_then(|resolution| resolution.message)
+                .unwrap_or_else(|| panic!("{case}: the press resumes the task"));
+            assert!(resumed.text.contains("Selected: JSON"), "{}", resumed.text);
+        }
     }
 
     #[tokio::test]
@@ -6440,17 +6817,20 @@ mod driver_tests {
         handler: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
         cancellation: crate::session::SessionCancellation,
     ) -> (crate::progress::Delivery, SlackMock) {
-        use crate::progress::{ProgressPolicy, Terminal};
+        let mock = spawn_slack_mock(handler);
+        let answer = crate::progress::Terminal::Answered(OutboundReply::text("All good."));
+        let delivery = finish_after_progress(&mock, cancellation, answer).await;
+        (delivery, mock)
+    }
+
+    async fn finish_after_progress(
+        mock: &SlackMock,
+        cancellation: crate::session::SessionCancellation,
+        terminal: crate::progress::Terminal,
+    ) -> crate::progress::Delivery {
+        use crate::progress::ProgressPolicy;
         use dekopon_agent::{ProgressEvent, ProgressSink as _};
 
-        let posted = Arc::new(tokio::sync::Notify::new());
-        let observed = Arc::clone(&posted);
-        let mock = spawn_slack_mock(move |path, body| {
-            if path == "/api/chat.postMessage" {
-                observed.notify_one();
-            }
-            handler(path, body)
-        });
         let transport = transport(&mock.base, SlackExperience::Classic);
         let mut inputs = reaction_progress_inputs(&transport, INBOUND_TS);
         inputs.cancellation = cancellation;
@@ -6465,13 +6845,14 @@ mod driver_tests {
             duration: Duration::ZERO,
             first_delta: None,
         });
-        tokio::time::timeout(Duration::from_secs(5), posted.notified())
-            .await
-            .expect("the started turn posts its progress message");
-        let delivery = policy
-            .terminal(Terminal::Answered(OutboundReply::text("All good.")))
-            .await;
-        (delivery, mock)
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while answer_posts(mock).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the started turn posts its progress message");
+        policy.terminal(terminal).await
     }
 
     fn posted_texts(mock: &SlackMock) -> Vec<String> {
