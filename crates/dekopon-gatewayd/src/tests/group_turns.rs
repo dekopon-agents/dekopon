@@ -319,4 +319,8 @@ fn a_mention_after_a_full_batch_drops_only_the_oldest_line() {
     for (index, line) in mention.earlier.iter().enumerate() {
         assert!(line.ends_with(&format!("\nline {}", index + 1)));
     }
+    let waiting = mention.waiting.unwrap();
+    assert_eq!(waiting.text, "line 99");
+    assert_eq!(waiting.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
+    assert!(waiting.earlier[0].ends_with("\nline 0"));
 }
