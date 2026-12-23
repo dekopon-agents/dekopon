@@ -58,7 +58,7 @@ use crate::{
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
-        record::{GrantDigest, RoomMessage},
+        record::{GrantDigest, RetirementTold, RoomMessage},
     },
     message_status::{Stage, Tracking},
     metering::ChatProviderGovernor,
@@ -3060,6 +3060,7 @@ async fn session_turn(
     }
     // Same-sender steers use this leg; other senders and wakes open their own follow-up leg.
     let granted = leg.granted();
+    let personal_grant = GrantDigest::of(&granted);
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
@@ -3255,9 +3256,7 @@ async fn session_turn(
                 assets.advance_asset_id(next_asset_id);
             }
             past = if runner.journal.is_some() {
-                recalled_journal
-                    .as_ref()
-                    .and_then(|snapshot| Past::recalled(snapshot, &GrantDigest::of(&granted)))
+                recalled_journal.as_ref().and_then(Past::recalled)
             } else {
                 resident
             };
@@ -3443,15 +3442,19 @@ async fn session_turn(
         .filter(|_| message.message_id.native_id().is_some())
         .and_then(|snapshot| thread_pause_note(now, snapshot));
     let mut retirements_told = Vec::new();
-    let mut notices = Vec::new();
+    let mut live_notes = Vec::new();
     for workspace in past
         .iter()
-        .flat_map(|past| past.untold(leg.retired_workspaces()))
+        .flat_map(|past| past.untold(leg.retired_workspaces(), &personal_grant))
     {
         match workspace_emptied_note(workspace) {
             Ok(note) => {
-                notices.extend(note);
-                retirements_told.push(workspace.generation.clone());
+                live_notes.extend(note);
+                retirements_told.push(RetirementTold {
+                    grant: personal_grant.clone(),
+                    provider: workspace.provider.clone(),
+                    generation: workspace.generation.clone(),
+                });
             }
             Err(error) => dekopon_core::warn_event!(
                 event: "gateway_workspace_notice_failed",
@@ -3460,17 +3463,22 @@ async fn session_turn(
             ),
         }
     }
-    notices.extend(chain.as_ref().and_then(|chain| chain.notice(start)));
-    for notice in notices {
+    if let Some(notice) = chain.as_ref().and_then(|chain| chain.notice(start)) {
         pause = Some(match pause {
             Some(pause) => format!("{pause}\n{notice}"),
             None => notice,
         });
     }
-    if !shared_room && let Some(note) = pause.take() {
-        text.push_str("\n\n");
-        text.push_str(&note);
+    if let Some(note) = pause {
+        if shared_room {
+            live_notes.insert(0, note);
+        } else {
+            text.push_str("\n\n");
+            text.push_str(&note);
+        }
     }
+    // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
+    let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
         && room_message
@@ -4209,7 +4217,7 @@ async fn session_turn(
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
-                .with_live_note(pause.as_deref())
+                .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
@@ -4473,6 +4481,7 @@ async fn session_turn(
         captured
     };
 
+    let finished = !cancelled && outcome.is_ok();
     let commit_turn = |deferred: &mut Deferred,
                        captured: Option<dekopon_agent::prompt::CapturedTurn>,
                        answer: Option<&str>| {
@@ -4491,14 +4500,19 @@ async fn session_turn(
                     )
                 }
             });
-            // Without the notice in its stored text, a turn that said nothing leaves no trace of it.
-            let told = if (journaled && !shared_room) || answer.is_some() {
+            // The note isn't in the stored text, so an unfinished turn leaves no trace of it.
+            let told = if finished && answer.is_some() {
                 retirements_told
             } else {
                 Vec::new()
             };
+            let (told, resident) = if journaled {
+                (told, Vec::new())
+            } else {
+                (Vec::new(), told)
+            };
             if lease
-                .telling(told.clone())
+                .telling(resident)
                 .commit(window, commit, &cache_key, Instant::now())
                 && runner.journal.is_some()
             {

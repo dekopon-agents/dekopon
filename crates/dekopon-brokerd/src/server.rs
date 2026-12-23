@@ -38,7 +38,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
 
-fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
+pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
     let RetiredWorkspace {
         generation,
         at,

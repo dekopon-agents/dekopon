@@ -2252,6 +2252,19 @@ fn validate_capability_responses(
         .iter()
         .map(|available| available.capability.id.clone())
         .collect();
+    let retired = broker
+        .workspace_isolations(&capabilities)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|isolation| {
+            server::retired(dekopon_storage_host::RetiredWorkspace {
+                generation: "f".repeat(dekopon_storage_host::GENERATION_CHARS),
+                at: std::time::SystemTime::now(),
+                isolation,
+                empty: false,
+            })
+        })
+        .collect();
     let response = ResponseEnvelope::chat_capabilities(
         capabilities,
         command_words,
@@ -2266,7 +2279,8 @@ fn validate_capability_responses(
             .max_by_key(|login| login.as_str().len())
             .cloned(),
     )
-    .with_space(Some(space));
+    .with_space(Some(space))
+    .with_retired_workspaces(retired);
     let length = encoded_capability_response(&response)?;
     if length > maximum {
         return Err(BrokerdError::CapabilityCeilingTooLarge { length, maximum });

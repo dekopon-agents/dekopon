@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use super::{Journal, JournalError};
 use crate::memory::engine::Replacement;
 use crate::memory::record::{
-    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage,
-    Slot, SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
+    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId,
+    RetirementTold, RoomMessage, Slot, SlotLine, Subject, SummaryError, SummaryFailure,
+    SummaryPlan, TurnId, TurnRecord,
 };
 
 const BUFFER: usize = 64 * 1024;
@@ -34,7 +35,7 @@ pub(crate) struct Header {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retirements_told: Vec<String>,
+    pub retirements_told: Vec<RetirementTold>,
     pub model: ModelKey,
     pub summaries: Vec<Slot>,
     pub plan: Option<SummaryPlan>,

@@ -39,10 +39,19 @@ impl GrantDigest {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RetirementTold {
+    pub grant: GrantDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<dekopon_core::ProviderId>,
+    pub generation: String,
+}
+
 pub(crate) struct TurnRecord {
     pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
     pub job_receipts: Vec<dekopon_core::spool::Receipt>,
-    pub retirements_told: Vec<String>,
+    pub retirements_told: Vec<RetirementTold>,
     pub id: RecordId,
     pub turn: TurnId,
     pub at_ms: u64,

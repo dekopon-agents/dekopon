@@ -26,8 +26,8 @@ use thiserror::Error;
 
 use self::records::{Audience, Boot, Snapshot, walk};
 use super::record::{
-    ArrivedAsset, AssetRow, GrantDigest, RecordId, RoomMessage, Slot, SummaryPlan, TurnId,
-    TurnRecord,
+    ArrivedAsset, AssetRow, GrantDigest, RecordId, RetirementTold, RoomMessage, Slot, SummaryPlan,
+    TurnId, TurnRecord,
 };
 use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, StoredKey},
@@ -779,7 +779,7 @@ impl Journal {
         stem: &str,
         job_receipts: Vec<dekopon_core::spool::Receipt>,
         next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
-        retirements_told: Vec<String>,
+        retirements_told: Vec<RetirementTold>,
         entry: &Entry<'_>,
     ) -> Result<Option<records::Header>, AppendError> {
         let _lock = self.lock.lock();

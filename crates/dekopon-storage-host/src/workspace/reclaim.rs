@@ -2,6 +2,9 @@ use std::io::Read as _;
 
 use super::*;
 
+const GENERATION_BYTES: usize = 16;
+pub const GENERATION_CHARS: usize = GENERATION_BYTES * 2;
+
 #[derive(Clone, Copy)]
 enum Reason<'a> {
     Budget,
@@ -272,23 +275,24 @@ impl crate::StorageHost {
     pub fn retired_workspaces(&self, pools: &HashSet<PoolIdentity>) -> Vec<RetiredWorkspace> {
         let workspace = &self.inner.workspace;
         let mut found = {
+            // `retire` takes the same two locks in this order, so a retirement shows in both or neither.
+            let live = workspace.pools.lock();
             let retired = workspace.retired.lock();
             pools
                 .iter()
-                .filter_map(|id| Some((id, retired.get(&id.token())?.clone())))
+                .filter_map(|id| {
+                    let Retired { at, generation } = retired.get(&id.token())?.clone();
+                    Some(RetiredWorkspace {
+                        generation,
+                        at,
+                        isolation: id.isolation().clone(),
+                        empty: live.get(id).is_none_or(|pool| pool.ledger.files() == 0),
+                    })
+                })
                 .collect::<Vec<_>>()
         };
-        found.sort_unstable_by(|(a, _), (b, _)| a.isolation().cmp(b.isolation()));
-        let live = workspace.pools.lock();
+        found.sort_unstable_by(|a, b| a.isolation.cmp(&b.isolation));
         found
-            .into_iter()
-            .map(|(id, Retired { at, generation })| RetiredWorkspace {
-                generation,
-                at,
-                isolation: id.isolation().clone(),
-                empty: live.get(id).is_none_or(|pool| pool.ledger.files() == 0),
-            })
-            .collect()
     }
 }
 
@@ -400,12 +404,12 @@ pub(super) fn generation(dir: &Path) -> Result<String, StorageHostError> {
     };
     match File::open(&path) {
         Ok(mut file) => {
-            let mut bytes = [0; 16];
+            let mut bytes = [0; GENERATION_BYTES];
             file.read_exact(&mut bytes).map_err(io)?;
             Ok(crate::key::hex(&bytes))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let bytes = crate::random_bytes(16)?;
+            let bytes = crate::random_bytes(GENERATION_BYTES)?;
             let next = dir.join("generation.next");
             let mut file = OpenOptions::new()
                 .create(true)

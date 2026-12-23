@@ -31,7 +31,7 @@ mod reclaim;
 use activity::Activity;
 pub use queue::{CommitRefusal, Expect, Op};
 use queue::{Location, Pending, Roots, apply, resolve};
-pub use reclaim::RetiredWorkspace;
+pub use reclaim::{GENERATION_CHARS, RetiredWorkspace};
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;

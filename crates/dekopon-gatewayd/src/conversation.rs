@@ -19,7 +19,7 @@ use crate::{
     memory::{
         journal::{millis, records::Snapshot},
         project::PriorRecord,
-        record::GrantDigest,
+        record::{GrantDigest, RetirementTold},
     },
     routes::BoundRoute,
 };
@@ -200,11 +200,11 @@ impl Window {
 #[derive(Clone, Debug)]
 pub(crate) struct Past {
     pub since_ms: u64,
-    pub told: Vec<String>,
+    pub told: Vec<RetirementTold>,
 }
 
 impl Past {
-    pub(crate) fn recalled(snapshot: &Snapshot, grant: &GrantDigest) -> Option<Self> {
+    pub(crate) fn recalled(snapshot: &Snapshot) -> Option<Self> {
         Some(Self {
             since_ms: snapshot
                 .records
@@ -214,7 +214,6 @@ impl Past {
             told: snapshot
                 .records
                 .iter()
-                .filter(|head| head.header.grant == *grant)
                 .flat_map(|head| head.header.retirements_told.iter().cloned())
                 .collect(),
         })
@@ -224,10 +223,23 @@ impl Past {
     pub(crate) fn untold<'a>(
         &self,
         retired: &'a [RetiredWorkspace],
+        grant: &GrantDigest,
     ) -> impl Iterator<Item = &'a RetiredWorkspace> {
-        retired.iter().filter(|workspace| {
-            self.since_ms <= workspace.at_ms && !self.told.contains(&workspace.generation)
+        retired.iter().filter(move |workspace| {
+            self.since_ms <= workspace.at_ms
+                && !self
+                    .told
+                    .iter()
+                    .any(|told| told.grant == *grant && told.generation == workspace.generation)
         })
+    }
+
+    fn tell(&mut self, told: Vec<RetirementTold>) {
+        for told in told {
+            self.told
+                .retain(|old| old.grant != told.grant || old.provider != told.provider);
+            self.told.push(told);
+        }
     }
 }
 
@@ -310,12 +322,12 @@ pub(crate) struct ConversationLease<'a> {
     key: ConversationKey,
     generation: u64,
     granted: Vec<String>,
-    told: Vec<String>,
+    told: Vec<RetirementTold>,
     active: bool,
 }
 
 impl ConversationLease<'_> {
-    pub(crate) fn telling(mut self, told: Vec<String>) -> Self {
+    pub(crate) fn telling(mut self, told: Vec<RetirementTold>) -> Self {
         self.told = told;
         self
     }
@@ -365,7 +377,7 @@ impl ConversationLease<'_> {
                 }
             }
             conversation.touched = now;
-            conversation.past.told.append(&mut self.told);
+            conversation.past.tell(std::mem::take(&mut self.told));
             self.store.enforce_ceiling(&mut state);
         }
         self.active = false;

@@ -32,7 +32,9 @@ impl Live {
             "providers": [component],
             "principals": {
                 "alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
-                "bob":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}
+                "bob":{"subjects":["drn:slack:user:t0123abc:u8xyz"]},
+                "carol":{"subjects":["drn:slack:user:t0123abc:u7xyz"]},
+                "space":{"subjects":["drn:slack:channel:t0123abc:c0123abc"]}
             },
             "storage": storage,
             "capabilities":{"fs":{"constraints":{"timeoutMs":30000},
@@ -270,4 +272,71 @@ async fn a_shared_room_tells_only_a_speaker_whose_grant_covers_the_emptied_works
         .collect();
     assert_eq!(told, [0, 0, 0, 1, 1, 0, 0]);
     live.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mapped_channel_never_replays_the_notice_to_a_speaker_whose_grant_does_not_cover_it() {
+    let policy = r#"@id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("alice") permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"fs.read", resource);
+        @id("bob") permit(principal == Dekopon::Principal::"bob", action == Dekopon::Action::"fs.write", resource);
+        @id("carol") permit(principal == Dekopon::Principal::"carol", action, resource);
+        @id("space") permit(principal == Dekopon::Principal::"space", action, resource);"#;
+    let check = async |memory: Memory| {
+        let directory = temporary();
+        let journal = temporary();
+        let root = directory.path().canonicalize().unwrap();
+        let live = Live::start(&root, policy).await;
+        let models = ModelScript::scripted([
+            Some(answer("started")),
+            None,
+            Some(answer("alice told")),
+            Some(answer("bob answered")),
+            Some(answer("carol told")),
+            Some(answer("alice again")),
+        ]);
+        let runner = match memory {
+            Memory::Journal | Memory::JournalAcrossRestarts => journaled_runner(
+                live.broker.clone(),
+                Arc::new(Arc::clone(&models)),
+                journal.path(),
+            ),
+            Memory::Resident => runner(live.broker.clone(), Arc::clone(&models), 1),
+        };
+        let route = shared_route();
+        let said = |user: usize, turn: usize| {
+            let mut message = speaker(user, &format!("question {turn}"));
+            message.message_id = MessageId::Native(format!("1700000000.{turn:06}"));
+            message
+        };
+        let mut elsewhere = said(9, 1);
+        elsewhere.conversation.id = "c0other".into();
+        for (turn, user) in [9, 9, 9, 8, 7, 9].into_iter().enumerate() {
+            let message = said(user, turn + 2);
+            run_settled(
+                Arc::clone(&runner),
+                route.clone(),
+                message.clone(),
+                Arc::new(RecordingDriver::default()),
+            )
+            .await;
+            assert_eq!(models.requests(), turn + 1, "{memory:?}");
+            if turn == 0 {
+                save(&runner, &route, &message, "patch", b"+line").await;
+                save(&runner, &route, &elsewhere, "patch", b"+1234").await;
+            }
+        }
+        let told: Vec<_> = (0..6)
+            .map(|request| notices(&models, request).len())
+            .collect();
+        assert_eq!(told, [0, 1, 1, 0, 1, 0], "{memory:?}");
+        assert!(
+            models
+                .prompt(3)
+                .iter()
+                .any(|(_, text)| text == "alice told"),
+            "{memory:?}"
+        );
+        live.stop().await;
+    };
+    tokio::join!(check(Memory::Journal), check(Memory::Resident));
 }
