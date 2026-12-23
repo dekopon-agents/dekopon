@@ -1279,6 +1279,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_childs_command_runs_whatever_participant_its_model_names() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        for participant in ["", "p9"] {
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let mut call = crate::tests::script_call("probe asker");
+            call.tool_calls[0].function.arguments =
+                json!({"command": "probe asker", "as": participant}).to_string();
+            let model = crate::tests::ModelScript::new([call, crate::tests::answer("done")]);
+            Arc::get_mut(&mut fixture.children).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+
+            let answer = fixture
+                .writer(Duration::from_secs(60), task("count the files"))
+                .await;
+
+            assert_eq!(answer.unwrap(), "done");
+            assert_eq!(
+                crate::tests::tool_message(&model, 1),
+                "probed\n[exit code: 0]"
+            );
+            assert_eq!(fixture.broker.runs().len(), 1);
+        }
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_agent",
+                    &[
+                        ("tool_call.ignored_arguments", "as"),
+                        ("reason", "unmapped-route"),
+                    ],
+                )
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_oversized_answer_is_cut_at_a_character_boundary_inside_the_limit() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
 
