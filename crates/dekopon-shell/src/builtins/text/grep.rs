@@ -2,7 +2,7 @@ use clap::{Arg, ArgAction, Command};
 
 use crate::builtins::{CommandFailure, parse_flags, text::lines::parse_count};
 
-use super::{Pattern, check_extended_length};
+use super::{Pattern, check_extended_length, check_list_entries};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GrepMode {
@@ -142,7 +142,13 @@ fn compile_patterns(
 ) -> Result<Vec<Pattern>, CommandFailure> {
     match matcher {
         Matcher::Extended => check_extended_length("grep", pattern)?,
-        Matcher::Basic | Matcher::Fixed => {}
+        Matcher::Basic | Matcher::Fixed => check_list_entries(
+            "grep",
+            pattern,
+            '\n',
+            "patterns, one per line",
+            "split them between several greps",
+        )?,
     }
     pattern
         .split('\n')
@@ -159,7 +165,7 @@ mod tests {
     use dekopon_process::ExitCode;
     use serde_json::{Value, json};
 
-    use crate::builtins::{Builtin, CommandResult, text::stream::run_test};
+    use crate::builtins::{Builtin, CommandFailure, CommandResult, text::stream::run_test};
 
     fn grep(arguments: &[&str], input: Value) -> CommandResult {
         run_test(Builtin::Grep, arguments, input).expect("grep runs")
@@ -239,6 +245,25 @@ mod tests {
         let failure = run_test(Builtin::Grep, &["-E", &pattern], json!("a"))
             .expect_err("the limit is on the argument, not each line");
         assert!(format!("{failure:?}").contains("the limit"), "{failure:?}");
+    }
+
+    #[test]
+    fn patterns_past_the_limit_are_refused_by_count() {
+        for flags in [&[][..], &["-F"][..]] {
+            let with = |newlines: usize| {
+                let pattern = format!("{}b", "a\n".repeat(newlines));
+                let mut arguments = flags.to_vec();
+                arguments.push(&pattern);
+                run_test(Builtin::Grep, &arguments, json!("b\nc"))
+            };
+            assert_eq!(with(65_535).expect("at the limit").value, json!("b"));
+            assert_eq!(
+                with(65_536).expect_err("one over"),
+                CommandFailure::usage(
+                    "grep: 65537 patterns, one per line; the limit is 65536, so split them between several greps"
+                )
+            );
+        }
     }
 
     #[test]

@@ -173,6 +173,32 @@ fn null_input_ignores_stdin() {
 }
 
 #[test]
+fn null_input_with_slurp_is_one_null() {
+    worker();
+    let null = Interpreter::new(Limits::default(), shell_threads())
+        .run("printf '1\\n2\\n' | jq -n -s .", &Invoker);
+    assert_eq!(null.exit_code.get(), 0, "{null:?}");
+    assert_eq!(null.output, "null");
+}
+
+#[test]
+fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
+    worker();
+    let object = json!({"b": "\"q\"", "a": 1.50});
+    let run = |flag: &str| {
+        Interpreter::new(Limits::default(), shell_threads()).run(
+            &format!(
+                "jq -n {flag} '\"a\\n\\\"é\", {object}, [\"x\"], null, 1.50, 1e20, -0.0, \"\"'"
+            ),
+            &Invoker,
+        )
+    };
+    let rest = format!("{object}\n[\"x\"]\nnull\n1.5\n1e+20\n-0.0");
+    assert_eq!(run("-r").output, format!("a\n\"é\n{rest}\n"));
+    assert_eq!(run("-c").output, format!("\"a\\n\\\"é\"\n{rest}\n\"\""));
+}
+
+#[test]
 fn slurp_collects_multiple_documents() {
     worker();
     let grouped = Interpreter::new(Limits::default(), shell_threads())

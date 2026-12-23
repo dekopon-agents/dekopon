@@ -92,6 +92,24 @@ pub(crate) fn check_extended_length(command: &str, pattern: &str) -> Result<(), 
     Ok(())
 }
 
+const MAX_LIST_ENTRIES: usize = 65_536;
+
+pub(crate) fn check_list_entries(
+    command: &str,
+    list: &str,
+    separator: char,
+    entries: &str,
+    instead: &str,
+) -> Result<(), CommandFailure> {
+    let count = list.split(separator).count();
+    if count > MAX_LIST_ENTRIES {
+        return Err(CommandFailure::usage(format!(
+            "{command}: {count} {entries}; the limit is {MAX_LIST_ENTRIES}, so {instead}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_extended(
     command: &str,
     compiled: &str,
