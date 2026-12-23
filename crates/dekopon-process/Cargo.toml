@@ -16,7 +16,6 @@ include = ["src/**", "README.md", "Cargo.toml"]
 [dependencies]
 dekopon-core.workspace = true
 dekopon-sync.workspace = true
-parking_lot.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

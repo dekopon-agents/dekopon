@@ -10,8 +10,8 @@ use axum::{
 };
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
+use dekopon_sync::Mutex;
 use futures_util::future::BoxFuture;
-use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::Instrument as _;
@@ -543,8 +543,11 @@ impl GithubTransport {
                 secret: Arc::new(Redacted::new(secret.into_bytes())),
                 generation,
                 sender,
-                accepted: Arc::new(Mutex::new(SeenIds::new(RECENT_DELIVERIES))),
-                refusals: Arc::new(Mutex::new(RefusalLog::default())),
+                accepted: Arc::new(Mutex::new(
+                    "github.accepted",
+                    SeenIds::new(RECENT_DELIVERIES),
+                )),
+                refusals: Arc::new(Mutex::new("github.refusals", RefusalLog::default())),
                 concurrent: Arc::new(Semaphore::new(webhook::MAX_WEBHOOK_CONCURRENCY)),
             },
             receiver,
@@ -668,8 +671,14 @@ pub(crate) mod tests {
                 secret: Arc::new(Redacted::new(b"secret".to_vec())),
                 generation: CurrentGeneration::boot(Arc::default(), Arc::default()),
                 sender,
-                accepted: Arc::new(Mutex::new(SeenIds::new(RECENT_DELIVERIES))),
-                refusals: Arc::new(Mutex::new(RefusalLog::default())),
+                accepted: Arc::new(dekopon_sync::Mutex::new(
+                    "github.accepted",
+                    SeenIds::new(RECENT_DELIVERIES),
+                )),
+                refusals: Arc::new(dekopon_sync::Mutex::new(
+                    "github.refusals",
+                    RefusalLog::default(),
+                )),
                 concurrent: Arc::new(Semaphore::new(1)),
             },
             receiver,

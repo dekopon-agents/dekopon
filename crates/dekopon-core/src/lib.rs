@@ -108,6 +108,7 @@ pub mod tool_output;
 
 // macOS sets CLOEXEC separately after socketpair and recvmsg, so spawning in between can prevent EOF.
 #[cfg(all(target_os = "macos", feature = "spawn-lock"))]
+#[expect(clippy::disallowed_types, reason = "dekopon-sync depends on core")]
 pub static SPAWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 253;

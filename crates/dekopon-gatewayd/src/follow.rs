@@ -13,9 +13,9 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
-use parking_lot::Mutex;
+use dekopon_sync::{AsyncRwLock, Backpressure, Mutex};
 use sha2::{Digest, Sha256};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 use crate::{
     journal::FollowMarker,
@@ -176,7 +176,7 @@ struct Marked {
     marker: FollowMarker,
     seq: MarkerSeq,
     home: FollowHome,
-    writes: Arc<RwLock<()>>,
+    writes: Arc<AsyncRwLock<(), Backpressure>>,
     stopping: Weak<watch::Sender<()>>,
     cancel: CancelHandle,
     signal: CancelSignal,
@@ -191,7 +191,7 @@ pub(crate) struct RunningInvitation {
 }
 
 pub(crate) struct GroupStop {
-    writes: Arc<RwLock<()>>,
+    writes: Arc<AsyncRwLock<(), Backpressure>>,
     pub(crate) invitation: u64,
     _pending: Arc<watch::Sender<()>>,
 }
@@ -205,7 +205,7 @@ impl GroupStop {
         &'a self,
         table: &FollowTable,
         key: &str,
-    ) -> Option<tokio::sync::RwLockWriteGuard<'a, ()>> {
+    ) -> Option<dekopon_sync::AsyncRwLockWriteGuard<'a, ()>> {
         let exclusive = self.writes.write().await;
         table
             .suspend_invitation(key, self.invitation)
@@ -372,7 +372,7 @@ impl FollowTable {
                     marker: row.marker,
                     seq,
                     home,
-                    writes: Arc::default(),
+                    writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
                     stopping: Weak::new(),
                     cancel,
                     signal,
@@ -382,10 +382,10 @@ impl FollowTable {
         }
         Self {
             next_seq: std::sync::atomic::AtomicU64::new(resident.len() as u64),
-            resident: Mutex::new(resident),
-            written: Mutex::new(written),
-            leaving: Mutex::new(HashMap::new()),
-            disk: Mutex::new(()),
+            resident: Mutex::new("follow.resident", resident),
+            written: Mutex::new("follow.written", written),
+            leaving: Mutex::new("follow.leaving", HashMap::new()),
+            disk: Mutex::new("follow.disk", ()),
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
             store,
@@ -431,7 +431,7 @@ impl FollowTable {
             marker: FollowMarker { at_ms, until_ms },
             seq,
             home,
-            writes: Arc::default(),
+            writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
             stopping: Weak::new(),
             cancel,
             signal,
@@ -774,8 +774,8 @@ impl<I> FollowInvoker<I> {
             inner,
             ticket,
             admission: None,
-            leave: Arc::default(),
-            pending: PendingFollows::default(),
+            leave: Arc::new(Mutex::new("follow.leave", None)),
+            pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
             wakes: None,
             questions: None,
             subscriptions: None,
@@ -1420,7 +1420,7 @@ mod tests {
                 invitation: seq,
                 seq,
                 home: home(),
-                writes: Arc::default(),
+                writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
                 stopping: Weak::new(),
                 cancel,
                 signal,

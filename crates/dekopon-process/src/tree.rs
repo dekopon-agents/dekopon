@@ -52,8 +52,14 @@ impl CallBudget {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct JobAssets(Arc<parking_lot::Mutex<Vec<u64>>>);
+#[derive(Clone, Debug)]
+pub struct JobAssets(Arc<dekopon_sync::Mutex<Vec<u64>>>);
+
+impl Default for JobAssets {
+    fn default() -> Self {
+        Self(Arc::new(dekopon_sync::Mutex::new("job.assets", Vec::new())))
+    }
+}
 
 impl JobAssets {
     pub fn record(&self, id: u64) {

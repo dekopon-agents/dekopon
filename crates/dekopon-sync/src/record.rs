@@ -28,6 +28,12 @@ const ROW_COUNT: usize = if TRACE_COMPILED_IN { SLOTS } else { 0 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    Mutex,
+    RwLockRead,
+    RwLockWrite,
+    AsyncMutex,
+    AsyncRwLockRead,
+    AsyncRwLockWrite,
     FileLock,
     KeyedLock,
     Pool,
@@ -37,6 +43,12 @@ pub enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::Mutex => "mutex",
+            Self::RwLockRead => "rwlock_read",
+            Self::RwLockWrite => "rwlock_write",
+            Self::AsyncMutex => "async_mutex",
+            Self::AsyncRwLockRead => "async_rwlock_read",
+            Self::AsyncRwLockWrite => "async_rwlock_write",
             Self::Pool => "pool",
             Self::FileLock => "file_lock",
             Self::KeyedLock => "keyed_lock",
@@ -61,7 +73,7 @@ struct Site {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Caller {
+pub(crate) struct Caller {
     file: &'static str,
     line: u32,
 }
@@ -70,6 +82,11 @@ impl fmt::Display for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.file, self.line)
     }
+}
+
+#[inline]
+pub(crate) fn recording() -> bool {
+    TRACE_COMPILED_IN && RECORDING.load(Relaxed)
 }
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -95,7 +112,7 @@ struct Counts {
 
 impl Site {
     fn row(self) -> Option<&'static Row> {
-        if !TRACE_COMPILED_IN || !RECORDING.load(Relaxed) {
+        if !recording() {
             return None;
         }
         let hash = self.caller.line.wrapping_mul(0x9e37_79b9)
@@ -128,7 +145,18 @@ impl Site {
             (Outcome::Refused, _) => {
                 counts.refused.fetch_add(1, Relaxed);
             }
-            (Outcome::Cancelled, Kind::FileLock | Kind::KeyedLock | Kind::Pool) => {}
+            (
+                Outcome::Cancelled,
+                Kind::FileLock
+                | Kind::KeyedLock
+                | Kind::Pool
+                | Kind::Mutex
+                | Kind::RwLockRead
+                | Kind::RwLockWrite
+                | Kind::AsyncMutex
+                | Kind::AsyncRwLockRead
+                | Kind::AsyncRwLockWrite,
+            ) => {}
         }
         if let Some(waited) = waited {
             counts.contended.fetch_add(1, Relaxed);
@@ -177,6 +205,14 @@ impl Primitive {
 }
 
 impl Take {
+    pub fn caller(self) -> Caller {
+        self.site.caller
+    }
+
+    pub fn behind(&mut self, caller: Option<Caller>) {
+        self.site.blocked_by = caller;
+    }
+
     pub fn slot(self) -> usize {
         self.site.row().map_or(ROW_COUNT, |row| row.slot)
     }
@@ -188,12 +224,37 @@ impl Take {
             .map(|row| row.site.caller);
     }
 
+    pub fn refuse_lock(self, wait: Option<Wait>, waited: Option<Duration>) -> crate::Refused {
+        let depth = usize::from(waited.is_some());
+        if let Some(wait) = wait {
+            wait.refused(waited.unwrap_or_default());
+        } else {
+            self.site.count(Outcome::Refused, waited, None);
+        }
+        crate::Refused {
+            key: (),
+            name: self.site.name,
+            kind: self.site.kind,
+            capacity: 1,
+            depth,
+            waited: waited.unwrap_or_default(),
+        }
+    }
+
     pub fn ready(self, waited: Option<Duration>) {
         self.site.count(Outcome::Acquired, waited, None);
     }
 
+    pub fn acquired(self, wait: Option<Wait>, started: Instant) -> Hold {
+        Hold {
+            take: self,
+            waited: wait.map(|w| w.acquired_at(started)),
+            started,
+        }
+    }
+
     pub fn hold(self, waited: Option<Duration>) -> Option<Hold> {
-        (TRACE_COMPILED_IN && RECORDING.load(Relaxed)).then(|| Hold {
+        recording().then(|| Hold {
             take: self,
             waited,
             started: (self.now)(),
@@ -318,8 +379,13 @@ impl Wait {
         }
     }
 
-    pub fn acquired(mut self) -> Duration {
-        let elapsed = self.elapsed();
+    pub fn acquired(self) -> Duration {
+        let now = (self.now)();
+        self.acquired_at(now)
+    }
+
+    fn acquired_at(mut self, now: Instant) -> Duration {
+        let elapsed = now.duration_since(self.started);
         self.finish(Outcome::Acquired, elapsed);
         elapsed
     }
@@ -435,6 +501,8 @@ impl Row {
 
 #[cfg(test)]
 mod tests {
+    mod locks;
+
     use super::*;
     use crate::{FileLock, FileLockError, KeyedLock, Pool, wait};
     use dekopon_test_support::{CaptureLayer, Record};

@@ -7,7 +7,6 @@ use std::{
 };
 
 use dekopon_core::TaskOutcome;
-use parking_lot::Mutex;
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 use crate::record::{Kind, Primitive, TRACE_COMPILED_IN, Wait};
@@ -67,7 +66,11 @@ static INSTALLED: OnceLock<Pool> = OnceLock::new();
 pub struct Pool {
     primitive: Primitive,
     capacity: usize,
-    counts: Arc<Mutex<Counts>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "pool accounting must not trace itself"
+    )]
+    counts: Arc<parking_lot::Mutex<Counts>>,
 }
 
 #[derive(Default)]
@@ -127,7 +130,11 @@ impl Pool {
 }
 
 struct Job {
-    counts: Arc<Mutex<Counts>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "pool accounting must not trace itself"
+    )]
+    counts: Arc<parking_lot::Mutex<Counts>>,
     state: State,
 }
 

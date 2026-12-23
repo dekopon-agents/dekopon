@@ -20,9 +20,9 @@ path = "src/bin/dekopon-shell-jq-worker.rs"
 [dependencies]
 dekopon-process = { workspace = true }
 clap.workspace = true
-parking_lot.workspace = true
 base64.workspace = true
 dekopon-core = { workspace = true, features = ["spawn-lock"] }
+dekopon-sync.workspace = true
 jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true
@@ -38,6 +38,7 @@ rustix.workspace = true
 
 [dev-dependencies]
 arbitrary.workspace = true
+parking_lot.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
 tokio.workspace = true
 tracing-subscriber.workspace = true

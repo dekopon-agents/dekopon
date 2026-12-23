@@ -607,7 +607,7 @@ enum Loaded {
 struct Coordination {
     config_path: PathBuf,
     loading: tokio::sync::Semaphore,
-    state: parking_lot::Mutex<GenerationState>,
+    state: dekopon_sync::Mutex<GenerationState>,
 }
 
 struct GenerationState {
@@ -664,15 +664,18 @@ impl Coordination {
         Self {
             config_path,
             loading: tokio::sync::Semaphore::new(1),
-            state: parking_lot::Mutex::new(GenerationState {
-                active_files: Arc::clone(&active.files),
-                active: Arc::new(active),
-                prepared: None,
-                discarded_record_markers: secrets::DiscardedRecordMarkers::default(),
-                reported: None,
-                rejected: None,
-                retired_credentials: Vec::new(),
-            }),
+            state: dekopon_sync::Mutex::new(
+                "broker.generation",
+                GenerationState {
+                    active_files: Arc::clone(&active.files),
+                    active: Arc::new(active),
+                    prepared: None,
+                    discarded_record_markers: secrets::DiscardedRecordMarkers::default(),
+                    reported: None,
+                    rejected: None,
+                    retired_credentials: Vec::new(),
+                },
+            ),
         }
     }
 

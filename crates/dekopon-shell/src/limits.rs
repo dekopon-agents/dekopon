@@ -10,7 +10,7 @@ use crate::window::{Counts, Window, ceiling};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
 use dekopon_process::{JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
-use parking_lot::Mutex;
+use dekopon_sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug)]
 enum Audience {
@@ -178,7 +178,7 @@ enum Spill {
 }
 
 impl Spill {
-    fn spill(&mut self, capture: parking_lot::MutexGuard<'_, Capture>, bytes: &[u8], rest: &[u8]) {
+    fn spill(&mut self, capture: MutexGuard<'_, Capture>, bytes: &[u8], rest: &[u8]) {
         *self = match std::mem::replace(self, Self::Held) {
             Self::Held if !capture.strategy.spool => Self::Disabled,
             Self::Held => {
@@ -458,12 +458,22 @@ impl SpoolCopy {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct JobProgress(Arc<Mutex<Capture>>);
+
+impl Default for JobProgress {
+    fn default() -> Self {
+        Self(shared(Capture::default()))
+    }
+}
+
+fn shared(capture: Capture) -> Arc<Mutex<Capture>> {
+    Arc::new(Mutex::new("shell.capture", capture))
+}
 
 impl JobProgress {
     pub(crate) fn new(strategy: Arc<Strategy>) -> Self {
-        Self(Arc::new(Mutex::new(Capture::new(strategy))))
+        Self(shared(Capture::new(strategy)))
     }
 
     #[must_use]
@@ -510,7 +520,7 @@ impl OutputBuffer {
 
     #[must_use]
     pub(crate) fn spooling(mut self, strategy: Option<Arc<Strategy>>) -> Self {
-        self.whole = strategy.map(|strategy| Arc::new(Mutex::new(Capture::new(strategy))));
+        self.whole = strategy.map(|strategy| shared(Capture::new(strategy)));
         self
     }
 
