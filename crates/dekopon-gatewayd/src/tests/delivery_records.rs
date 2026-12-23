@@ -242,7 +242,7 @@ async fn model_failure_and_partial_delivery_never_record_the_gateways_failure_te
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_once() {
-    const NOTICE: &str = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
+    const NOTICE: &str = "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
     const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     for (kind, stored) in [ConversationKind::DirectMessage, ConversationKind::Channel]
         .into_iter()

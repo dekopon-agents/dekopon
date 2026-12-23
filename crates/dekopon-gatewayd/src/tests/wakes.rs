@@ -143,6 +143,61 @@ fn probe_tree() -> dekopon_process::TreeContext {
     )
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_granted() {
+    let page = |word: &str| {
+        let help = dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        )
+        .run(&format!("{word} --help"), &NoProviders);
+        format!("--help for `{word}`:\n{}", help.output)
+    };
+    let pages = [page("wake"), page("ask")];
+    for advice in [
+        "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
+        "Leave clocks and ages out of what the script prints.",
+    ] {
+        assert!(pages[0].contains(advice), "{}", pages[0]);
+    }
+    for (granted, expected) in [
+        (&["cli-probe.upper"][..], [false, false]),
+        (&["gateway-actions.ask"], [false, true]),
+        (&["gateway-actions.list-wakes"], [true, false]),
+        (
+            &["gateway-actions.schedule-wake", "gateway-actions.ask"],
+            [true, true],
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), listings(1, granted)).await;
+        let models = ModelScript::new([answer("Done.")]);
+        run_session(
+            runner(broker, Arc::clone(&models), 4),
+            wake_route(),
+            message("Remind us tomorrow."),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let tools = models.tools.lock();
+        let bash = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+        assert_eq!(
+            pages.each_ref().map(|page| bash.description.contains(page)),
+            expected,
+            "{granted:?}: {}",
+            bash.description
+        );
+        for word in ["wake", "ask"] {
+            assert!(
+                bash.description
+                    .matches(&format!("--help for `{word}`"))
+                    .count()
+                    <= 1
+            );
+        }
+    }
+}
+
 fn checks_script() -> String {
     let help = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),

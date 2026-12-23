@@ -81,6 +81,7 @@ use serde_json::Value;
 
 mod ast;
 mod builtins;
+pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
 mod job;
 pub use job::{
@@ -1027,13 +1028,14 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_wakes_for_cancellation_without_waiting_for_the_deadline() {
+    fn a_stopped_sleep_ends_within_300_ms() {
         let (flip, cancelled) = dekopon_process::CancelSignal::pair();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
+            let stopped = Instant::now();
             flip.cancel();
+            stopped
         });
-        let start = Instant::now();
         let outcome = Interpreter::new(
             Limits {
                 timeout: Duration::from_secs(310),
@@ -1042,9 +1044,11 @@ mod tests {
             crate::test_threads(),
         )
         .run("sleep 300", &Cancellation(cancelled));
-        worker.join().expect("cancel worker");
+        let ended = Instant::now();
+        let stopped = worker.join().expect("cancel worker");
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
-        assert!(start.elapsed() < Duration::from_millis(1500));
+        let late = ended.duration_since(stopped);
+        assert!(late < Duration::from_millis(300), "{late:?}");
     }
 
     #[test]

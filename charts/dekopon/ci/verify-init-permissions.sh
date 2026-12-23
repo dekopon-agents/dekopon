@@ -413,13 +413,12 @@ dperms=$(docker run --rm --platform "$platform" -v "${resource}-state":/var/lib/
 assert_eq "credential directory permissions" "$dperms" "65533:700:directory"
 
 echo
-echo "==> (d) the daemon rotates it: temp sibling + rename, exactly as save_credentials does,"
+echo "==> (d) the daemon rotates it: temp sibling + rename, as it replaces any private file,"
 echo "        running as UID 65533 — this is what the 0700 directory is for"
 cat > "$work/rotate.py" <<'ROTATE'
 import json, os, stat, sys
 path = "/var/lib/dekopon/chatgpt/chatgpt-auth.json"
-# save_credentials replaces the extension rather than appending: chatgpt-auth.json -> .tmp-<pid>
-temporary = os.path.splitext(path)[0] + f".tmp-{os.getpid()}"
+temporary = f"{path}.tmp-private-{os.getpid()}"
 fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as handle:
     json.dump({"refresh": "ROTATED-REFRESH-TOKEN", "expires_at": 1}, handle)
@@ -694,7 +693,7 @@ echo "==> (k) the broker rotates it, and the seed survives every restart afterwa
 cat > "$work/broker-rotate.py" <<'ROTATE'
 import json, os
 path = "/var/lib/dekopon/broker-chatgpt/chatgpt-auth.json"
-temporary = os.path.splitext(path)[0] + f".tmp-{os.getpid()}"
+temporary = f"{path}.tmp-private-{os.getpid()}"
 fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as handle:
     json.dump({"refresh": "BROKER-ROTATED-REFRESH-TOKEN", "expires_at": 1}, handle)
