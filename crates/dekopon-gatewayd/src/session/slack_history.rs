@@ -303,7 +303,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     if through.as_deref().is_some_and(|through| through >= before) {
         return;
     }
-    let mut scan = match tokio::time::timeout(
+    let mut scan = match crate::transport::deadline::within(
         CHAT_HISTORY_TIMEOUT,
         history.group_moves(&pooled, after, through.as_deref(), before),
     )

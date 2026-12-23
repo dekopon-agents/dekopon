@@ -49,7 +49,7 @@ use crate::{
         Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
-        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason,
+        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
         SealedConversation, Seed, Window,
     },
     jobs::JobContext,
@@ -58,11 +58,14 @@ use crate::{
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
-        record::{GrantDigest, RoomMessage},
+        record::{GrantDigest, RetirementTold, RoomMessage},
     },
     message_status::{Stage, Tracking},
     metering::{ChatProviderGovernor, Reports},
-    progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
+    progress::{
+        CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
+        UndeliveredAnswer, Visibility,
+    },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
@@ -1794,13 +1797,62 @@ impl CancelOutcome {
     }
 }
 
+pub(crate) struct PendingNotice {
+    notice: PreviousTurn,
+    quoting: Option<(AssetAccess, PreviousTurn)>,
+}
+
+impl PendingNotice {
+    fn of(notice: PreviousTurn) -> Self {
+        Self {
+            notice,
+            quoting: None,
+        }
+    }
+
+    fn question(undelivered: &UndeliveredAnswer, question: &str, asked_in: AssetAccess) -> Self {
+        let notice = |what: String| {
+            UndeliveredAnswer {
+                said: format!("{what}; {}", undelivered.said),
+                ..undelivered.clone()
+            }
+            .notice()
+        };
+        Self {
+            notice: notice("it was a question".to_owned()),
+            quoting: Some((
+                asked_in,
+                notice(format!("it was the question {question:?}")),
+            )),
+        }
+    }
+
+    // The conversation's key outlives a change of speaker or grants, so the question's words go only
+    // to a turn that shares the history they were asked in.
+    fn told_to(&self, access: &AssetAccess) -> PreviousTurn {
+        match &self.quoting {
+            Some((asked_in, quoting)) if asked_in.shares_history_with(access) => quoting.clone(),
+            Some(_) | None => self.notice.clone(),
+        }
+    }
+}
+
+fn excerpt(question: &str) -> String {
+    const SHOWN: usize = 200;
+    let mut shown: String = question.chars().take(SHOWN).collect();
+    if shown.len() < question.len() {
+        shown.push('…');
+    }
+    shown
+}
+
 pub(crate) struct SessionRunner {
     pub broker: ResolvedBroker,
     pub models: Arc<ModelCache>,
     pub gate: SessionGate,
     pub reply_on_busy: bool,
     pub conversations: ConversationStore,
-    pub pending_notices: Mutex<HashMap<ConversationKey, PreviousTurn>>,
+    pub pending_notices: Mutex<HashMap<ConversationKey, PendingNotice>>,
     pub sealed_conversations: Mutex<HashMap<ConversationKey, SealedConversation>>,
     pub journal: Option<Arc<Journal>>,
     pub summaries: Option<crate::memory::engine::Sender>,
@@ -2010,11 +2062,11 @@ impl PromptFrame<'_> {
             InventoryPath::Steer => text,
         };
         let text = match path {
-            InventoryPath::Turn => match self.delivery {
+            InventoryPath::Turn | InventoryPath::Follow => match self.delivery {
                 Some(notice) => bound_inbound(&format!("{notice}\n{text}")),
                 None => text,
             },
-            InventoryPath::Follow | InventoryPath::Steer => text,
+            InventoryPath::Steer => text,
         };
         attributed_prompt(self.participant, &text)
     }
@@ -2034,6 +2086,7 @@ fn message_span(
         otel.status_code = tracing::field::Empty,
         error.type = tracing::field::Empty,
         busy.cause = tracing::field::Empty,
+        progress.cooldown_skips = tracing::field::Empty,
         batch.members = receipts.spans.len(),
     );
     for receipt in &receipts.spans {
@@ -2299,9 +2352,16 @@ async fn acknowledge_steer(
         resolved.settings.mode == crate::config::LivenessMode::Native
             && resolved.settings.seen == SeenReaction::On
     }) && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
-        && let Err(error) = crate::progress::bounded(ack.seen(target)).await
+        && let Err(failure) = crate::progress::bounded(ack.seen(target)).await
     {
-        tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = %error, "gateway.steer.ack.failed");
+        match failure {
+            CallFailure::Skipped => {
+                tracing::Span::current().record("progress.cooldown_skips", 1);
+            }
+            CallFailure::Late | CallFailure::Refused(_) => {
+                tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = failure.category(), "gateway.steer.ack.failed");
+            }
+        }
     }
 }
 
@@ -2336,6 +2396,7 @@ async fn run_admitted(
         conversation.recall_source = tracing::field::Empty,
         conversation.recalled_turns = tracing::field::Empty,
         conversation.carried_assets = tracing::field::Empty,
+        progress.cooldown_skips = tracing::field::Empty,
     );
     let timing = crate::progress::TurnTiming::start(admission.admitted_at, message.arrival);
     let Ended {
@@ -2672,6 +2733,18 @@ fn thread_pause_note(
     }
     let hours = elapsed.saturating_add(HOUR_MS / 2) / HOUR_MS;
     companion(Opening::Resumed { hours })
+}
+
+fn workspace_emptied_note(
+    workspace: &dekopon_broker_protocol::RetiredWorkspace,
+) -> Result<Option<String>, time::error::ComponentRange> {
+    let seconds = i64::try_from(workspace.at_ms / 1_000).unwrap_or(i64::MAX);
+    let at = time::OffsetDateTime::from_unix_timestamp(seconds)?;
+    Ok(companion(Opening::WorkspaceEmptied {
+        at: format!("{} {:02}:{:02}Z", at.date(), at.hour(), at.minute()),
+        provider: workspace.provider.clone(),
+        empty: workspace.empty,
+    }))
 }
 
 async fn session(
@@ -3068,6 +3141,7 @@ async fn session_turn(
     }
     // Same-sender steers use this leg; other senders and wakes open their own follow-up leg.
     let granted = leg.granted();
+    let personal_grant = GrantDigest::of(&granted);
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
@@ -3188,6 +3262,7 @@ async fn session_turn(
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
     let mut recalled_notice = None;
+    let mut past = None;
     let (seeded, cache_key, conversation_lease, asset_access) = match window {
         Some(window) => {
             let recalled = recall
@@ -3214,6 +3289,7 @@ async fn session_turn(
                 None => (Vec::new(), 1),
             };
             let ConversationSeed {
+                past: resident,
                 window: history,
                 cache_key,
                 assets,
@@ -3260,6 +3336,11 @@ async fn session_turn(
             } else if room.is_some() {
                 assets.advance_asset_id(next_asset_id);
             }
+            past = if runner.journal.is_some() {
+                recalled_journal.as_ref().and_then(Past::recalled)
+            } else {
+                resident
+            };
             (history, cache_key, Some(lease), assets)
         }
         None => (
@@ -3384,11 +3465,13 @@ async fn session_turn(
     });
     let text_reader = leg.text_reader();
     let journal_access = asset_access.clone();
+    let asked_in = asset_access.clone();
     let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
     let stop_notice = runner
         .pending_notices
         .lock()
         .remove(&key)
+        .map(|notice| notice.told_to(&asset_access))
         .or(recalled_notice)
         .and_then(|notice| companion(Opening::Previous(notice)));
     let inventory = Arc::new(Mutex::new(
@@ -3441,16 +3524,44 @@ async fn session_turn(
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
         .and_then(|snapshot| thread_pause_note(now, snapshot));
+    let mut retirements_told = Vec::new();
+    let mut live_notes = Vec::new();
+    for workspace in past
+        .iter()
+        .flat_map(|past| past.untold(leg.retired_workspaces(), &personal_grant))
+    {
+        match workspace_emptied_note(workspace) {
+            Ok(note) => {
+                live_notes.extend(note);
+                retirements_told.push(RetirementTold {
+                    grant: personal_grant.clone(),
+                    provider: workspace.provider.clone(),
+                    generation: workspace.generation.clone(),
+                });
+            }
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_workspace_notice_failed",
+                class: "time",
+                error: &error
+            ),
+        }
+    }
     if let Some(notice) = chain.as_ref().and_then(|chain| chain.notice(start)) {
         pause = Some(match pause {
             Some(pause) => format!("{pause}\n{notice}"),
             None => notice,
         });
     }
-    if !shared_room && let Some(note) = pause.take() {
-        text.push_str("\n\n");
-        text.push_str(&note);
+    if let Some(note) = pause {
+        if shared_room {
+            live_notes.insert(0, note);
+        } else {
+            text.push_str("\n\n");
+            text.push_str(&note);
+        }
     }
+    // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
+    let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
     let mail = mail::TurnMail::of(runner, route, &leg);
     if let Some(mail) = &mail
         && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
@@ -4208,7 +4319,7 @@ async fn session_turn(
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
-                .with_live_note(pause.as_deref())
+                .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
@@ -4478,6 +4589,7 @@ async fn session_turn(
         captured
     };
 
+    let finished = !cancelled && outcome.is_ok();
     let commit_turn = |deferred: &mut Deferred,
                        captured: Option<dekopon_agent::prompt::CapturedTurn>,
                        answer: Option<&str>| {
@@ -4496,7 +4608,21 @@ async fn session_turn(
                     )
                 }
             });
-            if lease.commit(window, commit, &cache_key, Instant::now()) && runner.journal.is_some()
+            // The note isn't in the stored text, so an unfinished turn leaves no trace of it.
+            let told = if finished && answer.is_some() {
+                retirements_told
+            } else {
+                Vec::new()
+            };
+            let (told, resident) = if journaled {
+                (told, Vec::new())
+            } else {
+                (Vec::new(), told)
+            };
+            if lease
+                .telling(resident)
+                .commit(window, commit, &cache_key, Instant::now())
+                && runner.journal.is_some()
             {
                 let mut captured = captured;
                 let source = room_record.map(|(source, text)| {
@@ -4521,14 +4647,19 @@ async fn session_turn(
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
                     granted,
-                    access: journal_access,
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
                     next_notice: if shared_room {
                         None
                     } else {
-                        runner.pending_notices.lock().get(&key).cloned()
+                        runner
+                            .pending_notices
+                            .lock()
+                            .get(&key)
+                            .map(|notice| notice.told_to(&journal_access))
                     },
+                    access: journal_access,
+                    retirements_told: told,
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
                         .chain([registered.arrived])
@@ -4780,13 +4911,22 @@ async fn session_turn(
         revoke_thread_ownership(runner, message).await;
     }
     let answered = matches!(terminal, Terminal::Answered(_));
+    let asked = match &terminal {
+        Terminal::Question(task) => Some(excerpt(&task.question.question)),
+        Terminal::Answered(_) | Terminal::Stopped(_) | Terminal::Failed(_) | Terminal::Silent => {
+            None
+        }
+    };
     let delivery = progress.terminal(terminal).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
-    if answered && let Delivery::Undelivered { answer, .. } = &delivery {
-        runner
-            .pending_notices
-            .lock()
-            .insert(key.clone(), answer.notice());
+    if (answered || asked.is_some())
+        && let Delivery::Undelivered { answer, .. } = &delivery
+    {
+        let notice = match asked {
+            Some(question) => PendingNotice::question(answer, &question, asked_in),
+            None => PendingNotice::of(answer.notice()),
+        };
+        runner.pending_notices.lock().insert(key.clone(), notice);
     }
     let delivered = delivery.accepted();
     if delivered {
@@ -5112,7 +5252,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     runner
         .pending_notices
         .lock()
-        .insert(key.clone(), cause.notice());
+        .insert(key.clone(), PendingNotice::of(cause.notice()));
     Terminal::Stopped(cause)
 }
 
@@ -6175,7 +6315,13 @@ mod inventory_prompt_tests {
             principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
             github_login: None,
         };
-        let delivery = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
+        let delivery = companion(Opening::AssetSendFailed(
+            (1..=11)
+                .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
+                .collect(),
+        ))
+        .unwrap();
+        assert!(delivery.contains("asset-10.png (chat-asset:10) and 1 more. Sent"));
         let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();
         let text = if empty {
             String::new()
@@ -6191,7 +6337,7 @@ mod inventory_prompt_tests {
         let prompt = PromptFrame {
             inventory: None,
             participant: Some(&participant),
-            delivery: Some(delivery),
+            delivery: Some(&delivery),
             stop: Some(&stop),
         }
         .inventory(
@@ -6216,17 +6362,13 @@ mod inventory_prompt_tests {
             )
         );
         match path {
-            InventoryPath::Turn => {
-                assert!(prompt.contains(delivery));
-                assert!(prompt.contains(&stop));
-            }
-            InventoryPath::Follow => {
-                assert!(!prompt.contains(delivery));
+            InventoryPath::Turn | InventoryPath::Follow => {
+                assert!(prompt.contains(&delivery));
                 assert!(prompt.contains(&stop));
             }
             InventoryPath::Steer => {
                 assert!(prompt.contains("[gateway: sent while you were working, +123s]"));
-                assert!(!prompt.contains(delivery));
+                assert!(!prompt.contains(&delivery));
                 assert!(!prompt.contains(&stop));
             }
         }

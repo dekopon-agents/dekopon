@@ -3245,6 +3245,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
             publication: None,
             captured: captured("conversation-canary", Some("delivered-reply-canary")),
             next_notice: None,
+            retirements_told: Vec::new(),
             arrivals,
             attachments: AttachmentSummaries {
                 images: Toggle::Summarize,

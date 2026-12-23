@@ -117,15 +117,11 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
         if participant.is_some() {
-            return ScriptOutcome {
-                output: "Unknown participant handle: this runtime has no participant table."
-                    .to_owned(),
-                exit_code: ExitCode::from(2),
-                truncated: false,
-                capability_calls: 0,
-                steps: 0,
-                whole: None,
-            };
+            tracing::info!(
+                tool_call.ignored_arguments = "as",
+                reason = "unmapped-route",
+                "Ignoring participant selection on an unmapped route"
+            );
         }
         self.execute(script, None)
     }
@@ -389,6 +385,7 @@ pub struct BrokerLeg {
     continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
     participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
+    retired_workspaces: Vec<dekopon_broker_protocol::RetiredWorkspace>,
     cancel: CancelSignal,
     script_tree: dekopon_concurrency::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
@@ -421,6 +418,7 @@ impl BrokerLeg {
             continuity_policy,
             participant,
             space,
+            retired_workspaces,
         } = surface;
         let reuse = available
             .iter()
@@ -442,6 +440,7 @@ impl BrokerLeg {
             continuity_policy,
             participant,
             space,
+            retired_workspaces,
             cancel: CancelSignal::never(),
             script_tree: dekopon_concurrency::Mutex::new("agent.script_tree", None),
             attachments: None,
@@ -590,6 +589,11 @@ impl BrokerLeg {
     #[must_use]
     pub fn continuity_policy(&self) -> dekopon_broker_protocol::ContinuityPolicy {
         self.continuity_policy
+    }
+
+    #[must_use]
+    pub fn retired_workspaces(&self) -> &[dekopon_broker_protocol::RetiredWorkspace] {
+        &self.retired_workspaces
     }
 
     #[must_use]
@@ -2991,6 +2995,7 @@ mod tests {
                 continuity_policy: Default::default(),
                 participant: None,
                 space: None,
+                retired_workspaces: Vec::new(),
                 cancel: CancelSignal::never(),
                 script_tree: dekopon_concurrency::Mutex::new("agent.script_tree", None),
                 attachments: None,
@@ -3145,7 +3150,7 @@ mod tests {
                 {
                     unreachable!("nothing is sent")
                 }
-                fn delivery_failed(&self) {}
+                fn delivery_failed(&self, _: Vec<String>) {}
             }
             let acted = Arc::new(AtomicU32::new(0));
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));
