@@ -8,7 +8,7 @@ const GRACE: Duration = Duration::from_secs(5);
 
 struct Serving {
     gate: SessionGate,
-    sender: dekopon_sync::Sender<TransportEvent, dekopon_sync::Backpressure>,
+    sender: dekopon_concurrency::Sender<TransportEvent, dekopon_concurrency::Backpressure>,
     shutdown: oneshot::Sender<oneshot::Sender<()>>,
     task: JoinHandle<ServeOutcome>,
 }
@@ -43,7 +43,7 @@ impl Serving {
             Arc::default(),
         )
         .with_durable(None, None, Some(replay));
-        let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 1);
+        let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
             receiver,
@@ -136,7 +136,7 @@ async fn two_messages_are_admitted_while_a_wake_commit_holds_the_state_lock() {
     let (held, locked) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let durable = Arc::clone(&acquired.store);
-    let holder = dekopon_sync::offload(move || {
+    let holder = dekopon_concurrency::offload(move || {
         let _connection = durable.hold_for_test();
         held.send(()).unwrap();
         released.blocking_recv().unwrap();
@@ -192,7 +192,7 @@ fn a_queued_wake_query_admits_chat_and_collects_both_deadlines_once() {
             )
             .await;
             let (release, released) = oneshot::channel();
-            let first = dekopon_sync::offload(move || released.blocking_recv().unwrap());
+            let first = dekopon_concurrency::offload(move || released.blocking_recv().unwrap());
             let owners = Arc::strong_count(&store);
             let past = SystemTime::now() - Duration::from_secs(3);
             once(&store, anchor_in("first"), "first wake", past);

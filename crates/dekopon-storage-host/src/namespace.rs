@@ -6,8 +6,8 @@ use std::{
 };
 
 use dekopon_capability::StorageScope;
+use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard};
 use dekopon_core::{AgentId, PrincipalId, ProviderId};
-use dekopon_sync::{FileLock, FileLockError, FileLockGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::{

@@ -138,7 +138,7 @@ pub(crate) struct GithubAppCredential {
     endpoint: String,
     body: Option<Vec<u8>>,
     client: reqwest::Client,
-    cached: dekopon_sync::Mutex<Option<CachedToken>>,
+    cached: dekopon_concurrency::Mutex<Option<CachedToken>>,
 }
 
 struct CachedToken {
@@ -203,7 +203,7 @@ impl GithubAppCredential {
             ),
             body,
             client,
-            cached: dekopon_sync::Mutex::new("github_app.token", None),
+            cached: dekopon_concurrency::Mutex::new("github_app.token", None),
         })
     }
 

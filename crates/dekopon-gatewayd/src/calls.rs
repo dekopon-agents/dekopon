@@ -2,9 +2,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
 use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
+use dekopon_concurrency::Mutex;
 use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::{JobId, TreeContext};
-use dekopon_sync::Mutex;
 
 use crate::{
     config::ModelConfig,
@@ -323,7 +323,10 @@ mod tests {
         .with_identifiers(identifiers)
         .with_participant("bob")
         .with_send_gate(SendGate::new(
-            Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+            Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
+                "room.writes",
+                (),
+            )),
             || SendDecision::Admit,
         ))
         .with_call_watch(watch);

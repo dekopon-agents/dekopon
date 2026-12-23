@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
-use dekopon_sync::{Mutex, Refuse, Sender};
+use dekopon_concurrency::{Mutex, Refuse, Sender};
 
 use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;

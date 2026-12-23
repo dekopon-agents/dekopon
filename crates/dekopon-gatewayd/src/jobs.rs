@@ -7,6 +7,7 @@ use std::{
 use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
+use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
 use dekopon_core::{
     AgentId,
     spool::{CopyStatus, Receipt},
@@ -19,7 +20,6 @@ use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
     JobRoom, JobSeed, JobWait,
 };
-use dekopon_sync::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
 
 use crate::{
     asset::{AssetAccess, SessionAssets},
@@ -219,7 +219,7 @@ pub(crate) struct Jobs {
     maximum: usize,
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
     notices: Sender<InboundMessage, Refuse>,
-    notice_receiver: Mutex<Option<dekopon_sync::Receiver<InboundMessage>>>,
+    notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<InboundMessage>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
 }
@@ -258,7 +258,7 @@ impl Jobs {
         reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
-        let (notices, receiver) = dekopon_sync::Queue::refusing("jobs.notices", maximum);
+        let (notices, receiver) = dekopon_concurrency::Queue::refusing("jobs.notices", maximum);
         Self {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
@@ -300,7 +300,7 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn take_notices(&self) -> dekopon_sync::Receiver<InboundMessage> {
+    pub(crate) fn take_notices(&self) -> dekopon_concurrency::Receiver<InboundMessage> {
         self.notice_receiver
             .lock()
             .take()
@@ -1643,7 +1643,10 @@ pub(crate) mod tests {
         let gate = {
             let admitted = Arc::clone(&admitted);
             SendGate::new(
-                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
+                    "room.writes",
+                    (),
+                )),
                 move || {
                     admitted.fetch_add(1, Ordering::SeqCst);
                     SendDecision::Admit

@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc};
 
-use dekopon_sync::{AsyncRwLock, AsyncRwLockReadGuard, Backpressure};
+use dekopon_concurrency::{AsyncRwLock, AsyncRwLockReadGuard, Backpressure};
 use tokio::sync::watch;
 
 use crate::ClientError;
@@ -37,7 +37,7 @@ impl SendGate {
                 SendDecision::Pending(pending) => pending,
             };
             drop(permit);
-            let _decision = dekopon_sync::wait("room.send_pending", pending.changed()).await;
+            let _decision = dekopon_concurrency::wait("room.send_pending", pending.changed()).await;
         }
     }
 }

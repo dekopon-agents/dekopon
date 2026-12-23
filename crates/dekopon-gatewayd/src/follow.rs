@@ -8,12 +8,12 @@ use std::{
 
 use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words, companion};
 use dekopon_broker_protocol::{SendDecision, SendGate};
+use dekopon_concurrency::{AsyncRwLock, Backpressure, Mutex};
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
-use dekopon_sync::{AsyncRwLock, Backpressure, Mutex};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -205,7 +205,7 @@ impl GroupStop {
         &'a self,
         table: &FollowTable,
         key: &str,
-    ) -> Option<dekopon_sync::AsyncRwLockWriteGuard<'a, ()>> {
+    ) -> Option<dekopon_concurrency::AsyncRwLockWriteGuard<'a, ()>> {
         let exclusive = self.writes.write().await;
         table
             .suspend_invitation(key, self.invitation)
@@ -518,7 +518,7 @@ impl FollowTable {
                 };
                 pending.subscribe()
             };
-            let _decision = dekopon_sync::wait("follow.group_stop", waiting.changed()).await;
+            let _decision = dekopon_concurrency::wait("follow.group_stop", waiting.changed()).await;
         }
     }
 

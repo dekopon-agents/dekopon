@@ -4,7 +4,7 @@ use std::{
     thread::{self, Scope, ScopedJoinHandle},
 };
 
-use dekopon_sync::{Permit, Refuse, Semaphore, offload};
+use dekopon_concurrency::{Permit, Refuse, Semaphore, offload};
 use tokio::{runtime::Handle, sync::oneshot};
 
 use crate::LimitExceeded;

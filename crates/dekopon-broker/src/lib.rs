@@ -69,6 +69,7 @@ use dekopon_capability::{
     InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
     StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
 };
+use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
@@ -85,7 +86,6 @@ use dekopon_storage_host::{
     StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
     WorkspaceError,
 };
-use dekopon_sync::offload;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;

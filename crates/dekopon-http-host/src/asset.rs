@@ -1,4 +1,4 @@
-use dekopon_sync::{Permit, Refuse, Semaphore, offload, wait};
+use dekopon_concurrency::{Permit, Refuse, Semaphore, offload, wait};
 use std::{
     fs::File,
     io::{self, Write as _},
@@ -77,7 +77,7 @@ impl AssetJobs {
     pub(crate) fn spawn<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> dekopon_sync::Offload<Completed<T>> {
+    ) -> dekopon_concurrency::Offload<Completed<T>> {
         self.0.active.fetch_add(1, Ordering::AcqRel);
         let pending = Pending(Arc::clone(&self.0));
         let span = tracing::Span::current();

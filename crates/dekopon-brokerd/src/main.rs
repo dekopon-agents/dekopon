@@ -390,7 +390,7 @@ fn main() -> ExitCode {
         }
     };
     if cli.command.is_none() {
-        dekopon_sync::Pool::install("brokerd.blocking", blocking_threads(&cli));
+        dekopon_concurrency::Pool::install("brokerd.blocking", blocking_threads(&cli));
     }
     observed::finish(runtime, execute(cli, log))
 }
@@ -517,7 +517,7 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                     tokio::select! {
                         biased;
                         result = serving => result,
-                        never = dekopon_sync::report() => match never {},
+                        never = dekopon_concurrency::report() => match never {},
                     }
                 } else {
                     serving.await
@@ -544,7 +544,7 @@ async fn execute_storage(
             to: CopyDestination::Instance,
             agent,
             principal,
-        } => dekopon_sync::offload(move || {
+        } => dekopon_concurrency::offload(move || {
             dekopon_storage_host::copy_agent_database(
                 &storage.root_path,
                 &storage.limits,
@@ -1089,7 +1089,7 @@ enum AppError {
     #[error("broker configuration has no storage block")]
     MissingStorage,
     #[error("storage maintenance worker failed")]
-    StorageWorker(#[source] dekopon_sync::OffloadError),
+    StorageWorker(#[source] dekopon_concurrency::OffloadError),
     #[error("could not copy the agent database")]
     StorageCopy(#[source] dekopon_storage_host::StorageCopyError),
 }

@@ -19,7 +19,7 @@ test-support = []
 [dependencies]
 base64.workspace = true
 dekopon-core = { workspace = true, features = ["tokio-task"] }
-dekopon-sync = { workspace = true, features = ["offload-tracing"] }
+dekopon-concurrency = { workspace = true, features = ["offload-tracing"] }
 getrandom = { workspace = true, features = ["std"] }
 futures-util.workspace = true
 httpdate.workspace = true

@@ -1239,7 +1239,10 @@ pub(crate) mod tests {
         let gate = {
             let admitted = Arc::clone(&admitted);
             SendGate::new(
-                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
+                    "room.writes",
+                    (),
+                )),
                 move || {
                     admitted.fetch_add(1, Ordering::SeqCst);
                     SendDecision::Admit
@@ -1331,6 +1334,7 @@ pub(crate) mod tests {
                 .writer(Duration::from_secs(60), task("say hi"))
                 .await
                 .unwrap();
+            fixture.owner.drain().await;
         }
         assert_eq!(*fixture.script.workspace_notices.lock(), [1, 0]);
     }

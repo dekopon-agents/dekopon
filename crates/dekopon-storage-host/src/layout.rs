@@ -7,8 +7,8 @@ use std::{
     time::Duration,
 };
 
+use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard};
 use dekopon_core::{AncestorOwners, AncestorPolicy, FileHygieneError, check_trusted_ancestors};
-use dekopon_sync::{FileLock, FileLockError, FileLockGuard};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 

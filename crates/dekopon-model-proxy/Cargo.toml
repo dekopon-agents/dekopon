@@ -14,7 +14,7 @@ categories = ["web-programming::http-server"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
-dekopon-sync.workspace = true
+dekopon-concurrency.workspace = true
 axum.workspace = true
 bytes.workspace = true
 dekopon-core = { workspace = true, features = ["tls"] }

@@ -1,4 +1,4 @@
-use dekopon_sync::{Mutex, Permit, Refuse, Semaphore};
+use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore};
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{StorageHostError, StorageLimits, layout::Usage};

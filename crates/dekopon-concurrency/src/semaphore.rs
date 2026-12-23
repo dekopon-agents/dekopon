@@ -22,10 +22,10 @@ pub enum TryAcquireError {
 }
 
 /// ```compile_fail,E0599
-/// drop(dekopon_sync::Semaphore::refusing("example", 1).acquire());
+/// drop(dekopon_concurrency::Semaphore::refusing("example", 1).acquire());
 /// ```
 /// ```compile_fail,E0599
-/// drop(dekopon_sync::Semaphore::backpressure("example", 1).try_acquire());
+/// drop(dekopon_concurrency::Semaphore::backpressure("example", 1).try_acquire());
 /// ```
 #[derive(Debug)]
 pub struct Semaphore<P> {

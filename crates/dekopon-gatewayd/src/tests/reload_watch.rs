@@ -13,7 +13,7 @@ where
 {
     let directory = temporary();
     let (runner, routes) = idle_routing_loop(directory.path()).await;
-    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     Gateway::new(
         runner,
         routes,

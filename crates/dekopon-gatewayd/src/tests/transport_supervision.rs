@@ -66,7 +66,7 @@ impl ChatTransport for FakeTransport {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transport_reader_forwards_messages() {
     let (sender, transport) = FakeTransport::new("dev");
-    let (routed, mut received) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (routed, mut received) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let reader = tokio::spawn(crate::read_transport(Box::new(transport), routed));
 
     sender
@@ -88,7 +88,7 @@ async fn a_transport_reader_forwards_messages() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport() {
     let (sender, transport) = FakeTransport::new("dev");
-    let (routed, mut received) = dekopon_sync::Queue::backpressure("gateway.inbound", 1);
+    let (routed, mut received) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
     let reader = tokio::spawn(crate::read_transport(Box::new(transport), routed));
 
     assert!(matches!(
@@ -109,7 +109,7 @@ async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport(
 async fn losing_every_transport_ends_the_daemon_as_a_failure() {
     let directory = temporary();
     let (runner, routes) = idle_routing_loop(directory.path()).await;
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     drop(sender);
 
     let outcome = crate::serve(
@@ -132,7 +132,7 @@ async fn losing_every_transport_ends_the_daemon_as_a_failure() {
 async fn a_requested_shutdown_ends_the_daemon_successfully() {
     let directory = temporary();
     let (runner, routes) = idle_routing_loop(directory.path()).await;
-    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
 
     let outcome = crate::serve(
         runner,
@@ -164,7 +164,7 @@ async fn fatal_transport_supervision_bounds_the_drain_of_a_parked_session() {
         "dev".to_owned(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )]));
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     sender
         .send(TransportEvent::Message(Box::new(message("hello"))))
         .await
@@ -305,7 +305,7 @@ async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_
         (dev.name.clone(), dev.driver()),
         (peer.name.clone(), peer.driver()),
     ]));
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let mut readers = tokio::task::JoinSet::new();
     for transport in [
         Box::new(RevokedTransport) as Box<dyn ChatTransport>,

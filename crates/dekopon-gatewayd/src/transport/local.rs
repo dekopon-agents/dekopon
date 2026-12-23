@@ -1,4 +1,4 @@
-use dekopon_sync::{Backpressure, Mutex, Sender};
+use dekopon_concurrency::{Backpressure, Mutex, Sender};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -81,7 +81,7 @@ pub(crate) struct LocalTransport {
     allowed_subjects: Arc<BTreeSet<Subject>>,
     listener: Option<UnixListener>,
     guard: Option<SocketGuard>,
-    inbound: Option<dekopon_sync::Receiver<TransportEvent>>,
+    inbound: Option<dekopon_concurrency::Receiver<TransportEvent>>,
     sender: Sender<TransportEvent, Backpressure>,
     driver: Arc<LocalDriver>,
     connections: AtomicU64,
@@ -97,7 +97,8 @@ impl LocalTransport {
         allowed_subjects: BTreeSet<Subject>,
         liveness: LivenessSettings,
     ) -> Self {
-        let (sender, receiver) = dekopon_sync::Queue::backpressure("local.inbound", INBOUND_BUFFER);
+        let (sender, receiver) =
+            dekopon_concurrency::Queue::backpressure("local.inbound", INBOUND_BUFFER);
         Self {
             name,
             socket_path,
@@ -121,7 +122,10 @@ impl LocalTransport {
     fn serve(&self, stream: UnixStream) -> impl Future<Output = ()> + Send + 'static {
         let connection = self.connections.fetch_add(1, Ordering::Relaxed);
         let (outbound_send, mut outbound_receive) =
-            dekopon_sync::Queue::<LocalWrite>::backpressure("local.outbound", OUTBOUND_BUFFER);
+            dekopon_concurrency::Queue::<LocalWrite>::backpressure(
+                "local.outbound",
+                OUTBOUND_BUFFER,
+            );
 
         let name = self.name.clone();
         let native = self.native;
@@ -480,7 +484,7 @@ impl LocalDriver {
                 .send(LocalWrite { line, ack })
                 .await
                 .map_err(|_| TransportError::Closed)?;
-            dekopon_sync::wait("local.write_ack", received)
+            dekopon_concurrency::wait("local.write_ack", received)
                 .await
                 .map_err(|_| TransportError::Closed)
         })
@@ -917,8 +921,10 @@ mod unit_tests {
     }
 
     fn connect(driver: &LocalDriver, connection: u64) -> Arc<Mutex<Vec<Value>>> {
-        let (sender, mut receiver) =
-            dekopon_sync::Queue::<LocalWrite>::backpressure("local.outbound", OUTBOUND_BUFFER);
+        let (sender, mut receiver) = dekopon_concurrency::Queue::<LocalWrite>::backpressure(
+            "local.outbound",
+            OUTBOUND_BUFFER,
+        );
         let lines = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&lines);
         let mut writes = tokio::task::JoinSet::new();
@@ -1330,8 +1336,10 @@ mod unit_tests {
     #[tokio::test(start_paused = true)]
     async fn a_caller_that_never_reads_is_dropped_at_the_write_deadline() {
         let driver = LocalDriver::default();
-        let (sender, _never_acknowledged) =
-            dekopon_sync::Queue::<LocalWrite>::backpressure("local.outbound", OUTBOUND_BUFFER);
+        let (sender, _never_acknowledged) = dekopon_concurrency::Queue::<LocalWrite>::backpressure(
+            "local.outbound",
+            OUTBOUND_BUFFER,
+        );
         driver.register(5, sender, tokio::task::JoinSet::new());
         let target = LivenessTarget::Local { connection: 5 };
         let status = driver.status().expect("a native status is implemented");

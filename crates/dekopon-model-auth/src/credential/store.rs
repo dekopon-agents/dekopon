@@ -5,11 +5,11 @@ use std::{
     time::Duration,
 };
 
+use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, Permit, offload};
 use dekopon_core::{
     Redacted,
     private_file::{self, TemporarySweep},
 };
-use dekopon_sync::{FileLock, FileLockError, FileLockGuard, Permit, offload};
 
 use super::{
     CredentialExport, Failure, LOGIN_REQUEST_TIMEOUT, Report, Subscription, offload_failure,

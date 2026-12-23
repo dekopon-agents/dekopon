@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use dekopon_concurrency::{Backpressure, Mutex, OffloadTrace, Permit, Semaphore, offload};
 use dekopon_core::{Redacted, RemoteText, TaskOutcome};
-use dekopon_sync::{Backpressure, Mutex, OffloadTrace, Permit, Semaphore, offload};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::oneshot, task::JoinSet};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
@@ -563,7 +563,7 @@ where
                 .with_current_subscriber(),
             );
         }
-        let (credentials, outcome) = dekopon_sync::wait("credential.refresh_reply", wait)
+        let (credentials, outcome) = dekopon_concurrency::wait("credential.refresh_reply", wait)
             .await
             .map_err(|source| Failure::Task(io::Error::other(source)))??;
         Ok(S::resolved(credentials, Some(outcome)))
@@ -608,7 +608,7 @@ fn shut_down() -> Failure {
     Failure::Task(io::Error::other("credential refresh owner shut down"))
 }
 
-pub(crate) fn offload_failure(source: dekopon_sync::OffloadError) -> Failure {
+pub(crate) fn offload_failure(source: dekopon_concurrency::OffloadError) -> Failure {
     Failure::Task(io::Error::other(TaskOutcome::from(source)))
 }
 

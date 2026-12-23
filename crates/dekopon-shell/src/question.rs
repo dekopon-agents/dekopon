@@ -1,5 +1,5 @@
 use clap::Parser;
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use serde_json::Value;
 
 use crate::builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError};

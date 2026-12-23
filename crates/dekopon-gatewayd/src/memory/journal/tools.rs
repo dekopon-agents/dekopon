@@ -8,7 +8,7 @@ use std::{
 use dekopon_agent::memory_tools::{
     AttachmentTargets, Forgetting, Forgotten, MemoryRefusal, MemoryTools, Rung, Target,
 };
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 
 use super::{
     Journal, JournalError, millis,

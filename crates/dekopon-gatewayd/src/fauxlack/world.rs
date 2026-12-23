@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_broker_protocol::ConversationKind;
+use dekopon_concurrency::{Backpressure, Mutex, Semaphore, Sender};
 use dekopon_core::Subject;
-use dekopon_sync::{Backpressure, Mutex, Semaphore, Sender};
 use thiserror::Error;
 use tokio::sync::watch;
 
@@ -223,12 +223,13 @@ impl Server {
     pub(crate) fn attach(
         &self,
         bot: &str,
-    ) -> Option<(TransportIdentity, dekopon_sync::Receiver<Message>)> {
+    ) -> Option<(TransportIdentity, dekopon_concurrency::Receiver<Message>)> {
         let user = self.person(bot)?;
         if !user.bot {
             return None;
         }
-        let (sender, receiver) = dekopon_sync::Queue::backpressure("fauxlack.attachments", 64);
+        let (sender, receiver) =
+            dekopon_concurrency::Queue::backpressure("fauxlack.attachments", 64);
         let mut state = self.0.state.lock();
         if state.attachments.contains_key(bot) {
             return None;
