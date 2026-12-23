@@ -1829,7 +1829,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
     for (landed, report) in [
         (
             Landed::NextStep,
-            "your parent agent reads this at its next step",
+            "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer",
         ),
         (
             Landed::NextTurn,

@@ -6156,13 +6156,24 @@ async fn a_group_post_behind_a_job_opens_its_own_record_and_replays() {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Starter {
+    Post,
+    JobResult,
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_it() {
-    for (kind, level) in [
+    let rooms = [
         (ConversationKind::GroupDirectMessage, MemoryLevel::Channel),
         (ConversationKind::GroupDirectMessage, MemoryLevel::Thread),
         (ConversationKind::Thread, MemoryLevel::Thread),
-    ] {
+    ];
+    for ((kind, level), starter) in rooms
+        .into_iter()
+        .flat_map(|room| [Starter::Post, Starter::JobResult].map(|starter| (room, starter)))
+    {
+        let case = format!("{kind} {level:?} {starter:?}");
         let directory = temporary();
         let journal = temporary();
         let (broker, _) = stub_broker(
@@ -6195,14 +6206,21 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
                 post.slack_private_follow = true;
             }
         }
-        let question = crate::wake::Anchor::for_job(&started, &route)
-            .unwrap()
-            .question_inbound(
-                dekopon_process::JobId::new(1),
-                "which release?".into(),
-                None,
-                CancelSignal::never(),
-            );
+        let posted = crate::wake::Anchor::for_job(&started, &route).unwrap();
+        let anchor = match starter {
+            Starter::Post => posted,
+            Starter::JobResult => {
+                let result =
+                    posted.job_inbound(dekopon_process::JobId::new(1), "job finished".into(), None);
+                crate::wake::Anchor::for_job(&result, &route).unwrap()
+            }
+        };
+        let question = anchor.question_inbound(
+            dekopon_process::JobId::new(1),
+            "which release?".into(),
+            None,
+            CancelSignal::never(),
+        );
         let driver = Arc::new(RoomDriver::default());
         let run = |message| {
             run_session(
@@ -6222,13 +6240,17 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
 
         let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
         let recalled = joined(&models.prompt(1));
-        assert!(recalled.contains("r-7313"), "{kind} {level:?}: {recalled}");
-        assert!(recalled.contains(shown), "{kind} {level:?}: {recalled}");
+        assert!(recalled.contains("r-7313"), "{case}: {recalled}");
+        assert!(recalled.contains(shown), "{case}: {recalled}");
         let stored = joined(&models.prompt(3));
         for part in [shown, "kumquat", "Mention the new flag.", "Told it."] {
-            assert!(stored.contains(part), "{kind} {level:?} {part}: {stored}");
+            assert!(stored.contains(part), "{case} {part}: {stored}");
         }
-        assert_eq!(stored.matches("which release?").count(), 1, "{stored}");
+        assert_eq!(
+            stored.matches("which release?").count(),
+            1,
+            "{case}: {stored}"
+        );
         assert_eq!(driver.0.lock()[1], (started.reply, "Told it.".into()));
     }
 }

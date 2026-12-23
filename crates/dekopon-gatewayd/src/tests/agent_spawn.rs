@@ -676,7 +676,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
         "capabilities": {"gateway-actions": {
             "constraints": {"timeoutMs": 2000},
-            "capabilities": {"gateway-actions.start-job": {}, "gateway-actions.list-jobs": {}}
+            "capabilities": {"gateway-actions.start-job": {}, "gateway-actions.list-jobs": {}, "gateway-actions.wait-jobs": {}}
         }, "gateway-control": {
             "constraints": {"timeoutMs": 30000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
@@ -892,8 +892,8 @@ impl ChatModel for Stepped {
             .iter()
             .map(task_time::payload_message)
             .collect::<Vec<_>>();
-        self.0.prompts.lock().push(prompt.clone());
         let step = self.0.left.lock().pop_front().expect("a scripted step");
+        self.0.prompts.lock().push(prompt.clone());
         Ok(step(&prompt))
     }
 }
@@ -908,12 +908,15 @@ fn wait_for(what: &str, reached: impl Fn() -> bool) {
 
 const OFFER: &str = "The agent that started you can answer a question: `dekopon agent message 0 \"...\"`. The answer comes at one of your next steps or not at all, and your time keeps running, so carry on with what you can]";
 
+const READ_AFTER_THE_SCRIPT: &str = "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer\n[exit code: 0]";
+
 fn asking_policy() -> String {
     format!(
         "{}\n{}\n{}",
         control_policy(),
         r#"@id("jobs") permit(principal, action in [Dekopon::Action::"gateway-actions.start-job",
-            Dekopon::Action::"gateway-actions.list-jobs"], resource);"#,
+            Dekopon::Action::"gateway-actions.list-jobs",
+            Dekopon::Action::"gateway-actions.wait-jobs"], resource);"#,
         include_str!("../../../../examples/providers/gateway-control/message.cedar"),
     )
 }
@@ -941,10 +944,7 @@ fn script_a_question(
                 script_call("true")
             });
             reviewer.then(|_| script_call("dekopon agent message 0 'which release?'"));
-            (
-                "your parent agent reads this at its next step\n[exit code: 0]",
-                1,
-            )
+            (READ_AFTER_THE_SCRIPT, 1)
         }
         ParentTurn::Ended => {
             writer.then(|_| answer("Started."));
@@ -1033,48 +1033,68 @@ async fn assert_replays_after_restart(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
-    for parent in [ParentTurn::Running, ParentTurn::Ended] {
-        let directory = temporary();
-        let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+struct AskingRoom {
+    broker: ResolvedBroker,
+    runner: Arc<SessionRunner>,
+    routes: Arc<RoutingTable>,
+    generation: CurrentGeneration,
+    calls: Arc<LiveCalls>,
+    serving: Serving,
+    driver: Arc<RecordingDriver>,
+    inbound: InboundMessage,
+}
+
+impl AskingRoom {
+    async fn open(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>, text: &str) -> Self {
+        let mounted = Mounted::with_policy(root, &asking_policy()).await;
         let broker = mounted.broker.clone();
-        let journal = directory.path().join("journal");
-        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
         let models = Arc::new(Models {
-            writer: Arc::new(Arc::clone(&writer)),
-            reviewer: Arc::new(Arc::clone(&reviewer)),
+            writer: Arc::new(Arc::clone(writer)),
+            reviewer: Arc::new(Arc::clone(reviewer)),
         });
-        let runner = journaled_runner(broker.clone(), models, &journal);
+        let runner = journaled_runner(broker.clone(), models, &root.join("journal"));
         let calls = Arc::new(LiveCalls::default());
         let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
         let routes = routes().await;
         let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
-        let serving = mounted.serve(&generation, &calls, children);
-        let driver = Arc::new(RecordingDriver::default());
-        let mut inbound = message_from(SUBJECT, "Write the notes. The release is r-7313.");
+        let mut inbound = message_from(SUBJECT, text);
         inbound.conversation = direct("second");
-        let settled = {
-            let (runner, driver, inbound) =
-                (Arc::clone(&runner), Arc::clone(&driver), inbound.clone());
-            move |replies: usize| {
-                wait_for("the parent's turn ends", || {
-                    driver.replies().len() == replies && !runner.gate.has_session(&inbound)
-                });
-            }
-        };
+        Self {
+            broker,
+            runner,
+            routes,
+            serving: mounted.serve(&generation, &calls, children),
+            generation,
+            calls,
+            driver: Arc::new(RecordingDriver::default()),
+            inbound,
+        }
+    }
 
-        let (landed, answered) = script_a_question(parent, &writer, &reviewer, settled.clone());
+    fn settled(&self) -> impl Fn(usize) + Clone + Send + 'static {
+        let (runner, driver, inbound) = (
+            Arc::clone(&self.runner),
+            Arc::clone(&self.driver),
+            self.inbound.clone(),
+        );
+        move |replies| {
+            wait_for("the parent's turn ends", || {
+                driver.replies().len() == replies && !runner.gate.has_session(&inbound)
+            });
+        }
+    }
+
+    async fn converse(&self, replies: usize) {
         let gateway = Gateway::serving(
-            Arc::clone(&runner),
-            generation.clone(),
+            Arc::clone(&self.runner),
+            self.generation.clone(),
             Arc::default(),
             Arc::new(BTreeMap::from([(
                 "dev".to_owned(),
-                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
             )])),
         )
-        .with_live_calls(Arc::clone(&calls));
+        .with_live_calls(Arc::clone(&self.calls));
         let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let served = tokio::spawn(gateway.serve(
@@ -1084,9 +1104,10 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             crate::collection::Collector::new(&[], 4),
         ));
         sender
-            .try_send(TransportEvent::Message(Box::new(inbound.clone())))
+            .try_send(TransportEvent::Message(Box::new(self.inbound.clone())))
             .unwrap();
-        tokio::task::spawn_blocking(move || settled(answered + 1))
+        let settled = self.settled();
+        tokio::task::spawn_blocking(move || settled(replies))
             .await
             .unwrap();
         stop.send(()).unwrap();
@@ -1094,13 +1115,35 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             served.await.unwrap(),
             crate::ServeOutcome::Shutdown
         ));
-        runner.thread_owner.drain().await;
+        self.runner.thread_owner.drain().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
+    for parent in [ParentTurn::Running, ParentTurn::Ended] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = AskingRoom::open(
+            directory.path(),
+            &writer,
+            &reviewer,
+            "Write the notes. The release is r-7313.",
+        )
+        .await;
+        let (landed, answered) = script_a_question(parent, &writer, &reviewer, room.settled());
+        room.converse(answered + 1).await;
 
         let opening = reviewer.last(0);
         assert!(opening.starts_with("Write the release notes."), "{opening}");
         assert!(opening.ends_with(OFFER), "{opening}");
         assert!(!opening.contains("r-7313"), "{opening}");
-        assert_eq!(reviewer.last(1), landed, "{parent:?}");
+        let told = reviewer.prompt(1);
+        assert!(
+            told.iter()
+                .any(|(role, text)| role == "tool" && text == landed),
+            "{parent:?} {told:?}"
+        );
         let question = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
         assert!(
             writer
@@ -1117,8 +1160,15 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
         let finished = writer.last(4);
         assert!(finished.contains("Notes for r-7313."), "{finished}");
 
-        assert_replays_after_restart(broker, &journal, &routes, inbound, question).await;
-        serving
+        assert_replays_after_restart(
+            room.broker,
+            &directory.path().join("journal"),
+            &room.routes,
+            room.inbound,
+            question,
+        )
+        .await;
+        room.serving
             .finish(&[
                 ("POST", "/v1/subagents/local-qwen"),
                 ("POST", "/v1/arrivals/message/0"),
@@ -1126,6 +1176,64 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             ])
             .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_after_it() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
+    let settled = room.settled();
+    writer
+        .then(|_| {
+            script_call(
+                "dekopon agent spawn --model local-qwen 'Draft the fixes.' &\ndekopon agent spawn --model local-qwen 'Draft the features.' &\nwait 1; echo script ended",
+            )
+        })
+        .then(|_| answer("Started."))
+        .then(|_| answer("Posted."));
+    let opening = || {
+        let (asked, jobs) = (Arc::clone(&reviewer), Arc::clone(&room.runner.jobs));
+        move |prompt: &[(String, String)]| {
+            if prompt.last().unwrap().1.starts_with("Draft the fixes.") {
+                wait_for("the other subagent asks", || asked.asked() == 3);
+                return answer("Fixes drafted.");
+            }
+            wait_for("the script waits for the first subagent", || {
+                asked.asked() == 2
+                    && matches!(
+                        jobs.only_the_parent(dekopon_process::JobId::new(1)),
+                        crate::jobs::MessageRefusal::NoJobs
+                    )
+            });
+            script_call("dekopon agent message 0 'which release?'")
+        }
+    };
+    reviewer.then(opening()).then(opening()).then(move |_| {
+        settled(1);
+        answer("Which release?")
+    });
+    room.converse(2).await;
+
+    assert_eq!(reviewer.last(2), READ_AFTER_THE_SCRIPT);
+    let after = writer.prompt(1);
+    let ended = after
+        .iter()
+        .position(|(role, text)| role == "tool" && text.contains("script ended"))
+        .unwrap_or_else(|| panic!("{after:?}"));
+    assert!(
+        after[ended + 1..].iter().any(|(_, text)| text.ends_with(
+            "[message from your subagent in job 2; answer with `dekopon agent message 2 \"...\"`]\nwhich release?"
+        )),
+        "{after:?}"
+    );
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/arrivals/message/0"),
+        ])
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

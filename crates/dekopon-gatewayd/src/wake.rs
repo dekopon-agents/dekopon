@@ -20,6 +20,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
+    session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
@@ -177,7 +178,8 @@ enum SlackRoom {
 
 impl SlackRoom {
     fn of(message: &InboundMessage) -> Self {
-        if message.slack_private_follow {
+        let in_room = TurnParticipation::of(message) == TurnParticipation::SlackRoom;
+        if message.slack_private_follow || (in_room && !message.is_slack_group_dm()) {
             Self::Followed
         } else if message.is_slack_group_dm() || message.slack_authored().is_some() {
             Self::Recorded

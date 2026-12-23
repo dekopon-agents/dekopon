@@ -23,7 +23,7 @@ dekopon agent spawn --model reviewer 'Review the notes for the next release. Ask
 
 Its question reaches you at your next step, or starts a turn for you, and shows the command that answers it. If your script waits for the subagent, you have its answer in the same script, but it can't ask you anything. Then it can only say what it was missing in its final answer.
 
-A question sent just before you `wait` reaches you when the job ends.
+A question sent while your script is still running, or waiting for another subagent, reaches you when the script ends.
 
 If you are the subagent, `dekopon agent message 0 "which release?"` asks the agent that started you. Your time keeps running and an answer may never come, so carry on with what you can.
 

@@ -919,7 +919,9 @@ pub(crate) enum Landed {
 impl Landed {
     pub(crate) const fn report(self) -> &'static str {
         match self {
-            Self::NextStep => "your parent agent reads this at its next step",
+            Self::NextStep => {
+                "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer"
+            }
             Self::NextTurn => "your parent agent reads this in its next turn",
             Self::NewTurn => "your parent agent is starting a turn with this",
         }

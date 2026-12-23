@@ -382,7 +382,7 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         ),
         (
             &["agent", "message", "--help"],
-            "One sent just before the wait reaches you when the job ends.",
+            "While the script waits for a subagent, that one can't ask, and a question from any other waits too.",
         ),
     ] {
         let CommandRunOutcome::Rendered {

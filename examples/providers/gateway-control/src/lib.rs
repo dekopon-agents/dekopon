@@ -59,7 +59,7 @@ enum AgentOperation {
     Spawn(SpawnInput),
     /// Send a message to a running subagent, or to the agent that started you
     #[command(
-        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\nWhile your script waits for a subagent, it can't ask you anything. End the script, and its question comes to you. One sent just before the wait reaches you when the job ends.\n\nExamples:\n  dekopon agent message 3 \"wrap it up\"\n  dekopon agent message 0 \"which release?\""
+        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3 \"wrap it up\"\n  dekopon agent message 0 \"which release?\""
     )]
     Message(MessageInput),
 }

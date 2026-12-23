@@ -239,7 +239,7 @@ pub(crate) enum TurnParticipation {
 }
 
 impl TurnParticipation {
-    pub(super) fn of(message: &InboundMessage) -> Self {
+    pub(crate) fn of(message: &InboundMessage) -> Self {
         if let MessageId::Job {
             origin: JobOrigin::Live { participation, .. },
             ..
@@ -413,10 +413,9 @@ impl Plan {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
             Voice::Said(Speaker::Subagent(_)) => self.starts().map(|who| &who.person),
-            Voice::Said(Speaker::ParentAgent(_))
-            | Voice::Result
-            | Voice::Fact
-            | Voice::Mail => None,
+            Voice::Said(Speaker::ParentAgent(_)) | Voice::Result | Voice::Fact | Voice::Mail => {
+                None
+            }
         }
     }
 
