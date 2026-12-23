@@ -213,7 +213,7 @@ pub(crate) enum LexError {
     },
     BracketArithmetic,
     EmptyParameter,
-    IndexAfterAll {
+    SecondIndex {
         name: String,
     },
     UnterminatedParameter,
@@ -269,7 +269,7 @@ impl std::fmt::Display for LexError {
             Self::PositionalModifier { name } => write!(formatter, "modifiers on positional and special parameters such as `${{{name}...}}` are not supported; copy the value into a name first, as in `a=${{{name}}}` and then `${{a:-x}}`, or use `shift` to drop leading arguments"),
             Self::BracketArithmetic => formatter.write_str("the old arithmetic form `$[ ... ]` is not supported; use `$(( ... ))`"),
             Self::EmptyParameter => formatter.write_str("empty ${} parameter reference"),
-            Self::IndexAfterAll { name } => write!(formatter, "${{{name}[@]}} selects every element, so it cannot be indexed further"),
+            Self::SecondIndex { name } => write!(formatter, "${{{name}[...][...]}} has two indexes, and an array has one; read a field of JSON text with `jq`, as in `echo \"${name}\" | jq -r .a.b`"),
             Self::UnterminatedParameter => formatter.write_str("unterminated ${} parameter reference"),
             Self::LengthWithTransformation { name, first } => write!(formatter, "${{#{name}{first}...}} combines a length with a transformation; ask for one or the other"),
             Self::ColonInPattern { name, operator } => write!(formatter, "`${{{name}:{operator}...}}` is not a parameter expansion; drop the colon"),
@@ -1156,7 +1156,7 @@ impl<'a> Lexer<'a> {
                 let name = self.read_name();
                 Ok(Some(WordPart::Parameter(Parameter::Named {
                     name,
-                    indices: Vec::new(),
+                    index: None,
                     modifier: Modifier::None,
                     length: false,
                 })))
@@ -1334,22 +1334,22 @@ impl<'a> Lexer<'a> {
             );
         }
 
-        let mut indices = Vec::new();
+        let mut index = None;
         while self.chars.peek().map(|(_, character)| *character) == Some('[') {
-            if matches!(indices.last(), Some(Index::All | Index::AllJoined)) {
+            if index.is_some() {
                 self.refusals.refuse(ParseError::lexical(
                     line,
-                    LexError::IndexAfterAll { name: name.clone() },
+                    LexError::SecondIndex { name: name.clone() },
                 ))?;
             }
             self.chars.next();
-            indices.push(self.read_index(line)?);
+            index = Some(self.read_index(line)?);
         }
 
         let modifier = self.read_modifier(line, &name, length, enclosure)?;
         Ok(WordPart::Parameter(Parameter::Named {
             name,
-            indices,
+            index,
             modifier,
             length,
         }))
@@ -2175,7 +2175,7 @@ mod tests {
                 WordPart::Literal("a ".to_owned()),
                 WordPart::Parameter(Parameter::Named {
                     name: "NAME".to_owned(),
-                    indices: Vec::new(),
+                    index: None,
                     modifier: Modifier::None,
                     length: false,
                 }),
@@ -2218,22 +2218,22 @@ mod tests {
     #[test]
     fn indexed_parameters_capture_their_index_word() {
         let parts = single_word("${obj[key]}");
-        let WordPart::Parameter(Parameter::Named { name, indices, .. }) = &parts[0] else {
+        let WordPart::Parameter(Parameter::Named { name, index, .. }) = &parts[0] else {
             panic!("expected an indexed parameter, found {parts:?}");
         };
         assert_eq!(name, "obj");
         assert_eq!(
-            indices.as_slice(),
-            [Index::At(Word {
+            *index,
+            Some(Index::At(Word {
                 parts: vec![WordPart::Literal("key".to_owned())]
-            })]
+            }))
         );
 
         let parts = single_word("${list[@]}");
-        let WordPart::Parameter(Parameter::Named { indices, .. }) = &parts[0] else {
+        let WordPart::Parameter(Parameter::Named { index, .. }) = &parts[0] else {
             panic!("expected an indexed parameter, found {parts:?}");
         };
-        assert_eq!(indices.as_slice(), [Index::All]);
+        assert_eq!(*index, Some(Index::All));
     }
 
     #[test]
@@ -2241,8 +2241,14 @@ mod tests {
         for (source, expected) in [
             (
                 "echo ${arr[@][0]}",
-                LexError::IndexAfterAll {
+                LexError::SecondIndex {
                     name: "arr".to_owned(),
+                },
+            ),
+            (
+                "echo ${obj[a][b]}",
+                LexError::SecondIndex {
+                    name: "obj".to_owned(),
                 },
             ),
             (
@@ -2633,7 +2639,7 @@ mod tests {
                 WordPart::Literal("id=".to_owned()),
                 WordPart::Parameter(Parameter::Named {
                     name: "id".to_owned(),
-                    indices: Vec::new(),
+                    index: None,
                     modifier: Modifier::None,
                     length: false,
                 }),
@@ -2821,7 +2827,7 @@ mod tests {
                 subscript: Word {
                     parts: vec![WordPart::Parameter(Parameter::Named {
                         name: "i".to_owned(),
-                        indices: Vec::new(),
+                        index: None,
                         modifier: Modifier::None,
                         length: false,
                     })],

@@ -36,6 +36,11 @@ impl CallBudget {
         self.maximum
     }
 
+    #[must_use]
+    pub fn is_spent(&self) -> bool {
+        self.used() >= self.maximum
+    }
+
     pub fn refund(&self) {
         self.used.fetch_sub(1, Ordering::Relaxed);
     }

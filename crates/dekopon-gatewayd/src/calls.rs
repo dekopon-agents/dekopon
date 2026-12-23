@@ -38,16 +38,30 @@ impl LiveCalls {
 pub(crate) enum Caller {
     Turn,
     Job(JobId),
-    Subagent(Option<JobId>),
+    Subagent(Parent),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Parent {
+    Free(JobId),
+    Blocked(Option<JobId>),
 }
 
 impl Caller {
     pub(crate) const fn job(self) -> Option<JobId> {
         match self {
             Self::Turn => None,
-            Self::Job(id) => Some(id),
-            Self::Subagent(job) => job,
+            Self::Job(id) | Self::Subagent(Parent::Free(id)) => Some(id),
+            Self::Subagent(Parent::Blocked(job)) => job,
         }
+    }
+
+    // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
+    pub(crate) const fn child(self) -> Self {
+        Self::Subagent(match self {
+            Self::Job(id) => Parent::Free(id),
+            Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
+        })
     }
 }
 

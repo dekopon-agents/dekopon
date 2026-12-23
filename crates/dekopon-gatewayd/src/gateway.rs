@@ -32,7 +32,7 @@ use crate::{
     config::{self, GithubEvent},
     follow, jobs, observe_session,
     routes::RoutingTable,
-    session::{self, CancelOutcome, SessionRunner},
+    session::{self, CancelOutcome, MessageOutcome, SessionRunner},
     spawn_tick,
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
@@ -545,7 +545,7 @@ impl Gateway {
         let mut follow_pending = follow::Debounce::default();
         let mut ticks = JoinSet::new();
         let mut wake_query = None;
-        let mut notices = self.runner.jobs.take_notices();
+        let mut arrivals = self.runner.jobs.take_arrivals();
         tokio::pin!(shutdown);
         let mut outcome = ServeOutcome::Shutdown;
         let mut store_fatal = self.store_fatal.take();
@@ -671,19 +671,16 @@ impl Gateway {
                         }
                     }
                 },
-                Some(message) = notices.recv() => {
-                    let MessageId::Job { agent, .. } = &message.message_id else {
-                        continue;
-                    };
-                    let generation = self.active.load();
-                    let answering = generation.routes.route(&message).is_some_and(|route| {
-                        &route.agent == agent
-                    });
-                    if answering && self.drivers.contains_key(&message.transport) {
-                        self.start_session(&mut sessions, &generation, message);
-                    } else if let Some(notice) = jobs::Notice::of(&message) {
-                        notice.record("dropped");
+                Some(arrived) = arrivals.recv() => match arrived {
+                    jobs::Arrived::Finished(message) => {
+                        let generation = self.active.load();
+                        if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
+                            self.start_session(&mut sessions, &generation, message);
+                        } else if let Some(notice) = jobs::Notice::of(&message) {
+                            notice.record("dropped");
+                        }
                     }
+                    jobs::Arrived::Asked(question) => self.start_question(&mut sessions, question),
                 },
                 event = receiver.recv(), if controls.len() < crate::INBOUND_BUFFER => {
                     let Some(event) = event else {
@@ -761,7 +758,7 @@ impl Gateway {
         {
             outcome = ended;
         }
-        drop(notices);
+        drop(arrivals);
         collector.shutdown();
         drop(follow_pending);
         self.runner.jobs.seal();
@@ -921,6 +918,8 @@ impl Gateway {
                         }
                         .instrument(receipt),
                     );
+                } else {
+                    message.tracking.finished(MessageOutcome::Cancelled);
                 }
                 return;
             }
@@ -932,6 +931,7 @@ impl Gateway {
                         via = "stop-reply",
                         "gateway.session.stop.requested"
                     );
+                    message.tracking.finished(MessageOutcome::Cancelled);
                     return;
                 }
                 outcome @ (CancelOutcome::AlreadyCancelled | CancelOutcome::Completing) => {
@@ -941,6 +941,7 @@ impl Gateway {
                         reason = outcome.ignored_reason(),
                         "gateway.session.stop.ignored"
                     );
+                    message.tracking.finished(MessageOutcome::Cancelled);
                     return;
                 }
                 CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
@@ -957,6 +958,8 @@ impl Gateway {
                         }
                         .instrument(receipt),
                     );
+                } else {
+                    message.tracking.finished(MessageOutcome::Cancelled);
                 }
                 return;
             }
@@ -995,6 +998,7 @@ impl Gateway {
                     "gateway.message.ignored"
                 );
             }
+            message.tracking.finished(MessageOutcome::Unrouted);
             return;
         };
         if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {
@@ -1122,9 +1126,11 @@ impl Gateway {
         let Some(slack) = driver.slack() else {
             return false;
         };
-        let edits = slack.cancel_questions(request, scope);
-        if edits.is_empty() {
+        let Some(edits) = slack.cancel_questions(request, scope) else {
             return false;
+        };
+        if edits.is_empty() {
+            return true;
         }
         if let Some(permit) = self.runner.gate.refusal() {
             tasks.spawn(
@@ -1341,6 +1347,7 @@ impl Gateway {
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Wake { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         };
         if !listed
@@ -1462,7 +1469,53 @@ impl Gateway {
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }
-        self.start_session_with_ticket(sessions, &generation, message, Some(ticket), None);
+        self.start_session_with_ticket(
+            sessions,
+            &generation,
+            message,
+            Some(session::Asker::Github(ticket)),
+            None,
+        );
+    }
+
+    fn start_question(
+        &self,
+        sessions: &mut JoinSet<()>,
+        jobs::Question { message, landed }: jobs::Question,
+    ) {
+        let generation = self.active.load();
+        let refused = if message.message_id.withdrawn() {
+            Some("stopped")
+        } else if !answers(&generation, &message) {
+            Some("route-lost")
+        } else if self.invitation_lapsed(&message) {
+            Some("follow-inactive")
+        } else {
+            None
+        };
+        match refused {
+            Some(reason) => collection::disposition(&message.receive_span, reason),
+            None => self.start_session_with_ticket(
+                sessions,
+                &generation,
+                message,
+                Some(session::Asker::Subagent(landed)),
+                None,
+            ),
+        }
+    }
+
+    fn invitation_lapsed(&self, message: &InboundMessage) -> bool {
+        message
+            .message_id
+            .asked_under()
+            .is_some_and(|(key, invitation)| {
+                self.runner.follow.as_ref().is_none_or(|table| {
+                    table
+                        .running_invitation(key.to_owned(), invitation)
+                        .is_none()
+                })
+            })
     }
 
     fn start_session(
@@ -1479,7 +1532,7 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         generation: &ServingGeneration,
         message: InboundMessage,
-        ticket: Option<crate::transport::github::AdmissionTicket>,
+        asker: Option<session::Asker>,
         delivery: Option<wake::DeliveryTicket>,
     ) {
         let Some(route) = generation.routes.route(&message) else {
@@ -1500,7 +1553,7 @@ impl Gateway {
             route.clone(),
             message,
             driver,
-            (generation.serving(self.calls.as_ref()), ticket, delivery),
+            (generation.serving(self.calls.as_ref()), asker, delivery),
             move |message, queued| {
                 let generation = active.load();
                 let route = generation.routes.route(message)?;
@@ -1564,11 +1617,7 @@ impl Gateway {
             None,
         );
         let generation = self.active.load();
-        let answering = generation
-            .routes
-            .route(&message)
-            .is_some_and(|route| &route.agent == anchor.agent());
-        if answering && self.drivers.contains_key(&message.transport) {
+        if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
             self.start_session_with_ticket(sessions, &generation, message, None, Some(ticket));
         } else {
             if let Some(notice) = jobs::Notice::of(&message) {
@@ -1614,6 +1663,21 @@ fn persist_follow_leave(
     }
 }
 
+fn answers(generation: &ServingGeneration, message: &InboundMessage) -> bool {
+    let agent = match &message.message_id {
+        MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => agent,
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Follow(..)
+        | MessageId::Wake { .. } => return false,
+    };
+    generation
+        .routes
+        .route(message)
+        .is_some_and(|route| &route.agent == agent)
+}
+
 async fn run_routed_delivery(
     runner: Arc<SessionRunner>,
     active: Arc<ArcSwap<ServingGeneration>>,
@@ -1647,7 +1711,7 @@ async fn run_routed_delivery(
         route,
         message,
         driver,
-        (serving, ticket, delivery),
+        (serving, ticket.map(session::Asker::Github), delivery),
         move |message, queued| {
             let generation = active.load();
             let route = generation.routes.route(message)?;

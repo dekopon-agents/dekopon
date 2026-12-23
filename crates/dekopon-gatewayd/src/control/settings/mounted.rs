@@ -386,6 +386,7 @@ async fn broker(
     pin: LoopbackHttpsPin,
     signer: ConfirmedKey,
 ) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
     let provider = "gateway-control"
         .parse::<dekopon_core::ProviderId>()
         .unwrap();
