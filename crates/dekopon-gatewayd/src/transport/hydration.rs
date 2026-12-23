@@ -162,13 +162,16 @@ pub(super) fn classify_media<T>(
 }
 
 pub(super) fn validate_file_types(images: &[GeneratedImage]) -> Result<(), TransportError> {
-    for image in images {
-        let label = image.media_type();
-        if label.contains('*') || reqwest::multipart::Part::text("").mime_str(label).is_err() {
-            return Err(TransportError::AssetType {
-                accepted: "any concrete valid media type",
-            });
-        }
+    images
+        .iter()
+        .try_for_each(|image| validate_file_type(image.media_type()))
+}
+
+pub(super) fn validate_file_type(label: &str) -> Result<(), TransportError> {
+    if label.contains('*') || reqwest::multipart::Part::text("").mime_str(label).is_err() {
+        return Err(TransportError::AssetType {
+            accepted: "any concrete valid media type",
+        });
     }
     Ok(())
 }

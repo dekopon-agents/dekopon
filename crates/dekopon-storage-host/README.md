@@ -2,5 +2,5 @@
 
 Stop brokerd. Copy storage as its UID. Keep source retention `keep` for rollback.
 
-Optional `storage.fs.reclaimBudgetBytes` (1–`maxTotalBytes`) lets writes discard idle workspaces,
-least recently used first, including unpushed changes.
+Past `storage.fs.reclaimBudgetBytes`, writes discard idle workspaces, least recently used first,
+including unpushed changes; `0` turns this off. A returning agent is told.

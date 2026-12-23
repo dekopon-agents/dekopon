@@ -250,6 +250,7 @@ where
     let (sender, receiver) =
         dekopon_concurrency::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
     let mut readers = JoinSet::new();
+    let refusal = StartRefusal::for_services(built_transports.len());
     for transport in built_transports {
         let transport = register_transport(
             transport,
@@ -257,7 +258,7 @@ where
             &mut asset_fetchers,
             &mut thread_ownership,
         );
-        readers.spawn(read_transport(Box::new(transport), sender.clone()));
+        readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
     }
     for (key, claim) in restored.ownership {
         if let Some(ownership) = key
@@ -349,6 +350,7 @@ where
         journal.attach_spools(broker_client.clone());
     }
     let thread_owner = threads::Owner::new(shell_threads);
+    let mail = Arc::new(store::MailStore::at_boot(durable.as_ref())?);
     let runner = Arc::new(SessionRunner {
         pending_notices: dekopon_concurrency::Mutex::new(
             "session.pending_notices",
@@ -374,6 +376,7 @@ where
         thread_ownership,
         wakes,
         durable: durable.clone(),
+        mail,
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
                 .with_durable(durable.clone(), reserved_jobs),
@@ -408,6 +411,7 @@ where
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
     let control_store = durable.clone();
+    let mail_room = session::MailRoom::of(&runner);
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
@@ -446,6 +450,7 @@ where
             .listen(
                 generation.clone(),
                 control_store,
+                mail_room,
                 (live_calls, children),
                 &mut owned_tasks,
             )
@@ -1370,19 +1375,38 @@ fn register_transport(
     transport
 }
 
+#[derive(Clone, Copy, Debug)]
+enum StartRefusal {
+    StopsGateway,
+    StaysDown,
+}
+
+impl StartRefusal {
+    const fn for_services(count: usize) -> Self {
+        match count {
+            0 | 1 => Self::StopsGateway,
+            _ => Self::StaysDown,
+        }
+    }
+}
+
 async fn read_transport(
     mut transport: Box<dyn ChatTransport>,
     sender: Sender<TransportEvent, Backpressure>,
+    refusal: StartRefusal,
 ) -> Result<(), TransportConnectProblem> {
     let name = transport.name().to_owned();
     let identity = match transport.connect().await {
         Ok(identity) => identity,
-        Err(source) => {
-            return Err(TransportConnectProblem {
-                transport: name,
-                source,
-            });
-        }
+        Err(source) => match refusal {
+            StartRefusal::StopsGateway => {
+                return Err(TransportConnectProblem {
+                    transport: name,
+                    source,
+                });
+            }
+            StartRefusal::StaysDown => stay_down(transport, &source).await,
+        },
     };
     if sender
         .send(TransportEvent::Connected { name, identity })
@@ -1401,9 +1425,13 @@ async fn read_transport(
             Err(error) => break error,
         }
     };
+    stay_down(transport, &error).await
+}
+
+async fn stay_down(transport: Box<dyn ChatTransport>, error: &TransportError) -> ! {
     let mut down = transport::recovery::Down::new(transport.as_ref());
     drop(transport);
-    down.report(&error).await
+    down.report(error).await
 }
 
 async fn supervise_transports<F>(

@@ -25,6 +25,7 @@ pub(crate) struct ProgressCounters {
     pub dropped: AtomicU32,
     pub notes_dropped: AtomicU32,
     pub deltas: AtomicU32,
+    pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
 }
 

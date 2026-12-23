@@ -732,6 +732,15 @@ impl fmt::Debug for MapResolver {
 
 #[async_trait]
 impl SecretResolver for MapResolver {
+    fn control_operations(&self, secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
+        match self.entries.get(secret)?.minted.as_deref()? {
+            Minted::SignedJwt(Issuer::Control(issuer)) => Some(&issuer.operations),
+            Minted::SignedJwt(Issuer::Persona(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_) => {
+                None
+            }
+        }
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,
@@ -3921,6 +3930,64 @@ secrets:
             Err(SecretMapError::Decode { diagnostic })
                 if diagnostic.starts_with("missing field") && diagnostic.ends_with("(bindings)")
         ));
+    }
+
+    #[tokio::test]
+    async fn the_example_mail_bindings_pass_check_and_name_the_gateways_operations_and_routes() {
+        use dekopon_broker_protocol::gateway_control as gateway;
+
+        let bindings: Vec<super::Binding> = serde_yaml::from_str(include_str!(
+            "../../../examples/providers/gateway-control/mail-bindings.yaml"
+        ))
+        .expect("the example decodes");
+        let signed: Vec<_> = bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.operation.as_deref(),
+                    binding.allowed_paths[0].path(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            signed,
+            [
+                (Some(gateway::MAIL_LIST_OPERATION), gateway::MAIL_PATH),
+                (Some(gateway::MAIL_READ_OPERATION), gateway::MAIL_READ_PATH),
+                (Some(gateway::MAIL_WHO_OPERATION), gateway::MAIL_WHO_PATH),
+                (Some(gateway::MAIL_SEND_OPERATION), gateway::MAIL_SEND_PATH),
+                (
+                    Some(gateway::MAIL_SEND_ACROSS_OPERATION),
+                    gateway::MAIL_SEND_ACROSS_PATH
+                ),
+            ]
+        );
+
+        let document: serde_json::Value = serde_yaml::from_str(include_str!(
+            "../../../examples/providers/gateway-control/mail-bindings.yaml"
+        ))
+        .expect("the example is YAML");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        let entry = serde_json::json!({
+            "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+            "mapRevision": "test",
+            "secrets": [{
+                "drn": "drn:secret:control/assertion",
+                "source": {
+                    "kind": "signedJwt",
+                    "privateKey": "/absent/control.pem",
+                    "iss": "https://issuer.example",
+                    "jwksUri": "/absent/jwks.json"
+                },
+                "destinations": ["gateway.example"],
+                "bindings": document
+            }]
+        });
+        write(&map, &serde_json::to_vec(&entry).expect("map serializes")).await;
+        super::load_shapes(&map, uid(), None, &mut Vec::new())
+            .await
+            .expect("the example bindings pass check");
     }
 
     #[tokio::test]

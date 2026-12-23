@@ -1,0 +1,45 @@
+- id: mail-list
+  operation: mail.list
+  capabilities: [mail.list]
+  sink: httpBearer
+  allowedHosts: [gateway.example]
+  allowedMethods: [GET]
+  allowedPaths:
+    - match: exact
+      path: /v1/mail
+- id: mail-read
+  operation: mail.read
+  capabilities: [mail.read]
+  sink: httpBearer
+  allowedHosts: [gateway.example]
+  allowedMethods: [POST]
+  allowedPaths:
+    - match: segmentPrefix
+      path: /v1/mail/read
+- id: mail-who
+  operation: mail.who
+  capabilities: [mail.who]
+  sink: httpBearer
+  allowedHosts: [gateway.example]
+  allowedMethods: [POST]
+  allowedPaths:
+    - match: segmentPrefix
+      path: /v1/mail/who
+- id: mail-send
+  operation: mail.send
+  capabilities: [mail.send]
+  sink: httpBearer
+  allowedHosts: [gateway.example]
+  allowedMethods: [POST]
+  allowedPaths:
+    - match: segmentPrefix
+      path: /v1/mail/send
+- id: mail-send-across
+  operation: mail.send-across
+  capabilities: [mail.send-across]
+  sink: httpBearer
+  allowedHosts: [gateway.example]
+  allowedMethods: [POST]
+  allowedPaths:
+    - match: segmentPrefix
+      path: /v1/mail/send-across

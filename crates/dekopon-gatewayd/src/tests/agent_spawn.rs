@@ -60,6 +60,8 @@ fn control_policy() -> String {
         r#"
         @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
         @id("inspect") permit(principal, action == Dekopon::Action::"{INSPECT}", resource);
+        @id("chat") permit(principal, action in [Dekopon::Action::"gateway-actions.ask",
+            Dekopon::Action::"gateway-actions.list-wakes"], resource);
         @id("models") permit(principal, action == Dekopon::Action::"{MODELS}", resource)
             when {{ context.agent == "writer" }};
         @id("spawn") permit(principal, action == Dekopon::Action::"{ACTION}", resource)
@@ -187,6 +189,7 @@ impl Mounted {
             generation.clone(),
             self.verifier,
             None,
+            crate::session::MailRoom::idle(),
             (Arc::clone(calls), children),
         )
         .layer(middleware::from_fn(
@@ -348,6 +351,15 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
             .iter()
             .any(|tool| tool.name == "bash" && tool.description.contains("dekopon agent models"))
     );
+    // A subagent holds its parent's grants but has neither buttons nor a scheduler.
+    for (model, offered) in [(&writer, true), (&reviewer, false)] {
+        let tools = model.tools.lock();
+        let bash = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+        for word in ["wake", "ask"] {
+            let heading = format!("--help for `{word}`:");
+            assert_eq!(bash.description.contains(&heading), offered, "{word}");
+        }
+    }
     assert_eq!(
         tool_message(&writer, 1),
         "local-qwen    qwen3\nsecond-model  qwen3: quick lookups [you]\n[exit code: 0]"
@@ -675,7 +687,8 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
         "capabilities": {"gateway-actions": {
             "constraints": {"timeoutMs": 2000},
-            "capabilities": {"gateway-actions.start-job": {}, "gateway-actions.list-jobs": {}}
+            "capabilities": {"gateway-actions.start-job": {}, "gateway-actions.list-jobs": {},
+                "gateway-actions.ask": {}, "gateway-actions.list-wakes": {}}
         }, "gateway-control": {
             "constraints": {"timeoutMs": 30000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,

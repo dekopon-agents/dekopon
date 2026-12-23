@@ -1,7 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_core::{AgentId, InvocationId, PrincipalId, Redacted, Subject, TransportId};
+use dekopon_core::{
+    AgentId, InvocationId, PrincipalId, ProviderId, Redacted, Subject, TransportId,
+};
 #[cfg(feature = "jwks")]
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use ring::{
@@ -26,6 +28,16 @@ pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const SUBAGENTS_PATH: &str = "/v1/subagents";
 pub const MESSAGE_PATH: &str = "/v1/arrivals/message";
 pub const MESSAGE_OPERATION: &str = "agent.message";
+pub const MAIL_PATH: &str = "/v1/mail";
+pub const MAIL_LIST_OPERATION: &str = "mail.list";
+pub const MAIL_READ_PATH: &str = "/v1/mail/read";
+pub const MAIL_READ_OPERATION: &str = "mail.read";
+pub const MAIL_SEND_PATH: &str = "/v1/mail/send";
+pub const MAIL_SEND_OPERATION: &str = "mail.send";
+pub const MAIL_SEND_ACROSS_PATH: &str = "/v1/mail/send-across";
+pub const MAIL_SEND_ACROSS_OPERATION: &str = "mail.send-across";
+pub const MAIL_WHO_PATH: &str = "/v1/mail/who";
+pub const MAIL_WHO_OPERATION: &str = "mail.who";
 pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -46,6 +58,7 @@ pub struct Scope {
     pub transport_kind: ChatTransportKind,
     pub conversation: Conversation,
     pub invocation: InvocationId,
+    pub provider: Option<ProviderId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +69,9 @@ struct Call {
     transport_kind: ChatTransportKind,
     conversation: Conversation,
     invocation: InvocationId,
+    // Only a `mail.who` token carries it: an older gateway refuses a claim it doesn't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<ProviderId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,6 +342,7 @@ impl ConfirmedKey {
                 transport_kind: scope.transport_kind,
                 conversation: scope.conversation.clone(),
                 invocation: scope.invocation.clone(),
+                provider: scope.provider.clone(),
             },
             body_sha256,
         };
@@ -502,6 +519,7 @@ impl Verifier {
                 transport_kind: assertion.scope.transport_kind,
                 conversation: assertion.scope.conversation,
                 invocation: assertion.scope.invocation,
+                provider: assertion.scope.provider,
             },
             body_sha256: assertion.body_sha256,
             expires_at: assertion.exp,

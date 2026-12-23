@@ -140,6 +140,7 @@ pub(super) fn scope(agent: &str, conversation: &str) -> Scope {
             thread: None,
         },
         invocation: "inspect-fixture".parse().unwrap(),
+        provider: None,
     }
 }
 
@@ -169,7 +170,13 @@ pub(crate) async fn inspect_config(
     generation: CurrentGeneration,
 ) -> dekopon_broker_protocol::gateway_control::ServingConfig {
     let (signer, verifier) = signing_fixture(root, AUDIENCE).await;
-    let router = router(generation, verifier, None, crate::children::tests::idle());
+    let router = router(
+        generation,
+        verifier,
+        None,
+        crate::session::MailRoom::idle(),
+        crate::children::tests::idle(),
+    );
     let now = unix_seconds();
     let token = signer
         .sign_http(
@@ -199,6 +206,7 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         routes().await,
         verifier,
         None,
+        crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
     for (agent, conversation, model) in [
@@ -638,6 +646,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
         routes().await,
         verifier,
         None,
+        crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     )
     .layer(axum::middleware::from_fn(
@@ -840,6 +849,7 @@ impl Subagents {
             routes().await,
             verifier,
             None,
+            crate::session::MailRoom::idle(),
             (Arc::clone(&fixture.live), Arc::clone(&fixture.children)),
         );
         let server = tokio::spawn(listener.serve(router.clone(), 16, pending()));
@@ -1376,6 +1386,7 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
         .listen(
             routes().await,
             None,
+            crate::session::MailRoom::idle(),
             crate::children::tests::idle(),
             &mut tasks,
         )
