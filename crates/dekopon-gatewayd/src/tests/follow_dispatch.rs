@@ -64,7 +64,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     dispatcher.dispatch(NO_STOP_WORDS, addressed);
     assert!(
         dispatcher.pending.deadline().is_none(),
-        "an addressed message cancels only that speaker's pending follow"
+        "an addressed message takes the waiting follow"
     );
     let active = runner.gate.admit(
         routes.route(&incoming).unwrap(),
@@ -223,4 +223,183 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
             .is_none_or(|snapshot| snapshot.follows.is_empty()),
         "the spawned leave removes the marker after the stalled write"
     );
+}
+
+struct DiscordFollow {
+    directory: tempfile::TempDir,
+    routes: Arc<RoutingTable>,
+    table: Arc<crate::follow::FollowTable>,
+    key: String,
+}
+
+impl DiscordFollow {
+    async fn new() -> Self {
+        let directory = temporary();
+        let mut document = document(directory.path());
+        document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
+        document["routes"][0]["transport"] = json!("discord");
+        document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+        document["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
+        let config = resolved(directory.path(), &document).await;
+        let routes =
+            Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        let sample = discord_post("123456789012345678", "1", "", false);
+        let key = routes
+            .route(&sample)
+            .unwrap()
+            .follow_key(&sample.conversation);
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        Self {
+            directory,
+            routes,
+            table,
+            key,
+        }
+    }
+}
+
+fn discord_post(user: &str, id: &str, text: &str, addressed: bool) -> InboundMessage {
+    let mut post = message(text);
+    post.transport = "discord".into();
+    post.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
+    post.subject = dekopon_core::AttestedSubject::one(Subject::discord_user(user).unwrap())
+        .expect("one-form subject");
+    post.conversation.kind = ConversationKind::Channel;
+    post.conversation.id = "c0123abc".into();
+    post.message_id = MessageId::Native(id.into());
+    post.addressed = Some(addressed);
+    post.reply = ReplyTarget::Discord {
+        channel_id: "c0123abc".into(),
+        reply_to: None,
+    };
+    post
+}
+
+const ALICE: &str = "123456789012345678";
+const BOB: &str = "223456789012345678";
+
+fn user_texts(prompt: Vec<(String, String)>) -> Vec<String> {
+    prompt
+        .into_iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discord_mention_brings_the_waiting_lines_into_the_running_turn() {
+    let fixture = DiscordFollow::new().await;
+    let (broker, _observed) =
+        stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = InterruptibleModel::new([answer("draft"), answer("final")]);
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+    runner.follow = Some(Arc::clone(&fixture.table));
+    let runner = Arc::new(runner);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher =
+        Dispatcher::new(&runner, &fixture.routes).with_drivers(BTreeMap::from([(
+            "discord".to_owned(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )]));
+    dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "1", "opening", true));
+    models.wait_until_entered().await;
+    dispatcher.dispatch(
+        NO_STOP_WORDS,
+        discord_post(BOB, "2", "the deploy failed", false),
+    );
+    dispatcher.dispatch(
+        NO_STOP_WORDS,
+        discord_post(ALICE, "3", "log: disk full", false),
+    );
+    assert!(dispatcher.pending.deadline().is_some());
+    dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "4", "what now?", true));
+    assert!(dispatcher.pending.deadline().is_none());
+    models.release();
+    while let Some(result) = dispatcher.sessions.join_next().await {
+        result.expect("session completes");
+    }
+    assert_eq!(models.requests(), 2);
+    assert_eq!(driver.replies(), ["final"]);
+    let users = user_texts(models.prompt(1));
+    let [.., finding, log, mention] = users.as_slice() else {
+        panic!("the running turn sees both lines and the mention: {users:?}");
+    };
+    assert_eq!(finding, &format!("[message from {BOB}]\nthe deploy failed"));
+    assert_eq!(log, &format!("[message from {ALICE}]\nlog: disk full"));
+    assert!(mention.contains("what now?"));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    OwnCommand,
+    StopWord,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_after_the_agent_left_carries_no_waiting_lines() {
+    for left in [Left::OwnCommand, Left::StopWord] {
+        let fixture = DiscordFollow::new().await;
+        let (broker, _observed) =
+            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([answer("Back.")]);
+        let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+        runner.follow = Some(Arc::clone(&fixture.table));
+        let runner = Arc::new(runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let mut dispatcher = Dispatcher::new(&runner, &fixture.routes).with_drivers(
+            BTreeMap::from([("discord".to_owned(), driver as Arc<dyn ChatDriver>)]),
+        );
+        dispatcher.dispatch(
+            NO_STOP_WORDS,
+            discord_post(BOB, "1", "the deploy failed", false),
+        );
+        assert!(dispatcher.pending.deadline().is_some());
+        match left {
+            Left::OwnCommand => assert!(fixture.table.suspend(&fixture.key)),
+            Left::StopWord => {
+                dispatcher.dispatch(&["stop".into()], discord_post(ALICE, "2", "stop", false));
+                assert!(dispatcher.pending.deadline().is_none());
+            }
+        }
+        dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "3", "come back", true));
+        assert!(dispatcher.pending.deadline().is_none());
+        while let Some(result) = dispatcher.sessions.join_next().await {
+            result.expect("session completes");
+        }
+        assert_eq!(models.requests(), 1, "{left:?}");
+        let users = user_texts(models.prompt(0));
+        assert_eq!(users.len(), 1, "{left:?}: {users:?}");
+        assert!(users[0].contains("come back"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_refused_for_too_many_files_leaves_the_lines_waiting() {
+    let fixture = DiscordFollow::new().await;
+    let (broker, _observed) = stub_broker(fixture.directory.path(), Vec::new()).await;
+    let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
+    runner.follow = Some(Arc::clone(&fixture.table));
+    let runner = Arc::new(runner);
+    let mut dispatcher = Dispatcher::new(&runner, &fixture.routes);
+    dispatcher.dispatch(
+        NO_STOP_WORDS,
+        discord_post(ALICE, "1", "log: disk full", false),
+    );
+    let mut mention = discord_post(ALICE, "2", "what is wrong here?", true);
+    mention.asset_overflow = true;
+    dispatcher.dispatch(NO_STOP_WORDS, mention);
+    let [waiting] = dispatcher
+        .pending
+        .due(tokio::time::Instant::now() + Duration::from_secs(31))
+        .try_into()
+        .unwrap();
+    assert_eq!(waiting.text, "log: disk full");
 }

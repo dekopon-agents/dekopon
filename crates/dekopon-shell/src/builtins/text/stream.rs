@@ -266,7 +266,7 @@ fn emit_matches(
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
     let mut from = 0;
-    while let Some(found) = config.next_match(line, from) {
+    while let Some(found) = config.next_match(line, from, budget)? {
         budget.charge_step()?;
         if found.is_empty() {
             match line[found.start..].chars().next() {

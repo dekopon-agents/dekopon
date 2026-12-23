@@ -139,7 +139,7 @@ fn a_send_that_fails_halfway_keeps_the_mail_it_would_have_pushed_out_and_stops_t
         );
         assert!(matches!(
             acquired.fatal.0.try_recv(),
-            Ok(StoreError::Sqlite { code: Some(_) })
+            Ok(StoreError::Sqlite { code: Some(_), .. })
         ));
         assert!(matches!(store.unread(&reviewer), Err(StoreFailed)));
         ids[0]

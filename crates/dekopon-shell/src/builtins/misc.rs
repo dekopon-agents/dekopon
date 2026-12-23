@@ -1,6 +1,9 @@
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, LimitExceeded};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
 
@@ -453,6 +456,8 @@ pub(crate) fn progress(
     Ok(CommandResult::status(ExitCode::SUCCESS))
 }
 
+const SLEEP_NAP: Duration = Duration::from_millis(50);
+
 pub(crate) fn sleep(
     context: &mut BuiltinContext<'_>,
     arguments: &[String],
@@ -478,24 +483,22 @@ pub(crate) fn sleep(
         ));
     }
 
-    // Sleep is capped by the remaining deadline; the fallible duration conversion is deliberate
-    // since it panics above roughly 1.8e19 seconds, and an astronomical sleep must not abort
-    // the process.
-    let requested = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
-    let mut left = requested;
+    // An astronomical length has no representable end, so only the deadline or a stop ends it.
+    let end = Duration::try_from_secs_f64(seconds)
+        .ok()
+        .and_then(|length| Instant::now().checked_add(length));
     loop {
         if context.budget.tree().is_cancelled() {
             return Err(LimitExceeded::Cancelled.into());
         }
         context.budget.check_deadline()?;
+        let left = end.map_or(Duration::MAX, |end| {
+            end.saturating_duration_since(Instant::now())
+        });
         if left.is_zero() {
             break;
         }
-        let slice = left
-            .min(context.budget.remaining())
-            .min(Duration::from_secs(1));
-        thread::sleep(slice);
-        left = left.saturating_sub(slice);
+        thread::sleep(left.min(context.budget.remaining()).min(SLEEP_NAP));
     }
     Ok(CommandResult::status(ExitCode::SUCCESS))
 }
@@ -938,6 +941,19 @@ mod tests {
             "sleep was not capped"
         );
         assert!(matches!(failure, CommandFailure::Fatal(_)));
+    }
+
+    #[test]
+    fn a_sleep_ends_at_its_end_time_however_late_each_nap_runs() {
+        // One stall can delay a good sleep; counted naps are late on every attempt.
+        let on_time = (0..3).any(|_| {
+            let started = std::time::Instant::now();
+            run_builtin(Sleep, &["2"], None).expect("the sleep ends");
+            let slept = started.elapsed();
+            assert!(slept >= Duration::from_secs(2), "{slept:?}");
+            slept < Duration::from_millis(2_100)
+        });
+        assert!(on_time);
     }
 
     #[test]

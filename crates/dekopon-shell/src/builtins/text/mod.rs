@@ -92,6 +92,24 @@ pub(crate) fn check_extended_length(command: &str, pattern: &str) -> Result<(), 
     Ok(())
 }
 
+const MAX_LIST_ENTRIES: usize = 65_536;
+
+pub(crate) fn check_list_entries(
+    command: &str,
+    list: &str,
+    separator: char,
+    entries: &str,
+    instead: &str,
+) -> Result<(), CommandFailure> {
+    let count = list.split(separator).count();
+    if count > MAX_LIST_ENTRIES {
+        return Err(CommandFailure::usage(format!(
+            "{command}: {count} {entries}; the limit is {MAX_LIST_ENTRIES}, so {instead}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_extended(
     command: &str,
     compiled: &str,
@@ -170,9 +188,16 @@ impl Pattern {
         }
     }
 
-    pub(crate) fn first_match(&self, line: &str, from: usize) -> Option<Range<usize>> {
+    pub(crate) fn first_match(
+        &self,
+        line: &str,
+        from: usize,
+        budget: &crate::limits::Budget,
+    ) -> Result<Option<Range<usize>>, dekopon_process::LimitExceeded> {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Extended(regex) => return regex.find_at(line, from).map(|found| found.range()),
+            Self::Extended(regex) => {
+                return Ok(regex.find_at(line, from).map(|found| found.range()));
+            }
             Self::Literal {
                 needle,
                 anchored_start,
@@ -196,23 +221,31 @@ impl Pattern {
         };
         let fits = |end: usize| !anchored_end || end == line.len();
         if anchored_start {
-            return (from == 0)
+            return Ok((from == 0)
                 .then(|| at(0))
                 .flatten()
                 .filter(|end| fits(*end))
-                .map(|end| 0..end);
+                .map(|end| 0..end));
         }
+        let Some(rest) = line.get(from..) else {
+            return Ok(None);
+        };
         if !ignore_case && !anchored_end {
-            return line
-                .get(from..)?
+            return Ok(rest
                 .find(needle)
-                .map(|offset| from + offset..from + offset + needle.len());
+                .map(|offset| from + offset..from + offset + needle.len()));
         }
-        line.get(from..)?
+        for start in rest
             .char_indices()
             .map(|(offset, _)| from + offset)
             .chain(std::iter::once(line.len()))
-            .find_map(|start| at(start).filter(|end| fits(*end)).map(|end| start..end))
+        {
+            budget.check_deadline()?;
+            if let Some(end) = at(start).filter(|end| fits(*end)) {
+                return Ok(Some(start..end));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn matches_charged(
