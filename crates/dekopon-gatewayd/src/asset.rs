@@ -2,7 +2,7 @@ mod storage;
 pub(crate) use storage::{Publication, Retention, StoredKey};
 use storage::{RefetchOutcome, StoreFailure};
 
-use parking_lot::Mutex;
+use dekopon_sync::{AsyncMutex, Deadline, Mutex};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -167,7 +167,7 @@ pub(crate) const FIRST_ROOM_ASSET_ID: u64 = 1001;
 impl AssetFence {
     pub fn new() -> Self {
         Self {
-            gate: Mutex::new(()),
+            gate: Mutex::new("asset.gate", ()),
             active: AtomicBool::new(true),
             next_asset_id: AtomicU64::new(1),
             grant: Arc::new(String::new()),
@@ -313,7 +313,7 @@ pub(crate) struct AssetStore {
 
 struct ConversationAssets {
     assets: Vec<Row>,
-    derivation_locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+    derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
     delivery_failed: bool,
@@ -414,11 +414,11 @@ impl AssetStore {
     pub fn with_retention(_conversations: usize, one_shot_idle: Duration, budget: usize) -> Self {
         Self {
             one_shot_idle,
-            entries: Mutex::new(HashMap::new()),
-            retention: Arc::new(Mutex::new(Retention::new(budget))),
+            entries: Mutex::new("asset.entries", HashMap::new()),
+            retention: Arc::new(Mutex::new("asset.retention", Retention::new(budget))),
             downloads: Downloads {
                 permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
-                tasks: Mutex::new(JoinSet::new()),
+                tasks: Mutex::new("asset.downloads", JoinSet::new()),
                 attempts: AtomicU64::new(1),
             },
             next_one_shot_id: AtomicU64::new(1),
@@ -427,7 +427,10 @@ impl AssetStore {
 
     pub(crate) fn with_storage(mut self, path: &std::path::Path) -> Result<Self, BlobError> {
         let budget = self.retention.lock().budget;
-        self.retention = Arc::new(Mutex::new(Retention::open(path, budget)?));
+        self.retention = Arc::new(Mutex::new(
+            "asset.retention",
+            Retention::open(path, budget)?,
+        ));
         Ok(self)
     }
 
@@ -1277,7 +1280,7 @@ impl SessionAssets {
             runtime,
             native_inputs,
             requester: None,
-            inventory: Arc::default(),
+            inventory: Arc::new(Mutex::new("asset.inventory", InventoryUsage::default())),
         }
     }
 
@@ -1594,7 +1597,7 @@ impl ChatAssetSource for SessionAssets {
         }))
     }
 
-    fn derivation_lock(&self, source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    fn derivation_lock(&self, source: u64) -> Option<Arc<AsyncMutex<(), Deadline>>> {
         self.access
             .with_active(|key| {
                 let mut entries = self.store.entries.lock();
@@ -1605,7 +1608,11 @@ impl ChatAssetSource for SessionAssets {
                     .retain(|_, lock| lock.strong_count() != 0);
                 let slot = entry.derivation_locks.entry(digest).or_default();
                 Some(slot.upgrade().unwrap_or_else(|| {
-                    let lock = Arc::default();
+                    let lock = Arc::new(AsyncMutex::deadline(
+                        "asset.derivations",
+                        Duration::ZERO,
+                        (),
+                    ));
                     *slot = Arc::downgrade(&lock);
                     lock
                 }))
@@ -2794,6 +2801,7 @@ mod resolve_tests;
 #[cfg(test)]
 pub(crate) mod retention_tests {
     use super::*;
+    use parking_lot::Mutex;
 
     fn inventory_rows(session: &SessionAssets) -> Vec<AssetRow> {
         session
@@ -6026,8 +6034,8 @@ pub(crate) mod retention_tests {
         let original_lock = first_turn
             .derivation_lock(source)
             .unwrap()
-            .lock_owned()
-            .await;
+            .try_lock_owned()
+            .unwrap();
         let reimport_lock = next_turn.derivation_lock(reimport).unwrap();
         assert!(reimport_lock.try_lock().is_err());
         assert!(

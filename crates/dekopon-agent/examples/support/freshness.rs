@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 use dekopon_shell::{CapabilityCallResult, CommandProposal, CommandRun};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

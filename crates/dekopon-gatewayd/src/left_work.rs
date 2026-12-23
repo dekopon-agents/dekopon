@@ -8,8 +8,8 @@ use dekopon_broker_protocol::{
 use dekopon_core::{
     AgentId, CapabilityId, InvocationId, SecretDrn, SecretUseProposal, Subject, TransportId,
 };
+use dekopon_sync::Mutex;
 use futures_util::StreamExt as _;
-use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
@@ -76,10 +76,18 @@ struct Cancel {
 
 // Outlives the turns. Work has the one owner who started it until it is over, even while a cancel
 // is running, so nobody else's Stop can reach it by naming it again.
-#[derive(Default)]
 pub(crate) struct LeftWork {
     held: Mutex<Vec<Held>>,
     cancels: Mutex<JoinSet<()>>,
+}
+
+impl Default for LeftWork {
+    fn default() -> Self {
+        Self {
+            held: Mutex::new("work.held", Vec::new()),
+            cancels: Mutex::new("work.cancels", JoinSet::new()),
+        }
+    }
 }
 
 impl LeftWork {
@@ -225,7 +233,7 @@ impl WorkScope {
             broker,
             identifiers,
             runtime,
-            state: Mutex::new(State::Running(Vec::new())),
+            state: Mutex::new("work.state", State::Running(Vec::new())),
         })
     }
 

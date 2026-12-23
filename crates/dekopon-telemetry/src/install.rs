@@ -10,8 +10,6 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::Mutex;
-
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_sdk::{logs::SdkLoggerProvider, trace::SdkTracerProvider};
@@ -169,7 +167,11 @@ enum ConsoleState {
 }
 
 struct ConsoleSink {
-    state: Arc<Mutex<ConsoleState>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the telemetry sink cannot trace its own lock"
+    )]
+    state: Arc<parking_lot::Mutex<ConsoleState>>,
     bytes: Arc<AtomicUsize>,
     dropped: Arc<AtomicU64>,
 }
@@ -182,10 +184,22 @@ impl ConsoleSink {
         thread_name: &str,
         mut output: ConsoleOutput,
     ) -> Result<(Self, ConsoleWorker), InstallError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: ConsoleSink carries tracing output; bound: MAX_LINES and MAX_BYTES, dropping on overflow"
+        )]
         let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(Self::MAX_LINES);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: ConsoleWorker; bound: one completion signal and the shutdown timeout"
+        )]
         let (completed, completion) = mpsc::sync_channel(1);
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the telemetry sink cannot trace its own lock"
+        )]
         let sink = Self {
-            state: Arc::new(Mutex::new(ConsoleState::Queued(sender))),
+            state: Arc::new(parking_lot::Mutex::new(ConsoleState::Queued(sender))),
             bytes: Arc::new(AtomicUsize::new(0)),
             dropped: Arc::new(AtomicU64::new(0)),
         };
@@ -285,7 +299,11 @@ impl io::Write for &ConsoleSink {
 }
 
 struct ConsoleWorker {
-    state: Arc<Mutex<ConsoleState>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the telemetry sink cannot trace its own lock"
+    )]
+    state: Arc<parking_lot::Mutex<ConsoleState>>,
     dropped: Arc<AtomicU64>,
     completion: mpsc::Receiver<()>,
     handle: JoinHandle<(ConsoleOutput, u64)>,

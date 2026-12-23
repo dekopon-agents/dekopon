@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 use parking_lot::Mutex;
 use std::{
     io::{BufRead as _, BufReader, Read, Write},

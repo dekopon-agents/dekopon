@@ -1698,6 +1698,7 @@ dependencies = [
  "dekopon-model",
  "dekopon-model-auth",
  "dekopon-model-token-governor",
+ "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "futures-util",
@@ -1726,6 +1727,7 @@ name = "dekopon-model-token-governor"
 version = "0.127.0"
 dependencies = [
  "dekopon-core",
+ "dekopon-sync",
  "dekopon-test-support",
  "parking_lot 0.13.0",
  "tokio",
@@ -1754,7 +1756,6 @@ version = "0.127.0"
 dependencies = [
  "dekopon-core",
  "dekopon-sync",
- "parking_lot 0.13.0",
  "tokio",
 ]
 
@@ -1821,6 +1822,7 @@ dependencies = [
  "dekopon-broker-protocol",
  "dekopon-core",
  "dekopon-process",
+ "dekopon-sync",
  "dekopon-test-support",
  "jaq-core",
  "jaq-json",
@@ -1939,7 +1941,6 @@ dependencies = [
  "dekopon-test-support",
  "futures-util",
  "opentelemetry-proto",
- "parking_lot 0.13.0",
  "prost",
  "ratatui",
  "rustix",

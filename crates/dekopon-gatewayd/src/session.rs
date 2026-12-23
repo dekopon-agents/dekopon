@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, atomic::Ordering},
@@ -142,12 +142,21 @@ pub(crate) trait ModelFactory: Send + Sync {
 
 type BoundClients = HashMap<usize, (std::sync::Weak<ModelConfig>, Arc<ModelClient>)>;
 
-#[derive(Default)]
 pub(crate) struct ConfiguredModels {
     bound_clients: Mutex<BoundClients>,
     active_auth_files: Mutex<BTreeSet<std::path::PathBuf>>,
     chatgpt_credentials:
         Mutex<HashMap<std::path::PathBuf, Arc<dekopon_model_auth::chatgpt::CredentialFile>>>,
+}
+
+impl Default for ConfiguredModels {
+    fn default() -> Self {
+        Self {
+            bound_clients: Mutex::new("models.clients", HashMap::new()),
+            active_auth_files: Mutex::new("models.auth_files", BTreeSet::new()),
+            chatgpt_credentials: Mutex::new("models.credentials", HashMap::new()),
+        }
+    }
 }
 
 pub(crate) fn model_bearer_token(
@@ -470,7 +479,7 @@ impl Capacity {
     fn new(limit: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(limit)),
-            ledger: Mutex::new(Ledger { limit, owed: 0 }),
+            ledger: Mutex::new("capacity.ledger", Ledger { limit, owed: 0 }),
         }
     }
 
@@ -1077,10 +1086,10 @@ impl SessionGate {
 
     pub fn new(max_concurrent: usize) -> Self {
         Self {
-            stranger_reply: Arc::default(),
+            stranger_reply: Arc::new(Mutex::new("session.stranger_reply", None)),
             permits: Arc::new(Capacity::new(max_concurrent)),
             refusals: Arc::new(Capacity::new(max_concurrent)),
-            in_flight: Arc::default(),
+            in_flight: Arc::new(Mutex::new("session.in_flight", BTreeMap::new())),
         }
     }
 
@@ -1666,7 +1675,7 @@ impl SessionCancellation {
     pub(crate) fn new() -> Self {
         let (handle, signal) = CancelSignal::pair();
         Self {
-            state: Arc::new(Mutex::new(SessionState::Running)),
+            state: Arc::new(Mutex::new("session.state", SessionState::Running)),
             handle,
             signal,
             model: tokio::sync::watch::channel(false).0,
@@ -3404,7 +3413,10 @@ async fn session_turn(
         .remove(&key)
         .or(recalled_notice)
         .and_then(|notice| companion(Opening::Previous(notice)));
-    let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
+    let inventory = Arc::new(Mutex::new(
+        "asset.inventory",
+        asset::InventoryUsage::default(),
+    ));
     let job = if let MessageId::Job {
         receipt: Some(job), ..
     } = &message.message_id
@@ -3516,9 +3528,12 @@ async fn session_turn(
         participant: participant.clone(),
         participants: participant_drain,
         received_at: message.received_at,
-        raw_texts: Mutex::new(Vec::new()),
+        raw_texts: Mutex::new("session.raw_texts", Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
-        previews: Mutex::new(slack_history::Previews::for_post(message, &text)),
+        previews: Mutex::new(
+            "session.previews",
+            slack_history::Previews::for_post(message, &text),
+        ),
     });
     let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
@@ -3796,11 +3811,12 @@ async fn session_turn(
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
-    let notes = (message.conversation.kind == ConversationKind::DirectMessage
+    let personal_notes = message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
-        && leg.has_command_word("turso"))
-    .then(|| {
+        && leg.has_command_word("turso");
+    let team_notes = leg.is_granted("turso.team-exec");
+    let notes = (personal_notes || team_notes).then(|| {
         (
             arrivals::runs_as(route, message),
             ShellRuntime {
@@ -3820,10 +3836,10 @@ async fn session_turn(
         )
     });
     let participant_table = mapped_participants.then(|| {
-        Arc::new(Mutex::new(participants::Table::new(
-            message.subject.name().clone(),
-            Arc::clone(&leg),
-        )))
+        Arc::new(Mutex::new(
+            "session.participants",
+            participants::Table::new(message.subject.name().clone(), Arc::clone(&leg)),
+        ))
     });
     let participant_worker = participants::Worker::start(
         participant_requests,
@@ -4186,7 +4202,12 @@ async fn session_turn(
             }
             let mut text = text;
             if let Some((who, notes)) = notes {
-                learned::append(&mut text, &skills, &notes, &who);
+                if personal_notes {
+                    learned::append_personal(&mut text, &skills, &notes, &who);
+                }
+                if team_notes {
+                    learned::append_team(&mut text, &notes, &who);
+                }
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
@@ -4280,10 +4301,13 @@ async fn session_turn(
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,
                 running,
-                current: Mutex::new(failover::Active {
-                    step: start,
-                    client: Arc::clone(&model),
-                }),
+                current: Mutex::new(
+                    "failover.current",
+                    failover::Active {
+                        step: start,
+                        client: Arc::clone(&model),
+                    },
+                ),
                 bind: &bind,
                 cancel: &model_cancel,
                 progress: &adapter,

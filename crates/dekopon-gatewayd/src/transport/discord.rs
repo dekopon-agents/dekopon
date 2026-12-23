@@ -148,7 +148,7 @@ impl DiscordTransport {
                 token: Redacted::new(token),
                 http,
                 production,
-                rest_cooldown_until: parking_lot::Mutex::new(None),
+                rest_cooldown_until: dekopon_sync::Mutex::new("discord.rest_cooldown", None),
             }),
             gateway_url: None,
             session_starts: None,
@@ -1117,7 +1117,7 @@ pub(crate) struct DiscordDriver {
     token: Redacted<String>,
     http: reqwest::Client,
     production: bool,
-    rest_cooldown_until: parking_lot::Mutex<Option<Instant>>,
+    rest_cooldown_until: dekopon_sync::Mutex<Option<Instant>>,
 }
 
 #[async_trait]
@@ -2454,7 +2454,7 @@ mod unit_tests {
             token: Redacted::new("bot-secret".to_owned()),
             http: client().expect("the shared client builds"),
             production: false,
-            rest_cooldown_until: parking_lot::Mutex::new(None),
+            rest_cooldown_until: dekopon_sync::Mutex::new("discord.rest_cooldown", None),
         }
     }
 

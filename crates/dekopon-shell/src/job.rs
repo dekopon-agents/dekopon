@@ -265,9 +265,16 @@ pub trait JobControl: Send + Sync {
     fn kill(&self, id: JobId) -> Result<(), JobRefusal>;
 }
 
-#[derive(Default)]
 pub(crate) struct LocalJobs {
-    rows: parking_lot::Mutex<BTreeMap<JobId, (JobSummary, Arc<JobResult>)>>,
+    rows: dekopon_sync::Mutex<BTreeMap<JobId, (JobSummary, Arc<JobResult>)>>,
+}
+
+impl Default for LocalJobs {
+    fn default() -> Self {
+        Self {
+            rows: dekopon_sync::Mutex::new("shell.jobs", BTreeMap::new()),
+        }
+    }
 }
 
 impl JobControl for LocalJobs {

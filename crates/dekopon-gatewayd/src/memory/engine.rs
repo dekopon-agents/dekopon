@@ -73,7 +73,7 @@ pub(crate) struct Replacement {
 }
 
 struct Queue {
-    waiting: parking_lot::Mutex<Waiting>,
+    waiting: dekopon_sync::Mutex<Waiting>,
     ready: Notify,
     capacity: usize,
 }
@@ -93,7 +93,7 @@ enum Push {
 impl Queue {
     fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            waiting: parking_lot::Mutex::default(),
+            waiting: dekopon_sync::Mutex::new("memory.summaries", Default::default()),
             ready: Notify::new(),
             capacity,
         })
@@ -181,7 +181,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-type AssetReservations = Arc<parking_lot::Mutex<HashSet<(String, RecordId, AssetNumber)>>>;
+type AssetReservations = Arc<dekopon_sync::Mutex<HashSet<(String, RecordId, AssetNumber)>>>;
 struct CancelOnDrop(watch::Sender<bool>, AssetReservations);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -211,7 +211,10 @@ pub(crate) fn channel(
         journal,
         counts,
         assets,
-        in_flight: Arc::default(),
+        in_flight: Arc::new(dekopon_sync::Mutex::new(
+            "memory.reservations",
+            Default::default(),
+        )),
         asset_limit: queue.get() / crate::config::memory::ATTACHMENT_QUEUE_DIVISOR,
     };
     let dispatcher = Dispatcher {

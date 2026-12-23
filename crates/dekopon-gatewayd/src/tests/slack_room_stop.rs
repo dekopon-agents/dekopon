@@ -779,7 +779,7 @@ async fn stop_waits_for_the_complete_request_frame_and_finishes_before_the_reply
     );
 }
 
-fn send(sender: &mpsc::Sender<TransportEvent>, msg: InboundMessage) {
+fn send(sender: &dekopon_sync::Sender<TransportEvent, dekopon_sync::Refuse>, msg: InboundMessage) {
     sender
         .try_send(TransportEvent::Message(Box::new(msg)))
         .unwrap();
@@ -791,7 +791,7 @@ fn start_gateway(
     identity: Option<TransportIdentity>,
     driver: Arc<dyn ChatDriver>,
 ) -> (
-    mpsc::Sender<TransportEvent>,
+    dekopon_sync::Sender<TransportEvent, dekopon_sync::Refuse>,
     tokio::task::JoinHandle<crate::ServeOutcome>,
 ) {
     let gateway = Gateway::serving(
@@ -805,7 +805,7 @@ fn start_gateway(
         ),
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
     );
-    let (sender, receiver) = mpsc::channel(8);
+    let (sender, receiver) = dekopon_sync::Queue::refusing("gateway.inbound", 8);
     let task = tokio::spawn(gateway.serve(
         receiver,
         std::future::pending(),
@@ -816,7 +816,7 @@ fn start_gateway(
 }
 
 async fn finish_gateway(
-    sender: mpsc::Sender<TransportEvent>,
+    sender: dekopon_sync::Sender<TransportEvent, dekopon_sync::Refuse>,
     task: tokio::task::JoinHandle<crate::ServeOutcome>,
 ) {
     drop(sender);
@@ -1388,7 +1388,7 @@ async fn invite_restart_stop(directory: &Path, broker: ResolvedBroker) {
                 && subject.name() == &Subject::slack_user(TEAM, BOB).unwrap()
                 && *stamped == invitation(&table, &key))
         );
-        sender.send(stop).await.unwrap();
+        sender.try_send(stop).unwrap();
         finish_gateway(sender, task).await;
         assert_eq!(driver.replies(), ["Followed."]);
         assert_eq!(models.requests(), 1);

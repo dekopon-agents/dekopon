@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
@@ -302,9 +302,9 @@ impl Workspace {
             trash,
             config,
             shared,
-            pools: Mutex::new(pools),
+            pools: Mutex::new("workspace.pools", pools),
             trash_seq: AtomicU64::new(0),
-            carrying: Mutex::new(()),
+            carrying: Mutex::new("workspace.carry", ()),
         })
     }
 
@@ -898,7 +898,7 @@ impl PoolState {
             ledger: PoolLedger::new(limits, bytes, entries),
             locks: KeyedLock::new("workspace.paths", shared.lock_timeout),
             shared: Arc::clone(shared),
-            spools: Mutex::new(spools),
+            spools: Mutex::new("workspace.spools", spools),
         }
     }
 }
@@ -907,7 +907,7 @@ impl Pool {
     fn handle(state: Arc<PoolState>) -> Arc<Self> {
         Arc::new(Self {
             state,
-            placed: Mutex::default(),
+            placed: Mutex::new("workspace.placed", Default::default()),
         })
     }
 
@@ -1094,7 +1094,7 @@ impl PoolState {
         }
         Ok(WorkspaceFile {
             path,
-            held: Mutex::default(),
+            held: Mutex::new("workspace.held", Default::default()),
             file,
             _writer_lock: Arc::clone(&self.shared.writer_lock),
         })
@@ -1844,10 +1844,13 @@ impl WorkspaceSession {
             limits,
             pending: Vec::new(),
             private_conditions: HashMap::new(),
-            roots: Arc::new(Mutex::new(SessionRoots {
-                roots: Roots::new(),
-                closed: false,
-            })),
+            roots: Arc::new(Mutex::new(
+                "workspace.roots",
+                SessionRoots {
+                    roots: Roots::new(),
+                    closed: false,
+                },
+            )),
             operations: 0,
             read_bytes: 0,
             write_bytes: 0,
@@ -2169,7 +2172,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let file = WorkspaceFile {
-            held: Mutex::default(),
+            held: Mutex::new("workspace.held", Default::default()),
             _writer_lock: writer_lock(),
             path: WsPath::parse("/private-name").unwrap(),
             file: File::create(dir.path().join("write-only")).unwrap(),

@@ -19,8 +19,8 @@ use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
     JobRoom, JobSeed, JobWait,
 };
-use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
+use dekopon_sync::{Mutex, Refuse, Sender};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::{
     asset::{AssetAccess, SessionAssets},
@@ -195,16 +195,16 @@ impl Table {
 
 #[expect(
     clippy::disallowed_types,
-    reason = "owner: Jobs; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
+    reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
 )]
 pub(crate) struct Jobs {
-    table: Mutex<Table>,
+    table: parking_lot::Mutex<Table>,
     ended: parking_lot::Condvar,
     permits: Arc<Semaphore>,
     maximum: usize,
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
-    notices: mpsc::Sender<InboundMessage>,
-    notice_receiver: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+    notices: Sender<InboundMessage, Refuse>,
+    notice_receiver: Mutex<Option<dekopon_sync::Receiver<InboundMessage>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
 }
@@ -240,12 +240,12 @@ fn record_finish(
 impl Jobs {
     #[expect(
         clippy::disallowed_types,
-        reason = "owner: Jobs; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
+        reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
-        let (notices, receiver) = mpsc::channel(maximum);
+        let (notices, receiver) = dekopon_sync::Queue::refusing("jobs.notices", maximum);
         Self {
-            table: Mutex::new(Table {
+            table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
                 sealed: false,
@@ -255,7 +255,7 @@ impl Jobs {
             maximum,
             thread_owner,
             notices,
-            notice_receiver: Mutex::new(Some(receiver)),
+            notice_receiver: Mutex::new("jobs.notice_receiver", Some(receiver)),
             durable: None,
             left_work: Arc::default(),
         }
@@ -285,7 +285,7 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn take_notices(&self) -> mpsc::Receiver<InboundMessage> {
+    pub(crate) fn take_notices(&self) -> dekopon_sync::Receiver<InboundMessage> {
         self.notice_receiver
             .lock()
             .take()
@@ -1520,10 +1520,13 @@ pub(crate) mod tests {
         let admitted = Arc::new(AtomicUsize::new(0));
         let gate = {
             let admitted = Arc::clone(&admitted);
-            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
-                admitted.fetch_add(1, Ordering::SeqCst);
-                SendDecision::Admit
-            })
+            SendGate::new(
+                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                move || {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                    SendDecision::Admit
+                },
+            )
         };
         let invitation = crate::follow::RunningInvitation {
             key: "follow".to_owned(),

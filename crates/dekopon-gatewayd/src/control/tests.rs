@@ -909,6 +909,163 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
     )
 }
 
+#[tokio::test]
+async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
+    let provider = BrokerProviderRegistry::load(
+        [dekopon_test_support::provider_fixture(
+            "gateway-control-provider.wasm",
+        )],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .unwrap();
+    let levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let api = openapi();
+    let body = &api["paths"]["/v1/subagents/{model}"]["post"]["requestBody"];
+    let schema = &body["content"]["application/json"]["schema"];
+    assert_eq!(schema["properties"]["effort"]["enum"], json!(levels));
+    assert_eq!(schema["required"], json!(["task", "input"]));
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree, None);
+    let scope = parent_scope("writer", &parent);
+    for level in levels.into_iter().chain(["default", "", "HIGH", "unknown"]) {
+        let args = [
+            "agent",
+            "spawn",
+            "--model",
+            "local-qwen",
+            "--effort",
+            level,
+            "review",
+        ]
+        .map(str::to_owned);
+        let proposed = match provider.run_command("dekopon", &args, false).await.unwrap() {
+            CommandRunOutcome::Proposed {
+                input,
+                secret_use,
+                capability,
+            } => {
+                assert_eq!(capability.as_str(), "gateway-control.agent.spawn");
+                assert_eq!(
+                    input,
+                    json!({"model":"local-qwen", "task":"review", "effort":level})
+                );
+                assert!(secret_use.is_none());
+                true
+            }
+            CommandRunOutcome::Rendered { status: 2, .. } => false,
+            other @ (CommandRunOutcome::Rendered { .. } | CommandRunOutcome::Failed { .. }) => {
+                panic!("unexpected command result for {level}: {other:?}")
+            }
+        };
+        assert_eq!(proposed, levels.contains(&level), "{level}");
+        let body =
+            serde_json::to_vec(&json!({"task":"review", "input":"", "effort":level})).unwrap();
+        let (status, _) = listener
+            .post(scope.clone(), "local-qwen", &body, &body)
+            .await;
+        assert_eq!(status, if proposed { 200 } else { 400 }, "{level}");
+    }
+    for invalid in [json!(null), json!({"high": null}), json!(1)] {
+        let body =
+            serde_json::to_vec(&json!({"task":"review", "input":"", "effort":invalid})).unwrap();
+        assert_eq!(
+            listener
+                .post(scope.clone(), "local-qwen", &body, &body)
+                .await
+                .0,
+            400
+        );
+    }
+    assert_eq!(fixture.script.calls(), levels.len());
+}
+
+#[tokio::test]
+async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_advice() {
+    use dekopon_test_support::{CaptureLayer, LoopbackServer, Record};
+    use tracing_subscriber::prelude::*;
+
+    let response = |message: &str| {
+        let body = json!({"error":{"message":message}}).to_string();
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).into_bytes()
+    };
+    let vendor = LoopbackServer::sequence([
+        response("task\n too\tlong"),
+        response(&format!("unsupported\nlevel {}", "€".repeat(500))),
+        response("task too long"),
+    ]);
+    let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree, None);
+    let scope = parent_scope("writer", &parent);
+    let advice = "; if that is about the level, try another or leave out --effort";
+    for effort in ["none", "max"] {
+        let body =
+            serde_json::to_vec(&json!({"task":"review", "input":"", "effort":effort})).unwrap();
+        let (status, line) = listener
+            .post(scope.clone(), "local-qwen", &body, &body)
+            .await;
+        assert_eq!(status, 502, "{line}");
+        if effort == "none" {
+            assert_eq!(
+                line,
+                format!("local-qwen failed at effort none: HTTP 400: task too long{advice}")
+            );
+        } else {
+            assert!(line.len() <= 512);
+            assert_eq!(line.lines().count(), 1);
+            assert!(
+                line.starts_with("local-qwen failed at effort max: HTTP 400: unsupported level €")
+            );
+            assert!(line.ends_with(&format!("…{advice}")));
+        }
+    }
+    assert_eq!(
+        listener.spawn(scope, "local-qwen", "review").await,
+        (
+            502,
+            "model request failed: HTTP 400: task too long".to_owned()
+        )
+    );
+    let expected = ["none", "max", "medium"];
+    for level in expected {
+        let request = vendor.request_text();
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["reasoning_effort"],
+            level
+        );
+    }
+    vendor.join();
+    let records = capture.records();
+    let spans = records.iter().filter(|record| {
+        matches!(
+            record,
+            Record::Span {
+                name: "model.complete",
+                ..
+            }
+        ) && record.field("model.name") == Some("local-qwen")
+    });
+    let charges = capture.events_where("meter", &[("message", "model call charged")]);
+    for efforts in [
+        spans.map(|r| r.field("model.effort")).collect::<Vec<_>>(),
+        charges.iter().map(|r| r.field("model.effort")).collect(),
+    ] {
+        assert_eq!(efforts, expected.map(Some));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
@@ -1236,6 +1393,86 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
             .as_slice(),
         [ConfigError::KeyRemoved, ConfigError::Audience]
     ));
+}
+
+#[tokio::test]
+async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
+    use dekopon_test_support::{CaptureLayer, Record};
+    use tokio::io::AsyncWriteExt as _;
+    use tracing_subscriber::prelude::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (signer, _) = signing_fixture(directory.path(), AUDIENCE).await;
+    let keys = std::fs::read_to_string(directory.path().join("jwks.json")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/keys", listener.local_addr().unwrap());
+    let verifier = Verifier::new(
+        ISSUER.to_owned(),
+        AUDIENCE.to_owned(),
+        PublishedKeys::new(Location::parse(&url).unwrap(), reqwest::Client::new()),
+    );
+    let now = unix_seconds();
+    let token = signer
+        .sign_http(
+            AUDIENCE,
+            INSPECT_OPERATION,
+            &scope("reviewer", "first"),
+            now..now + 60,
+            None,
+        )
+        .unwrap();
+    let verify = || verifier.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
+    drop(dekopon_sync::report());
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let second = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let (path, _, _) = crate::tests::read_http_request_parts(&mut stream)
+            .await
+            .unwrap();
+        assert_eq!(path, "/keys");
+        let respond = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{keys}",
+                keys.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        };
+        tokio::join!(biased; verify(), respond).0
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(verify(), second)
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.unwrap().expires_at, now + 15);
+    assert_eq!(second.unwrap().expires_at, now + 15);
+    let records = capture.records();
+    let waits: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Record::Span {
+                    name: "sync.wait",
+                    ..
+                }
+            ) && r.field("sync.name") == Some("jwks.refresh")
+        })
+        .collect();
+    if tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE {
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].field("sync.kind"), Some("async_mutex"));
+        let holder = waits[0].field("sync.blocked_by").unwrap();
+        assert!(holder.contains("gateway_control/jwks.rs:"));
+        assert_ne!(waits[0].field("sync.site"), Some(holder));
+    } else {
+        assert!(waits.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

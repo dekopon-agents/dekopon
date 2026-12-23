@@ -3,7 +3,6 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use futures_util::future::BoxFuture;
-use tokio::sync::mpsc;
 
 use super::{
     AssetFetcher, ChatDriver, ChatTransport, InboundMessage, LivenessTarget, MessageId, MessageRef,
@@ -22,7 +21,7 @@ use crate::{
 pub(crate) struct FauxlackTransport {
     name: String,
     driver: Arc<Driver>,
-    receiver: Option<mpsc::Receiver<Message>>,
+    receiver: Option<dekopon_sync::Receiver<Message>>,
 }
 struct Driver {
     server: Server,

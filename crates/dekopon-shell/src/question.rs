@@ -1,5 +1,5 @@
 use clap::Parser;
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use serde_json::Value;
 
 use crate::builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError};
@@ -12,8 +12,13 @@ The button they press starts your next turn. A choice holds up to 75 characters.
 
 It costs them a tap and a wait. It pays when their words fit two readings that lead to different long or billed work, a different picture or chart, or a message to somebody else. When one reply can cover both readings, or a wrong guess takes seconds to redo, answering with your assumption stated is faster for them.";
 
-#[derive(Default)]
 pub struct Questions(Mutex<Option<Question>>);
+
+impl Default for Questions {
+    fn default() -> Self {
+        Self(Mutex::new("shell.question", None))
+    }
+}
 
 impl Questions {
     pub fn take(&self) -> Option<Question> {

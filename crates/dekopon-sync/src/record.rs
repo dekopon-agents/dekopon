@@ -28,16 +28,30 @@ const ROW_COUNT: usize = if TRACE_COMPILED_IN { SLOTS } else { 0 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    Mutex,
+    RwLockRead,
+    RwLockWrite,
+    AsyncMutex,
+    AsyncRwLockRead,
+    AsyncRwLockWrite,
     FileLock,
     KeyedLock,
     Pool,
+    Queue,
     Wait,
 }
 
 impl Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::Mutex => "mutex",
+            Self::RwLockRead => "rwlock_read",
+            Self::RwLockWrite => "rwlock_write",
+            Self::AsyncMutex => "async_mutex",
+            Self::AsyncRwLockRead => "async_rwlock_read",
+            Self::AsyncRwLockWrite => "async_rwlock_write",
             Self::Pool => "pool",
+            Self::Queue => "queue",
             Self::FileLock => "file_lock",
             Self::KeyedLock => "keyed_lock",
             Self::Wait => "wait",
@@ -57,19 +71,43 @@ struct Site {
     name: &'static str,
     kind: Kind,
     caller: Caller,
-    blocked_by: Option<Caller>,
+    blocked_by: Option<Blocker>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Caller {
-    file: &'static str,
-    line: u32,
+#[derive(Clone, Copy, Debug, Eq)]
+pub(crate) struct Caller(&'static Location<'static>);
+
+impl PartialEq for Caller {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+            || (self.0.line() == other.0.line() && self.0.file() == other.0.file())
+    }
 }
 
 impl fmt::Display for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.file, self.line)
+        write!(f, "{}:{}", self.0.file(), self.0.line())
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Blocker {
+    Holder(Caller),
+    HandingOver,
+}
+
+impl fmt::Display for Blocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Holder(caller) => caller.fmt(f),
+            Self::HandingOver => f.write_str("handing over"),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn recording() -> bool {
+    TRACE_COMPILED_IN && RECORDING.load(Relaxed)
 }
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -95,11 +133,11 @@ struct Counts {
 
 impl Site {
     fn row(self) -> Option<&'static Row> {
-        if !TRACE_COMPILED_IN || !RECORDING.load(Relaxed) {
+        if !recording() {
             return None;
         }
-        let hash = self.caller.line.wrapping_mul(0x9e37_79b9)
-            ^ (self.caller.file.len() as u32).rotate_left(24);
+        let hash = self.caller.0.line().wrapping_mul(0x9e37_79b9)
+            ^ (self.caller.0.file().len() as u32).rotate_left(24);
         let start = (hash >> (u32::BITS - SLOTS.ilog2())) as usize;
         for slot in (start..ROW_COUNT).chain(0..start) {
             let row = ROWS[slot].get_or_init(|| {
@@ -125,10 +163,23 @@ impl Site {
             (Outcome::Acquired, _) | (Outcome::Cancelled, Kind::Wait) => {
                 counts.acquired.fetch_add(1, Relaxed);
             }
+            (Outcome::Closed, _) => {}
             (Outcome::Refused, _) => {
                 counts.refused.fetch_add(1, Relaxed);
             }
-            (Outcome::Cancelled, Kind::FileLock | Kind::KeyedLock | Kind::Pool) => {}
+            (
+                Outcome::Cancelled,
+                Kind::FileLock
+                | Kind::KeyedLock
+                | Kind::Queue
+                | Kind::Pool
+                | Kind::Mutex
+                | Kind::RwLockRead
+                | Kind::RwLockWrite
+                | Kind::AsyncMutex
+                | Kind::AsyncRwLockRead
+                | Kind::AsyncRwLockWrite,
+            ) => {}
         }
         if let Some(waited) = waited {
             counts.contended.fetch_add(1, Relaxed);
@@ -159,15 +210,11 @@ pub(crate) struct Take {
 impl Primitive {
     #[track_caller]
     pub fn take(self, now: fn() -> Instant) -> Take {
-        let caller = Location::caller();
         Take {
             site: Site {
                 name: self.name,
                 kind: self.kind,
-                caller: Caller {
-                    file: caller.file(),
-                    line: caller.line(),
-                },
+                caller: Caller(Location::caller()),
                 blocked_by: None,
             },
             threshold: self.hold_threshold,
@@ -177,6 +224,18 @@ impl Primitive {
 }
 
 impl Take {
+    pub fn caller(self) -> Caller {
+        self.site.caller
+    }
+
+    pub fn behind(&mut self, caller: Option<Caller>) {
+        self.site.blocked_by = caller.map(Blocker::Holder);
+    }
+
+    pub fn behind_async(&mut self, holder: Option<Caller>) {
+        self.site.blocked_by = Some(holder.map_or(Blocker::HandingOver, Blocker::Holder));
+    }
+
     pub fn slot(self) -> usize {
         self.site.row().map_or(ROW_COUNT, |row| row.slot)
     }
@@ -185,15 +244,45 @@ impl Take {
         self.site.blocked_by = ROWS
             .get(slot)
             .and_then(OnceLock::get)
-            .map(|row| row.site.caller);
+            .map(|row| Blocker::Holder(row.site.caller));
+    }
+
+    pub fn refuse_lock(self, wait: Option<Wait>, waited: Option<Duration>) -> crate::Refused {
+        let depth = usize::from(waited.is_some());
+        if let Some(wait) = wait {
+            wait.refused(waited.unwrap_or_default());
+        } else {
+            self.site.count(Outcome::Refused, waited, None);
+        }
+        crate::Refused {
+            key: (),
+            name: self.site.name,
+            kind: self.site.kind,
+            capacity: 1,
+            depth,
+            waited: waited.unwrap_or_default(),
+        }
+    }
+
+    pub fn refused(self) {
+        self.site
+            .count(Outcome::Refused, Some(Duration::ZERO), None);
     }
 
     pub fn ready(self, waited: Option<Duration>) {
         self.site.count(Outcome::Acquired, waited, None);
     }
 
+    pub fn acquired(self, wait: Option<Wait>, started: Instant) -> Hold {
+        Hold {
+            take: self,
+            waited: wait.map(|w| w.acquired_at(started)),
+            started,
+        }
+    }
+
     pub fn hold(self, waited: Option<Duration>) -> Option<Hold> {
-        (TRACE_COMPILED_IN && RECORDING.load(Relaxed)).then(|| Hold {
+        recording().then(|| Hold {
             take: self,
             waited,
             started: (self.now)(),
@@ -245,6 +334,7 @@ impl Drop for Hold {
 enum Outcome {
     Acquired,
     Refused,
+    Closed,
     Cancelled,
 }
 
@@ -318,10 +408,19 @@ impl Wait {
         }
     }
 
-    pub fn acquired(mut self) -> Duration {
-        let elapsed = self.elapsed();
+    pub fn acquired(self) -> Duration {
+        let now = (self.now)();
+        self.acquired_at(now)
+    }
+
+    fn acquired_at(mut self, now: Instant) -> Duration {
+        let elapsed = now.duration_since(self.started);
         self.finish(Outcome::Acquired, elapsed);
         elapsed
+    }
+
+    pub fn closed(mut self) {
+        self.finish(Outcome::Closed, self.elapsed());
     }
 
     pub fn refused(mut self, waited: Duration) {
@@ -336,13 +435,16 @@ impl Wait {
             let label = match outcome {
                 Outcome::Acquired => "acquired",
                 Outcome::Refused => "refused",
+                Outcome::Closed => "closed",
                 Outcome::Cancelled => "cancelled",
             };
             close(span, elapsed.saturating_sub(began), label);
         }
         match outcome {
             Outcome::Acquired => {}
-            Outcome::Refused | Outcome::Cancelled => self.site.count(outcome, Some(elapsed), None),
+            Outcome::Refused | Outcome::Closed | Outcome::Cancelled => {
+                self.site.count(outcome, Some(elapsed), None);
+            }
         }
         self.outcome = outcome;
     }
@@ -357,7 +459,7 @@ impl Drop for Wait {
     fn drop(&mut self) {
         match self.outcome {
             Outcome::Cancelled => self.finish(Outcome::Cancelled, self.elapsed()),
-            Outcome::Acquired | Outcome::Refused => {}
+            Outcome::Acquired | Outcome::Refused | Outcome::Closed => {}
         }
     }
 }
@@ -435,6 +537,9 @@ impl Row {
 
 #[cfg(test)]
 mod tests {
+    mod locks;
+    mod queues;
+
     use super::*;
     use crate::{FileLock, FileLockError, KeyedLock, Pool, wait};
     use dekopon_test_support::{CaptureLayer, Record};

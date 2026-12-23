@@ -27,7 +27,7 @@ use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -752,7 +752,7 @@ async fn handle(
             }
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = mpsc::channel(1);
+            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
             let (hold, held) = if hold_commit {
                 let (held, signal) = oneshot::channel();
                 let (write, decision) = oneshot::channel();
@@ -834,7 +834,7 @@ async fn handle(
             let parent = invocation.id.clone();
             let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = mpsc::channel(1);
+            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
                 .invoke(
                     context,
@@ -1068,7 +1068,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        requests: mpsc::Receiver<UpcallRequest>,
+        requests: dekopon_sync::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
     ) -> F::Output {
         self.converse_holding(stream, operation, requests, cancel, None)
@@ -1081,7 +1081,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        mut requests: mpsc::Receiver<UpcallRequest>,
+        mut requests: dekopon_sync::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
         mut held: Option<HeldReply>,
     ) -> F::Output {

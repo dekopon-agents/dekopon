@@ -576,7 +576,7 @@ fn a_digest_that_fails_daily_reports_daily_and_ends_or_cancels_with_a_note_still
 struct QuietGateway {
     serving: tokio::task::JoinHandle<crate::ServeOutcome>,
     stop: tokio::sync::oneshot::Sender<()>,
-    _traffic: mpsc::Sender<TransportEvent>,
+    _traffic: dekopon_sync::Sender<TransportEvent, dekopon_sync::Backpressure>,
 }
 
 impl QuietGateway {
@@ -601,7 +601,7 @@ impl QuietGateway {
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
         let mut runner = Arc::into_inner(runner(broker, models, 4)).unwrap();
         runner.wakes = Some(Arc::clone(digests));
-        let (traffic, receiver) = mpsc::channel(1);
+        let (traffic, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 1);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(crate::serve(
             Arc::new(runner),

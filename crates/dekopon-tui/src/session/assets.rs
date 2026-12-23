@@ -7,15 +7,20 @@ use dekopon_agent::attachment::{
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, NewAsset};
 use dekopon_core::base64::{Engine as _, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 16;
 const MAX_ENCODED: usize = 1024 * 1024;
 const MAX_DECODED: usize = 512 * 1024;
 
-#[derive(Default)]
 pub struct ConsoleAssets(Mutex<Inventory>);
+
+impl Default for ConsoleAssets {
+    fn default() -> Self {
+        Self(Mutex::new("console.assets", Inventory::default()))
+    }
+}
 
 #[derive(Default)]
 struct Inventory {
