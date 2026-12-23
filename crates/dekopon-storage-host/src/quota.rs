@@ -1,4 +1,4 @@
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Permit, Refuse, Semaphore};
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{StorageHostError, StorageLimits, layout::Usage};
@@ -6,6 +6,7 @@ use crate::{StorageHostError, StorageLimits, layout::Usage};
 #[derive(Debug)]
 pub(crate) struct QuotaLedger {
     limits: StorageLimits,
+    invocations: Semaphore<Refuse>,
     state: Mutex<LedgerState>,
 }
 
@@ -21,13 +22,17 @@ struct LedgerState {
     root_entries_reserved: u64,
     namespace_reserved: BTreeMap<String, u64>,
     open_handles: u64,
-    active_invocations: u64,
 }
 
 impl QuotaLedger {
     pub(crate) fn new(limits: StorageLimits, usage: Usage) -> Arc<Self> {
+        let max_invocations = usize::try_from(limits.max_active_invocations)
+            .map_or(Semaphore::MAX_PERMITS, |maximum| {
+                maximum.min(Semaphore::MAX_PERMITS)
+            });
         Arc::new(Self {
             limits,
+            invocations: Semaphore::refusing("storage.invocations", max_invocations),
             state: Mutex::new(
                 "storage.ledger",
                 LedgerState {
@@ -128,26 +133,23 @@ impl QuotaLedger {
         namespace: String,
         namespace_usage: Usage,
     ) -> Result<Reservation, StorageHostError> {
+        let invocation = self
+            .invocations
+            .try_acquire()
+            .map_err(|_full| StorageHostError::Busy)?;
         let mut state = self.state.lock();
-        if state.active_invocations >= self.limits.max_active_invocations {
-            return Err(StorageHostError::Busy);
-        }
         state
             .namespace_used
             .insert(namespace.clone(), namespace_usage.bytes);
         state
             .namespace_entries
             .insert(namespace.clone(), namespace_usage.entries);
-        state.active_invocations = state
-            .active_invocations
-            .checked_add(1)
-            .ok_or(StorageHostError::Arithmetic)?;
         Ok(Reservation {
             ledger: Arc::clone(self),
             namespace,
             reserved: 0,
             entries_reserved: 0,
-            finalized: false,
+            invocation: Some(invocation),
         })
     }
 
@@ -307,7 +309,7 @@ pub(crate) struct Reservation {
     namespace: String,
     reserved: u64,
     entries_reserved: u64,
-    finalized: bool,
+    invocation: Option<Permit>,
 }
 
 impl Reservation {
@@ -400,25 +402,20 @@ impl Reservation {
         Ok(())
     }
 
-    pub(crate) fn abort(mut self) {
-        let mut state = self.ledger.state.lock();
-        release_locked(
-            &mut state,
-            &self.namespace,
-            self.reserved,
-            self.entries_reserved,
-        );
-        self.finalized = true;
+    pub(crate) fn abort(self) {
+        drop(self);
     }
 
     pub(crate) fn retain_after_unknown(mut self) {
-        self.finalized = true;
+        if let Some(invocation) = self.invocation.take() {
+            invocation.forget();
+        }
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if self.finalized {
+        if self.invocation.is_none() {
             return;
         }
         let mut state = self.ledger.state.lock();
@@ -428,7 +425,6 @@ impl Drop for Reservation {
             self.reserved,
             self.entries_reserved,
         );
-        self.finalized = true;
     }
 }
 
@@ -445,7 +441,6 @@ fn release_locked(state: &mut LedgerState, namespace: &str, reserved: u64, entri
             state.namespace_reserved.remove(namespace);
         }
     }
-    state.active_invocations = state.active_invocations.saturating_sub(1);
 }
 
 #[cfg(test)]
@@ -471,6 +466,64 @@ mod tests {
             self.unlocked_at_event
                 .store(self.ledger.state.try_lock().is_some(), Ordering::SeqCst);
         }
+    }
+
+    fn one_invocation() -> Arc<QuotaLedger> {
+        QuotaLedger::new(
+            StorageLimits {
+                max_active_invocations: 1,
+                ..StorageLimits::default()
+            },
+            Usage::default(),
+        )
+    }
+
+    fn usage(bytes: u64, entries: u64) -> Usage {
+        Usage {
+            bytes,
+            entries,
+            files: 0,
+        }
+    }
+
+    #[test]
+    fn a_begin_past_the_invocation_limit_is_busy_and_leaves_the_namespaces_alone() {
+        let ledger = one_invocation();
+        let mut held = ledger.begin("held".to_owned(), usage(3, 1)).unwrap();
+        held.reserve_to(8, 2).unwrap();
+        let maps = || {
+            let state = ledger.state.lock();
+            (
+                state.namespace_used.clone(),
+                state.namespace_entries.clone(),
+                state.namespace_reserved.clone(),
+            )
+        };
+        let before = maps();
+        for namespace in ["held", "other"] {
+            assert!(matches!(
+                ledger.begin(namespace.to_owned(), usage(5, 2)),
+                Err(StorageHostError::Busy)
+            ));
+        }
+        assert_eq!(maps(), before);
+        held.abort();
+        drop(ledger.begin("other".to_owned(), usage(5, 2)).unwrap());
+        ledger.begin("other".to_owned(), usage(5, 2)).unwrap();
+        assert!(ledger.state.lock().namespace_reserved.is_empty());
+    }
+
+    #[test]
+    fn a_reservation_retained_after_an_unknown_outcome_keeps_its_invocation_slot() {
+        let ledger = one_invocation();
+        let mut unknown = ledger.begin("unknown".to_owned(), usage(0, 0)).unwrap();
+        unknown.reserve_to(8, 2).unwrap();
+        unknown.retain_after_unknown();
+        assert!(matches!(
+            ledger.begin("next".to_owned(), usage(0, 0)),
+            Err(StorageHostError::Busy)
+        ));
+        assert_eq!(ledger.state.lock().root_reserved, 8);
     }
 
     #[test]
