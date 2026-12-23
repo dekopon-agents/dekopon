@@ -9,13 +9,9 @@ use std::{
 };
 
 use dekopon_core::{Redacted, RemoteText, TaskOutcome};
-use dekopon_sync::Mutex;
-use dekopon_sync::{OffloadTrace, offload};
+use dekopon_sync::{Backpressure, Mutex, OffloadTrace, Permit, Semaphore, offload};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    task::JoinSet,
-};
+use tokio::{sync::oneshot, task::JoinSet};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 mod memory;
@@ -236,7 +232,7 @@ pub trait LockedStore<S: Subscription>: Send + Sync + 'static {
     fn ready(&self) -> Option<S::Credentials>;
     fn acquire_lock(
         &self,
-        permit: &Arc<OwnedSemaphorePermit>,
+        permit: &Arc<Permit>,
         timeout: Duration,
     ) -> impl Future<Output = Result<Self::Lock, Failure>> + Send;
     fn read(
@@ -253,7 +249,7 @@ pub trait LockedStore<S: Subscription>: Send + Sync + 'static {
 }
 
 pub struct Credential<S: Subscription, B> {
-    admission: Arc<Semaphore>,
+    admission: Semaphore<Backpressure>,
     pub(crate) tasks: Mutex<JoinSet<()>>,
     store: B,
     endpoints: S::Endpoints,
@@ -429,13 +425,12 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
 
     async fn acquire_lock(
         &self,
-        permit: &Arc<OwnedSemaphorePermit>,
+        permit: &Arc<Permit>,
         timeout: Duration,
     ) -> Result<LockedFile, Failure> {
-        // This caller holds the sole permit, so a second acquisition wakes only at shutdown.
         tokio::select! {
             result = self.store.file.clone().acquire(Arc::clone(permit), timeout) => result,
-            _ = self.admission.acquire() => Err(shut_down()),
+            () = self.admission.closed() => Err(shut_down()),
         }
     }
 
@@ -493,7 +488,7 @@ where
 {
     fn with_store(store: B, endpoints: S::Endpoints) -> Self {
         Self {
-            admission: Arc::new(Semaphore::new(1)),
+            admission: Semaphore::backpressure("credential.refresh", 1),
             tasks: Mutex::new("credentials.tasks", JoinSet::new()),
             store,
             endpoints,
@@ -540,11 +535,10 @@ where
         client: &RefreshClient,
         request: RefreshRequest<S::Credentials>,
     ) -> Result<S::Resolved, S::Error> {
-        let permit =
-            tokio::time::timeout(client.timeout, Arc::clone(&self.admission).acquire_owned())
-                .await
-                .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
-                .map_err(|source| Failure::Task(io::Error::other(source)))?;
+        let permit = tokio::time::timeout(client.timeout, self.admission.acquire())
+            .await
+            .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
+            .map_err(|source| Failure::Task(io::Error::other(source)))?;
         let permit = Arc::new(permit);
         let lock = self.acquire_lock(&permit, client.timeout).await?;
         let (reply, wait) = oneshot::channel();

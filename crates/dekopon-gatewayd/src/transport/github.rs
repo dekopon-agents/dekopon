@@ -10,10 +10,10 @@ use axum::{
 };
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
-use dekopon_sync::{Mutex, Refuse, Sender};
+use dekopon_sync::{Mutex, Refuse, Semaphore, Sender};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
 use super::{
@@ -169,7 +169,7 @@ struct StateData {
     // Serializes the acceptance decision with the only in-process dedupe owner.
     accepted: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
-    concurrent: Arc<Semaphore>,
+    concurrent: Arc<Semaphore<Refuse>>,
 }
 
 fn refuse(state: &StateData, reason: Refusal, status: StatusCode) -> Response {
@@ -196,7 +196,7 @@ async fn receive(
     Extension(deadline): Extension<webhook::RequestDeadline>,
     request: Request,
 ) -> Response {
-    let Ok(_permit) = Arc::clone(&state.concurrent).try_acquire_owned() else {
+    let Ok(_permit) = state.concurrent.try_acquire() else {
         return refuse(&state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
     };
     let received = receive_span(ChatTransportKind::Github);
@@ -548,7 +548,10 @@ impl GithubTransport {
                     SeenIds::new(RECENT_DELIVERIES),
                 )),
                 refusals: Arc::new(Mutex::new("github.refusals", RefusalLog::default())),
-                concurrent: Arc::new(Semaphore::new(webhook::MAX_WEBHOOK_CONCURRENCY)),
+                concurrent: Arc::new(Semaphore::refusing(
+                    "github.concurrency",
+                    webhook::MAX_WEBHOOK_CONCURRENCY,
+                )),
             },
             receiver,
             whatsapp,
@@ -679,7 +682,7 @@ pub(crate) mod tests {
                     "github.refusals",
                     RefusalLog::default(),
                 )),
-                concurrent: Arc::new(Semaphore::new(1)),
+                concurrent: Arc::new(Semaphore::refusing("github.concurrency", 1)),
             },
             receiver,
         )

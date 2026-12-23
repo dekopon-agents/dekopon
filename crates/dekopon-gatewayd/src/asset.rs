@@ -2,7 +2,7 @@ mod storage;
 pub(crate) use storage::{Publication, Retention, StoredKey};
 use storage::{RefetchOutcome, StoreFailure};
 
-use dekopon_sync::{AsyncMutex, Deadline, Mutex};
+use dekopon_sync::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -33,7 +33,7 @@ use dekopon_sync::{OffloadTrace, offload};
 use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,
-    sync::{Semaphore, watch},
+    sync::watch,
     task::{AbortHandle, JoinSet},
 };
 
@@ -359,7 +359,7 @@ type Completion = Result<(), AssetFailure>;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 
 struct Downloads {
-    permits: Arc<Semaphore>,
+    permits: Arc<Semaphore<Backpressure>>,
     tasks: Mutex<JoinSet<()>>,
     attempts: AtomicU64,
 }
@@ -417,7 +417,10 @@ impl AssetStore {
             entries: Mutex::new("asset.entries", HashMap::new()),
             retention: Arc::new(Mutex::new("asset.retention", Retention::new(budget))),
             downloads: Downloads {
-                permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+                permits: Arc::new(Semaphore::backpressure(
+                    "asset.downloads",
+                    MAX_CONCURRENT_DOWNLOADS,
+                )),
                 tasks: Mutex::new("asset.downloads", JoinSet::new()),
                 attempts: AtomicU64::new(1),
             },
@@ -1820,11 +1823,11 @@ impl Attempt {
         &self,
         source: AssetSourceRef,
         fetcher: Arc<dyn AssetFetcher>,
-        permits: Arc<Semaphore>,
+        permits: Arc<Semaphore<Backpressure>>,
         limit: u64,
     ) -> Completion {
         let permit = permits
-            .acquire_owned()
+            .acquire()
             .await
             .map_err(|_closed| AssetFailure::Unavailable)?;
         if !self.ticket.access.is_active() {
@@ -2862,9 +2865,11 @@ pub(crate) mod retention_tests {
     fn residents(store: &AssetStore) -> usize {
         store.retention.lock().resident_files()
     }
-    pub(crate) async fn hold_downloads(store: &AssetStore) -> tokio::sync::OwnedSemaphorePermit {
-        Arc::clone(&store.downloads.permits)
-            .acquire_many_owned(MAX_CONCURRENT_DOWNLOADS as u32)
+    pub(crate) async fn hold_downloads(store: &AssetStore) -> dekopon_sync::Permit {
+        store
+            .downloads
+            .permits
+            .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
             .await
             .unwrap()
     }

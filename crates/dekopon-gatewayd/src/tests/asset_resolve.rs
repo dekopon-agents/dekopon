@@ -229,15 +229,17 @@ async fn cancelling_the_sole_waiter_while_it_waits_for_a_permit_returns_the_entr
     let id = register(&store, &access, None);
     let gate = Gate::open(b"bytes");
     let session = session(&store, &access, &gate);
-    let held = Arc::clone(&store.downloads.permits)
-        .acquire_many_owned(MAX_CONCURRENT_DOWNLOADS as u32)
+    let held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
         .await
         .unwrap();
     let mut pending = session.resolve_input(id);
     stays_pending(&mut pending).await;
     assert_eq!(downloading(&store), 1);
     drop(pending);
-    settle(&store, held.num_permits()).await;
+    settle(&store, MAX_CONCURRENT_DOWNLOADS).await;
     drop(held);
     assert_idle(&store, 0).await;
     assert_eq!(gate.fetches(), 0);

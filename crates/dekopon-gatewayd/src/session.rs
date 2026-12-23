@@ -1,4 +1,4 @@
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Permit, Refuse, Semaphore};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, atomic::Ordering},
@@ -38,7 +38,6 @@ use dekopon_shell::CapabilityInvoker as _;
 use dekopon_sync::{OffloadTrace, offload};
 use futures_util::StreamExt as _;
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument as _;
 
 use crate::{
@@ -460,51 +459,9 @@ pub(crate) const MAX_INTERRUPTS: u8 = 8;
 #[derive(Clone)]
 pub(crate) struct SessionGate {
     stranger_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
-    permits: Arc<Capacity>,
-    refusals: Arc<Capacity>,
+    permits: Arc<Semaphore<Refuse>>,
+    refusals: Arc<Semaphore<Refuse>>,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
-}
-
-struct Capacity {
-    permits: Arc<Semaphore>,
-    ledger: Mutex<Ledger>,
-}
-
-struct Ledger {
-    limit: usize,
-    owed: usize,
-}
-
-impl Capacity {
-    fn new(limit: usize) -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(limit)),
-            ledger: Mutex::new("capacity.ledger", Ledger { limit, owed: 0 }),
-        }
-    }
-
-    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
-        let mut ledger = self.ledger.lock();
-        ledger.owed -= self.permits.forget_permits(ledger.owed);
-        if ledger.owed > 0 {
-            return None;
-        }
-        Arc::clone(&self.permits).try_acquire_owned().ok()
-    }
-
-    fn resize(&self, limit: usize) {
-        let mut ledger = self.ledger.lock();
-        if limit >= ledger.limit {
-            let raise = limit - ledger.limit;
-            let repaid = raise.min(ledger.owed);
-            ledger.owed -= repaid;
-            self.permits.add_permits(raise - repaid);
-        } else {
-            let lower = ledger.limit - limit;
-            ledger.owed += lower - self.permits.forget_permits(lower);
-        }
-        ledger.limit = limit;
-    }
 }
 
 enum Holder {
@@ -1087,14 +1044,14 @@ impl SessionGate {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             stranger_reply: Arc::new(Mutex::new("session.stranger_reply", None)),
-            permits: Arc::new(Capacity::new(max_concurrent)),
-            refusals: Arc::new(Capacity::new(max_concurrent)),
+            permits: Arc::new(Semaphore::refusing("session.permits", max_concurrent)),
+            refusals: Arc::new(Semaphore::refusing("session.refusals", max_concurrent)),
             in_flight: Arc::new(Mutex::new("session.in_flight", BTreeMap::new())),
         }
     }
 
     pub(crate) fn max_concurrent(&self) -> usize {
-        self.permits.ledger.lock().limit
+        self.permits.capacity()
     }
 
     pub(crate) fn resize(&self, max_concurrent: usize) {
@@ -1136,7 +1093,7 @@ impl SessionGate {
                 admitted_at,
             });
         }
-        let Some(permit) = self.permits.try_acquire() else {
+        let Ok(permit) = self.permits.try_acquire() else {
             if !mailbox.active.is_empty() {
                 return mailbox.enqueue(FollowUp {
                     scope: JoinScope::CurrentTurn,
@@ -1167,7 +1124,7 @@ impl SessionGate {
         &self,
         mailbox: &mut Mailbox,
         key: AdmissionKey,
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         admitted_at: tokio::time::Instant,
         running: Running,
     ) -> SessionAdmission {
@@ -1189,7 +1146,7 @@ impl SessionGate {
         if entries.contains_key(&key) {
             return None;
         }
-        let permit = self.permits.try_acquire()?;
+        let permit = self.permits.try_acquire().ok()?;
         entries.insert(key.clone(), Holder::Probe);
         Some(ProbeAdmission {
             _permit: permit,
@@ -1451,8 +1408,8 @@ fn seal_locked(
 }
 
 impl SessionGate {
-    pub fn refusal(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = self.refusals.try_acquire();
+    pub fn refusal(&self) -> Option<Permit> {
+        let permit = self.refusals.try_acquire().ok();
         if permit.is_none() {
             tracing::info!(
                 event = "gateway_refusal_reply_skipped",
@@ -1478,7 +1435,7 @@ pub(crate) struct Serving {
 pub(crate) struct SessionAdmission {
     admitted_at: tokio::time::Instant,
     lease: Lease,
-    permit: OwnedSemaphorePermit,
+    permit: Permit,
 }
 
 struct Lease {
@@ -1572,7 +1529,7 @@ impl SessionAdmission {
             if !mailbox.active.is_empty() && !independent(&route, &queued.message) {
                 break;
             }
-            let Some(permit) = held.take().or_else(|| gate.permits.try_acquire()) else {
+            let Some(permit) = held.take().or_else(|| gate.permits.try_acquire().ok()) else {
                 break;
             };
             let Some(mut next) = mailbox.line.remove(index) else {
@@ -1641,7 +1598,7 @@ impl Drop for Lease {
 }
 
 pub(crate) struct ProbeAdmission {
-    _permit: OwnedSemaphorePermit,
+    _permit: Permit,
     key: AdmissionKey,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
 }

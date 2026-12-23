@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::Subject;
-use dekopon_sync::{Backpressure, Mutex, Sender};
+use dekopon_sync::{Backpressure, Mutex, Semaphore, Sender};
 use thiserror::Error;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use crate::{config::ConfigProblem, transport::TransportIdentity};
 
@@ -19,7 +19,7 @@ struct ServerData {
     id: String,
     facts: Facts,
     state: Mutex<State>,
-    posting: Semaphore,
+    posting: Semaphore<Backpressure>,
     changed: watch::Sender<u64>,
 }
 pub(crate) struct Facts {
@@ -139,7 +139,7 @@ impl Fauxlack {
                         id,
                         facts,
                         state: Mutex::new("fauxlack.state", state),
-                        posting: Semaphore::new(1),
+                        posting: Semaphore::backpressure("fauxlack.posting", 1),
                         changed: changed.clone(),
                     })),
                 )

@@ -4,17 +4,14 @@ use std::{
     thread::{self, Scope, ScopedJoinHandle},
 };
 
-use dekopon_sync::offload;
-use tokio::{
-    runtime::Handle,
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-};
+use dekopon_sync::{Permit, Refuse, Semaphore, offload};
+use tokio::{runtime::Handle, sync::oneshot};
 
 use crate::LimitExceeded;
 
 #[derive(Clone, Debug)]
 pub struct ShellThreads {
-    permits: Arc<Semaphore>,
+    permits: Arc<Semaphore<Refuse>>,
     maximum: u32,
     runtime: Handle,
 }
@@ -25,7 +22,7 @@ impl ShellThreads {
     #[must_use]
     pub fn new(maximum: u32, runtime: Handle) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(maximum as usize)),
+            permits: Arc::new(Semaphore::refusing("shell.threads", maximum as usize)),
             maximum,
             runtime,
         }
@@ -35,20 +32,23 @@ impl ShellThreads {
         self.permits.available_permits() > 0
     }
 
+    #[track_caller]
     pub fn reserve<const N: usize>(&self) -> Result<[ThreadPermit; N], LimitExceeded> {
         self.reserve_many(N)?
             .try_into()
             .map_err(|_unsplit: Vec<ThreadPermit>| self.exhausted())
     }
 
+    #[track_caller]
     pub fn reserve_many(&self, count: usize) -> Result<Vec<ThreadPermit>, LimitExceeded> {
         let mut permits = Vec::with_capacity(count);
         let Some(last) = count.checked_sub(1) else {
             return Ok(permits);
         };
         let requested = u32::try_from(count).map_err(|_oversized| self.exhausted())?;
-        let mut group = Arc::clone(&self.permits)
-            .try_acquire_many_owned(requested)
+        let mut group = self
+            .permits
+            .try_acquire_many(requested)
             .map_err(|_busy| self.exhausted())?;
         for _ in 0..last {
             let one = group.split(1).ok_or_else(|| self.exhausted())?;
@@ -58,7 +58,7 @@ impl ShellThreads {
         Ok(permits)
     }
 
-    fn permit(&self, permit: OwnedSemaphorePermit) -> ThreadPermit {
+    fn permit(&self, permit: Permit) -> ThreadPermit {
         ThreadPermit {
             permit,
             runtime: self.runtime.clone(),
@@ -86,7 +86,7 @@ impl ThreadName {
 #[derive(Debug)]
 #[must_use]
 pub struct ThreadPermit {
-    permit: OwnedSemaphorePermit,
+    permit: Permit,
     runtime: Handle,
 }
 

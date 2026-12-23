@@ -6,7 +6,7 @@ use tokio::sync::mpsc::{
 };
 
 use crate::{
-    Backpressure, Refuse,
+    Backpressure, Refuse, Semaphore,
     record::{Hold, Kind, Primitive, Take, async_now, recording},
 };
 
@@ -29,8 +29,7 @@ impl<T> Queue<T> {
             clippy::disallowed_methods,
             reason = "owner: Queue receiver; bound: the named queue's capacity and sender policy"
         )]
-        let (inner, receiver) =
-            mpsc::channel(capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
+        let (inner, receiver) = mpsc::channel(capacity.clamp(1, Semaphore::MAX_PERMITS));
         let sender = Sender {
             inner,
             primitive: Primitive {
