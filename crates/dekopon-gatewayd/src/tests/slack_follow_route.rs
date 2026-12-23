@@ -137,6 +137,100 @@ fn follow_gateway(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
+    for mentioner in ["u8other", "u9xyz", "u7third"] {
+        let fixture = SlackFollowFixture::new().await;
+        fixture
+            .table
+            .stay_and_write(
+                &fixture.key,
+                crate::follow::FollowHome::Memory,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let socket = spawn_socket_mock(vec![
+            events_envelope(
+                "finding",
+                channel_message(
+                    "u9xyz",
+                    "1700000000.000002",
+                    Some(FOLLOW_ROOT),
+                    "the deploy failed",
+                ),
+            ),
+            events_envelope(
+                "log",
+                channel_message(
+                    "u8other",
+                    "1700000000.000003",
+                    Some(FOLLOW_ROOT),
+                    "log: disk full",
+                ),
+            ),
+            events_envelope(
+                "mention",
+                app_mention(
+                    mentioner,
+                    "1700000000.000004",
+                    Some(FOLLOW_ROOT),
+                    "<@u0botbot> what is wrong here?",
+                ),
+            ),
+        ]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
+        transport.connect().await.unwrap();
+        let (broker, mut observed) =
+            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([answer("The disk is full.")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let gateway = follow_gateway(&fixture, broker, &models, &driver);
+        let mut pending = crate::follow::Debounce::default();
+        let mut sessions = tokio::task::JoinSet::new();
+        let mut collector = crate::collection::Collector::new(&[], 4);
+        for _ in 0..2 {
+            let line = next_message(&mut transport).await;
+            gateway.dispatch(&mut sessions, &mut collector, &mut pending, line);
+        }
+        assert!(sessions.is_empty());
+        let mention = next_message(&mut transport).await;
+        let asker = mention.subject.clone();
+        gateway.dispatch(&mut sessions, &mut collector, &mut pending, mention);
+        assert_eq!(sessions.len(), 1);
+        assert!(
+            pending.deadline().is_none(),
+            "no second turn waits, {mentioner}"
+        );
+        while let Some(result) = sessions.join_next().await {
+            result.expect("mention session completes");
+        }
+        assert_eq!(models.requests(), 1);
+        assert_eq!(driver.replies(), ["The disk is full."]);
+        let prompt = models.prompt(0);
+        let users: Vec<_> = prompt
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(users.len(), 3);
+        assert_eq!(
+            users[..2],
+            [
+                "[message from u9xyz]\nthe deploy failed",
+                "[message from u8other]\nlog: disk full"
+            ]
+        );
+        assert!(users[2].contains("what is wrong here?"));
+        assert!(!users[2].contains("the deploy failed"));
+        assert!(!users[2].contains("log: disk full"));
+        let request = observed.recv().await.unwrap();
+        assert!(
+            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == asker)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a_ticket() {
     for (experience, ticket, admitted) in [
         (

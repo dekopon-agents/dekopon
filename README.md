@@ -41,9 +41,9 @@ mTLS to say which VM it serves.
 
 ## Try it
 
-You need a release on your `PATH`, from [Homebrew](#install) or an unpacked
-[archive](https://github.com/dekopon-agents/dekopon/releases); this repository, at that release's tag;
-Python 3; and an OpenRouter key. From the repository:
+You need a release on your `PATH` ([Homebrew](#install) or
+[archive](https://github.com/dekopon-agents/dekopon/releases)), this repository at that
+release's tag, Python 3 and an OpenRouter key. From the repository:
 
 ```console
 python3 examples/native-readonly/render.py ~/dekopon-try

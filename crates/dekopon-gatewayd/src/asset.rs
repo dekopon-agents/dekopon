@@ -840,6 +840,11 @@ enum Unreadable {
     Unsupported,
     #[error("this agent's model cannot be shown images")]
     ImagesOff,
+    #[error(
+        "a picture over {} is too large to look at. Have a command make a smaller copy or a crop, then open that",
+        kibibytes(MAX_VIEWED_IMAGE_BYTES)
+    )]
+    LargeImage,
     #[error("this agent's model cannot be shown documents")]
     DocumentsOff,
     #[error("this agent's model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
@@ -933,6 +938,10 @@ impl NoteLine {
             ) => {
                 format!("\n  chat-asset:{id} — {name} ({mime}, {size}) — {reason}{arrived}")
             }
+            Self::Refused(Unreadable::LargeImage) => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to look at (over {}); a command can take it as chat-asset:{id}{arrived}",
+                kibibytes(MAX_VIEWED_IMAGE_BYTES)
+            ),
             Self::Refused(Unreadable::Unsupported) => {
                 use dekopon_core::asset::AssetKind;
                 let name = match AssetKind::of(mime) {
@@ -1121,9 +1130,20 @@ impl AssetRef {
         match kind {
             AssetKind::TextDocument => Ok(()),
             AssetKind::Audio => inputs.hear(&self.mime),
-            AssetKind::Image | AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => {
-                inputs.check(kind)
+            AssetKind::Image => {
+                inputs.check(kind)?;
+                let limit = byte_limit(&self.mime, self.source.as_ref());
+                match (self.encoding, self.size) {
+                    // Over `limit` a command refuses it too, so only a smaller upload can help.
+                    (AssetEncoding::Identity, Some(size))
+                        if size > MAX_VIEWED_IMAGE_BYTES && size <= limit =>
+                    {
+                        Err(Unreadable::LargeImage)
+                    }
+                    (AssetEncoding::Identity | AssetEncoding::Base64, _) => Ok(()),
+                }
             }
+            AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => inputs.check(kind),
         }
     }
 
@@ -1201,6 +1221,8 @@ impl Registered {
     }
 }
 
+const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
+
 fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
     let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
     let gateway_media = match source {
@@ -1215,7 +1237,7 @@ fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
         )
         | None => false,
     };
-    if top.eq_ignore_ascii_case("image") || gateway_media {
+    if gateway_media {
         dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64
     } else {
         dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64
@@ -1726,11 +1748,24 @@ impl SessionAssets {
             .decoded_len()
             .map_err(AssetFailure::Storage)?;
         let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-        if AssetKind::of(&asset.mime) == AssetKind::Audio && decoded > limit {
-            return Err(AssetFailure::TooLarge {
-                size: decoded as u64,
-                limit: limit as u64,
-            });
+        if decoded > limit {
+            match AssetKind::of(&asset.mime) {
+                AssetKind::Audio => {
+                    return Err(AssetFailure::TooLarge {
+                        size: decoded as u64,
+                        limit: limit as u64,
+                    });
+                }
+                AssetKind::Image => {
+                    return Err(AssetFailure::Unreadable {
+                        reason: Unreadable::LargeImage,
+                    });
+                }
+                AssetKind::TextDocument
+                | AssetKind::BinaryDocument
+                | AssetKind::Video
+                | AssetKind::Other => (),
+            }
         }
         Ok(self.reference(asset.id, decoded))
     }
@@ -2266,6 +2301,7 @@ pub(crate) enum SummaryInput {
 pub(crate) enum NotReadable {
     Revoked,
     NotResident,
+    LargeImage,
 }
 
 impl NotReadable {
@@ -2273,6 +2309,7 @@ impl NotReadable {
         match self {
             Self::Revoked => "revoked",
             Self::NotResident => "not-resident",
+            Self::LargeImage => "large-image",
         }
     }
 }
@@ -2358,6 +2395,9 @@ impl AssetStore {
             .ok_or(NotReadable::Revoked)?
             .ok_or(NotReadable::NotResident)?;
         match kind {
+            AssetKind::Image if blob.len() as u64 > MAX_VIEWED_IMAGE_BYTES => {
+                Err(NotReadable::LargeImage)
+            }
             AssetKind::Image => Ok(SummaryInput::Image { mime, blob }),
             AssetKind::BinaryDocument => Ok(SummaryInput::Binary { mime, blob }),
             AssetKind::TextDocument => {
@@ -5278,14 +5318,28 @@ pub(crate) mod retention_tests {
     #[test]
     fn release_tombstones_remain_bounded_under_budget_eviction() {
         let store = store(8);
+        let earlier = access("two");
         let access = access("one");
-        for _ in 0..MAX_RELEASE_TOMBSTONES + 5 {
+        for id in 0..MAX_RELEASE_TOMBSTONES as u64 {
+            store.retention.lock().tombstone((earlier.key.clone(), id));
+        }
+        let mut evicted = Vec::new();
+        for _ in 0..6 {
             let id = register(&store, &access);
             drop(store.admit(&access, id, &id.to_be_bytes()).unwrap());
+            evicted.push((access.key.clone(), id));
         }
+        evicted.pop();
         assert_eq!(residents(&store), 1);
         let cache = store.retention.lock();
         assert_eq!(cache.released.len(), MAX_RELEASE_TOMBSTONES);
+        assert!(
+            cache
+                .released
+                .iter()
+                .skip(MAX_RELEASE_TOMBSTONES - evicted.len())
+                .eq(&evicted)
+        );
         assert_eq!(cache.bytes, 8);
     }
 
