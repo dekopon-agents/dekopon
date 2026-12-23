@@ -251,6 +251,14 @@ impl AssetAccess {
         }
     }
 
+    // A one-shot access never does: nothing of its conversation is remembered.
+    pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
+        let fences = |access: &Self| {
+            [&access.fence, &access.participant].map(|fence| fence.as_ref().map(Arc::as_ptr))
+        };
+        self.fence.is_some() && fences(self) == fences(other)
+    }
+
     pub fn next_asset_id(&self) -> u64 {
         self.fence
             .as_ref()
@@ -316,7 +324,7 @@ struct ConversationAssets {
     derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
-    delivery_failed: bool,
+    undelivered: Vec<String>,
 }
 
 impl ConversationAssets {
@@ -326,7 +334,7 @@ impl ConversationAssets {
             derivation_locks: HashMap::new(),
             touched: now,
             fence,
-            delivery_failed: false,
+            undelivered: Vec::new(),
         }
     }
 }
@@ -2715,10 +2723,14 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             })
             .transpose()
     }
-    fn delivery_failed(&self) {
+    fn delivery_failed(&self, files: Vec<String>) {
         self.access.with_active(|key| {
             if let Some(entry) = self.store.entries.lock().get_mut(key) {
-                entry.delivery_failed = true;
+                for file in files {
+                    if !entry.undelivered.contains(&file) {
+                        entry.undelivered.push(file);
+                    }
+                }
             }
         });
     }
@@ -2729,8 +2741,9 @@ impl AssetStore {
             .with_active(|key| {
                 let mut entries = self.entries.lock();
                 let entry = entries.get_mut(key)?;
-                std::mem::take(&mut entry.delivery_failed)
-                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed)
+                let files = std::mem::take(&mut entry.undelivered);
+                (!files.is_empty())
+                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed(files))
             })
             .flatten()
             .and_then(dekopon_agent::arrival::companion)
@@ -6440,8 +6453,10 @@ pub(crate) mod retention_tests {
                 AssetDeliveryDisposition::Partial { .. } => unreachable!(),
             }
             assert_eq!(
-                store.take_delivery_notice(&access).is_some(),
-                disposition != AssetDeliveryDisposition::Delivered
+                store.take_delivery_notice(&access),
+                (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
+                    "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
+                ))
             );
             assert!(store.take_delivery_notice(&access).is_none());
         }

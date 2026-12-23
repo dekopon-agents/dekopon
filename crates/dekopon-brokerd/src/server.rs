@@ -1415,15 +1415,17 @@ async fn write_broker_failure(
         (
             code,
             if error.storage_namespace_reset() {
-                "storage for this conversation was corrupt and has been reset; retry"
+                "the storage was damaged and has been reset. Run it again.".to_owned()
             } else {
-                "broker-owned provider storage failed before provider execution"
+                format!(
+                    "the broker couldn't open this chat's storage ({code}). Tell the operator if it happens again."
+                )
             },
         )
     } else {
         (
             ERROR_BROKER_UNAVAILABLE,
-            "broker could not durably complete the request",
+            "broker could not durably complete the request".to_owned(),
         )
     };
     stream
