@@ -8,6 +8,7 @@
 
 use std::{
     fs::{self, File, FileTimes},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     time::{Duration, SystemTime},
 };
 
@@ -504,13 +505,6 @@ fn missing_or_corrupt_metadata_cannot_authorize_deletion() {
     let ttl = policies(StorageRetention::IdleTtl(Duration::from_secs(10)));
     fs::remove_file(path.join("last-used")).unwrap();
     assert_eq!(host.sweep(&ttl).unwrap().deleted, 0);
-    assert!(matches!(
-        host.grant(make()),
-        Err(dekopon_storage_host::StorageHostError::Corrupt {
-            scope: "storage-resource-metadata",
-            ..
-        })
-    ));
     fs::write(path.join("last-used"), b"not-a-marker").unwrap();
     fs::set_permissions(path.join("last-used"), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(host.sweep(&ttl).unwrap().errors, 1);
@@ -529,6 +523,109 @@ fn missing_or_corrupt_metadata_cannot_authorize_deletion() {
     fs::write(path.join("identity"), b"broken").unwrap();
     assert_eq!(host.sweep(&ttl).unwrap().errors, 1);
     assert!(path.exists());
+}
+
+fn in_every_conversation_and_agent_scope(
+    check: impl Fn(&StorageHost, &std::path::Path, &dyn Fn() -> StorageGrantRequest),
+) {
+    for scope in [
+        StorageScope::PrivateConversation,
+        StorageScope::SharedConversation,
+        StorageScope::Agent,
+        StorageScope::Instance,
+    ] {
+        println!("{scope:?}");
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap().join("storage");
+        let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
+        let make = || {
+            request(
+                scope,
+                "drn:slack:user:t0123abc:u9xyz",
+                "reviewer",
+                "storage-probe",
+                "thread-1",
+                b"same",
+            )
+            .with_principal("alice".parse().unwrap())
+        };
+        let path = base(&root, host.prepare_grant(make()).unwrap().namespace());
+        check(&host, &path, &make);
+    }
+}
+
+fn empty_private_file(path: &std::path::Path) {
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+}
+
+#[test]
+fn a_used_folder_that_lost_its_last_files_opens_with_its_data() {
+    for lost in [&["last-used"][..], &["last-used", "identity"]] {
+        in_every_conversation_and_agent_scope(|host, path, make| {
+            let mut writer = host.begin(host.grant(make()).unwrap()).unwrap();
+            let size = writer
+                .jsonl_append("turns.jsonl", 0, br#"{"one":true}"#)
+                .unwrap();
+            writer.commit().unwrap();
+            let identity = fs::read(path.join("identity")).unwrap();
+            for name in lost {
+                fs::remove_file(path.join(name)).unwrap();
+            }
+            let mut reader = host.begin(host.grant(make()).unwrap()).unwrap();
+            assert_eq!(reader.jsonl_size("turns.jsonl").unwrap(), size);
+            reader.finish_read().unwrap();
+            assert_eq!(fs::read(path.join("identity")).unwrap(), identity);
+            assert_eq!(fs::read(path.join("last-used")).unwrap(), b"");
+        });
+    }
+}
+
+#[test]
+fn a_new_folder_cut_off_before_its_last_files_is_finished() {
+    for made in [&["base.lock"][..], &[]] {
+        in_every_conversation_and_agent_scope(|host, path, make| {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            for name in made {
+                empty_private_file(&path.join(name));
+            }
+            drop(host.grant(make()).unwrap());
+            assert!(path.join("identity").exists());
+            assert!(path.join("last-used").exists());
+        });
+    }
+}
+
+#[test]
+fn a_folder_with_a_wrong_or_unreadable_identity_stays_refused() {
+    in_every_conversation_and_agent_scope(|host, path, make| {
+        drop(host.grant(make()).unwrap());
+        let other = fs::read_to_string(path.join("identity"))
+            .unwrap()
+            .replace("reviewer", "intruder");
+        for wrong in [other.as_str(), "broken", ""] {
+            fs::write(path.join("identity"), wrong).unwrap();
+            for marked in [true, false] {
+                if !marked {
+                    fs::remove_file(path.join("last-used")).unwrap();
+                }
+                let refusal = host.grant(make());
+                assert!(
+                    matches!(
+                        refusal,
+                        Err(dekopon_storage_host::StorageHostError::Corrupt { .. })
+                    ),
+                    "{wrong:?} {marked} {refusal:?}"
+                );
+                assert_eq!(path.join("last-used").exists(), marked);
+            }
+            empty_private_file(&path.join("last-used"));
+        }
+    });
 }
 
 #[test]
