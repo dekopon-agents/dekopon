@@ -1,5 +1,6 @@
 use dekopon_agent::prompt::Question;
 use dekopon_core::AgentId;
+use dekopon_process::CancelSignal;
 
 use super::{
     AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
@@ -174,32 +175,23 @@ impl SlackReplier {
         self.questions
             .lock()
             .insert(key.clone(), State::Posting(task));
-        let posted = self.liveness_call("chat.postMessage", &body).await;
+        // A stop closes the pending entry instead of cancelling the send, which may already have
+        // reached Slack with live buttons.
+        let posted = self
+            .post_message(channel_id, &body, &CancelSignal::never())
+            .await;
         let cancelled = {
             let mut questions = self.questions.lock();
             let state = questions.take(&key);
-            let response = posted?;
-            let timestamp = response["ts"]
-                .as_str()
-                .filter(|ts| canonical_timestamp(ts))
-                .ok_or(TransportError::Response)?;
-            if response["channel"] != *channel_id {
-                return Err(TransportError::Response);
-            }
+            let timestamp = posted.map_err(|failure| failure.after(0))?;
             match state {
                 Some(State::Posting(task)) => {
-                    questions.insert(
-                        key,
-                        State::Open {
-                            timestamp: timestamp.to_owned(),
-                            task,
-                        },
-                    );
+                    questions.insert(key, State::Open { timestamp, task });
                     None
                 }
                 Some(State::Closed | State::Open { .. }) | None => {
                     questions.insert(key, State::Closed);
-                    Some(closed(channel_id, timestamp, "Question cancelled."))
+                    Some(closed(channel_id, &timestamp, "Question cancelled."))
                 }
             }
         };

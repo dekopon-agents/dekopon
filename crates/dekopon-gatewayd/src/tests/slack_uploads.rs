@@ -73,10 +73,13 @@ async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_reply_whose_every_upload_fails_is_not_delivered_and_shares_nothing() {
+async fn a_slack_reply_whose_every_upload_fails_posts_its_text_and_shares_nothing() {
     let api = spawn_http_mock(|path, _body| match path {
         "/api/files.getUploadURLExternal" => json!({"ok": false, "error": "internal_error"}),
-        other => panic!("nothing is shared or posted after every upload failed: {other}"),
+        "/api/chat.postMessage" => {
+            json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"})
+        }
+        other => panic!("nothing is shared after every upload failed: {other}"),
     });
     let error = slack(&api.base)
         .driver()
@@ -90,10 +93,16 @@ async fn a_slack_reply_whose_every_upload_fails_is_not_delivered_and_shares_noth
         .await
         .expect_err("no upload succeeded");
     assert!(
-        matches!(error, TransportError::Service { .. }),
-        "the first upload's own failure is reported: {error:?}"
+        matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
+        "{error:?}"
     );
-    assert_eq!(api.calls().len(), 2, "each upload was attempted once");
+    let calls = api.calls();
+    assert_eq!(calls.len(), 3, "each upload once, then the text once");
+    let post: Value = serde_json::from_str(&calls[2].1).unwrap();
+    assert_eq!(
+        post["text"],
+        "two kittens\n\nNot attached: asset-1.png, asset-2.png"
+    );
 }
 
 #[tokio::test]
@@ -110,7 +119,10 @@ async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
             };
             json!({"ok": false, "error": error})
         }
-        other => panic!("nothing is shared or posted after every upload failed: {other}"),
+        "/api/chat.postMessage" => {
+            json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"})
+        }
+        other => panic!("nothing is shared after every upload failed: {other}"),
     });
     slack(&api.base)
         .driver()
