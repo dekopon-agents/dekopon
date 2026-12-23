@@ -827,6 +827,7 @@ struct Timing {
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
+    fetch_host: Option<String>,
     route_seen_only: bool,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
@@ -947,6 +948,24 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
             &mut policies,
             timing.digest_api.as_deref(),
         );
+    }
+    if let Some(host) = &timing.fetch_host {
+        broker_document["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(provider("http-probe")));
+        broker_document["capabilities"]["http-probe"] = json!({
+            "constraints": {"timeoutMs": 30_000, "http": {
+                "allowedHosts": [host], "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 16_384, "maxResponseBytes": 65_536, "allowPlaintextLoopback": true
+            }},
+            "capabilities": {"http-probe.fetch": {}}
+        });
+        policies.push_str(&format!(r#"
+@id("fixture-fetch")
+permit(principal, action == Dekopon::Action::"http-probe.fetch", resource == Dekopon::Provider::"http-probe")
+when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+"#));
     }
     #[cfg(feature = "fauxlack")]
     let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
@@ -1744,47 +1763,65 @@ async fn the_local_driver_streams_a_whole_run_and_finalizes_the_answer_in_place(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_auto_is_off() {
+    use tokio::io::AsyncWriteExt as _;
+    const NOTE: &str = "Checking the sources";
+
     let _audit = Audit::unread().await;
     for grant in [Some(true), Some(false), None] {
-        // The answer can overtake a queued note, so it waits until the note has been shown.
-        let answer = ModelHold::new();
-        if grant != Some(true) {
-            answer.release();
-        }
+        // The next model turn drops a note not yet shown, so the script runs until it is.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the held fetch binds");
+        let host = listener.local_addr().expect("held address").to_string();
+        let script =
+            format!("chat-progress '{NOTE}' --eta 30 && httpprobe fetch --uri http://{host}/");
         let fixture = boot_with(
             temporary(),
-            vec![
-                bash_tool_call("note", "chat-progress 'Checking the sources' --eta 30"),
-                final_answer("Done."),
-            ],
+            vec![bash_tool_call("note", &script), final_answer("Done.")],
             "off",
             false,
             &Timing {
                 grant_progress: grant,
-                first_delta_hold: Some(answer.clone()),
+                fetch_host: Some(host),
                 ..Timing::default()
             },
         )
         .await;
+        let shown = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::clone(&shown);
         let socket = fixture.socket();
-        let lines = tokio::task::spawn_blocking(move || {
+        let asking = tokio::task::spawn_blocking(move || {
             let stream = UnixStream::connect(socket).expect("development socket accepts a caller");
             stream
                 .set_read_timeout(Some(Duration::from_secs(60)))
                 .expect("read timeout configures");
             ask_lines_on(stream, MAPPED_SUBJECT, "check sources", |line| {
-                if line.get("progress").is_some() {
-                    answer.release();
+                if line["progress"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(NOTE))
+                {
+                    release.notify_one();
                 }
                 line.get("reply").is_some()
             })
-        })
-        .await
-        .expect("the request completes");
+        });
+        let held_fetch = async {
+            let (mut stream, _) = listener.accept().await.expect("the script fetches");
+            shown.notified().await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("the fetch is still waiting");
+            std::future::pending::<()>().await;
+        };
+        let lines = tokio::select! {
+            lines = asking => lines.expect("the request completes"),
+            () = held_fetch => unreachable!("the held fetch outlives the answer"),
+        };
         assert_eq!(
             texts(&lines, "progress")
                 .iter()
-                .any(|text| text.contains("Checking the sources")),
+                .any(|text| text.contains(NOTE)),
             grant == Some(true),
             "permission {grant:?}, frames {lines:?}",
         );
