@@ -1,7 +1,7 @@
 use std::{future::poll_fn, io, sync::Arc};
 
 use dekopon_process::{LimitExceeded, ShellThreads, ThreadName, ThreadPermit};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
     task::JoinSet,
@@ -58,19 +58,28 @@ pub(crate) struct Owner {
 impl Owner {
     pub(crate) fn new(maximum: u32) -> Arc<Self> {
         Arc::new(Self {
-            tasks: Mutex::new(JoinSet::new()),
+            tasks: Mutex::new("threads.tasks", JoinSet::new()),
             slots: Arc::new(Semaphore::new(maximum as usize)),
             maximum,
         })
+    }
+
+    fn reap(&self) {
+        while let Some(result) = self.tasks.lock().try_join_next() {
+            observe(result);
+        }
+    }
+
+    pub(crate) fn has_capacity(&self, threads: &ShellThreads) -> bool {
+        self.reap();
+        !self.slots.is_closed() && self.slots.available_permits() > 0 && threads.has_capacity()
     }
 
     pub(crate) fn reserve(
         self: &Arc<Self>,
         threads: &ShellThreads,
     ) -> Result<Ticket, LimitExceeded> {
-        while let Some(result) = self.tasks.lock().try_join_next() {
-            observe(result);
-        }
+        self.reap();
         let slot = Arc::clone(&self.slots)
             .try_acquire_owned()
             .map_err(|_full| LimitExceeded::ShellThreads {

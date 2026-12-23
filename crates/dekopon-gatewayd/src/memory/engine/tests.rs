@@ -491,7 +491,10 @@ async fn an_overflowed_part_marks_its_later_parts() {
         journal: Arc::clone(&journal),
         counts: Arc::default(),
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
-        in_flight: Arc::default(),
+        in_flight: Arc::new(dekopon_sync::Mutex::new(
+            "memory.reservations",
+            Default::default(),
+        )),
         asset_limit: 0,
     };
     sender.enqueue(task()).await;
@@ -2091,7 +2094,10 @@ async fn an_overflowed_part_logs_one_drop_per_later_part() {
         journal: Arc::clone(&journal),
         counts: Arc::default(),
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
-        in_flight: Arc::default(),
+        in_flight: Arc::new(dekopon_sync::Mutex::new(
+            "memory.reservations",
+            Default::default(),
+        )),
         asset_limit: 0,
     };
     sender.enqueue(task()).await;

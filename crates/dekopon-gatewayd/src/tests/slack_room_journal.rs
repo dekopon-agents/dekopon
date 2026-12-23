@@ -3265,7 +3265,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
                 upper_proposal("first"),
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
                 listing(principal, "cli-probe.reverse"),
-                upper_proposal("again"),
+                refused_command("dekopon-shell: probe: cli-probe.upper isn't granted in this chat. Granted here: cli-probe.reverse. `probe --help` shows command syntax.\n"),
             ],
         )
         .await;
@@ -3302,7 +3302,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
         let refused = models.prompt(4);
         let (role, result) = refused.last().unwrap();
         assert_eq!(role, "tool");
-        assert!(result.contains("not granted in this session"), "{result}");
+        assert!(result.contains("isn't granted in this chat"), "{result}");
         for message in [&first, &next] {
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),
@@ -5924,6 +5924,84 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 
 #[path = "slack_room_journal/reasoning.rs"]
 mod reasoning;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() {
+    for step in [answer("Unsent draft."), script_call("ask Decide Yes No")] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = host_action_responses(
+            directory.path(),
+            vec![mapped("alice", "cli-probe.upper")],
+            &["gateway-actions.ask"],
+        )
+        .await;
+        let models = InterruptibleModel::new([step, answer("Delivered.")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut route = room_route();
+        route.steering = crate::config::Steering::Boundary;
+        let mut first = said("u1", ROOT, ROOT, "Choose.");
+        first.liveness = Some(LivenessTarget::Slack {
+            channel_id: "GROOM".into(),
+            thread_ts: ROOT.into(),
+            message_ts: ROOT.into(),
+            initiator_user_id: "U1".into(),
+            conversation_id: first.conversation.key(),
+        });
+        let http =
+            spawn_http_mock(|_, _| json!({"ok":true, "channel":"GROOM", "ts":"1700000000.000009"}));
+        let driver = slack(&http.base).driver();
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver),
+            )
+        };
+        let active = tokio::spawn(run(first.clone()));
+        models.wait_until_entered().await;
+        run(said("u1", "1700000000.000002", ROOT, "Yes.")).await;
+        run(said("u1", "1700000000.000003", ROOT, "Today.")).await;
+        models.release();
+        active.await.unwrap();
+
+        let prompt = models.prompt(1);
+        let [.., (yes_role, yes), (today_role, today)] = prompt.as_slice() else {
+            panic!("missing arrivals: {prompt:?}");
+        };
+        assert_eq!(yes_role, "user");
+        assert!(yes.ends_with("Yes."), "{yes}");
+        assert_eq!(today_role, "user");
+        assert!(
+            today.ends_with(&format!("Today.\n\n{}", steering_e2e::WITHHELD)),
+            "{today}"
+        );
+        assert!(
+            http.calls()
+                .iter()
+                .all(|(_, body)| !body.contains("dekopon-answer-"))
+        );
+        let [(_, body)] = room_rows(journal.path(), &route, &first)
+            .try_into()
+            .unwrap();
+        let items = body.as_array().unwrap();
+        let texts = |kind: &str| {
+            items
+                .iter()
+                .filter_map(|item| item[kind]["text"].as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts("steer"),
+            [
+                "[gateway: authenticated participant: alice]\nYes.",
+                "[gateway: authenticated participant: alice]\nToday."
+            ]
+        );
+        assert_eq!(texts("assistant"), ["Delivered."]);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn granted_questions_post_buttons_on_follows_and_trigger_matches() {

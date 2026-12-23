@@ -656,15 +656,25 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
                 BTreeMap::new(),
             )
         };
-        let mut responses = vec![listing, post_proposal("private")];
-        if listed {
-            responses.push(ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Denied, Some("posting denied")),
-                vec![],
-                vec![],
-                vec![],
-            ));
-        }
+        let responses = if listed {
+            vec![
+                listing,
+                post_proposal("private"),
+                ResponseEnvelope::invocation(
+                    record_result(InvocationOutcome::Denied, Some("posting denied")),
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ]
+        } else {
+            vec![
+                listing,
+                refused_command(
+                    "dekopon-shell: chat: nothing in chat is granted in this chat. `cap --list` shows what is.\n",
+                ),
+            ]
+        };
         let (broker, mut requests) = stub_broker(directory.path(), responses).await;
         let model = ModelScript::new([
             script_call("chat slack message post private"),

@@ -11,6 +11,7 @@
 pub use dekopon_capability::EffectKind;
 pub use dekopon_core::{
     CapabilityId, IdentifierError, ProviderId, RiskLevel, SecretDrn, SecretUseProposal,
+    VmPrecondition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

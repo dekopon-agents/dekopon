@@ -248,7 +248,7 @@ pub(crate) fn error(error: dekopon_http_host::DownloadError) -> sdk::DownloadErr
         code: match error {
             E::Denied => sdk::ErrorCode::Denied,
             E::RedirectRefused => sdk::ErrorCode::RedirectRefused,
-            E::RequestLimit => sdk::ErrorCode::RequestLimit,
+            E::RequestLimit(_) => sdk::ErrorCode::RequestLimit,
             E::Timeout => sdk::ErrorCode::Timeout,
             E::ResponseTooLarge(_) => sdk::ErrorCode::ResponseTooLarge,
             E::Incomplete => sdk::ErrorCode::Incomplete,

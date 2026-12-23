@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     fs::{self, File},
@@ -81,7 +81,7 @@ impl Cache {
         Self {
             root: root.join("v1"),
             engine_key: compatibility_key(engine),
-            loaded: Mutex::new(BTreeMap::new()),
+            loaded: Mutex::new("cwasm.loaded", BTreeMap::new()),
         }
     }
 

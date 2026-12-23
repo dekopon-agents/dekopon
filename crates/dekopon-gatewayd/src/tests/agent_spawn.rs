@@ -263,7 +263,7 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
         [
             format!("{ACTION}: denied: secret-denied\n{hint}\n[exit code: 126]"),
             format!(
-                "dekopon-shell: dekopon: requires capability {ACTION}, which is not granted in this session\n{hint}\n[exit code: 127]"
+                "dekopon-shell: dekopon: {ACTION} isn't granted in this chat. Granted here: {INSPECT}, {MODELS}. `dekopon --help` shows command syntax.\n{hint}\n[exit code: 127]"
             ),
         ]
     );
@@ -780,7 +780,7 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
             assert_eq!(
                 result,
                 format!(
-                    "dekopon-shell: dekopon: requires capability {MESSAGE}, which is not granted in this session\n{hint}\n[exit code: 127]"
+                    "dekopon-shell: dekopon: {MESSAGE} isn't granted in this chat. Granted here: {INSPECT}, {MODELS}, {ACTION}. `dekopon --help` shows command syntax.\n{hint}\n[exit code: 127]"
                 )
             );
             reviewer.release();

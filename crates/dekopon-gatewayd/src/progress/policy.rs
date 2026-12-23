@@ -156,12 +156,22 @@ struct TerminalRequest {
     done: oneshot::Sender<Delivery>,
 }
 
-#[derive(Default)]
 struct Coordination {
     state: AtomicU8,
     changed: Notify,
-    accepted: parking_lot::Mutex<Option<String>>,
-    posts: parking_lot::Mutex<Vec<PostReceipt>>,
+    accepted: dekopon_sync::Mutex<Option<String>>,
+    posts: dekopon_sync::Mutex<Vec<PostReceipt>>,
+}
+
+impl Default for Coordination {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::default(),
+            changed: Notify::new(),
+            accepted: dekopon_sync::Mutex::new("progress.accepted", None),
+            posts: dekopon_sync::Mutex::new("progress.posts", Vec::new()),
+        }
+    }
 }
 
 enum PostReceipt {

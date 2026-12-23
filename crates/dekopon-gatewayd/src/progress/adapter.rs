@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 
 use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;
@@ -73,8 +73,8 @@ impl ProgressAdapter {
             turn: AtomicU32::new(NO_TURN),
             notes: AtomicU32::new(0),
             counters,
-            footer: Mutex::new(None),
-            models: Mutex::default(),
+            footer: Mutex::new("progress.footer", None),
+            models: Mutex::new("progress.models", Default::default()),
         }
     }
 }

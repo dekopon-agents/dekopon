@@ -18,7 +18,7 @@ principals:
 agents:
   reader:
     credentials:
-      http-probe: ["drn:secret:example/app-a", "drn:secret:example/login"]
+      http-probe: ["drn:secret:example/app-a", "drn:secret:example/login", "drn:secret:example/runner"]
   archivist:
     credentials:
       http-probe:
@@ -52,9 +52,9 @@ when { ["reader", "archivist"].contains(context.agent) };
 permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/app-a")
 when { context has transport && context.transport == "chat" };
-@id("any-runner-or-push")
+@id("any-pick-or-push")
 permit(principal, action == Dekopon::Action::"secret.use", resource)
-when { ["runner", "egress"].contains(context.selection) };
+when { ["proposed", "egress"].contains(context.selection) };
 @id("no-app-a-for-guests")
 forbid(principal, action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/app-a")
@@ -84,13 +84,12 @@ secrets:
     destinations: [api.example.com]
     source:
       kind: signedJwt
-      runnerSecret: drn:secret:example/runner
       privateKey: /absent/persona.pem
       ttl: "{{ .ttl }}"
     bindings:
       - id: login
         capabilities: [http-probe.fetch]
-        sink: vmExecStdin
+        sink: vmPrecondition
         allowedHosts: [api.example.com]
         allowedMethods: [POST]
         allowedPaths: [{ match: segmentPrefix, path: /v1 }]
@@ -143,38 +142,39 @@ credential|drn:secret:example/app-a
   capability|http-probe.fetch
   capability|http-probe.purge|write
   agent|reader|http-probe default
-  permit|any-runner-or-push|any secret, tests selection
+  permit|any-pick-or-push|any secret, tests selection
   permit|app-a-in-chat|names principal, tests transport
   permit|dekopon-broker-default-secret-use|any secret, tests selection
   forbids|1|no-app-a-for-guests
 credential|drn:secret:example/login
   capability|http-probe.fetch
   agent|reader|http-probe pick
-  permit|any-runner-or-push|any secret, tests selection
+  permit|any-pick-or-push|any secret, tests selection
   forbids|0
-  runner|drn:secret:example/runner
-    capability|http-probe.fetch
-    permit|any-runner-or-push|any secret, tests selection
-    forbids|0
 credential|drn:secret:example/not-yet
   agent|archivist|http-probe pick|UNBOUND
-  permit|any-runner-or-push|any secret, tests selection
+  permit|any-pick-or-push|any secret, tests selection
+  forbids|0
+credential|drn:secret:example/runner
+  capability|http-probe.fetch
+  agent|reader|http-probe pick
+  permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/spare|UNLISTED
   capability|http-probe.purge|write
-  permit|any-runner-or-push|any secret, tests selection
+  permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/subscription
   capability|http-probe.fetch
   egress profile|http-probe.purge
   agent|archivist|http-probe egress
-  permit|any-runner-or-push|any secret, tests selection
+  permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/vm-login
   capability|http-probe.fetch
   egress profile|http-probe.fetch
   agent|archivist|http-probe egress
-  permit|any-runner-or-push|any secret, tests selection
+  permit|any-pick-or-push|any secret, tests selection
   forbids|0
 agent|archivist|http-probe
   http-probe.fetch: no credential

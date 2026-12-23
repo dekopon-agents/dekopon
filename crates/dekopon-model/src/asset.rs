@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::{
     fmt,
@@ -131,7 +131,7 @@ impl DiskBlob {
             let directory = builder.tempdir()?;
             let file = NamedTempFile::new_in(directory.path())?;
             let owner = Owner {
-                file: Mutex::new(Some(BlobFile::Path(file))),
+                file: Mutex::new("blob.file", Some(BlobFile::Path(file))),
                 directory: Some(directory),
                 len: bytes.len(),
             };
@@ -158,7 +158,7 @@ impl DiskBlob {
             return Err(BlobError::LengthChanged);
         }
         Ok(Self(Arc::new(Owner {
-            file: Mutex::new(Some(BlobFile::Fd(file))),
+            file: Mutex::new("blob.file", Some(BlobFile::Fd(file))),
             directory: None,
             len,
         })))
@@ -270,7 +270,7 @@ impl BlobReference {
             bytes,
             id,
             sha256: Arc::new(OnceLock::new()),
-            preparation: Mutex::new(Preparation::Original),
+            preparation: Mutex::new("asset.preparation", Preparation::Original),
         }
     }
     pub fn id(&self) -> u64 {
@@ -346,7 +346,7 @@ impl Clone for BlobReference {
             bytes: self.bytes,
             id: self.id,
             sha256: Arc::clone(&self.sha256),
-            preparation: Mutex::new(*self.preparation.lock()),
+            preparation: Mutex::new("asset.preparation", *self.preparation.lock()),
         }
     }
 }

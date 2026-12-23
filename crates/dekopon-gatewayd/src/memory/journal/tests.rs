@@ -1,3 +1,4 @@
+use parking_lot::Mutex;
 use std::{
     num::{NonZeroU8, NonZeroU32},
     os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _},

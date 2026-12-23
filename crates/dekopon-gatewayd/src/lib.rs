@@ -349,8 +349,11 @@ where
     }
     let thread_owner = threads::Owner::new(shell_threads);
     let runner = Arc::new(SessionRunner {
-        pending_notices: Default::default(),
-        sealed_conversations: Default::default(),
+        pending_notices: dekopon_sync::Mutex::new("session.pending_notices", Default::default()),
+        sealed_conversations: dekopon_sync::Mutex::new(
+            "session.sealed_conversations",
+            Default::default(),
+        ),
         broker: config.broker.clone(),
         models: Arc::clone(&models),
         summaries: engine.as_ref().map(|(sender, _)| sender.clone()),

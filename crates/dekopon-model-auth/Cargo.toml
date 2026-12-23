@@ -23,7 +23,6 @@ dekopon-sync = { workspace = true, features = ["offload-tracing"] }
 getrandom = { workspace = true, features = ["std"] }
 futures-util.workspace = true
 httpdate.workspace = true
-parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +32,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 dekopon-core = { workspace = true, features = ["tls"] }
 # Cargo drops this path-only entry when it packages the crate.
 dekopon-model-auth = { path = ".", features = ["test-support"] }

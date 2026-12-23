@@ -7,7 +7,7 @@ pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -186,11 +186,14 @@ impl SlackTransport {
                 agent_status_available: AtomicBool::new(true),
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
-                questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
-                added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
-                answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
-                posted: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
-                progress_cooldown_until: Mutex::new(None),
+                questions: Mutex::new("slack.questions", Tracked::new(DEDUP_CAPACITY)),
+                added_reactions: Mutex::new(
+                    "slack.added_reactions",
+                    Tracked::new(MAX_TRACKED_REACTIONS),
+                ),
+                answers: Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
+                posted: Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
+                progress_cooldown_until: Mutex::new("slack.progress_cooldown", None),
             }),
             socket: None,
             identity: TransportIdentity::default(),
@@ -3500,7 +3503,7 @@ struct SlackThreadOwnership {
 impl SlackThreadOwnership {
     fn new(capacity: usize) -> Self {
         Self {
-            owned: Mutex::new(OwnedThreads::new(capacity)),
+            owned: Mutex::new("slack.owned", OwnedThreads::new(capacity)),
         }
     }
 
@@ -4496,11 +4499,14 @@ mod driver_tests {
             agent_status_available: AtomicBool::new(true),
             assistant_status_available: AtomicBool::new(true),
             reaction_available: AtomicBool::new(true),
-            questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
-            added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
-            answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
-            posted: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
-            progress_cooldown_until: Mutex::new(None),
+            questions: dekopon_sync::Mutex::new("slack.questions", Tracked::new(DEDUP_CAPACITY)),
+            added_reactions: dekopon_sync::Mutex::new(
+                "slack.added_reactions",
+                Tracked::new(MAX_TRACKED_REACTIONS),
+            ),
+            answers: dekopon_sync::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
+            posted: dekopon_sync::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
+            progress_cooldown_until: dekopon_sync::Mutex::new("slack.progress_cooldown", None),
         }
     }
 

@@ -419,7 +419,9 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
                 assert!(stdout.is_empty());
                 assert_eq!(status, 127);
                 assert!(
-                    stderr.contains("not granted in this conversation"),
+                    stderr.contains(
+                        "nothing in dekopon is granted in this chat. `cap --list` shows what is."
+                    ),
                     "{stderr}"
                 );
                 (json!({}), None)
@@ -1240,6 +1242,86 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
             .as_slice(),
         [ConfigError::KeyRemoved, ConfigError::Audience]
     ));
+}
+
+#[tokio::test]
+async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
+    use dekopon_test_support::{CaptureLayer, Record};
+    use tokio::io::AsyncWriteExt as _;
+    use tracing_subscriber::prelude::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (signer, _) = signing_fixture(directory.path(), AUDIENCE).await;
+    let keys = std::fs::read_to_string(directory.path().join("jwks.json")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/keys", listener.local_addr().unwrap());
+    let verifier = Verifier::new(
+        ISSUER.to_owned(),
+        AUDIENCE.to_owned(),
+        PublishedKeys::new(Location::parse(&url).unwrap(), reqwest::Client::new()),
+    );
+    let now = unix_seconds();
+    let token = signer
+        .sign_http(
+            AUDIENCE,
+            INSPECT_OPERATION,
+            &scope("reviewer", "first"),
+            now..now + 60,
+            None,
+        )
+        .unwrap();
+    let verify = || verifier.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
+    drop(dekopon_sync::report());
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let second = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let (path, _, _) = crate::tests::read_http_request_parts(&mut stream)
+            .await
+            .unwrap();
+        assert_eq!(path, "/keys");
+        let respond = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{keys}",
+                keys.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        };
+        tokio::join!(biased; verify(), respond).0
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(verify(), second)
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.unwrap().expires_at, now + 15);
+    assert_eq!(second.unwrap().expires_at, now + 15);
+    let records = capture.records();
+    let waits: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Record::Span {
+                    name: "sync.wait",
+                    ..
+                }
+            ) && r.field("sync.name") == Some("jwks.refresh")
+        })
+        .collect();
+    if tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE {
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].field("sync.kind"), Some("async_mutex"));
+        let holder = waits[0].field("sync.blocked_by").unwrap();
+        assert!(holder.contains("gateway_control/jwks.rs:"));
+        assert_ne!(waits[0].field("sync.site"), Some(holder));
+    } else {
+        assert!(waits.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

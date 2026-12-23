@@ -427,7 +427,6 @@ pub enum PolicyTarget {
 pub enum SecretSelection {
     Default,
     Proposed,
-    Runner,
     Egress,
 }
 
@@ -437,7 +436,6 @@ impl SecretSelection {
         match self {
             Self::Default => "default",
             Self::Proposed => "proposed",
-            Self::Runner => "runner",
             Self::Egress => "egress",
         }
     }

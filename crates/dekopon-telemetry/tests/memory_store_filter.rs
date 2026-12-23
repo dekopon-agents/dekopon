@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![cfg(feature = "exporter")]
 
 use std::sync::Arc;

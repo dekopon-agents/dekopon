@@ -4,16 +4,23 @@ use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
 use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
 use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::{JobId, TreeContext};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 
 use crate::{
     config::ModelConfig,
     routes::{BoundRoute, RoutingTable},
 };
 
-#[derive(Default)]
 pub(crate) struct LiveCalls {
     calls: Mutex<HashMap<InvocationId, Vec<Arc<ParentCall>>>>,
+}
+
+impl Default for LiveCalls {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new("calls.live", HashMap::new()),
+        }
+    }
 }
 
 impl LiveCalls {
@@ -256,7 +263,7 @@ mod tests {
     async fn observe_one_call() -> Observed {
         let directory = crate::tests::temporary();
         let live = Arc::new(LiveCalls::default());
-        let seen = Arc::new(Mutex::new(None));
+        let seen = Arc::new(parking_lot::Mutex::new(None));
         let claim = claim(
             "writer",
             ChatTransportKind::Local,
@@ -316,7 +323,7 @@ mod tests {
         .with_identifiers(identifiers)
         .with_participant("bob")
         .with_send_gate(SendGate::new(
-            Arc::new(tokio::sync::RwLock::new(())),
+            Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
             || SendDecision::Admit,
         ))
         .with_call_watch(watch);

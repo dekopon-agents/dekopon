@@ -84,10 +84,10 @@ async fn a_route_without_limits_allows_thirty_minutes_per_turn() {
 }
 
 #[tokio::test]
-async fn steering_defaults_to_abort_and_each_mode_survives_route_binding() {
+async fn steering_defaults_to_boundary_and_each_mode_survives_route_binding() {
     let directory = temporary();
     for (value, expected) in [
-        (None, crate::config::Steering::Abort),
+        (None, crate::config::Steering::Boundary),
         (Some("abort"), crate::config::Steering::Abort),
         (Some("boundary"), crate::config::Steering::Boundary),
         (Some("queue"), crate::config::Steering::Queue),

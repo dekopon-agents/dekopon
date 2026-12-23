@@ -1400,7 +1400,7 @@ async fn load_registry_ca_bundle(
 struct RegistryClient {
     client: reqwest::Client,
     plaintext: BTreeSet<String>,
-    tokens: Arc<parking_lot::Mutex<BTreeMap<String, RegistryToken>>>,
+    tokens: Arc<dekopon_sync::Mutex<BTreeMap<String, RegistryToken>>>,
 }
 
 #[derive(Clone)]
@@ -1526,7 +1526,7 @@ impl RegistryClient {
         Ok(Self {
             client,
             plaintext: allowed,
-            tokens: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
+            tokens: Arc::new(dekopon_sync::Mutex::new("registry.tokens", BTreeMap::new())),
         })
     }
 
@@ -2039,7 +2039,7 @@ struct ProviderStore {
     root: PathBuf,
     sha256: PathBuf,
     uid: u32,
-    usage: parking_lot::Mutex<StoreUsage>,
+    usage: dekopon_sync::Mutex<StoreUsage>,
     capacity_changed: tokio::sync::Notify,
 }
 
@@ -2092,7 +2092,7 @@ impl ProviderStore {
             root,
             sha256,
             uid: expected_uid,
-            usage: parking_lot::Mutex::default(),
+            usage: dekopon_sync::Mutex::new("registry.usage", Default::default()),
             capacity_changed: tokio::sync::Notify::new(),
         })
     }

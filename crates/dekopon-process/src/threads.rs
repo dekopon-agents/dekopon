@@ -31,6 +31,10 @@ impl ShellThreads {
         }
     }
 
+    pub fn has_capacity(&self) -> bool {
+        self.permits.available_permits() > 0
+    }
+
     pub fn reserve<const N: usize>(&self) -> Result<[ThreadPermit; N], LimitExceeded> {
         self.reserve_many(N)?
             .try_into()

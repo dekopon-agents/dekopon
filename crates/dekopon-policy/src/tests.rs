@@ -2376,11 +2376,7 @@ fn the_broker_permit_admits_only_a_default_selection_and_an_owner_forbid_still_r
         [DEFAULT_SECRET_USE_POLICY_ID]
     );
     assert_eq!(empty.policy_count(), 0);
-    for selection in [
-        SecretSelection::Proposed,
-        SecretSelection::Runner,
-        SecretSelection::Egress,
-    ] {
+    for selection in [SecretSelection::Proposed, SecretSelection::Egress] {
         let refused = empty.authorize(selected_secret_request("cpetersen", selection, session()));
         assert!(!refused.allowed, "{selection:?}: {refused:?}");
     }
@@ -2404,7 +2400,7 @@ fn the_broker_permit_admits_only_a_default_selection_and_an_owner_forbid_still_r
 }
 
 #[test]
-fn a_fence_on_default_selections_admits_the_default_and_refuses_the_other_three() {
+fn a_fence_on_default_selections_admits_the_default_and_refuses_other_selections() {
     let fenced = PolicyEngine::new(
         r#"@id("any-secret")
            permit(principal, action == Dekopon::Action::"secret.use", resource);
@@ -2417,7 +2413,6 @@ fn a_fence_on_default_selections_admits_the_default_and_refuses_the_other_three(
     for (selection, admitted) in [
         (SecretSelection::Default, true),
         (SecretSelection::Proposed, false),
-        (SecretSelection::Runner, false),
         (SecretSelection::Egress, false),
     ] {
         let decision = fenced.authorize(selected_secret_request("cpetersen", selection, session()));

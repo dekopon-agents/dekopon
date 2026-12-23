@@ -5,7 +5,7 @@ use dekopon_agent::{
     prompt::{ArrivalSource, CancellationProbe, Handoff, Seal},
 };
 use dekopon_process::{CancelHandle, CancelSignal, SubagentSummary};
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use tokio::sync::watch;
 
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
@@ -47,10 +47,13 @@ impl Subagent {
             child: Arc::new(Self {
                 model: model.to_owned(),
                 cutoff,
-                state: Mutex::new(State::Open {
-                    waiting: Vec::new(),
-                    interrupts: 0,
-                }),
+                state: Mutex::new(
+                    "subagent.state",
+                    State::Open {
+                        waiting: Vec::new(),
+                        interrupts: 0,
+                    },
+                ),
                 interrupt: watch::channel(false).0,
                 stop,
             }),

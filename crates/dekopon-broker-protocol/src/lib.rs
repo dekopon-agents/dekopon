@@ -1133,7 +1133,6 @@ fn run_response(
         RunOutcome::Held { .. } => Err(ClientError::UnexpectedResponse),
         outcome @ (RunOutcome::Rendered { .. }
         | RunOutcome::Refused { .. }
-        | RunOutcome::NotGranted { .. }
         | RunOutcome::NotFound
         | RunOutcome::Invoked { .. }) => Ok(RunResponse {
             outcome,
@@ -1192,9 +1191,6 @@ pub enum RunOutcome {
     Refused {
         error: ComponentFailure,
     },
-    NotGranted {
-        capability: CapabilityId,
-    },
     NotFound,
     Invoked {
         capability: CapabilityId,
@@ -1232,15 +1228,6 @@ pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
         _ => {}
     }
     reason
-}
-
-/// The shell's stderr when `word` proposes `capability` and the session lacks it.
-#[must_use]
-pub fn not_granted_stderr(word: &str, capability: &CapabilityId) -> String {
-    let reason = format!(
-        "dekopon-shell: {word}: requires capability {capability}, which is not granted in this session"
-    );
-    pre_execution_denial(capability.as_str(), reason) + "\n"
 }
 
 pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
