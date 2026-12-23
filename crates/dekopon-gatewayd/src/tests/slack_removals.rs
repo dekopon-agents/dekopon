@@ -10,12 +10,19 @@ const ROOT: &str = "1700000000.000001";
 const POSTED: &str = "1700000000.000100";
 const PAUSE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
 enum Reply {
     Taken,
     Throttled,
+    ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
     Refused(&'static str),
     Never,
+}
+
+fn throttled(wait: Duration) -> String {
+    format!(
+        "429 Too Many Requests\r\nRetry-After: {}\r\n",
+        wait.as_secs()
+    )
 }
 
 struct ScriptedSlack {
@@ -62,13 +69,11 @@ impl ScriptedSlack {
                                 "ok": true, "channel": body["channel"], "ts": POSTED, "messages": []
                             }),
                         ),
-                        Reply::Throttled => (
-                            format!(
-                                "429 Too Many Requests\r\nRetry-After: {}\r\n",
-                                PAUSE.as_secs()
-                            ),
-                            Value::Null,
-                        ),
+                        Reply::Throttled => (throttled(PAUSE), Value::Null),
+                        Reply::ThrottledOnRelease(released, wait) => {
+                            released.notified().await;
+                            (throttled(wait), Value::Null)
+                        }
                         Reply::Refused(code) => (
                             "200 OK\r\n".to_owned(),
                             json!({ "ok": false, "error": code }),
@@ -245,6 +250,76 @@ async fn a_throttled_edit_in_one_chat_holds_back_no_other_kind_of_call_in_anothe
     );
     assert_eq!(slack_api.of("chat.update").len(), 1);
     assert_eq!(slack_api.of("conversations.replies").len(), 1);
+}
+
+#[tokio::test]
+async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
+    let short = Duration::from_secs(1);
+    for waits in [[PAUSE, short], [short, PAUSE]] {
+        let (capture, _guard) = capture_spans();
+        let refusals = waits.map(|wait| (Arc::new(tokio::sync::Notify::new()), wait));
+        let releases = refusals.clone().map(|(release, _)| release);
+        let slack_api = ScriptedSlack::start(move |_, nth| match refusals.get(nth - 1) {
+            Some((release, wait)) => Reply::ThrottledOnRelease(Arc::clone(release), *wait),
+            None => Reply::Taken,
+        });
+        let driver = slack(&slack_api.base).driver();
+        let progress = driver.progress().expect("Slack edits its progress");
+        let line = fixture_liveness()[&ConversationKind::DirectMessage]
+            .templates
+            .working(ProgressDetail::Plain, &Default::default());
+        let (first, second) = (progress_message("d0123abc"), progress_message("d0456def"));
+
+        // Both calls are out before either answer, and the first answer is handled before the second.
+        tokio::join!(
+            async {
+                progress
+                    .edit(&first, &line, false)
+                    .await
+                    .expect_err("Slack asks for a pause");
+                releases[1].notify_one();
+            },
+            async {
+                slack_api.reached("chat.update", 1).await;
+                progress
+                    .edit(&second, &line, false)
+                    .await
+                    .expect_err("Slack asks for a pause");
+            },
+            async {
+                slack_api.reached("chat.update", 2).await;
+                releases[0].notify_one();
+            },
+        );
+        let started = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_slack_cooldown_started"),
+                ("slack.method", "chat.update"),
+            ],
+        );
+        assert_eq!(
+            started
+                .iter()
+                .map(|event| event.field("cooldown_ms").map(str::to_owned))
+                .collect::<Vec<_>>(),
+            waits.map(|wait| Some(wait.as_millis().to_string()))
+        );
+
+        pass(Duration::from_secs(2)).await;
+        let held = progress.edit(&first, &line, false).await;
+        assert!(
+            matches!(held, Err(TransportError::ProgressCooldown)),
+            "the longer wait holds after {waits:?}: {held:?}"
+        );
+        assert_eq!(slack_api.of("chat.update").len(), 2);
+
+        pass(PAUSE).await;
+        progress
+            .edit(&first, &line, false)
+            .await
+            .expect("the pause has ended");
+    }
 }
 
 #[tokio::test]
