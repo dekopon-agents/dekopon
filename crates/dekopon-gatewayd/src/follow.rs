@@ -1328,10 +1328,10 @@ mod tests {
         assert_unresolved_follow_refusal(
             dekopon_broker_protocol::RunOutcome::Rendered {
                 stdout: String::new(),
-                stderr: "dekopon-shell: follow: not granted in this conversation\n".to_owned(),
+                stderr: "dekopon-shell: follow: nothing in follow is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                 status: 127,
             },
-            "dekopon-shell: follow: not granted in this conversation",
+            "dekopon-shell: follow: nothing in follow is granted in this chat. `cap --list` shows what is.",
         )
         .await;
     }

@@ -57,6 +57,14 @@ pub(crate) fn probe_listing() -> ResponseEnvelope {
     )
 }
 
+pub(crate) fn refused_command(stderr: &str) -> ResponseEnvelope {
+    ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+        stdout: String::new(),
+        stderr: stderr.to_owned(),
+        status: 127,
+    })
+}
+
 pub(crate) fn upper_proposal(text: &str) -> ResponseEnvelope {
     ResponseEnvelope::command_run(
         serde_json::from_value(json!({

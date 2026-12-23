@@ -448,7 +448,7 @@ impl SecretUseGrant {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
-                    | SecretSinkKind::VmExecStdin,
+                    | SecretSinkKind::VmPrecondition,
                     HttpPathRule::Exact { .. } | HttpPathRule::SegmentPrefix { .. },
                 ) => {}
             }
@@ -462,7 +462,7 @@ impl SecretUseGrant {
             (
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBot
-                | SecretSinkKind::VmExecStdin
+                | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile,
                 None,
             ) => {}

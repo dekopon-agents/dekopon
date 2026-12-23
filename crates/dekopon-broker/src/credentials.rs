@@ -219,7 +219,6 @@ pub struct CredentialRow {
     pub egress_profiles: Vec<CapabilityId>,
     pub agents: Vec<CredentialListing>,
     pub policies: Vec<SecretUsePolicy>,
-    pub runners: Vec<CredentialRow>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -294,10 +293,6 @@ impl CredentialRow {
         write!(formatter, "\n{indent}forbids\t{}", forbids.len())?;
         if !forbids.is_empty() {
             write!(formatter, "\t{}", forbids.join(", "))?;
-        }
-        for runner in &self.runners {
-            write!(formatter, "\n{indent}runner\t{}", runner.secret)?;
-            runner.details(formatter, &format!("{indent}  "))?;
         }
         Ok(())
     }
@@ -403,9 +398,6 @@ impl SecretCatalog {
         capability: &CapabilityId,
         secret: &SecretDrn,
     ) -> Option<&SecretUseBinding> {
-        if self.reserved_runner_secrets.contains(secret) {
-            return None;
-        }
         self.bindings.iter().find(|binding| {
             &binding.secret == secret
                 && binding.capabilities.contains(capability)
@@ -413,7 +405,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot => true,
-                    SecretSinkKind::VmExecStdin | SecretSinkKind::VmEgressProfile => false,
+                    SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
                 }
         })
     }
@@ -429,10 +421,9 @@ impl SecretCatalog {
             CredentialRole::Default => self.http_binding(capability, secret).is_some(),
             CredentialRole::Pick => {
                 self.http_binding(capability, secret).is_some()
-                    || (self
-                        .binding_for_sink(capability, secret, SecretSinkKind::VmExecStdin)
+                    || self
+                        .binding_for_sink(capability, secret, SecretSinkKind::VmPrecondition)
                         .is_some()
-                        && self.runner_binding(capability, secret).is_some())
             }
             CredentialRole::Egress => {
                 set.egress_profile
@@ -526,20 +517,6 @@ impl SecretCatalog {
 pub(crate) struct SelectedSecret<'a> {
     pub(crate) binding: &'a SecretUseBinding,
     pub(crate) selection: SecretSelection,
-    pub(crate) runner: Option<SecretUseProposal>,
-}
-
-impl SelectedSecret<'_> {
-    pub(crate) fn uses<'a>(
-        &'a self,
-        proposal: &'a SecretUseProposal,
-    ) -> impl Iterator<Item = (&'a SecretUseProposal, SecretSelection)> {
-        std::iter::once((proposal, self.selection)).chain(
-            self.runner
-                .as_ref()
-                .map(|runner| (runner, SecretSelection::Runner)),
-        )
-    }
 }
 
 impl Broker {
@@ -559,31 +536,30 @@ impl Broker {
         capability: &CapabilityId,
         proposal: &SecretUseProposal,
     ) -> Option<SelectedSecret<'_>> {
+        let binding = self
+            .secrets
+            .bindings
+            .iter()
+            .find(|binding| binding.matches(capability, proposal))?;
+        self.select_binding(actor, capability, binding)
+    }
+
+    pub(crate) fn select_binding<'a>(
+        &self,
+        actor: &Actor,
+        capability: &CapabilityId,
+        binding: &'a SecretUseBinding,
+    ) -> Option<SelectedSecret<'a>> {
         let set = self.constraints.get(capability)?;
         let list = self.constraints.listed(actor, &set.provider)?;
-        let binding = self.secrets.binding(capability, proposal)?;
         let selection = if self.secrets.default_binding(list, capability) == Some(binding) {
             SecretSelection::Default
-        } else if list.pick.contains(proposal.secret()) {
+        } else if list.pick.contains(&binding.secret) {
             SecretSelection::Proposed
         } else {
             return None;
         };
-        let runner = match proposal {
-            SecretUseProposal::VmExecStdin { secret } => Some(
-                self.secrets
-                    .runner_binding(capability, secret)
-                    .and_then(SecretUseBinding::proposal)?,
-            ),
-            SecretUseProposal::HttpBearer { .. }
-            | SecretUseProposal::HttpBasic { .. }
-            | SecretUseProposal::HttpBot { .. } => None,
-        };
-        Some(SelectedSecret {
-            binding,
-            selection,
-            runner,
-        })
+        Some(SelectedSecret { binding, selection })
     }
 
     #[must_use]
@@ -636,27 +612,12 @@ impl Broker {
             .collect::<BTreeSet<_>>()
         {
             let listed = listings.get(secret);
-            let mut personas = self
-                .secrets
-                .jwt_runners
-                .iter()
-                .filter(|(_, runner)| *runner == secret)
-                .map(|(persona, _)| persona)
-                .peekable();
-            let derived = personas.peek().is_some();
-            if listed.is_none() && !personas.any(|persona| listings.contains_key(persona)) {
+            if listed.is_none() {
                 warnings.push(CredentialWarning::Unlisted {
                     secret: secret.clone(),
                 });
             }
-            if derived && listed.is_none() {
-                continue;
-            }
-            let mut row = self.credential_row(secret, listed.cloned().unwrap_or_default());
-            if let Some(runner) = self.secrets.jwt_runners.get(secret) {
-                row.runners.push(self.credential_row(runner, Vec::new()));
-            }
-            credentials.push(row);
+            credentials.push(self.credential_row(secret, listed.cloned().unwrap_or_default()));
         }
         CredentialAccess {
             credentials,
@@ -725,7 +686,6 @@ impl Broker {
             egress_profiles,
             agents,
             policies,
-            runners: Vec::new(),
         }
     }
 }
