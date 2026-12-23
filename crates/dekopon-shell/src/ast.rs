@@ -210,7 +210,7 @@ pub enum WordPart {
 pub enum Parameter {
     Named {
         name: String,
-        indices: Vec<Index>,
+        index: Option<Index>,
         modifier: Modifier,
         length: bool,
     },

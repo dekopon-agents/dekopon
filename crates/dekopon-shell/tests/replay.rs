@@ -152,7 +152,7 @@ fn nestedset_and_gylmar() -> [Recipe; 5] {
     [
         Recipe {
             name: "R1 nestedset selector",
-            script: "set -e; pr=$(gh pr view 42 -R owner/repo); gh content view path -R owner/repo --ref \"${pr[headSha]}\"",
+            script: "set -e; pr=$(gh pr view 42 -R owner/repo); gh content view path -R owner/repo --ref \"$(echo \"$pr\" | jq -r .headSha)\"",
             calls: vec![
                 call("gh", &["pr", "view", "42", "-R", "owner/repo"], None),
                 call(
@@ -302,7 +302,7 @@ fn xavier_and_jobs() -> [Recipe; 6] {
         },
         Recipe {
             name: "R14 gylmar job selector",
-            script: "job=$(ssh --run); ssh --job \"${job[jobId]}\"",
+            script: "job=$(ssh --run); ssh --job \"$(echo \"$job\" | jq -r .jobId)\"",
             calls: vec![
                 call("ssh", &["--run"], None),
                 call("ssh", &["--job", "job-7"], None),
@@ -311,7 +311,7 @@ fn xavier_and_jobs() -> [Recipe; 6] {
         },
         Recipe {
             name: "R15 ville same-script polling",
-            script: "job=$(ssh --run); sleep 0; ssh --job \"${job[jobId]}\"",
+            script: "job=$(ssh --run); sleep 0; ssh --job \"$(echo \"$job\" | jq -r .jobId)\"",
             calls: vec![
                 call("ssh", &["--run"], None),
                 call("ssh", &["--job", "job-7"], None),
@@ -320,7 +320,7 @@ fn xavier_and_jobs() -> [Recipe; 6] {
         },
         Recipe {
             name: "R16 xavier same-script polling",
-            script: "job=$(ssh --run); ssh --secret drn:secret:vm-runner/xavier-whatsapp-token --job \"${job[jobId]}\"",
+            script: "job=$(ssh --run); ssh --secret drn:secret:vm-runner/xavier-whatsapp-token --job \"$(echo \"$job\" | jq -r .jobId)\"",
             calls: vec![
                 call("ssh", &["--run"], None),
                 call(
@@ -371,6 +371,9 @@ fn ifs_recipes() -> [Recipe; 3] {
 
 #[test]
 fn deployed_recipes_run_offline_with_exact_arguments_stdin_and_order() {
+    let _already_set = dekopon_shell::set_jq_worker_executable(
+        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
+    );
     for case in nestedset_and_gylmar()
         .into_iter()
         .chain(ville_and_whatsapp())

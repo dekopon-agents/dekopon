@@ -38,6 +38,9 @@ mod assignments;
 #[path = "grammar/arrays.rs"]
 mod arrays;
 
+#[path = "grammar/captures.rs"]
+mod captures;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -83,11 +86,6 @@ impl Fixture {
                     message: "probe: object takes --key value pairs".to_owned(),
                 }),
             },
-            ["json-text"] => Err(CommandRun::Rendered {
-                stdout: "{\"headSha\":\"0123456789012345678901234567890123456789\"}\n".to_owned(),
-                stderr: String::new(),
-                status: 0,
-            }),
             ["list"] => proposal("fixture.list", json!({})),
             ["null"] => proposal("fixture.null", json!({})),
             ["fetch"] => proposal("http-probe.fetch", json!({})),
@@ -406,21 +404,6 @@ fn assigns_and_expands_variables() {
 }
 
 #[test]
-fn appending_text_to_a_captured_json_value_is_refused_and_keeps_the_value() {
-    for capture in ["probe list", "probe object --a one"] {
-        let kept = output(&format!("x=$({capture}); echo \"$x\""));
-        let outcome = run(&format!("x=$({capture}); x+=y; echo $?; echo \"$x\""));
-        assert_eq!(
-            outcome.output,
-            format!(
-                "dekopon-shell: `x+=text` would append to JSON text; append an element with `x+=(text)`\n1\n{kept}"
-            ),
-            "{capture}"
-        );
-    }
-}
-
-#[test]
 fn an_append_reads_the_variable_after_its_word_is_expanded() {
     for (script, expected) in [
         ("unset x; x+=${x:=a}; echo \"$x\"", "aa"),
@@ -446,20 +429,6 @@ fn an_append_reads_the_variable_after_its_word_is_expanded() {
         ),
     ] {
         assert_eq!(output(script), expected, "{script}");
-    }
-}
-
-#[test]
-fn an_append_to_an_unset_variable_assigns_as_equals_does() {
-    for script in [
-        "unset u; u+=$(probe list); u+=y; echo $?",
-        "f() { u+=y; echo $?; }; unset u; u+=$(probe list) f",
-    ] {
-        assert_eq!(
-            run(script).output,
-            "dekopon-shell: `u+=text` would append to JSON text; append an element with `u+=(text)`\n1",
-            "{script}"
-        );
     }
 }
 
@@ -756,20 +725,6 @@ fn a_global_reassigned_inside_a_substitution_frees_room_for_another_value() {
 }
 
 #[test]
-fn a_capture_keyed_by_serde_jsons_private_raw_value_token_stays_text() {
-    for text in [
-        r#"{"$serde_json::private::RawValue":"[1,2]"}"#,
-        r#"{"$serde_json::private::RawValu\u0065":"[1,2]"}"#,
-    ] {
-        let outcome = run(&format!(
-            "x=$(echo '{text}'); echo \"[${{x[1]}}]\"; echo \"$x\""
-        ));
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(outcome.output, format!("[]\n{text}"));
-    }
-}
-
-#[test]
 fn capture_reduction_charges_the_combined_value_before_allocation() {
     let outcome = run_with(
         "v=$(printf a; printf b; printf c; printf d)",
@@ -862,11 +817,10 @@ fn a_word_of_repeated_references_is_refused_once_it_passes_the_value_budget() {
 
 #[test]
 fn discarded_replacements_and_index_keys_release_their_charge_before_the_next_expansion() {
-    let s =
-        "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done; a=$(printf '[\"x\"]')";
+    let s = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done; a=(x)";
     let replaced = "${s//x/x}".repeat(8);
     let keyed = "${a[\"$s\"]}".repeat(16);
-    let empty = "${a[${s//x/x}][@]}".repeat(16);
+    let empty = "${a[${s//x/x}]}".repeat(16);
     for script in [
         format!("{s}; true \"{replaced}\"; echo done"),
         format!("{s}; true {keyed}; echo done"),
@@ -892,7 +846,7 @@ fn discarded_default_words_case_patterns_and_alternates_release_their_charge() {
     let wide = "x".repeat(18_200);
     for script in [
         format!("{doubled}; true ${{unset:-{replaced}}}; echo done"),
-        format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); true {nested}; echo done"),
+        format!("{doubled}; a=(\"$s\"); true {nested}; echo done"),
         format!("s={wide}; case z in ${{s//x/x}}) echo hit;; *) echo done;; esac"),
     ] {
         let outcome = run_with(
@@ -931,7 +885,7 @@ fn strip_and_replace_reuse_the_charge_of_a_joined_source() {
         "${a[*]//${a[*]}/x}",
     ] {
         let outcome = run_with(
-            &format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); y={expansion}; echo done"),
+            &format!("{doubled}; a=(\"$s\"); y={expansion}; echo done"),
             Limits {
                 max_value_bytes: 1024 * 1024,
                 ..Limits::default()
@@ -1637,22 +1591,6 @@ fn division_by_zero_is_recoverable_not_fatal() {
 }
 
 #[test]
-fn command_substitution_preserves_structure_only_as_a_whole_rhs() {
-    assert_eq!(
-        output("pr=$(probe json-text); printf '%s' \"${pr[headSha]}\""),
-        "0123456789012345678901234567890123456789"
-    );
-    assert_eq!(
-        output(r#"r=$(probe object --status 200); echo ${r[status]}"#),
-        "200"
-    );
-    assert_eq!(
-        output(r#"r="x$(probe object --status 200)"; echo $r"#),
-        r#"x{"status":200}"#
-    );
-}
-
-#[test]
 fn a_capture_honors_the_newline_a_command_suppressed() {
     assert_eq!(
         output(r#"v=$(printf '%s' a; printf '%s' b); echo "$v""#),
@@ -1667,34 +1605,6 @@ fn a_capture_honors_the_newline_a_command_suppressed() {
     assert_eq!(
         output(r#"v=$(echo a; printf '%s' b); echo "$v" | wc -l"#),
         "2".to_owned()
-    );
-}
-
-#[test]
-fn indexing_is_backed_by_real_json() {
-    assert_eq!(
-        output(r#"o=$(probe object --a 1 --b 2); echo ${o[b]}"#),
-        "2"
-    );
-    assert_eq!(
-        output(r#"a=$(probe object --x 10 | jq '[.x, 20]'); echo ${a[1]}"#),
-        "20"
-    );
-    assert_eq!(
-        output(r#"a=$(probe object --x 10 | jq '[.x]'); echo "[${a[9]}]""#),
-        "[]"
-    );
-}
-
-#[test]
-fn unquoted_arrays_expand_element_by_element() {
-    assert_eq!(
-        output(r#"a=$(probe object --x x --y y | jq '[.x,.y]'); count() { echo $#; }; count $a"#),
-        "2"
-    );
-    assert_eq!(
-        output(r#"s="one two"; count() { echo $#; }; count $s"#),
-        "2"
     );
 }
 
@@ -2608,38 +2518,6 @@ fn the_clock_is_not_a_command_this_shell_has() {
 }
 
 #[test]
-fn array_expansion_is_backed_by_real_json() {
-    assert_eq!(
-        output(
-            r#"arr=$(probe object --a x --b y | jq '[.a,.b]')
-for item in "${arr[@]}"; do echo "[$item]"; done"#
-        ),
-        "[x]\n[y]"
-    );
-    assert_eq!(
-        output(
-            r#"arr=$(probe object --a x --b y | jq '[.a,.b]')
-echo "${arr[*]}""#
-        ),
-        "x y"
-    );
-    assert_eq!(
-        output(
-            r#"arr=$(probe object --a x --b y | jq '[.a,.b]')
-echo ${#arr[@]}"#
-        ),
-        "2"
-    );
-    assert_eq!(
-        output(
-            r#"arr=$(probe object --a "one two" | jq '[.a]')
-for item in "${arr[@]}"; do echo "[$item]"; done"#
-        ),
-        "[one two]"
-    );
-}
-
-#[test]
 fn while_read_walks_every_line_and_then_stops() {
     assert_eq!(
         output(r#"probe fetch | jq -r .bodyText | while read line; do echo "[$line]"; done"#),
@@ -2915,7 +2793,7 @@ fn double_brackets_add_the_connectives_single_ones_lack() {
 fn an_unquoted_expansion_inside_double_brackets_is_one_word() {
     assert_eq!(
         output(
-            r#"v=$(probe object --a "one two" | jq '[.a]')
+            r#"v="one two"
 [[ -n $v ]] && echo held"#
         ),
         "held"
@@ -3035,30 +2913,13 @@ fn default_and_alternate_expansions_follow_bash_including_the_colon() {
     assert_eq!(output("echo \"[${missing:+present}]\""), "[]");
 
     assert_eq!(output("y=inner\necho ${x:-$y}"), "inner");
-    assert_eq!(
-        output("v=${x:-$(probe object --a 1)}\necho ${v[a]}"),
-        "1",
-        "a bare substitution default keeps its structure"
-    );
-}
-
-#[test]
-fn a_whole_right_hand_side_expansion_keeps_the_value_it_names() {
-    assert_eq!(
-        output("obj=$(probe object --a 1)\ncopy=$obj\necho ${copy[a]}"),
-        "1"
-    );
-    assert_eq!(
-        output("obj=$(probe object --a 1)\njoined=x$obj\necho $joined"),
-        r#"x{"a":1}"#
-    );
 }
 
 #[test]
 fn assign_expansion_binds_the_name_it_substituted_for() {
     assert_eq!(output("echo ${x:=first}\necho $x"), "first\nfirst");
     assert_eq!(output("x=kept\necho ${x:=other}\necho $x"), "kept\nkept");
-    let outcome = run("obj=$(probe object --a 1)\necho ${obj[b]:=x}");
+    let outcome = run("a=(x)\necho ${a[1]:=y}");
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
     assert!(outcome.output.contains("cannot assign through an index"));
 }
@@ -3085,7 +2946,6 @@ fn a_required_expansion_ends_the_script_rather_than_carrying_on_empty() {
 fn length_counts_what_the_value_actually_is() {
     assert_eq!(output("x=hello\necho ${#x}"), "5");
     assert_eq!(output("echo ${#missing}"), "0");
-    assert_eq!(output("obj=$(probe object --a 1 --b 2)\necho ${#obj}"), "2");
     assert_eq!(output("x=héllo\necho ${#x}"), "5");
 }
 
@@ -3237,7 +3097,7 @@ fn a_fatal_diagnostic_is_never_swallowed_by_a_redirection() {
 
 #[test]
 fn a_redirection_target_still_has_to_be_one_word() {
-    let outcome = run("x=$(probe object --a one --b two | jq '[.a,.b]')\necho hi > $x");
+    let outcome = run("x='one two'\necho hi > $x");
     assert_ne!(outcome.exit_code, ExitCode::SUCCESS);
     assert!(
         outcome.output.contains("exactly one buffer name"),
@@ -3859,7 +3719,7 @@ for group in 1 2 3; do
   inner=0
   while [ $inner -lt 3 ]; do
     r=$(probe object --group $group --inner $inner)
-    echo ${r[group]}-${r[inner]}
+    echo \"$r\" | jq -r '\"\\(.group)-\\(.inner)\"'
     inner=$(( inner + 1 ))
   done
 done
@@ -5660,16 +5520,6 @@ fn unquoted_strings_and_substitutions_split_every_default_ifs_character() {
 }
 
 #[test]
-fn unquoted_array_elements_split_using_ifs() {
-    for expansion in ["$v", "${v[@]}"] {
-        let script = format!(
-            r#"v=$(printf '["a b","c d"]' | jq '.'); f() {{ echo $#; for word in "$@"; do echo "<$word>"; done; }}; f {expansion}"#
-        );
-        assert_eq!(output(&script), "4\n<a>\n<b>\n<c>\n<d>", "{expansion}");
-    }
-}
-
-#[test]
 fn assigning_ifs_configures_field_splitting() {
     assert_eq!(
         output(
@@ -5706,14 +5556,6 @@ fn selected_modifier_words_preserve_their_quote_protection_and_assign_once() {
             r#"f() { echo $#; for word in "$@"; do echo "<$word>"; done; }; f ${x:-" a b "}; f ${x:-a\ b}; f ${x:=' a b '}; f ${x:+" c d "}; echo "[$x]"; f ${missing:-${also_missing:-" n o "}}; produce() { echo evaluated >&2; printf ' e f '; }; f ${y:=$(produce)}; echo "[$y]""#
         ),
         "1\n< a b >\n1\n<a b>\n2\n<a>\n<b>\n1\n< c d >\n[ a b ]\n1\n< n o >\nevaluated\n2\n<e>\n<f>\n[ e f ]"
-    );
-}
-
-#[test]
-fn dynamic_json_indices_preserve_whitespace() {
-    assert_eq!(
-        output(r#"obj=$(printf '{"a  b":"v"}' | jq '.'); key='a  b'; echo "${obj[$key]}""#),
-        "v"
     );
 }
 
@@ -5757,30 +5599,12 @@ fn quoted_modifier_words_preserve_substitution_newlines() {
 }
 
 #[test]
-fn quoted_json_indices_keep_their_existing_substitution_text() {
-    assert_eq!(
-        output(
-            r#"obj=$(printf '{"a b":"space","a\\nb":"newline"}' | jq '.'); echo "${obj[$(printf 'a\nb')]}""#
-        ),
-        "space"
-    );
-}
-
-#[test]
 fn literal_local_assignments_keep_values_while_expanded_command_names_split() {
     assert_eq!(
         output(
             r#"v='a  b'; f() { local x=$v; echo "<$x>"; }; f; g() { cmd=local; $cmd x=$v; echo "<$x>"; }; g"#
         ),
         "<a  b>\n<a>"
-    );
-}
-
-#[test]
-fn local_array_expansions_keep_their_existing_element_words() {
-    assert_eq!(
-        output(r#"v=$(printf '["a b","c d"]' | jq '.'); f() { local x=$v; echo "<$x>"; }; f"#),
-        "<a b>"
     );
 }
 
@@ -5925,25 +5749,6 @@ fn prefix_and_suffix_patterns_preserve_nested_default_substitution_newlines() {
 }
 
 #[test]
-fn captured_json_arrays_keep_their_dialect_after_indexed_writes() {
-    for (script, expected) in [
-        (
-            "x=$(jq -nc '[1,2]'); x+=(3); x[0]=9; echo $x; echo ${#x}",
-            "9 2 3\n3",
-        ),
-        ("x=$(jq -nc '[1,2]'); x[-1]+=0; echo \"$x\"", "1 20"),
-    ] {
-        let outcome = run(script);
-        assert_eq!(
-            outcome.exit_code,
-            ExitCode::SUCCESS,
-            "{script}: {outcome:?}"
-        );
-        assert_eq!(outcome.output, expected, "{script}");
-    }
-}
-
-#[test]
 fn array_refusals_name_the_form_and_stop_the_script() {
     for (script, code, expected) in [
         (
@@ -5960,16 +5765,6 @@ fn array_refusals_name_the_form_and_stop_the_script() {
             "a=(x | y); echo after",
             ExitCode::SYNTAX,
             "dekopon-shell: syntax error: line 1: expected `)` to close the array list `a=( ... )`, found |; a list holds only words and `[subscript]=value` items",
-        ),
-        (
-            "x=$(jq -nc '[1]'); x[3]=y || echo handled; echo after",
-            ExitCode::SYNTAX,
-            "dekopon-shell: x[3]: a JSON array has no holes; set an index up to 1, or append with `x+=(value)`",
-        ),
-        (
-            "o=$(jq -nc '{}'); o[0]=x; echo after",
-            ExitCode::SYNTAX,
-            "dekopon-shell: o: cannot index a JSON object as an array",
         ),
         (
             "a[1.5]=x; echo after",

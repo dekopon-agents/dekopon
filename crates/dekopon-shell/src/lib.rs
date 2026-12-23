@@ -1132,7 +1132,7 @@ mod tests {
             &tree,
         );
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(*invoker.retained.lock(), vec![49, 73]);
+        assert_eq!(*invoker.retained.lock(), vec![50, 74]);
         assert_eq!(tree.value_bytes(), 0);
     }
 
@@ -1226,22 +1226,22 @@ mod tests {
             (
                 128,
                 "x=$(printf abcdefgh); retained; x=a; retained; unset x; retained",
-                vec![56, 49, 32],
+                vec![57, 50, 33],
             ),
             (
                 128,
                 "printf abcdefgh > buf; retained; : > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![40, 32, 40, 32],
+                vec![41, 33, 41, 33],
             ),
             (
                 128,
                 "render > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![40, 48, 32],
+                vec![41, 49, 33],
             ),
             (
                 128,
                 "cat <<EOF\n$(printf abcdefgh)\nEOF\nretained",
-                vec![32],
+                vec![33],
             ),
         ] {
             let limits = Limits {
