@@ -471,6 +471,9 @@ impl BufferedHttpClient {
             "error.message" = tracing::field::Empty,
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
+            "agent.message.route" = tracing::field::Empty,
+            "agent.message.to" = tracing::field::Empty,
+            "agent.message.bytes" = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );

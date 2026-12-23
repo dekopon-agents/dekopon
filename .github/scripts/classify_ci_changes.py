@@ -120,6 +120,7 @@ def _classify_tip_path(path: str) -> dict[str, bool]:
     if (
         path.startswith("examples/conditional-write/")
         or re.fullmatch(r"examples/slack/[^/]+\.yaml", path)
+        or path.startswith("examples/mail-server/")
         or path.startswith("examples/standalone-gateways/")
         or path.startswith("examples/vm-login/")
         or path.startswith("examples/whatsapp/")

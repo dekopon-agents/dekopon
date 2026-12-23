@@ -159,6 +159,9 @@ when the request names no valid owner, as in `/repositories/<id>`. GraphQL names
 `variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
 effect, so deny `/graphql` where the owner must hold.
 
+A mail server takes mail for anyone, and every JMAP request posts to `/jmap`, so fence each mail
+capability on `context.request.mail.to` ([example](../examples/mail-server/policies.cedar)).
+
 Cedar sees the request. Upstream token scope bounds what the endpoint does.
 
 ## Example
@@ -185,5 +188,3 @@ forbid(principal, action == Dekopon::Action::"gh.pull-request.comment", resource
 when { context has request }
 unless { context.request has github && context.request.github.owner == "dekopon-agents" };
 ```
-
-A direct peer, another gateway or another agent matches neither permit.

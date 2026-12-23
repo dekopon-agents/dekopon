@@ -8,6 +8,7 @@ mod credentials;
 mod env_file;
 mod examples;
 mod ipc_process;
+mod mail_server;
 mod probe;
 mod provider_skills;
 mod registry_ca_bundle;

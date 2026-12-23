@@ -994,6 +994,157 @@ async fn broker_request_policy_narrows_untemplated_post_and_admits_json_reply() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_mail_request_span_names_its_reader_and_size_and_never_its_text() {
+    dekopon_broker_host::enable_test_component_memoization();
+    use dekopon_test_support::CaptureLayer;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("HTTP provider loads");
+    let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    let uri = format!("http://{}/jmap", server.authority());
+    let mut constraints = loopback_constraints(server.authority());
+    constraints
+        .http
+        .as_mut()
+        .expect("HTTP grant")
+        .allowed_methods = vec!["POST".to_owned()];
+    let policies = format!(
+        "{}\n{}",
+        http_policy("caller", "provider-test", "http-probe.fetch"),
+        r#"@id("mail-pair")
+            forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+            when { context has request }
+            when { context.request has mail }
+            unless { context.request.mail.to == "reviewer@bob.example.test" };"#
+    );
+    let broker = TestBroker::new(
+        "broker-mail-span",
+        registry,
+        http_probe_engine(&policies),
+        catalog([("http-probe.fetch", set("http-probe", constraints))]),
+    )
+    .build()
+    .expect("mail fence loads");
+    let mail = |to: &str, extra: serde_json::Value| {
+        let mut draft = json!({
+            "mailboxIds": {"d": true}, "keywords": {"$seen": true},
+            "from": [{"email": "planner@alice.example.test"}], "to": [{"email": to}],
+            "subject": "SENTINEL-SUBJECT",
+            "textBody": [{"partId": "text", "type": "text/plain"}],
+            "bodyValues": {"text": {"value": "SENTINEL-TEXT"}},
+        });
+        draft
+            .as_object_mut()
+            .expect("draft")
+            .extend(extra.as_object().expect("extra fields").clone());
+        json!({"using": [], "methodCalls": [
+            ["Email/set", {"accountId": "a", "create": {"draft": draft}}, "0"],
+            ["EmailSubmission/set", {"accountId": "a", "create": {"send": {
+                "emailId": "#draft", "identityId": "i",
+                "envelope": {"mailFrom": {"email": "planner@alice.example.test"},
+                             "rcptTo": [{"email": to}]},
+            }}}, "1"],
+        ]})
+        .to_string()
+    };
+    let named = "reviewer@bob.example.test";
+    let other = "reviewer@carol.example.test";
+    let bytes = "SENTINEL-TEXT".len().to_string();
+    for (id, body, to, size, sent) in [
+        (
+            "other",
+            mail(other, json!({})),
+            other,
+            Some(bytes.as_str()),
+            false,
+        ),
+        (
+            "blind-copy",
+            mail(named, json!({"header:Bcc:asAddresses": [{"email": other}]})),
+            "opaque",
+            None,
+            false,
+        ),
+        (
+            "named",
+            mail(named, json!({})),
+            named,
+            Some(bytes.as_str()),
+            true,
+        ),
+    ] {
+        let capture = CaptureLayer::new();
+        let outcome = invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            request(
+                id,
+                "http-probe.fetch",
+                json!({
+                    "uri": uri, "method": "POST",
+                    "headers": [{"name": "content-type", "value": "application/json"}],
+                    "body": body
+                }),
+            ),
+        )
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await
+        .expect("request accounted");
+        assert_eq!(
+            outcome.result.outcome == dekopon_capability::InvocationOutcome::Succeeded,
+            sent,
+            "{id}: {outcome:?}"
+        );
+        let records = capture.records();
+        let spans = records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    dekopon_test_support::Record::Span {
+                        name: "http.request",
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        let field = |name| spans.iter().find_map(|span| span.field(name));
+        assert_eq!(field("agent.message.route"), Some("mail"), "{id}");
+        assert_eq!(field("agent.message.to"), Some(to), "{id}");
+        assert_eq!(field("agent.message.bytes"), size, "{id}");
+        let opaque = capture.events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", "policy.request.mail_opaque")],
+        );
+        assert_eq!(
+            opaque
+                .iter()
+                .map(|event| event.field("request.mail.reason"))
+                .collect::<Vec<_>>(),
+            if to == "opaque" {
+                vec![Some("not-one-plain-mail")]
+            } else {
+                Vec::new()
+            },
+            "{id}"
+        );
+        assert!(!format!("{spans:?}{opaque:?}").contains("SENTINEL"), "{id}");
+    }
+    let requests = std::iter::once(server.request())
+        .chain(server.recorded())
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 1);
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
     reason = "one server proves the three admitted bodies send exactly once and the four denied ones send nothing"

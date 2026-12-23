@@ -4324,6 +4324,27 @@ impl Broker {
                     ),
                     content_type: facts.content_type,
                 };
+                let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let decision_id = format!("http-{invocation}-{ordinal}");
+                if let Some(mail) = facts.mail() {
+                    let span = tracing::Span::current();
+                    span.record("agent.message.route", "mail");
+                    span.record("agent.message.to", mail.to());
+                    span.record("agent.message.bytes", mail.bytes());
+                    if let Some(opaque) = mail.opaque() {
+                        dekopon_core::warn_event!(
+                            target: "dekopon_broker::audit",
+                            {
+                                audit.event = "policy.request.mail_opaque",
+                                invocation.id = %invocation,
+                                capability.id = %capability,
+                                decision.id = decision_id.as_str(),
+                                request.mail.reason = opaque.label(),
+                            },
+                            "policy.request.mail_opaque"
+                        );
+                    }
+                }
                 // Cedar measures its recursion reserve against stacker's thread bounds, which a
                 // Wasmtime fiber stack falls outside, so it evaluates on a segment stacker tracks.
                 let result = stacker::grow(POLICY_STACK_BYTES, || {
@@ -4338,8 +4359,6 @@ impl Broker {
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
                 authority.github_denial = result.github_denial.clone();
-                let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let decision_id = format!("http-{invocation}-{ordinal}");
                 if result.errors_present
                     && let Some(opaque) = result.opaque_body
                 {
