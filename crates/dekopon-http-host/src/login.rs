@@ -143,20 +143,22 @@ impl BufferedHttpClient {
         };
         let remaining = self.remaining()?;
         let (reply, answer) = oneshot::channel();
-        logins
-            .0
-            .send(LoginRequest { destination, reply })
-            .await
-            .map_err(|_closed| gone())?;
-        let login = timeout(remaining, dekopon_concurrency::wait("http.login", answer))
+        let asked = async {
+            logins
+                .0
+                .send(LoginRequest { destination, reply })
+                .await
+                .map_err(|_closed| gone())?;
+            answer.await.map_err(|_closed| gone())
+        };
+        let login = timeout(remaining, dekopon_concurrency::wait("http.login", asked))
             .await
             .map_err(|_elapsed| {
                 http_error(
                     ErrorCode::Timeout,
                     "this command's login took longer than the request may",
                 )
-            })?
-            .map_err(|_closed| gone())?
+            })??
             .map_err(refused)?;
         match login {
             HostLogin::Credential(credential) => {
@@ -243,4 +245,96 @@ pub(super) fn ambiguous_path() -> HttpError {
         ErrorCode::Denied,
         "secret-bearing request path uses prohibited encoding or separators",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use dekopon_capability::HttpConstraints;
+    use dekopon_test_support::LoopbackServer;
+
+    use super::{
+        super::{HttpHostCeilings, PolicyViolation, Request},
+        BufferedHttpClient, ErrorCode, HostLogins, LoginRefusal,
+    };
+
+    fn client(server: &LoopbackServer, logins: HostLogins) -> BufferedHttpClient {
+        BufferedHttpClient::authorized(
+            HttpConstraints {
+                allowed_hosts: vec![server.authority().to_owned()],
+                allowed_methods: vec!["GET".to_owned()],
+                max_requests: 4,
+                max_request_bytes: 4096,
+                max_response_bytes: 4096,
+                allow_plaintext_loopback: true,
+                propagate_trace: false,
+                request_templates: Vec::new(),
+                signed_download: None,
+            },
+            HttpHostCeilings::default(),
+            Duration::from_secs(1),
+        )
+        .expect("client")
+        .with_host_logins(logins)
+    }
+
+    fn request(server: &LoopbackServer) -> Request {
+        Request {
+            method: "GET".to_owned(),
+            uri: server.url().to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_that_never_arrives_times_each_request_out_and_sends_nothing() {
+        let server = LoopbackServer::stalled();
+        let (logins, _never_served) = HostLogins::queue();
+        let mut client = client(&server, logins);
+
+        for _ in 0..3 {
+            let error = client.send(request(&server)).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout);
+        }
+
+        assert!(server.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_login_nobody_chooses_any_more_fails_without_being_sent() {
+        let server = LoopbackServer::stalled();
+        let (logins, requests) = HostLogins::queue();
+        drop(requests);
+
+        let error = client(&server, logins)
+            .send(request(&server))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(server.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_ends_the_call_with_the_host_it_was_missing_for() {
+        let server = LoopbackServer::stalled();
+        let (logins, mut requests) = HostLogins::queue();
+        let mut client = client(&server, logins);
+
+        let (sent, ()) = tokio::join!(client.send(request(&server)), async {
+            let asked = requests.recv().await.expect("a login request");
+            assert!(asked.reaches(server.authority()));
+            let host = asked.host();
+            asked.answer(Err(LoginRefusal::Unbound { host }));
+        });
+
+        assert_eq!(sent.unwrap_err().code, ErrorCode::Denied);
+        let Some(PolicyViolation::Denied(denial)) = client.policy_violation() else {
+            panic!("expected a denial");
+        };
+        assert_eq!(denial.unbound_login_host(), Some(server.authority()));
+        assert!(server.recorded().is_empty());
+    }
 }

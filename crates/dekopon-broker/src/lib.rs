@@ -36,6 +36,7 @@ mod egress;
 mod logins;
 mod question;
 mod vm_preconditions;
+use vm_preconditions::LoginAccess;
 pub use vm_preconditions::{IssuedToken, VmLoginError};
 
 pub use continuity::{
@@ -2147,9 +2148,10 @@ impl Broker {
             span.record("secret.selection", selected.selection.as_str());
         }
         let mut denied = None;
+        let mut closed = BTreeSet::new();
         let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
             let Some(selected) = selected else {
-                return false;
+                return LoginAccess::Unlisted;
             };
             let binding = selected.binding;
             let evaluated = self.authorize_secret_sink(
@@ -2164,14 +2166,16 @@ impl Broker {
             decision
                 .policy_ids
                 .extend(evaluated.policy.determining_policy_ids);
-            if !evaluated.policy.allowed {
-                denied = Some(evaluated.github_denial);
+            if evaluated.policy.allowed {
+                return LoginAccess::Open;
             }
-            evaluated.policy.allowed
+            denied = Some(evaluated.github_denial);
+            closed.insert(binding.secret.clone());
+            LoginAccess::Closed
         };
-        let allowed = check(selected.as_ref());
+        let access = check(selected.as_ref());
         let detail = if let SecretUseProposal::VmPreconditions { preconditions, .. } = secret_use {
-            vm_preconditions::Failures::check(allowed, preconditions, |login| {
+            vm_preconditions::Failures::check(access, preconditions, |login| {
                 let binding = self.secrets.binding_for_sink(
                     capability,
                     &login.secret,
@@ -2187,19 +2191,25 @@ impl Broker {
             })
             .detail(preconditions)
         } else {
-            selected
-                .as_ref()
-                .filter(|_| !allowed)
-                .map(|selected| self.closed_login(context.actor(), capability, selected))
+            match (access, &selected) {
+                (LoginAccess::Closed, Some(selected)) => {
+                    Some(self.closed_login(context.actor(), capability, selected))
+                }
+                (LoginAccess::Open | LoginAccess::Unlisted, _) | (LoginAccess::Closed, None) => {
+                    None
+                }
+            }
         };
         decision.policy_ids.sort();
         decision.policy_ids.dedup();
-        if let Some(selected) = selected.filter(|_| allowed && detail.is_none()) {
+        if let Some(selected) = selected.filter(|_| access == LoginAccess::Open && detail.is_none())
+        {
             decision.set.constraints.secret_use = Some(self.secrets.grant(selected.binding));
             return Ok(());
         }
         Err(Refusal {
             detail: detail.map(Box::new),
+            secrets: closed.into_iter().collect(),
             evaluation: denied.map(|github_denial| {
                 Box::new(PolicyEvaluation {
                     errors_present: decision.errors_present,
@@ -4008,8 +4018,8 @@ impl Broker {
             ..
         } = refusal;
         let secrets = match &request.secret_use {
-            Some(proposal) => vec![proposal.secret().clone()],
-            None => secrets,
+            Some(proposal) if secrets.is_empty() => vec![proposal.secret().clone()],
+            Some(_) | None => secrets,
         };
         let mut authority = decision_authority(
             context,

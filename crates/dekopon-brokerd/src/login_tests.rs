@@ -532,7 +532,12 @@ async fn a_named_login_is_used_beside_two_defaults_without_picking_one_of_them()
     assert_eq!(named.result.outcome, Succeeded);
     assert_eq!(b.authorizations(), [bearer(TOKEN_B)]);
 
+    let captured = CaptureLayer::new();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
     let (elsewhere, _) = run(&broker.active(), FETCH, to(&a), Some(LOGIN_B)).await;
+    drop(guard);
+    assert_recorded(&captured, "broker.login", FETCH, LOGIN_B);
     assert_eq!(
         (
             elsewhere.result.outcome,

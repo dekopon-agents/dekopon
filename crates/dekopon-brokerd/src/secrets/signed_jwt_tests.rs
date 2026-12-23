@@ -1150,11 +1150,22 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     let (broker, transport) = vm_broker(directory.path(), &format!("{}/jwks", server.url()), r#"
         @id("deny-admin")
         forbid(principal, action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:login/beta");"#).await;
-    let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+    let captured = CaptureLayer::workspace();
+    let (result, stdout) = boot(&broker, "u123", RUNNER_DRN, |_| {})
+        .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
+        .await;
+    let refusals = captured.events_where(
+        "dekopon_broker::audit",
+        &[("decision.reason", "secret-denied")],
+    );
+    let [refusal] = refusals.as_slice() else {
+        panic!("one refusal record: {}", captured.events_text());
+    };
+    assert_eq!(refusal.field("secret"), Some(SECOND_PERSONA));
     assert_eq!(result.outcome, InvocationOutcome::Denied);
     assert_eq!(
         result.detail.unwrap().message,
-        "admin: secret-denied (retryable=false)"
+        "admin: this login isn't open to the person asking (retryable=false)"
     );
     assert!(stdout.is_empty());
     let (result, _) = boot(&broker, "u123", SECOND_RUNNER, |slots| {
@@ -1164,7 +1175,7 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     assert_eq!(result.outcome, InvocationOutcome::Denied);
     assert_eq!(
         result.detail.unwrap().message,
-        "runner bearer: secret-denied (retryable=false); site: duplicate slot (retryable=false); site: secret-denied (retryable=false)"
+        "runner bearer: this login isn't open to the person asking (retryable=false); site: duplicate slot (retryable=false); site: this login isn't open to the person asking (retryable=false)"
     );
     let (long, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
         slots.clear();
@@ -1178,7 +1189,7 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     .await;
     assert_eq!(
         long.detail.unwrap().message,
-        "secret-denied (retryable=false): #1-#200"
+        "this login isn't open to the person asking (retryable=false): #1-#200"
     );
     assert!(transport.requests().is_empty());
     assert!(server.recorded().is_empty());
@@ -1219,7 +1230,15 @@ async fn invalid_or_duplicate_slots_and_a_foreign_bearer_each_block_an_otherwise
     assert_eq!(foreign.outcome, InvocationOutcome::Denied);
     assert_eq!(
         foreign.detail.unwrap().message,
-        "runner bearer: secret-denied (retryable=false)"
+        "runner bearer: this login isn't open to the person asking (retryable=false)"
+    );
+    let (unknown, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
+        slots[1].secret = "drn:secret:login/nowhere".parse().unwrap();
+    })
+    .await;
+    assert_eq!(
+        unknown.detail.unwrap().message,
+        "admin: secret-denied (retryable=false)"
     );
     for (name, reason) in [
         ("site", "site: duplicate slot (retryable=false)"),
