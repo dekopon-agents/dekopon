@@ -1613,12 +1613,21 @@ impl Live {
             }
         }
         self.coordination.seal();
-        self.finish_cards(match &terminal {
+        // Slack may hold the card back for a while, and a Stop then still ends the answer.
+        if self.cards.is_some()
+            && self.message.is_none()
+            && let Terminal::Answered(reply) = &terminal
+            && self.driver.text_posts(reply).is_some()
+        {
+            self.cancellation.start_delivery();
+        }
+        let ending = match &terminal {
             Terminal::Silent if self.cancellation.source().is_some() => Phase::Stopped,
             Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent => Phase::Finished,
             Terminal::Failed(_) | Terminal::Stopped(_) => Phase::Stopped,
-        })
-        .await;
+        };
+        self.deliver_with_status(async |live| live.finish_cards(ending).await)
+            .await;
         self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
@@ -2184,17 +2193,14 @@ impl Live {
             return;
         }
         let stop_button = self.cancel_control();
-        if let (Some(cards), Some(slack), Some(progress), Some(target)) = (
-            &mut self.cards,
-            self.driver.slack(),
-            self.driver.progress(),
-            &self.target,
-        ) {
+        if let (Some(cards), Some(slack), Some(target)) =
+            (&mut self.cards, self.driver.slack(), &self.target)
+        {
             cards
                 .draw(Surface {
                     slack,
-                    progress,
                     target,
+                    reply: &self.reply,
                     stop_button,
                 })
                 .await;
@@ -2202,16 +2208,13 @@ impl Live {
     }
 
     async fn finish_cards(&mut self, ending: Phase) {
-        if let (Some(cards), Some(slack), Some(progress), Some(target)) = (
-            self.cards.take(),
-            self.driver.slack(),
-            self.driver.progress(),
-            &self.target,
-        ) {
+        if let (Some(cards), Some(slack), Some(target)) =
+            (self.cards.take(), self.driver.slack(), &self.target)
+        {
             let surface = Surface {
                 slack,
-                progress,
                 target,
+                reply: &self.reply,
                 stop_button: false,
             };
             self.edits = self

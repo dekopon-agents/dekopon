@@ -44,6 +44,18 @@ impl Job {
         visibility: Visibility,
         detail: ProgressDetail,
     ) -> Self {
+        let thread = Some("1700000000.000001");
+        Self::answered_in(driver, channel, thread, progress, visibility, detail)
+    }
+
+    fn answered_in(
+        driver: &Arc<dyn ChatDriver>,
+        channel: &str,
+        thread: Option<&str>,
+        progress: ProgressSurface,
+        visibility: Visibility,
+        detail: ProgressDetail,
+    ) -> Self {
         let cancellation = SessionCancellation::new();
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
             tracking: Default::default(),
@@ -51,7 +63,7 @@ impl Job {
             target: Some(target(channel)),
             reply: ReplyTarget::Slack {
                 channel: channel.to_owned(),
-                thread_ts: Some("1700000000.000001".to_owned()),
+                thread_ts: thread.map(str::to_owned),
             },
             transport: "scientist-slack".to_owned(),
             detail,
@@ -192,6 +204,10 @@ async fn a_job_leaves_one_card_of_ticked_steps_above_a_separate_answer() {
         .chain(&edits)
         .map(|body| plan(body)["block_id"].to_string())
         .collect();
+    assert!(
+        block_ids.iter().all(|id| id.contains("1700000000.000001")),
+        "another job's card has other ids: {block_ids:?}"
+    );
     let drawn = block_ids.len();
     block_ids.dedup();
     assert_eq!(block_ids.len(), drawn, "each edit carries a new block_id");
@@ -422,6 +438,186 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
             assert_eq!(rows(&sent[1]), quick_rows(1..=2));
         }
     }
+}
+
+// Lets a throttled call reach the mock, then waits Slack's pause out.
+async fn wait_out(slack: &ScriptedSlack, method: &str, calls: usize) {
+    slack.reached(method, calls).await;
+    settle().await;
+    pass(PAUSE + Duration::from_millis(1)).await;
+}
+
+#[tokio::test]
+async fn a_card_slack_is_throttling_when_the_job_ends_still_lands_above_the_answer() {
+    // The post Slack throttles, before the job ends or as it does.
+    for (steps, throttled, noticed_first) in
+        [(2, 1, true), (2, 1, false), (51, 1, false), (51, 2, false)]
+    {
+        let slack = ScriptedSlack::start(move |method, nth| match method {
+            "chat.postMessage" if nth == throttled => Reply::Throttled,
+            _ => Reply::Taken,
+        });
+        let job = Job::start(&slack);
+        for number in 1..=steps {
+            job.quick_step(number);
+        }
+        if noticed_first {
+            slack.reached("chat.postMessage", 1).await;
+            settle().await;
+            pass(Duration::from_secs(5)).await;
+        }
+        let answering = tokio::spawn(job.answer());
+        slack.reached("chat.postMessage", throttled).await;
+        settle().await;
+        assert_eq!(
+            slack.of("chat.postMessage").len(),
+            throttled,
+            "nothing is sent into the pause"
+        );
+        wait_out(&slack, "chat.postMessage", throttled).await;
+        answering.await.expect("the job is answered");
+        let mut posts = slack.of("chat.postMessage");
+        posts.remove(throttled - 1);
+        let clock = title(&posts[posts.len() - 2]).rsplit(" · ").next();
+        let seconds = clock.and_then(|clock| clock.strip_suffix('s')?.parse::<u64>().ok());
+        assert!(
+            seconds.is_some_and(|seconds| seconds < PAUSE.as_secs()),
+            "Slack's wait is no part of the job's time: {clock:?}"
+        );
+        assert_eq!(posts.pop().expect("an answer")["text"], ANSWER);
+        let shown: Vec<_> = posts.iter().flat_map(rows).collect();
+        assert_eq!(
+            shown,
+            quick_rows(1..=steps),
+            "{steps} steps, post {throttled} throttled"
+        );
+        assert!(slack.of("chat.update").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_running_jobs_throttled_second_card_still_lands_above_the_answer() {
+    let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
+        ("chat.postMessage", 2) => Reply::Throttled,
+        _ => Reply::Taken,
+    });
+    let job = Job::start(&slack);
+    for number in 1..=50 {
+        job.quick_step(number);
+    }
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    job.quick_step(51);
+    settle().await;
+    pass(Duration::from_secs(4)).await;
+    slack.reached("chat.postMessage", 2).await;
+    settle().await;
+    let answering = tokio::spawn(job.answer());
+    wait_out(&slack, "chat.postMessage", 2).await;
+    answering.await.expect("the job is answered");
+    let posts = slack.of("chat.postMessage");
+    assert_eq!(posts.len(), 4, "{posts:?}");
+    assert_eq!(rows(&posts[2]), quick_rows(51..=51));
+    assert!(title(&posts[2]).starts_with("51 steps · "));
+    assert_eq!(posts[3]["text"], ANSWER);
+}
+
+#[tokio::test]
+async fn a_card_slack_keeps_throttling_holds_the_answer_for_ninety_seconds_at_most() {
+    let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
+        ("chat.postMessage", 1..=4) => Reply::Throttled,
+        _ => Reply::Taken,
+    });
+    let job = Job::start(&slack);
+    job.quick_step(1);
+    let began = Instant::now();
+    let answering = tokio::spawn(job.answer());
+    while !answering.is_finished() {
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "the answer is held"
+        );
+        settle().await;
+        pass(Duration::from_secs(5)).await;
+    }
+    answering.await.expect("the job is answered");
+    assert_eq!(last(&slack, "chat.postMessage")["text"], ANSWER);
+}
+
+#[tokio::test]
+async fn a_stop_while_slack_holds_the_card_back_still_ends_the_answer() {
+    let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
+        ("chat.postMessage", 1) => Reply::Throttled,
+        _ => Reply::Taken,
+    });
+    let mut job = Job::start(&slack);
+    job.quick_step(1);
+    let cancellation = job.cancellation.clone();
+    assert!(
+        cancellation.complete(),
+        "the turn is over but for its answer"
+    );
+    let answering = tokio::spawn(async move {
+        let answer = Terminal::Answered(OutboundReply::text(ANSWER));
+        job.policy.terminal(answer).await
+    });
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    assert!(cancellation.cancel(CancelSource::User {
+        via: CancelVia::NativeStop
+    }));
+    wait_out(&slack, "chat.postMessage", 1).await;
+    answering.await.expect("the turn ends");
+    let posts = slack.of("chat.postMessage");
+    assert_eq!(rows(&posts[1]), quick_rows(1..=1), "the card still lands");
+    assert!(posts.iter().all(|post| post["text"] != ANSWER), "{posts:?}");
+}
+
+#[tokio::test]
+async fn a_card_goes_where_its_answer_goes_when_the_answer_has_no_thread() {
+    let slack = taken();
+    let job = Job::answered_in(
+        &driver(&slack.base),
+        "d0123abc",
+        None,
+        ProgressSurface::Card,
+        Visibility::Normal,
+        ProgressDetail::Plain,
+    );
+    job.quick_step(1);
+    job.answer().await;
+    let posts = slack.of("chat.postMessage");
+    assert_eq!(rows(&posts[0]), quick_rows(1..=1));
+    assert_eq!(posts[1]["text"], ANSWER);
+    for post in posts {
+        assert!(post.get("thread_ts").is_none(), "{post}");
+    }
+}
+
+#[tokio::test]
+async fn a_steps_words_never_pass_eighty_characters_whoever_gave_them() {
+    let slack = taken();
+    let job = Job::start(&slack);
+    let long = "x".repeat(81);
+    job.begin(&"y".repeat(80)).await;
+    job.end(StepOutcome::Finished);
+    job.begin(&long).await;
+    job.end(StepOutcome::Finished);
+    job.begin("Reading").await;
+    job.note(&long).await;
+    job.end(StepOutcome::Finished);
+    job.answer().await;
+    let posts = slack.of("chat.postMessage");
+    let card = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
+    let cut = format!("{}…", "x".repeat(79));
+    assert_eq!(
+        rows(&card),
+        [
+            row(&"y".repeat(80), "complete"),
+            row(&cut, "complete"),
+            row(&cut, "complete"),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -694,6 +890,17 @@ async fn a_card_says_when_the_model_provider_is_having_trouble() {
     job.answer().await;
 }
 
+fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
+    Arc::new(ResolvedLiveness {
+        settings: LivenessSettings {
+            mode: LivenessMode::Native,
+            progress,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for_them() {
     for (mode, unaddressed) in [
@@ -718,14 +925,7 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         let slack = taken();
         let mut route = route(model_config());
         for liveness in route.indicators.values_mut() {
-            *liveness = Arc::new(ResolvedLiveness {
-                settings: LivenessSettings {
-                    mode: LivenessMode::Native,
-                    progress: mode,
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
+            *liveness = liveness_with(mode);
         }
         let mut inbound = owned_slack_message("Where is the total?", unaddressed);
         inbound.liveness = Some(target(&inbound.conversation.id));
@@ -763,4 +963,73 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
             assert_eq!(rows(&shown), [row("Searching the code", "complete")]);
         }
     }
+}
+
+// Runs one Slack event through a classic app as a turn with one shell call, with the card on.
+async fn turn_for(event: Value) -> (InboundMessage, Vec<Value>, [bool; 2]) {
+    let fixture = SlackFollowFixture::with_pull_request_links(true).await;
+    let socket = spawn_socket_mock(vec![events_envelope("start", event)]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack_with(
+        &http.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    )
+    .with_generation(fixture.generation.clone());
+    transport.connect().await.expect("the mock connects");
+    let inbound = next_message(&mut transport).await;
+
+    let directory = temporary();
+    let listing = ResponseEnvelope::capabilities(
+        vec![capability("gateway-actions.progress")],
+        vec!["chat-progress".into()],
+        BTreeMap::new(),
+    );
+    let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
+    let model = ModelScript::new([script_call("printf found"), answer(ANSWER)]);
+    let slack = taken();
+    let mut route = route(model_config());
+    for liveness in route.indicators.values_mut() {
+        *liveness = liveness_with(ProgressSurface::Card);
+    }
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route,
+        inbound.clone(),
+        driver(&slack.base),
+    )
+    .await;
+    let tools = model.tools.lock();
+    let shell = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+    let asked_for_words = shell.parameters["properties"]["doing"].is_object();
+    let told_of_card = model
+        .prompt(0)
+        .iter()
+        .any(|(_, text)| text.contains("a live Slack card"));
+    let posts = slack.of("chat.postMessage");
+    (inbound, posts, [asked_for_words, told_of_card])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
+    let event = direct_message("u9xyz", "1700000000.000001", "Where is it?");
+    let (_, posts, offered) = turn_for(event).await;
+    assert_eq!(offered, [true, true]);
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(rows(&posts[0]).len(), 1);
+    assert_eq!(posts[1]["text"], ANSWER);
+    for post in posts {
+        assert!(post.get("thread_ts").is_none(), "{post}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_only_matched_a_trigger_gets_no_card_and_no_card_instructions() {
+    let link = "https://github.com/acme/widget/pull/17";
+    let event = channel_message("u9xyz", "1700000000.000001", None, link);
+    let (inbound, posts, offered) = turn_for(event).await;
+    assert!(inbound.trigger_instructions.is_some());
+    assert_eq!(offered, [false, false]);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0]["text"], ANSWER);
 }

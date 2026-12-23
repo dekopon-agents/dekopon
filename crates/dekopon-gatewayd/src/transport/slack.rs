@@ -2225,43 +2225,13 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let LivenessTarget::Slack {
-            channel_id,
-            thread_ts,
-            conversation_id,
-            ..
-        } = target
-        else {
+        let LivenessTarget::Slack { thread_ts, .. } = target else {
             return Err(TransportError::Response);
         };
-        let body = json!({
-            "channel": channel_id,
-            "thread_ts": thread_ts,
-            "text": text.as_str(),
-            "unfurl_links": false,
-            "unfurl_media": false,
-            "blocks": self.progress_blocks(text, cancel, conversation_id),
-        });
-        let body = match text {
-            ProgressText::Line(_) | ProgressText::Plan { .. } => {
-                self.liveness_call("chat.postMessage", &body).await?
-            }
-            // Tells a refused post from one that may have landed, which is never sent again.
-            ProgressText::Card { .. } => self.change_message("chat.postMessage", &body).await?,
-        };
-        let (Some(posted_channel), Some(timestamp)) =
-            (body["channel"].as_str(), body["ts"].as_str())
-        else {
-            return Err(TransportError::Response);
-        };
-        if posted_channel != channel_id || !canonical_timestamp(timestamp) {
-            return Err(TransportError::Response);
-        }
-        self.remember_posted(channel_id, Some(thread_ts), timestamp);
-        Ok(MessageRef {
-            target: target.clone(),
-            id: timestamp.to_owned(),
-        })
+        let mut body = self.progress_body(target, text, cancel)?;
+        body["thread_ts"] = json!(thread_ts);
+        let answer = self.liveness_call("chat.postMessage", &body).await?;
+        self.posted_progress(target, Some(thread_ts), &answer)
     }
 
     async fn edit(
@@ -2270,7 +2240,8 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError> {
-        let body = self.progress_edit(message, text, cancel)?;
+        let mut body = self.progress_body(&message.target, text, cancel)?;
+        body["ts"] = json!(message.id);
         self.liveness_call("chat.update", &body).await.map(|_| ())
     }
 
@@ -2280,7 +2251,8 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
     ) -> Result<(), TransportError> {
         const METHOD: &str = "chat.update";
-        let body = self.progress_edit(message, text, false)?;
+        let mut body = self.progress_body(&message.target, text, false)?;
+        body["ts"] = json!(message.id);
         let request = self.json_request(METHOD, &body)?;
         self.removals
             .call(&self.pauses, METHOD, request, None, Again::AfterAnyRefusal)
@@ -2873,39 +2845,71 @@ impl SlackReplier {
         self.pauses.until(method)
     }
 
-    fn progress_edit(
+    // A classic DM is answered outside any thread, so the card goes where the answer will.
+    pub(crate) async fn post_card(
         &self,
-        message: &MessageRef,
+        target: &LivenessTarget,
+        reply: &ReplyTarget,
+        text: &ProgressText,
+        cancel: bool,
+    ) -> Result<MessageRef, TransportError> {
+        let ReplyTarget::Slack { thread_ts, .. } = reply else {
+            return Err(TransportError::Response);
+        };
+        let mut body = self.progress_body(target, text, cancel)?;
+        if let Some(thread_ts) = thread_ts {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        // Tells a refused post from one that may have landed, which is never sent again.
+        let answer = self.change_message("chat.postMessage", &body).await?;
+        self.posted_progress(target, thread_ts.as_deref(), &answer)
+    }
+
+    fn posted_progress(
+        &self,
+        target: &LivenessTarget,
+        thread_ts: Option<&str>,
+        answer: &Value,
+    ) -> Result<MessageRef, TransportError> {
+        let LivenessTarget::Slack { channel_id, .. } = target else {
+            return Err(TransportError::Response);
+        };
+        let (Some(posted_channel), Some(timestamp)) =
+            (answer["channel"].as_str(), answer["ts"].as_str())
+        else {
+            return Err(TransportError::Response);
+        };
+        if posted_channel != channel_id || !canonical_timestamp(timestamp) {
+            return Err(TransportError::Response);
+        }
+        self.remember_posted(channel_id, thread_ts, timestamp);
+        Ok(MessageRef {
+            target: target.clone(),
+            id: timestamp.to_owned(),
+        })
+    }
+
+    fn progress_body(
+        &self,
+        target: &LivenessTarget,
         text: &ProgressText,
         cancel: bool,
     ) -> Result<Value, TransportError> {
         let LivenessTarget::Slack {
             channel_id,
+            message_ts,
             conversation_id,
             ..
-        } = &message.target
+        } = target
         else {
             return Err(TransportError::Response);
         };
-        Ok(json!({
-            "channel": channel_id,
-            "ts": message.id,
-            "text": text.as_str(),
-            "unfurl_links": false,
-            "unfurl_media": false,
-            "blocks": self.progress_blocks(text, cancel, conversation_id),
-        }))
-    }
-
-    fn progress_blocks(&self, text: &ProgressText, cancel: bool, conversation_id: &str) -> Value {
         let mut blocks = vec![match text {
             ProgressText::Line(line) => markdown_block(line),
             ProgressText::Plan { plan, .. } => plan.block(),
-            ProgressText::Card {
-                card,
-                title,
-                block_id,
-            } => card.block(title, block_id),
+            ProgressText::Card { card, title, draw } => {
+                card.block(title, &format!("dekopon-steps-{message_ts}-{draw}"))
+            }
         }];
         if cancel && self.experience == SlackExperience::Classic {
             blocks.push(json!({
@@ -2919,7 +2923,13 @@ impl SlackReplier {
                 }],
             }));
         }
-        Value::Array(blocks)
+        Ok(json!({
+            "channel": channel_id,
+            "text": text.as_str(),
+            "unfurl_links": false,
+            "unfurl_media": false,
+            "blocks": blocks,
+        }))
     }
 
     async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {

@@ -30,7 +30,7 @@ pub(crate) enum ProgressText {
     Card {
         card: Card,
         title: String,
-        block_id: String,
+        draw: u32,
     },
 }
 

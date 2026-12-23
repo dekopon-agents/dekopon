@@ -4,7 +4,7 @@ use tokio::{sync::watch, time::Instant};
 
 use super::{policy::CALL_DEADLINE, text::ProgressText};
 use crate::transport::{
-    LivenessTarget, MessageRef, ProgressMessage, TransportError,
+    LivenessTarget, MessageRef, ProgressMessage, ReplyTarget, TransportError,
     deadline::within,
     slack::{
         SlackReplier, WorkingCard,
@@ -14,6 +14,8 @@ use crate::transport::{
 
 const CLOCK_EVERY: Duration = Duration::from_secs(15);
 const MAX_REFUSED_POSTS: u8 = 2;
+// Slack's own waits are honored up to 60 seconds, so one that begins at the end still fits.
+const LONGEST_HOLD: Duration = Duration::from_secs(90);
 
 struct Posted {
     message: MessageRef,
@@ -31,14 +33,15 @@ enum Posting {
 #[derive(Clone, Copy)]
 pub(super) struct Surface<'a> {
     pub slack: &'a SlackReplier,
-    pub progress: &'a dyn ProgressMessage,
     pub target: &'a LivenessTarget,
+    pub reply: &'a ReplyTarget,
     pub stop_button: bool,
 }
 
 pub(super) struct Cards {
     steps: watch::Receiver<Steps>,
     started: Instant,
+    ended: Option<Instant>,
     retrying: Option<Instant>,
     working: Option<WorkingCard>,
     posted: Vec<Posted>,
@@ -54,6 +57,7 @@ impl Cards {
         Self {
             steps,
             started: now,
+            ended: None,
             retrying: None,
             working: None,
             posted: Vec::new(),
@@ -151,22 +155,25 @@ impl Cards {
         self.schedule();
     }
 
-    fn drawn(&mut self, index: usize, card: &Card) -> ProgressText {
+    fn drawn(&mut self, card: &Card) -> ProgressText {
         self.draws += 1;
+        let until = self.ended.unwrap_or_else(Instant::now);
         ProgressText::Card {
-            title: card.title(self.started.elapsed()),
-            block_id: format!("dekopon-steps-{index}-{}", self.draws),
+            title: card.title(until.duration_since(self.started)),
+            draw: self.draws,
             card: card.clone(),
         }
     }
 
     async fn post(&mut self, surface: Surface<'_>, card: Card, stop_button: bool) {
-        let text = self.drawn(self.posted.len(), &card);
+        let text = self.drawn(&card);
         self.working
             .get_or_insert_with(|| surface.slack.working_card());
         let result = within(
             CALL_DEADLINE,
-            surface.progress.post(surface.target, &text, stop_button),
+            surface
+                .slack
+                .post_card(surface.target, surface.reply, &text, stop_button),
         )
         .await;
         let now = Instant::now();
@@ -216,13 +223,13 @@ impl Cards {
     }
 
     async fn edit(&mut self, surface: Surface<'_>, index: usize, card: Card, stop_button: bool) {
-        let text = self.drawn(index, &card);
+        let text = self.drawn(&card);
         let Some(posted) = self.posted.get_mut(index) else {
             return;
         };
         let result = within(
             CALL_DEADLINE,
-            surface.progress.edit(&posted.message, &text, stop_button),
+            surface.slack.edit(&posted.message, &text, stop_button),
         )
         .await;
         self.last = Instant::now();
@@ -248,29 +255,52 @@ impl Cards {
             ..surface
         };
         let cards = self.steps.borrow_and_update().cards();
+        let now = Instant::now();
+        self.ended = Some(now);
+        let give_up = now + LONGEST_HOLD;
         for index in 0..cards {
             let card = self.steps.borrow().card(index, ending);
             let Some(posted) = self.posted.get(index) else {
-                match self.posting {
-                    Posting::Open { not_before, .. } if not_before <= Instant::now() => {
-                        self.post(surface, card, false).await;
-                        continue;
-                    }
-                    Posting::Open { .. } | Posting::Over => break,
-                }
+                self.post_last(surface, index, &card, give_up).await;
+                continue;
             };
             if index + 1 < cards && posted.shown == card {
                 continue;
             }
             let message = posted.message.clone();
-            let text = self.drawn(index, &card);
-            match within(CALL_DEADLINE, surface.progress.settle(&message, &text)).await {
+            let text = self.drawn(&card);
+            match within(CALL_DEADLINE, surface.slack.settle(&message, &text)).await {
                 Ok(Ok(())) => rendered("ok", None),
                 Ok(Err(error)) => rendered("error", Some(error.category())),
                 Err(_elapsed) => rendered("error", Some("deadline")),
             }
         }
         self.draws
+    }
+
+    // The answer goes out after this returns, so a card Slack is still refusing lands above it.
+    async fn post_last(
+        &mut self,
+        surface: Surface<'_>,
+        index: usize,
+        card: &Card,
+        give_up: Instant,
+    ) {
+        while self.posted.len() == index {
+            match self.posting {
+                Posting::Open { .. } => {}
+                Posting::Over => return,
+            }
+            if let Some(until) = surface.slack.paused_until("chat.postMessage") {
+                if until > give_up {
+                    self.posting = Posting::Over;
+                    rendered("error", Some("held-too-long"));
+                    return;
+                }
+                tokio::time::sleep_until(until).await;
+            }
+            self.post(surface, card.clone(), false).await;
+        }
     }
 }
 

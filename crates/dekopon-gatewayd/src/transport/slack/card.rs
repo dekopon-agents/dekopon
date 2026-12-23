@@ -8,6 +8,7 @@ use super::plan::Plan;
 use crate::progress::retry_line;
 
 const STEPS_PER_CARD: usize = 50;
+const MAX_WORDS_CHARS: usize = 80;
 // Slack gives no ceiling for a message's task details; its streams drop details over 12,000.
 const MAX_LISTED_CHARS: usize = 11_000;
 
@@ -19,6 +20,15 @@ enum Words {
 }
 
 impl Words {
+    fn said(note: &ProgressNote) -> Self {
+        let words = note.as_str();
+        if words.chars().count() <= MAX_WORDS_CHARS {
+            return Self::Said(words.to_owned());
+        }
+        let kept: String = words.chars().take(MAX_WORDS_CHARS - 1).collect();
+        Self::Said(format!("{}…", kept.trim_end()))
+    }
+
     fn text(&self) -> String {
         match self {
             Self::Said(words) => words.clone(),
@@ -87,9 +97,7 @@ impl Steps {
         match event {
             ProgressEvent::StepStarted { doing } => {
                 self.taken.push(Step {
-                    words: doing.as_ref().map_or(Words::Script, |doing| {
-                        Words::Said(doing.as_str().to_owned())
-                    }),
+                    words: doing.as_ref().map_or(Words::Script, Words::said),
                     state: State::Running,
                     item: self
                         .checklist
@@ -140,7 +148,7 @@ impl Steps {
     fn note(&mut self, note: &ProgressNote) -> bool {
         if note.checklist().is_none() {
             return self.running().is_some_and(|step| {
-                step.words = Words::Said(note.as_str().to_owned());
+                step.words = Words::said(note);
                 true
             });
         }

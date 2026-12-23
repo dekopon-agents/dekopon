@@ -2453,7 +2453,7 @@ struct BashArguments {
 
 impl BashArguments {
     fn take_doing(&mut self) -> Option<ProgressNote> {
-        let doing = ProgressNote::step(self.ignored.get("doing")?.as_str()?)?;
+        let doing = ProgressNote::new(self.ignored.get("doing")?.as_str()?)?;
         self.ignored.remove("doing");
         Some(doing)
     }
@@ -5041,7 +5041,7 @@ mod tests {
                 .into_iter()
                 .filter(|label| label.starts_with("step-"))
                 .collect();
-            let cut = format!("{}…", long[..80].trim_end());
+            let cut = format!("{}…", long[..100].trim_end());
             let words = [
                 Some("Reading the pull request"),
                 Some(cut.as_str()),

@@ -1675,7 +1675,7 @@ impl SessionCancellation {
     }
 
     #[must_use]
-    fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         let mut state = self.state.lock();
         match *state {
             SessionState::Cancelled { .. } => false,
@@ -3664,8 +3664,13 @@ async fn session_turn(
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
+    let unaddressed = reply_optional
+        || match &message.trigger_instructions {
+            Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
+            Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
+        };
     // A turn nobody addressed shows no card.
-    let detail = if reply_optional && settings.progress == crate::config::ProgressSurface::Card {
+    let detail = if unaddressed && settings.progress == crate::config::ProgressSurface::Card {
         crate::progress::ProgressDetail::Off
     } else {
         detail

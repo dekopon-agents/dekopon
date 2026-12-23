@@ -9,7 +9,6 @@ pub const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 
 const MAX_COMMAND_WORD_CHARS: usize = 32;
 const MAX_NOTE_CHARS: usize = 100;
-const MAX_STEP_CHARS: usize = 80;
 const NOTE_FORMAT_CHARACTERS: &[char] = &[
     '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
     '\u{202d}', '\u{202e}', '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}',
@@ -113,15 +112,7 @@ pub struct ProgressNote(String);
 
 impl ProgressNote {
     pub(crate) fn new(raw: &str) -> Option<Self> {
-        Self::kept(raw, MAX_NOTE_CHARS)
-    }
-
-    pub(crate) fn step(raw: &str) -> Option<Self> {
-        Self::kept(raw, MAX_STEP_CHARS)
-    }
-
-    fn kept(raw: &str, max_chars: usize) -> Option<Self> {
-        let note = Self::cleaned(raw, max_chars);
+        let note = Self::cleaned(raw);
         (!note.0.is_empty()).then_some(note)
     }
 
@@ -132,10 +123,10 @@ impl ProgressNote {
 
     #[must_use]
     pub fn working(model: &str) -> Self {
-        Self::cleaned(&format!("{model} is working on it"), MAX_NOTE_CHARS)
+        Self::cleaned(&format!("{model} is working on it"))
     }
 
-    fn cleaned(raw: &str, max_chars: usize) -> Self {
+    fn cleaned(raw: &str) -> Self {
         let mut text = String::new();
         let mut count = 0;
         let mut separator = false;
@@ -149,11 +140,11 @@ impl ProgressNote {
                 separator = !text.is_empty();
                 continue;
             }
-            if separator && count < max_chars {
+            if separator && count < MAX_NOTE_CHARS {
                 text.push(' ');
                 count += 1;
             }
-            if count == max_chars {
+            if count == MAX_NOTE_CHARS {
                 text.truncate(text.trim_end().len());
                 text.push('…');
                 return Self(text);
