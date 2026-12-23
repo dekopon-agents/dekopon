@@ -1,5 +1,5 @@
 use super::*;
-use dekopon_agent::arrival::{Fact, Speaker, Words};
+use dekopon_agent::arrival::{AnswerBy, Fact, Speaker, Words};
 
 #[derive(Clone, Copy, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(from = "bool")]
@@ -23,6 +23,7 @@ pub(crate) struct FromParent {
     pub(crate) who: RunsAs,
     pub(crate) text: String,
     pub(crate) when: When,
+    pub(crate) answers: AnswerBy,
 }
 
 impl Arrival for FromParent {
@@ -35,7 +36,26 @@ impl Arrival for FromParent {
 
     fn words(self) -> Words {
         Words::Said {
-            by: Speaker::ParentAgent,
+            by: Speaker::ParentAgent(self.answers),
+            text: self.text,
+        }
+    }
+}
+
+struct FromSubagent {
+    who: RunsAs,
+    job: dekopon_process::JobId,
+    text: String,
+}
+
+impl Arrival for FromSubagent {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Said {
+            by: Speaker::Subagent(self.job),
             text: self.text,
         }
     }
@@ -222,6 +242,10 @@ impl TurnParticipation {
         if let MessageId::Job {
             origin: JobOrigin::Live { participation, .. },
             ..
+        }
+        | MessageId::Subagent {
+            origin: JobOrigin::Live { participation, .. },
+            ..
         } = &message.message_id
         {
             *participation
@@ -245,11 +269,19 @@ fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
         MessageId::Job {
             origin: JobOrigin::Live { cause, .. },
             ..
+        }
+        | MessageId::Subagent {
+            origin: JobOrigin::Live { cause, .. },
+            ..
         } => cause.clone(),
         MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Wake { .. }
         | MessageId::Job {
+            origin: JobOrigin::Restored,
+            ..
+        }
+        | MessageId::Subagent {
             origin: JobOrigin::Restored,
             ..
         } => Cause::Asked,
@@ -297,6 +329,11 @@ impl Plan {
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
                 }
+            }
+            MessageId::Subagent { agent, job, .. } => {
+                who.agent = agent.clone();
+                let job = *job;
+                Self::of(FromSubagent { who, job, text }, &mut message.text)
             }
             MessageId::Wake { .. } | MessageId::QuestionAnswer(_) => {
                 Self::of(Separate { who, text }, &mut message.text)
@@ -352,7 +389,28 @@ impl Plan {
     pub(super) fn speaker(&self) -> Option<&Subject> {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
-            Voice::Said(Speaker::ParentAgent) | Voice::Result | Voice::Fact => None,
+            Voice::Said(Speaker::ParentAgent(_) | Speaker::Subagent(_))
+            | Voice::Result
+            | Voice::Fact => None,
+        }
+    }
+
+    pub(super) fn asks_for(&self) -> Option<&Subject> {
+        match &self.voice {
+            Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
+            Voice::Said(Speaker::Subagent(_)) => self.starts().map(|who| &who.person),
+            Voice::Said(Speaker::ParentAgent(_)) | Voice::Result | Voice::Fact => None,
+        }
+    }
+
+    pub(super) fn open(&self, message: &mut InboundMessage) {
+        match &self.voice {
+            Voice::Said(by @ (Speaker::ParentAgent(_) | Speaker::Subagent(_))) => {
+                message.text = by.render(&message.text);
+            }
+            Voice::Said(Speaker::Person(_) | Speaker::PreviewOf(_))
+            | Voice::Result
+            | Voice::Fact => {}
         }
     }
 
@@ -379,12 +437,14 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
             | MessageId::Follow(..)
             | MessageId::QuestionAnswer(_)
             | MessageId::Wake { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         },
         MessageId::Native(_)
         | MessageId::Follow(..)
         | MessageId::QuestionAnswer(_)
         | MessageId::Wake { .. }
+        | MessageId::Subagent { .. }
         | MessageId::Job { .. } => false,
     }
 }
@@ -392,7 +452,7 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
 pub(super) fn resolves(queued: &FollowUp, route: &BoundRoute) -> bool {
     match &queued.message.message_id {
         MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => route.agent == queued.route.agent,
-        MessageId::Job { agent, .. } => route.agent == *agent,
+        MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => route.agent == *agent,
         MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
     }
 }

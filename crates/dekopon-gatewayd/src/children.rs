@@ -2,9 +2,10 @@ use std::{sync::Arc, time::Duration};
 
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
+    arrival::AnswerBy,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
-use dekopon_broker_protocol::BrokerClient;
+use dekopon_broker_protocol::{BrokerClient, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
@@ -12,9 +13,10 @@ use dekopon_model::{
 };
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{Limits as ShellLimits, ShellThreads};
+use dekopon_shell::CapabilityInvoker as _;
 
 use crate::{
-    calls::{Caller, LiveCalls, Origin, ParentCall, Watch},
+    calls::{Caller, LiveCalls, Origin, Parent, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
     metering::ChatProviderGovernor,
     session::{ModelCache, session_conversation},
@@ -182,7 +184,7 @@ impl Children {
             client.set_work_sink(work.clone());
         }
         let calls = parent.tree.calls().clone();
-        let job = parent.origin.caller.job();
+        let caller = parent.origin.caller.child();
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
@@ -191,11 +193,17 @@ impl Children {
             .with_call_watch(Watch::child(
                 Arc::clone(&self.calls),
                 Arc::new(Origin {
-                    caller: Caller::Subagent(job),
+                    caller,
                     ..(*parent.origin).clone()
                 }),
                 Arc::clone(&config),
             ));
+        let answers = match caller {
+            Caller::Subagent(Parent::Free(_)) if leg.is_granted(MESSAGE_CAPABILITY) => {
+                AnswerBy::Message
+            }
+            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => AnswerBy::FinalAnswer,
+        };
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
@@ -224,7 +232,6 @@ impl Children {
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
         let model_runtime = tokio::runtime::Handle::current();
-        let prompt = prompt(task);
         let span = tracing::Span::current();
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
@@ -239,15 +246,16 @@ impl Children {
                         .map_err(failed)?;
                     let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
                     let upstream = model.model_key().upstream().to_owned();
+                    let answers = caller
+                        .job()
+                        .map_or(answers, |id| jobs.attach(id, &child, answers));
+                    let prompt = prompt(task, answers);
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
                         .with_skills(&skills)
                         .with_steering(child.as_ref())
                         .with_cancellation(child.as_ref())
                         .with_options(&options);
-                    if let Some(id) = job {
-                        jobs.attach(id, &child);
-                    }
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
@@ -297,15 +305,23 @@ fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
     }
 }
 
-fn prompt(Task { task, input, .. }: Task) -> String {
+fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     let input = if input.is_empty() {
         String::new()
     } else {
         format!("\n\n[gateway: input]\n{input}")
     };
+    let asking = match answers {
+        AnswerBy::Message => {
+            ". The agent that started you can answer a question: `dekopon agent message 0 \"...\"`. \
+             The answer comes at one of your next steps or not at all, and your time keeps running, \
+             so carry on with what you can"
+        }
+        AnswerBy::FinalAnswer => "",
+    };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut]"
+         an answer over {ANSWER_LIMIT} bytes is cut{asking}]"
     )
 }
 
@@ -328,7 +344,7 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, IdSequence};
+    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
@@ -527,6 +543,7 @@ pub(crate) mod tests {
         pub(crate) socket: PathBuf,
         requests: Arc<Mutex<Vec<RequestEnvelope>>>,
         workspace: Arc<AtomicBool>,
+        pub(crate) messaging: Arc<AtomicBool>,
         held: Arc<Notify>,
         pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
@@ -547,8 +564,10 @@ pub(crate) mod tests {
             let held = Arc::new(Notify::new());
             let closed = Arc::new(AtomicBool::new(false));
             let workspace = Arc::new(AtomicBool::new(false));
+            let messaging = Arc::new(AtomicBool::new(false));
             let server = tokio::spawn({
                 let workspace = Arc::clone(&workspace);
+                let messaging = Arc::clone(&messaging);
                 let requests = Arc::clone(&requests);
                 let held = Arc::clone(&held);
                 let closed = Arc::clone(&closed);
@@ -558,6 +577,7 @@ pub(crate) mod tests {
                         let held = Arc::clone(&held);
                         let closed = Arc::clone(&closed);
                         let workspace = workspace.load(Ordering::Acquire);
+                        let messaging = messaging.load(Ordering::Acquire);
                         tokio::spawn(async move {
                             let mut stream = DescriptorStream::new(stream);
                             let Ok((request, _descriptors)) = stream
@@ -570,11 +590,11 @@ pub(crate) mod tests {
                             requests.lock().push(request);
                             let response = if !run {
                                 ResponseEnvelope::chat_capabilities(
-                                    if workspace {
-                                        vec![crate::tests::capability("fs.read")]
-                                    } else {
-                                        Vec::new()
-                                    },
+                                    [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY)]
+                                        .into_iter()
+                                        .filter(|(granted, _)| *granted)
+                                        .map(|(_, id)| crate::tests::capability(id))
+                                        .collect(),
                                     if workspace {
                                         vec!["fs".to_owned()]
                                     } else {
@@ -628,6 +648,7 @@ pub(crate) mod tests {
             Self {
                 socket,
                 workspace,
+                messaging,
                 requests,
                 held,
                 closed,
@@ -773,7 +794,7 @@ pub(crate) mod tests {
     pub(crate) struct Parent {
         pub(crate) invocation: InvocationId,
         pub(crate) identifiers: IdSequence,
-        scope: Scope,
+        pub(crate) scope: Scope,
         _registered: Box<dyn Send>,
     }
 
@@ -903,6 +924,38 @@ pub(crate) mod tests {
 
         pub(crate) fn call(&self, parent: &Parent) -> Arc<ParentCall> {
             self.live.parent(&parent.scope).unwrap()
+        }
+
+        pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
+            let call = self.live.parent(parent).unwrap();
+            let origin = Origin {
+                caller: call.origin.caller.child(),
+                ..(*call.origin).clone()
+            };
+            let identifiers = origin.identifiers.clone();
+            let invocation = identifiers.next_invocation();
+            let watch = Watch::child(
+                Arc::clone(&self.live),
+                Arc::new(origin),
+                Arc::clone(&call.model),
+            );
+            let registered = watch.begin(CallStart {
+                invocation: &invocation,
+                tree: &call.tree,
+                claim: call.claim.as_ref(),
+                principal: call.principal.as_ref(),
+                gate: None,
+                work: None,
+            });
+            Parent {
+                scope: Scope {
+                    invocation: invocation.clone(),
+                    ..parent.clone()
+                },
+                invocation,
+                identifiers,
+                _registered: registered,
+            }
         }
 
         async fn writer(&self, timeout: Duration, task: Task) -> Result<String, ChildRefusal> {

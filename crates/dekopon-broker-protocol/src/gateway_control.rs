@@ -26,6 +26,7 @@ pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const SUBAGENTS_PATH: &str = "/v1/subagents";
 pub const MESSAGE_PATH: &str = "/v1/arrivals/message";
 pub const MESSAGE_OPERATION: &str = "agent.message";
+pub const MESSAGE_CAPABILITY: &str = "gateway-control.agent.message";
 pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;

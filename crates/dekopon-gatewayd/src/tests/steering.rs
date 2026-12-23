@@ -721,6 +721,74 @@ fn stop_takes_back_only_the_stoppers_posts() {
     assert!(active.next_or_release().is_none());
 }
 
+fn question(from: &InboundMessage, job: u64) -> InboundMessage {
+    let anchor = crate::wake::Anchor::for_job(from, &journal_route()).unwrap();
+    anchor.question_inbound(
+        dekopon_process::JobId::new(job),
+        "which release?".to_owned(),
+        None,
+    )
+}
+
+#[test]
+fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let key = (message("").transport, message("").conversation.key());
+    let active = held(&gate, &route);
+    let asked = question(&message(""), 3);
+    assert!(matches!(
+        admit(&gate, &route, asked.clone()),
+        Admit::Steered
+    ));
+    assert!(!*active.cancellation().model_watch().borrow());
+    assert_eq!(gate.take_steers(&key).len(), 1);
+    assert!(active.next_or_release().is_none());
+
+    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3 \"...\"`]\nwhich release?";
+    let mut check = message("scheduled");
+    check.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: String::new(),
+        origin: crate::wake::WakeOrigin::Repeat,
+    };
+    let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
+        panic!("check admitted")
+    };
+    assert!(matches!(admit(&gate, &route, asked.clone()), Admit::Queued));
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, opened);
+    assert!(active.next_or_release().is_none());
+
+    let Admit::Admitted(active, started, _) = admit(&gate, &route, asked) else {
+        panic!("question admitted")
+    };
+    assert_eq!(started.text, opened);
+    assert!(active.next_or_release().is_none());
+}
+
+#[test]
+fn a_stop_takes_back_only_the_stoppers_questions() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let active = held(&gate, &route);
+    let other = message_from("drn:tel:number::999", "");
+    for asked in [question(&message(""), 1), question(&other, 2)] {
+        assert!(matches!(
+            admit(&gate, &route, asked),
+            Admit::Steered | Admit::Queued
+        ));
+    }
+    let stop = gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
+    assert!(stop.dropped);
+    let (active, next) = active.next_or_release().unwrap();
+    assert!(matches!(
+        &next.message.message_id,
+        MessageId::Subagent { job, .. } if job.get() == 2
+    ));
+    assert!(active.next_or_release().is_none());
+}
+
 #[test]
 fn a_check_shares_its_turn_with_nothing() {
     let gate = SessionGate::new(1);

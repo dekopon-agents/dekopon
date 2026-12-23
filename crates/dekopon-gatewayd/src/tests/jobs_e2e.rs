@@ -1849,6 +1849,33 @@ fn admitted(
     .map(|admitted| admitted.run)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_for_a_conversation_without_a_route_is_let_go() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let run = admitted(&runner.jobs, SUBJECT, "sleep 5").expect("job admitted");
+    let id = runner.jobs.list(&owned_by(SUBJECT))[0].id;
+    let answer = runner.jobs.ask(id, "which release?".to_owned(), None);
+    let (_sender, receiver) = dekopon_sync::Queue::refusing("gateway.inbound", 1);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(crate::serve(
+        Arc::clone(&runner),
+        Arc::new(crate::routes::RoutingTable::default()),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        receiver,
+        dekopon_test_support::shutdown_on(stopped),
+        Duration::from_secs(1),
+        crate::collection::Collector::new(&[], 4),
+    ));
+    assert!(answer.expect("question sent").await.is_err());
+    drop(run);
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 pub(super) fn owned_by(subject_text: &str) -> JobOwner {
     let mut inbound = message(subject_text);
     inbound.subject =

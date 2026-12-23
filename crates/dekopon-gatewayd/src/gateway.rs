@@ -579,6 +579,7 @@ impl Gateway {
         let mut ticks = JoinSet::new();
         let mut wake_query = None;
         let mut notices = self.runner.jobs.take_notices();
+        let mut questions = self.runner.jobs.take_questions();
         tokio::pin!(shutdown);
         let mut outcome = ServeOutcome::Shutdown;
         let mut store_fatal = self.store_fatal.take();
@@ -718,6 +719,26 @@ impl Gateway {
                         notice.record("dropped");
                     }
                 },
+                Some(jobs::Question { message, landed }) = questions.recv() => {
+                    let generation = self.active.load();
+                    let answering = match &message.message_id {
+                        MessageId::Subagent { agent, .. } => generation
+                            .routes
+                            .route(&message)
+                            .is_some_and(|route| &route.agent == agent),
+                        MessageId::Native(_)
+                        | MessageId::QuestionAnswer(_)
+                        | MessageId::Github(_)
+                        | MessageId::Follow(..)
+                        | MessageId::Wake { .. }
+                        | MessageId::Job { .. } => false,
+                    };
+                    if answering {
+                        self.start_session_with_ticket(&mut sessions, &generation, message, Some(session::Asker::Subagent(landed)), None);
+                    } else {
+                        collection::disposition(&message.receive_span, "route-lost");
+                    }
+                },
                 event = receiver.recv(), if controls.len() < crate::INBOUND_BUFFER => {
                     let Some(event) = event else {
                         outcome = ServeOutcome::TransportsLost;
@@ -795,6 +816,7 @@ impl Gateway {
             outcome = ended;
         }
         drop(notices);
+        drop(questions);
         collector.shutdown();
         drop(follow_pending);
         self.runner.jobs.seal();
@@ -1371,6 +1393,7 @@ impl Gateway {
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Wake { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         };
         if !listed
@@ -1492,7 +1515,13 @@ impl Gateway {
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }
-        self.start_session_with_ticket(sessions, &generation, message, Some(ticket), None);
+        self.start_session_with_ticket(
+            sessions,
+            &generation,
+            message,
+            Some(session::Asker::Github(ticket)),
+            None,
+        );
     }
 
     fn start_session(
@@ -1509,7 +1538,7 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         generation: &ServingGeneration,
         message: InboundMessage,
-        ticket: Option<crate::transport::github::AdmissionTicket>,
+        asker: Option<session::Asker>,
         delivery: Option<wake::DeliveryTicket>,
     ) {
         let Some(route) = generation.routes.route(&message) else {
@@ -1530,7 +1559,7 @@ impl Gateway {
             route.clone(),
             message,
             driver,
-            (generation.serving(self.calls.as_ref()), ticket, delivery),
+            (generation.serving(self.calls.as_ref()), asker, delivery),
             move |message, queued| {
                 let generation = active.load();
                 let route = generation.routes.route(message)?;
@@ -1677,7 +1706,7 @@ async fn run_routed_delivery(
         route,
         message,
         driver,
-        (serving, ticket, delivery),
+        (serving, ticket.map(session::Asker::Github), delivery),
         move |message, queued| {
             let generation = active.load();
             let route = generation.routes.route(message)?;

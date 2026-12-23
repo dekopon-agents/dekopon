@@ -1,9 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    calls::Caller,
-    jobs::{MessageRefusal, Reached},
-    session::{FromParent, When},
+    calls::{Caller, Parent},
+    jobs::{Jobs, Landed, MessageRefusal, Reached},
+    session::When,
 };
 use axum::{
     body::Body,
@@ -11,7 +11,6 @@ use axum::{
     http::{Request, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
-use dekopon_agent::arrival::{Cause, RunsAs};
 use dekopon_broker_protocol::{
     TraceParent,
     gateway_control::{
@@ -125,31 +124,35 @@ impl Message {
     const MAX_JSON_BYTES: usize = 8 * 1024;
 }
 
+enum Target {
+    Parent,
+    Job(JobId),
+}
+
+fn trace_parent(headers: &axum::http::HeaderMap) -> Option<TraceParent> {
+    headers.get("traceparent")?.to_str().ok()?.parse().ok()
+}
+
 pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
-    let job = request
+    let asked_in = trace_parent(request.headers());
+    let target = request
         .uri()
         .path()
         .strip_prefix(MESSAGE_PATH)
         .and_then(|rest| rest.strip_prefix('/'))
-        .filter(|id| !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|id| id.parse::<u64>().ok())
-        .map(JobId::new);
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| match id {
+            "0" => Some(Target::Parent),
+            padded if padded.starts_with('0') => None,
+            id => id.parse().ok().map(JobId::new).map(Target::Job),
+        });
     let (scope, bytes) = match signed_body(&state, request, MESSAGE_OPERATION, 16 * 1024).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let Some(job) = job else {
-        return usage("use a positive job number from jobs");
+    let Some(target) = target else {
+        return usage("use a job number from jobs, or 0 for the agent that started you");
     };
-    match state.calls.parent(&scope).map(|call| call.origin.caller) {
-        Some(Caller::Subagent(_)) => {
-            return text(
-                StatusCode::FORBIDDEN,
-                "a subagent has no jobs of its own; put this in your final answer".to_owned(),
-            );
-        }
-        Some(Caller::Turn | Caller::Job(_)) | None => {}
-    }
     let message = match decode::<Message>(&bytes) {
         Ok(message) => message,
         Err(error) => {
@@ -160,17 +163,34 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
     if serde_json::json!(&message.text).to_string().len() > Message::MAX_JSON_BYTES {
         return usage("the message is over 8192 bytes as JSON; shorten it");
     }
-    let arrival = FromParent {
-        who: RunsAs {
-            person: scope.subject.clone(),
-            agent: scope.agent.clone(),
-            cause: Cause::Asked,
+    let jobs = &state.children.jobs;
+    let caller = state.calls.parent(&scope).map(|call| call.origin.caller);
+    let sent = match (target, caller) {
+        (Target::Parent, Some(Caller::Subagent(parent))) => match (parent, message.steer) {
+            (Parent::Blocked(_), When::NextStep | When::Interrupt) => {
+                Err(MessageRefusal::ParentWaiting)
+            }
+            (Parent::Free(_), When::Interrupt) => Err(MessageRefusal::SteeredParent),
+            (Parent::Free(job), When::NextStep) => {
+                return match ask(jobs, &scope, job, message.text, asked_in).await {
+                    Ok(landed) => text(StatusCode::OK, landed.report().to_owned()),
+                    Err(reason) => refused(&reason),
+                };
+            }
         },
-        text: message.text,
-        when: message.steer,
+        (Target::Parent, Some(Caller::Turn | Caller::Job(_)) | None) => {
+            Err(MessageRefusal::NoParent)
+        }
+        (Target::Job(_), Some(Caller::Subagent(Parent::Free(job)))) => {
+            Err(jobs.only_the_parent(job))
+        }
+        (Target::Job(_), Some(Caller::Subagent(Parent::Blocked(_)))) => Err(MessageRefusal::NoJobs),
+        (Target::Job(job), Some(Caller::Turn | Caller::Job(_)) | None) => jobs
+            .message(&scope, job, &message.text, message.steer)
+            .map(|reached| (job, reached)),
     };
-    match state.children.jobs.message(&scope, job, arrival) {
-        Ok(Reached { accepted, full }) => {
+    match sent {
+        Ok((job, Reached { accepted, full })) => {
             let report = if full > 0 {
                 format!(
                     "job {job}: {accepted} of {} running subagents accepted the message; {full} had no room",
@@ -183,18 +203,49 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
             };
             text(StatusCode::OK, report)
         }
-        Err(reason) => {
-            let status = match reason {
-                MessageRefusal::NotYours(..) => StatusCode::NOT_FOUND,
-                MessageRefusal::JobEnded(_)
-                | MessageRefusal::NotStarted(_)
-                | MessageRefusal::SubagentEnded(_) => StatusCode::CONFLICT,
-                MessageRefusal::Full(_) => StatusCode::TOO_MANY_REQUESTS,
-                MessageRefusal::MissingText => StatusCode::BAD_REQUEST,
-            };
-            text(status, reason.to_string())
-        }
+        Err(reason) => refused(&reason),
     }
+}
+
+async fn ask(
+    jobs: &Jobs,
+    scope: &Scope,
+    job: JobId,
+    text: String,
+    asked_in: Option<TraceParent>,
+) -> Result<Landed, MessageRefusal> {
+    let landed = match jobs.ask(job, text, asked_in) {
+        // The gateway drops the reply when no turn takes the question.
+        Ok(answer) => dekopon_sync::wait("jobs.question", answer)
+            .await
+            .map_err(|_untaken| MessageRefusal::ParentBusy),
+        Err(reason) => Err(reason),
+    };
+    tracing::info!(name: "job.question", target: "job", {
+        job.id = %job,
+        job.question.delivery = landed.as_ref().map_or("refused", |landed| landed.delivery()),
+        job.question.refusal = landed.as_ref().err().map(tracing::field::display),
+        agent = %scope.agent,
+        conversation.id = %scope.conversation.key(),
+        subject = %scope.subject.canonical(),
+    }, "job.question");
+    landed
+}
+
+fn refused(reason: &MessageRefusal) -> Response {
+    let status = match reason {
+        MessageRefusal::NotYours(..) | MessageRefusal::NoParent => StatusCode::NOT_FOUND,
+        MessageRefusal::NoJobs | MessageRefusal::ParentOnly | MessageRefusal::InvitationEnded => {
+            StatusCode::FORBIDDEN
+        }
+        MessageRefusal::JobEnded(_)
+        | MessageRefusal::NotStarted(_)
+        | MessageRefusal::SubagentEnded(_)
+        | MessageRefusal::ParentWaiting => StatusCode::CONFLICT,
+        MessageRefusal::Full(_) | MessageRefusal::ParentBusy => StatusCode::TOO_MANY_REQUESTS,
+        MessageRefusal::MissingText | MessageRefusal::SteeredParent => StatusCode::BAD_REQUEST,
+    };
+    text(status, reason.to_string())
 }
 
 pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
@@ -205,11 +256,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         .and_then(|rest| rest.strip_prefix('/'))
         .filter(|segment| named(segment))
         .map(str::to_owned);
-    let trace_parent = request
-        .headers()
-        .get("traceparent")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<TraceParent>().ok());
+    let trace_parent = trace_parent(request.headers());
     let (scope, bytes) =
         match signed_body(&state, request, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES).await {
             Ok(body) => body,
@@ -375,25 +422,25 @@ pub(super) fn message_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "messageSubagents",
-            "summary": "Message every running subagent of your job at its next step",
-            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a model reply. Scripts finish first.", Message::MAX_JSON_BYTES),
+            "summary": "Message every running subagent of your job, or the agent that started you as job 0",
+            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to 0 starts a turn when none is running.", Message::MAX_JSON_BYTES),
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "schema": {"type": "integer", "minimum": 1, "maximum": u64::MAX}
+                "schema": {"type": "integer", "minimum": 0, "maximum": u64::MAX}
             }],
             "requestBody": {
                 "required": true,
                 "content": {"application/json": {"schema": super::inline_schema::<Message>()}}
             },
             "responses": {
-                "200": plain("Count accepted and any partial refusal"),
+                "200": plain("Count accepted and any partial refusal, or when the parent agent reads it"),
                 "400": plain("Invalid job number or message"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "403": plain("Subagents cannot message jobs"),
-                "404": plain("No such job for this person and conversation"),
-                "409": plain("The job or its subagent is not running"),
-                "429": plain("All running subagents have full queues"),
+                "403": plain("Subagents cannot message jobs, or the invitation has ended"),
+                "404": plain("No such job for this person and conversation, or no parent agent"),
+                "409": plain("The job or its subagent is not running, or the parent agent is waiting for it"),
+                "429": plain("All running subagents have full queues, or the parent agent takes no messages"),
                 "503": {"description": "The verifier clock is unavailable"}
             }
         }

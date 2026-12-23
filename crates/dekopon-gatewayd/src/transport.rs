@@ -163,13 +163,18 @@ pub(crate) enum MessageId {
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
     },
+    Subagent {
+        origin: crate::session::JobOrigin,
+        job: dekopon_process::JobId,
+        agent: dekopon_core::AgentId,
+    },
 }
 
 impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
-            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
         }
     }
 
@@ -180,6 +185,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Subagent { .. }
             | Self::Job { .. } => None,
         }
     }
@@ -197,7 +203,7 @@ impl MessageId {
                 origin: WakeOrigin::Scheduled | WakeOrigin::Repeat | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
-            Self::Job { .. } => Trigger::Job,
+            Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,
         }
     }
 }
@@ -211,6 +217,7 @@ impl fmt::Display for MessageId {
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
+            Self::Subagent { job, .. } => write!(formatter, "job-{job}-question"),
         }
     }
 }

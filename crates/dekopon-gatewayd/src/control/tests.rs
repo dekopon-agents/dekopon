@@ -1796,6 +1796,162 @@ async fn a_job_fans_out_and_reports_a_full_subagent_without_losing_the_other_del
     job.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
+    use crate::jobs::Landed;
+    use crate::transport::MessageId;
+
+    let waiting =
+        "the script that started you is waiting for you to finish; put this in your final answer";
+    let busy = "your parent agent is not taking messages now; put this in your final answer";
+    let no_jobs = "a subagent has no jobs of its own; put this in your final answer";
+    let nobody = "no agent started you, so 0 reaches nobody; use a job number from jobs";
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let mut questions = job.fixture.children.jobs.take_questions();
+    let listener = Subagents::serve(&job.fixture).await;
+    let ask = json!({"text":"which release?"});
+    let child = job.fixture.subagent_of(&parent);
+    let nested = job.fixture.subagent_of(&child.scope);
+    let tree = job.fixture.tree(Duration::from_secs(60));
+    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let foreground = job.fixture.subagent_of(&turn.scope);
+
+    for (landed, report) in [
+        (
+            Landed::NextStep,
+            "your parent agent reads this at its next step",
+        ),
+        (
+            Landed::NextTurn,
+            "your parent agent reads this in its next turn",
+        ),
+        (
+            Landed::NewTurn,
+            "your parent agent is starting a turn with this",
+        ),
+    ] {
+        let (reply, ()) = tokio::join!(listener.message(&child.scope, "0", ask.clone()), async {
+            let question = questions.recv().await.unwrap();
+            assert_eq!(question.message.text, "which release?");
+            assert_eq!(question.message.subject.name(), &child.scope.subject);
+            assert!(matches!(
+                &question.message.message_id,
+                MessageId::Subagent { job, agent, .. }
+                    if job.get() == 1 && *agent == child.scope.agent
+            ));
+            question.landed.send(landed).unwrap();
+        });
+        assert_eq!(reply, (200, report.to_owned()));
+    }
+    let (reply, ()) = tokio::join!(listener.message(&child.scope, "0", ask.clone()), async {
+        drop(questions.recv().await.unwrap());
+    });
+    assert_eq!(reply, (429, busy.to_owned()));
+
+    let steer = json!({"text":"which release?", "steer":true});
+    for (sender, to, body, status, reason) in [
+        (
+            &child.scope,
+            "0",
+            &steer,
+            400,
+            "--steer reaches only a subagent; send this to 0 without it",
+        ),
+        (
+            &child.scope,
+            "0",
+            &json!({"text":" "}),
+            400,
+            "the message is empty; include text after the job number",
+        ),
+        (
+            &child.scope,
+            "1",
+            &ask,
+            403,
+            "a subagent has no jobs of its own; send this to 0, the agent that started you",
+        ),
+        (&nested.scope, "0", &ask, 409, waiting),
+        (&nested.scope, "0", &steer, 409, waiting),
+        (&nested.scope, "1", &ask, 403, no_jobs),
+        (&foreground.scope, "0", &ask, 409, waiting),
+        (&turn.scope, "0", &ask, 404, nobody),
+        (&parent, "0", &ask, 404, nobody),
+        (&scope("writer", "second"), "0", &ask, 404, nobody),
+    ] {
+        assert_eq!(
+            listener.message(sender, to, body.clone()).await,
+            (status, reason.to_owned())
+        );
+    }
+    job.while_waited_for(async {
+        for (to, status, reason) in [("0", 409, waiting), ("1", 403, no_jobs)] {
+            assert_eq!(
+                listener.message(&child.scope, to, ask.clone()).await,
+                (status, reason.to_owned())
+            );
+        }
+    })
+    .await;
+    assert!(questions.try_recv().is_err());
+    drop(questions);
+    assert_eq!(
+        listener.message(&child.scope, "0", ask).await,
+        (429, busy.to_owned())
+    );
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_after_the_invitation_ends_is_refused() {
+    let (job, parent, withdraw) = crate::jobs::tests::Job::invited().await;
+    let listener = Subagents::serve(&job.fixture).await;
+    let child = job.fixture.subagent_of(&parent);
+    withdraw.cancel();
+    assert_eq!(
+        listener
+            .message(&child.scope, "0", json!({"text":"which release?"}))
+            .await,
+        (
+            403,
+            "the invitation your parent agent worked under has ended; put this in your final answer"
+                .to_owned()
+        )
+    );
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_opening_note_offers_a_question_only_while_an_answer_can_come() {
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let listener = Subagents::serve(&job.fixture).await;
+    let child = job.fixture.subagent_of(&parent);
+    let tree = job.fixture.tree(Duration::from_secs(60));
+    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let offered = async |sender: &Scope| {
+        assert_eq!(
+            listener.spawn(sender.clone(), "local-qwen", "say hi").await,
+            (200, "child answer".to_owned())
+        );
+        let prompts = job.fixture.script.prompts.lock();
+        prompts.last().unwrap().contains("dekopon agent message 0")
+    };
+    assert!(!offered(&parent).await, "without the capability");
+    let messaging = &job.fixture.broker.messaging;
+    messaging.store(true, Ordering::SeqCst);
+    assert!(offered(&parent).await);
+    assert!(!offered(&turn.scope).await, "a turn waits in its script");
+    assert!(
+        !offered(&child.scope).await,
+        "a subagent waits in its script"
+    );
+    assert!(
+        !job.while_waited_for(offered(&parent)).await,
+        "a script waits for the job"
+    );
+    job.stop().await;
+}
+
 #[tokio::test]
 async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
     let fixture = crate::children::tests::Fixture::new(false, vec![], 1).await;
@@ -1822,7 +1978,7 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
             .unwrap();
         assert_eq!(result.status().as_u16(), status);
     }
-    for id in ["0", "01", "%31", "+1", "invalid"] {
+    for id in ["00", "01", "%30", "%31", "+1", "invalid"] {
         assert_eq!(
             listener
                 .message(&sender, id, json!({"text":"test"}))

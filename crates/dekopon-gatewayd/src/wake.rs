@@ -48,6 +48,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         }
 }
@@ -286,6 +287,23 @@ impl Anchor {
             },
             text,
             job,
+        )
+    }
+
+    pub(crate) fn question_inbound(
+        &self,
+        job: dekopon_process::JobId,
+        text: String,
+        asked_in: Option<TraceParent>,
+    ) -> InboundMessage {
+        self.inbound_message(
+            MessageId::Subagent {
+                origin: self.origin.clone(),
+                job,
+                agent: self.agent.clone(),
+            },
+            text,
+            asked_in,
         )
     }
 

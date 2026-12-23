@@ -130,8 +130,8 @@ covers `githubApp` and `--secret`.
 Add `gateway-control.agent.message` to provider constraints and the
 [binding](../examples/providers/gateway-control/message-binding.yaml) to the control signing key.
 Adapt both [permits](../examples/providers/gateway-control/message.cedar).
-Injected text can redirect every running subagent of that person's job in this conversation,
-within existing grants.
+Injected text can redirect every running subagent of that person's job in this conversation, or
+start a turn there as that person from a background job's subagent, within existing grants.
 
 ## Give one agent's VMs a login
 

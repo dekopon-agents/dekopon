@@ -386,7 +386,13 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn an_inactive_follow_turn_records_only_category_metadata() {
+async fn an_inactive_follow_or_its_question_records_only_category_metadata() {
+    for asked in [false, true] {
+        an_inactive_invitation_runs_nothing(asked).await;
+    }
+}
+
+async fn an_inactive_invitation_runs_nothing(asked: bool) {
     let directory = temporary();
     let (capture, _guard) = capture_spans();
     let mut broker = dekopon_test_support::BrokerFixture::answering(directory.path(), []);
@@ -406,6 +412,11 @@ async fn an_inactive_follow_turn_records_only_category_metadata() {
     route.follow = true;
     let mut inbound = message_from("drn:tel:number::16034700183", "private payload sentinel");
     inbound.message_id = MessageId::Follow("native-id".into(), 0);
+    if asked {
+        let anchor = crate::wake::Anchor::for_job(&inbound, &route).unwrap();
+        let id = dekopon_process::JobId::new(1);
+        inbound = anchor.question_inbound(id, inbound.text, None);
+    }
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::new(runner),

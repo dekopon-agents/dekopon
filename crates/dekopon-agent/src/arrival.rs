@@ -1,4 +1,5 @@
 use dekopon_core::{AgentId, Subject, github::GithubId};
+use dekopon_process::JobId;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,9 +35,16 @@ pub enum Lands {
     Rides,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnswerBy {
+    Message,
+    FinalAnswer,
+}
+
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
-    ParentAgent,
+    ParentAgent(AnswerBy),
+    Subagent(JobId),
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -50,7 +58,15 @@ pub enum Words {
 impl Speaker {
     pub fn render(&self, text: &str) -> String {
         match self {
-            Self::ParentAgent => format!("[message from your parent agent]\n{text}"),
+            Self::ParentAgent(AnswerBy::Message) => format!(
+                "[message from your parent agent; answer with `dekopon agent message 0 \"...\"`]\n{text}"
+            ),
+            Self::ParentAgent(AnswerBy::FinalAnswer) => {
+                format!("[message from your parent agent]\n{text}")
+            }
+            Self::Subagent(job) => format!(
+                "[message from your subagent in job {job}; answer with `dekopon agent message {job} \"...\"`]\n{text}"
+            ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
         }
