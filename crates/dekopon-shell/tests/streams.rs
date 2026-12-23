@@ -199,7 +199,7 @@ fn forward_child(
         tree,
     );
     assert_eq!(child.exit_code.get(), 0, "{child:?}");
-    writeln!(UnixStream::from(streams.stdout), "{}", child.output)?;
+    UnixStream::from(streams.stdout).write_all(&child.output)?;
     std::io::copy(&mut reader, stdout)?;
     Ok(())
 }

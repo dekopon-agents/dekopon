@@ -43,7 +43,9 @@ use crate::{
     },
     job::{Collection, ReturnedFiles, ScriptJobs, Started},
     limits::{Budget, OutputBuffer},
-    parser::{Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter},
+    parser::{
+        ParseError, Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter,
+    },
     value::{self, display},
 };
 
@@ -547,12 +549,16 @@ struct StderrCapture {
     truncated: bool,
 }
 
-// A spooling script holds diagnostics up to the spool ceiling, charged to the value budget, so the
-// whole copy is not cut before the output sees it.
 #[derive(Debug)]
 enum Hold {
-    Shown { max_lines: usize, max_bytes: usize },
-    Spooled(dekopon_process::RetainedBytes),
+    Shown {
+        max_lines: usize,
+        max_bytes: usize,
+    },
+    Bytes {
+        maximum: usize,
+        charge: dekopon_process::RetainedBytes,
+    },
 }
 
 impl StderrCapture {
@@ -561,8 +567,10 @@ impl StderrCapture {
             max_lines: limits.max_output_lines,
             max_bytes: limits.max_output_bytes,
         };
-        let hold = match budget.strategy() {
-            Some(_) => budget.charge_value_bytes(0).map_or(shown, Hold::Spooled),
+        let hold = match budget.capture_limit() {
+            Some(maximum) => budget
+                .charge_value_bytes(0)
+                .map_or(shown, |charge| Hold::Bytes { maximum, charge }),
             None => shown,
         };
         Self {
@@ -581,10 +589,8 @@ impl StderrCapture {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if let Hold::Spooled(charge) = &mut self.hold {
-            let room = usize::try_from(dekopon_core::MAX_SPOOLED_OUTPUT_BYTES)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(self.held.len());
+        if let Hold::Bytes { maximum, charge } = &mut self.hold {
+            let room = maximum.saturating_sub(self.held.len());
             let mut take = if self.omitted.bytes == 0 {
                 bytes.len().min(room)
             } else {
@@ -606,7 +612,7 @@ impl StderrCapture {
             let room = match &self.hold {
                 Hold::Shown { max_lines, .. } if self.lines >= *max_lines => 0,
                 Hold::Shown { max_bytes, .. } => max_bytes.saturating_sub(self.held.len()),
-                Hold::Spooled(_) => return,
+                Hold::Bytes { .. } => return,
             };
             let mut take = part.len().min(room);
             while take > 0 && take < part.len() && part[take] & 0xC0 == 0x80 {
@@ -659,25 +665,66 @@ pub(crate) fn run_with_tree(
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
 ) -> ScriptOutcome {
-    let calls_before = budget.capability_calls();
-    let program = match parse(script) {
-        Ok(program) => program,
-        Err(error) => {
-            return ScriptOutcome {
-                output: format!("dekopon-shell: syntax error: {error}"),
-                exit_code: ExitCode::SYNTAX,
-                truncated: false,
-                capability_calls: 0,
-                steps: 0,
-                whole: None,
-            };
-        }
-    };
+    match execute(script, prev, stdin, invoker, budget) {
+        Ok(mut run) => ScriptOutcome {
+            output: run.output.render(),
+            truncated: run.output.is_truncated(),
+            whole: run.output.take_whole(),
+            exit_code: run.exit_code,
+            capability_calls: run.capability_calls,
+            steps: run.steps,
+        },
+        Err(error) => ScriptOutcome {
+            output: syntax_error(error),
+            exit_code: ExitCode::SYNTAX,
+            truncated: false,
+            capability_calls: 0,
+            steps: 0,
+            whole: None,
+        },
+    }
+}
 
+pub(crate) fn run_child(
+    script: &str,
+    stdin: Option<PipeReader<StageObservation>>,
+    invoker: &dyn CapabilityInvoker,
+    budget: Budget,
+) -> crate::ChildOutcome {
+    match execute(script, None, stdin, invoker, budget.child()) {
+        Ok(run) => run.output.into_child(run.exit_code),
+        Err(error) => crate::ChildOutcome {
+            output: syntax_error(error).into_bytes(),
+            exit_code: ExitCode::SYNTAX,
+            dropped_bytes: 0,
+        },
+    }
+}
+
+fn syntax_error(error: ParseError) -> String {
+    format!("dekopon-shell: syntax error: {error}")
+}
+
+struct ScriptRun {
+    output: OutputBuffer,
+    exit_code: ExitCode,
+    capability_calls: u32,
+    steps: u64,
+}
+
+fn execute(
+    script: &str,
+    prev: Option<&str>,
+    stdin: Option<PipeReader<StageObservation>>,
+    invoker: &dyn CapabilityInvoker,
+    budget: Budget,
+) -> Result<ScriptRun, ParseError> {
+    let calls_before = budget.capability_calls();
+    let program = parse(script)?;
     let limits = budget.limits;
     let mut evaluator = Evaluator {
         invoker,
-        output: OutputBuffer::new(&limits).spooling(budget.strategy().cloned()),
+        output: budget.output(),
         budget,
         nesting: nesting::Nesting::root(),
         limits,
@@ -719,17 +766,15 @@ pub(crate) fn run_with_tree(
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
     });
-    ScriptOutcome {
-        output: evaluator.output.render(),
-        truncated: evaluator.output.is_truncated(),
-        whole: evaluator.output.take_whole(),
+    Ok(ScriptRun {
+        output: evaluator.output,
         exit_code,
         capability_calls: evaluator
             .budget
             .capability_calls()
             .saturating_sub(calls_before),
         steps: evaluator.budget.steps(),
-    }
+    })
 }
 
 pub(crate) fn run_seed(
@@ -5759,7 +5804,9 @@ fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &
 }
 
 fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
-    output.capture(bytes);
+    if output.capture(bytes) {
+        return;
+    }
     let mut offset = 0;
     while offset < bytes.len() {
         let end = bytes.len().min(offset + 4096);
