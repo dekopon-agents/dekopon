@@ -5,11 +5,12 @@ use std::collections::VecDeque;
 use clap::{Arg, Command};
 
 use crate::{
-    builtins::{CommandFailure, parse_flags, unsupported_flag},
+    builtins::{CommandFailure, files, named_files, parse_flags, unsupported_flag},
     limits::Budget,
 };
 use dekopon_process::RetainedBytes;
 
+#[derive(Clone, Copy)]
 pub(crate) enum Selection {
     First(usize),
     FirstBytes(usize),
@@ -30,13 +31,13 @@ pub(crate) fn parse_count(name: &str, digits: &str) -> Result<usize, CommandFail
         .map_err(|_overflow| CommandFailure::usage(format!("{name}: count exceeds platform size")))
 }
 
-pub(crate) fn head(arguments: &[String]) -> Result<(Selection, Option<String>), CommandFailure> {
+pub(crate) fn head(arguments: &[String]) -> Result<(Selection, Vec<String>), CommandFailure> {
     let matches = flags(
         crate::builtins::Builtin::Head,
         arguments,
         Some(Arg::new("bytes").short('c').long("bytes").num_args(1)),
     )?;
-    let input = matches.get_one::<String>("input").cloned();
+    let input = named_files(&matches);
     if let Some(bytes) = matches.get_one::<String>("bytes") {
         let count = parse_count("head", bytes)?;
         if matches.contains_id("lines") {
@@ -51,13 +52,13 @@ pub(crate) fn head(arguments: &[String]) -> Result<(Selection, Option<String>), 
     Ok((Selection::First(parse_count("head", number)?), input))
 }
 
-pub(crate) fn tail(arguments: &[String]) -> Result<(Selection, Option<String>), CommandFailure> {
+pub(crate) fn tail(arguments: &[String]) -> Result<(Selection, Vec<String>), CommandFailure> {
     let matches = flags(
         crate::builtins::Builtin::Tail,
         arguments,
         Some(Arg::new("bytes").short('c').long("bytes").num_args(1)),
     )?;
-    let input = matches.get_one::<String>("input").cloned();
+    let input = named_files(&matches);
     if let Some(bytes) = matches.get_one::<String>("bytes") {
         if matches.contains_id("lines") {
             return Err(CommandFailure::usage("tail: -c and -n cannot be combined"));
@@ -108,7 +109,7 @@ fn flags(
         grammar = grammar.arg(extra);
     }
     parse_flags(
-        grammar.arg(Arg::new("input")),
+        grammar.arg(files()),
         &rewritten,
         command.name(),
         command.help(),
@@ -116,6 +117,40 @@ fn flags(
 }
 
 type KeptLine = (Vec<u8>, RetainedBytes);
+
+pub(crate) struct Heading<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) printed: &'a mut bool,
+}
+
+pub(crate) fn run_headed(
+    selection: Selection,
+    heading: Heading<'_>,
+    reader: &mut PipeReader<StageObservation>,
+    budget: &mut Budget,
+    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<(), CommandFailure> {
+    let gap = if *heading.printed { "\n" } else { "" };
+    let mut line = Some(format!("{gap}==> {} <==\n", heading.name));
+    run(selection, reader, budget, |bytes| {
+        if let Some(line) = line.take()
+            && !emit(line.as_bytes())?
+        {
+            return Ok(false);
+        }
+        *heading.printed = true;
+        emit(bytes)
+    })?;
+    if let Some(line) = line {
+        // A selection of nothing hasn't read yet, and only a read shows that the file is there.
+        if let ReadOutcome::Bytes(_) = reader.read(budget.tree())? {
+            budget.charge_step()?;
+        }
+        emit(line.as_bytes())?;
+        *heading.printed = true;
+    }
+    Ok(())
+}
 
 pub(crate) fn run(
     selection: Selection,

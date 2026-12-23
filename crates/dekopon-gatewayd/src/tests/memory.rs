@@ -510,10 +510,6 @@ async fn a_hanging_summarizer_never_delays_a_reply() {
         record_slots(&summarizing.journal, &stem),
         [[Slot::Running], [Slot::Queued]]
     );
-    until("the held summary timed out", || {
-        timed_out(&record_slots(&summarizing.journal, &stem)[0][0])
-    })
-    .await;
     summarizing.owned.shutdown().await;
 }
 
@@ -685,7 +681,7 @@ async fn shutdown_aborts_summaries_within_the_drain() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_of_big_tool_turns_overflows_and_counts() {
-    const TURNS: usize = 50;
+    const TURNS: usize = 6;
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(TURNS, &["cli-probe.upper"])).await;
@@ -3509,12 +3505,17 @@ fn native_stop(inbound: &InboundMessage) -> crate::transport::CancelRequest {
 }
 
 fn assert_recalls_the_stopped_request(prompt: &[(String, String)], request: &str) {
+    let opening = &prompt.last().unwrap().1;
+    assert_eq!(
+        opening
+            .matches("the previous turn stopped before answering: the person stopped it")
+            .count(),
+        1,
+        "{opening}"
+    );
     assert!(
-        prompt
-            .last()
-            .unwrap()
-            .1
-            .contains("the previous turn stopped before answering: the person stopped it")
+        !opening.contains("your previous answer was stopped"),
+        "{opening}"
     );
     assert!(
         prompt

@@ -186,6 +186,43 @@ async fn mail_that_lands_mid_turn_is_one_notice_in_the_next_request_on_either_ac
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mail_is_announced_in_a_turn_whose_opening_question_came_from_a_job_since_killed() {
+    let directory = temporary();
+    let (_fixture, broker) = broker(directory.path());
+    let models = InterruptibleModel::new([script_call("printf worked"), answer("done")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let room = MailRoom::of(&runner);
+    let bound = route(model_config());
+    let (kill, stopped) = dekopon_process::CancelSignal::pair();
+    let question = crate::wake::Anchor::for_job(&room_message("u1", ROOT, ROOT, "hello"), &bound)
+        .unwrap()
+        .question_inbound(
+            dekopon_process::JobId::new(3),
+            "which release?".to_owned(),
+            None,
+            stopped,
+        );
+    let running = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        bound,
+        question,
+        Arc::new(RoomDriver::default()),
+    ));
+    models.wait_until_entered().await;
+    kill.cancel();
+    let sent = room.send(
+        &address("planner", "alice"),
+        &address("reviewer", "alice"),
+        &text("hello"),
+    );
+    assert!(matches!(sent, Ok(Delivery::Stored(_))), "{sent:?}");
+    models.release();
+    running.await.unwrap();
+    assert_eq!(notices(&models.prompt(0)), 0);
+    assert_eq!(notices(&models.prompt(1)), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mail_that_lands_on_a_finished_answer_costs_no_step_and_waits_for_the_next_turn() {
     let directory = temporary();
     let (_fixture, broker) = broker(directory.path());

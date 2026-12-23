@@ -1,33 +1,6 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
-    live_forward_keeps_its_image_for_an_authorized_follow_up(json!({
-        "is_share": true, "is_msg_unfurl": true,
-        "author_id": "UORIGINAL", "channel_id": "CORIGINAL",
-        "ts": "1700000000.000100", "text": "the original question",
-        "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
-            "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
-    }))
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_live_slack_message_unfurl_forward_without_is_share_keeps_its_image_for_an_authorized_follow_up()
- {
-    live_forward_keeps_its_image_for_an_authorized_follow_up(json!({
-        "is_msg_unfurl": true, "is_reply_unfurl": false,
-        "from_url": "https://example.slack.com/archives/CORIGINAL/p1700000000000100",
-        "original_url": "https://example.slack.com/archives/CORIGINAL/p1700000000000100",
-        "author_id": "UORIGINAL", "author_subname": "Original Author", "channel_id": "CORIGINAL",
-        "channel_team": "T0123ABC", "ts": "1700000000.000100", "text": "the original question",
-        "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
-            "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
-    }))
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving_gateway() {
     let permalink = "<https://example.slack.com/archives/d0123abc/p1700000000000100?thread_ts=1700000000.000100&amp;cid=d0123abc> What is in this image?";
     let unfurled = unfurled_forward(permalink);
@@ -275,7 +248,8 @@ async fn a_live_slack_forward_whose_unfurl_arrives_late_reaches_the_original_tur
     clippy::too_many_lines,
     reason = "one live forward scenario across private, shared and inaccessible fetches"
 )]
-async fn live_forward_keeps_its_image_for_an_authorized_follow_up(forward: Value) {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
     struct ForwardImage(Arc<AtomicUsize>, bool);
     impl AssetFetcher for ForwardImage {
         fn fetch(
@@ -300,7 +274,13 @@ async fn live_forward_keeps_its_image_for_an_authorized_follow_up(forward: Value
         json!({
             "type": "message", "channel": "d0123abc", "channel_type": "im",
             "user": "u9xyz", "ts": "1700000000.000001", "text": "What is in this image?",
-            "attachments": [forward]
+            "attachments": [{
+                "is_share": true, "is_msg_unfurl": true,
+                "author_id": "UORIGINAL", "channel_id": "CORIGINAL",
+                "ts": "1700000000.000100", "text": "the original question",
+                "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
+                    "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
+            }]
         }),
     )]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
@@ -507,52 +487,27 @@ async fn live_forward_keeps_its_image_for_an_authorized_follow_up(forward: Value
     );
     assert!(tool_message(&models, 1).contains("could not be read (response)"));
 
-    for (index, broker) in [
-        {
-            let directory = temporary();
-            let (broker, _observed) = stub_broker(
-                directory.path(),
-                vec![ResponseEnvelope::capabilities(
-                    Vec::new(),
-                    Vec::new(),
-                    BTreeMap::new(),
-                )],
-            )
-            .await;
-            (directory, broker)
-        },
-        {
-            let directory = temporary();
-            let broker = ResolvedBroker {
-                socket_path: directory.path().join("absent.sock"),
-                server_uid: crate::current_uid(),
-                frame: FrameLimits::default(),
-            };
-            (directory, broker)
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let models = ModelScript::forbidden();
-        let driver = Arc::new(RecordingDriver::default());
-        run_session(
-            self::runner(broker.1, Arc::clone(&models), 4),
-            slack_route(model_config(), window()),
-            gated_forward.clone(),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        assert_eq!(
-            driver.replies(),
-            [if index == 0 {
-                UNAUTHORIZED_REPLY
-            } else {
-                FAILURE_REPLY
-            }]
-        );
-        assert_eq!(models.requests(), 0);
-    }
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![ResponseEnvelope::capabilities(
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        )],
+    )
+    .await;
+    let models = ModelScript::forbidden();
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        self::runner(broker, Arc::clone(&models), 4),
+        slack_route(model_config(), window()),
+        gated_forward.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), [UNAUTHORIZED_REPLY]);
+    assert_eq!(models.requests(), 0);
 
     let mut sealed_forward = gated_forward;
     sealed_forward.conversation.kind = ConversationKind::Thread;

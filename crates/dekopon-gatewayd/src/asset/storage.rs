@@ -876,6 +876,29 @@ impl Retention {
         self.collect()
     }
 
+    // A conversation absent from the map was not read, so its references and bindings stay.
+    pub(crate) fn reconcile_conversations(
+        &mut self,
+        conversations: HashMap<String, HashSet<StoredKey>>,
+    ) -> Result<(), BlobError> {
+        self.index.bindings.retain_mut(|binding| {
+            let Some(references) = conversations.get(&binding.key.stem) else {
+                return true;
+            };
+            if references.contains(&binding.key) {
+                binding.retained = true;
+                true
+            } else {
+                !binding.retained
+            }
+        });
+        self.references
+            .retain(|key| !conversations.contains_key(&key.stem));
+        self.references
+            .extend(conversations.into_values().flatten());
+        self.collect()
+    }
+
     pub(crate) fn reconcile(&mut self, references: &HashSet<StoredKey>) -> Result<(), BlobError> {
         self.references.clone_from(references);
         let starting = self.starting;

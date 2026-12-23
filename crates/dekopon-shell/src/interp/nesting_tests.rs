@@ -227,3 +227,13 @@ fn refused_substitution_keeps_its_enclosing_capture() {
         serde_json::json!("outer")
     );
 }
+
+#[test]
+fn a_capture_frees_the_newlines_it_drops() {
+    let program = crate::parser::parse(r"printf 'x%s' '\n'; printf '\n\n\n\n\n\n\n\n'")
+        .expect("two printf commands");
+    let mut evaluator = evaluator(&NoCalls, Limits::default());
+    let captured = evaluator.run_substitution(&program).expect("captured text");
+    assert_eq!(captured.text, r"x\n");
+    assert_eq!(captured.text.capacity(), captured.text.len());
+}
