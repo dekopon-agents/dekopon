@@ -1576,6 +1576,7 @@ fn http_probe_binding() -> super::SecretUseBinding {
         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
         sink: dekopon_core::SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec!["127.0.0.1:1".to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![dekopon_capability::HttpPathRule::Exact {
@@ -1926,6 +1927,7 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
         secret: SECRET_DRN.parse().expect("secret"),
         sink: dekopon_core::SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec!["127.0.0.1:1".to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![dekopon_capability::HttpPathRule::Exact {

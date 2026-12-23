@@ -491,6 +491,7 @@ pub struct SecretUseBinding {
     pub capabilities: BTreeSet<CapabilityId>,
     pub sink: SecretSinkKind,
     pub basic_username: Option<String>,
+    pub header: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_methods: Vec<String>,
     pub allowed_paths: Vec<dekopon_capability::HttpPathRule>,
@@ -508,6 +509,7 @@ impl SecretUseBinding {
             secret: self.secret.clone(),
             sink: self.sink,
             basic_username: self.basic_username.clone(),
+            header: self.header.clone(),
             allowed_hosts: self.allowed_hosts.clone(),
             allowed_methods: self.allowed_methods.clone(),
             allowed_paths: self.allowed_paths.clone(),
@@ -527,6 +529,7 @@ impl SecretUseBinding {
                 username: self.basic_username.clone()?,
             }),
             SecretSinkKind::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
+            SecretSinkKind::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => None,
         }
     }
@@ -760,6 +763,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition => true,
                     // The runner sends these requests; the capability itself never reaches the host.
                     SecretSinkKind::VmEgressProfile => false,
@@ -3082,6 +3086,7 @@ impl Broker {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
             SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant)?,
             SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant)?,
+            SecretSinkKind::HttpHeader => BoundCredential::secret_header(bytes, grant)?,
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => {
                 return Err(CredentialFailure::Binding);
             }

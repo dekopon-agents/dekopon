@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use tracing_subscriber::prelude::*;
 
 use crate::{
-    BrokerdError, Candidate, CheckReport, ConfigError, Coordination, Mode,
+    BrokerdError, CONTROL_RELOAD_HTTPS_PIN, Candidate, CheckReport, ConfigError, Coordination,
+    Mode,
+    test_tls::{TestTls, TokenApi, response},
     tests::{candidate_or_refusal, generation_invocation, write_config, write_owner_only},
 };
 
@@ -403,10 +405,20 @@ async fn fetch(
     id: &str,
     secret: Option<&str>,
 ) -> AssetInvocationResult {
+    let input = json!({"uri": format!("http://{authority}/private")});
+    fetch_input(candidate, id, input, secret).await
+}
+
+async fn fetch_input(
+    candidate: &Candidate,
+    id: &str,
+    input: Value,
+    secret: Option<&str>,
+) -> AssetInvocationResult {
     let peer = &candidate.ready.identities[&crate::current_uid()];
     let mut request = generation_invocation(id, false);
     request.capability = "http-probe.fetch".parse().expect("capability");
-    request.input = json!({"uri": format!("http://{authority}/private")});
+    request.input = input;
     request.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
         secret: secret.parse().expect("DRN"),
     });
@@ -622,4 +634,91 @@ permit(principal == Dekopon::Principal::"alice",
             "{report:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_header_secret_reaches_only_its_bound_host_under_the_operators_name() {
+    let tls = TestTls::new();
+    let api = TokenApi::serving(
+        &tls,
+        vec![response("200 OK", "{}"), response("200 OK", "{}")],
+    );
+    let address: std::net::SocketAddr = api
+        .endpoint
+        .strip_prefix("https://")
+        .expect("TLS endpoint")
+        .parse()
+        .expect("address");
+    let authority = format!("localhost:{}", address.port());
+    let pin =
+        dekopon_http_host::LoopbackHttpsPin::new(&authority, address, tls.ca_pem.into_bytes())
+            .expect("pin");
+    let outside = LoopbackServer::stalled();
+    let mut deployment = Deployment::new(&authority);
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedHosts"] =
+        json!([authority, outside.authority()]);
+    let binding = &mut deployment.secrets[0]["bindings"][0];
+    binding["sink"] = json!("httpHeader");
+    binding["header"] = json!("X-Subscription-Token");
+    deployment.policies.push_str(
+        r#"
+@id("only-header-secrets")
+forbid(principal, action == Dekopon::Action::"secret.use", resource)
+unless { context.sink == "httpHeader" };
+"#,
+    );
+    deployment.write();
+    let candidate = CONTROL_RELOAD_HTTPS_PIN
+        .scope(pin, deployment.booted())
+        .await;
+    let access = candidate.ready.credential_access.as_ref().expect("a table");
+    assert!(
+        access
+            .to_string()
+            .contains("\n  capability\thttp-probe.fetch\thttpHeader x-subscription-token\n"),
+        "{access}"
+    );
+    let captured = CaptureLayer::new();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let uri = format!("https://{authority}/private");
+
+    let served = fetch_input(&candidate, "header-served", json!({"uri": uri}), None).await;
+    let forged = fetch_input(
+        &candidate,
+        "header-forged",
+        json!({"uri": uri, "headers": [{"name": "X-SUBSCRIPTION-TOKEN", "value": "forged"}]}),
+        None,
+    )
+    .await;
+    let strayed = fetch(&candidate, outside.authority(), "header-strayed", None).await;
+
+    assert_eq!(served.result.outcome, InvocationOutcome::Succeeded);
+    let request = api
+        .requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("one request");
+    let request = String::from_utf8(request).expect("UTF-8 request");
+    assert!(
+        request.contains(&format!("\r\nx-subscription-token: {TOKEN}\r\n")),
+        "{request}"
+    );
+    assert!(
+        !request.to_ascii_lowercase().contains("authorization"),
+        "{request}"
+    );
+    for refused in [&forged, &strayed] {
+        assert_ne!(
+            refused.result.outcome,
+            InvocationOutcome::Succeeded,
+            "{refused:?}"
+        );
+    }
+    assert!(api.requests.try_recv().is_err(), "a forged header was sent");
+    assert!(outside.recorded().is_empty());
+    let telemetry = captured.text();
+    assert!(telemetry.contains(&uri), "{telemetry}");
+    assert!(!telemetry.contains(TOKEN), "{telemetry}");
+    let results = format!("{served:?}{forged:?}{strayed:?}");
+    assert!(!results.contains(TOKEN), "{results}");
 }
