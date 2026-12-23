@@ -6551,6 +6551,8 @@ mod driver_tests {
         assert!(log.contains("[19 bytes of remote text]"), "{log}");
     }
 
+    const RETRIED: &[(&str, &str)] = &[("event", "gateway_slack_post_retried")];
+
     #[tokio::test]
     async fn a_post_that_never_reached_slack_is_tried_again() {
         let (capture, _guard) = crate::tests::capture_spans();
@@ -6558,24 +6560,17 @@ mod driver_tests {
         let address = reserved.local_addr().unwrap();
         drop(reserved);
         let endpoint = format!("http://{address}");
-        let retries = capture.clone();
-        let listening = tokio::spawn(async move {
-            while retries
-                .events_where(
-                    "dekopon_gatewayd::transport::slack",
-                    &[("event", "gateway_slack_post_retried")],
-                )
-                .len()
-                < 2
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting)
-        });
-        send_answer(&endpoint, &footed("Answer."), &CancelSignal::never())
-            .await
-            .unwrap();
-        let mock = listening.await.unwrap();
+        let waits = async {
+            crate::tests::wait_for_events(&capture, RETRIED, 1).await;
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            crate::tests::wait_for_events(&capture, RETRIED, 2).await;
+            let mock = serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting);
+            crate::tests::step_clock(Duration::from_secs(2)).await;
+            mock
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, mock) = tokio::join!(send_answer(&endpoint, &reply, &stop), waits);
+        sent.unwrap();
         assert_eq!(answer_posts(&mock).len(), 1);
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
@@ -6587,13 +6582,19 @@ mod driver_tests {
     #[tokio::test]
     async fn a_post_that_never_connects_is_tried_three_times_then_refused() {
         let (capture, _guard) = crate::tests::capture_spans();
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            send_answer(UNREACHABLE, &footed("Answer."), &CancelSignal::never()),
-        )
+        let waits = async {
+            for retry in 1..=2 {
+                crate::tests::wait_for_events(&capture, RETRIED, retry).await;
+                crate::tests::step_clock(Duration::from_secs(retry as u64)).await;
+            }
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send_answer(UNREACHABLE, &reply, &stop), waits)
+        })
         .await
-        .expect("the retries are bounded")
-        .unwrap_err();
+        .expect("the retries are bounded");
+        let error = sent.unwrap_err();
         let TransportError::Undelivered {
             confirmed: 0,
             fate: super::PostFate::Refused,

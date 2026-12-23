@@ -9,6 +9,7 @@
     )
 )]
 pub mod asset;
+mod body;
 mod login;
 mod signed_download;
 mod stream;
@@ -16,6 +17,7 @@ mod stream;
 pub mod test_transport;
 mod usage;
 mod vm_preconditions;
+pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use login::{
     HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure, LoginRefusal, LoginRequest,
@@ -39,6 +41,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use body::BufferedBody;
 use dekopon_capability::{
     ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
     SecretUseGrant,
@@ -1153,6 +1156,7 @@ pub type RequestAuthorizer =
 pub struct BufferedHttpClient {
     grant: Option<HttpConstraints>,
     request_authorizer: Option<RequestAuthorizer>,
+    body_reserve: Option<BodyReserve>,
     secret_grant: Option<SecretUseGrant>,
     credential: Option<BoundCredential>,
     logins: Option<HostLogins>,
@@ -1266,6 +1270,7 @@ impl BufferedHttpClient {
         Ok(Self {
             grant,
             request_authorizer: None,
+            body_reserve: None,
             secret_grant,
             credential,
             logins: None,
@@ -1308,6 +1313,10 @@ impl BufferedHttpClient {
     pub fn with_request_authorizer(mut self, authorizer: RequestAuthorizer) -> Self {
         self.request_authorizer = Some(authorizer);
         self
+    }
+
+    pub fn set_body_reserve(&mut self, reserve: BodyReserve) {
+        self.body_reserve = Some(reserve);
     }
 
     pub fn set_usage_format(&mut self, format: UsageFormat) {
@@ -1789,9 +1798,9 @@ impl BufferedHttpClient {
         } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
         let mut redactor = match metadata {
             ResponseMetadata::Ordinary => None,
-            ResponseMetadata::SignedDownload if status != 302 => {
-                Some(signed_download::ApiRedactor::new(&mut headers)?)
-            }
+            ResponseMetadata::SignedDownload if status != 302 => Some(
+                signed_download::ApiRedactor::new(&mut headers, self.body_reserve.clone())?,
+            ),
             ResponseMetadata::SignedDownload => None,
         };
         let output_head = returned_head_bytes(&headers);
@@ -1809,8 +1818,10 @@ impl BufferedHttpClient {
                 "redacted headers exceed the authorized byte limit",
             ));
         }
-        let maximum = grant.max_response_bytes - output_head;
-        let mut body = Vec::new();
+        let mut body = BufferedBody::new(
+            grant.max_response_bytes - output_head,
+            self.body_reserve.clone(),
+        );
         while let Some(chunk) = decoded.next().await? {
             response_bytes = response_bytes
                 .checked_add(chunk.len() as u64)
@@ -1829,21 +1840,21 @@ impl BufferedHttpClient {
             match &mut redactor {
                 Some(redactor) => {
                     for bytes in chunk.chunks(stream::CHUNK_BYTES) {
-                        redactor.push(bytes, &mut body, maximum)?;
+                        redactor.push(bytes, &mut body)?;
                     }
                 }
-                None => body.extend_from_slice(&chunk),
+                None => body.append(&chunk)?,
             }
         }
 
         if let Some(redactor) = &mut redactor {
-            redactor.finish(&mut body, maximum)?;
+            redactor.finish(&mut body)?;
         }
 
         let response = Response {
             status,
             headers,
-            body,
+            body: body.into_bytes(),
         };
         if self
             .credential

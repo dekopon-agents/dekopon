@@ -219,7 +219,7 @@ mod tests {
             by_host.declare(&send, work("first")).await,
             Err(StopTrap::TooManyHeld)
         ));
-        assert!(receive.is_empty(), "no login is picked yet");
+        assert!(receive.try_recv().is_err(), "no login is picked yet");
 
         let gateway = async {
             let mut heard = Vec::new();
