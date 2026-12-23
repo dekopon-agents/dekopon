@@ -178,6 +178,7 @@ mod slack_follow_route;
 mod slack_forwards;
 mod slack_plan;
 mod slack_reactions;
+mod slack_removals;
 mod slack_requests;
 #[path = "tests/slack_room_journal.rs"]
 mod slack_room_journal;

@@ -1062,7 +1062,7 @@ pub(crate) mod tests {
             for stop in [Stop::ParentCancel, Stop::Dropped, Stop::Cutoff] {
                 let fixture = Fixture::new(true, Vec::new(), 1).await;
                 let timeout = match stop {
-                    Stop::Cutoff => CUTOFF_MARGIN + Duration::from_secs(2),
+                    Stop::Cutoff => CUTOFF_MARGIN + Duration::from_secs(1),
                     Stop::ParentCancel | Stop::Dropped => Duration::from_secs(60),
                 };
                 let (cancel, signal) = CancelSignal::pair();

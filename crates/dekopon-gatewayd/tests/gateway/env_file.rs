@@ -443,3 +443,58 @@ fn helper_modes_refuse_the_log_file_and_create_nothing() {
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn a_gateway_that_cannot_start_gives_its_reason_on_the_terminal_once() {
+    const VARIABLE: &str = "DEKOPON_TEST_UNSET_MODEL_KEY";
+    let reason = format!("{VARIABLE} is not set");
+    let directory = temporary();
+    write_owner_only(
+        &directory.path().join("dekopon.yaml"),
+        catalog_text().as_bytes(),
+    );
+    let mut document = gateway_config_with(
+        directory.path(),
+        dekopon_brokerd::current_uid(),
+        "http://127.0.0.1:1/v1",
+        "off",
+        false,
+    );
+    document["models"][0]["apiKeyEnv"] = json!(VARIABLE);
+    let config = directory.path().join("gateway.json");
+    write_owner_only(
+        &config,
+        &serde_json::to_vec(&document).expect("config serializes"),
+    );
+
+    let unlogged = finished(gateway().env_remove(VARIABLE).arg("--config").arg(&config));
+    let text = output_text(&unlogged);
+    assert_eq!(unlogged.status.code(), Some(1), "{text}");
+    assert_eq!(text.matches(&reason).count(), 1, "{text}");
+
+    let log = directory.path().join("gateway.log");
+    let logged = finished(
+        gateway()
+            .env_remove(VARIABLE)
+            .arg("--config")
+            .arg(&config)
+            .arg("--log-file")
+            .arg(&log),
+    );
+    let text = output_text(&logged);
+    assert_eq!(logged.status.code(), Some(1), "{text}");
+    let terminal = String::from_utf8_lossy(&logged.stderr);
+    assert!(
+        terminal.starts_with("dekopon-gatewayd: gateway service failed: "),
+        "{text}"
+    );
+    assert_eq!(text.matches(&reason).count(), 1, "{text}");
+    let exits: Vec<Value> = fs::read_to_string(&log)
+        .expect("log file")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("log line is JSON"))
+        .filter(|record: &Value| record.to_string().contains("gateway_exit"))
+        .collect();
+    assert_eq!(exits.len(), 1, "{exits:?}");
+    assert!(exits[0].to_string().contains(&reason), "{exits:?}");
+}
