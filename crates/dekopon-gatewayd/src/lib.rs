@@ -56,9 +56,9 @@ use std::{
 use dekopon_broker_protocol::BrokerClient;
 use dekopon_config::LocalCatalog;
 use dekopon_process::ShellThreads;
-use dekopon_sync::offload;
+use dekopon_sync::{Backpressure, Sender, offload};
 use thiserror::Error;
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::task::JoinSet;
 
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
@@ -247,7 +247,7 @@ where
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     let mut asset_fetchers: HashMap<String, Arc<dyn AssetFetcher>> = HashMap::new();
     let mut thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>> = HashMap::new();
-    let (sender, receiver) = mpsc::channel::<TransportEvent>(INBOUND_BUFFER);
+    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
     let mut readers = JoinSet::new();
     for transport in built_transports {
         let transport = register_transport(
@@ -1368,7 +1368,7 @@ fn register_transport(
 
 async fn read_transport(
     mut transport: Box<dyn ChatTransport>,
-    sender: mpsc::Sender<TransportEvent>,
+    sender: Sender<TransportEvent, Backpressure>,
 ) -> Result<(), TransportConnectProblem> {
     let name = transport.name().to_owned();
     let identity = match transport.connect().await {

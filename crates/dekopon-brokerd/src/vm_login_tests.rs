@@ -327,6 +327,34 @@ permit(principal == Dekopon::Principal::"alice",
 }
 
 #[tokio::test]
+async fn check_boot_and_reload_suggest_the_correct_runner_prefix() {
+    let login = VmLogin::new("127.0.0.1:1");
+    let path = login.path("broker.yaml");
+    let active = login.boot().await;
+    login.edit("secret-map.yaml", "/v1/sessions", "/v1/sessions/");
+    login.edit("secret-map.yaml", "/v1/messages", "/v1//messages");
+
+    for report in [
+        crate::check(&path, None, None).await,
+        candidate_or_refusal(&path, Mode::Boot).await.1,
+        candidate_or_refusal(&path, Mode::Reload(&active)).await.1,
+    ] {
+        let [crate::BrokerdError::Secrets(crate::SecretMapError::Validation { problems })] =
+            report.problems.as_slice()
+        else {
+            panic!("expected secret map conflicts: {report:?}");
+        };
+        assert_eq!(
+            problems,
+            &[
+                r#"drn:secret:vm/runner binding #1 is invalid: segmentPrefix "/v1/sessions/" ends in a slash. Use "/v1/sessions" instead."#,
+                "drn:secret:anthropic/claude binding #1 is invalid: secret path is not canonical",
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_config_check_names_a_vm_login_that_is_not_held_to_exact_paths() {
     let binding = "drn:secret:anthropic/claude binding #1 is invalid";
     for (paths, problem) in [

@@ -14,6 +14,7 @@ include = ["src/**", "Cargo.toml"]
 
 [features]
 offload-tracing = []
+test-support = []
 
 [dependencies]
 dekopon-core.workspace = true

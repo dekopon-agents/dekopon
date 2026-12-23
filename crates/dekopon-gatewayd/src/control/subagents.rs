@@ -60,13 +60,6 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
     axum::Json(SubagentListing { you, models }).into_response()
 }
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Spawn {
-    task: String,
-    input: String,
-}
-
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
     let fields = strict_json::object(bytes).map_err(serde::de::Error::custom)?;
     serde_json::from_value(serde_json::Value::Object(fields))
@@ -228,8 +221,10 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
             "unknown model; run `dekopon agent models`".to_owned(),
         );
     };
-    let Ok(Spawn { task, input }) = decode(&bytes) else {
-        return usage("the body must be {\"task\": string, \"input\": string}");
+    let Ok(task) = decode::<Task>(&bytes) else {
+        return usage(
+            "send task and input as strings and optionally effort (see dekopon agent spawn --help)",
+        );
     };
     let Some(parent) = state.calls.parent(&scope) else {
         return text(
@@ -261,7 +256,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     }
     let outcome = state
         .children
-        .run(Arc::clone(&parent), &model, Task { task, input })
+        .run(Arc::clone(&parent), &model, task)
         .instrument(span.clone())
         .await;
     span.record("subagent.outcome", outcome_name(&outcome));
@@ -283,6 +278,22 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         ),
         Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
         Err(ChildRefusal::OverBudget(refusal)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
+        Err(ChildRefusal::FailedAtEffort { effort, words }) => {
+            const ADVICE: &str = "; if that is about the level, try another or leave out --effort";
+            const ROOM: usize = REFUSAL_BYTES - ADVICE.len();
+            let mut line = format!("{model} failed at effort {}: HTTP 400:", effort.label());
+            for word in words.split_whitespace() {
+                line.push(' ');
+                line.push_str(word);
+                if line.len() > ROOM {
+                    line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
+                    line.push('…');
+                    break;
+                }
+            }
+            line.push_str(ADVICE);
+            (StatusCode::BAD_GATEWAY, line)
+        }
         Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
         Err(ChildRefusal::Cancelled) => (StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
         Err(ChildRefusal::Deadline(after)) => (
@@ -341,7 +352,7 @@ const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
         Err(ChildRefusal::OverBudget(_)) => "over-budget",
         Err(ChildRefusal::Deadline(_)) => "deadline",
         Err(ChildRefusal::Cancelled) => "cancelled",
-        Err(ChildRefusal::Failed(_)) => "failed",
+        Err(ChildRefusal::FailedAtEffort { .. } | ChildRefusal::Failed(_)) => "failed",
     }
 }
 
@@ -403,11 +414,11 @@ pub(super) fn openapi() -> serde_json::Value {
             }],
             "requestBody": {
                 "required": true,
-                "content": {"application/json": {"schema": super::inline_schema::<Spawn>()}}
+                "content": {"application/json": {"schema": super::inline_schema::<Task>()}}
             },
             "responses": {
                 "200": plain("The child's final answer"),
-                "400": plain("The request body is too large or not a task and input"),
+                "400": plain("The request body exceeds the size limit or has an invalid task, input or effort"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                 "404": plain("Unknown model or spawn requested outside a turn or job"),
                 "409": plain("The model is outside the root agent's budgets"),

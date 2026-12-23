@@ -5360,11 +5360,11 @@ fn child_jobs_inherit_the_route_without_cutting_child_stdout() {
         r#"awk 'BEGIN { for(i=0;i<300;i++) printf "%01000d",i }' & wait; awk 'BEGIN { for(i=0;i<50;i++) printf "%01000d",i }'"#,
         None, &invoker, &tree);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-    assert!(!outcome.truncated && outcome.whole.is_none());
+    assert_eq!(outcome.dropped_bytes, 0);
     let preview = invoker.jobs.output();
     assert!(preview.starts_with("Warning: truncated output (original token count: 75000)"));
     let prefix = format!("[1]\n{preview}\n[see jobs --result 1]\n");
-    assert!(outcome.output.starts_with(&prefix));
+    assert!(outcome.output.starts_with(prefix.as_bytes()));
     assert_eq!(outcome.output.len(), 50000 + prefix.len());
     assert_eq!(
         invoker.jobs.outputs.lock()[0].receipt.copy,

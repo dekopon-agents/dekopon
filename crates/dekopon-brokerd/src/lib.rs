@@ -606,7 +606,7 @@ enum Loaded {
 
 struct Coordination {
     config_path: PathBuf,
-    loading: tokio::sync::Semaphore,
+    loading: dekopon_sync::Semaphore<dekopon_sync::Backpressure>,
     state: dekopon_sync::Mutex<GenerationState>,
 }
 
@@ -663,7 +663,7 @@ impl Coordination {
         active.ready.scheduled.log_chatgpt_loads(None);
         Self {
             config_path,
-            loading: tokio::sync::Semaphore::new(1),
+            loading: dekopon_sync::Semaphore::backpressure("broker.generation_load", 1),
             state: dekopon_sync::Mutex::new(
                 "broker.generation",
                 GenerationState {

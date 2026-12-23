@@ -1,11 +1,8 @@
 use std::{future::poll_fn, io, sync::Arc};
 
 use dekopon_process::{LimitExceeded, ShellThreads, ThreadName, ThreadPermit};
-use dekopon_sync::Mutex;
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    task::JoinSet,
-};
+use dekopon_sync::{Mutex, Permit, Refuse, Semaphore};
+use tokio::{sync::oneshot, task::JoinSet};
 use tracing::Instrument as _;
 
 use dekopon_core::TaskOutcome;
@@ -50,8 +47,8 @@ impl Failure {
 }
 
 pub(crate) struct Owner {
-    tasks: Mutex<JoinSet<OwnedSemaphorePermit>>,
-    slots: Arc<Semaphore>,
+    tasks: Mutex<JoinSet<Permit>>,
+    slots: Semaphore<Refuse>,
     pub(crate) maximum: u32,
 }
 
@@ -59,7 +56,7 @@ impl Owner {
     pub(crate) fn new(maximum: u32) -> Arc<Self> {
         Arc::new(Self {
             tasks: Mutex::new("threads.tasks", JoinSet::new()),
-            slots: Arc::new(Semaphore::new(maximum as usize)),
+            slots: Semaphore::refusing("shell.owner_threads", maximum as usize),
             maximum,
         })
     }
@@ -80,8 +77,9 @@ impl Owner {
         threads: &ShellThreads,
     ) -> Result<Ticket, LimitExceeded> {
         self.reap();
-        let slot = Arc::clone(&self.slots)
-            .try_acquire_owned()
+        let slot = self
+            .slots
+            .try_acquire()
             .map_err(|_full| LimitExceeded::ShellThreads {
                 maximum: self.maximum,
             })?;
@@ -121,7 +119,7 @@ impl Owner {
     }
 }
 
-fn observe(result: Result<OwnedSemaphorePermit, tokio::task::JoinError>) {
+fn observe(result: Result<Permit, tokio::task::JoinError>) {
     let result = result.map_err(TaskOutcome::from_join_error);
     if let Err(failure) = result {
         dekopon_core::error_event!(
@@ -135,7 +133,7 @@ fn observe(result: Result<OwnedSemaphorePermit, tokio::task::JoinError>) {
 pub(crate) struct Ticket {
     owner: Arc<Owner>,
     permit: ThreadPermit,
-    slot: OwnedSemaphorePermit,
+    slot: Permit,
 }
 
 impl Ticket {

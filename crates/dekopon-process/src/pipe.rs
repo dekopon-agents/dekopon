@@ -257,6 +257,10 @@ pub fn pipe<R, W>(
     read: fn(usize, &R),
     write: fn(usize, bool, &W),
 ) -> (PipeWriter<W>, PipeReader<R>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: shell pipe; bound: CAPACITY_CHUNKS and the reader polls against the turn budget"
+    )]
     let (sender, receiver) = sync_channel(CAPACITY_CHUNKS);
     (
         PipeWriter {

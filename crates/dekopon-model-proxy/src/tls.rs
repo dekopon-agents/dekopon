@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::Router;
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Semaphore};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
@@ -21,7 +21,7 @@ use rustls::{
         danger::{ClientCertVerified, ClientCertVerifier},
     },
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
+use tokio::{net::TcpListener, task::JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -325,13 +325,13 @@ impl Listener {
         max_connections: usize,
         shutdown: impl Future<Output = ()>,
     ) {
-        let permits = Arc::new(Semaphore::new(max_connections));
+        let permits = Semaphore::backpressure("proxy.connections", max_connections);
         let mut connections = JoinSet::new();
         tokio::pin!(shutdown);
         loop {
             let acquired = tokio::select! {
                 () = &mut shutdown => break,
-                permit = Arc::clone(&permits).acquire_owned() => permit,
+                permit = permits.acquire() => permit,
             };
             let Ok(permit) = acquired else {
                 break;

@@ -5,7 +5,9 @@ mod file_lock;
 mod keyed_lock;
 mod lock;
 mod offload;
+mod queue;
 mod record;
+mod semaphore;
 mod wait;
 
 #[cfg(feature = "offload-tracing")]
@@ -16,7 +18,12 @@ pub use wait::wait;
 pub use file_lock::{FileLock, FileLockError, FileLockGuard};
 pub use keyed_lock::{KeyedLock, KeyedLockGuard};
 pub use lock::*;
+pub use queue::{Queue, Receiver, Sender, Slot};
 pub use record::{Kind, report};
+pub use semaphore::{Closed, Permit, Semaphore, TryAcquireError};
+
+#[derive(Debug)]
+pub struct Refuse;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{name} ({kind:?}) refused after {waited:?} at depth {depth}, capacity {capacity}")]

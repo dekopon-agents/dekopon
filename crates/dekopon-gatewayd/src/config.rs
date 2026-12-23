@@ -3541,7 +3541,7 @@ fn resolve_with_service(
     if config.sessions.max_concurrent == 0 {
         problems.push(ConfigProblem::InvalidSessionLimits);
     }
-    if config.sessions.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS {
+    if config.sessions.max_concurrent > dekopon_sync::Semaphore::MAX_PERMITS {
         problems.push(ConfigProblem::MaxConcurrentTooLarge);
     }
     if config.sessions.max_conversations == 0 {
@@ -4265,7 +4265,7 @@ pub enum ConfigProblem {
     InvalidSessionLimits,
     #[error(
         "sessions.maxConcurrent must be at most {}",
-        tokio::sync::Semaphore::MAX_PERMITS
+        dekopon_sync::Semaphore::MAX_PERMITS
     )]
     MaxConcurrentTooLarge,
     #[error("sessions.maxJobs must be positive; omit it for the {DEFAULT_MAX_JOBS} default")]

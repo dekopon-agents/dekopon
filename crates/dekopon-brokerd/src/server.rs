@@ -23,11 +23,12 @@ use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
     retryable_accept_error,
 };
+use dekopon_sync::{Refuse, Semaphore};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -154,7 +155,7 @@ impl BrokerServer {
     where
         F: Future<Output = ()> + Send,
     {
-        let semaphore = Arc::new(Semaphore::new(self.limits.max_connections));
+        let semaphore = Semaphore::refusing("broker.connections", self.limits.max_connections);
         let mut tasks = JoinSet::new();
         let mut backoff = accept_backoff();
         let refusal = capacity_refusal(self.limits.frame)
@@ -217,11 +218,11 @@ impl BrokerServer {
     fn admit(
         &self,
         stream: UnixStream,
-        semaphore: &Arc<Semaphore>,
+        semaphore: &Semaphore<Refuse>,
         refusal: &[u8],
         tasks: &mut ConnectionTasks,
     ) {
-        let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() else {
+        let Ok(permit) = semaphore.try_acquire() else {
             let refused = refuse_over_capacity(stream, refusal);
             dekopon_core::warn_event!(
                 event: "broker_connection_rejected",
@@ -272,7 +273,7 @@ impl BrokerServer {
     fn admit_backlog(
         &self,
         listener: UnixListener,
-        semaphore: &Arc<Semaphore>,
+        semaphore: &Semaphore<Refuse>,
         refusal: &[u8],
         tasks: &mut ConnectionTasks,
     ) {
@@ -752,7 +753,7 @@ async fn handle(
             }
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = mpsc::channel(1);
+            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
             let (hold, held) = if hold_commit {
                 let (held, signal) = oneshot::channel();
                 let (write, decision) = oneshot::channel();
@@ -832,7 +833,7 @@ async fn handle(
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = mpsc::channel(1);
+            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
                 .invoke(
                     context,
@@ -1050,7 +1051,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        requests: mpsc::Receiver<UpcallRequest>,
+        requests: dekopon_sync::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
     ) -> F::Output {
         self.converse_holding(stream, operation, requests, cancel, None)
@@ -1063,7 +1064,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        mut requests: mpsc::Receiver<UpcallRequest>,
+        mut requests: dekopon_sync::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
         mut held: Option<HeldReply>,
     ) -> F::Output {
