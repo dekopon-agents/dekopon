@@ -7,6 +7,7 @@
 )]
 
 use std::{
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -2491,4 +2492,74 @@ fn startup_sweep_restores_opened_pools_and_leaves_unopened_pools_idle() {
     assert_eq!(host.sweep(&policies).unwrap().deleted, 1);
     assert_eq!(host.workspace_used_bytes(), 0);
     assert!(!directory.exists());
+}
+
+fn hold_over_a_leftover(markers: &[&str]) {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let key = "a".repeat(64);
+    let directory = fixture.root.join("workspace/sessions").join(&key);
+    std::fs::create_dir_all(&directory).unwrap();
+    for marker in markers {
+        std::fs::write(directory.join(marker), []).unwrap();
+    }
+    let _lease = host.hold_workspaces(Default::default(), &key).unwrap();
+    assert_eq!(names(&directory), ["live"]);
+}
+
+#[test]
+fn an_empty_leftover_session_folder_does_not_refuse_the_next_turn() {
+    hold_over_a_leftover(&[]);
+}
+
+#[test]
+fn a_leftover_session_folder_with_markers_does_not_refuse_the_next_turn() {
+    hold_over_a_leftover(&["live", &"b".repeat(64)]);
+}
+
+#[test]
+fn a_clean_up_that_fails_halfway_does_not_refuse_turns_once_it_can_finish() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let key = "a".repeat(64);
+    let directory = fixture.root.join("workspace/sessions").join(&key);
+    drop(host.hold_workspaces(Default::default(), &key).unwrap());
+    let stuck = directory.join("b".repeat(64));
+    std::fs::create_dir(&stuck).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            host.hold_workspaces(Default::default(), &key),
+            Err(StorageHostError::RootIo { .. })
+        ));
+    }
+    std::fs::remove_dir(stuck).unwrap();
+    let _lease = host.hold_workspaces(Default::default(), &key).unwrap();
+    assert_eq!(names(&directory), ["live"]);
+}
+
+#[test]
+fn a_session_folder_another_turn_holds_is_left_as_it_is() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let key = "a".repeat(64);
+    let directory = fixture.root.join("workspace/sessions").join(&key);
+    let pool = channel(&host, "held").identity().clone();
+    let first = host.hold_workspaces([pool].into(), &key).unwrap();
+    let before = names(&directory);
+    assert_eq!(before.len(), 2);
+    let second = host.hold_workspaces(Default::default(), &key).unwrap();
+    assert_eq!(names(&directory), before);
+    assert_eq!(
+        first.metadata().unwrap().ino(),
+        second.metadata().unwrap().ino()
+    );
+}
+
+fn names(directory: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }
