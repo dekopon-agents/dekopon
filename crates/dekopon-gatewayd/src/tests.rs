@@ -172,6 +172,7 @@ mod session_answers;
 mod session_cancel;
 mod shared_history;
 mod slack_agent_status;
+mod slack_card;
 mod slack_delivery;
 mod slack_downloads;
 mod slack_follow_route;

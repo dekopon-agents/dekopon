@@ -65,7 +65,7 @@ pub use dekopon_shell::wake;
 
 pub use crate::progress::{
     BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
-    ProgressSink, SessionOutcome, ToolOutcome,
+    ProgressSink, SessionOutcome, StepOutcome, ToolOutcome,
 };
 
 pub struct ShellRuntime<I> {
@@ -1013,12 +1013,13 @@ impl BrokerLeg {
             );
             return;
         };
-        if self
-            .notes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < MAX_NOTES_PER_SCRIPT).then_some(count + 1)
-            })
-            .is_err()
+        if text.checklist().is_none()
+            && self
+                .notes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < MAX_NOTES_PER_SCRIPT).then_some(count + 1)
+                })
+                .is_err()
         {
             tracing::debug!(
                 event = "agent_progress_note_dropped",
@@ -4921,6 +4922,26 @@ mod tests {
                 .map(|index| format!("note \"note-{index}\" None"))
                 .collect::<Vec<_>>();
             expected.push("note \"fresh\" None".to_owned());
+            assert_eq!(sink.labels(), expected);
+        }
+
+        #[tokio::test]
+        async fn checklist_notes_use_up_none_of_a_scripts_plain_notes() {
+            let directory = private_broker_directory();
+            let (sink, progress) = recording_sink();
+            let leg = leg_for(&directory.path().join("absent.sock"))
+                .with_progress(progress, dekopon_process::CallBudget::new(4))
+                .with_progress_notes();
+            for item in 2..=10 {
+                leg.note(&format!("plan: {item}"), None);
+            }
+            for note in 1..=9 {
+                leg.note(&format!("note-{note}"), None);
+            }
+            let expected: Vec<_> = (2..=10)
+                .map(|item| format!("note \"plan: {item}\" None"))
+                .chain((1..=8).map(|note| format!("note \"note-{note}\" None")))
+                .collect();
             assert_eq!(sink.labels(), expected);
         }
 

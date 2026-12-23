@@ -27,6 +27,7 @@ use crate::{
         KeepAlive, StopCause, UndeliveredAnswer,
         adapter::{EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
+        card::{Cards, Surface},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState},
     },
     session::SessionCancellation,
@@ -34,7 +35,11 @@ use crate::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
         Status, StreamedText, TextStream, TransportError,
         deadline::within,
-        slack::{Sent, plan::Plan},
+        slack::{
+            Sent,
+            card::{Phase, Steps},
+            plan::Plan,
+        },
     },
 };
 
@@ -328,6 +333,22 @@ fn active_stream<'a>(
     }
 }
 
+// The card is all a transport set to it draws, so nothing shows where this says no.
+pub(crate) fn shows_card(
+    driver: &dyn ChatDriver,
+    settings: &LivenessSettings,
+    target: Option<&LivenessTarget>,
+    detail: ProgressDetail,
+    visibility: Visibility,
+) -> bool {
+    settings.mode == LivenessMode::Native
+        && settings.progress == ProgressSurface::Card
+        && detail != ProgressDetail::Off
+        && visibility == Visibility::Normal
+        && target.is_some()
+        && driver.slack().is_some()
+}
+
 pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
     terminal: Option<oneshot::Sender<TerminalRequest>>,
@@ -337,7 +358,20 @@ pub(crate) struct ProgressPolicy {
 impl ProgressPolicy {
     pub(crate) fn start(inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
         let coordination = Arc::new(Coordination::default());
+        let (steps, cards) = if shows_card(
+            inputs.driver.as_ref(),
+            &inputs.settings,
+            inputs.target.as_ref(),
+            inputs.detail,
+            inputs.visibility,
+        ) {
+            let (steps, taken) = watch::channel(Steps::default());
+            (Some(steps), Some(Cards::new(taken)))
+        } else {
+            (None, None)
+        };
         let counters = Arc::new(ProgressCounters {
+            steps,
             session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
             ..ProgressCounters::default()
         });
@@ -367,6 +401,7 @@ impl ProgressPolicy {
             inputs,
             coordination: Arc::clone(&coordination),
             counters,
+            cards,
         };
         #[expect(
             clippy::disallowed_methods,
@@ -670,6 +705,7 @@ struct Pending {
     inputs: ProgressInputs,
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
+    cards: Option<Cards>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -824,7 +860,7 @@ impl Delivery {
 
 impl Pending {
     async fn open(self, text: watch::Receiver<StreamedText>, now: Instant) -> Live {
-        let mut live = Live::new(self.inputs, self.coordination, self.counters, text, now);
+        let mut live = self.live(text, now);
         live.schedule_keep_alive(now);
         if !live.visibility.defers_activity() {
             live.open_indicators().await;
@@ -833,13 +869,13 @@ impl Pending {
     }
 
     fn ready(self, text: watch::Receiver<StreamedText>) -> Live {
-        Live::new(
-            self.inputs,
-            self.coordination,
-            self.counters,
-            text,
-            Instant::now(),
-        )
+        self.live(text, Instant::now())
+    }
+
+    fn live(self, text: watch::Receiver<StreamedText>, now: Instant) -> Live {
+        let mut live = Live::new(self.inputs, self.coordination, self.counters, text, now);
+        live.cards = self.cards;
+        live
     }
 }
 
@@ -873,6 +909,7 @@ struct Live {
     retry_refresh: Deadline,
     message: Option<MessageRef>,
     plan: Option<Plan>,
+    cards: Option<Cards>,
     steers_at_post: u32,
     streaming: bool,
     visibility: Visibility,
@@ -923,6 +960,7 @@ impl Live {
             retry_refresh: Deadline(None),
             message: None,
             plan: None,
+            cards: None,
             steers_at_post: 0,
             streaming: false,
             visibility: inputs.visibility,
@@ -968,13 +1006,14 @@ impl Live {
 
     fn writes_progress(&self) -> bool {
         self.native()
+            && !self.draws_card()
             && !self.streams()
             && (self.plan.is_some()
                 || (self.state.note.is_some()
                     && (!self.settings.status_text || self.detail == ProgressDetail::Off))
                 || (self.detail != ProgressDetail::Off
                     && match self.settings.progress {
-                        ProgressSurface::Off => false,
+                        ProgressSurface::Off | ProgressSurface::Card => false,
                         ProgressSurface::Message => true,
                         ProgressSurface::Auto => {
                             !self.indicator_active
@@ -983,6 +1022,10 @@ impl Live {
                                 || self.cancel_control()
                         }
                     }))
+    }
+
+    fn draws_card(&self) -> bool {
+        self.settings.progress == ProgressSurface::Card
     }
 
     fn cancel_control(&self) -> bool {
@@ -1001,6 +1044,9 @@ impl Live {
     }
 
     fn clear_retry(&mut self) {
+        if let Some(cards) = &mut self.cards {
+            cards.retrying(None);
+        }
         self.retry_refresh.0 = None;
         self.retry_until = None;
     }
@@ -1016,6 +1062,9 @@ impl Live {
             }
             ProgressEvent::Retrying { deadline } => {
                 self.retry_until = Some(self.deadline.map_or(deadline, |turn| turn.min(deadline)));
+                if let Some(cards) = &mut self.cards {
+                    cards.retrying(self.retry_until);
+                }
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::RetryAnswered => {
@@ -1051,11 +1100,13 @@ impl Live {
                 }
                 self.render(Line::Status, true).await;
             }
+            ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } => {}
             ProgressEvent::ToolFinished { .. } => {
                 self.state.word = None;
                 self.render(Line::Status, false).await;
             }
             ProgressEvent::Attachment { .. } => self.render(Line::Status, false).await,
+            ProgressEvent::Note { .. } if self.draws_card() => {}
             ProgressEvent::Note { text, eta } => {
                 if let Some(plan) = &mut self.plan {
                     if plan.advance(&text) {
@@ -1270,6 +1321,9 @@ impl Live {
 
     async fn render(&mut self, line: Line, allow_post: bool) {
         self.clear_obsolete_note();
+        if self.draws_card() {
+            return;
+        }
         if !self.coordination.running() || (self.plan.is_some() && line != Line::Plan) {
             return;
         }
@@ -1559,6 +1613,12 @@ impl Live {
             }
         }
         self.coordination.seal();
+        self.finish_cards(match &terminal {
+            Terminal::Silent if self.cancellation.source().is_some() => Phase::Stopped,
+            Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent => Phase::Finished,
+            Terminal::Failed(_) | Terminal::Stopped(_) => Phase::Stopped,
+        })
+        .await;
         self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
@@ -1827,7 +1887,10 @@ impl Live {
         if self.message.is_none()
             && self.native()
             && self.cancel_control()
-            && self.settings.progress != ProgressSurface::Off
+            && match self.settings.progress {
+                ProgressSurface::Auto | ProgressSurface::Message => true,
+                ProgressSurface::Off | ProgressSurface::Card => false,
+            }
             && self.breakers.progress.allows()
             && let Some(target) = &self.target
             && let Some(progress) = self.driver.progress()
@@ -2092,6 +2155,13 @@ impl Live {
         else {
             return;
         };
+        if plan.is_complete() {
+            let text = ProgressText::from(plan);
+            let outcome = self.counters.bounded(progress.settle(message, &text)).await;
+            self.observe(outcome, "plan-finish");
+            self.message = None;
+            return;
+        }
         plan.stop();
         let text = ProgressText::from(plan);
         let outcome = self
@@ -2106,7 +2176,52 @@ impl Live {
         }
     }
 
+    async fn draw_card(&mut self) {
+        if !self.coordination.running() {
+            if let Some(cards) = &mut self.cards {
+                cards.hold();
+            }
+            return;
+        }
+        let stop_button = self.cancel_control();
+        if let (Some(cards), Some(slack), Some(progress), Some(target)) = (
+            &mut self.cards,
+            self.driver.slack(),
+            self.driver.progress(),
+            &self.target,
+        ) {
+            cards
+                .draw(Surface {
+                    slack,
+                    progress,
+                    target,
+                    stop_button,
+                })
+                .await;
+        }
+    }
+
+    async fn finish_cards(&mut self, ending: Phase) {
+        if let (Some(cards), Some(slack), Some(progress), Some(target)) = (
+            self.cards.take(),
+            self.driver.slack(),
+            self.driver.progress(),
+            &self.target,
+        ) {
+            let surface = Surface {
+                slack,
+                progress,
+                target,
+                stop_button: false,
+            };
+            self.edits = self
+                .edits
+                .saturating_add(cards.finish(surface, ending).await);
+        }
+    }
+
     async fn cleanup(&mut self) {
+        self.finish_cards(Phase::Stopped).await;
         self.finish_plan().await;
         self.state.note = None;
         self.clear_status_text().await;
@@ -2297,6 +2412,8 @@ async fn run(
                     | ProgressEvent::Answered { .. }
                     | ProgressEvent::ToolStarted { .. }
                     | ProgressEvent::ToolFinished { .. }
+                    | ProgressEvent::StepStarted { .. }
+                    | ProgressEvent::StepFinished { .. }
                     | ProgressEvent::Attachment { .. }
                     | ProgressEvent::Note { .. }
                     | ProgressEvent::Steered { .. }
@@ -2388,6 +2505,7 @@ async fn run_live(
                 }
             }
             () = surface.stream.due() => surface.flush_stream().await,
+            () = card_due(&mut surface.cards) => surface.draw_card().await,
         }
         if surface.clear_obsolete_note() {
             surface.render(Line::Status, false).await;
@@ -2396,6 +2514,13 @@ async fn run_live(
     surface.drain_plan(&mut events);
     surface.cleanup().await;
     coordination.finish();
+}
+
+async fn card_due(cards: &mut Option<Cards>) {
+    match cards {
+        Some(cards) => cards.due().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn acknowledge(done: oneshot::Sender<Delivery>, delivered: Delivery) {

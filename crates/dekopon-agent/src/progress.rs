@@ -9,6 +9,7 @@ pub const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 
 const MAX_COMMAND_WORD_CHARS: usize = 32;
 const MAX_NOTE_CHARS: usize = 100;
+const MAX_STEP_CHARS: usize = 80;
 const NOTE_FORMAT_CHARACTERS: &[char] = &[
     '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
     '\u{202d}', '\u{202e}', '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}',
@@ -58,6 +59,13 @@ pub enum ProgressEvent {
         outcome: ToolOutcome,
         duration: Duration,
     },
+    // One call of the shell tool, whatever its script runs.
+    StepStarted {
+        doing: Option<ProgressNote>,
+    },
+    StepFinished {
+        outcome: StepOutcome,
+    },
     Attachment {
         index: u32,
         media_type: String,
@@ -105,16 +113,29 @@ pub struct ProgressNote(String);
 
 impl ProgressNote {
     pub(crate) fn new(raw: &str) -> Option<Self> {
-        let note = Self::cleaned(raw);
+        Self::kept(raw, MAX_NOTE_CHARS)
+    }
+
+    pub(crate) fn step(raw: &str) -> Option<Self> {
+        Self::kept(raw, MAX_STEP_CHARS)
+    }
+
+    fn kept(raw: &str, max_chars: usize) -> Option<Self> {
+        let note = Self::cleaned(raw, max_chars);
         (!note.0.is_empty()).then_some(note)
     }
 
     #[must_use]
-    pub fn working(model: &str) -> Self {
-        Self::cleaned(&format!("{model} is working on it"))
+    pub fn checklist(&self) -> Option<&str> {
+        self.0.strip_prefix("plan: ")
     }
 
-    fn cleaned(raw: &str) -> Self {
+    #[must_use]
+    pub fn working(model: &str) -> Self {
+        Self::cleaned(&format!("{model} is working on it"), MAX_NOTE_CHARS)
+    }
+
+    fn cleaned(raw: &str, max_chars: usize) -> Self {
         let mut text = String::new();
         let mut count = 0;
         let mut separator = false;
@@ -128,11 +149,11 @@ impl ProgressNote {
                 separator = !text.is_empty();
                 continue;
             }
-            if separator && count < MAX_NOTE_CHARS {
+            if separator && count < max_chars {
                 text.push(' ');
                 count += 1;
             }
-            if count == MAX_NOTE_CHARS {
+            if count == max_chars {
                 text.truncate(text.trim_end().len());
                 text.push('…');
                 return Self(text);
@@ -166,6 +187,38 @@ impl ToolOutcome {
             Self::Denied => "denied",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Finished,
+    Stopped,
+    TimedOut,
+    Refused,
+}
+
+impl StepOutcome {
+    pub(crate) fn of(exit: dekopon_process::ExitCode, stopped: bool) -> Self {
+        if stopped || exit == dekopon_process::ExitCode::CANCELLED {
+            Self::Stopped
+        } else if exit == dekopon_process::ExitCode::TIMEOUT {
+            Self::TimedOut
+        } else if exit == dekopon_process::ExitCode::DENIED {
+            Self::Refused
+        } else {
+            Self::Finished
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Stopped => "stopped",
+            Self::TimedOut => "timed-out",
+            Self::Refused => "refused",
         }
     }
 }

@@ -757,6 +757,14 @@ pub(crate) trait ProgressMessage: Send + Sync {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError>;
+    // The last edit of a message that stays.
+    async fn settle(
+        &self,
+        message: &MessageRef,
+        text: &ProgressText,
+    ) -> Result<(), TransportError> {
+        self.edit(message, text, false).await
+    }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError>;
     async fn finalize(
         &self,

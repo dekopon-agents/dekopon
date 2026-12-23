@@ -3,14 +3,14 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
+use dekopon_agent::{ProgressEvent, ProgressNote, ProgressSink, SessionOutcome};
 use dekopon_concurrency::{Mutex, Refuse, Sender};
 
 use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
-use crate::transport::StreamedText;
+use crate::transport::{StreamedText, slack::card::Steps};
 
 pub(crate) const EVENT_QUEUE: usize = 64;
 
@@ -27,6 +27,7 @@ pub(crate) struct ProgressCounters {
     pub deltas: AtomicU32,
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
+    pub steps: Option<watch::Sender<Steps>>,
 }
 
 pub(crate) struct QueuedEvent {
@@ -82,6 +83,9 @@ impl ProgressAdapter {
 
 impl ProgressAdapter {
     fn update_card(&self, event: &ProgressEvent) {
+        if let Some(steps) = &self.counters.steps {
+            steps.send_if_modified(|steps| steps.observe(event));
+        }
         if let ProgressEvent::Started { .. } = event {
             self.text.send_if_modified(|stream| stream.card.is_some());
         }
@@ -147,7 +151,7 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn child_started(&self, model: &str) {
-        if self.counters.session_renewal.is_some() {
+        if self.counters.session_renewal.is_some() || self.counters.steps.is_some() {
             self.work_started();
         } else {
             self.emit(ProgressEvent::Note {
@@ -214,7 +218,8 @@ impl ProgressSink for ProgressAdapter {
                 SessionOutcome::Declined => None,
             };
         }
-        if matches!(event, ProgressEvent::Note { .. })
+        if let ProgressEvent::Note { text, .. } = &event
+            && text.checklist().is_none()
             && self
                 .notes
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -252,6 +257,12 @@ impl ProgressSink for ProgressAdapter {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
             self.turn.store(NO_TURN, Ordering::Relaxed);
+        }
+        if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
+            if self.counters.steps.is_some() {
+                record(&event);
+            }
+            return;
         }
         record(&event);
         if let Err(error) = self.events.try_send(QueuedEvent {
@@ -348,6 +359,16 @@ pub(crate) fn record(event: &ProgressEvent) {
                 outcome = outcome.label(),
                 elapsed_ms = duration.as_millis() as u64,
             },
+            "gateway.progress"
+        ),
+        ProgressEvent::StepStarted { doing } => tracing::info!(
+            target: "dekopon_gatewayd::audit",
+            { audit.event = "gateway.progress", kind = "step_started", doing = doing.as_ref().map(ProgressNote::as_str) },
+            "gateway.progress"
+        ),
+        ProgressEvent::StepFinished { outcome } => tracing::info!(
+            target: "dekopon_gatewayd::audit",
+            { audit.event = "gateway.progress", kind = "step_finished", outcome = outcome.label() },
             "gateway.progress"
         ),
         ProgressEvent::Attachment {

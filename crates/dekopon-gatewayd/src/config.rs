@@ -132,6 +132,7 @@ pub enum ProgressSurface {
     Auto,
     Off,
     Message,
+    Card,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -3815,6 +3816,17 @@ fn resolve_liveness(
         if settings.status_text && settings.progress == ProgressSurface::Message {
             unsupported("statusText", "statusText replaces the progress message");
         }
+        if settings.progress == ProgressSurface::Card {
+            if !matches!(transport, TransportConfig::SlackSocketMode { .. }) {
+                unsupported(
+                    "progress",
+                    "only Slack can draw the card; set auto, message or off",
+                );
+            }
+            if settings.status_text {
+                unsupported("statusText", "progress: card already shows the step");
+            }
+        }
     }
     ResolvedLiveness {
         settings,
@@ -5676,6 +5688,51 @@ routes:
                 }
             )));
         }
+    }
+
+    #[test]
+    fn only_slack_draws_the_progress_card_and_never_beside_status_text() {
+        use dekopon_broker_protocol::ConversationKind;
+        let refused = |transport: &str, indicators: &str| {
+            let config = format!(
+                "transports:\n  - name: chat\n{transport}    indicators: {{ mode: native, {indicators} }}\nroutes:\n  - transport: chat\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n"
+            );
+            match resolved(&config) {
+                Ok(config) => {
+                    let indicators = &config.routes[0].indicators[&ConversationKind::DirectMessage];
+                    assert_eq!(indicators.settings.progress, ProgressSurface::Card);
+                    Vec::new()
+                }
+                Err(ConfigError::Invalid { problems, .. }) => problems
+                    .iter()
+                    .filter_map(|problem| {
+                        if let super::ConfigProblem::UnsupportedRouteIndicator { surface, .. } =
+                            problem
+                        {
+                            Some(*surface)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                Err(error) => panic!("expected a semantic refusal: {error}"),
+            }
+        };
+        let slack = "    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n";
+        let telegram = "    kind: telegramLongPoll\n    botTokenEnv: A\n";
+        let discord = "    kind: discordGateway\n    botTokenEnv: A\n";
+        let local = "    kind: local\n    socketPath: dev.sock\n";
+        let card = "progress: card";
+        assert!(refused(slack, card).is_empty());
+        for transport in [telegram, discord, local] {
+            assert_eq!(refused(transport, card), ["progress"], "{transport}");
+        }
+        let both = "progress: card, statusText: true";
+        assert_eq!(refused(slack, both), ["statusText"]);
+        assert_eq!(
+            refused(local, both),
+            ["statusText", "progress", "statusText"]
+        );
     }
 
     #[test]
