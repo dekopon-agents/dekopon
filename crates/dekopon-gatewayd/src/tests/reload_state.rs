@@ -241,6 +241,22 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     assert_eq!(configured.credential_owners_for_test(), 1);
 }
 
+fn is_prepare(request: &RequestEnvelope) -> bool {
+    matches!(request.request, BrokerRequest::PrepareGeneration { .. })
+}
+
+// The paused clock advances by itself when the runtime idles, so the bound is on the wall clock.
+async fn yield_until(what: &str, mut reached: impl FnMut() -> bool) {
+    let bound = std::time::Instant::now() + Duration::from_secs(60);
+    while !reached() {
+        assert!(
+            std::time::Instant::now() < bound,
+            "gave up waiting until {what}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn collected_media_never_crosses_a_removed_or_replaced_route() {
     use dekopon_broker_protocol::{
@@ -266,18 +282,20 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         document["broker"]["serverUid"] = json!(crate::current_uid());
         let path = write_config(root.path(), &document);
         let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
-        let mut responses = vec![ResponseEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
-        }];
-        if scenario == "reordered" {
-            responses.push(ResponseEnvelope::capabilities(
-                Vec::new(),
-                Vec::new(),
-                BTreeMap::new(),
-            ));
-        }
-        let mut broker = BrokerFixture::answering(root.path(), responses);
+        // The reload loop prepares again on every tick, so replies follow the request, not its turn.
+        let mut broker = BrokerFixture::scripted(root.path(), |request, _| {
+            let response = if is_prepare(request) {
+                ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: BrokerResponse::Generation(broker_generation(
+                        GenerationOutcome::Active,
+                    )),
+                }
+            } else {
+                ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new())
+            };
+            Some((response, Vec::new()))
+        });
         let model = ModelScript::forbidden();
         let runner = runner(candidate.config.broker.clone(), Arc::clone(&model), 4);
         let driver = Arc::new(RecordingDriver::default());
@@ -332,47 +350,35 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
             broker.request().await.request,
             BrokerRequest::PrepareGeneration { .. }
         ));
-        for _ in 0..50 {
-            if !capture
-                .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
-                .is_empty()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            capture
-                .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
-                .len(),
-            1
-        );
+        let seen = |fields: &[(&str, &str)]| capture.events_where("dekopon_gatewayd", fields).len();
+        let applied = [("event", "gateway_reload_applied")];
+        yield_until("the reload is applied", || seen(&applied) > 0).await;
+        assert_eq!(seen(&applied), 1);
         tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
         if scenario == "reordered" {
+            let mut session = None;
+            yield_until("the session reaches the broker", || {
+                session = broker.recorded().into_iter().find(|seen| !is_prepare(seen));
+                session.is_some()
+            })
+            .await;
             assert!(matches!(
-                broker.request().await.request,
+                session.unwrap().request,
                 BrokerRequest::Capabilities { .. }
             ));
         } else {
+            let lost = [
+                ("event", "gateway_input_disposition"),
+                ("outcome", "route-lost"),
+            ];
+            yield_until("both messages lose their route", || seen(&lost) >= 2).await;
             assert!(
-                broker.recorded().is_empty(),
+                broker.recorded().iter().all(is_prepare),
                 "no broker session on the replacement route"
             );
             assert_eq!(model.requests(), 0);
             assert!(driver.replies().is_empty());
-            assert_eq!(
-                capture
-                    .events_where(
-                        "dekopon_gatewayd",
-                        &[
-                            ("event", "gateway_input_disposition"),
-                            ("outcome", "route-lost")
-                        ]
-                    )
-                    .len(),
-                2
-            );
+            assert_eq!(seen(&lost), 2);
         }
         stop.send(()).unwrap();
         assert!(matches!(

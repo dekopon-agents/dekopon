@@ -146,7 +146,7 @@ async fn assert_trace_opens_at_receipt(
     );
 }
 
-fn dispatched_runtime(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
+pub(super) fn dispatched_runtime(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
     let worker = dispatch.clone();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

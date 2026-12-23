@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dekopon_agent::attachment::{MessageError, ReplyAttachments};
 use dekopon_process::CancelSignal;
 
-use crate::transport::{ChatDriver, ReplyTarget};
+use crate::transport::{ChatDriver, ReplyTarget, deadline::within};
 
 pub(super) fn offer(
     attachments: ReplyAttachments,
@@ -18,12 +18,11 @@ pub(super) fn offer(
         runtime.block_on(async {
             tokio::select! {
                 biased;
-                result = slack.act_on_message(&target, action) => result,
+                result = within(tree.remaining(), slack.act_on_message(&target, action)) => {
+                    result.unwrap_or(Err(MessageError::Unclear { cause: "deadline" }))
+                }
                 () = stop.cancelled() => Err(MessageError::Unclear { cause: "cancelled" }),
                 () = tree.cancelled() => Err(MessageError::Unclear { cause: "cancelled" }),
-                () = tokio::time::sleep(tree.remaining()) => {
-                    Err(MessageError::Unclear { cause: "deadline" })
-                }
             }
         })
     }))
