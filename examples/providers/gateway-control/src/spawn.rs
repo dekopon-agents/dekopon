@@ -1,7 +1,7 @@
 use std::io::Read as _;
 
 use dekopon_provider_sdk::{
-    clap::Args,
+    clap::{Args, ValueEnum},
     provider::{Response, Truncated, stdin},
 };
 
@@ -31,11 +31,29 @@ impl TryFrom<String> for Model {
     }
 }
 
+#[derive(Clone, ValueEnum, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnInput {
     #[arg(long, value_parser = |name: &str| Model::try_from(name.to_owned()))]
     model: Model,
+    /// Override the model's effort for this task. Use low for lookups and sorting,
+    /// high or above for hard reasoning. Higher effort can cost more.
+    /// Not every model accepts every level.
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<Effort>,
     task: String,
 }
 
@@ -43,12 +61,18 @@ pub(super) struct SpawnInput {
 struct Body {
     task: String,
     input: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<Effort>,
 }
 
 impl Body {
     const MAX_BYTES: usize = 1024 * 1024;
 
-    fn encode(task: String, reader: impl io::Read) -> Result<Vec<u8>, ControlError> {
+    fn encode(
+        task: String,
+        effort: Option<Effort>,
+        reader: impl io::Read,
+    ) -> Result<Vec<u8>, ControlError> {
         let mut input = String::new();
         reader
             .take(Self::MAX_BYTES as u64 + 1)
@@ -57,7 +81,12 @@ impl Body {
         if task.len() + input.len() > Self::MAX_BYTES {
             return Err(ControlError::TooLarge);
         }
-        let bytes = serde_json::to_vec(&Self { task, input }).map_err(ControlError::Encode)?;
+        let bytes = serde_json::to_vec(&Self {
+            task,
+            input,
+            effort,
+        })
+        .map_err(ControlError::Encode)?;
         if bytes.len() > Self::MAX_BYTES {
             return Err(ControlError::TooLarge);
         }
@@ -78,13 +107,17 @@ impl Capability for Spawn {
     type Error = ControlError;
 
     fn run(
-        SpawnInput { model, task }: SpawnInput,
+        SpawnInput {
+            model,
+            task,
+            effort,
+        }: SpawnInput,
         (http, settings): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
         let body = match stdin() {
-            Some(reader) => Body::encode(task, reader)?,
-            None => Body::encode(task, io::empty())?,
+            Some(reader) => Body::encode(task, effort, reader)?,
+            None => Body::encode(task, effort, io::empty())?,
         };
         let path = format!("/v1/subagents/{}", model.0);
         let request = json_request("POST", &path, settings, body)?;
@@ -117,18 +150,18 @@ mod tests {
     #[test]
     fn spawn_checks_utf8_and_the_encoded_size_before_sending() {
         assert!(matches!(
-            Body::encode("review".into(), &[0xff][..]),
+            Body::encode("review".into(), None, &[0xff][..]),
             Err(ControlError::Input(io::ErrorKind::InvalidData))
         ));
         let mut oversized = io::repeat(b'a').take(Body::MAX_BYTES as u64 + 100);
         assert!(matches!(
-            Body::encode("review".into(), &mut oversized),
+            Body::encode("review".into(), None, &mut oversized),
             Err(ControlError::TooLarge)
         ));
         assert_eq!(oversized.limit(), 99);
         let escaped = io::repeat(b'"').take(Body::MAX_BYTES as u64 / 2);
         assert!(matches!(
-            Body::encode("review".into(), escaped),
+            Body::encode("review".into(), None, escaped),
             Err(ControlError::TooLarge)
         ));
     }
