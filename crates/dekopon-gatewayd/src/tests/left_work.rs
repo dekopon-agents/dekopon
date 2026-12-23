@@ -135,7 +135,6 @@ impl Farm {
     }
 }
 
-// `farm start|wait|cancel <two-letter job> [login]`; each is one request, declared before it is sent.
 fn farm_component(authority: &str) -> Vec<u8> {
     let hex = |text: &str| -> String { text.bytes().map(|byte| format!("\\{byte:02x}")).collect() };
     let capability = |verb: &str, effect: EffectKind| {
@@ -334,6 +333,25 @@ impl Room {
     }
 
     async fn with_logins(granted: &[&str], cancellers: &[&str], logins: &[(&str, &str)]) -> Self {
+        Self::with_credentials(
+            granted,
+            cancellers,
+            logins,
+            json!({"pick": LOGINS.map(|(_, id)| login(id))}),
+        )
+        .await
+    }
+
+    async fn with_default() -> Self {
+        Self::with_credentials(ALL, &["ann"], &LOGINS, json!([login("a"), login("b")])).await
+    }
+
+    async fn with_credentials(
+        granted: &[&str],
+        cancellers: &[&str],
+        logins: &[(&str, &str)],
+        credentials: Value,
+    ) -> Self {
         dekopon_broker_host::enable_test_component_memoization();
         let capture = CaptureLayer::workspace();
         let (provider, spans) = exporting_provider();
@@ -429,7 +447,7 @@ impl Room {
             ConstraintCatalog::new(capabilities)
                 .unwrap()
                 .with_agent_credentials(
-                    serde_json::from_value(json!({"reviewer": {"farm": {"pick": names}}})).unwrap(),
+                    serde_json::from_value(json!({"reviewer": {"farm": credentials}})).unwrap(),
                 ),
             IdentityDirectory::new(["a", "b"].into_iter().map(subject_named).zip(people)).unwrap(),
             BrokerLimits::default(),
@@ -589,24 +607,30 @@ fn stopped(driver: &RecordingDriver) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn direct_invocation_declares_only_the_proposed_login_and_omits_an_absent_one() {
+async fn direct_invocation_distinguishes_named_default_and_absent_logins_without_values() {
     use dekopon_broker_protocol::{InvocationRequest, StreamDescriptors};
     use dekopon_core::SecretUseProposal;
     use std::os::fd::AsFd as _;
 
     let room = Room::with_logins(ALL, &["ann"], &LOGINS).await;
+    let default = Room::with_default().await;
     let ids = dekopon_agent::IdSequence::for_session();
     let claim = Attestation::for_subject(from("a", "start").subject, "reviewer".parse().unwrap());
-    for secret_use in [
-        None,
-        Some(SecretUseProposal::HttpBearer { secret: login("a") }),
+    for (broker, secret_use, declared) in [
+        (&room.broker, None, None),
+        (&default.broker, None, Some(json!({"default":login("a")}))),
+        (
+            &default.broker,
+            Some(SecretUseProposal::HttpBearer { secret: login("a") }),
+            Some(json!({"named":{"kind":"httpBearer","secret":login("a")}})),
+        ),
     ] {
         let mut expected = json!({
             "type": "leftWork",
             "work": {"phase": "started", "capability": "farm.cancel", "input": {"job": "j1"}}
         });
-        if secret_use.is_some() {
-            expected["secretUse"] = json!({"kind":"httpBearer","secret":login("a")});
+        if let Some(login) = declared {
+            expected["login"] = login;
         }
         let invocation = InvocationRequest {
             id: ids.next_invocation(),
@@ -623,12 +647,12 @@ async fn direct_invocation_declares_only_the_proposed_login_and_omits_an_absent_
             Some(StreamDescriptors { stdin: false }),
         );
         let mut stream = DescriptorStream::new(
-            tokio::net::UnixStream::connect(&room.broker.socket_path)
+            tokio::net::UnixStream::connect(&broker.socket_path)
                 .await
                 .unwrap(),
         );
         let (_read, stdout) = tokio::net::UnixStream::pair().unwrap();
-        let frame = room.broker.frame;
+        let frame = broker.frame;
         stream
             .write_frame(&request, &[stdout.as_fd()], frame)
             .await
@@ -651,6 +675,76 @@ async fn direct_invocation_declares_only_the_proposed_login_and_omits_an_absent_
             }
         ));
     }
+    default.close().await;
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_matches_the_default_login_whether_start_or_wait_names_it() {
+    let room = Room::with_default().await;
+    let runner = room.runner([
+        script_call("farm start j1; farm start j2 a"),
+        answer("running"),
+        script_call("farm wait j1 a"),
+        script_call("farm wait j2"),
+    ]);
+    Room::finish_turn(&runner, from("a", "start")).await;
+    for job in ["a/j1", "a/j2"] {
+        assert!(room.farm.runs(job));
+        room.stop_turn(&runner, from("a", "wait"), |farm| {
+            farm.waits.lock().last().is_some_and(|wait| wait == job)
+        })
+        .await;
+        room.settle(&runner).await;
+    }
+    assert_eq!(room.farm.cancels(), ["a/j1", "a/j2"]);
+    assert!(!room.farm.runs("a/j1"));
+    assert!(!room.farm.runs("a/j2"));
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_replays_only_the_starting_proposal_after_the_default_is_removed() {
+    for (start, wait, expected) in [
+        ("farm start j1", "farm wait j1 a", "j1"),
+        ("farm start j1 a", "farm wait j1", "a/j1"),
+    ] {
+        let without_default = Room::with_logins(ALL, &["ann"], &LOGINS).await;
+        let room = Room::with_default().await;
+        let runner = room.runner([script_call(start), answer("running"), script_call(wait)]);
+        Room::finish_turn(&runner, from("a", "start")).await;
+        assert!(room.farm.runs("a/j1"));
+        room.stop_turn(&runner, from("a", "wait"), |farm| {
+            if farm.waits.lock().is_empty() {
+                return false;
+            }
+            fs::rename(
+                &without_default.broker.socket_path,
+                &room.broker.socket_path,
+            )
+            .unwrap();
+            true
+        })
+        .await;
+        room.settle(&runner).await;
+        assert_eq!(without_default.farm.cancels(), [expected]);
+        room.close().await;
+        without_default.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_starts_and_endings_share_the_default_login() {
+    let room = Room::with_default().await;
+    let runner = room.runner([script_call(
+        "farm start j1 a; farm start j1; farm start j2; farm cancel j2 a; farm wait xx",
+    )]);
+    room.stop_turn(&runner, from("a", "start"), |farm| {
+        !farm.waits.lock().is_empty()
+    })
+    .await;
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["a/j2", "a/j1"]);
     room.close().await;
 }
 

@@ -3,9 +3,11 @@ use std::{future::poll_fn, sync::Arc};
 use dekopon_agent::IdSequence;
 use dekopon_broker_protocol::{
     Attestation, ChildUsage, ClientError, Conversation, InvocationOutcome, InvocationRequest,
-    InvokeAssets, LeftWork as Declared, Streams, UpcallExit, WorkPhase, WorkSink,
+    InvokeAssets, LeftWork as Declared, Streams, UpcallExit, WorkLogin, WorkPhase, WorkSink,
 };
-use dekopon_core::{AgentId, CapabilityId, InvocationId, SecretUseProposal, Subject, TransportId};
+use dekopon_core::{
+    AgentId, CapabilityId, InvocationId, SecretDrn, SecretUseProposal, Subject, TransportId,
+};
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -50,7 +52,7 @@ impl Owner {
 struct Work {
     capability: CapabilityId,
     input: Value,
-    secret_use: Option<SecretUseProposal>,
+    login: Option<SecretDrn>,
 }
 
 enum Phase {
@@ -64,6 +66,12 @@ struct Held {
     work: Work,
     owner: Owner,
     phase: Phase,
+    secret_use: Option<SecretUseProposal>,
+}
+
+struct Cancel {
+    id: InvocationId,
+    secret_use: Option<SecretUseProposal>,
 }
 
 // Outlives the turns. Work has the one owner who started it until it is over, even while a cancel
@@ -75,11 +83,12 @@ pub(crate) struct LeftWork {
 }
 
 impl LeftWork {
-    fn start(&self, work: &Work, owner: &Owner) -> bool {
+    fn start(&self, work: &Work, owner: &Owner, secret_use: Option<SecretUseProposal>) -> bool {
         let mut held = self.held.lock();
         if let Some(known) = held.iter_mut().find(|known| known.work == *work) {
             let own = known.owner == *owner;
             if own {
+                known.secret_use = secret_use;
                 known.phase = Phase::Running;
             }
             return own;
@@ -98,6 +107,7 @@ impl LeftWork {
             work: work.clone(),
             owner: owner.clone(),
             phase: Phase::Running,
+            secret_use,
         });
         true
     }
@@ -125,20 +135,21 @@ impl LeftWork {
         });
     }
 
-    fn begin_cancel(&self, work: &Work, owner: &Owner, by: &InvocationId) -> bool {
+    fn begin_cancel(&self, work: &Work, owner: &Owner, ids: &IdSequence) -> Option<Cancel> {
         let mut held = self.held.lock();
-        let Some(known) = held
+        let known = held
             .iter_mut()
-            .find(|known| known.work == *work && known.owner == *owner)
-        else {
-            return false;
-        };
+            .find(|known| known.work == *work && known.owner == *owner)?;
         match known.phase {
             Phase::Running => {
-                known.phase = Phase::Cancelling(by.clone());
-                true
+                let id = ids.next_invocation();
+                known.phase = Phase::Cancelling(id.clone());
+                Some(Cancel {
+                    id,
+                    secret_use: known.secret_use.clone(),
+                })
             }
-            Phase::Cancelling(_) | Phase::Ended(_) => false,
+            Phase::Cancelling(_) | Phase::Ended(_) => None,
         }
     }
 
@@ -220,15 +231,10 @@ impl WorkScope {
 
     pub(crate) fn sink(self: &Arc<Self>) -> WorkSink {
         let scope = Arc::clone(self);
-        WorkSink::new(move |claim, declared, secret_use| scope.declare(claim, declared, secret_use))
+        WorkSink::new(move |claim, declared, login| scope.declare(claim, declared, login))
     }
 
-    fn declare(
-        &self,
-        claim: &Attestation,
-        declared: Declared,
-        secret_use: Option<SecretUseProposal>,
-    ) {
+    fn declare(&self, claim: &Attestation, declared: Declared, login: Option<WorkLogin>) {
         let Some(owner) = Owner::of(claim) else {
             return;
         };
@@ -239,13 +245,18 @@ impl WorkScope {
             capability,
             input,
         } = declared;
+        let (login, secret_use) = match login {
+            Some(WorkLogin::Named(proposal)) => (Some(proposal.secret().clone()), Some(proposal)),
+            Some(WorkLogin::Default(secret)) => (Some(secret), None),
+            None => (None, None),
+        };
         let work = Work {
             capability,
             input,
-            secret_use,
+            login,
         };
         let held = match phase {
-            WorkPhase::Started => self.left.start(&work, &owner),
+            WorkPhase::Started => self.left.start(&work, &owner, secret_use),
             WorkPhase::Waiting => self.left.is_held_by(&work, &owner),
             WorkPhase::Ended => {
                 self.left.over(&work, &owner);
@@ -298,10 +309,9 @@ impl WorkScope {
         let endings: Vec<_> = endings
             .into_iter()
             .filter_map(|ending| {
-                let id = self.identifiers.next_invocation();
                 self.left
-                    .begin_cancel(&ending.work, &ending.owner, &id)
-                    .then_some((id, ending))
+                    .begin_cancel(&ending.work, &ending.owner, &self.identifiers)
+                    .map(|request| (request, ending))
             })
             .collect();
         if endings.is_empty() {
@@ -312,8 +322,8 @@ impl WorkScope {
         let identifiers = self.identifiers.clone();
         let cancels = async move {
             futures_util::stream::iter(endings)
-                .for_each_concurrent(MAX_CANCELS_AT_ONCE, |(id, ending)| {
-                    cancel(&left, &broker, &identifiers, id, ending)
+                .for_each_concurrent(MAX_CANCELS_AT_ONCE, |(request, ending)| {
+                    cancel(&left, &broker, &identifiers, request, ending)
                 })
                 .await;
         };
@@ -329,7 +339,7 @@ async fn cancel(
     left: &LeftWork,
     broker: &ResolvedBroker,
     identifiers: &IdSequence,
-    id: InvocationId,
+    Cancel { id, secret_use }: Cancel,
     Ending { claim, work, .. }: Ending,
 ) {
     let span = tracing::info_span!(
@@ -367,7 +377,7 @@ async fn cancel(
             id: id.clone(),
             capability: work.capability,
             trace_parent: identifiers.trace_parent(),
-            secret_use: work.secret_use,
+            secret_use,
             input: work.input,
         };
         let assets = InvokeAssets {
@@ -563,45 +573,45 @@ mod tests {
         let work = Work {
             capability,
             input,
-            secret_use: None,
+            login: None,
         };
         let ids = IdSequence::for_session();
-        let (first, second) = (ids.next_invocation(), ids.next_invocation());
         let refused = |owner: &Owner| {
-            !left.start(&work, owner)
+            !left.start(&work, owner, None)
                 && !left.is_held_by(&work, owner)
-                && !left.begin_cancel(&work, owner, &ids.next_invocation())
+                && left.begin_cancel(&work, owner, &ids).is_none()
         };
 
-        assert!(left.start(&work, &bens));
+        assert!(left.start(&work, &bens, None));
         assert!(refused(&anns));
-        assert!(left.begin_cancel(&work, &bens, &first));
+        let first = left.begin_cancel(&work, &bens, &ids).unwrap().id;
         assert!(refused(&anns));
-        assert!(!left.begin_cancel(&work, &bens, &second), "one is enough");
+        assert!(
+            left.begin_cancel(&work, &bens, &ids).is_none(),
+            "one is enough"
+        );
         left.cancel_failed(&first);
         assert!(refused(&anns));
 
-        assert!(left.begin_cancel(&work, &bens, &second));
-        assert!(left.start(&work, &bens), "started again by its owner");
+        let second = left.begin_cancel(&work, &bens, &ids).unwrap().id;
+        assert!(left.start(&work, &bens, None), "started again by its owner");
         left.cancelled(&second);
         assert!(refused(&anns), "the cancel answered for the earlier start");
 
-        let last = ids.next_invocation();
-        assert!(left.begin_cancel(&work, &bens, &last));
+        let last = left.begin_cancel(&work, &bens, &ids).unwrap().id;
         left.cancelled(&last);
         assert!(!left.is_held_by(&work, &bens));
-        assert!(left.start(&work, &anns));
+        assert!(left.start(&work, &anns, None));
         left.over(&work, &anns);
-        assert!(left.start(&work, &bens));
+        assert!(left.start(&work, &bens, None));
 
         for answer in [LeftWork::cancelled, LeftWork::cancel_failed] {
-            let by = ids.next_invocation();
-            assert!(left.begin_cancel(&work, &bens, &by));
+            let by = left.begin_cancel(&work, &bens, &ids).unwrap().id;
             left.over(&work, &bens);
             assert!(refused(&anns), "the cancel has not answered");
             answer(&left, &by);
             assert!(left.held.lock().is_empty(), "its owner said it is over");
-            assert!(left.start(&work, &bens));
+            assert!(left.start(&work, &bens, None));
         }
     }
 
@@ -683,16 +693,15 @@ mod tests {
         let work = Work {
             capability,
             input,
-            secret_use: None,
+            login: None,
         };
         let owns = Owner::of(&owner).unwrap();
         let ids = IdSequence::for_session();
-        let (failing, landing) = (ids.next_invocation(), ids.next_invocation());
-        assert!(left.begin_cancel(&work, &owns, &failing));
+        let failing = left.begin_cancel(&work, &owns, &ids).unwrap().id;
         assert!(!remembers(MAX_HELD + 1), "the cancel has not answered");
         left.cancel_failed(&failing);
         assert!(!remembers(MAX_HELD + 1), "the job may still run");
-        assert!(left.begin_cancel(&work, &owns, &landing));
+        let landing = left.begin_cancel(&work, &owns, &ids).unwrap().id;
         left.cancelled(&landing);
         assert!(remembers(MAX_HELD + 1), "a cancel succeeded");
 

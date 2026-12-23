@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc};
 
-use dekopon_core::{CapabilityId, SecretUseProposal};
+use dekopon_core::{CapabilityId, SecretDrn, SecretUseProposal};
 pub use dekopon_provider_sdk::provider::WorkPhase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,25 +15,27 @@ pub struct LeftWork {
     pub input: Value,
 }
 
-type Declare = dyn Fn(&Attestation, LeftWork, Option<SecretUseProposal>) + Send + Sync;
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkLogin {
+    Default(SecretDrn),
+    Named(SecretUseProposal),
+}
+
+type Declare = dyn Fn(&Attestation, LeftWork, Option<WorkLogin>) + Send + Sync;
 
 #[derive(Clone)]
 pub struct WorkSink(Arc<Declare>);
 
 impl WorkSink {
     pub fn new(
-        declare: impl Fn(&Attestation, LeftWork, Option<SecretUseProposal>) + Send + Sync + 'static,
+        declare: impl Fn(&Attestation, LeftWork, Option<WorkLogin>) + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(declare))
     }
 
-    pub(super) fn declare(
-        &self,
-        claim: &Attestation,
-        work: LeftWork,
-        secret_use: Option<SecretUseProposal>,
-    ) {
-        (self.0)(claim, work, secret_use);
+    pub(super) fn declare(&self, claim: &Attestation, work: LeftWork, login: Option<WorkLogin>) {
+        (self.0)(claim, work, login);
     }
 }
 

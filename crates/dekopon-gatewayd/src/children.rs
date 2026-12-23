@@ -537,7 +537,7 @@ pub(crate) mod tests {
                                 let left_work = ResponseEnvelope {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::LeftWork {
-                                        secret_use: None,
+                                        login: None,
                                         work: LeftWork {
                                             phase: WorkPhase::Started,
                                             capability: "farm.cancel".parse().unwrap(),

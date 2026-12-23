@@ -17,11 +17,11 @@ use dekopon_broker_protocol::{
     ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT,
     ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, Generation,
     GenerationOutcome, InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope,
-    ResponseEnvelope, Streams, TraceParent, UpcallExit, write_frame,
+    ResponseEnvelope, Streams, TraceParent, UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
-    SecretSinkKind, SecretUseProposal, retryable_accept_error,
+    SecretDrn, SecretUseProposal, retryable_accept_error,
 };
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
@@ -1049,19 +1049,21 @@ struct Upcaller<'a> {
     limits: FrameLimits,
 }
 
-impl Upcaller<'_> {
-    fn cancel_login(&self) -> Option<SecretUseProposal> {
-        let proposal = self.secret_use?;
-        // Only the runner bearer belongs to a cancel, even when starting the VM needs other logins.
-        Some(if proposal.sink() == SecretSinkKind::HttpBearer {
-            SecretUseProposal::HttpBearer {
-                secret: proposal.secret().clone(),
-            }
-        } else {
-            proposal.clone()
-        })
-    }
+fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
+    WorkLogin::Named(match proposal {
+        None => return WorkLogin::Default(secret),
+        Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
+            SecretUseProposal::HttpBearer { secret }
+        }
+        Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
+        Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
+            secret,
+            username: username.clone(),
+        },
+    })
+}
 
+impl Upcaller<'_> {
     async fn converse<F: Future>(
         &self,
         stream: &mut DescriptorStream,
@@ -1208,12 +1210,16 @@ impl Upcaller<'_> {
             reply,
         } = match request {
             UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork { work, delivered } => {
+            UpcallRequest::LeftWork {
+                work,
+                login,
+                delivered,
+            } => {
                 let frame = ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
                     response: dekopon_broker_protocol::BrokerResponse::LeftWork {
                         work,
-                        secret_use: self.cancel_login(),
+                        login: login.map(|secret| work_login(secret, self.secret_use)),
                     },
                 };
                 stream
@@ -1474,6 +1480,22 @@ impl ReceivedRequest {
             streams,
         })
     }
+}
+
+#[test]
+fn vm_work_keeps_only_the_runner_login_for_stop() {
+    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
+    let proposal = SecretUseProposal::VmPreconditions {
+        secret: secret.clone(),
+        preconditions: vec![dekopon_core::VmPrecondition {
+            name: "site".into(),
+            secret: "drn:secret:farm/site".parse().unwrap(),
+        }],
+    };
+    assert_eq!(
+        work_login(secret.clone(), Some(&proposal)),
+        WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
+    );
 }
 
 #[cfg(test)]
