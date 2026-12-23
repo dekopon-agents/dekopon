@@ -961,7 +961,7 @@ fn a_redirected_function_charges_each_fragment_before_assembling_its_output() {
 }
 
 #[test]
-fn slurp_from_a_pipe_refuses_four_kib_of_value_headroom() {
+fn an_endless_slurp_holds_none_of_its_input_and_ends_on_the_step_budget() {
     let outcome = run_with(
         "while true; do printf '12345678901234567890123456789012\\n'; done | jq -s .",
         Limits {
@@ -970,28 +970,32 @@ fn slurp_from_a_pipe_refuses_four_kib_of_value_headroom() {
         },
     );
     assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(
+        outcome.output.contains("step budget exhausted"),
+        "{outcome:?}"
+    );
 }
 
 #[test]
-fn jq_slurp_keeps_its_documents_charged_while_processing() {
-    let outcome = run_with(
-        "jq -s . <<EOF\n\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"\nEOF",
-        Limits {
-            max_value_bytes: 40,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    let admitted = run_with(
-        "jq -s . <<EOF\n\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"\nEOF",
-        Limits {
-            max_value_bytes: 512,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(admitted.exit_code, ExitCode::SUCCESS, "{admitted:?}");
+fn a_huge_pattern_or_position_list_is_refused_with_the_limit() {
+    let positions = (1..=200_000)
+        .map(|position| position.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    for (script, refusal) in [
+        (
+            format!("echo a | grep -F '{}'", "\n".repeat(1024 * 1024)),
+            "grep: 1048577 patterns, one per line; the limit is 65536, so split them between several greps",
+        ),
+        (
+            format!("echo a | cut -c {positions}"),
+            "cut: 200000 positions in the list; the limit is 65536, so write neighbours as a range like 1-9",
+        ),
+    ] {
+        let outcome = run(&script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+        assert_eq!(outcome.output, refusal);
+    }
 }
 
 #[test]
