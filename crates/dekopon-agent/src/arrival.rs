@@ -214,7 +214,7 @@ pub enum Opening {
     },
     Switched(String),
     Previous(PreviousTurn),
-    AssetSendFailed,
+    AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
 }
@@ -235,24 +235,39 @@ impl Opening {
             Self::Time(utc) => format!("[gateway: time {utc}]"),
             Self::Resumed { hours } => {
                 let unit = if hours == 1 { "hour" } else { "hours" };
-                format!("[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]")
+                format!(
+                    "[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]"
+                )
             }
             Self::WorkspaceEmptied {
                 at,
                 provider,
                 empty,
             } => {
-                let owner = provider.map_or_else(String::new, |provider| format!(" for {provider}"));
+                let owner =
+                    provider.map_or_else(String::new, |provider| format!(" for {provider}"));
                 let now = if empty {
                     "The workspace works and is empty."
                 } else {
                     "The workspace works, and what it holds now was put there since."
                 };
-                format!("[gateway: this conversation's workspace{owner} was emptied at {at}. Files and checkouts from before then are gone, unpushed changes included. {now}]")
+                format!(
+                    "[gateway: this conversation's workspace{owner} was emptied at {at}. Files and checkouts from before then are gone, unpushed changes included. {now}]"
+                )
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
-            Self::AssetSendFailed => "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]".into(),
+            Self::AssetSendFailed(files) => {
+                const SHOWN: usize = 10;
+                let more = match files.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let shown = files[..files.len().min(SHOWN)].join(", ");
+                format!(
+                    "[gateway: a previous asset send did not complete: {shown}{more}. Sent flags remain set; no automatic retry was made.]"
+                )
+            }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
         }

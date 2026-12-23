@@ -117,15 +117,11 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
         if participant.is_some() {
-            return ScriptOutcome {
-                output: "Unknown participant handle: this runtime has no participant table."
-                    .to_owned(),
-                exit_code: ExitCode::from(2),
-                truncated: false,
-                capability_calls: 0,
-                steps: 0,
-                whole: None,
-            };
+            tracing::info!(
+                tool_call.ignored_arguments = "as",
+                reason = "unmapped-route",
+                "Ignoring participant selection on an unmapped route"
+            );
         }
         self.execute(script, None)
     }
@@ -1035,10 +1031,37 @@ impl BrokerLeg {
     }
 }
 
+// The broker answers a run or an invocation with these codes only when its storage failed before the
+// provider started; a storage failure after that arrives inside the invocation's result.
+#[cfg(unix)]
+fn storage_never_opened(error: &ClientError) -> Option<CapabilityCallResult> {
+    use dekopon_broker_protocol::{
+        ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
+        ERROR_STORAGE_TIMEOUT,
+    };
+    let ClientError::Remote { code, message } = error else {
+        return None;
+    };
+    [
+        ERROR_STORAGE_QUOTA,
+        ERROR_STORAGE_BUSY,
+        ERROR_STORAGE_TIMEOUT,
+        ERROR_STORAGE_CORRUPT,
+        ERROR_STORAGE_IO,
+    ]
+    .contains(&code.as_str())
+    .then(|| CapabilityCallResult::Failed {
+        error: format!("nothing ran: {message}"),
+        detail: None,
+    })
+}
+
 #[cfg(unix)]
 fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     use dekopon_shell::RunResult;
-    if matches!(error, ClientError::AdmissionEnded) {
+    if let Some(failed) = storage_never_opened(&error) {
+        RunResult::Returned(failed)
+    } else if matches!(error, ClientError::AdmissionEnded) {
         RunResult::Returned(CapabilityCallResult::Denied {
             reason: "session-cancelled".to_owned(),
         })
@@ -1787,10 +1810,12 @@ impl BrokerLeg {
             }
             // Every ClientError renders without the socket path, since this is the one path that
             // could otherwise leak DEKOPON_BROKER_SOCKET back into a script.
-            Some(Ok((Err(error), _))) => CapabilityCallResult::Failed {
-                error: error.to_string(),
-                detail: None,
-            },
+            Some(Ok((Err(error), _))) => {
+                storage_never_opened(&error).unwrap_or_else(|| CapabilityCallResult::Failed {
+                    error: error.to_string(),
+                    detail: None,
+                })
+            }
         }
     }
 }
@@ -2684,6 +2709,96 @@ mod tests {
             ));
         }
 
+        fn run_probe(
+            mut leg: BrokerLeg,
+            calls: dekopon_process::CallBudget,
+        ) -> tokio::task::JoinHandle<dekopon_shell::ScriptOutcome> {
+            leg.command_words.insert("probe".to_owned());
+            tokio::task::spawn_blocking(move || {
+                let threads = dekopon_test_support::shell_threads();
+                let tree =
+                    dekopon_process::TreeContext::new(Limits::default(), calls, threads.clone());
+                dekopon_shell::Interpreter::new(Limits::default(), threads).run_with_tree(
+                    "probe upper",
+                    &leg,
+                    &tree,
+                )
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn every_storage_code_says_nothing_ran_and_refunds_the_run() {
+            use dekopon_broker_protocol::{
+                ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
+                ERROR_STORAGE_TIMEOUT,
+            };
+            for code in [
+                ERROR_STORAGE_QUOTA,
+                ERROR_STORAGE_BUSY,
+                ERROR_STORAGE_TIMEOUT,
+                ERROR_STORAGE_CORRUPT,
+                ERROR_STORAGE_IO,
+            ] {
+                let answer = || vec![ResponseEnvelope::error(code, "the storage is shut.")];
+                let directory = private_broker_directory();
+                let calls = dekopon_process::CallBudget::new(1);
+                let leg = stub_leg(directory.path(), answer()).await;
+                let outcome = run_probe(leg, calls.clone()).await.unwrap();
+                assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{code}");
+                assert_eq!(
+                    outcome.output, "probe: failed: nothing ran: the storage is shut.",
+                    "{code}"
+                );
+                assert_eq!(calls.used(), 0, "{code}");
+
+                let directory = private_broker_directory();
+                let leg = stub_leg(directory.path(), answer()).await;
+                assert_eq!(
+                    invoke(leg, CAPABILITY).await,
+                    CapabilityCallResult::Failed {
+                        error: "nothing ran: the storage is shut.".to_owned(),
+                        detail: None,
+                    },
+                    "{code}"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_broker_lost_in_the_middle_of_a_command_may_have_taken_effect() {
+            let directory = private_broker_directory();
+            let calls = dekopon_process::CallBudget::new(1);
+            let (leg, mut observed, release) = stub_leg_parked(directory.path()).await;
+            let run = run_probe(leg, calls.clone());
+            assert!(matches!(
+                observed.recv().await.unwrap().request,
+                BrokerRequest::Run { .. }
+            ));
+            drop(release);
+            let outcome = run.await.unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::DENIED);
+            assert!(
+                outcome.output.contains("it may already have taken effect"),
+                "{}",
+                outcome.output
+            );
+            assert_eq!(calls.used(), 1);
+
+            let directory = private_broker_directory();
+            let (leg, mut observed, release) = stub_leg_parked(directory.path()).await;
+            let call = tokio::spawn(invoke(leg, CAPABILITY));
+            assert!(matches!(
+                observed.recv().await.unwrap().request,
+                BrokerRequest::Invoke { .. }
+            ));
+            drop(release);
+            assert!(matches!(
+                call.await.unwrap(),
+                CapabilityCallResult::Denied { reason }
+                    if reason.contains("it may already have taken effect")
+            ));
+        }
+
         #[tokio::test(flavor = "multi_thread")]
         async fn cancellation_during_asset_resolution_refunds_without_a_frame() {
             use crate::attachment::{ChatAssetInputs, ChatAssetSource, ResolveFuture};
@@ -3154,7 +3269,7 @@ mod tests {
                 {
                     unreachable!("nothing is sent")
                 }
-                fn delivery_failed(&self) {}
+                fn delivery_failed(&self, _: Vec<String>) {}
             }
             let acted = Arc::new(AtomicU32::new(0));
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));
@@ -3519,6 +3634,7 @@ mod tests {
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. }
+                    | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }

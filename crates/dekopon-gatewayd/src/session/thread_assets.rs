@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
 use crate::asset::SessionAssets;
-use crate::transport::{ChatDriver, InboundMessage};
+use crate::transport::{ChatDriver, InboundMessage, deadline::within};
 
 pub(super) struct ThreadAssets {
     driver: Arc<dyn ChatDriver>,
@@ -79,7 +79,7 @@ impl ThreadAssetImport for ThreadAssets {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
-                asset = tokio::time::timeout(
+                asset = within(
                     tree.remaining().min(Duration::from_secs(5)),
                     history.attachment(&self.conversation, &message_ts, &file_id),
                 ) => Some(asset),
@@ -104,9 +104,11 @@ impl ThreadAssetImport for ThreadAssets {
         };
         if asset
             .size
-            .is_some_and(|size| size > dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
+            .is_some_and(|size| size > dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64)
         {
-            return failure("Slack attachment exceeds 8 MiB");
+            return failure(
+                "Slack attachment exceeds 100 MiB. Ask for a smaller copy or an extract from the original.",
+            );
         }
         let Some(id) = self.assets.register_thread_attachment(asset) else {
             return failure("the conversation closed before the attachment could be registered");
@@ -119,5 +121,95 @@ fn failure(message: &str) -> CapabilityCallResult {
     CapabilityCallResult::Failed {
         error: message.to_owned(),
         detail: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asset::{AssetAccess, AssetFence, NativeInputs, retention_tests};
+    use crate::conversation::ConversationKey;
+    use crate::tests::{owned_slack_message, slack, spawn_http_mock};
+    use dekopon_agent::attachment::{ChatAssetSource as _, TextReader};
+
+    const FILE: &str = "F0199";
+    const POSTED: &str = "1700000000.000002";
+
+    async fn import(size: u64) -> (CapabilityCallResult, Vec<String>) {
+        let mock = spawn_http_mock(move |_, _| {
+            json!({"ok": true, "messages": [{
+                "ts": POSTED,
+                "thread_ts": "1700000000.000001",
+                "files": [{
+                    "id": FILE,
+                    "name": "photo.png",
+                    "mimetype": "image/png",
+                    "size": size,
+                    "url_private_download": "https://files.slack.com/files-pri/team-file/photo.png"
+                }]
+            }]})
+        });
+        let access = AssetAccess::persistent(
+            ConversationKey::private(
+                &"reviewer".parse().unwrap(),
+                "slack",
+                "import",
+                &"drn:tel:number::15550000001".parse().unwrap(),
+            ),
+            1,
+            Arc::new(AssetFence::new()),
+        );
+        let transport = slack(&mock.base);
+        let assets = Arc::new(SessionAssets::new(
+            retention_tests::store(1 << 30),
+            access,
+            crate::transport::ChatTransport::asset_fetcher(&transport),
+            Handle::current(),
+            NativeInputs::ALL,
+        ));
+        let driver = crate::transport::ChatTransport::driver(&transport);
+        let importer =
+            ThreadAssets::for_turn(&owned_slack_message("import it", false), &driver, &assets)
+                .unwrap();
+        let result = tokio::task::spawn_blocking(move || {
+            let (output, _reader) = Streams::socket_pair().unwrap();
+            importer.import(
+                &json!({"message_ts": POSTED, "file_id": FILE}),
+                Streams {
+                    stdin: None,
+                    stdout: output.into(),
+                },
+                &TreeContext::new(
+                    dekopon_process::Limits::default(),
+                    dekopon_process::CallBudget::new(1),
+                    dekopon_test_support::shell_threads(),
+                ),
+                &CancelSignal::never(),
+            )
+        })
+        .await
+        .unwrap();
+        (result, assets.list(TextReader::Absent).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_picture_imports_up_to_the_document_limit() {
+        let limit = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
+        let (result, listed) = import(limit).await;
+        assert_eq!(result, CapabilityCallResult::Succeeded);
+        assert_eq!(
+            listed,
+            [
+                "chat-asset:1 — photo.png (image/png, 100.0 MB) — too large to look at (over 8.0 MB); a command can take it as chat-asset:1"
+            ]
+        );
+        let (result, listed) = import(limit + 1).await;
+        assert_eq!(
+            result,
+            failure(
+                "Slack attachment exceeds 100 MiB. Ask for a smaller copy or an extract from the original."
+            )
+        );
+        assert!(listed.is_empty());
     }
 }

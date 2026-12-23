@@ -39,7 +39,7 @@ use tokio::{
 
 use crate::{
     conversation::ConversationKey,
-    transport::{AssetFetcher, MediaRefusal},
+    transport::{AssetFetcher, MediaRefusal, deadline::within},
 };
 
 pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
@@ -251,6 +251,14 @@ impl AssetAccess {
         }
     }
 
+    // A one-shot access never does: nothing of its conversation is remembered.
+    pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
+        let fences = |access: &Self| {
+            [&access.fence, &access.participant].map(|fence| fence.as_ref().map(Arc::as_ptr))
+        };
+        self.fence.is_some() && fences(self) == fences(other)
+    }
+
     pub fn next_asset_id(&self) -> u64 {
         self.fence
             .as_ref()
@@ -316,7 +324,7 @@ struct ConversationAssets {
     derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
-    delivery_failed: bool,
+    undelivered: Vec<String>,
 }
 
 impl ConversationAssets {
@@ -326,7 +334,7 @@ impl ConversationAssets {
             derivation_locks: HashMap::new(),
             touched: now,
             fence,
-            delivery_failed: false,
+            undelivered: Vec::new(),
         }
     }
 }
@@ -832,6 +840,11 @@ enum Unreadable {
     Unsupported,
     #[error("this agent's model cannot be shown images")]
     ImagesOff,
+    #[error(
+        "a picture over {} is too large to look at. Have a command make a smaller copy or a crop, then open that",
+        kibibytes(MAX_VIEWED_IMAGE_BYTES)
+    )]
+    LargeImage,
     #[error("this agent's model cannot be shown documents")]
     DocumentsOff,
     #[error("this agent's model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
@@ -925,6 +938,10 @@ impl NoteLine {
             ) => {
                 format!("\n  chat-asset:{id} — {name} ({mime}, {size}) — {reason}{arrived}")
             }
+            Self::Refused(Unreadable::LargeImage) => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to look at (over {}); a command can take it as chat-asset:{id}{arrived}",
+                kibibytes(MAX_VIEWED_IMAGE_BYTES)
+            ),
             Self::Refused(Unreadable::Unsupported) => {
                 use dekopon_core::asset::AssetKind;
                 let name = match AssetKind::of(mime) {
@@ -1113,9 +1130,20 @@ impl AssetRef {
         match kind {
             AssetKind::TextDocument => Ok(()),
             AssetKind::Audio => inputs.hear(&self.mime),
-            AssetKind::Image | AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => {
-                inputs.check(kind)
+            AssetKind::Image => {
+                inputs.check(kind)?;
+                let limit = byte_limit(&self.mime, self.source.as_ref());
+                match (self.encoding, self.size) {
+                    // Over `limit` a command refuses it too, so only a smaller upload can help.
+                    (AssetEncoding::Identity, Some(size))
+                        if size > MAX_VIEWED_IMAGE_BYTES && size <= limit =>
+                    {
+                        Err(Unreadable::LargeImage)
+                    }
+                    (AssetEncoding::Identity | AssetEncoding::Base64, _) => Ok(()),
+                }
             }
+            AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => inputs.check(kind),
         }
     }
 
@@ -1193,6 +1221,8 @@ impl Registered {
     }
 }
 
+const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
+
 fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
     let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
     let gateway_media = match source {
@@ -1207,7 +1237,7 @@ fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
         )
         | None => false,
     };
-    if top.eq_ignore_ascii_case("image") || gateway_media {
+    if gateway_media {
         dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64
     } else {
         dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64
@@ -1718,11 +1748,24 @@ impl SessionAssets {
             .decoded_len()
             .map_err(AssetFailure::Storage)?;
         let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-        if AssetKind::of(&asset.mime) == AssetKind::Audio && decoded > limit {
-            return Err(AssetFailure::TooLarge {
-                size: decoded as u64,
-                limit: limit as u64,
-            });
+        if decoded > limit {
+            match AssetKind::of(&asset.mime) {
+                AssetKind::Audio => {
+                    return Err(AssetFailure::TooLarge {
+                        size: decoded as u64,
+                        limit: limit as u64,
+                    });
+                }
+                AssetKind::Image => {
+                    return Err(AssetFailure::Unreadable {
+                        reason: Unreadable::LargeImage,
+                    });
+                }
+                AssetKind::TextDocument
+                | AssetKind::BinaryDocument
+                | AssetKind::Video
+                | AssetKind::Other => (),
+            }
         }
         Ok(self.reference(asset.id, decoded))
     }
@@ -1833,7 +1876,7 @@ impl Attempt {
         if !self.ticket.access.is_active() {
             return Err(AssetFailure::Refused(ChatAssetRefusal::Revoked));
         }
-        let data = tokio::time::timeout(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
+        let data = within(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
             .await
             .map_err(|_elapsed| AssetFailure::TimedOut)?
             .map_err(|error| {
@@ -2258,6 +2301,7 @@ pub(crate) enum SummaryInput {
 pub(crate) enum NotReadable {
     Revoked,
     NotResident,
+    LargeImage,
 }
 
 impl NotReadable {
@@ -2265,6 +2309,7 @@ impl NotReadable {
         match self {
             Self::Revoked => "revoked",
             Self::NotResident => "not-resident",
+            Self::LargeImage => "large-image",
         }
     }
 }
@@ -2350,6 +2395,9 @@ impl AssetStore {
             .ok_or(NotReadable::Revoked)?
             .ok_or(NotReadable::NotResident)?;
         match kind {
+            AssetKind::Image if blob.len() as u64 > MAX_VIEWED_IMAGE_BYTES => {
+                Err(NotReadable::LargeImage)
+            }
             AssetKind::Image => Ok(SummaryInput::Image { mime, blob }),
             AssetKind::BinaryDocument => Ok(SummaryInput::Binary { mime, blob }),
             AssetKind::TextDocument => {
@@ -2715,10 +2763,14 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             })
             .transpose()
     }
-    fn delivery_failed(&self) {
+    fn delivery_failed(&self, files: Vec<String>) {
         self.access.with_active(|key| {
             if let Some(entry) = self.store.entries.lock().get_mut(key) {
-                entry.delivery_failed = true;
+                for file in files {
+                    if !entry.undelivered.contains(&file) {
+                        entry.undelivered.push(file);
+                    }
+                }
             }
         });
     }
@@ -2729,8 +2781,9 @@ impl AssetStore {
             .with_active(|key| {
                 let mut entries = self.entries.lock();
                 let entry = entries.get_mut(key)?;
-                std::mem::take(&mut entry.delivery_failed)
-                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed)
+                let files = std::mem::take(&mut entry.undelivered);
+                (!files.is_empty())
+                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed(files))
             })
             .flatten()
             .and_then(dekopon_agent::arrival::companion)
@@ -6716,8 +6769,10 @@ pub(crate) mod retention_tests {
                 AssetDeliveryDisposition::Partial { .. } => unreachable!(),
             }
             assert_eq!(
-                store.take_delivery_notice(&access).is_some(),
-                disposition != AssetDeliveryDisposition::Delivered
+                store.take_delivery_notice(&access),
+                (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
+                    "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
+                ))
             );
             assert!(store.take_delivery_notice(&access).is_none());
         }
