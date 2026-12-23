@@ -125,6 +125,7 @@ pub(crate) fn runner_tracking(
         thread_ownership: HashMap::new(),
         wakes: None,
         durable: None,
+        mail: Arc::new(crate::store::MailStore::at_boot(None).expect("mail in memory")),
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
             Arc::clone(&thread_owner),

@@ -64,12 +64,32 @@ pub(crate) const STEPS: &[Step] = &[
             PRIMARY KEY (principal, conversation)
         ) STRICT;",
     },
+    Step {
+        to: SchemaVersion(5),
+        sql: "CREATE TABLE agent_mailbox (
+            agent TEXT NOT NULL,
+            principal TEXT NOT NULL,
+            PRIMARY KEY (agent, principal)
+        ) STRICT;
+        CREATE TABLE agent_mail (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent TEXT NOT NULL,
+            principal TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            sender_principal TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            sent TEXT NOT NULL,
+            read INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE INDEX agent_mail_box ON agent_mail (agent, principal, read, id);",
+    },
 ];
 
 const PRIVATE_PROMPT_FENCE: &str = "";
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(4);
+    pub(crate) const CURRENT: Self = Self(5);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

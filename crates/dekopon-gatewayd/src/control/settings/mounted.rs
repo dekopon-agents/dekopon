@@ -108,6 +108,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
         routes_with_authored_prompt(&long_authored, true).await,
         verifier,
         Some(Arc::clone(&store)),
+        crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     )
     .layer(axum::middleware::from_fn(

@@ -237,6 +237,7 @@ pub(super) enum Authorized {
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
     Notice(InboundMessage),
+    Mail,
 }
 
 pub(super) struct Ready {
@@ -491,6 +492,10 @@ async fn authorize(
             Queued::Request(message) => message,
             Queued::Notice(notice) => {
                 messages.push(Authorized::Notice(notice));
+                continue;
+            }
+            Queued::Mail => {
+                messages.push(Authorized::Mail);
                 continue;
             }
             Queued::Speech(message) => {

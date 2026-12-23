@@ -1,8 +1,10 @@
 mod convert;
 mod lock;
+mod mail;
 mod record;
 mod schema;
 mod settings;
+pub(crate) use mail::{Delivery, Listed, MailAddress, MailStore, MailText, Message};
 pub(crate) use settings::SettingsWriteError;
 
 use std::{
