@@ -79,7 +79,7 @@ pub fn scalar_from_token(token: &str) -> Value {
         "null" => return Value::Null,
         _ => {}
     }
-    if let Ok(Value::Number(number)) = serde_json::from_str::<Value>(token)
+    if let Ok(number) = token.parse::<serde_json::Number>()
         && number.to_string() == token
     {
         return Value::Number(number);

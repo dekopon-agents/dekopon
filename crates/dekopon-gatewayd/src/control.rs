@@ -23,8 +23,8 @@ use axum::{
 };
 use dekopon_broker_protocol::gateway_control::{
     AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MAIL_PATH, MAIL_READ_PATH,
-    MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MESSAGE_PATH, Refusal, RequestBody, SETTINGS_PATH,
-    SUBAGENTS_PATH, VerifiedAssertion, Verifier,
+    MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MAIL_WHO_PATH, MESSAGE_PATH, Refusal, RequestBody,
+    SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
@@ -168,6 +168,7 @@ pub fn openapi() -> serde_json::Value {
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
             (MAIL_PATH): mail::list_openapi(),
+            (MAIL_WHO_PATH): mail::who::describe(),
             (format!("{MAIL_READ_PATH}/{{id}}")): mail::read_openapi(),
             (format!("{MAIL_SEND_PATH}/{{agent}}")): mail::send_openapi(),
             (format!("{MAIL_SEND_ACROSS_PATH}/{{agent}}@{{person}}")): mail::send_across_openapi(),
@@ -277,6 +278,7 @@ pub(crate) fn router(
             post(subagents::spawn),
         )
         .route(MAIL_PATH, get(mail::list))
+        .route(MAIL_WHO_PATH, post(mail::who::who))
         .route(&format!("{MAIL_READ_PATH}/{{id}}"), post(mail::read))
         .route(&format!("{MAIL_SEND_PATH}/{{agent}}"), post(mail::send))
         .route(

@@ -2,11 +2,15 @@ use axum::{
     Router,
     http::{Method, header::AUTHORIZATION},
 };
-use dekopon_broker_protocol::gateway_control::{ConfirmedKey, MAIL_PATH, MESSAGE_OPERATION};
+use dekopon_broker_protocol::gateway_control::{
+    ConfirmedKey, MAIL_PATH, MAIL_WHO_OPERATION, MAIL_WHO_PATH, MESSAGE_OPERATION,
+};
 use serde_json::Value;
 use sha2::Digest as _;
 
 use crate::{
+    calls::LiveCalls,
+    children::Children,
     control::{
         openapi, router,
         tests::{AUDIENCE, routes, scope, signing_fixture, stores},
@@ -29,16 +33,14 @@ struct Post {
 
 impl Post {
     async fn over(store: MailStore) -> Self {
+        Self::serving(store, crate::children::tests::idle()).await
+    }
+
+    async fn serving(store: MailStore, calls: (Arc<LiveCalls>, Arc<Children>)) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
         let room = MailRoom::over(store);
-        let router = router(
-            routes().await,
-            verifier,
-            stores(None),
-            room.clone(),
-            crate::children::tests::idle(),
-        );
+        let router = router(routes().await, verifier, stores(None), room.clone(), calls);
         Self {
             router,
             signer,
@@ -54,15 +56,25 @@ impl Post {
         (method, path): (Method, &str),
         body: &str,
     ) -> (u16, String) {
-        let now = crate::control::clock().unwrap().as_secs();
-        let digest = (method == Method::POST).then(|| sha2::Sha256::digest(body).into());
         let scope = Scope {
             principal: who.1.parse().unwrap(),
             ..scope(who.0, "first")
         };
+        self.call_in(&scope, operation, (method, path), body).await
+    }
+
+    async fn call_in(
+        &self,
+        scope: &Scope,
+        operation: &str,
+        (method, path): (Method, &str),
+        body: &str,
+    ) -> (u16, String) {
+        let now = crate::control::clock().unwrap().as_secs();
+        let digest = (method == Method::POST).then(|| sha2::Sha256::digest(body).into());
         let token = self
             .signer
-            .sign_http(AUDIENCE, operation, &scope, now..now + 15, digest)
+            .sign_http(AUDIENCE, operation, scope, now..now + 15, digest)
             .unwrap();
         let request = Request::builder()
             .method(method)
@@ -306,10 +318,11 @@ async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
 }
 
 #[test]
-fn the_openapi_document_describes_the_four_mail_routes() {
+fn the_openapi_document_describes_the_five_mail_routes() {
     let paths = openapi()["paths"].clone();
     for (method, path, operation) in [
         ("get", "/v1/mail", "listMail"),
+        ("post", "/v1/mail/who", "listReachableMailboxes"),
         ("post", "/v1/mail/read/{id}", "readMail"),
         ("post", "/v1/mail/send/{agent}", "sendMail"),
         (
@@ -326,5 +339,124 @@ fn the_openapi_document_describes_the_four_mail_routes() {
     assert_eq!(
         fields.keys().collect::<Vec<_>>(),
         ["id", "from", "sent", "subject"]
+    );
+    let who = &paths["/v1/mail/who"]["post"];
+    let asked = &who["requestBody"]["content"]["application/json"]["schema"];
+    for send in ["samePerson", "across"] {
+        let fields = asked["properties"][send]["properties"].as_object().unwrap();
+        assert_eq!(
+            fields.keys().collect::<Vec<_>>(),
+            ["capability", "method", "url", "headers", "body"]
+        );
+    }
+    let fields = &who["responses"]["200"]["content"]["application/json"]["schema"]["items"];
+    assert_eq!(
+        fields["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["to", "about"]
+    );
+}
+
+#[tokio::test]
+async fn who_answers_only_a_live_call_and_never_guesses() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    let (_, without_a_broker) = crate::children::tests::idle();
+    let post = Post::serving(
+        MailStore::at_boot(None).unwrap(),
+        (Arc::clone(&fixture.live), without_a_broker),
+    )
+    .await;
+    let claim = crate::children::tests::claim(
+        "writer",
+        dekopon_broker_protocol::ChatTransportKind::Local,
+        crate::children::tests::direct("second"),
+        None,
+    );
+    let tree = fixture.tree(std::time::Duration::from_secs(5));
+    let parent = fixture.register(&claim, &tree, None);
+    let live = Scope {
+        provider: Some("mail".parse().unwrap()),
+        ..crate::children::tests::scope_of(&claim, "alice", &parent.invocation)
+    };
+    let ask = |scope: Scope, body: String| {
+        let post = &post;
+        async move {
+            post.call_in(
+                &scope,
+                MAIL_WHO_OPERATION,
+                (Method::POST, MAIL_WHO_PATH),
+                &body,
+            )
+            .await
+        }
+    };
+    let sends = |body: &str| {
+        let send = json!({
+            "capability": "mail.send", "method": "POST",
+            "url": "https://mail.example/{agent}", "body": body,
+        });
+        json!({"samePerson": send, "across": send})
+    };
+    let good = sends("hello").to_string();
+
+    post.open(("writer", "alice"));
+    assert_eq!(
+        ask(live.clone(), good.clone()).await,
+        (200, "[]".to_owned())
+    );
+    post.open(REVIEWER);
+    let unchecked = "who you can write to could not be checked; try again later";
+    assert_eq!(
+        ask(live.clone(), good.clone()).await,
+        (503, unchecked.to_owned())
+    );
+    let unnamed = Scope {
+        provider: None,
+        ..live.clone()
+    };
+    assert_eq!(
+        ask(unnamed, good.clone()).await,
+        (503, unchecked.to_owned())
+    );
+    for ended in [
+        Scope {
+            invocation: "ended".parse().unwrap(),
+            ..live.clone()
+        },
+        Scope {
+            principal: "bob".parse().unwrap(),
+            ..live.clone()
+        },
+    ] {
+        assert_eq!(
+            ask(ended, good.clone()).await,
+            (
+                404,
+                "ask who you can write to from a turn or a job".to_owned()
+            )
+        );
+    }
+    let mut foreign = sends("hello");
+    foreign["samePerson"]["provider"] = json!("mail");
+    for body in ["{}".to_owned(), foreign.to_string()] {
+        assert_eq!(
+            ask(live.clone(), body).await,
+            (
+                400,
+                r#"send {"samePerson": request, "across": request}, each {"capability", "method", "url", "headers", "body"}"#.to_owned()
+            )
+        );
+    }
+    let mut large = sends("hello");
+    large["samePerson"]["body"] = json!("{from}".repeat(1400));
+    assert_eq!(
+        ask(live, large.to_string()).await,
+        (
+            400,
+            "a request is over 16384 bytes with its names filled in; shorten it".to_owned()
+        )
     );
 }
