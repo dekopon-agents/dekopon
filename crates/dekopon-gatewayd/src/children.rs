@@ -537,6 +537,7 @@ pub(crate) mod tests {
                                 let left_work = ResponseEnvelope {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::LeftWork {
+                                        secret_use: None,
                                         work: LeftWork {
                                             phase: WorkPhase::Started,
                                             capability: "farm.cancel".parse().unwrap(),
@@ -799,7 +800,7 @@ pub(crate) mod tests {
                 progress.as_ref(),
             );
             let declared = Arc::clone(&self.declared);
-            let work = WorkSink::new(move |claim, _work| declared.lock().push(claim.clone()));
+            let work = WorkSink::new(move |claim, _, _| declared.lock().push(claim.clone()));
             let registered = watch.begin(CallStart {
                 invocation: &invocation,
                 tree,

@@ -1700,6 +1700,8 @@ pub enum BrokerResponse {
     // Unlike an upcall, the gateway sends no answer.
     LeftWork {
         work: LeftWork,
+        #[serde(rename = "secretUse", skip_serializing_if = "Option::is_none")]
+        secret_use: Option<SecretUseProposal>,
     },
     Error {
         code: String,
@@ -2388,9 +2390,9 @@ impl BrokerClient {
                     trace_parent,
                     stdin,
                 } => (parent, script, trace_parent, stdin),
-                BrokerResponse::LeftWork { work } => {
+                BrokerResponse::LeftWork { work, secret_use } => {
                     if let (Some(sink), Some(claim)) = (&self.work_sink, claim) {
-                        sink.declare(claim, work);
+                        sink.declare(claim, work, secret_use);
                     }
                     continue;
                 }

@@ -1,13 +1,12 @@
 use std::{fmt, sync::Arc};
 
-use dekopon_core::CapabilityId;
+use dekopon_core::{CapabilityId, SecretUseProposal};
 pub use dekopon_provider_sdk::provider::WorkPhase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Attestation;
 
-// The capability and its input both end the work and name it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LeftWork {
@@ -16,18 +15,25 @@ pub struct LeftWork {
     pub input: Value,
 }
 
-type Declare = dyn Fn(&Attestation, LeftWork) + Send + Sync;
+type Declare = dyn Fn(&Attestation, LeftWork, Option<SecretUseProposal>) + Send + Sync;
 
 #[derive(Clone)]
 pub struct WorkSink(Arc<Declare>);
 
 impl WorkSink {
-    pub fn new(declare: impl Fn(&Attestation, LeftWork) + Send + Sync + 'static) -> Self {
+    pub fn new(
+        declare: impl Fn(&Attestation, LeftWork, Option<SecretUseProposal>) + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(declare))
     }
 
-    pub(super) fn declare(&self, claim: &Attestation, work: LeftWork) {
-        (self.0)(claim, work);
+    pub(super) fn declare(
+        &self,
+        claim: &Attestation,
+        work: LeftWork,
+        secret_use: Option<SecretUseProposal>,
+    ) {
+        (self.0)(claim, work, secret_use);
     }
 }
 

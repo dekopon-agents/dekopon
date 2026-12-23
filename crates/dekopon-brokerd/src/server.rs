@@ -21,7 +21,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
-    retryable_accept_error,
+    SecretSinkKind, SecretUseProposal, retryable_accept_error,
 };
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
@@ -791,6 +791,7 @@ async fn handle(
                 .instrument(span.clone());
             let upcaller = Upcaller {
                 parent: &parent,
+                secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
             };
@@ -831,6 +832,7 @@ async fn handle(
             let span = invocation_span(&invocation, attestation.as_ref());
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
+            let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = mpsc::channel(1);
             let operation = broker
@@ -852,6 +854,7 @@ async fn handle(
                 .instrument(span.clone());
             let upcaller = Upcaller {
                 parent: &parent,
+                secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
             };
@@ -1041,11 +1044,24 @@ async fn handle(
 
 struct Upcaller<'a> {
     parent: &'a InvocationId,
+    secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
 }
 
 impl Upcaller<'_> {
+    fn cancel_login(&self) -> Option<SecretUseProposal> {
+        let proposal = self.secret_use?;
+        // Only the runner bearer belongs to a cancel, even when starting the VM needs other logins.
+        Some(if proposal.sink() == SecretSinkKind::HttpBearer {
+            SecretUseProposal::HttpBearer {
+                secret: proposal.secret().clone(),
+            }
+        } else {
+            proposal.clone()
+        })
+    }
+
     async fn converse<F: Future>(
         &self,
         stream: &mut DescriptorStream,
@@ -1195,7 +1211,10 @@ impl Upcaller<'_> {
             UpcallRequest::LeftWork { work, delivered } => {
                 let frame = ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
-                    response: dekopon_broker_protocol::BrokerResponse::LeftWork { work },
+                    response: dekopon_broker_protocol::BrokerResponse::LeftWork {
+                        work,
+                        secret_use: self.cancel_login(),
+                    },
                 };
                 stream
                     .write_frame(&frame, &[], self.limits)
@@ -1275,7 +1294,7 @@ struct HeldReply {
     write: oneshot::Sender<dekopon_broker_protocol::HeldWrite>,
     capability: CapabilityId,
     input: serde_json::Value,
-    secret_use: Option<dekopon_core::SecretUseProposal>,
+    secret_use: Option<SecretUseProposal>,
 }
 
 async fn held_signal(

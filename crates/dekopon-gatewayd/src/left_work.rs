@@ -5,7 +5,7 @@ use dekopon_broker_protocol::{
     Attestation, ChildUsage, ClientError, Conversation, InvocationOutcome, InvocationRequest,
     InvokeAssets, LeftWork as Declared, Streams, UpcallExit, WorkPhase, WorkSink,
 };
-use dekopon_core::{AgentId, CapabilityId, InvocationId, Subject, TransportId};
+use dekopon_core::{AgentId, CapabilityId, InvocationId, SecretUseProposal, Subject, TransportId};
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -50,6 +50,7 @@ impl Owner {
 struct Work {
     capability: CapabilityId,
     input: Value,
+    secret_use: Option<SecretUseProposal>,
 }
 
 enum Phase {
@@ -219,10 +220,15 @@ impl WorkScope {
 
     pub(crate) fn sink(self: &Arc<Self>) -> WorkSink {
         let scope = Arc::clone(self);
-        WorkSink::new(move |claim, declared| scope.declare(claim, declared))
+        WorkSink::new(move |claim, declared, secret_use| scope.declare(claim, declared, secret_use))
     }
 
-    fn declare(&self, claim: &Attestation, declared: Declared) {
+    fn declare(
+        &self,
+        claim: &Attestation,
+        declared: Declared,
+        secret_use: Option<SecretUseProposal>,
+    ) {
         let Some(owner) = Owner::of(claim) else {
             return;
         };
@@ -233,7 +239,11 @@ impl WorkScope {
             capability,
             input,
         } = declared;
-        let work = Work { capability, input };
+        let work = Work {
+            capability,
+            input,
+            secret_use,
+        };
         let held = match phase {
             WorkPhase::Started => self.left.start(&work, &owner),
             WorkPhase::Waiting => self.left.is_held_by(&work, &owner),
@@ -355,10 +365,10 @@ async fn cancel(
             .map_err(|source| ClientError::Connect { source })?;
         let request = InvocationRequest {
             id: id.clone(),
-            capability: work.capability.clone(),
+            capability: work.capability,
             trace_parent: identifiers.trace_parent(),
-            secret_use: None,
-            input: work.input.clone(),
+            secret_use: work.secret_use,
+            input: work.input,
         };
         let assets = InvokeAssets {
             streams: Some(Streams {
@@ -526,7 +536,7 @@ mod tests {
         let left = Arc::default();
         let (owner, guest) = (claim("16030000001"), claim("16030000002"));
         let turn = scope(&left, &owner);
-        turn.declare(&guest, started(1));
+        turn.declare(&guest, started(1), None);
         assert_eq!(attached(&turn), 0);
         assert_eq!(left.held.lock().len(), 1);
 
@@ -537,6 +547,7 @@ mod tests {
                 phase: WorkPhase::Waiting,
                 ..started(1)
             },
+            None,
         );
         assert_eq!(attached(&guests), 1);
     }
@@ -549,7 +560,11 @@ mod tests {
         let Declared {
             capability, input, ..
         } = started(1);
-        let work = Work { capability, input };
+        let work = Work {
+            capability,
+            input,
+            secret_use: None,
+        };
         let ids = IdSequence::for_session();
         let (first, second) = (ids.next_invocation(), ids.next_invocation());
         let refused = |owner: &Owner| {
@@ -599,16 +614,16 @@ mod tests {
             phase,
             ..started(1)
         };
-        anns.declare(&ann, declared(WorkPhase::Started));
-        bens.declare(&ben, declared(WorkPhase::Ended));
-        bens.declare(&ben, declared(WorkPhase::Started));
+        anns.declare(&ann, declared(WorkPhase::Started), None);
+        bens.declare(&ben, declared(WorkPhase::Ended), None);
+        bens.declare(&ben, declared(WorkPhase::Started), None);
         assert_eq!(attached(&bens), 0, "the work is still another person's");
         let later = scope(&left, &ann);
-        later.declare(&ann, declared(WorkPhase::Waiting));
+        later.declare(&ann, declared(WorkPhase::Waiting), None);
         assert_eq!(attached(&later), 1);
 
-        anns.declare(&ann, declared(WorkPhase::Ended));
-        bens.declare(&ben, declared(WorkPhase::Started));
+        anns.declare(&ann, declared(WorkPhase::Ended), None);
+        bens.declare(&ben, declared(WorkPhase::Started), None);
         assert_eq!(attached(&bens), 1);
     }
 
@@ -649,7 +664,7 @@ mod tests {
             ..started(job)
         };
         let remembers = |job| {
-            turn.declare(&owner, started(job));
+            turn.declare(&owner, started(job), None);
             let held = left.held.lock();
             assert_eq!(held[0].work.input, json!({"job": 0}), "the oldest stays");
             held.iter()
@@ -659,13 +674,17 @@ mod tests {
         assert!(!remembers(MAX_HELD));
         assert!(remembers(1), "its owner starts it again");
 
-        turn.declare(&owner, ended(1));
+        turn.declare(&owner, ended(1), None);
         assert!(remembers(MAX_HELD), "the owner declared one ended");
 
         let Declared {
             capability, input, ..
         } = started(2);
-        let work = Work { capability, input };
+        let work = Work {
+            capability,
+            input,
+            secret_use: None,
+        };
         let owns = Owner::of(&owner).unwrap();
         let ids = IdSequence::for_session();
         let (failing, landing) = (ids.next_invocation(), ids.next_invocation());
