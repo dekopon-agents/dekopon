@@ -11,6 +11,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+use dekopon_concurrency::{OffloadError, OffloadTrace, offload};
 use dekopon_core::{AgentId, AssetNumber, TaskOutcome};
 use dekopon_model::{
     error::{InferenceError, TransportFailure},
@@ -19,7 +20,6 @@ use dekopon_model::{
     text::Text,
 };
 use dekopon_model_token_governor::{Call, Estimate, Metering, Outcome, Sizes, Tokens, Via};
-use dekopon_sync::{OffloadError, OffloadTrace, offload};
 use tokio::{
     sync::{Notify, watch},
     task::{AbortHandle, Id, JoinSet},
@@ -73,7 +73,7 @@ pub(crate) struct Replacement {
 }
 
 struct Queue {
-    waiting: dekopon_sync::Mutex<Waiting>,
+    waiting: dekopon_concurrency::Mutex<Waiting>,
     ready: Notify,
     capacity: usize,
 }
@@ -93,7 +93,7 @@ enum Push {
 impl Queue {
     fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            waiting: dekopon_sync::Mutex::new("memory.summaries", Default::default()),
+            waiting: dekopon_concurrency::Mutex::new("memory.summaries", Default::default()),
             ready: Notify::new(),
             capacity,
         })
@@ -181,7 +181,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-type AssetReservations = Arc<dekopon_sync::Mutex<HashSet<(String, RecordId, AssetNumber)>>>;
+type AssetReservations = Arc<dekopon_concurrency::Mutex<HashSet<(String, RecordId, AssetNumber)>>>;
 struct CancelOnDrop(watch::Sender<bool>, AssetReservations);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -211,7 +211,7 @@ pub(crate) fn channel(
         journal,
         counts,
         assets,
-        in_flight: Arc::new(dekopon_sync::Mutex::new(
+        in_flight: Arc::new(dekopon_concurrency::Mutex::new(
             "memory.reservations",
             Default::default(),
         )),

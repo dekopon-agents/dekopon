@@ -24,7 +24,7 @@ dekopon-provider-sdk = { workspace = true, features = ["native-test"] }
 dekopon-http-host = { workspace = true, features = ["native-test"] }
 dekopon-capability.workspace = true
 dekopon-core = { workspace = true, features = ["tls", "tokio-task"] }
-dekopon-sync.workspace = true
+dekopon-concurrency.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

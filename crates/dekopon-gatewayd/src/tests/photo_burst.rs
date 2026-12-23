@@ -147,7 +147,7 @@ async fn photo_burst_serve_flushes_after_quiet_interval_with_one_lead_reply() {
         "dev".to_owned(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )]));
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 8);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 8);
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let service = tokio::spawn(crate::serve(
         runner(broker, Arc::clone(&models), 4),

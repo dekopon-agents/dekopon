@@ -5,7 +5,7 @@ use std::{
 };
 
 use dekopon_agent::ProgressEvent;
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use tokio::{sync::oneshot, time::Instant};
 
 use crate::session::MessageOutcome;
@@ -205,7 +205,7 @@ pub(crate) struct TurnEnd {
 
 pub(crate) struct TurnWatch {
     pub(crate) answer: oneshot::Sender<TurnEnd>,
-    pub(crate) held: dekopon_sync::Permit,
+    pub(crate) held: dekopon_concurrency::Permit,
 }
 
 #[derive(Default)]

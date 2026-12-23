@@ -16,7 +16,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 [dependencies]
 dekopon-capability.workspace = true
 dekopon-core.workspace = true
-dekopon-sync.workspace = true
+dekopon-concurrency.workspace = true
 getrandom.workspace = true
 libc.workspace = true
 rustix.workspace = true

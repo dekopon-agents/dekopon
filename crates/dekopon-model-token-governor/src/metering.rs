@@ -7,8 +7,8 @@ use std::{
     time::Duration,
 };
 
+use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, VmSession};
-use dekopon_sync::Mutex;
 
 use crate::{
     ModelUsage,

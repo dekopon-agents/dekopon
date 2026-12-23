@@ -19,6 +19,7 @@ use dekopon_broker_protocol::{
     DEFAULT_IO_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError,
     gateway_control::ConfigFile,
 };
+use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
     PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
@@ -28,7 +29,6 @@ use dekopon_core::{
     yaml::{self, YamlError},
 };
 use dekopon_storage_host::StorageLimits;
-use dekopon_sync::offload;
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;

@@ -466,7 +466,7 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
     let (broker, _observed) = stub_broker(fixture.directory.path(), vec![]).await;
     let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     running.follow = Some(Arc::clone(&fixture.table));
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     sender.send(first).await.unwrap();
     sender.send(second).await.unwrap();
     drop(sender);
@@ -825,7 +825,7 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
     let mut incoming = owned_slack_message("later", true);
     incoming.transport = "scientist-slack".to_owned();
     incoming.receive_span = received.clone();
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 1);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
     sender
         .send(TransportEvent::Message(Box::new(incoming)))
         .await

@@ -1270,6 +1270,7 @@ dependencies = [
  "base64 0.23.1",
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
  "dekopon-model",
@@ -1277,7 +1278,6 @@ dependencies = [
  "dekopon-model-token-governor",
  "dekopon-process",
  "dekopon-shell",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "getrandom 0.4.4",
@@ -1306,12 +1306,12 @@ dependencies = [
  "dekopon-broker-host",
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-model-proxy",
  "dekopon-model-token-governor",
  "dekopon-policy",
  "dekopon-storage-host",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "getrandom 0.4.4",
@@ -1337,12 +1337,12 @@ version = "0.127.0"
 dependencies = [
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",
  "dekopon-storage-host",
- "dekopon-sync",
  "dekopon-test-support",
  "getrandom 0.4.4",
  "parking_lot 0.13.0",
@@ -1369,9 +1369,9 @@ version = "0.127.0"
 dependencies = [
  "base64 0.23.1",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-provider-sdk",
- "dekopon-sync",
  "reqwest",
  "ring",
  "rustix",
@@ -1397,6 +1397,7 @@ dependencies = [
  "dekopon-broker-host",
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-model",
@@ -1405,7 +1406,6 @@ dependencies = [
  "dekopon-process",
  "dekopon-shell",
  "dekopon-storage-host",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "futures-util",
@@ -1446,6 +1446,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "dekopon-concurrency"
+version = "0.127.0"
+dependencies = [
+ "dekopon-core",
+ "dekopon-test-support",
+ "parking_lot 0.13.0",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1520,6 +1534,7 @@ dependencies = [
  "dekopon-broker-protocol",
  "dekopon-brokerd",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
  "dekopon-http-host",
@@ -1531,7 +1546,6 @@ dependencies = [
  "dekopon-provider-sdk",
  "dekopon-shell",
  "dekopon-storage-host",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "form_urlencoded",
@@ -1581,8 +1595,8 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "flate2",
@@ -1621,10 +1635,10 @@ dependencies = [
  "aws-smithy-types",
  "base64 0.23.1",
  "bytes",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-model-auth",
  "dekopon-model-token-governor",
- "dekopon-sync",
  "dekopon-telemetry",
  "futures-util",
  "http",
@@ -1654,9 +1668,9 @@ name = "dekopon-model-auth"
 version = "0.127.0"
 dependencies = [
  "base64 0.23.1",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-model-auth",
- "dekopon-sync",
  "dekopon-test-support",
  "futures-util",
  "getrandom 0.4.4",
@@ -1682,11 +1696,11 @@ dependencies = [
  "arc-swap",
  "axum",
  "bytes",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-model",
  "dekopon-model-auth",
  "dekopon-model-token-governor",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "futures-util",
@@ -1714,8 +1728,8 @@ dependencies = [
 name = "dekopon-model-token-governor"
 version = "0.127.0"
 dependencies = [
+ "dekopon-concurrency",
  "dekopon-core",
- "dekopon-sync",
  "dekopon-test-support",
  "parking_lot 0.13.0",
  "tokio",
@@ -1742,8 +1756,8 @@ dependencies = [
 name = "dekopon-process"
 version = "0.127.0"
 dependencies = [
+ "dekopon-concurrency",
  "dekopon-core",
- "dekopon-sync",
  "tokio",
 ]
 
@@ -1780,10 +1794,10 @@ dependencies = [
  "dekopon-broker-host",
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-provider-sdk",
- "dekopon-sync",
  "hyper",
  "hyper-util",
  "parking_lot 0.13.0",
@@ -1808,9 +1822,9 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "dekopon-broker-protocol",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-process",
- "dekopon-sync",
  "dekopon-test-support",
  "jaq-core",
  "jaq-json",
@@ -1832,8 +1846,8 @@ name = "dekopon-storage-host"
 version = "0.127.0"
 dependencies = [
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
- "dekopon-sync",
  "dekopon-test-support",
  "getrandom 0.4.4",
  "libc",
@@ -1844,20 +1858,6 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "dekopon-sync"
-version = "0.127.0"
-dependencies = [
- "dekopon-core",
- "dekopon-test-support",
- "parking_lot 0.13.0",
- "tempfile",
- "thiserror",
- "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1894,10 +1894,10 @@ version = "0.127.0"
 dependencies = [
  "dekopon-agent",
  "dekopon-broker-protocol",
+ "dekopon-concurrency",
  "dekopon-model",
  "dekopon-process",
  "dekopon-shell",
- "dekopon-sync",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",
@@ -1916,6 +1916,7 @@ dependencies = [
  "crossterm",
  "dekopon-agent",
  "dekopon-broker-protocol",
+ "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
  "dekopon-model",
@@ -1924,7 +1925,6 @@ dependencies = [
  "dekopon-process",
  "dekopon-protocol",
  "dekopon-shell",
- "dekopon-sync",
  "dekopon-telemetry",
  "dekopon-test-support",
  "futures-util",

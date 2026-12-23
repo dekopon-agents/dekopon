@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use dekopon_agent::attachment::{AttachmentReference, GeneratedImage, MediaSendRefusal};
+use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_model::asset::BlobError;
-use dekopon_sync::{OffloadTrace, offload};
 
 use super::TransportError;
 
@@ -102,7 +102,7 @@ impl ImageQueue {
     }
 }
 
-fn join<T>(joined: Result<T, dekopon_sync::OffloadError>) -> Result<T, TransportError> {
+fn join<T>(joined: Result<T, dekopon_concurrency::OffloadError>) -> Result<T, TransportError> {
     joined.map_err(|error| {
         let outcome = dekopon_core::TaskOutcome::from(error);
         dekopon_core::error_event!(

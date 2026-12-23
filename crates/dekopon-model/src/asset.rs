@@ -1,4 +1,4 @@
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::{
     fmt,
@@ -303,7 +303,7 @@ impl BlobReference {
     pub(crate) async fn prepare(&self) -> Result<Prepared, crate::error::InferenceError> {
         let reference = self.clone();
         let span = tracing::Span::current();
-        match dekopon_sync::offload(move || span.in_scope(|| reference.read()))
+        match dekopon_concurrency::offload(move || span.in_scope(|| reference.read()))
             .await
             .map_err(|source| {
                 crate::error::TransportFailure::Blocking(dekopon_core::TaskOutcome::from(source))

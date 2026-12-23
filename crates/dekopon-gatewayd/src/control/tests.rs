@@ -1428,7 +1428,7 @@ async fn a_second_verification_waits_for_and_reuses_the_jwks_fetch() {
         )
         .unwrap();
     let verify = || verifier.verify_http(token.expose(), INSPECT_OPERATION, RequestBody::Empty);
-    drop(dekopon_sync::report());
+    drop(dekopon_concurrency::report());
     let capture = CaptureLayer::new();
     let _subscriber = tracing_subscriber::registry()
         .with(capture.clone())

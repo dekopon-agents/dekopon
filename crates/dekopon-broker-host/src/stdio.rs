@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dekopon_broker_protocol::Streams;
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;

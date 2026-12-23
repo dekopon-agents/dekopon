@@ -1074,7 +1074,7 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             )])),
         )
         .with_live_calls(Arc::clone(&calls));
-        let (sender, receiver) = dekopon_sync::Queue::refusing("gateway.inbound", 8);
+        let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let served = tokio::spawn(gateway.serve(
             receiver,

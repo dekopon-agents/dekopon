@@ -1833,7 +1833,7 @@ impl BufferedHttpClient {
             } else {
                 timeout(
                     remaining,
-                    dekopon_sync::wait("http.dns", self.resolve(&host, port)),
+                    dekopon_concurrency::wait("http.dns", self.resolve(&host, port)),
                 )
                 .await
                 .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??

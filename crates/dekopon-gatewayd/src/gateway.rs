@@ -12,10 +12,10 @@ use dekopon_broker_protocol::{
     Conversation, ConversationKind, Generation, GenerationOutcome, InvocationOutcome,
     InvocationRequest, InvokeAssets, Trigger, UpcallExit, gateway_control::ServingConfig,
 };
+use dekopon_concurrency::offload;
 use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain};
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
-use dekopon_sync::offload;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::{
@@ -561,7 +561,7 @@ impl Gateway {
     )]
     pub(crate) async fn serve<F>(
         mut self,
-        mut receiver: dekopon_sync::Receiver<TransportEvent>,
+        mut receiver: dekopon_concurrency::Receiver<TransportEvent>,
         shutdown: F,
         grace: Duration,
         mut collector: collection::Collector,

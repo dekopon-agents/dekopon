@@ -285,7 +285,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         drivers.insert("dev".into(), Arc::clone(&driver) as Arc<dyn ChatDriver>);
         let gateway = reloading_gateway(runner, path.clone(), candidate, drivers);
         let (capture, _guard) = capture_spans();
-        let (tx, rx) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+        let (tx, rx) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(gateway.serve(
             rx,

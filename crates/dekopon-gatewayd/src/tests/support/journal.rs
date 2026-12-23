@@ -103,8 +103,11 @@ pub(crate) fn journaled_runner(
 ) -> Arc<SessionRunner> {
     let thread_owner = crate::threads::Owner::new(16);
     Arc::new(SessionRunner {
-        pending_notices: dekopon_sync::Mutex::new("session.pending_notices", Default::default()),
-        sealed_conversations: dekopon_sync::Mutex::new(
+        pending_notices: dekopon_concurrency::Mutex::new(
+            "session.pending_notices",
+            Default::default(),
+        ),
+        sealed_conversations: dekopon_concurrency::Mutex::new(
             "session.sealed_conversations",
             Default::default(),
         ),

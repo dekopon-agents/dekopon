@@ -2,7 +2,7 @@ mod storage;
 pub(crate) use storage::{Publication, Retention, StoredKey};
 use storage::{RefetchOutcome, StoreFailure};
 
-use dekopon_sync::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
+use dekopon_concurrency::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -26,10 +26,10 @@ use dekopon_agent::{
     },
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
+use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::asset::AssetKind;
 use dekopon_model::asset::{BlobError, BlobReference, BlobSource, DiskBlob};
 use dekopon_model::model::AudioFormat;
-use dekopon_sync::{OffloadTrace, offload};
 use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,
@@ -2865,7 +2865,7 @@ pub(crate) mod retention_tests {
     fn residents(store: &AssetStore) -> usize {
         store.retention.lock().resident_files()
     }
-    pub(crate) async fn hold_downloads(store: &AssetStore) -> dekopon_sync::Permit {
+    pub(crate) async fn hold_downloads(store: &AssetStore) -> dekopon_concurrency::Permit {
         store
             .downloads
             .permits

@@ -216,7 +216,7 @@ async fn ask(
 ) -> Result<Landed, MessageRefusal> {
     let landed = match jobs.ask(job, text, asked_in) {
         // The gateway drops the reply when no turn takes the question.
-        Ok(answer) => dekopon_sync::wait("jobs.question", answer)
+        Ok(answer) => dekopon_concurrency::wait("jobs.question", answer)
             .await
             .map_err(|_untaken| MessageRefusal::ParentBusy),
         Err(reason) => Err(reason),

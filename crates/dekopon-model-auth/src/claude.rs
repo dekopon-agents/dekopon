@@ -5,8 +5,8 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use dekopon_concurrency::offload;
 use dekopon_core::{Redacted, RemoteText};
-use dekopon_sync::offload;
 use reqwest::{Url, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

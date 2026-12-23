@@ -1,9 +1,9 @@
 use dekopon_broker_protocol::{
     AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
+use dekopon_concurrency::{AsyncMutex, Deadline, Mutex};
 use dekopon_core::base64::{DecoderReader, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
-use dekopon_sync::{AsyncMutex, Deadline, Mutex};
 use serde::Serialize;
 use std::{fmt, future::Future, io::Read, os::fd::OwnedFd, pin::Pin, sync::Arc};
 use thiserror::Error;
@@ -688,7 +688,7 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
-    pub(crate) derivation_guard: Option<dekopon_sync::OwnedMutexGuard<(), Deadline>>,
+    pub(crate) derivation_guard: Option<dekopon_concurrency::OwnedMutexGuard<(), Deadline>>,
 }
 
 pub struct ChatAssetInputs {

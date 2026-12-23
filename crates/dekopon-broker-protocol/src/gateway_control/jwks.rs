@@ -119,7 +119,7 @@ pub struct PublishedKeys {
     location: Location,
     client: reqwest::Client,
     current: watch::Sender<Option<Arc<KeySet>>>,
-    refresh: dekopon_sync::AsyncMutex<Option<Outage>, dekopon_sync::Backpressure>,
+    refresh: dekopon_concurrency::AsyncMutex<Option<Outage>, dekopon_concurrency::Backpressure>,
 }
 
 impl PublishedKeys {
@@ -129,7 +129,7 @@ impl PublishedKeys {
             location,
             client,
             current: watch::Sender::new(None),
-            refresh: dekopon_sync::AsyncMutex::backpressure("jwks.refresh", None),
+            refresh: dekopon_concurrency::AsyncMutex::backpressure("jwks.refresh", None),
         }
     }
 
