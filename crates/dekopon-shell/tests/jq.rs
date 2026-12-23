@@ -732,7 +732,7 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             Saying("jq: \"x\""),
         ),
         (
-            "one FILE operand after the filter",
+            "the FILE operands after the filter",
             "echo '{\"a\": 3}' > doc; jq .a doc",
             0,
             Exactly("3"),

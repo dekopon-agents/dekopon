@@ -12,8 +12,14 @@ use crate::{
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, RetainedBytes};
 
-pub(crate) fn grep(arguments: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
-    GrepConfig::parse(arguments).map(|(config, input)| (Operation::Grep(config), input))
+pub(crate) const STANDARD_INPUT: &str = "(standard input)";
+
+pub(crate) fn grep(
+    arguments: &[String],
+    directory_search: Option<&str>,
+) -> Result<(Operation, Vec<String>), CommandFailure> {
+    GrepConfig::parse(arguments, directory_search)
+        .map(|(config, files)| (Operation::Grep(config), files))
 }
 pub(crate) fn sed(arguments: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
     super::sed::parse_arguments(arguments).map(|(script, input)| (Operation::Sed(script), input))
@@ -32,6 +38,26 @@ impl Operation {
         }
     }
 
+    pub(crate) fn lists_names(&self) -> bool {
+        match self {
+            Self::Grep(config) => match config.mode {
+                GrepMode::Names => true,
+                GrepMode::Lines | GrepMode::Count | GrepMode::Quiet => false,
+            },
+            Self::Sed(_) => false,
+        }
+    }
+
+    pub(crate) fn stops_at_a_match(&self) -> bool {
+        match self {
+            Self::Grep(config) => match config.mode {
+                GrepMode::Quiet => true,
+                GrepMode::Lines | GrepMode::Count | GrepMode::Names => false,
+            },
+            Self::Sed(_) => false,
+        }
+    }
+
     fn reads_last_line(&self) -> bool {
         match self {
             Self::Grep(_) => false,
@@ -40,8 +66,14 @@ impl Operation {
     }
 }
 
+pub(crate) struct InFile<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) grouped: &'a mut bool,
+}
+
 #[derive(Default)]
-struct LineProgress {
+struct LineProgress<'a> {
+    file: Option<InFile<'a>>,
     index: usize,
     matches: usize,
     last_emitted: usize,
@@ -53,7 +85,8 @@ struct LineProgress {
 type BeforeLine = (usize, Vec<u8>, RetainedBytes);
 
 pub(crate) fn run_parsed(
-    operation: Operation,
+    operation: &Operation,
+    file: Option<InFile<'_>>,
     reader: &mut PipeReader<StageObservation>,
     budget: &mut Budget,
 
@@ -66,21 +99,24 @@ pub(crate) fn run_parsed(
     let mut pending = Vec::new();
     let mut pending_charge = None;
     let mut held: Option<(Vec<u8>, RetainedBytes)> = None;
-    let mut progress = LineProgress::default();
+    let mut progress = LineProgress {
+        file,
+        ..LineProgress::default()
+    };
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
         let mut rest = chunk.as_slice();
         while !rest.is_empty() {
             if let Some((line, charge)) = held.take() {
                 if !process_line(
-                    &operation,
+                    operation,
                     (&line, charge),
                     Place::Earlier,
                     &mut progress,
                     budget,
                     &mut emit,
                 )? {
-                    return finish(&operation, &progress, budget, &mut emit);
+                    return finish(operation, &progress, budget, &mut emit);
                 }
                 pending = line;
                 pending.clear();
@@ -99,14 +135,14 @@ pub(crate) fn run_parsed(
                 continue;
             }
             if !process_line(
-                &operation,
+                operation,
                 (&pending, charge),
                 Place::Earlier,
                 &mut progress,
                 budget,
                 &mut emit,
             )? {
-                return finish(&operation, &progress, budget, &mut emit);
+                return finish(operation, &progress, budget, &mut emit);
             }
             pending.clear();
         }
@@ -115,7 +151,7 @@ pub(crate) fn run_parsed(
         held.or_else(|| pending_charge.map(|charge| (std::mem::take(&mut pending), charge)))
     {
         process_line(
-            &operation,
+            operation,
             (&line, charge),
             Place::Last,
             &mut progress,
@@ -123,19 +159,33 @@ pub(crate) fn run_parsed(
             &mut emit,
         )?;
     }
-    finish(&operation, &progress, budget, &mut emit)
+    finish(operation, &progress, budget, &mut emit)
 }
 
 fn finish(
     operation: &Operation,
-    progress: &LineProgress,
+    progress: &LineProgress<'_>,
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<ExitCode, CommandFailure> {
     if let Operation::Grep(config) = &operation {
-        if let GrepMode::Count = config.mode
-            && !super::sed::emit_chunks(format!("{}\n", progress.matches).as_bytes(), budget, emit)?
+        let summary = match config.mode {
+            GrepMode::Count => Some(match &progress.file {
+                Some(file) => format!("{}:{}\n", file.name, progress.matches),
+                None => format!("{}\n", progress.matches),
+            }),
+            GrepMode::Names if progress.matches > 0 => {
+                let name = progress
+                    .file
+                    .as_ref()
+                    .map_or(STANDARD_INPUT, |file| file.name);
+                Some(format!("{name}\n"))
+            }
+            GrepMode::Names | GrepMode::Quiet | GrepMode::Lines => None,
+        };
+        if let Some(summary) = summary
+            && !super::sed::emit_chunks(summary.as_bytes(), budget, emit)?
         {
             return Ok(ExitCode::SUCCESS);
         }
@@ -152,7 +202,7 @@ fn process_line(
     operation: &Operation,
     line_bytes: (&[u8], RetainedBytes),
     place: Place,
-    progress: &mut LineProgress,
+    progress: &mut LineProgress<'_>,
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
@@ -180,7 +230,7 @@ fn process_line(
         progress.matches += 1;
     }
     match config.mode {
-        GrepMode::Quiet => return Ok(!selected),
+        GrepMode::Quiet | GrepMode::Names => return Ok(!selected),
         GrepMode::Count => return Ok(progress.matches < config.max_count),
         GrepMode::Lines => {}
     }
@@ -225,41 +275,61 @@ enum Shown<'a> {
 
 fn emit_grep(
     config: &GrepConfig,
-    progress: &mut LineProgress,
+    progress: &mut LineProgress<'_>,
     (index, shown): (usize, Shown<'_>),
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
     let context = config.before > 0 || config.after > 0;
-    if context
-        && progress.last_emitted > 0
-        && index > progress.last_emitted.saturating_add(1)
-        && !super::sed::emit_chunks(b"--\n", budget, emit)?
-    {
+    let apart = if progress.last_emitted > 0 {
+        index > progress.last_emitted.saturating_add(1)
+    } else {
+        progress.file.as_ref().is_some_and(|file| *file.grouped)
+    };
+    if context && apart && !super::sed::emit_chunks(b"--\n", budget, emit)? {
         return Ok(false);
     }
     progress.last_emitted = index;
+    if let Some(file) = &mut progress.file {
+        *file.grouped = true;
+    }
+    let name = progress.file.as_ref().map(|file| file.name);
     let (bytes, marker) = match shown {
         Shown::Selected { line, .. } if config.only_matching => {
-            return emit_matches(config, index, line, budget, emit);
+            return emit_matches(config, (name, index), line, budget, emit);
         }
         Shown::Context(_) if config.only_matching => return Ok(true),
         Shown::Selected { bytes, .. } => (bytes, ':'),
         Shown::Context(bytes) => (bytes, '-'),
     };
-    if config.number()
-        && !super::sed::emit_chunks(format!("{index}{marker}").as_bytes(), budget, emit)?
-    {
+    if !emit_place(config, (name, index), marker, budget, emit)? {
         return Ok(false);
     }
     Ok(super::sed::emit_chunks(bytes, budget, emit)?
         && (bytes.ends_with(b"\n") || super::sed::emit_chunks(b"\n", budget, emit)?))
 }
 
+fn emit_place(
+    config: &GrepConfig,
+    (name, index): (Option<&str>, usize),
+    marker: char,
+    budget: &mut Budget,
+
+    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<bool, CommandFailure> {
+    let place = match (name, config.number()) {
+        (Some(name), true) => format!("{name}{marker}{index}{marker}"),
+        (Some(name), false) => format!("{name}{marker}"),
+        (None, true) => format!("{index}{marker}"),
+        (None, false) => return Ok(true),
+    };
+    super::sed::emit_chunks(place.as_bytes(), budget, emit)
+}
+
 fn emit_matches(
     config: &GrepConfig,
-    index: usize,
+    place: (Option<&str>, usize),
     line: &str,
     budget: &mut Budget,
 
@@ -276,9 +346,7 @@ fn emit_matches(
             continue;
         }
         from = found.end;
-        if config.number()
-            && !super::sed::emit_chunks(format!("{index}:").as_bytes(), budget, emit)?
-        {
+        if !emit_place(config, place, ':', budget, emit)? {
             return Ok(false);
         }
         if !super::sed::emit_chunks(line[found].as_bytes(), budget, emit)?
@@ -310,7 +378,7 @@ pub(crate) fn run_bytes(
             .map(|arg| (*arg).to_owned())
             .collect::<Vec<_>>(),
     )?;
-    let status = run_parsed(operation.0, &mut reader, &mut budget, |bytes| {
+    let status = run_parsed(&operation, None, &mut reader, &mut budget, |bytes| {
         output.extend_from_slice(bytes);
         Ok(true)
     })?;

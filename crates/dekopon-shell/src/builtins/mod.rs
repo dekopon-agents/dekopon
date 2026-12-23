@@ -82,6 +82,30 @@ impl CommandFailure {
     }
 }
 
+impl CommandFailure {
+    pub(crate) fn naming(self, command: &str, path: &str) -> Self {
+        let (message, status) = match self {
+            Self::Status { message, status } => (message, status),
+            Self::Fatal(fatal) => return Self::Fatal(fatal),
+        };
+        let cause = message
+            .strip_prefix(command)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .unwrap_or(&message);
+        let named = cause
+            .strip_prefix("fs: ")
+            .unwrap_or(cause)
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with([':', ' ']));
+        let message = if named {
+            format!("{command}: {cause}")
+        } else {
+            format!("{command}: {path}: {cause}")
+        };
+        Self::Status { message, status }
+    }
+}
+
 impl From<LimitExceeded> for CommandFailure {
     fn from(limit: LimitExceeded) -> Self {
         Self::Fatal(FatalError::Limit(limit))
@@ -119,6 +143,17 @@ impl BuiltinContext<'_> {
             self.budget.tree(),
         )
     }
+}
+
+macro_rules! operands {
+    ($example:literal) => {
+        concat!(
+            "Input operands are read in order, as many as you name: `",
+            $example,
+            "`. Each names a buffer from `> NAME` in this script, else a workspace path, read \
+             through `fs cat PATH` under `fs.read` for one capability call."
+        )
+    };
 }
 
 macro_rules! builtins {
@@ -168,7 +203,7 @@ If the script's time runs out first, a background job keeps going and reports ba
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
-    Grep => "grep", "-v -i -c -n -E -F -o -q -m N -A N -B N -C N";
+    Grep => "grep", "-v -i -c -n -E -F -o -q -l -m N -A N -B N -C N";
     Sed => "sed", "-n -e -E";
     Cut => "cut", "-d -f -c";
     Uniq => "uniq", "-c -d -u";
@@ -188,17 +223,13 @@ impl Builtin {
     }
     pub(crate) const fn operand_help(self) -> Option<&'static str> {
         match self {
-            Self::Awk
-            | Self::Cat
-            | Self::Head
-            | Self::Tail
-            | Self::Grep
-            | Self::Sed
-            | Self::Cut
-            | Self::Uniq
-            | Self::Wc
-            | Self::Sort
-            | Self::Jq => Some(
+            Self::Cat => Some(operands!("cat a.txt b.txt")),
+            Self::Head => Some(operands!("head -n 5 a.txt b.txt")),
+            Self::Tail => Some(operands!("tail -n 5 a.txt b.txt")),
+            Self::Grep => Some(operands!("grep -n TODO a.rs b.rs")),
+            Self::Wc => Some(operands!("wc -l a.txt b.txt")),
+            Self::Jq => Some(operands!("jq -s length a.json b.json")),
+            Self::Awk | Self::Sed | Self::Cut | Self::Uniq | Self::Sort => Some(
                 "An input operand names a buffer from `> NAME` in this script, else a workspace \
                  path, read through `fs cat PATH` under `fs.read`.",
             ),
@@ -250,11 +281,36 @@ pub(crate) fn unsupported_flag(command: &str, flag: &str, supported: &str) -> Co
     ))
 }
 
+pub(crate) fn files() -> clap::Arg {
+    clap::Arg::new("files")
+        .num_args(0..)
+        .action(clap::ArgAction::Append)
+}
+
+pub(crate) fn named_files(matches: &clap::ArgMatches) -> Vec<String> {
+    matches
+        .get_many::<String>("files")
+        .unwrap_or_default()
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn parse_flags(
-    mut grammar: clap::Command,
+    grammar: clap::Command,
     arguments: &[String],
     name: &str,
     help: &str,
+) -> Result<clap::ArgMatches, CommandFailure> {
+    parse_flags_or(grammar, arguments, name, |flag| {
+        unsupported_flag(name, flag, help)
+    })
+}
+
+pub(crate) fn parse_flags_or(
+    mut grammar: clap::Command,
+    arguments: &[String],
+    name: &str,
+    unsupported: impl Fn(&str) -> CommandFailure,
 ) -> Result<clap::ArgMatches, CommandFailure> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     grammar = grammar
@@ -268,7 +324,7 @@ pub(crate) fn parse_flags(
                 && let Some(ContextValue::String(word)) = error.get(ContextKind::InvalidArg)
             {
                 return if word.starts_with('-') {
-                    unsupported_flag(name, word, help)
+                    unsupported(word)
                 } else {
                     CommandFailure::usage(format!("{name}: unexpected argument {word:?}"))
                 };
@@ -587,16 +643,16 @@ mod tests {
 
         assert_eq!(
             run("grep --help").output,
-            "grep: -v -i -c -n -E -F -o -q -m N -A N -B N -C N\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+            "grep: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N\nInput operands are read in order, as many as you name: `grep -n TODO a.rs b.rs`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call."
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(
             run("tail --help").output,
-            "tail: -n N --lines N -N -n +N -c N -c +N --bytes N\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+            "tail: -n N --lines N -N -n +N -c N -c +N --bytes N\nInput operands are read in order, as many as you name: `tail -n 5 a.txt b.txt`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call."
         );
         assert_eq!(
             run("cat --help").output,
-            "cat: -n --number\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`."
+            "cat: -n --number\nInput operands are read in order, as many as you name: `cat a.txt b.txt`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call."
         );
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
@@ -632,7 +688,7 @@ mod tests {
         assert_eq!(result.exit_code, ExitCode::SYNTAX);
         assert!(
             result.output.contains(
-                "grep: option not yet supported: -w (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+                "grep: option not yet supported: -w (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
             ),
             "{result:?}"
         );
@@ -850,10 +906,10 @@ impl Builtin {
     pub(crate) fn parse_text(
         self,
         arguments: &[String],
-    ) -> Result<(text::stream::Operation, Option<String>), CommandFailure> {
+    ) -> Result<text::stream::Operation, CommandFailure> {
         match self {
-            Self::Grep => text::stream::grep(arguments),
-            Self::Sed => text::stream::sed(arguments),
+            Self::Grep => text::stream::grep(arguments, None).map(|(grep, _)| grep),
+            Self::Sed => text::stream::sed(arguments).map(|(sed, _)| sed),
             Self::Awk
             | Self::Echo
             | Self::Printf
@@ -890,7 +946,7 @@ impl Builtin {
     ) -> Result<dekopon_process::ExitCode, CommandFailure> {
         match self {
             Self::Grep | Self::Sed => {
-                text::stream::run_parsed(self.parse_text(arguments)?.0, reader, budget, emit)
+                text::stream::run_parsed(&self.parse_text(arguments)?, None, reader, budget, emit)
             }
             Self::Cut => {
                 text::extra::run_parsed(text::extra::cut(arguments)?.0, reader, budget, emit)
@@ -899,7 +955,9 @@ impl Builtin {
                 text::extra::run_parsed(text::extra::uniq(arguments)?.0, reader, budget, emit)
             }
             Self::Wc => {
-                text::extra::run_parsed(text::extra::wc(arguments)?.0, reader, budget, emit)
+                let columns = text::extra::wc(arguments)?.0;
+                let operation = text::extra::Operation::Wc(columns);
+                text::extra::run_parsed(operation, reader, budget, emit)
             }
             Self::Sort => {
                 text::extra::run_parsed(text::extra::sort(arguments)?.0, reader, budget, emit)

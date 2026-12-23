@@ -161,6 +161,14 @@ impl StageOut {
         }
     }
 
+    pub(super) fn collecting() -> Self {
+        Self::with_destination(Destination::Capture, OutputMode::Lines, true)
+    }
+
+    pub(super) fn into_collected(self) -> (Vec<u8>, Vec<dekopon_process::RetainedBytes>) {
+        (self.bytes, self.charges)
+    }
+
     pub(super) fn job(destination: Destination) -> Self {
         Self::with_destination(destination, OutputMode::Value, false)
     }
