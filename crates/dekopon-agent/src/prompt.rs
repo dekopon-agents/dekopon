@@ -1442,15 +1442,19 @@ where
                     );
                     outcome
                 };
-                check_cancelled(cancellation)?;
+                let stopped = check_cancelled(cancellation);
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let text = if let Some(whole) = outcome.whole.take() {
-                    let kept = if whole.copy().is_some() {
-                        runtime.keep_output(&whole, arguments.participant.as_deref())
-                    } else {
+                    let kept = if whole.copy().is_none() {
                         Kept::Nowhere
+                    } else if stopped.is_err() {
+                        Kept::Failed {
+                            reason: "the turn was stopped".to_owned(),
+                        }
+                    } else {
+                        runtime.keep_output(&whole, arguments.participant.as_deref())
                     };
                     let (preview, receipt) = whole.settle(kept);
                     outcome.output = format!("{preview}\n{receipt}");
@@ -1461,6 +1465,7 @@ where
                     record.exchange(call, &text, exit);
                     text
                 };
+                stopped?;
                 messages.push(ModelMessage::tool(call.id.clone(), text));
                 continue;
             } else {
