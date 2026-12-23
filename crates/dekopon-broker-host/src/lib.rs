@@ -70,8 +70,8 @@ use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
     HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    RequestRefusal, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
-    vm_login_message,
+    RequestRefusal, VmLogin, VmLoginRefusal, check_basic_secret, check_token_secret,
+    is_vm_exec_path, reachable_destination_settings, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,

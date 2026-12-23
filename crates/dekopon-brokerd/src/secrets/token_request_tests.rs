@@ -298,7 +298,7 @@ async fn missing_bootstrap_and_invalid_ca_fail_before_issuance() {
             .await
             .expect_err("missing bootstrap")
             .category,
-        "io"
+        "missing"
     );
     projection(root.path(), "..two", BOOTSTRAP, b"not a CA");
     assert!(matches!(

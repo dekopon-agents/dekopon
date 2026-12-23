@@ -801,6 +801,11 @@ impl Coordination {
                 }
             }
         };
+        for warning in &report.warnings {
+            if let StartupWarning::SecretLint(_) = warning {
+                warning.log();
+            }
+        }
         next.ready
             .scheduled
             .inspect_records(Some(&next.digest))

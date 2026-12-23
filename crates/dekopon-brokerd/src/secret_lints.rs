@@ -1,20 +1,40 @@
-use dekopon_core::{CapabilityId, SecretDrn};
+use std::collections::BTreeSet;
+
+use dekopon_core::{CapabilityId, SecretDrn, SecretSinkKind};
 
 pub(crate) struct SecretView<'a> {
     pub(crate) drn: &'a SecretDrn,
     pub(crate) capabilities: &'a [&'a CapabilityId],
+    pub(crate) sinks: BTreeSet<SecretSinkKind>,
     pub(crate) bytes: &'a [u8],
 }
 
-type Lint = fn(&SecretView<'_>) -> Option<String>;
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Finding {
+    Unusable(String),
+    Warning(String),
+}
 
-const LINTS: &[Lint] = &[fine_grained_pat_checks];
+type Lint = fn(&SecretView<'_>) -> Option<Finding>;
 
-pub(crate) fn run<'a>(view: &'a SecretView<'a>) -> impl Iterator<Item = String> + 'a {
+const LINTS: &[Lint] = &[injection_refused, fine_grained_pat_checks];
+
+pub(crate) fn run<'a>(view: &'a SecretView<'a>) -> impl Iterator<Item = Finding> + 'a {
     LINTS.iter().filter_map(move |lint| lint(view))
 }
 
-fn fine_grained_pat_checks(view: &SecretView<'_>) -> Option<String> {
+fn injection_refused(view: &SecretView<'_>) -> Option<Finding> {
+    let reasons: BTreeSet<_> = view
+        .sinks
+        .iter()
+        .filter_map(|sink| dekopon_broker::check_secret(*sink, view.bytes).err())
+        .map(|error| error.to_string())
+        .collect();
+    (!reasons.is_empty())
+        .then(|| Finding::Unusable(reasons.into_iter().collect::<Vec<_>>().join("; ")))
+}
+
+fn fine_grained_pat_checks(view: &SecretView<'_>) -> Option<Finding> {
     let capability = view.capabilities.iter().find(|capability| {
         matches!(
             capability.as_str(),
@@ -22,10 +42,10 @@ fn fine_grained_pat_checks(view: &SecretView<'_>) -> Option<String> {
         )
     })?;
     view.bytes.starts_with(b"github_pat_").then(|| {
-        format!(
+        Finding::Warning(format!(
             "{} is a fine-grained PAT; {capability} needs Checks: Read (GitHub App only), expect 403s",
             view.drn
-        )
+        ))
     })
 }
 
@@ -33,13 +53,14 @@ fn fine_grained_pat_checks(view: &SecretView<'_>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn lint(capability: &str, bytes: &[u8]) -> Vec<String> {
+    fn lint(capability: &str, bytes: &[u8]) -> Vec<Finding> {
         let drn: SecretDrn = "drn:secret:github/pat".parse().unwrap();
         let capability: CapabilityId = capability.parse().unwrap();
         let capabilities = [&capability];
         let view = SecretView {
             drn: &drn,
             capabilities: &capabilities,
+            sinks: [SecretSinkKind::HttpBearer].into(),
             bytes,
         };
         run(&view).collect()
@@ -49,16 +70,17 @@ mod tests {
     fn fine_grained_pat_bound_to_checks_warns() {
         assert_eq!(
             lint("gh.pull-request.status", b"github_pat_secretvalue"),
-            [
+            [Finding::Warning(
                 "drn:secret:github/pat is a fine-grained PAT; gh.pull-request.status needs Checks: Read (GitHub App only), expect 403s"
-            ]
+                    .to_owned()
+            )]
         );
-        assert_eq!(lint("gh.run.read", b"github_pat_x").len(), 1);
+        assert_eq!(lint("gh.run.read", b"github_pat_fixturevalue").len(), 1);
     }
 
     #[test]
     fn classic_pat_or_other_capability_is_quiet() {
-        assert!(lint("gh.pull-request.status", b"ghp_x").is_empty());
-        assert!(lint("gh.repo.read", b"github_pat_x").is_empty());
+        assert!(lint("gh.pull-request.status", b"ghp_fixturesecretvalue").is_empty());
+        assert!(lint("gh.repo.read", b"github_pat_fixturevalue").is_empty());
     }
 }
