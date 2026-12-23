@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, FrameLimits, InvocationRequest, TraceParent,
 };
@@ -20,6 +21,7 @@ use dekopon_capability::{InvocationOutcome, InvocationResult};
 use dekopon_core::{AttestedSubject, SecretUseProposal};
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 
 const GOOD: &str = "drn:secret:api/good";
 const UNANSWERED: &str = "drn:secret:api/unanswered";
@@ -36,6 +38,7 @@ struct Unusable {
     contents: Option<&'static str>,
     reason: &'static str,
     error: &'static str,
+    logged: &'static str,
 }
 
 const UNUSABLE: [Unusable; 6] = [
@@ -44,18 +47,21 @@ const UNUSABLE: [Unusable; 6] = [
         contents: None,
         reason: "source value is missing",
         error: "secret-resolution",
+        logged: "resolution failed (missing)",
     },
     Unusable {
         drn: "drn:secret:api/blank",
         contents: Some("\n"),
         reason: "source value is empty",
         error: "secret-resolution",
+        logged: "resolution failed (empty)",
     },
     Unusable {
         drn: "drn:secret:api/short",
         contents: Some("made-up-fixture"),
         reason: "token secret is shorter than the 16-byte minimum",
         error: "secret-credential",
+        logged: "shorter than the 16-byte minimum",
     },
     Unusable {
         drn: "drn:secret:api/pem",
@@ -64,18 +70,21 @@ const UNUSABLE: [Unusable; 6] = [
         ),
         reason: "free of whitespace or controls",
         error: "secret-credential",
+        logged: "free of whitespace or controls",
     },
     Unusable {
         drn: "drn:secret:api/unrendered",
         contents: Some("{{ .Values.made-up-fixture-key }}"),
         reason: "free of whitespace or controls",
         error: "secret-credential",
+        logged: "free of whitespace or controls",
     },
     Unusable {
         drn: "drn:secret:api/unseeded",
         contents: None,
         reason: "neither the record nor a seed file exists",
         error: "secret-resolution",
+        logged: "resolution failed (missing)",
     },
 ];
 
@@ -293,16 +302,19 @@ permit(principal == Dekopon::Principal::"alice",
         process
     }
 
-    async fn call(&self, drn: &str, uri: &str) -> InvocationResult {
+    async fn call(&self, drn: &str, uri: &str) -> (InvocationResult, String) {
         let client = BrokerClient::new(
             self.path("broker.sock"),
             dekopon_brokerd::current_uid(),
             FrameLimits::default(),
         )
         .unwrap();
-        let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        client
-            .invoke(
+        let (stdout, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut reader = tokio::net::UnixStream::from_std(reader).unwrap();
+        let mut output = String::new();
+        let (response, read) = tokio::join!(
+            client.invoke(
                 Some(Attestation::for_subject(
                     AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap(),
                     "fetcher".parse().unwrap(),
@@ -324,10 +336,11 @@ permit(principal == Dekopon::Principal::"alice",
                     ..Default::default()
                 },
                 async |_upcall| unreachable!(),
-            )
-            .await
-            .unwrap()
-            .result
+            ),
+            reader.read_to_string(&mut output),
+        );
+        read.unwrap();
+        (response.unwrap().result, output)
     }
 }
 
@@ -401,33 +414,50 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
     }
 
     let uri = format!("http://{authority}/");
-    let good = fixture.call(GOOD, &uri).await;
+    let (good, output) = fixture.call(GOOD, &uri).await;
     assert_eq!(good.outcome, InvocationOutcome::Succeeded, "{good:?}");
     assert!(
         api.request_text()
             .contains("authorization: Bearer made-up-fixture-good-key\r\n")
     );
-    let mut results = vec![format!("{good:?}")];
+    assert!(output.contains("200"), "{output}");
+    let mut results = vec![format!("{good:?}{output}")];
     let failures = UNUSABLE
         .iter()
-        .map(|unusable| (unusable.drn, unusable.error, OPERATOR))
+        .map(|unusable| (unusable.drn, unusable.error, unusable.logged, OPERATOR))
         .chain([
-            (UNANSWERED, "secret-resolution", WAIT),
-            (REFUSED, "secret-resolution", ONCE_MORE),
+            (
+                UNANSWERED,
+                "secret-resolution",
+                "resolution failed (transport)",
+                WAIT,
+            ),
+            (
+                REFUSED,
+                "secret-resolution",
+                "resolution failed (rejected)",
+                ONCE_MORE,
+            ),
         ]);
-    for (drn, error, sentence) in failures {
-        let result = fixture.call(drn, &uri).await;
+    for (drn, error, reason, sentence) in failures {
+        let (result, output) = fixture.call(drn, &uri).await;
         assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
         assert_eq!(result.error.as_deref(), Some(error), "{drn}");
         assert_eq!(result.detail.as_ref().unwrap().to_string(), sentence);
-        assert!(!format!("{result:?}").contains("drn:secret"), "{result:?}");
-        results.push(format!("{result:?}"));
+        let read = format!("{result:?}{output}");
+        assert!(!read.contains("drn:secret"), "{read}");
+        results.push(read);
 
         let event = match error {
             "secret-resolution" => "broker_secret_resolution_failed",
             _ => "broker_secret_credential_failed",
         };
         let log = fixture.logged(event, drn).await;
+        assert!(
+            log.lines()
+                .any(|line| line.contains(event) && line.contains(drn) && line.contains(reason)),
+            "{drn}: {log}"
+        );
         assert_eq!(
             log.lines()
                 .filter(|line| {
@@ -460,4 +490,65 @@ async fn a_deployment_whose_secrets_are_all_good_passes_the_check_and_boots_with
         "{log}"
     );
     assert!(!log.contains(FIXTURE), "{log}");
+}
+
+#[tokio::test]
+async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_reason() {
+    let drn = "drn:secret:chatgpt/login";
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-one"}}).to_string(),
+    );
+    let login = json!({
+        "version": 1,
+        "access": format!("header.{payload}.made-up-fixture"),
+        "refresh": "made-up-fixture-refresh",
+        "expiresAt": 1,
+        "accountId": "acct-one",
+    })
+    .to_string();
+    for (contents, reason) in [
+        (None, Some("is not trusted input (io)")),
+        (
+            Some(r#"{"access": "made-up-fixture"}"#),
+            Some("is not a Dekopon ChatGPT credential"),
+        ),
+        (Some(login.as_str()), None),
+    ] {
+        let mut fixture = Fixture::new();
+        let path = fixture.path("auth.json");
+        if let Some(contents) = contents {
+            write_owner_only(&path, contents.as_bytes());
+        }
+        fixture.bind(
+            drn,
+            "chatgpt.com",
+            json!({"kind": "chatgptSubscription", "authFile": path}),
+        );
+        let config = fixture.finish("chatgpt.com");
+        let (report, checked) = fixture.check(&config);
+        assert!(!checked.contains(FIXTURE), "{checked}");
+        let problems = report["problems"].as_array().unwrap();
+        let Some(reason) = reason else {
+            assert!(problems.is_empty(), "{checked}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), login);
+            continue;
+        };
+        assert_eq!(problems.len(), 1, "{checked}");
+        let named = format!("{drn} authFile {} {reason}", path.display());
+        assert!(problems[0].to_string().contains(&named), "{checked}");
+
+        let boot = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(!boot.status.success());
+        let booted = format!(
+            "{}{}",
+            String::from_utf8_lossy(&boot.stdout),
+            String::from_utf8_lossy(&boot.stderr)
+        );
+        assert!(booted.contains(&named), "{booted}");
+        assert!(!booted.contains(FIXTURE), "{booted}");
+    }
 }

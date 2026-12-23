@@ -2173,7 +2173,33 @@ async fn check_material(
                         .collect(),
                 })
         }
-        // `local_findings` reads the first two.
+        SecretSource::ChatgptSubscription { auth_file } => {
+            validate_absolute(&auth_file).map_err(|problem| {
+                failure(
+                    "authFile",
+                    auth_file.clone(),
+                    MaterialError::Config(problem),
+                )
+            })?;
+            let credential = drn.clone();
+            let path = auth_file.clone();
+            offload(move || chatgpt::ChatGptSubscription::open(&credential, &path, uid))
+                .await
+                .map_err(|error| failure("authFile", auth_file, MaterialError::Task(error.into())))?
+                .map(drop)
+                .map_err(|problem| SecretMapError::Validation {
+                    problems: vec![problem],
+                })
+        }
+        SecretSource::KubernetesTokenRequest {
+            bootstrap_root,
+            ca_key,
+            timeout_ms,
+            ..
+        } => kubernetes_client(&bootstrap_root, &ca_key, Duration::from_millis(timeout_ms))
+            .await
+            .map(drop)
+            .map_err(|reason| failure("caKey", bootstrap_root.join(&ca_key), reason.into())),
         SecretSource::SecureFile { .. }
         | SecretSource::KubernetesProjection { .. }
         | SecretSource::OnePasswordConnect { .. }
@@ -2183,9 +2209,7 @@ async fn check_material(
         | SecretSource::AwsSsmParameter { .. }
         | SecretSource::GcpSecretManager { .. }
         | SecretSource::AzureKeyVault { .. }
-        | SecretSource::KubernetesApi { .. }
-        | SecretSource::KubernetesTokenRequest { .. }
-        | SecretSource::ChatgptSubscription { .. } => Ok(()),
+        | SecretSource::KubernetesApi { .. } => Ok(()),
     }
 }
 
@@ -2199,7 +2223,7 @@ enum MaterialError {
     File(#[from] FileHygieneError),
     #[error(transparent)]
     Key(#[from] GithubAppError),
-    #[error("private key validation {0}")]
+    #[error("validation {0}")]
     Task(#[from] dekopon_core::TaskOutcome),
 }
 
