@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use super::check_list_entries;
 use crate::builtins::CommandFailure;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -9,6 +10,13 @@ pub(crate) struct Selection {
 
 impl Selection {
     pub(crate) fn parse(command: &str, list: &str) -> Result<Self, CommandFailure> {
+        check_list_entries(
+            command,
+            list,
+            ',',
+            "positions in the list",
+            "write neighbours as a range like 1-9",
+        )?;
         let mut ranges = Vec::new();
         for entry in list.split(',') {
             let entry = entry.trim();
@@ -100,7 +108,7 @@ fn parse_position(command: &str, text: &str) -> Result<usize, CommandFailure> {
 
 #[cfg(test)]
 mod tests {
-    use super::Selection;
+    use super::{CommandFailure, Selection};
 
     #[test]
     fn unordered_overlapping_ranges_merge_and_spans_advance_once() {
@@ -125,5 +133,23 @@ mod tests {
                 "{list:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn a_list_past_the_limit_is_refused_by_count() {
+        let list = |count: usize| {
+            (1..=count)
+                .map(|position| position.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let allowed = Selection::parse("cut", &list(65_536)).expect("at the limit");
+        assert_eq!(allowed.ranges, vec![(1, Some(65_536))]);
+        assert_eq!(
+            Selection::parse("cut", &list(65_537)),
+            Err(CommandFailure::usage(
+                "cut: 65537 positions in the list; the limit is 65536, so write neighbours as a range like 1-9"
+            ))
+        );
     }
 }

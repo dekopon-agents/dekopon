@@ -69,8 +69,9 @@ mod test_component_memo;
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    RequestRefusal, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
+    AssertionScope, Header as HttpHeader, HttpHostCeilings, HttpRequestFacts, PolicyViolation,
+    ReachableDestinationSettings, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
+    RequestRules, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
     vm_login_message,
 };
 pub use http::{
@@ -2089,14 +2090,17 @@ impl BrokerProviderRegistry {
             })
     }
 
-    #[must_use]
-    pub fn host_limits(&self) -> &BrokerHostLimits {
+    fn runtime(&self) -> &Runtime {
         &self
             .providers
             .first()
             .expect("a registry is constructed with at least one provider")
             .runtime
-            .limits
+    }
+
+    #[must_use]
+    pub fn host_limits(&self) -> &BrokerHostLimits {
+        &self.runtime().limits
     }
 
     pub fn set_assets(&mut self, directory: dekopon_http_host::asset::AssetDirectory) {
@@ -2105,16 +2109,17 @@ impl BrokerProviderRegistry {
 
     #[must_use]
     pub fn http_destination_options(&self) -> HttpDestinationOptions<'_> {
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         HttpDestinationOptions {
             plaintext_hosts: &runtime.plaintext_hosts,
             extra_ca_bundles: &runtime.extra_ca_bundles,
             non_public_https: &runtime.non_public_https,
         }
+    }
+
+    #[must_use]
+    pub fn http_ceilings(&self) -> HttpHostCeilings {
+        self.runtime().http_ceilings()
     }
 
     #[must_use]
@@ -2169,11 +2174,7 @@ impl BrokerProviderRegistry {
         if constraints.storage.is_some() && self.storage.is_none() {
             return Err(BrokerHostError::StorageDisabled);
         }
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         validate_authorized_constraints(constraints, &runtime.limits)
     }
 

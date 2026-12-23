@@ -519,7 +519,8 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                 install = install.with_logs(provider, dekopon_brokerd::OTEL_LOG_FILTER);
             }
             let deadline = dekopon_brokerd::ShutdownDeadline::default();
-            let serving = execute_server(config, deadline.clone());
+            // Inline, this future overflows a 2 MiB thread stack in a debug build, whatever the command.
+            let serving = Box::pin(execute_server(config, deadline.clone()));
             let begun = deadline.clone();
             let work = async {
                 if let Some(error) = &unexported {
