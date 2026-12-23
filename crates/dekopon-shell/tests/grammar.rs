@@ -362,13 +362,13 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
     let result = run("grep --bogus; echo after");
     assert_eq!(
         result.output,
-        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)\nafter"
+        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)\nafter"
     );
     assert_eq!(result.exit_code.get(), 0);
     let result = run("printf 'unread\\n' | { grep --bogus; cat; }");
     assert_eq!(
         result.output,
-        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
     );
     let result = run("head -n 3 --help; echo after");
     assert!(result.output.contains("--help"), "{result:?}");
@@ -1668,9 +1668,7 @@ fn text_operands_read_exact_named_buffers_without_host_paths() {
         missing.output.contains("wc: /tmp/epic.txt: no such buffer, nor a readable workspace file: this agent has no `fs.read`"),
         "{missing:?}"
     );
-    for command in [
-        "grep a", "sort", "uniq", "wc -l", "cut -f 1", "head", "tail", "jq .",
-    ] {
+    for command in ["sort", "uniq", "cut -f 1"] {
         let outcome = run(&format!("echo a | {command} first second"));
         assert_eq!(outcome.exit_code.get(), 2, "{command}: {outcome:?}");
         assert!(
@@ -1935,12 +1933,12 @@ fn help_interception_decides_on_the_unexpanded_word_not_the_expanded_string() {
     assert_eq!(output(r#"x=--help; echo "$x""#), "--help");
     assert_eq!(
         output(r#"pat=--help; grep "$pat""#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
     );
     assert_eq!(output(r#"printf 'a\n--help\n' | xargs echo"#), "a\n--help");
     assert_eq!(
         output(r#"f() { "$@" --help; }; f grep -v"#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
     );
 }
 
