@@ -291,7 +291,6 @@ mod tests {
                     Vec::new(),
                     vec!["probe".to_owned()],
                     std::collections::BTreeMap::new(),
-                    None,
                     Some("speaker".parse().unwrap()),
                 ),
                 Vec::new(),

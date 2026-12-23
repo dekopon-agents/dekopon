@@ -20,13 +20,12 @@ use dekopon_broker_host::{
     PROVIDER_WIT, STORAGE_WIT, StorageRejection,
 };
 use dekopon_capability::{
-    AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation, StorageAccess,
-    StorageConstraints, StorageInterface, StorageScope, broker::AuthorizationGate,
+    AuthorizedInvocation, ConversationLevel, ExecutionConstraints, HttpConstraints,
+    ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface, StorageIsolation,
+    StorageScope, broker::AuthorizationGate,
 };
 use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
-use dekopon_storage_host::{
-    GrantContinuity, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
-};
+use dekopon_storage_host::{StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits};
 use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1732,7 +1731,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let held = storage
         .grant(probe_storage_grant(
             "lease-held",
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
         .expect("held grant");
 
@@ -1740,7 +1739,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let mut competing = tokio::task::spawn_blocking(move || {
         competing_host.grant(probe_storage_grant(
             "lease-competing",
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
     });
     tokio::time::timeout(
@@ -1754,7 +1753,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let distinct = tokio::task::spawn_blocking(move || {
         distinct_host.grant(probe_storage_grant(
             "lease-distinct",
-            "drn:slack:user:t0123abc:utwo",
+            "c0123abc:1712345678.000200",
         ))
     });
     // Racing `distinct` against `competing` proves the invariant without an absolute wall-clock
@@ -1779,21 +1778,19 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 }
 
-fn probe_storage_grant(invocation: &str, subject: &str) -> StorageGrantRequest {
+fn probe_storage_grant(invocation: &str, conversation: &str) -> StorageGrantRequest {
     StorageGrantRequest::new(
         invocation.parse().expect("invocation"),
         "storage-probe.run".parse().expect("capability"),
         "storage-probe".parse().expect("provider"),
         StorageInterface::DurableFiles,
         StorageAccess::ReadWrite,
-        StorageScope::PrivateConversation,
+        StorageScope::SharedConversation,
         "provider-test".parse().expect("agent"),
-        subject.parse().expect("subject"),
         "slack",
         "probe-transport",
         "c0123abc",
-        "c0123abc:1712345678.000100",
-        GrantContinuity::Relaxed,
+        conversation,
     )
 }
 
@@ -1862,12 +1859,10 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
                     StorageAccess::ReadWrite,
                     StorageScope::Agent,
                     "provider-test".parse().expect("agent"),
-                    "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                     "slack",
                     "probe-transport",
                     "c0123abc",
                     "c0123abc:1712345678.000100",
-                    GrantContinuity::Relaxed,
                 )
                 .with_shared_namespace(granted.map(|name| name.parse().expect("namespace"))),
             )
@@ -1907,10 +1902,10 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
         (
             1,
             "wrong-interface-denial",
-            StorageInterface::Jsonl,
+            StorageInterface::Workspace,
             StorageAccess::ReadWrite,
             StorageLimits::default().max_host_calls_per_invocation,
-            StorageRejection::Class(StorageFailureClass::Denied),
+            StorageRejection::Interface,
         ),
         (
             2,
@@ -1969,29 +1964,41 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
                 isolation: Default::default(),
                 interface,
                 access,
-                scope: StorageScope::PrivateConversation,
+                scope: StorageScope::SharedConversation,
                 retention: Default::default(),
                 namespace: None,
             }),
             secret_use: None,
         };
-        let grant = storage
-            .grant(StorageGrantRequest::new(
+        let request = || {
+            let request = StorageGrantRequest::new(
                 "invoke-test".parse().expect("invocation"),
                 capability.clone(),
                 "storage-probe".parse().expect("provider"),
                 interface,
                 access,
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
                 "provider-test".parse().expect("agent"),
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "probe-transport",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                GrantContinuity::Relaxed,
-            ))
-            .expect("grant");
+            );
+            match interface {
+                StorageInterface::DurableFiles => request,
+                StorageInterface::Workspace => request.with_workspace(
+                    ConversationLevel::Channel,
+                    StorageIsolation::Shared,
+                    None,
+                ),
+            }
+        };
+        if interface == StorageInterface::Workspace {
+            // Opening a workspace marks its pool as used, so an earlier use makes that mark first.
+            let earlier = storage.grant(request()).expect("earlier grant");
+            drop(storage.begin_workspace(earlier).expect("earlier use"));
+        }
+        let grant = storage.grant(request()).expect("grant");
         let before = snapshot_storage_tree(&root);
         let failure = registry
             .invoke_with_storage(

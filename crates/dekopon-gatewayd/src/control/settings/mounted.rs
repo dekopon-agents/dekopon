@@ -7,10 +7,9 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -419,7 +418,6 @@ async fn broker(
             ConstraintSet {
                 provider: provider.clone(),
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 effect,
                 risk: RiskLevel::Low,
                 constraints: ExecutionConstraints {

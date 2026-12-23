@@ -23,9 +23,8 @@ use std::{
 use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChatMemorySurface, ChildUsage, ClientError, ERROR_UNAUTHENTICATED,
-    InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
-    UpcallStreams,
+    Attestation, BrokerClient, ChildUsage, ClientError, ERROR_UNAUTHENTICATED, InvocationOutcome,
+    InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit, UpcallStreams,
 };
 #[cfg(unix)]
 use dekopon_core::{CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -381,7 +380,6 @@ pub struct BrokerLeg {
     command_word_help: BTreeMap<String, String>,
     identifiers: IdSequence,
     attestation: Option<Attestation>,
-    chat_memory: Option<ChatMemorySurface>,
     continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
     participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
@@ -414,7 +412,6 @@ impl BrokerLeg {
             capabilities: available,
             command_words,
             command_word_help,
-            chat_memory,
             continuity_policy,
             participant,
             space,
@@ -436,7 +433,6 @@ impl BrokerLeg {
             command_word_help,
             identifiers: IdSequence::for_session(),
             attestation,
-            chat_memory,
             continuity_policy,
             participant,
             space,
@@ -579,11 +575,6 @@ impl BrokerLeg {
     #[must_use]
     pub fn effective_capabilities(&self) -> Vec<EffectiveCapabilityView> {
         self.effective_capabilities.clone()
-    }
-
-    #[must_use]
-    pub fn chat_memory_surface(&self) -> Option<&ChatMemorySurface> {
-        self.chat_memory.as_ref()
     }
 
     #[must_use]
@@ -3110,7 +3101,6 @@ mod tests {
                 command_word_help: BTreeMap::new(),
                 identifiers: IdSequence::for_session(),
                 attestation,
-                chat_memory: None,
                 continuity_policy: Default::default(),
                 participant: None,
                 space: None,
@@ -3630,7 +3620,6 @@ mod tests {
                         ..
                     } => (attestation, invocation),
                     other @ (BrokerRequest::Capabilities { .. }
-                    | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. }

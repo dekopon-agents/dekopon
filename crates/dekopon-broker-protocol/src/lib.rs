@@ -687,106 +687,6 @@ where
     deserializer.deserialize_option(OptionalServiceDecimal)
 }
 
-const MAX_DELIVERED_TURN_TEXT_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct DeliveredAnswer(String);
-
-impl DeliveredAnswer {
-    #[must_use]
-    pub fn accepted_by_transport(text: String) -> Self {
-        Self(text)
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct DeliveredTurnRequest {
-    pub id: InvocationId,
-    pub trace_parent: TraceParent,
-    pub delivery: DeliveryIdentity,
-    #[serde(deserialize_with = "deserialize_turn_text")]
-    user: String,
-    #[serde(deserialize_with = "deserialize_delivered_answer")]
-    assistant: DeliveredAnswer,
-}
-
-impl fmt::Debug for DeliveredTurnRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("DeliveredTurnRequest([REDACTED])")
-    }
-}
-
-impl DeliveredTurnRequest {
-    #[must_use]
-    pub fn new(
-        id: InvocationId,
-        trace_parent: TraceParent,
-        delivery: DeliveryIdentity,
-        mut user: String,
-        assistant: DeliveredAnswer,
-    ) -> Self {
-        let budget = MAX_DELIVERED_TURN_TEXT_BYTES.saturating_sub(assistant.0.len());
-        if user.len() > budget {
-            const MARKER: &str = "[…]";
-            user.truncate(user.floor_char_boundary(budget.saturating_sub(MARKER.len())));
-            user.push_str(MARKER);
-        }
-        Self {
-            id,
-            trace_parent,
-            delivery,
-            user,
-            assistant,
-        }
-    }
-
-    #[must_use]
-    pub fn user(&self) -> &str {
-        &self.user
-    }
-
-    #[must_use]
-    pub fn assistant(&self) -> &DeliveredAnswer {
-        &self.assistant
-    }
-
-    #[must_use]
-    pub fn is_bounded(&self) -> bool {
-        self.user
-            .len()
-            .checked_add(self.assistant.0.len())
-            .is_some_and(|bytes| bytes <= MAX_DELIVERED_TURN_TEXT_BYTES)
-    }
-}
-
-fn deserialize_turn_text<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_string::<D, MAX_DELIVERED_TURN_TEXT_BYTES>(deserializer)
-}
-
-fn deserialize_delivered_answer<'de, D>(deserializer: D) -> Result<DeliveredAnswer, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_turn_text(deserializer).map(DeliveredAnswer)
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ChatMemorySurface {
-    pub max_lookback_turns: u32,
-    pub prompt_note: String,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionParticipant {
     pub principal: PrincipalId,
@@ -798,7 +698,6 @@ pub struct SessionSurface {
     pub capabilities: Vec<AvailableCapability>,
     pub command_words: Vec<String>,
     pub command_word_help: BTreeMap<String, String>,
-    pub chat_memory: Option<ChatMemorySurface>,
     pub continuity_policy: ContinuityPolicy,
     pub participant: Option<SessionParticipant>,
     pub space: Option<Vec<CapabilityId>>,
@@ -883,17 +782,6 @@ impl RequestEnvelope {
             },
         }
     }
-
-    #[must_use]
-    pub const fn record_delivered_turn(
-        attestation: Attestation,
-        turn: DeliveredTurnRequest,
-    ) -> Self {
-        Self {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::RecordDeliveredTurn { attestation, turn },
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -939,10 +827,6 @@ pub enum BrokerRequest {
         sends_remaining: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streams: Option<StreamDescriptors>,
-    },
-    RecordDeliveredTurn {
-        attestation: Attestation,
-        turn: DeliveredTurnRequest,
     },
     CarryWorkspace {
         attestation: Attestation,
@@ -1077,7 +961,6 @@ impl BrokerRequest {
             }
             Self::Invoke { .. }
             | Self::Capabilities { .. }
-            | Self::RecordDeliveredTurn { .. }
             | Self::CarryWorkspace { .. }
             | Self::ManageSpools { .. }
             | Self::SpoolOutput { .. }
@@ -1595,7 +1478,6 @@ impl ResponseEnvelope {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory: None,
                 principal: None,
                 github_login: None,
                 space: None,
@@ -1610,7 +1492,6 @@ impl ResponseEnvelope {
         capabilities: Vec<AvailableCapability>,
         command_words: Vec<String>,
         command_word_help: BTreeMap<String, String>,
-        chat_memory: Option<ChatMemorySurface>,
         principal: Option<PrincipalId>,
     ) -> Self {
         Self {
@@ -1620,7 +1501,6 @@ impl ResponseEnvelope {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory,
                 principal,
                 github_login: None,
                 space: None,
@@ -1735,8 +1615,6 @@ pub enum BrokerResponse {
         command_words: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         command_word_help: BTreeMap<String, String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        chat_memory: Option<ChatMemorySurface>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         principal: Option<PrincipalId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2269,7 +2147,6 @@ impl BrokerClient {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory,
                 principal,
                 github_login,
                 space,
@@ -2279,7 +2156,6 @@ impl BrokerClient {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory,
                 participant: principal.map(|principal| SessionParticipant {
                     principal,
                     github_login,
@@ -2534,29 +2410,6 @@ impl BrokerClient {
         }
     }
 
-    pub async fn record_delivered_turn(
-        &self,
-        attestation: Attestation,
-        turn: DeliveredTurnRequest,
-    ) -> Result<InvocationResult, ClientError> {
-        let attestation = attestation.bound_to(turn.id.clone());
-        match self
-            .exchange(RequestEnvelope::record_delivered_turn(attestation, turn))
-            .await?
-        {
-            BrokerResponse::Invocation { result, .. } => Ok(result),
-            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Capabilities { .. }
-            | BrokerResponse::Ran { .. }
-            | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. }
-            | BrokerResponse::WouldPass { .. }
-            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
     pub async fn carry_workspace(
         &self,
         attestation: Attestation,
@@ -2728,7 +2581,6 @@ impl BrokerClient {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }

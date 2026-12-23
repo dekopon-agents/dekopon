@@ -505,7 +505,6 @@ pub enum SecretUseGrantError {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StorageInterface {
-    Jsonl,
     DurableFiles,
     Workspace,
 }
@@ -562,7 +561,6 @@ pub enum StorageAccess {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StorageScope {
-    PrivateConversation,
     SharedConversation,
     Agent,
     Space,
@@ -656,7 +654,7 @@ mod storage_retention_tests {
         let parsed: StorageConstraints = serde_json::from_str(configured).expect("scope");
         assert_eq!(parsed.scope, StorageScope::Agent);
         let space: StorageConstraints =
-            serde_json::from_str(r#"{"interface":"jsonl","access":"read-only","scope":"space"}"#)
+            serde_json::from_str(&configured.replace("\"agent\"", "\"space\""))
                 .expect("space scope");
         assert_eq!(space.scope, StorageScope::Space);
         let instance: StorageConstraints =
@@ -689,7 +687,7 @@ mod storage_retention_tests {
             );
         }
         for invalid in [
-            r#"{"interface":"jsonl","access":"read-only","namespace":"chat"}"#,
+            r#"{"interface":"durable-files","access":"read-only","namespace":"chat"}"#,
             r#"{"interface":"durable-files","access":"read-only","scope":"agent","namespace":"-turso"}"#,
             r#"{"interface":"durable-files","access":"read-only","scope":"agent","path":"turso"}"#,
         ] {

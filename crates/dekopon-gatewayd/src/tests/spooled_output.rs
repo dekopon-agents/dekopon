@@ -63,7 +63,6 @@ impl Workspace {
                 grants,
                 words,
                 BTreeMap::new(),
-                None,
                 Some(principal.parse().unwrap()),
             )
             .with_space(
@@ -171,7 +170,7 @@ fn pool(
     claim: &Attestation,
 ) -> Arc<dekopon_storage_host::Pool> {
     use dekopon_capability::{StorageAccess, StorageInterface, StorageIsolation, StorageScope};
-    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest};
+    use dekopon_storage_host::StorageGrantRequest;
     let scope = claim.scope.as_ref().unwrap();
     let request = StorageGrantRequest::new(
         "read".parse().unwrap(),
@@ -181,12 +180,10 @@ fn pool(
         StorageAccess::ReadOnly,
         StorageScope::SharedConversation,
         claim.agent.clone(),
-        claim.subjects.name().clone(),
         scope.kind.to_string(),
         scope.transport.to_string(),
         scope.conversation.id.clone(),
         scope.conversation.key(),
-        GrantContinuity::Relaxed,
     )
     .with_workspace(
         scope.level.unwrap_or_default(),
@@ -313,7 +310,6 @@ async fn recording_broker(
                 }
                 other @ (BrokerRequest::Run { .. }
                 | BrokerRequest::Invoke { .. }
-                | BrokerRequest::RecordDeliveredTurn { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::WouldPass { .. }

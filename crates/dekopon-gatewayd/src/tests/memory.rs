@@ -2134,7 +2134,7 @@ async fn a_saved_turn_replays_its_tool_result_from_the_configured_memory_path() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
+async fn a_text_record_id_explains_how_to_pin_a_conversation_record() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -2147,7 +2147,7 @@ async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
     };
     let model = ModelScript::new([
         answer("remembered"),
-        pin(json!("recent-id")),
+        pin(json!("first-one")),
         pin(json!(1)),
         answer("pinned"),
     ]);
@@ -2165,9 +2165,8 @@ async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
     let (role, guidance) = prompt.last().unwrap();
     assert_eq!(role, "tool");
     assert!(
-        guidance.contains("memory recent")
-            && guidance.contains("string IDs")
-            && guidance.contains("[memory #N")
+        guidance.contains("must be a number") && guidance.contains("[memory #N"),
+        "{guidance}"
     );
     let lines = journal_lines(&journal_path(journal.path(), &dev_stem()));
     let pins: Vec<_> = lines.iter().filter_map(|line| line.get("p")).collect();

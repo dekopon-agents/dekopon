@@ -25,7 +25,7 @@ FIXTURE_ENV = {
     "DEKOPON_TEST_PROBE_WASM": "examples/providers/cli-probe-provider.wasm",
     "DEKOPON_TEST_ASSET_WASM": "examples/providers/http-probe-provider.wasm",
 }
-EXTERNAL_FIXTURES = {"follow", "gh", "jsonplaceholder", "memory-chat"}
+EXTERNAL_FIXTURES = {"follow", "gh", "jsonplaceholder"}
 PROFILE_ENV = (
     "RUST_TEST_THREADS", "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",

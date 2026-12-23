@@ -8,9 +8,9 @@ use std::sync::{
 use async_trait::async_trait;
 use dekopon_broker::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerError,
-    BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory,
-    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    BrokerLimits, ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest,
+    PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError,
+    SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{AskedRequest, SendQuestion};
@@ -335,7 +335,6 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
                 .expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 provider: "http-probe".parse::<ProviderId>().expect("provider"),
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,

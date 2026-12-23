@@ -280,7 +280,6 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -315,7 +314,6 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -428,7 +426,6 @@ async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -651,7 +648,6 @@ async fn a_quiet_gateway_acts_on_a_digests_next_deadline_after_a_delivery() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )
     };

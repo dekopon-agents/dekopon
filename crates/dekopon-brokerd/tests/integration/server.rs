@@ -16,18 +16,17 @@ use std::{
 
 use dekopon_agent::BrokerLeg;
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerBuildError, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerBuildError, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-    ChildUsage, ClientError, Conversation, ConversationKind, DeliveredAnswer, DeliveredTurnRequest,
-    DeliveryIdentity, DescriptorStream, ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST,
-    ERROR_UNAUTHENTICATED, FrameLimits, ProtocolVersion, RequestEnvelope, ResponseEnvelope,
-    Trigger, UpcallStdin, UpcallStreams, read_frame, write_frame,
+    ChildUsage, ClientError, Conversation, ConversationKind, DescriptorStream,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_UNAUTHENTICATED, FrameLimits,
+    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Trigger, UpcallStdin, UpcallStreams,
+    read_frame, write_frame,
 };
 use dekopon_brokerd::{
     BrokerServer, BrokerdError, CONFIG_API_VERSION, MappedPeer, ServerError, ServerLimits,
@@ -122,7 +121,6 @@ when { context.via == "caller" && context.agent == "chat-agent" };
 fn probe_constraint_set() -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: "cli-probe"
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
@@ -1293,68 +1291,6 @@ when { context.via == "caller" && context.agent == "chat-agent" };"#;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mismatched_smoke_delivery_reaches_broker_denial_not_duplicate_socket_canonicality() {
-    let uid = current_uid();
-    let directory = private_directory();
-    let socket_path = directory.path().join("broker.sock");
-    let listener = bind_fixture(&socket_path);
-    let broker = broker("broker-smoke-delivery").await;
-    let mut peers = BTreeMap::new();
-    peers.insert(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    );
-    let limits = server_limits();
-    let server = BrokerServer::new(broker, peers, limits).expect("server");
-    let (stop, stopped) = oneshot::channel::<()>();
-    let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
-    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client");
-    let attestation = Attestation::for_chat(
-        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
-        agent("chat-agent"),
-        ChatScopeClaim {
-            level: None,
-            participant: None,
-            github: None,
-            transport: "console-smoke".parse().expect("transport"),
-            kind: ChatTransportKind::Local,
-            conversation: Conversation {
-                kind: ConversationKind::DirectMessage,
-                container: None,
-                id: "console-smoke".to_owned(),
-                thread: None,
-            },
-            delivery: None,
-            trigger: Trigger::Message,
-        },
-    );
-    let turn = DeliveredTurnRequest::new(
-        "socket-smoke-record".parse().expect("id"),
-        TRACE_PARENT.parse().expect("trace"),
-        DeliveryIdentity::Local {
-            transport: "local-dev".parse().expect("transport"),
-            conversation: "placeholder".to_owned(),
-            boot_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            connection: 1,
-            sequence: 1,
-        },
-        "synthetic".to_owned(),
-        DeliveredAnswer::accepted_by_transport("answer".to_owned()),
-    );
-    let response = client
-        .record_delivered_turn(attestation, turn)
-        .await
-        .expect("broker result, not socket invalid-request");
-    assert_eq!(response.outcome, InvocationOutcome::Denied);
-    assert_eq!(response.error.as_deref(), Some("memory-unavailable"));
-    stop.send(()).expect("stop");
-    task.await.expect("join").expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn strict_startup_refuses_every_policy_that_names_something_absent() {
     let uid = current_uid();
     let directory = private_directory();
@@ -1573,7 +1509,6 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         capability.clone(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider,
             effect: EffectKind::ExternalWrite,
             risk: RiskLevel::High,
@@ -2484,50 +2419,12 @@ struct RunHarness {
 
 impl RunHarness {
     async fn start(principal: &str, broker_principal: &str) -> Self {
-        Self::start_for(principal, broker_principal, false).await
+        Self::start_with(principal, broker_principal, POLICY).await
     }
 
-    async fn start_for(principal: &str, broker_principal: &str, memory_route: bool) -> Self {
-        dekopon_broker_host::enable_test_component_memoization();
+    async fn start_with(principal: &str, broker_principal: &str, policies: &str) -> Self {
         let directory = private_directory();
-        let broker = if memory_route {
-            let registry = BrokerProviderRegistry::load_with_storage(
-                [provider_fixture("cli-probe-provider.wasm")],
-                BrokerHostLimits::default(),
-                Some(
-                    dekopon_storage_host::StorageHost::open(
-                        directory.path().join("memory-storage"),
-                        dekopon_storage_host::StorageLimits::default(),
-                    )
-                    .unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-            let mut set = probe_constraint_set();
-            set.route = CapabilityRoute::ChatMemoryRecent;
-            set.constraints.storage = Some(dekopon_capability::StorageConstraints {
-                isolation: Default::default(),
-                interface: dekopon_capability::StorageInterface::Jsonl,
-                access: dekopon_capability::StorageAccess::ReadOnly,
-                scope: dekopon_capability::StorageScope::PrivateConversation,
-                namespace: None,
-                retention: Default::default(),
-            });
-            install_capture();
-            let broker = Broker::new(
-                registry,
-                broker_principal.parse().unwrap(),
-                probe_engine(POLICY, ["caller", "cpetersen"]),
-                ConstraintCatalog::new([("cli-probe.upper".parse().unwrap(), set)]).unwrap(),
-                identities(),
-                BrokerLimits::default(),
-            )
-            .unwrap();
-            Arc::new(broker)
-        } else {
-            broker(broker_principal).await
-        };
+        let broker = broker_with(broker_principal, policies).await;
         Self::serve(principal, broker_principal, broker, directory)
     }
 
@@ -3168,9 +3065,9 @@ async fn a_console_scope_refusal_answers_before_the_guest_parses() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
-    struct Memory(BrokerLeg);
-    impl CapabilityInvoker for Memory {
+async fn a_word_with_nothing_granted_is_refused_and_refunded() {
+    struct Ungranted(BrokerLeg);
+    impl CapabilityInvoker for Ungranted {
         fn granted(&self) -> Vec<String> {
             self.0.granted()
         }
@@ -3189,8 +3086,19 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
             panic!("Run owns dispatch")
         }
     }
-    let harness = RunHarness::start_for("caller", "broker-memory-gate", true).await;
-    let invoker = Memory(
+    let harness = RunHarness::start_with(
+        "caller",
+        "broker-ungranted-word",
+        r#"
+@id("chat-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"chat-agent")
+when { context.via == "caller" };
+"#,
+    )
+    .await;
+    let invoker = Ungranted(
         BrokerLeg::connect(harness.client.clone(), Some(session()))
             .await
             .unwrap(),
@@ -3379,7 +3287,6 @@ async fn serve_workspace(
     .unwrap();
     let set = ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: PROVIDER.parse().unwrap(),
         effect: EffectKind::LocalWrite,
         risk: RiskLevel::Low,
@@ -3552,7 +3459,7 @@ async fn a_command_that_finds_damaged_storage_says_to_run_it_again() {
     dekopon_broker_host::enable_test_component_memoization();
     let served = serve_workspace(
         workspace_component::Writes::Staged,
-        dekopon_capability::StorageInterface::Jsonl,
+        dekopon_capability::StorageInterface::DurableFiles,
     )
     .await;
     let leg = Arc::new(

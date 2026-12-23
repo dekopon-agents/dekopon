@@ -70,9 +70,8 @@ use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
     AssertionScope, Header as HttpHeader, HttpHostCeilings, HttpRequestFacts, PolicyViolation,
-    ReachableDestinationSettings, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
-    RequestRules, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
-    vm_login_message,
+    Request as HttpRequest, RequestAuthorizer, RequestRefusal, RequestRules, VmLogin,
+    VmLoginRefusal, is_vm_exec_path, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -258,13 +257,6 @@ pub enum CompiledCacheMode {
     #[default]
     Reader,
     Publisher,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct HttpDestinationOptions<'a> {
-    pub plaintext_hosts: &'a PlaintextHosts,
-    pub extra_ca_bundles: &'a [Vec<u8>],
-    pub non_public_https: &'a [NonPublicHttpsAuthority],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2110,23 +2102,8 @@ impl BrokerProviderRegistry {
             .runtime
     }
 
-    #[must_use]
-    pub fn host_limits(&self) -> &BrokerHostLimits {
-        &self.runtime().limits
-    }
-
     pub fn set_assets(&mut self, directory: dekopon_http_host::asset::AssetDirectory) {
         self.assets = Some(directory);
-    }
-
-    #[must_use]
-    pub fn http_destination_options(&self) -> HttpDestinationOptions<'_> {
-        let runtime = self.runtime();
-        HttpDestinationOptions {
-            plaintext_hosts: &runtime.plaintext_hosts,
-            extra_ca_bundles: &runtime.extra_ca_bundles,
-            non_public_https: &runtime.non_public_https,
-        }
     }
 
     #[must_use]

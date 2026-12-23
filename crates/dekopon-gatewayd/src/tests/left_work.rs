@@ -9,8 +9,8 @@ use axum::{
     routing::post,
 };
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
     SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
@@ -289,7 +289,6 @@ fn farm_component(authority: &str) -> Vec<u8> {
 fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: provider.clone(),
         effect,
         risk: RiskLevel::Low,

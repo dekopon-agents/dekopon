@@ -5,8 +5,6 @@
 # Core owns neither their source nor generated Wasm bytes.
 /examples/providers/jsonplaceholder-provider.wasm
 /examples/providers/jsonplaceholder-provider.wasm.sha256
-/examples/providers/memory-chat-provider.wasm
-/examples/providers/memory-chat-provider.wasm.sha256
 /examples/providers/gh-provider.wasm
 /examples/providers/gh-provider.wasm.sha256
 /examples/providers/follow-provider.wasm

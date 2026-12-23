@@ -15,8 +15,6 @@ use std::{
 };
 #[derive(Clone, Debug)]
 pub(crate) struct FileEntry {
-    pub(crate) data: Option<Vec<u8>>,
-    pub(crate) loaded: bool,
     exists: bool,
     size: u64,
     pub(crate) identity: u64,
@@ -34,23 +32,12 @@ impl FileEntry {
     pub(crate) fn present(&mut self, size: u64) {
         self.exists = true;
         self.size = size;
-        self.data = None;
-        self.loaded = false;
-    }
-
-    pub(crate) fn mirrored(&mut self, bytes: Vec<u8>) {
-        self.exists = true;
-        self.size = bytes.len() as u64;
-        self.data = Some(bytes);
-        self.loaded = true;
     }
 
     pub(crate) fn absent(&mut self) {
         self.exists = false;
         self.size = 0;
         self.identity = 0;
-        self.data = None;
-        self.loaded = true;
     }
 }
 
@@ -98,7 +85,6 @@ pub struct StorageHandle {
     pub(crate) next_file_identity: u64,
     pub(crate) host_calls: u64,
     pub(crate) read_bytes: u64,
-    native_loaded_bytes: u64,
     pub(crate) write_bytes: u64,
     pub(crate) entropy_bytes: u64,
     pub(crate) evidence: OperationEvidence,
@@ -154,7 +140,6 @@ impl StorageHandle {
             next_file_identity: 1,
             host_calls: 0,
             read_bytes: 0,
-            native_loaded_bytes: 0,
             write_bytes: 0,
             entropy_bytes: 0,
             evidence: OperationEvidence::default(),
@@ -336,8 +321,6 @@ impl StorageHandle {
             self.entries.insert(
                 token.clone(),
                 FileEntry {
-                    data: None,
-                    loaded: !exists,
                     exists,
                     size,
                     identity,
@@ -345,45 +328,6 @@ impl StorageHandle {
             );
         }
         Ok(token)
-    }
-
-    pub(crate) fn ensure_loaded(&mut self, name: &str) -> Result<String, StorageHostError> {
-        let token = self.ensure_entry(name)?;
-        self.load_token(&token)?;
-        Ok(token)
-    }
-
-    pub(crate) fn load_token(&mut self, token: &str) -> Result<(), StorageHostError> {
-        let entry = self
-            .entries
-            .get(token)
-            .ok_or(StorageHostError::corrupt("logical-entry"))?;
-        if entry.loaded {
-            return Ok(());
-        }
-        let loaded = self
-            .native_loaded_bytes
-            .checked_add(entry.size)
-            .ok_or(StorageHostError::Arithmetic)?;
-        if loaded > self.limits.max_read_bytes_per_invocation {
-            self.note_quota_denial();
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let bytes = self
-            .namespace
-            .data_directory
-            .read_bounded(token, self.limits.max_file_bytes)?;
-        if bytes.len() as u64 != entry.size {
-            return Err(self
-                .namespace
-                .data_directory
-                .corrupt(token, "logical-size-race"));
-        }
-        let entry = self.entries.get_mut(token).expect("entry checked above");
-        entry.data = Some(bytes);
-        entry.loaded = true;
-        self.native_loaded_bytes = loaded;
-        Ok(())
     }
 
     pub(crate) fn allocate_file_identity(&mut self) -> Result<u64, StorageHostError> {
@@ -473,73 +417,6 @@ impl StorageHandle {
             None => directory.remove_file(token),
         };
         self.after_mutation(result, planned)
-    }
-
-    pub(crate) fn append_direct(
-        &mut self,
-        token: &str,
-        before: Option<u64>,
-        bytes: &[u8],
-        planned: PlannedMutation,
-    ) -> Result<(), StorageHostError> {
-        use std::os::unix::fs::FileExt as _;
-        let directory = &self.namespace.data_directory;
-        let result = (|| {
-            let file = directory.open_private(token, before.is_none())?;
-            file.write_all_at(bytes, before.unwrap_or(0))
-                .map_err(|source| directory.io_error(source))
-                .inspect_err(|_| {
-                    let rollback = match before {
-                        Some(length) => file
-                            .set_len(length)
-                            .map_err(|source| directory.io_error(source)),
-                        None => directory.remove_file(token),
-                    };
-                    if let Err(error) = rollback {
-                        dekopon_core::warn_event!(
-                            event: "storage_append_rollback",
-                            class: error.class(),
-                            error: &error
-                        );
-                    }
-                })
-        })();
-        self.after_mutation(result, planned)
-    }
-
-    pub(crate) fn replace_direct(
-        &mut self,
-        token: &str,
-        before: Option<u64>,
-        bytes: &[u8],
-        mut planned: PlannedMutation,
-    ) -> Result<(), StorageHostError> {
-        // A kill can leave the old file beside a whole temporary, and that root must still open
-        // within its limits; `planned` covers only the growth that outlives the rename.
-        let (peak_bytes, peak_entries) = match before {
-            Some(length) => (ENTRY_CHARGE + length.min(bytes.len() as u64), 1),
-            None => (0, 0),
-        };
-        let peak = self.ledger.reserve_root(peak_bytes, peak_entries);
-        if matches!(peak, Err(StorageHostError::QuotaExceeded)) {
-            self.note_quota_denial();
-        }
-        let peak = peak?;
-        let directory = &self.namespace.data_directory;
-        let temporary = directory.unique_temporary_name()?;
-        let result = directory.replace_unsynced(&temporary, token, bytes);
-        // A temporary that could not be removed still occupies the namespace, so it is observed
-        // with the target.
-        planned.changes.push(PlannedChange {
-            token: temporary,
-            before: None,
-            after: None,
-        });
-        let result = self.after_mutation(result, planned);
-        if self.reservation.is_none() {
-            peak.retain();
-        }
-        result
     }
 
     pub(crate) fn write_range(
@@ -775,8 +652,7 @@ pub(crate) fn wall_ms() -> Result<u64, StorageHostError> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Durability, GrantContinuity, OpenOptions, StorageGrantRequest, StorageHandle, StorageHost,
-        StorageLimits,
+        Durability, OpenOptions, StorageGrantRequest, StorageHandle, StorageHost, StorageLimits,
         layout::{scan_usage, usage_with_directory_entry},
     };
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
@@ -797,14 +673,12 @@ mod tests {
                 "storage-probe".parse().expect("provider"),
                 StorageInterface::DurableFiles,
                 StorageAccess::ReadWrite,
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
                 "reviewer".parse().expect("agent"),
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "scientist-slack",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                GrantContinuity::Relaxed,
             ))
             .expect("grant");
         host.begin(grant).expect("transaction")

@@ -44,18 +44,16 @@ use std::{
     time::Duration,
 };
 
-pub use dekopon_capability::ContinuityPolicy;
 use dekopon_capability::{
     ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
 };
-use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject};
+use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod config;
 mod fs_quota;
 mod handle;
-mod jsonl;
 mod key;
 mod layout;
 mod namespace;
@@ -71,7 +69,6 @@ pub use fs_quota::{
     FsConfig, OverrideMatch, PoolLimits, PoolOverride, PoolUsage, QuotaLimit, QuotaRefusal,
 };
 pub use handle::StorageHandle;
-pub use jsonl::JsonlChunk;
 pub use namespace::{StorageCopyError, copy_agent_database};
 pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsolation};
 pub use sweep::{RetentionPolicies, SweepSummary};
@@ -83,11 +80,11 @@ pub use workspace::{
 };
 
 use key::{
-    DOMAIN_AUDIT_SCOPE, DOMAIN_CONTENT, DOMAIN_DECISION_EVIDENCE, DOMAIN_NAMESPACE_PATH,
-    DOMAIN_RECORD_ID, commitment, random_bytes, token,
+    DOMAIN_AUDIT_SCOPE, DOMAIN_DECISION_EVIDENCE, DOMAIN_NAMESPACE_PATH, commitment, random_bytes,
+    token,
 };
 use layout::{Layout, scan_root_usage, scan_usage, usage_with_directory_entry};
-use namespace::{ContinuityOutcome, Namespace, NamespacePlan, Reset, deadline_after};
+use namespace::{Namespace, NamespacePlan, Reset, deadline_after};
 use quota::QuotaLedger;
 
 const AGENT_SCOPE_VERSION: &str = "agent-v1";
@@ -110,58 +107,6 @@ fn instance_values(provider: String, agent: String, principal: String) -> Vec<St
 fn namespace_token(values: &[String]) -> String {
     let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
     token(DOMAIN_NAMESPACE_PATH, &fields)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContinuityCheck {
-    Absent,
-    DigestMismatch,
-    SpaceBound,
-    RoutingDependent,
-    IdOnlySubject,
-    NoCandidate,
-}
-
-impl ContinuityCheck {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::DigestMismatch => "digest-mismatch",
-            Self::SpaceBound => "space-bound",
-            Self::RoutingDependent => "routing-dependent",
-            Self::IdOnlySubject => "id-only-subject",
-            Self::NoCandidate => "no-candidate",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UnprovenDisposition {
-    #[default]
-    Refuse,
-    FreshEpoch,
-}
-
-pub enum LegacyContinuity {
-    Unproven(ContinuityCheck),
-    Candidates(Vec<Vec<u8>>),
-}
-
-pub enum MemoryContinuity {
-    Relaxed,
-    Paranoid {
-        surface: Vec<u8>,
-        legacy: LegacyContinuity,
-        on_unproven: UnprovenDisposition,
-    },
-}
-
-pub enum GrantContinuity {
-    Relaxed,
-    Paranoid { surface: Vec<u8> },
-    Memory(MemoryContinuity),
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -200,12 +145,10 @@ pub struct StorageGrantRequest {
     access: StorageAccess,
     scope: StorageScope,
     agent: AgentId,
-    subject: Subject,
     transport_kind: String,
     transport: String,
     channel: String,
     conversation: String,
-    continuity: GrantContinuity,
     shared_namespace: Option<ProviderId>,
     space_key: Option<dekopon_core::SpaceKey>,
     principal: Option<PrincipalId>,
@@ -233,12 +176,10 @@ impl StorageGrantRequest {
         access: StorageAccess,
         scope: StorageScope,
         agent: AgentId,
-        subject: Subject,
         transport_kind: impl Into<String>,
         transport: impl Into<String>,
         channel: impl Into<String>,
         conversation: impl Into<String>,
-        continuity: GrantContinuity,
     ) -> Self {
         Self {
             invocation,
@@ -248,12 +189,10 @@ impl StorageGrantRequest {
             access,
             scope,
             agent,
-            subject,
             transport_kind: transport_kind.into(),
             transport: transport.into(),
             channel: channel.into(),
             conversation: conversation.into(),
-            continuity,
             shared_namespace: None,
             space_key: None,
             principal: None,
@@ -322,15 +261,6 @@ impl StorageGrantRequest {
             .to_string();
         let agent = self.agent.to_string();
         match self.scope {
-            StorageScope::PrivateConversation => vec![
-                provider,
-                agent,
-                self.subject.canonical(),
-                self.transport_kind.clone(),
-                self.transport.clone(),
-                self.channel.clone(),
-                self.conversation.clone(),
-            ],
             StorageScope::SharedConversation => vec![
                 "shared-conversation-v1".to_owned(),
                 provider,
@@ -363,9 +293,6 @@ impl StorageGrantRequest {
     pub(crate) fn scope(&self) -> StorageScope {
         self.scope
     }
-    pub(crate) const fn continuity(&self) -> &GrantContinuity {
-        &self.continuity
-    }
 }
 
 pub struct StorageGrantPreparation {
@@ -393,21 +320,11 @@ impl StorageGrantPreparation {
     }
 
     #[must_use]
-    pub fn record_id(&self, delivery: &[u8]) -> String {
-        record_id(&self.base_token, delivery)
-    }
-
-    #[must_use]
     pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
         commitment(
             DOMAIN_DECISION_EVIDENCE,
             &[self.base_token.as_bytes(), label.as_bytes(), bytes],
         )
-    }
-
-    #[must_use]
-    pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
-        content_commitment(&self.base_token, user, assistant)
     }
 
     pub fn materialize(self) -> Result<StorageGrant, StorageHostError> {
@@ -495,32 +412,12 @@ impl StorageGrant {
         StorageScopeCommitment(self.target.scope_commitment().to_owned())
     }
     #[must_use]
-    pub fn record_id(&self, delivery: &[u8]) -> String {
-        record_id(self.target.base_token(), delivery)
-    }
-    #[must_use]
     pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
         commitment(
             DOMAIN_DECISION_EVIDENCE,
             &[self.target.base_token().as_bytes(), label.as_bytes(), bytes],
         )
     }
-
-    #[must_use]
-    pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
-        content_commitment(self.target.base_token(), user, assistant)
-    }
-}
-
-fn record_id(base_token: &str, delivery: &[u8]) -> String {
-    commitment(DOMAIN_RECORD_ID, &[base_token.as_bytes(), delivery])
-}
-
-fn content_commitment(base_token: &str, user: &str, assistant: &str) -> String {
-    commitment(
-        DOMAIN_CONTENT,
-        &[base_token.as_bytes(), user.as_bytes(), assistant.as_bytes()],
-    )
 }
 
 #[derive(Debug)]
@@ -677,7 +574,6 @@ impl StorageHost {
             self.inner.limits.startup_max_entries,
         )?;
         let reset = plan.take_reset();
-        let continuity = plan.take_continuity();
         if plan.maximum_generation_peak_bytes() > self.inner.limits.max_namespace_bytes {
             return Err(StorageHostError::QuotaExceeded);
         }
@@ -756,23 +652,6 @@ impl StorageHost {
             .commit();
         if let Some(cause) = reset {
             return Err(report_namespace_reset(cause, &namespace));
-        }
-        match continuity {
-            Some(ContinuityOutcome::Migrated) => tracing::info!(
-                event = "storage_continuity_migrated",
-                category = "storage",
-                storage.namespace = %namespace.base_token,
-                storage.generation = %namespace.generation_token,
-                "storage.continuity.migrated"
-            ),
-            Some(ContinuityOutcome::FreshEpoch { check }) => dekopon_core::warn_event!(
-                event: "storage_continuity_fresh_epoch",
-                class: check.label(),
-                category = "storage",
-                storage.namespace = %namespace.base_token,
-                storage.generation = %namespace.generation_token
-            ),
-            None => {}
         }
         Ok(StorageGrant {
             host_id: self.inner.id,
@@ -1073,8 +952,6 @@ pub enum StorageHostError {
     StartupEntryLimit { count: u64, maximum: u64 },
     #[error("storage grant belongs to another host instance")]
     GrantHostMismatch,
-    #[error("broker memory continuity could not be proved: {}", check.label())]
-    ContinuityUnproven { check: ContinuityCheck },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1171,9 +1048,7 @@ impl StorageHostError {
             Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
             Self::Timeout => StorageFailureClass::Timeout,
             Self::Corrupt { .. } | Self::CorruptLayout { .. } => StorageFailureClass::Corrupt,
-            Self::PermissionDenied | Self::GrantHostMismatch | Self::ContinuityUnproven { .. } => {
-                StorageFailureClass::Denied
-            }
+            Self::PermissionDenied | Self::GrantHostMismatch => StorageFailureClass::Denied,
             _ => StorageFailureClass::Io,
         }
     }

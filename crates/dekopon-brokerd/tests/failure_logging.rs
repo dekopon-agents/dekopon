@@ -11,8 +11,8 @@ use std::{
 };
 
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
@@ -115,7 +115,6 @@ async fn broker() -> Arc<Broker> {
             .expect("capability"),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "cli-probe".parse::<ProviderId>().expect("provider"),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,

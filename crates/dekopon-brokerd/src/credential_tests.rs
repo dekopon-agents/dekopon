@@ -152,7 +152,7 @@ async fn refusals(edit: impl FnOnce(&mut Deployment)) -> (Deployment, [CheckRepo
 async fn assert_retired_key(edit: impl FnOnce(&mut Deployment), key: &str) {
     let (deployment, reports) = refusals(edit).await;
     for report in reports {
-        let [problem @ BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys })] =
+        let [problem @ BrokerdError::Config(ConfigError::RetiredKeys { keys })] =
             report.problems.as_slice()
         else {
             panic!("expected one retired-key refusal: {report:?}");
@@ -346,8 +346,7 @@ async fn every_retired_key_is_named_with_the_fragment_that_holds_it() {
 
     let (_, report) = candidate_or_refusal(&directory, Mode::Boot).await;
 
-    let [BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys })] =
-        report.problems.as_slice()
+    let [BrokerdError::Config(ConfigError::RetiredKeys { keys })] = report.problems.as_slice()
     else {
         panic!("expected one refusal naming both keys: {report:?}");
     };

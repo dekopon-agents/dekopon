@@ -19,7 +19,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --lock
 cargo machete
 ```
 
-The fetch installs the ignored JSONPlaceholder, memory-chat, and gh fixtures that core tests read. The complete gate list is [`ci.yml`](.github/workflows/ci.yml).
+The fetch installs the ignored JSONPlaceholder, gh, and follow fixtures that core tests read. The complete gate list is [`ci.yml`](.github/workflows/ci.yml).
 
 Install `cargo-deny` to run the dependency policy:
 

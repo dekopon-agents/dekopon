@@ -605,7 +605,6 @@ pub(crate) mod tests {
                                         vec!["probe".to_owned()]
                                     },
                                     BTreeMap::new(),
-                                    None,
                                     Some("alice".parse().unwrap()),
                                 )
                             } else if hold {
@@ -685,7 +684,6 @@ pub(crate) mod tests {
                     } => Some((attestation.clone(), invocation.clone(), *trace_parent)),
                     BrokerRequest::Capabilities { .. }
                     | BrokerRequest::Invoke { .. }
-                    | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }
