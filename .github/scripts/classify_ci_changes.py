@@ -58,6 +58,14 @@ RUST_ROOT_INPUTS = {
     "wit/storage/storage.wit",
 }
 
+COPIED_CONFIG_INPUTS = {
+    "charts/dekopon/values-pr-summarizer-linter.yaml",
+    "charts/dekopon/values.yaml",
+    "examples/providers/gateway-actions/broker.yaml",
+    "examples/providers/gateway-actions/progress.cedar",
+    "examples/slack/follow.cedar",
+}
+
 PACKAGE_ROOT_INPUTS = {
     ".github/release-crates.txt",
     ".github/scripts/prepare-package-cache.sh",
@@ -117,10 +125,12 @@ def _classify_path(path: str) -> dict[str, bool]:
         path.startswith("examples/conditional-write/")
         or re.fullmatch(r"examples/slack/[^/]+\.yaml", path)
         or path.startswith("examples/standalone-gateways/")
+        or path.startswith("examples/thread-reader/")
         or path.startswith("examples/vm-login/")
         or path.startswith("examples/whatsapp/")
         or path == "examples/native-readonly/catalog.yaml"
         or path == "examples/providers/build-component.sh"
+        or path in COPIED_CONFIG_INPUTS
     ):
         flags["run_rust"] = True
 
