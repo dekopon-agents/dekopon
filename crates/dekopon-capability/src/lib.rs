@@ -338,7 +338,12 @@ impl HttpPathRule {
                 path: path.to_owned(),
             });
         }
-        Ok(())
+        match self {
+            Self::SegmentPrefix { path } if path != "/" && path.ends_with('/') => {
+                Err(SecretUseGrantError::TrailingSlashInSegmentPrefix { path: path.clone() })
+            }
+            Self::Exact { .. } | Self::SegmentPrefix { .. } => Ok(()),
+        }
     }
 
     #[must_use]
@@ -480,6 +485,11 @@ pub enum SecretUseGrantError {
     InvalidScope,
     #[error("secret path {path:?} is not canonical")]
     InvalidPath { path: String },
+    #[error(
+        "segmentPrefix {path:?} ends in a slash. Use {:?} instead.",
+        .path.trim_end_matches('/')
+    )]
+    TrailingSlashInSegmentPrefix { path: String },
     #[error("a vmEgressProfile binding takes only exact paths")]
     InexactEgressPath,
     #[error("secret use maximum injections must be greater than zero")]
@@ -956,7 +966,8 @@ mod tests {
 
     use super::{
         AuthorizationError, EffectKind, ExecutionConstraints, HttpConstraints,
-        HttpConstraintsError, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation, broker,
+        HttpConstraintsError, HttpPathRule, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation,
+        SecretUseGrantError, broker,
     };
 
     fn proposal() -> ProposedInvocation {
@@ -1136,6 +1147,26 @@ mod tests {
                 )
                 .expect_err("incomplete HTTP authority must fail");
             assert_eq!(error, AuthorizationError::InvalidHttp(expected));
+        }
+    }
+
+    #[test]
+    fn only_non_root_segment_prefixes_forbid_a_trailing_slash() {
+        let prefix = |path: &str| HttpPathRule::SegmentPrefix { path: path.into() };
+        assert_eq!(
+            prefix("/v1/sessions/").validate(),
+            Err(SecretUseGrantError::TrailingSlashInSegmentPrefix {
+                path: "/v1/sessions/".into(),
+            })
+        );
+        for rule in [
+            prefix("/"),
+            prefix("/v1/sessions"),
+            HttpPathRule::Exact {
+                path: "/v1/sessions/".into(),
+            },
+        ] {
+            assert_eq!(rule.validate(), Ok(()), "{rule:?}");
         }
     }
 
