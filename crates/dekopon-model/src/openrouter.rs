@@ -287,7 +287,9 @@ impl OpenRouterClient {
                     .header("accept", "text/event-stream")
                     .header("X-OpenRouter-Cache", "false")
                     .body(reqwest::Body::wrap(
-                        crate::body::SliceBody::new(&body).map_err(TransportFailure::Body)?,
+                        crate::body::SliceBody::new(&body)
+                            .map_err(TransportFailure::Body)?
+                            .marking(&progress.request),
                     )),
                 control,
                 secrets,

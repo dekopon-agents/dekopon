@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use crate::{
     control::{
         router,
-        tests::{routes_with_authored_prompt, scope, signing_fixture},
+        tests::{routes_with_authored_prompt, scope, signing_fixture, stores},
     },
     store::{DurableSettings, LegacyInputs, SyncMode},
 };
@@ -107,7 +107,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let app = router(
         routes_with_authored_prompt(&long_authored, true).await,
         verifier,
-        Some(Arc::clone(&store)),
+        stores(Some(Arc::clone(&store))),
         crate::children::tests::idle(),
     )
     .layer(axum::middleware::from_fn(
@@ -205,6 +205,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
         );
     }
     assert_footer_settings(&broker).await;
+    assert_footer_template(&broker).await;
     assert_thread_models(&broker).await;
     server.abort();
     let _stopped = server.await;
@@ -238,6 +239,29 @@ async fn assert_thread_models(broker: &Broker) {
         );
         assert_eq!(view["defaults"]["threadModel"], "local-qwen");
         assert_eq!(view["effective"]["threadModel"], expected);
+    }
+}
+
+async fn assert_footer_template(broker: &Broker) {
+    let bad = r#"{"set":{"footerTemplate":"{{ frist_token }}"}}"#;
+    let (result, bytes) = invoke(broker, Some(bad), 300).await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert!(bytes.is_empty());
+    let reason = result.detail.unwrap().message;
+    println!("{reason}");
+    assert!(
+        reason.starts_with("unknown variable frist_token; use model, effort,"),
+        "{reason}"
+    );
+    let good =
+        r#"{"set":{"footerTemplate":"{% if first_token > 5 %}slow{% else %}fast{% endif %}"}}"#;
+    for (index, patch) in [Some(good), None].into_iter().enumerate() {
+        let (result, bytes) = invoke(broker, patch, index + 301).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        println!("{} bytes", bytes.len());
+        assert_eq!(view["footerTemplate"]["sample"], "fast");
+        assert_eq!(view["effective"].is_object(), patch.is_none());
     }
 }
 

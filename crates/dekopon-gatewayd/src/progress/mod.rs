@@ -15,6 +15,7 @@ mod adapter;
 mod footer;
 mod line;
 mod policy;
+mod template;
 mod text;
 
 #[cfg(test)]
@@ -25,9 +26,12 @@ pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
-pub(crate) use line::{FooterFields, TurnTiming};
+pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
     Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded, session_status_renewal,
+};
+pub(crate) use template::{
+    FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
 };
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 

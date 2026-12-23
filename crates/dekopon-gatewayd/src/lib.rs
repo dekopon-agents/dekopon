@@ -374,6 +374,9 @@ where
         thread_ownership,
         wakes,
         durable: durable.clone(),
+        footer_templates: Arc::new(progress::FooterTemplates::new(
+            config.sessions.max_conversations,
+        )),
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
                 .with_durable(durable.clone(), reserved_jobs),
@@ -407,7 +410,10 @@ where
     let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
-    let control_store = durable.clone();
+    let control_stores = control::Stores {
+        durable: durable.clone(),
+        templates: Arc::clone(&runner.footer_templates),
+    };
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
@@ -445,7 +451,7 @@ where
         control
             .listen(
                 generation.clone(),
-                control_store,
+                control_stores,
                 (live_calls, children),
                 &mut owned_tasks,
             )

@@ -110,7 +110,7 @@ const BLOCK: ProtocolFailure = ProtocolFailure::Anthropic(AnthropicFailure::Bloc
 impl Answer {
     fn text(&mut self, text: String) -> StreamEvent {
         if text.is_empty() {
-            return StreamEvent::NonText;
+            return StreamEvent::Framing;
         }
         self.text.push_str(&text);
         StreamEvent::Text(ModelText::from_model(text))
@@ -166,6 +166,7 @@ impl Answer {
                     }
                 };
                 self.pending = Some((index, pending));
+                return Ok(ControlFlow::Continue(StreamEvent::NonText));
             }
             Event::ContentBlockDelta { index, delta } => {
                 let (_, pending) = self
@@ -186,6 +187,7 @@ impl Answer {
                     (Pending::Text, Change::InputJsonDelta { .. })
                     | (Pending::Tool(_), Change::TextDelta { .. }) => return Err(BLOCK.into()),
                 }
+                return Ok(ControlFlow::Continue(StreamEvent::NonText));
             }
             Event::ContentBlockStop { index } => {
                 let (_, pending) = self
@@ -236,7 +238,7 @@ impl Answer {
             Event::Ping => {}
             Event::Unknown => tracing::trace!("unknown Anthropic event"),
         }
-        Ok(ControlFlow::Continue(StreamEvent::NonText))
+        Ok(ControlFlow::Continue(StreamEvent::Framing))
     }
 
     fn finish(

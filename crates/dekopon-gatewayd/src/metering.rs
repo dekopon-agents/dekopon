@@ -518,9 +518,9 @@ impl ChatModel for ChatProviderGovernor {
                 metering: &self.metering,
                 call: &self.call,
                 estimate,
-                report: &|outcome, wait| {
+                report: &|outcome, timing, wait| {
                     if let Some(progress) = &self.progress {
-                        progress.attempt(outcome, wait, options.effort);
+                        progress.attempt(outcome, timing, wait, options.effort);
                     }
                 },
             },

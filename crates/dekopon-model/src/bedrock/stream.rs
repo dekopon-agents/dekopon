@@ -188,11 +188,12 @@ impl Answer {
                     }
                     None => tracing::trace!("unknown Bedrock block start"),
                 }
+                return Ok(StreamEvent::NonText);
             }
             "contentBlockDelta" => {
                 let delta: Delta = decode(message, secrets)?;
                 match (delta.delta.text, delta.delta.tool_use) {
-                    (Some(text), None) if text.is_empty() => {}
+                    (Some(text), None) if text.is_empty() => return Ok(StreamEvent::Framing),
                     (Some(text), None) => {
                         self.text.push_str(&text);
                         return Ok(StreamEvent::Text(ModelText::from_model(text)));
@@ -210,6 +211,7 @@ impl Answer {
                     }
                     (None, None) => tracing::trace!("unknown Bedrock delta"),
                 }
+                return Ok(StreamEvent::NonText);
             }
             "contentBlockStop" => {
                 let stop: BlockStop = decode(message, secrets)?;
@@ -244,7 +246,7 @@ impl Answer {
             }
             _ => tracing::trace!("unknown Bedrock event"),
         }
-        Ok(StreamEvent::NonText)
+        Ok(StreamEvent::Framing)
     }
 
     fn finish(

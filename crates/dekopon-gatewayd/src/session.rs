@@ -1801,6 +1801,7 @@ pub(crate) struct SessionRunner {
     pub thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>>,
     pub wakes: Option<Arc<crate::wake::WakeStore>>,
     pub durable: Option<Arc<crate::store::DurableStore>>,
+    pub footer_templates: Arc<crate::progress::FooterTemplates>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub metering: Arc<dekopon_model_token_governor::Metering>,
     pub shell_threads: ShellThreads,
@@ -2326,6 +2327,11 @@ async fn run_admitted(
         conversation.recalled_turns = tracing::field::Empty,
         conversation.carried_assets = tracing::field::Empty,
     );
+    let timing = crate::progress::TurnTiming::start(
+        admission.admitted_at,
+        message.received_at,
+        message.sent_at(),
+    );
     let Ended {
         outcome,
         failure,
@@ -2339,7 +2345,7 @@ async fn run_admitted(
         driver,
         TurnStart {
             cancellation,
-            timing: crate::progress::TurnTiming::start(admission.admitted_at),
+            timing,
             calls: serving.calls.clone(),
         },
     )
@@ -3623,8 +3629,19 @@ async fn session_turn(
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
-    if let Some(fields) = personalization.footer() {
-        sink.custom_footer(fields, timing);
+    let fields = personalization.footer();
+    let template = crate::progress::takes_template(message.transport_kind).then(|| {
+        crate::progress::TemplateSlot {
+            templates: Arc::clone(&runner.footer_templates),
+            conversation: route.follow_key(&message.conversation),
+        }
+    });
+    if fields.is_some() || template.is_some() {
+        sink.custom_footer(crate::progress::CustomFooter {
+            fields,
+            template,
+            timing,
+        });
     }
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),

@@ -104,7 +104,9 @@ pub(super) async fn routes_with_authored_prompt(
     let mut model = document["models"][0].clone();
     model["name"] = json!("second-model");
     document["models"].as_array_mut().unwrap().push(model);
-    document["routes"][0]["conversation"]["ids"] = json!(["first"]);
+    document["routes"][0]["conversation"] = json!({
+        "kind": ["directMessage", "groupDirectMessage", "channel"], "ids": ["first"]
+    });
     document["routes"].as_array_mut().unwrap().push(json!({
         "transport": "dev",
         "conversation": {"kind": ["directMessage"], "ids": ["second"]},
@@ -164,12 +166,24 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
         .unwrap()
 }
 
+pub(crate) fn stores(durable: Option<Arc<crate::store::DurableStore>>) -> Stores {
+    Stores {
+        durable,
+        templates: Arc::new(crate::progress::FooterTemplates::new(8)),
+    }
+}
+
 pub(crate) async fn inspect_config(
     root: &Path,
     generation: CurrentGeneration,
 ) -> dekopon_broker_protocol::gateway_control::ServingConfig {
     let (signer, verifier) = signing_fixture(root, AUDIENCE).await;
-    let router = router(generation, verifier, None, crate::children::tests::idle());
+    let router = router(
+        generation,
+        verifier,
+        stores(None),
+        crate::children::tests::idle(),
+    );
     let now = unix_seconds();
     let token = signer
         .sign_http(
@@ -198,7 +212,7 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
     let router = router(
         routes().await,
         verifier,
-        None,
+        stores(None),
         crate::children::tests::idle(),
     );
     for (agent, conversation, model) in [
@@ -637,7 +651,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let app = router(
         routes().await,
         verifier,
-        None,
+        stores(None),
         crate::children::tests::idle(),
     )
     .layer(axum::middleware::from_fn(
@@ -839,7 +853,7 @@ impl Subagents {
         let router = router(
             routes().await,
             verifier,
-            None,
+            stores(None),
             (Arc::clone(&fixture.live), Arc::clone(&fixture.children)),
         );
         let server = tokio::spawn(listener.serve(router.clone(), 16, pending()));
@@ -1375,7 +1389,7 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
         .unwrap()
         .listen(
             routes().await,
-            None,
+            stores(None),
             crate::children::tests::idle(),
             &mut tasks,
         )

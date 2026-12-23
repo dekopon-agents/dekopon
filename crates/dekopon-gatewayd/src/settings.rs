@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
-    progress::{FooterFields, ProgressDetail},
+    progress::{FooterFields, FooterTemplate, ProgressDetail, TemplateView},
 };
 
 pub(crate) struct PrivateThread {
@@ -27,6 +27,7 @@ pub(crate) enum ThreadTurn {
 
 const THREAD_MODEL: &str = "threadModel";
 const FOOTER: &str = "footer";
+const FOOTER_TEMPLATE: &str = "footerTemplate";
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
@@ -92,6 +93,13 @@ struct Values {
         description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
     )]
     footer: Option<FooterFields>,
+    #[serde(default, deserialize_with = "present_template")]
+    #[schemars(
+        with = "String",
+        skip_serializing_if = "Option::is_none",
+        description = "Template for the line under answers in this conversation until the gateway restarts. While set, it wins over footer."
+    )]
+    footer_template: Option<FooterTemplate>,
     #[serde(default, deserialize_with = "present_string_enum")]
     #[schemars(
         with = "ProgressDetail",
@@ -113,6 +121,12 @@ fn present_footer<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<FooterFields>, D::Error> {
     FooterFields::deserialize(deserializer).map(Some)
+}
+
+fn present_template<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FooterTemplate>, D::Error> {
+    FooterTemplate::deserialize(deserializer).map(Some)
 }
 
 fn present_prompt_instructions<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -162,6 +176,7 @@ where
 enum Property {
     ThreadModel,
     Footer,
+    FooterTemplate,
     ProgressDetail,
     PromptInstructions,
 }
@@ -172,11 +187,18 @@ impl<'de> Deserialize<'de> for Property {
         match value.as_str() {
             THREAD_MODEL => Ok(Self::ThreadModel),
             FOOTER => Ok(Self::Footer),
+            FOOTER_TEMPLATE => Ok(Self::FooterTemplate),
             PROGRESS_DETAIL => Ok(Self::ProgressDetail),
             PROMPT_INSTRUCTIONS => Ok(Self::PromptInstructions),
             _ => Err(D::Error::unknown_variant(
                 &value,
-                &[THREAD_MODEL, FOOTER, PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
+                &[
+                    THREAD_MODEL,
+                    FOOTER,
+                    FOOTER_TEMPLATE,
+                    PROGRESS_DETAIL,
+                    PROMPT_INSTRUCTIONS,
+                ],
             )),
         }
     }
@@ -184,7 +206,7 @@ impl<'de> Deserialize<'de> for Property {
 
 #[derive(Debug, Error)]
 pub(crate) enum PatchError {
-    #[error("properties in both set and reset: {0:?}")]
+    #[error("properties in both set and reset: {}", .0.join(", "))]
     SetAndReset(Vec<&'static str>),
     #[error("could not encode a validated setting")]
     Encode(#[from] serde_json::Error),
@@ -203,7 +225,40 @@ impl Patch {
         self.set.prompt_instructions.is_some() || self.reset.contains(&Property::PromptInstructions)
     }
 
+    pub(crate) fn touches_saved(&self) -> bool {
+        self.set.names().any(|name| name != FOOTER_TEMPLATE)
+            || self
+                .reset
+                .iter()
+                .any(|property| *property != Property::FooterTemplate)
+    }
+
+    pub(crate) fn take_template(&mut self) -> Result<Option<TemplateChange>, PatchError> {
+        self.refuse_conflicts()?;
+        if let Some(template) = self.set.footer_template.take() {
+            return Ok(Some(TemplateChange::Set(template)));
+        }
+        let before = self.reset.len();
+        self.reset
+            .retain(|property| *property != Property::FooterTemplate);
+        Ok((self.reset.len() < before).then_some(TemplateChange::Clear))
+    }
+
+    fn refuse_conflicts(&self) -> Result<(), PatchError> {
+        let conflicts: Vec<_> = self
+            .set
+            .names()
+            .filter(|name| self.reset.iter().any(|property| property.key() == *name))
+            .collect();
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(PatchError::SetAndReset(conflicts))
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<ValidatedPatch, PatchError> {
+        self.refuse_conflicts()?;
         let reset: Vec<_> = self.reset.into_iter().map(Property::key).collect();
         let mut set = Map::new();
         if let Some(value) = self.set.thread_model {
@@ -218,15 +273,26 @@ impl Patch {
         if let Some(value) = self.set.prompt_instructions {
             set.insert(PROMPT_INSTRUCTIONS.to_owned(), Value::String(value));
         }
-        let conflicts: Vec<_> = reset
-            .iter()
-            .copied()
-            .filter(|name| set.contains_key(*name))
-            .collect();
-        if !conflicts.is_empty() {
-            return Err(PatchError::SetAndReset(conflicts));
-        }
         Ok(ValidatedPatch { set, reset })
+    }
+}
+
+pub(crate) enum TemplateChange {
+    Set(FooterTemplate),
+    Clear,
+}
+
+impl Values {
+    fn names(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (PROGRESS_DETAIL, self.progress_detail.is_some()),
+            (THREAD_MODEL, self.thread_model.is_some()),
+            (FOOTER, self.footer.is_some()),
+            (FOOTER_TEMPLATE, self.footer_template.is_some()),
+            (PROMPT_INSTRUCTIONS, self.prompt_instructions.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, present)| present.then_some(name))
     }
 }
 
@@ -235,6 +301,7 @@ impl Property {
         match self {
             Self::ThreadModel => THREAD_MODEL,
             Self::Footer => FOOTER,
+            Self::FooterTemplate => FOOTER_TEMPLATE,
             Self::ProgressDetail => PROGRESS_DETAIL,
             Self::PromptInstructions => PROMPT_INSTRUCTIONS,
         }
@@ -377,6 +444,18 @@ impl Overrides {
             overrides,
         }
     }
+}
+
+#[derive(Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Reply {
+    #[serde(flatten)]
+    pub(crate) saved: Option<View>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "The line template for this conversation, kept until the gateway restarts."
+    )]
+    pub(crate) footer_template: Option<TemplateView>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]

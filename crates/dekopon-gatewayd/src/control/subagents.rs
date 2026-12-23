@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode, header::CONTENT_TYPE},
+    http::{Request, StatusCode},
     response::{IntoResponse, Response},
 };
 use dekopon_agent::arrival::{Cause, RunsAs};
@@ -26,7 +26,7 @@ use tracing::Instrument as _;
 
 use crate::children::{ChildRefusal, MODEL_NAME_BYTES, Task, named};
 
-use super::{Control, Refused, clock, refuse, verify, verify_get};
+use super::{Control, Refused, clock, refuse, text, verify, verify_get};
 
 const REFUSAL_BYTES: usize = 512;
 
@@ -360,11 +360,7 @@ fn usage(reason: &'static str) -> Response {
     text(StatusCode::BAD_REQUEST, reason.to_owned())
 }
 
-fn text(status: StatusCode, body: String) -> Response {
-    (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
-}
-
-fn plain(description: &str) -> serde_json::Value {
+pub(super) fn plain(description: &str) -> serde_json::Value {
     serde_json::json!({
         "description": description,
         "content": {"text/plain": {"schema": {"type": "string"}}}

@@ -223,8 +223,11 @@ impl CodexClient {
             .then(|| identity.clone());
         let encoded = body.chunks().map_err(TransportFailure::Encoding)?;
         drop(body);
+        let request_start = progress.request.clone();
         let build = || -> Result<_, InferenceError> {
-            let body = crate::body::SliceBody::new(&encoded).map_err(TransportFailure::Body)?;
+            let body = crate::body::SliceBody::new(&encoded)
+                .map_err(TransportFailure::Body)?
+                .marking(&request_start);
             Ok(builder_for_body(self, request.options).body(reqwest::Body::wrap(body)))
         };
         let mut secrets = DiagnosticSecrets::new(Some(&credentials.access));

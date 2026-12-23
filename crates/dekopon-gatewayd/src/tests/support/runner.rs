@@ -125,6 +125,7 @@ pub(crate) fn runner_tracking(
         thread_ownership: HashMap::new(),
         wakes: None,
         durable: None,
+        footer_templates: Arc::new(crate::progress::FooterTemplates::new(max_conversations)),
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
             Arc::clone(&thread_owner),

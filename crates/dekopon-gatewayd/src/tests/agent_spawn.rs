@@ -186,7 +186,7 @@ impl Mounted {
         let app = crate::control::router(
             generation.clone(),
             self.verifier,
-            None,
+            crate::control::tests::stores(None),
             (Arc::clone(calls), children),
         )
         .layer(middleware::from_fn(

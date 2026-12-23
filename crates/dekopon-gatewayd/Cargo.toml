@@ -46,6 +46,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 mime = "0.3.17"
+minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "fuel", "unstable_machinery"] }
 pty-process = "0.5.4"
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true

@@ -162,7 +162,9 @@ impl OpenAiClient {
             )
             .header("content-type", JSON_CONTENT_TYPE)
             .body(reqwest::Body::wrap(
-                crate::body::SliceBody::new(&encoded).map_err(TransportFailure::Body)?,
+                crate::body::SliceBody::new(&encoded)
+                    .map_err(TransportFailure::Body)?
+                    .marking(&progress.request),
             ));
         if let Some(token) = &self.bearer_token {
             builder = builder.bearer_auth(token.expose());

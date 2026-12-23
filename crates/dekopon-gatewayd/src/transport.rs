@@ -96,6 +96,27 @@ impl InboundMessage {
         self.slack_room_text.as_ref().map(SlackRoomText::authored)
     }
 
+    pub(crate) fn sent_at(&self) -> Option<std::time::SystemTime> {
+        let id = self.message_id.native_id()?;
+        let since_epoch = match self.transport_kind {
+            ChatTransportKind::Slack => {
+                let (seconds, micros) = id.split_once('.')?;
+                Duration::from_secs(seconds.parse().ok()?)
+                    .checked_add(Duration::from_micros(micros.parse().ok()?))?
+            }
+            ChatTransportKind::Discord => {
+                const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+                Duration::from_millis((id.parse::<u64>().ok()? >> 22) + DISCORD_EPOCH_MS)
+            }
+            ChatTransportKind::Fauxlack
+            | ChatTransportKind::Telegram
+            | ChatTransportKind::Whatsapp
+            | ChatTransportKind::Github
+            | ChatTransportKind::Local => return None,
+        };
+        std::time::UNIX_EPOCH.checked_add(since_epoch)
+    }
+
     pub(crate) fn is_slack_group_dm(&self) -> bool {
         self.transport_kind == ChatTransportKind::Slack
             && self.conversation.kind

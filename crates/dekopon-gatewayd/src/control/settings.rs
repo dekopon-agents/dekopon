@@ -5,7 +5,7 @@ use axum::{
     body::{Body, HttpBody as _},
     extract::State,
     http::{Method, Request, StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse as _, Response},
+    response::{IntoResponse, Response},
 };
 use dekopon_broker_protocol::{
     ChatTransportKind, ConversationKind,
@@ -19,24 +19,37 @@ use dekopon_core::{PrincipalId, strict_json};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    settings::{Defaults, Patch, PatchError},
+    progress::{TemplateView, takes_template},
+    settings::{Defaults, Patch, PatchError, Reply, TemplateChange, View},
     store::{DurableStore, SettingsWriteError, StoreFailed},
 };
 
-use super::{Control, Refused, clock, refuse, verify};
+use super::{Control, Refused, clock, refuse, text, verify};
 
 struct Target {
+    conversation: String,
+    saved: Saved,
+}
+
+enum Saved {
+    Owned(Owned),
+    NoStore,
+    OutsideDirectMessage,
+}
+
+struct Owned {
     store: Arc<DurableStore>,
     principal: PrincipalId,
     agent: dekopon_core::AgentId,
     defaults: Defaults,
 }
 
-fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
-    if scope.transport_kind != ChatTransportKind::Slack
-        || scope.conversation.kind != ConversationKind::DirectMessage
-    {
-        return Err(StatusCode::FORBIDDEN);
+fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
+    if !takes_template(scope.transport_kind) {
+        return Err(text(
+            StatusCode::FORBIDDEN,
+            "settings work in Slack and Discord conversations".to_owned(),
+        ));
     }
     let generation = state.generation.load();
     let (_, route) = generation
@@ -47,31 +60,45 @@ fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
             &scope.subject,
         )
         .filter(|(_, route)| route.agent == scope.agent)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let store = state
-        .durable
-        .clone()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    let conversation = route.follow_key(&scope.conversation);
+    if scope.transport_kind != ChatTransportKind::Slack
+        || scope.conversation.kind != ConversationKind::DirectMessage
+    {
+        return Ok(Target {
+            conversation,
+            saved: Saved::OutsideDirectMessage,
+        });
+    }
+    let Some(store) = state.stores.durable.clone() else {
+        return Ok(Target {
+            conversation,
+            saved: Saved::NoStore,
+        });
+    };
     let allowed_thread_models: Vec<_> = if scope.conversation.thread.is_some() {
         route.thread_models.keys().cloned().collect()
     } else {
         Vec::new()
     };
     Ok(Target {
-        store,
-        principal: scope.principal,
-        agent: scope.agent,
-        defaults: Defaults {
-            thread_model: (!allowed_thread_models.is_empty())
-                .then(|| route.model.name().to_owned()),
-            allowed_thread_models,
-            progress_detail: route.progress_detail,
-            has_authored_prompt: route
-                .instructions
-                .as_ref()
-                .is_some_and(|text| !text.is_empty()),
-            private_prompt_overrides: route.private_prompt_overrides,
-        },
+        conversation,
+        saved: Saved::Owned(Owned {
+            store,
+            principal: scope.principal,
+            agent: scope.agent,
+            defaults: Defaults {
+                thread_model: (!allowed_thread_models.is_empty())
+                    .then(|| route.model.name().to_owned()),
+                allowed_thread_models,
+                progress_detail: route.progress_detail,
+                has_authored_prompt: route
+                    .instructions
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty()),
+                private_prompt_overrides: route.private_prompt_overrides,
+            },
+        }),
     })
 }
 
@@ -87,22 +114,43 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
         RequestBody::Empty,
     )
     .await
+    .map_err(IntoResponse::into_response)
     .and_then(|assertion| target(&state, assertion.scope));
     let target = match result {
         Ok(target) => target,
-        Err(status) => return status.into_response(),
+        Err(refusal) => return refusal,
     };
-    match offload(move || target.store.settings(&target.principal, &target.agent)).await {
-        Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
-        Ok(Err(StoreFailed)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(error) => {
-            dekopon_core::warn_event!(
-                event: "control_settings_read_task_failed",
-                class: dekopon_core::TaskOutcome::from(error).category()
-            );
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-    }
+    let template = TemplateView::new(state.stores.templates.get(&target.conversation)).explained();
+    let saved = match target.saved {
+        Saved::Owned(Owned {
+            store,
+            principal,
+            agent,
+            defaults,
+        }) => match offload(move || store.settings(&principal, &agent)).await {
+            Ok(Ok(overrides)) => Some(overrides.view(defaults)),
+            Ok(Err(StoreFailed)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(error) => {
+                dekopon_core::warn_event!(
+                    event: "control_settings_read_task_failed",
+                    class: dekopon_core::TaskOutcome::from(error).category()
+                );
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        },
+        Saved::NoStore | Saved::OutsideDirectMessage => None,
+    };
+    Json(Reply {
+        saved,
+        footer_template: Some(template),
+    })
+    .into_response()
+}
+
+fn invalid(error: &dyn std::error::Error) -> Response {
+    let reason = dekopon_core::error_chain(error).to_string();
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    text(StatusCode::BAD_REQUEST, line)
 }
 
 pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
@@ -123,7 +171,7 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     };
     let target = match target(&state, assertion.scope) {
         Ok(target) => target,
-        Err(status) => return status.into_response(),
+        Err(refusal) => return refusal,
     };
     let mut media = request.headers().get_all(CONTENT_TYPE).iter();
     if !media
@@ -132,7 +180,10 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
         .is_some_and(strict_json::is_json)
         || media.next().is_some()
     {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        return text(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "the patch must be application/json".to_owned(),
+        );
     }
     let Ok(now) = clock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -145,7 +196,12 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     .await
     {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(_error)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(_error)) => {
+            return text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the patch is over {MAX_SETTINGS_BODY_BYTES} bytes"),
+            );
+        }
         Err(_elapsed) => {
             return refuse(Refused::Assertion(Refusal::Expired)).into_response();
         }
@@ -158,40 +214,100 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected_body {
         return refuse(Refused::DigestMismatch).into_response();
     }
-    let Ok(fields) = strict_json::object(&bytes) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let patch = match strict_json::object(&bytes) {
+        Ok(fields) => serde_json::from_value::<Patch>(serde_json::Value::Object(fields)),
+        Err(error) => return invalid(&error),
     };
-    let Ok(patch) = serde_json::from_value::<Patch>(serde_json::Value::Object(fields)) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let mut patch = match patch {
+        Ok(patch) => patch,
+        Err(error) => return invalid(&error),
     };
-    if (!target.defaults.private_prompt_overrides && patch.touches_prompt())
-        || !patch.thread_model_allowed(&target.defaults.allowed_thread_models)
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    match offload(move || {
-        target
-            .store
-            .patch_settings(&target.principal, &target.agent, patch)
+    let preview = patch.preview;
+    let change = match patch.take_template() {
+        Ok(change) => change,
+        Err(error) => return invalid(&error),
+    };
+    let saved = if change.is_some() && !patch.touches_saved() {
+        None
+    } else {
+        match save(target.saved, patch).await {
+            Ok(view) => Some(view),
+            Err(refusal) => return refusal,
+        }
+    };
+    let footer_template = change.map(|change| match change {
+        TemplateChange::Set(template) => {
+            if !preview {
+                state
+                    .stores
+                    .templates
+                    .set(target.conversation, template.clone());
+            }
+            TemplateView::new(Some(template))
+        }
+        TemplateChange::Clear => {
+            if !preview {
+                state.stores.templates.clear(&target.conversation);
+            }
+            TemplateView::new(None)
+        }
+    });
+    Json(Reply {
+        saved,
+        footer_template,
     })
-    .await
-    {
-        Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
-        Ok(Err(SettingsWriteError::Patch(PatchError::SetAndReset(_)))) => {
-            StatusCode::BAD_REQUEST.into_response()
+    .into_response()
+}
+
+async fn save(saved: Saved, patch: Patch) -> Result<View, Response> {
+    let Owned {
+        store,
+        principal,
+        agent,
+        defaults,
+    } = match saved {
+        Saved::Owned(owned) => owned,
+        Saved::NoStore => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        Saved::OutsideDirectMessage => {
+            return Err(text(
+                StatusCode::FORBIDDEN,
+                "outside a Slack direct message you can only set or reset footerTemplate"
+                    .to_owned(),
+            ));
+        }
+    };
+    if !defaults.private_prompt_overrides && patch.touches_prompt() {
+        return Err(text(
+            StatusCode::CONFLICT,
+            "the operator has not enabled promptInstructions here".to_owned(),
+        ));
+    }
+    if !patch.thread_model_allowed(&defaults.allowed_thread_models) {
+        return Err(text(
+            StatusCode::CONFLICT,
+            "threadModel must be one of defaults.allowedThreadModels".to_owned(),
+        ));
+    }
+    match offload(move || store.patch_settings(&principal, &agent, patch)).await {
+        Ok(Ok(overrides)) => Ok(overrides.view(defaults)),
+        Ok(Err(SettingsWriteError::Patch(error @ PatchError::SetAndReset(_)))) => {
+            Err(invalid(&error))
         }
         Ok(Err(SettingsWriteError::Store | SettingsWriteError::Patch(PatchError::Encode(_)))) => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
         Err(error) => {
             dekopon_core::warn_event!(
                 event: "control_settings_patch_task_failed",
                 class: dekopon_core::TaskOutcome::from(error).category()
             );
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
     }
 }
+
+#[cfg(test)]
+mod footer_template;
 
 #[cfg(test)]
 mod tests;

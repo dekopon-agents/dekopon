@@ -131,6 +131,7 @@ pub(crate) fn journaled_runner(
         thread_ownership: HashMap::new(),
         wakes: None,
         durable: None,
+        footer_templates: Arc::new(crate::progress::FooterTemplates::new(1024)),
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
             Arc::clone(&thread_owner),
