@@ -1,4 +1,5 @@
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
+use dekopon_process::JobId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -37,9 +38,16 @@ pub enum Lands {
     Rides,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnswerBy {
+    Message,
+    FinalAnswer,
+}
+
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
-    ParentAgent,
+    ParentAgent(AnswerBy),
+    Subagent(JobId),
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -53,7 +61,15 @@ pub enum Words {
 impl Speaker {
     pub fn render(&self, text: &str) -> String {
         match self {
-            Self::ParentAgent => format!("[message from your parent agent]\n{text}"),
+            Self::ParentAgent(AnswerBy::Message) => format!(
+                "[message from your parent agent; answer with `dekopon agent message 0 \"...\"`]\n{text}"
+            ),
+            Self::ParentAgent(AnswerBy::FinalAnswer) => {
+                format!("[message from your parent agent]\n{text}")
+            }
+            Self::Subagent(job) => format!(
+                "[message from your subagent in job {job}; answer with `dekopon agent message {job} \"...\"`]\n{text}"
+            ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
         }
@@ -169,6 +185,7 @@ impl UnreadMail {
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },
+    StoppedPartway { rest: bool, reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
 }
@@ -190,6 +207,15 @@ impl PreviousTurn {
         match self {
             Self::TimedOut => stopped("it reached its time limit"),
             Self::Stopped { reason } => stopped(&reason),
+            Self::StoppedPartway { rest: true, reason } => format!(
+                "[gateway: your previous answer was stopped partway: {reason}. The person saw only the part kept above.]"
+            ),
+            Self::StoppedPartway {
+                rest: false,
+                reason,
+            } => format!(
+                "[gateway: your previous answer was stopped before any of it was delivered: {reason}. The person has not seen it.]"
+            ),
             Self::Refused { rest, said } => format!(
                 "[gateway: {} was not delivered ({said}). The person has not seen it.]",
                 answer(rest)
@@ -204,10 +230,17 @@ impl PreviousTurn {
 
 pub enum Opening {
     Time(String),
-    Resumed { hours: i64 },
+    Resumed {
+        hours: i64,
+    },
+    WorkspaceEmptied {
+        at: String,
+        provider: Option<dekopon_core::ProviderId>,
+        empty: bool,
+    },
     Switched(String),
     Previous(PreviousTurn),
-    AssetSendFailed,
+    AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
 }
@@ -228,11 +261,39 @@ impl Opening {
             Self::Time(utc) => format!("[gateway: time {utc}]"),
             Self::Resumed { hours } => {
                 let unit = if hours == 1 { "hour" } else { "hours" };
-                format!("[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]")
+                format!(
+                    "[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]"
+                )
+            }
+            Self::WorkspaceEmptied {
+                at,
+                provider,
+                empty,
+            } => {
+                let owner =
+                    provider.map_or_else(String::new, |provider| format!(" for {provider}"));
+                let now = if empty {
+                    "The workspace works and is empty."
+                } else {
+                    "The workspace works, and what it holds now was put there since."
+                };
+                format!(
+                    "[gateway: this conversation's workspace{owner} was emptied at {at}. Files and checkouts from before then are gone, unpushed changes included. {now}]"
+                )
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
-            Self::AssetSendFailed => "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]".into(),
+            Self::AssetSendFailed(files) => {
+                const SHOWN: usize = 10;
+                let more = match files.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let shown = files[..files.len().min(SHOWN)].join(", ");
+                format!(
+                    "[gateway: a previous asset send did not complete: {shown}{more}. Sent flags remain set; no automatic retry was made.]"
+                )
+            }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
         }
@@ -302,5 +363,35 @@ impl Shown {
             text.push_str(CUT);
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_emptied_workspace_is_named_by_its_provider_and_called_empty_only_while_it_is() {
+        for (provider, empty, owner, now) in [
+            (None, true, "", "The workspace works and is empty."),
+            (
+                Some("fs"),
+                false,
+                " for fs",
+                "The workspace works, and what it holds now was put there since.",
+            ),
+        ] {
+            assert_eq!(
+                companion(Opening::WorkspaceEmptied {
+                    at: "2026-12-20 14:03Z".into(),
+                    provider: provider.map(|provider| provider.parse().unwrap()),
+                    empty,
+                })
+                .unwrap(),
+                format!(
+                    "[gateway: this conversation's workspace{owner} was emptied at 2026-12-20 14:03Z. Files and checkouts from before then are gone, unpushed changes included. {now}]"
+                )
+            );
+        }
     }
 }

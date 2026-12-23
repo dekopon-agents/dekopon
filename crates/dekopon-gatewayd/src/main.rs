@@ -550,6 +550,7 @@ async fn serve(
         settings.as_ref().map(|telemetry| &telemetry.settings),
         "dekopon-gatewayd",
     );
+    let logs_to_file = log.is_some();
     let mut install = Install::new(Console {
         format: ConsoleFormat::Json,
         writer: match log {
@@ -595,6 +596,9 @@ async fn serve(
                 class: "startup-or-serve",
                 error: &error
             );
+            if logs_to_file {
+                eprintln!("dekopon-gatewayd: {}", error_chain(&error));
+            }
             ExitCode::FAILURE
         }
     };

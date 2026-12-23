@@ -10,6 +10,7 @@ pub(crate) fn fixture() -> TurnRecord {
     TurnRecord {
         next_notice: None,
         job_receipts: Vec::new(),
+        retirements_told: Vec::new(),
         id: RecordId(NonZeroU64::new(1).unwrap()),
         turn: TurnId(1),
         at_ms: 1,

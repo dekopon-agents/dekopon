@@ -721,8 +721,8 @@ pub(crate) fn link_bounded_writer(
             "[method]writer.write",
             |mut store, (resource, bytes): (Resource<WriterResource>, WasmList<u8>)| {
                 Box::new(async move {
+                    let state = store.data_mut().host_call();
                     if bytes.len() > CHUNK_BYTES {
-                        let state = store.data_mut();
                         state.assets.require_active()?;
                         let writer = state.table.get_mut(&resource)?;
                         return Ok((writer.refuse_guest_list(&mut state.assets, bytes.len()),));
@@ -2198,7 +2198,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_asset_job_times_out_the_invocation_after_guest_success() {
         use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
-        use tokio::sync::oneshot;
+        use tokio::{io::AsyncReadExt as _, sync::oneshot};
         use tracing_subscriber::prelude::*;
 
         let registry = crate::BrokerProviderRegistry::load(
@@ -2209,7 +2209,9 @@ mod tests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), 11);
-        let (stdout, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (stdout, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
         let inputs = AssetInputs {
             streams: Some(crate::Streams {
                 stdin: None,
@@ -2236,19 +2238,21 @@ mod tests {
             .with(capture.clone())
             .set_default();
         let constraints = dekopon_capability::ExecutionConstraints {
-            timeout_ms: 1000,
+            timeout_ms: 30_000,
             asset: Some(AssetConstraints {
                 attach: true,
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let failure = tokio::time::timeout(
-            Duration::from_secs(5),
+        let capability = "http-probe.fetch".parse().unwrap();
+        let arguments = serde_json::json!({"assetMode":"attach"});
+        let invocation = tokio::time::timeout(
+            Duration::from_secs(90),
             registry.providers[0].invoke(
                 None,
-                &"http-probe.fetch".parse().unwrap(),
-                &serde_json::json!({"assetMode":"attach"}),
+                &capability,
+                &arguments,
                 &constraints,
                 None,
                 Default::default(),
@@ -2257,19 +2261,27 @@ mod tests {
                 inputs,
                 Some(directory.clone()),
             ),
-        )
-        .await
-        .expect("invocation waited for the held job")
-        .unwrap_err();
+        );
+        // Stdout closes only once the guest is done, so the budget is spent on the held job alone.
+        let spend_budget_after_guest = async {
+            let mut output = String::new();
+            peer.read_to_string(&mut output).await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(constraints.timeout_ms)).await;
+            tokio::time::resume();
+            output
+        };
+        let (failure, output) = tokio::join!(invocation, spend_budget_after_guest);
+        let failure = failure
+            .expect("invocation waited for the held job")
+            .unwrap_err();
         release.send(()).unwrap();
         job.await.unwrap();
-        let mut output = String::new();
-        std::io::Read::read_to_string(&mut peer, &mut output).unwrap();
         assert_eq!(output, "{\"ok\":true}\n");
         assert!(matches!(
             *failure.error,
             crate::BrokerHostError::Timeout {
-                timeout_ms: 1000,
+                timeout_ms: 30_000,
                 ..
             }
         ));
@@ -2297,19 +2309,27 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_capacity_one_channel_sink_suspends_and_resumes_the_real_guest_without_changing_wit()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let registry = crate::BrokerProviderRegistry::load(
+    async fn channel_provider() -> crate::BrokerWasmProvider {
+        crate::BrokerProviderRegistry::load(
             [dekopon_test_support::provider_fixture(
                 "http-probe-provider.wasm",
             )],
             BrokerHostLimits::default(),
         )
         .await
-        .unwrap();
-        let provider = &registry.providers[0];
+        .unwrap()
+        .providers
+        .remove(0)
+    }
+
+    async fn channel_store(
+        provider: &crate::BrokerWasmProvider,
+        root: &std::path::Path,
+        sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> (
+        wasmtime::Store<StoreState>,
+        std::thread::JoinHandle<Vec<u8>>,
+    ) {
         let http =
             HttpState::describe(provider.runtime.http_ceilings(), Duration::from_secs(5)).unwrap();
         let mut store = provider
@@ -2336,13 +2356,22 @@ mod tests {
         store.data_mut().assets = AssetState::invoke(
             AssetInputs::default(),
             AssetConstraints::default(),
-            Some(AssetDirectory::new(root.path().to_owned(), 100)),
+            Some(AssetDirectory::new(root.to_owned(), 100)),
             "provider:http-probe.fetch".to_owned(),
         )
         .await
         .unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         store.data_mut().assets.channel_sink = Some(sender);
+        (store, captured)
+    }
+
+    #[tokio::test]
+    async fn a_capacity_one_channel_sink_suspends_and_resumes_the_real_guest_without_changing_wit()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let provider = channel_provider().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (mut store, captured) = channel_store(&provider, root.path(), sender).await;
         let capability = "http-probe.fetch".parse().unwrap();
         let constraints = dekopon_capability::ExecutionConstraints::default();
         let (capture, _guard) = trace_assets();
@@ -2382,6 +2411,44 @@ mod tests {
             .unwrap();
         assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
     }
+
+    #[tokio::test]
+    async fn an_asset_write_gives_back_the_response_the_component_already_copied() {
+        const RESPONSE: usize = 200 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let provider = channel_provider().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(b"held".to_vec()).unwrap();
+        let (mut store, captured) = channel_store(&provider, root.path(), sender).await;
+        let reserve = store.data().limits.body_reserve().unwrap();
+        let capability = "http-probe.fetch".parse().unwrap();
+        let constraints = dekopon_capability::ExecutionConstraints::default();
+        {
+            let call = provider.execute_in_store(
+                &mut store,
+                &capability,
+                r#"{"assetMode":"channel"}"#,
+                None,
+                &constraints,
+                Duration::from_secs(5),
+                None,
+            );
+            tokio::pin!(call);
+            let pause = Duration::from_millis(50);
+            assert!(tokio::time::timeout(pause, &mut call).await.is_err());
+            reserve(RESPONSE).unwrap();
+            reserve(RESPONSE).unwrap_err();
+            assert_eq!(receiver.recv().await.unwrap(), b"held");
+            while reserve(RESPONSE).is_err() {
+                assert!(tokio::time::timeout(pause, &mut call).await.is_err());
+            }
+            assert_eq!(receiver.recv().await.unwrap(), b"asset ");
+            assert_eq!(call.await.unwrap(), 0);
+        }
+        drop(store);
+        assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
+    }
+
     #[tokio::test]
     async fn input_rows_over_the_invocation_bound_are_refused() {
         let count = MAX_ASSET_DESCRIPTORS + 1;

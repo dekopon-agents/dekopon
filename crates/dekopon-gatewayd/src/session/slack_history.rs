@@ -25,16 +25,15 @@ pub(super) fn room_thread<'a>(route: &BoundRoute, message: &'a InboundMessage) -
 }
 
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
-    let id = message.message_id.native_id()?;
+    let message_id = message.message_id.room_id()?;
     Some(RoomMessage {
         author: message.subject.name().clone(),
-        message_id: id.to_owned(),
         native_root: message
             .conversation
             .thread
-            .as_deref()
-            .unwrap_or(id)
-            .to_owned(),
+            .clone()
+            .unwrap_or_else(|| message_id.clone()),
+        message_id,
     })
 }
 
@@ -220,6 +219,7 @@ async fn record_message(
             };
             attributed_prompt(Some(participant), authored)
         }
+        None if message.message_id.native_id().is_none() => return,
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
@@ -313,7 +313,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     if through.as_deref().is_some_and(|through| through >= before) {
         return;
     }
-    let mut scan = match tokio::time::timeout(
+    let mut scan = match crate::transport::deadline::within(
         CHAT_HISTORY_TIMEOUT,
         history.group_moves(&pooled, after, through.as_deref(), before),
     )

@@ -122,6 +122,10 @@ jobs:
           cache-bin: false
       - name: Build CLIs
         run: cargo build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target ${{ matrix.target }}
+      # Linux runs this test in CI; macOS passes SCM_RIGHTS descriptors differently.
+      - name: Test broker-protocol descriptor passing
+        if: runner.os == 'macOS'
+        run: cargo test -p dekopon-broker-protocol --all-features --locked
       - name: Create archive and checksum
         shell: bash
         run: |

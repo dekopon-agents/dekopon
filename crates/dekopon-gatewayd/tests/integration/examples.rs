@@ -264,6 +264,140 @@ fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
     }
 }
 
+fn assert_gateway_check_passes(
+    name: &str,
+    config: &std::path::Path,
+    catalog: Option<&std::path::Path>,
+) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
+    command.arg("check").arg(config);
+    if let Some(catalog) = catalog {
+        command.arg("--catalog").arg(catalog);
+    }
+    let output = command
+        .args(["--output", "json"])
+        .env_clear()
+        .output()
+        .expect("run gateway check");
+    assert!(
+        output.status.success(),
+        "{name}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json report");
+    assert_eq!(report["problems"], serde_json::json!([]), "{name}");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns and shuts down its current-thread runtime"
+)]
+async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim() {
+    let chart = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../charts/dekopon");
+    let load = |name: &str| -> serde_json::Value {
+        let text = std::fs::read_to_string(chart.join(name)).expect("read chart values");
+        serde_yaml::from_str(&text).expect("chart values")
+    };
+    let sample = load("values-pr-summarizer-linter.yaml");
+    let inline = |file: &str| {
+        sample["gateway"][file]["inline"]
+            .as_str()
+            .expect("the sample writes this file inline")
+    };
+
+    let sessions = serde_yaml::from_str::<GatewaydConfig>(inline("config"))
+        .expect("the sample decodes under the daemon's strict decoder")
+        .sessions;
+    let defaults = load("values.yaml");
+    for (switch, path) in [
+        ("journal", sessions.memory.path),
+        ("assets", sessions.assets.and_then(|assets| assets.path)),
+        ("wakes", sessions.durable.map(|durable| durable.path)),
+    ] {
+        assert_eq!(sample["gateway"][switch]["enabled"], true, "{switch}");
+        let mount = defaults["gateway"][switch]["mountPath"]
+            .as_str()
+            .map(PathBuf::from);
+        let expected = if switch == "wakes" {
+            mount.map(|mount| mount.join("state.sqlite"))
+        } else {
+            mount
+        };
+        assert_eq!(path, expected, "{switch}");
+    }
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let root = temporary.path().to_str().expect("UTF-8 fixture root");
+    write_gateway_fixture(&temporary.path().join("dekopon.yaml"), inline("catalog"));
+    let config = temporary.path().join("gatewayd.yaml");
+    write_gateway_fixture(
+        &config,
+        &inline("config")
+            .replace("/etc/dekopon-catalog", root)
+            .replace("/run/dekopon", root)
+            .replace("/var/lib/dekopon-gatewayd", root),
+    );
+    assert_gateway_check_passes(
+        "charts/dekopon/values-pr-summarizer-linter.yaml",
+        &config,
+        None,
+    );
+
+    // `check` never opens the store; a start does, then stops at the absent broker. Starting reads
+    // the credentials the sample names, so a local transport and a variable that is always set
+    // stand in.
+    let mut document: serde_json::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&config).expect("read fixture"))
+            .expect("the sample is a mapping");
+    document["transports"] = serde_json::json!([{
+        "name": document["transports"][0]["name"],
+        "kind": "local",
+        "socketPath": temporary.path().join("chat.sock"),
+    }]);
+    document["models"][0]["apiKeyEnv"] = serde_json::json!("PATH");
+    write_gateway_fixture(&config, &document.to_string());
+    for start in ["first start", "restart"] {
+        let stopped = dekopon_gatewayd::run(&config, std::future::pending(), 1).await;
+        assert!(
+            matches!(
+                stopped,
+                Err(dekopon_gatewayd::GatewaydError::BrokerProbe(_))
+            ),
+            "{start}: {stopped:?}"
+        );
+    }
+}
+
+#[test]
+fn the_message_trigger_fragment_passes_check_on_a_channel_route() {
+    let fragment =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/slack/message-trigger.yaml");
+    let fragment: serde_json::Map<String, serde_json::Value> =
+        serde_yaml::from_str(&std::fs::read_to_string(fragment).expect("read fragment"))
+            .expect("the fragment is a mapping");
+    let mut config: serde_json::Value =
+        serde_yaml::from_str(&read("gatewayd.yaml")).expect("example gateway config");
+    let route = config["routes"][0]
+        .as_object_mut()
+        .expect("the example has a route");
+    route.insert(
+        "conversation".to_owned(),
+        serde_json::json!({ "kind": ["channel"] }),
+    );
+    route.extend(fragment);
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let path = temporary.path().join("gatewayd.yaml");
+    write_gateway_fixture(&path, &config.to_string());
+    assert_gateway_check_passes(
+        "examples/slack/message-trigger.yaml",
+        &path,
+        Some(&example("dekopon.yaml")),
+    );
+}
+
 #[test]
 fn standalone_gateway_examples_pass_check_offline() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -279,30 +413,7 @@ fn standalone_gateway_examples_pass_check_offline() {
             &copy,
             &std::fs::read_to_string(&source).expect("read example"),
         );
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
-            .arg("check")
-            .arg(&copy)
-            .arg("--catalog")
-            .arg(&catalog)
-            .args(["--output", "json"])
-            .env_clear()
-            .output()
-            .expect("run gateway check");
-        assert!(
-            output.status.success(),
-            "{}: {}{}",
-            source.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let report: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("json report");
-        assert_eq!(
-            report["problems"],
-            serde_json::json!([]),
-            "{}",
-            source.display()
-        );
+        assert_gateway_check_passes(&source.display().to_string(), &copy, Some(&catalog));
         checked += 1;
     }
     assert_eq!(

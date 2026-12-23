@@ -32,6 +32,23 @@ def version_arg(value):
     return value
 
 
+def check_wasmtime_locks():
+    versions = {
+        lock: [
+            package["version"]
+            for package in tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
+            if package["name"] == "wasmtime"
+        ]
+        for lock in (LOCK, OPTIMIZED_LOCK)
+    }
+    if len(versions[LOCK]) != 1 or versions[LOCK] != versions[OPTIMIZED_LOCK]:
+        found = "; ".join(f"{lock} has {', '.join(names) or 'none'}" for lock, names in versions.items())
+        raise ValueError(
+            f"expected the same single Wasmtime version in both locks: {found}. "
+            f"Rebase the Wasmtime fork onto the stock version, then move {OPTIMIZED_CONFIG} and its lock."
+        )
+
+
 def replace_value(text, pattern, value):
     result, count = re.subn(pattern, lambda match: match[1] + value, text)
     if count != 1:
@@ -354,6 +371,7 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
         if depends_on_workspace:
             allowed.update((lock, component))
     check_paths(changed_paths(), allowed)
+    check_wasmtime_locks()
 
     versions = {
         MANIFEST: edit_workspace(manifest, version),

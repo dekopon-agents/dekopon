@@ -9,12 +9,14 @@
     )
 )]
 pub mod asset;
+mod body;
 mod signed_download;
 mod stream;
 #[cfg(feature = "native-test")]
 pub mod test_transport;
 mod usage;
 mod vm_preconditions;
+pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
@@ -34,6 +36,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use body::BufferedBody;
 use dekopon_capability::{
     ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
     SecretUseGrant,
@@ -537,14 +540,53 @@ pub type AssertionIssuer = Arc<
 
 #[derive(Clone)]
 struct HttpAssertion {
-    method: Method,
-    path: HttpPathRule,
+    scope: AssertionScope,
     issue: AssertionIssuer,
 }
 
-impl HttpAssertion {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssertionScope {
+    method: Method,
+    path: HttpPathRule,
+}
+
+impl AssertionScope {
     fn carries_body(&self) -> bool {
         self.method != Method::GET
+    }
+
+    fn permits(&self, request: &PreparedRequest, streamed: bool) -> bool {
+        request.method == self.method
+            && request.url.scheme() == "https"
+            && self.path.matches(request.url.path())
+            && request.url.query().is_none()
+            && !streamed
+            && (self.carries_body() || request.body.is_empty())
+    }
+}
+
+impl TryFrom<&SecretUseGrant> for AssertionScope {
+    type Error = ConfigurationError;
+
+    fn try_from(grant: &SecretUseGrant) -> Result<Self, ConfigurationError> {
+        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
+        else {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
+            });
+        };
+        if grant.sink != SecretSinkKind::HttpBearer
+            || grant.max_injections != 1
+            || grant.allow_query
+        {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one injection without a query",
+            });
+        }
+        Ok(Self {
+            method,
+            path: path.clone(),
+        })
     }
 }
 
@@ -649,25 +691,10 @@ impl BoundCredential {
         grant: &SecretUseGrant,
         issue: AssertionIssuer,
     ) -> Result<Self, ConfigurationError> {
-        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
-        else {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
-            });
-        };
-        if grant.sink != SecretSinkKind::HttpBearer
-            || grant.max_injections != 1
-            || grant.allow_query
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one injection without a query",
-            });
-        }
         Ok(Self {
             header_value: Redacted::new(String::new()),
             assertion: Some(HttpAssertion {
-                method,
-                path: path.clone(),
+                scope: AssertionScope::try_from(grant)?,
                 issue,
             }),
             companion_header: None,
@@ -681,31 +708,19 @@ impl BoundCredential {
         })
     }
 
-    fn authorize_assertion(
+    fn sign_assertion(
         &mut self,
         request: &PreparedRequest,
-        streamed: bool,
         remaining: Duration,
     ) -> Result<(), HttpError> {
         let Some(assertion) = &self.assertion else {
             return Ok(());
         };
-        if request.method != assertion.method
-            || request.url.scheme() != "https"
-            || !assertion.path.matches(request.url.path())
-            || request.url.query().is_some()
-            || streamed
-            || (!assertion.carries_body() && !request.body.is_empty())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "request is outside the assertion scope",
-            ));
-        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
         let body_sha256 = assertion
+            .scope
             .carries_body()
             .then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
@@ -1093,6 +1108,7 @@ pub type RequestAuthorizer =
 pub struct BufferedHttpClient {
     grant: Option<HttpConstraints>,
     request_authorizer: Option<RequestAuthorizer>,
+    body_reserve: Option<BodyReserve>,
     secret_grant: Option<SecretUseGrant>,
     credential: Option<BoundCredential>,
     slots: ChatSlotValues,
@@ -1205,6 +1221,7 @@ impl BufferedHttpClient {
         Ok(Self {
             grant,
             request_authorizer: None,
+            body_reserve: None,
             secret_grant,
             credential,
             slots: ChatSlotValues::default(),
@@ -1246,6 +1263,10 @@ impl BufferedHttpClient {
     pub fn with_request_authorizer(mut self, authorizer: RequestAuthorizer) -> Self {
         self.request_authorizer = Some(authorizer);
         self
+    }
+
+    pub fn set_body_reserve(&mut self, reserve: BodyReserve) {
+        self.body_reserve = Some(reserve);
     }
 
     pub fn set_usage_format(&mut self, format: UsageFormat) {
@@ -1422,12 +1443,6 @@ impl BufferedHttpClient {
             .checked_add(self.timeout)
             .ok_or_else(|| http_error(ErrorCode::Internal, "request deadline overflowed"))?;
 
-        if self.secret_grant.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "secret-bearing request path uses prohibited encoding or separators",
-            ));
-        }
         #[cfg(feature = "native-test")]
         let guest = request.clone();
         let mut prepared = self.prepare(request, &grant, streamed).await?;
@@ -1438,29 +1453,17 @@ impl BufferedHttpClient {
         // Credential injection happens strictly after every guest-facing check, and its binding is
         // narrower than the grant and fails closed: an allowed-but-unbound destination is refused
         // rather than sent unauthenticated.
-        let transport_grant = self
-            .credential
-            .as_ref()
-            .and_then(|credential| credential.secret_binding.as_ref())
-            .map(|identity| &identity.grant);
-        if let Some(secret) = transport_grant {
-            if !secret_allows_request(secret, &prepared) {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "request is outside this secret's authorized HTTP scope",
-                ));
-            }
-            if self.secret_injections >= secret.max_injections {
-                return Err(http_error(
-                    ErrorCode::HostCallLimit,
-                    "the authorized secret injection limit is exhausted",
-                ));
-            }
+        if let Some(secret) = &self.secret_grant
+            && self.secret_injections >= secret.max_injections
+        {
+            return Err(http_error(
+                ErrorCode::HostCallLimit,
+                "the authorized secret injection limit is exhausted",
+            ));
         }
         if let Some(credential) = self.credential.as_mut() {
-            credential.authorize_assertion(
+            credential.sign_assertion(
                 &prepared,
-                streamed.is_some(),
                 self.deadline.saturating_duration_since(Instant::now()),
             )?;
         }
@@ -1562,16 +1565,349 @@ impl BufferedHttpClient {
         Ok(response)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     async fn prepare(
         &mut self,
         request: &mut Request,
         grant: &HttpConstraints,
         streamed: Option<stream::RequestLengths>,
     ) -> Result<PreparedRequest, HttpError> {
+        let mut prepared = RequestRules {
+            grant,
+            secret: self.secret_grant.as_ref(),
+            assertion: self.assertion_scope(),
+            slots: &self.slots,
+            ceilings: &self.ceilings,
+            authorizer: self.request_authorizer.as_ref(),
+        }
+        .prepare(request, streamed)?;
+
+        #[cfg(feature = "native-test")]
+        if let Some(transport) = &self.test_transport {
+            if streamed.is_some() {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "streamed requests have no test script",
+                ));
+            }
+            transport.admit(&prepared.url)?;
+            return Ok(prepared);
+        }
+        let PreparedRequest {
+            url,
+            host,
+            authority,
+            ..
+        } = &prepared;
+
+        // DNS resolution is cached for this context's lifetime, but every cached address is still
+        // validated on each call, so caching narrows latency, not what may be reached.
+        let answer = if let Some(answer) = self.resolved.get(authority) {
+            answer.clone()
+        } else {
+            let remaining = self.remaining()?;
+            #[allow(
+                clippy::map_err_ignore,
+                reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
+                          the Timeout message already states"
+            )]
+            let answer = if let Some(pin) = self
+                .ceilings
+                .loopback_https_pin
+                .as_ref()
+                .filter(|pin| pin.authority == *authority && url.scheme() == "https")
+            {
+                vec![pin.address]
+            } else {
+                timeout(
+                    remaining,
+                    dekopon_concurrency::wait(
+                        "http.dns",
+                        self.resolve(
+                            host,
+                            url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT),
+                        ),
+                    ),
+                )
+                .await
+                .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??
+            };
+            self.resolved.insert(authority.clone(), answer.clone());
+            answer
+        };
+        let addresses = bounded_addresses(answer.iter().copied())?;
+        if !plaintext_permitted(
+            url.scheme(),
+            host,
+            &addresses,
+            &self.ceilings.plaintext_hosts,
+        ) {
+            return Err(http_error(
+                ErrorCode::Denied,
+                format!(
+                    "plaintext HTTP to {host} is refused: not a loopback destination, and not \
+                     listed in the broker's http.plaintextHosts"
+                ),
+            ));
+        }
+        if url.scheme() == "https" {
+            let non_public = self
+                .ceilings
+                .non_public_https
+                .iter()
+                .any(|entry| entry.authority == *authority);
+            let classified = if non_public { &answer } else { &addresses };
+            let pinned_loopback = self
+                .ceilings
+                .loopback_https_pin
+                .as_ref()
+                .is_some_and(|pin| pin.authority == *authority && addresses == [pin.address]);
+            if !pinned_loopback && !https_addresses_permitted(non_public, classified) {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    if non_public {
+                        "non-public HTTPS requires private unicast or loopback addresses"
+                    } else {
+                        "destination resolved to a non-public address"
+                    },
+                ));
+            }
+        }
+
+        prepared.addresses = addresses;
+        Ok(prepared)
+    }
+
+    async fn execute(
+        &mut self,
+        request: PreparedRequest,
+        grant: &HttpConstraints,
+        evidence_index: usize,
+        metadata: ResponseMetadata,
+    ) -> Result<Response, HttpError> {
+        let remaining = self.remaining()?;
+        #[cfg(feature = "native-test")]
+        let scripted = self.test_transport.as_ref().map(|transport| {
+            transport.response(
+                &request.method,
+                &request.url,
+                &request.headers,
+                &request.body,
+            )
+        });
+        #[cfg(not(feature = "native-test"))]
+        let scripted: Option<Result<reqwest::Response, HttpError>> = None;
+        let response = match scripted {
+            Some(response) => response?,
+            None => {
+                let client = self.pinned_client(&request.host, &request.addresses, remaining)?;
+
+                #[allow(
+                    clippy::map_err_ignore,
+                    reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
+                      the Timeout message already states"
+                )]
+                timeout(
+                    remaining,
+                    client
+                        .request(request.method.clone(), request.url)
+                        .headers(request.headers)
+                        .body(request.body)
+                        .send(),
+                )
+                .await
+                .map_err(|_| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
+                .map_err(map_reqwest_error)?
+            }
+        };
+
+        let stream::Head {
+            status,
+            mut headers,
+            bytes: mut response_bytes,
+            body: mut decoded,
+        } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
+        let mut redactor = match metadata {
+            ResponseMetadata::Ordinary => None,
+            ResponseMetadata::SignedDownload if status != 302 => Some(
+                signed_download::ApiRedactor::new(&mut headers, self.body_reserve.clone())?,
+            ),
+            ResponseMetadata::SignedDownload => None,
+        };
+        let output_head = returned_head_bytes(&headers);
+        if output_head > grant.max_response_bytes {
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxResponseBytes,
+                grant.max_response_bytes,
+                output_head,
+                "redacted headers exceed the authorized byte limit",
+            ));
+        }
+        if redactor.is_some() && output_head > self.ceilings.max_header_bytes as u64 {
+            return Err(http_error(
+                ErrorCode::ResponseTooLarge,
+                "redacted headers exceed the authorized byte limit",
+            ));
+        }
+        let mut body = BufferedBody::new(
+            grant.max_response_bytes - output_head,
+            self.body_reserve.clone(),
+        );
+        while let Some(chunk) = decoded.next().await? {
+            response_bytes = response_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| {
+                    http_error(ErrorCode::ResponseTooLarge, "response size overflowed")
+                })?;
+            self.evidence[evidence_index].response_bytes += chunk.len() as u64;
+            if response_bytes > grant.max_response_bytes {
+                return Err(byte_limit_error(
+                    ByteLimitKey::MaxResponseBytes,
+                    grant.max_response_bytes,
+                    response_bytes,
+                    "response exceeds the authorized byte limit",
+                ));
+            }
+            match &mut redactor {
+                Some(redactor) => {
+                    for bytes in chunk.chunks(stream::CHUNK_BYTES) {
+                        redactor.push(bytes, &mut body)?;
+                    }
+                }
+                None => body.append(&chunk)?,
+            }
+        }
+
+        if let Some(redactor) = &mut redactor {
+            redactor.finish(&mut body)?;
+        }
+
+        let response = Response {
+            status,
+            headers,
+            body: body.into_bytes(),
+        };
+        if self
+            .credential
+            .as_ref()
+            .is_some_and(|credential| credential.echoes_credential(&response))
+        {
+            return Err(stream::echoed());
+        }
+        if let ResponseMetadata::Ordinary = metadata {
+            decoded.record_url();
+        }
+        Ok(response)
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+        #[cfg(test)]
+        if let Some(answer) = self.resolver_answer.clone() {
+            return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
+        }
+        resolve_destination(tokio::net::lookup_host((host, port))).await
+    }
+
+    fn assertion_scope(&self) -> Option<&AssertionScope> {
+        let credential = self.credential.as_ref()?;
+        Some(&credential.assertion.as_ref()?.scope)
+    }
+
+    fn pinned_client(
+        &mut self,
+        host: &str,
+        addresses: &[SocketAddr],
+        budget: Duration,
+    ) -> Result<reqwest::Client, HttpError> {
+        if let Some(pinned) = &self.pinned_client
+            && pinned.host == host
+            && pinned.addresses == addresses
+        {
+            return Ok(pinned.client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .default_headers(HeaderMap::from_iter([(
+                ACCEPT_ENCODING,
+                HeaderValue::from_static("gzip, deflate"),
+            )]))
+            .connect_timeout(budget)
+            .resolve_to_addrs(host, addresses);
+        if self
+            .assertion_scope()
+            .is_some_and(AssertionScope::carries_body)
+        {
+            builder = builder.retry(reqwest::retry::never());
+        }
+        let pinned_ca = self
+            .ceilings
+            .loopback_https_pin
+            .as_ref()
+            .filter(|pin| {
+                pin.authority == canonical_authority(host, addresses[0].port())
+                    && addresses == [pin.address]
+            })
+            .map(|pin| pin.ca_pem.as_slice());
+        for pem in self
+            .ceilings
+            .extra_ca_bundles
+            .iter()
+            .map(Vec::as_slice)
+            .chain(pinned_ca)
+        {
+            for cert in reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
+            {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build().map_err(map_reqwest_error)?;
+        self.pinned_client = Some(PinnedClient {
+            host: host.to_owned(),
+            addresses: addresses.to_vec(),
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
+    fn remaining(&self) -> Result<Duration, HttpError> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| http_error(ErrorCode::Timeout, "invocation deadline expired"))
+    }
+}
+
+pub struct RequestRules<'a> {
+    pub grant: &'a HttpConstraints,
+    pub secret: Option<&'a SecretUseGrant>,
+    pub assertion: Option<&'a AssertionScope>,
+    pub slots: &'a ChatSlotValues,
+    pub ceilings: &'a HttpHostCeilings,
+    pub authorizer: Option<&'a RequestAuthorizer>,
+}
+
+impl RequestRules<'_> {
+    pub fn check(&self, mut request: Request) -> Result<(), HttpError> {
+        self.prepare(&mut request, None).map(drop)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reshaped by the unit that next rewrites this"
+    )]
+    fn prepare(
+        &self,
+        request: &mut Request,
+        streamed: Option<stream::RequestLengths>,
+    ) -> Result<PreparedRequest, HttpError> {
+        let grant = self.grant;
+        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "secret-bearing request path uses prohibited encoding or separators",
+            ));
+        }
         #[allow(
             clippy::map_err_ignore,
             reason = "`http::method::InvalidMethod` is an opaque unit error whose whole content is \
@@ -1667,7 +2003,7 @@ impl BufferedHttpClient {
                 ));
             }
         }
-        apply_request_templates(grant, &self.slots, &method, &mut url)?;
+        apply_request_templates(grant, self.slots, &method, &mut url)?;
         if !grant.request_templates.is_empty()
             && (method == Method::GET || method == Method::HEAD)
             && (bounded_body_bytes > 0 || streamed.is_some())
@@ -1763,7 +2099,7 @@ impl BufferedHttpClient {
                 .then(|| value.to_str().ok())
                 .flatten()
         });
-        if self.attested_with_body()
+        if self.assertion.is_some_and(AssertionScope::carries_body)
             && (streamed.is_some()
                 || !content_type.is_some_and(dekopon_core::strict_json::is_json)
                 || dekopon_core::strict_json::object(&request.body).is_err())
@@ -1774,7 +2110,7 @@ impl BufferedHttpClient {
             ));
         }
 
-        if let Some(authorize) = &self.request_authorizer {
+        if let Some(authorize) = self.authorizer {
             let facts = HttpRequestFacts {
                 method: method.as_str().to_owned(),
                 host: host.clone(),
@@ -1791,302 +2127,35 @@ impl BufferedHttpClient {
             }
         }
 
-        #[cfg(feature = "native-test")]
-        if let Some(transport) = &self.test_transport {
-            if streamed.is_some() {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "streamed requests have no test script",
-                ));
-            }
-            transport.admit(&url)?;
-            return Ok(PreparedRequest {
-                method,
-                url,
-                headers,
-                body: std::mem::take(&mut request.body),
-                host,
-                authority,
-                addresses: Vec::new(),
-                request_bytes,
-            });
-        }
-
-        // DNS resolution is cached for this context's lifetime, but every cached address is still
-        // validated on each call, so caching narrows latency, not what may be reached.
-        let answer = if let Some(answer) = self.resolved.get(&authority) {
-            answer.clone()
-        } else {
-            let remaining = self.remaining()?;
-            #[allow(
-                clippy::map_err_ignore,
-                reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
-                          the Timeout message already states"
-            )]
-            let answer = if let Some(pin) = self
-                .ceilings
-                .loopback_https_pin
-                .as_ref()
-                .filter(|pin| pin.authority == authority && url.scheme() == "https")
-            {
-                vec![pin.address]
-            } else {
-                timeout(
-                    remaining,
-                    dekopon_concurrency::wait("http.dns", self.resolve(&host, port)),
-                )
-                .await
-                .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??
-            };
-            self.resolved.insert(authority.clone(), answer.clone());
-            answer
-        };
-        let addresses = bounded_addresses(answer.iter().copied())?;
-        if !plaintext_permitted(
-            url.scheme(),
-            &host,
-            &addresses,
-            &self.ceilings.plaintext_hosts,
-        ) {
-            return Err(http_error(
-                ErrorCode::Denied,
-                format!(
-                    "plaintext HTTP to {host} is refused: not a loopback destination, and not \
-                     listed in the broker's http.plaintextHosts"
-                ),
-            ));
-        }
-        if url.scheme() == "https" {
-            let non_public = self
-                .ceilings
-                .non_public_https
-                .iter()
-                .any(|entry| entry.authority == authority);
-            let classified = if non_public { &answer } else { &addresses };
-            let pinned_loopback = self
-                .ceilings
-                .loopback_https_pin
-                .as_ref()
-                .is_some_and(|pin| pin.authority == authority && addresses == [pin.address]);
-            if !pinned_loopback && !https_addresses_permitted(non_public, classified) {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    if non_public {
-                        "non-public HTTPS requires private unicast or loopback addresses"
-                    } else {
-                        "destination resolved to a non-public address"
-                    },
-                ));
-            }
-        }
-
-        Ok(PreparedRequest {
+        let prepared = PreparedRequest {
             method,
             url,
             headers,
             body: std::mem::take(&mut request.body),
             host,
             authority,
-            addresses,
+            addresses: Vec::new(),
             request_bytes: streamed.map_or(request_bytes, |lengths| lengths.total),
-        })
-    }
-
-    async fn execute(
-        &mut self,
-        request: PreparedRequest,
-        grant: &HttpConstraints,
-        evidence_index: usize,
-        metadata: ResponseMetadata,
-    ) -> Result<Response, HttpError> {
-        let remaining = self.remaining()?;
-        #[cfg(feature = "native-test")]
-        let scripted = self.test_transport.as_ref().map(|transport| {
-            transport.response(
-                &request.method,
-                &request.url,
-                &request.headers,
-                &request.body,
-            )
-        });
-        #[cfg(not(feature = "native-test"))]
-        let scripted: Option<Result<reqwest::Response, HttpError>> = None;
-        let response = match scripted {
-            Some(response) => response?,
-            None => {
-                let client = self.pinned_client(&request.host, &request.addresses, remaining)?;
-
-                #[allow(
-                    clippy::map_err_ignore,
-                    reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
-                      the Timeout message already states"
-                )]
-                timeout(
-                    remaining,
-                    client
-                        .request(request.method.clone(), request.url)
-                        .headers(request.headers)
-                        .body(request.body)
-                        .send(),
-                )
-                .await
-                .map_err(|_| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-                .map_err(map_reqwest_error)?
-            }
-        };
-
-        let stream::Head {
-            status,
-            mut headers,
-            bytes: mut response_bytes,
-            body: mut decoded,
-        } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
-        let mut redactor = match metadata {
-            ResponseMetadata::Ordinary => None,
-            ResponseMetadata::SignedDownload if status != 302 => {
-                Some(signed_download::ApiRedactor::new(&mut headers)?)
-            }
-            ResponseMetadata::SignedDownload => None,
-        };
-        let output_head = returned_head_bytes(&headers);
-        if output_head > grant.max_response_bytes {
-            return Err(byte_limit_error(
-                ByteLimitKey::MaxResponseBytes,
-                grant.max_response_bytes,
-                output_head,
-                "redacted headers exceed the authorized byte limit",
-            ));
-        }
-        if redactor.is_some() && output_head > self.ceilings.max_header_bytes as u64 {
-            return Err(http_error(
-                ErrorCode::ResponseTooLarge,
-                "redacted headers exceed the authorized byte limit",
-            ));
-        }
-        let maximum = grant.max_response_bytes - output_head;
-        let mut body = Vec::new();
-        while let Some(chunk) = decoded.next().await? {
-            response_bytes = response_bytes
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| {
-                    http_error(ErrorCode::ResponseTooLarge, "response size overflowed")
-                })?;
-            self.evidence[evidence_index].response_bytes += chunk.len() as u64;
-            if response_bytes > grant.max_response_bytes {
-                return Err(byte_limit_error(
-                    ByteLimitKey::MaxResponseBytes,
-                    grant.max_response_bytes,
-                    response_bytes,
-                    "response exceeds the authorized byte limit",
-                ));
-            }
-            match &mut redactor {
-                Some(redactor) => {
-                    for bytes in chunk.chunks(stream::CHUNK_BYTES) {
-                        redactor.push(bytes, &mut body, maximum)?;
-                    }
-                }
-                None => body.extend_from_slice(&chunk),
-            }
-        }
-
-        if let Some(redactor) = &mut redactor {
-            redactor.finish(&mut body, maximum)?;
-        }
-
-        let response = Response {
-            status,
-            headers,
-            body,
         };
         if self
-            .credential
-            .as_ref()
-            .is_some_and(|credential| credential.echoes_credential(&response))
+            .secret
+            .is_some_and(|secret| !secret_allows_request(secret, &prepared))
         {
-            return Err(stream::echoed());
+            return Err(http_error(
+                ErrorCode::Denied,
+                "request is outside this secret's authorized HTTP scope",
+            ));
         }
-        if let ResponseMetadata::Ordinary = metadata {
-            decoded.record_url();
-        }
-        Ok(response)
-    }
-
-    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
-        #[cfg(test)]
-        if let Some(answer) = self.resolver_answer.clone() {
-            return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
-        }
-        resolve_destination(tokio::net::lookup_host((host, port))).await
-    }
-
-    fn attested_with_body(&self) -> bool {
-        self.credential
-            .as_ref()
-            .and_then(|credential| credential.assertion.as_ref())
-            .is_some_and(HttpAssertion::carries_body)
-    }
-
-    fn pinned_client(
-        &mut self,
-        host: &str,
-        addresses: &[SocketAddr],
-        budget: Duration,
-    ) -> Result<reqwest::Client, HttpError> {
-        if let Some(pinned) = &self.pinned_client
-            && pinned.host == host
-            && pinned.addresses == addresses
+        if self
+            .assertion
+            .is_some_and(|scope| !scope.permits(&prepared, streamed.is_some()))
         {
-            return Ok(pinned.client.clone());
+            return Err(http_error(
+                ErrorCode::Denied,
+                "request is outside the assertion scope",
+            ));
         }
-        let mut builder = reqwest::Client::builder()
-            .redirect(redirect::Policy::none())
-            .no_proxy()
-            .default_headers(HeaderMap::from_iter([(
-                ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip, deflate"),
-            )]))
-            .connect_timeout(budget)
-            .resolve_to_addrs(host, addresses);
-        if self.attested_with_body() {
-            builder = builder.retry(reqwest::retry::never());
-        }
-        let pinned_ca = self
-            .ceilings
-            .loopback_https_pin
-            .as_ref()
-            .filter(|pin| {
-                pin.authority == canonical_authority(host, addresses[0].port())
-                    && addresses == [pin.address]
-            })
-            .map(|pin| pin.ca_pem.as_slice());
-        for pem in self
-            .ceilings
-            .extra_ca_bundles
-            .iter()
-            .map(Vec::as_slice)
-            .chain(pinned_ca)
-        {
-            for cert in reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
-            {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let client = builder.build().map_err(map_reqwest_error)?;
-        self.pinned_client = Some(PinnedClient {
-            host: host.to_owned(),
-            addresses: addresses.to_vec(),
-            client: client.clone(),
-        });
-        Ok(client)
-    }
-
-    fn remaining(&self) -> Result<Duration, HttpError> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| http_error(ErrorCode::Timeout, "invocation deadline expired"))
+        Ok(prepared)
     }
 }
 

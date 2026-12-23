@@ -524,7 +524,7 @@ async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one()
     assert_eq!(dispatched(&capture, "false"), ids([2, 3]));
 }
 
-fn post_listing() -> ResponseEnvelope {
+pub(super) fn post_listing() -> ResponseEnvelope {
     ResponseEnvelope::capabilities(
         vec![
             capability("cli-probe.upper"),
@@ -535,7 +535,7 @@ fn post_listing() -> ResponseEnvelope {
     )
 }
 
-fn post_proposal(text: &str) -> ResponseEnvelope {
+pub(super) fn post_proposal(text: &str) -> ResponseEnvelope {
     ResponseEnvelope::command_run(
         serde_json::from_value(json!({
             "outcome": "proposed", "capability": "chat.slack.message.post", "input": {"text": text}

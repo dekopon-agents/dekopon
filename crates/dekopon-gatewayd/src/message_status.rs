@@ -303,13 +303,18 @@ impl Tracking {
             if let Some(status) = receipt.history.records.lock().active.get_mut(&receipt.key)
                 && status.stage != stage
             {
-                match status.stage {
-                    Stage::Waiting
-                    | Stage::Processing
-                    | Stage::Model
-                    | Stage::Command
-                    | Stage::Answering => *status = next,
-                    Stage::Finished(_) | Stage::Ignored | Stage::Abandoned => {}
+                match (status.stage, stage) {
+                    // A stopped script and a late progress event report after the reply has begun.
+                    (Stage::Answering, Stage::Processing)
+                    | (Stage::Finished(_) | Stage::Ignored | Stage::Abandoned, _) => {}
+                    (
+                        Stage::Waiting
+                        | Stage::Processing
+                        | Stage::Model
+                        | Stage::Command
+                        | Stage::Answering,
+                        _,
+                    ) => *status = next,
                 }
             }
         }
@@ -378,6 +383,23 @@ mod tests {
                 "{link}"
             );
         }
+    }
+
+    #[test]
+    fn a_message_being_answered_says_so_until_it_is_done() {
+        let history = Arc::new(History::default());
+        let tracking = history.receive("example.slack.com", "C1", "1700000000.000001");
+        let key = Message::from_link(LINK).unwrap();
+        tracking.set(Stage::Answering);
+        tracking.set(Stage::Processing);
+        tracking.progress(&ProgressEvent::Steered { turn: 1 });
+        assert!(history.answer(&key).starts_with("sending the reply since "));
+        tracking.set(Stage::Finished(MessageOutcome::ReplyFailed));
+        assert!(
+            history
+                .answer(&key)
+                .starts_with("finished (reply-failed) since ")
+        );
     }
 
     #[tokio::test(start_paused = true)]

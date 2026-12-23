@@ -14,16 +14,18 @@ use dekopon_broker::{
 use dekopon_broker_host::{ScriptRequest, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT,
-    ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, Generation,
-    GenerationOutcome, InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope,
-    ResponseEnvelope, Streams, TraceParent, UpcallExit, WorkLogin, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
+    ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
+    ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome, InvocationRequest,
+    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
+    UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
     SecretDrn, SecretUseProposal, retryable_accept_error,
 };
+use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
@@ -36,6 +38,25 @@ use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
+
+pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
+    let RetiredWorkspace {
+        generation,
+        at,
+        isolation,
+        empty,
+    } = workspace;
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    dekopon_broker_protocol::RetiredWorkspace {
+        generation,
+        at_ms: u64::try_from(at.as_millis()).unwrap_or(u64::MAX),
+        provider: match isolation {
+            PoolIsolation::Shared => None,
+            PoolIsolation::Provider(provider) => Some(provider),
+        },
+        empty,
+    }
+}
 
 fn generation_response(reply: Generation) -> ResponseEnvelope {
     ResponseEnvelope {
@@ -95,6 +116,7 @@ pub struct BrokerServer {
     source: ServerSource,
     limits: ServerLimits,
     deadline: ShutdownDeadline,
+    open_connections: watch::Sender<usize>,
 }
 
 enum ServerSource {
@@ -128,6 +150,7 @@ impl BrokerServer {
             },
             limits,
             deadline: ShutdownDeadline::default(),
+            open_connections: watch::Sender::new(0),
         })
     }
 
@@ -151,6 +174,10 @@ impl BrokerServer {
         self
     }
 
+    pub(crate) fn open_connections(&self) -> watch::Receiver<usize> {
+        self.open_connections.subscribe()
+    }
+
     pub async fn serve<F>(self, listener: UnixListener, shutdown: F) -> Result<(), ServerError>
     where
         F: Future<Output = ()> + Send,
@@ -164,6 +191,7 @@ impl BrokerServer {
         tokio::pin!(shutdown);
 
         loop {
+            self.open_connections.send_replace(tasks.len());
             tokio::select! {
                 () = &mut shutdown => break,
                 // Without this branch, a finished connection's outcome is only logged once the next
@@ -352,6 +380,7 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
         ProtocolError::DescriptorIndex => "descriptor-index",
         ProtocolError::DescriptorFlags { .. } => "descriptor-flags",
         ProtocolError::TooManyAssetRows => "too-many-asset-rows",
+        ProtocolError::TooManyAskedRequests => "too-many-asked-requests",
         ProtocolError::UnknownAssetIndex => "unknown-asset-index",
         ProtocolError::UnreferencedAsset => "unreferenced-asset",
         ProtocolError::DuplicateAssetRow => "duplicate-asset-row",
@@ -537,6 +566,22 @@ async fn handle(
             .await
             .map_err(ConnectionError::Write);
     }
+    if matches!(request.request, BrokerRequest::WouldPass { .. }) && !peer.is_reconciliation_owner()
+    {
+        dekopon_core::warn_event!(
+            event: "broker_question_refused",
+            class: "not-the-gateway",
+            peer.uid = uid
+        );
+        return stream
+            .write_frame(
+                &ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "peer is not the gateway"),
+                &[],
+                limits,
+            )
+            .await
+            .map_err(ConnectionError::Write);
+    }
     let context = &peer.context;
     let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
     let mut workspace_lease = None;
@@ -584,8 +629,13 @@ async fn handle(
                             &capabilities,
                         )?;
                         Some(
-                            dekopon_broker_protocol::workspace_session_key(claim)
-                                .map(|key| move || host.hold_workspaces(pools, &key)),
+                            dekopon_broker_protocol::workspace_session_key(claim).map(|key| {
+                                move || {
+                                    let retired = host.retired_workspaces(&pools);
+                                    host.hold_workspaces(pools, &key)
+                                        .map(|lease| (lease, retired))
+                                }
+                            }),
                         )
                     });
                     drop(_entered);
@@ -609,7 +659,8 @@ async fn handle(
                                 "workspace session unavailable, try again later",
                             )
                         }
-                        Ok(lease) => {
+                        Ok(held) => {
+                            let (lease, emptied) = held.unzip();
                             workspace_lease = lease;
                             let mut reply = ResponseEnvelope::chat_capabilities(
                                 capabilities,
@@ -624,7 +675,10 @@ async fn handle(
                                 context,
                                 peer.attestor.as_ref(),
                                 attestation.as_ref(),
-                            ));
+                            ))
+                            .with_retired_workspaces(
+                                emptied.into_iter().flatten().map(retired).collect(),
+                            );
                             if let dekopon_broker_protocol::BrokerResponse::Capabilities {
                                 workspace_lease: held,
                                 ..
@@ -1019,6 +1073,41 @@ async fn handle(
                 }
             }
         }
+        BrokerRequest::WouldPass {
+            attestation,
+            trace_parent,
+            invocation,
+            question,
+        } => {
+            if !claim_is_valid(Some(&attestation), Some(&invocation)) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let span = tracing::info_span!(
+                "broker.question",
+                invocation = %invocation,
+                capability = %question.capability,
+                trace = %trace_parent.trace(),
+                subject = %attestation.subjects,
+                agent = %attestation.agent,
+            );
+            adopt_trace_parent(&span, trace_parent);
+            let answer = span.in_scope(|| {
+                broker.would_pass(
+                    context,
+                    peer.attestor.as_ref(),
+                    &attestation,
+                    &invocation,
+                    question,
+                )
+            });
+            match answer {
+                Ok(passes) => ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: dekopon_broker_protocol::BrokerResponse::WouldPass { passes },
+                },
+                Err(error) => ResponseEnvelope::error(ERROR_FOREIGN_CAPABILITY, error.to_string()),
+            }
+        }
         BrokerRequest::SpoolOutput {
             attestation,
             trace_parent,
@@ -1334,6 +1423,7 @@ impl Upcaller<'_> {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
@@ -1386,15 +1476,17 @@ async fn write_broker_failure(
         (
             code,
             if error.storage_namespace_reset() {
-                "storage for this conversation was corrupt and has been reset; retry"
+                "the storage was damaged and has been reset. Run it again.".to_owned()
             } else {
-                "broker-owned provider storage failed before provider execution"
+                format!(
+                    "the broker couldn't open this chat's storage ({code}). Tell the operator if it happens again."
+                )
             },
         )
     } else {
         (
             ERROR_BROKER_UNAVAILABLE,
-            "broker could not durably complete the request",
+            "broker could not durably complete the request".to_owned(),
         )
     };
     stream
@@ -1510,6 +1602,7 @@ impl ReceivedRequest {
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
@@ -1602,6 +1695,11 @@ mod generation_tests {
         let uid = client.peer_cred().unwrap().uid();
         let identities = BTreeMap::from([(uid, mapped), (uid + 1, other)]);
         let limits = FrameLimits::default();
+        let api_version = if matches!(request, BrokerRequest::WouldPass { .. }) {
+            ProtocolVersion::V1Alpha2
+        } else {
+            ProtocolVersion::V1Alpha3
+        };
         let serve = Box::pin(handle(
             server,
             &active.ready.broker,
@@ -1614,7 +1712,7 @@ mod generation_tests {
             write_frame(
                 &mut client,
                 &RequestEnvelope {
-                    api_version: ProtocolVersion::V1Alpha3,
+                    api_version,
                     request,
                 },
                 limits,
@@ -1627,7 +1725,10 @@ mod generation_tests {
                 .response
         };
         let (served, response) = tokio::join!(serve, transact);
-        served.unwrap();
+        assert!(matches!(
+            served,
+            Ok(()) | Err(ConnectionError::InvalidRequest)
+        ));
         response
     }
 
@@ -1861,6 +1962,63 @@ mod generation_tests {
                 record.field("peer.uid"),
                 Some(crate::current_uid().to_string().as_str())
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_gateway_with_a_bound_claim_may_ask_what_would_pass() {
+        let fixture = ManagedBroker::gateway();
+        fixture.publish_lock('1');
+        let (active, report) =
+            crate::tests::candidate_or_refusal(&fixture.config(), Mode::Boot).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        let coordination = Coordination::new(fixture.config(), active.unwrap());
+        let gateway = coordination.active().ready.identities[&crate::current_uid()].clone();
+        let console = peer("dekopon-console", Some(AttestorGrant { namespaces: None }));
+        let invocation: dekopon_core::InvocationId = "asking".parse().unwrap();
+        let claim = Attestation::for_subject(
+            dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u9xyz".parse().unwrap())
+                .unwrap(),
+            "chat-agent".parse::<dekopon_core::AgentId>().unwrap(),
+        );
+        let question = |attestation: &Attestation, provider: &str| BrokerRequest::WouldPass {
+            attestation: attestation.clone(),
+            trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+            invocation: invocation.clone(),
+            question: dekopon_broker_protocol::SendQuestion {
+                provider: provider.parse().unwrap(),
+                capability: "cli-probe.upper".parse().unwrap(),
+                requests: vec![dekopon_broker_protocol::AskedRequest {
+                    method: "POST".to_owned(),
+                    url: "https://mail.example/send".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: String::new(),
+                }],
+            },
+        };
+        let bound = claim.bound_to(invocation.clone());
+        let ask = |peer: &MappedPeer, request| {
+            exchange(&coordination, peer.clone(), console.clone(), request)
+        };
+        for stranger in [&console, &peer("caller", None)] {
+            unauthenticated(ask(stranger, question(&bound, "cli-probe")).await);
+        }
+        assert_eq!(
+            ask(&gateway, question(&bound, "cli-probe")).await,
+            BrokerResponse::WouldPass {
+                passes: vec![false]
+            }
+        );
+        for (request, refusal) in [
+            (question(&claim, "cli-probe"), ERROR_INVALID_REQUEST),
+            (question(&bound, "mail"), ERROR_FOREIGN_CAPABILITY),
+        ] {
+            assert!(matches!(
+                ask(&gateway, request).await,
+                BrokerResponse::Error { code, .. } if code == refusal
+            ));
         }
     }
 

@@ -1,6 +1,5 @@
 use std::{
     fs::{File, FileTimes},
-    io::Write as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -86,14 +85,6 @@ fn identity(request: &StorageGrantRequest) -> ResourceIdentity {
     ResourceIdentity::new(request.scope(), request.scope_values())
 }
 
-fn write_identity(base: &Directory, identity: &[u8]) -> Result<(), StorageHostError> {
-    let mut file = base.create_private("identity")?;
-    file.write_all(identity)
-        .and_then(|()| file.sync_all())
-        .map_err(|source| base.io_error(source))?;
-    base.sync()
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum StorageCopyError {
     #[error(transparent)]
@@ -140,7 +131,7 @@ pub fn copy_agent_database(
     let result = (|| {
         let staged = namespaces.ensure_directory(&temporary)?;
         staged.create_private("base.lock")?;
-        write_identity(&staged, &encoded_identity)?;
+        staged.replace_private("identity", &encoded_identity)?;
         touch_marker(&staged, true)?;
         let destination_generation = generation_token(&destination_token, STABLE_EPOCH);
         let (generation, data) = ensure_generation(&staged, &destination_generation)?;
@@ -308,6 +299,13 @@ pub(crate) enum ContinuityOutcome {
     FreshEpoch { check: ContinuityCheck },
 }
 
+#[derive(Clone, Copy)]
+enum ResourceMetadata {
+    Missing,
+    Unmarked,
+    Complete,
+}
+
 pub(crate) struct NamespacePlan {
     continuity: Option<ContinuityOutcome>,
     base_token: String,
@@ -320,7 +318,7 @@ pub(crate) struct NamespacePlan {
     existing_base: Option<Directory>,
     existing_base_lease: Option<FileLockGuard>,
     resource_identity: Vec<u8>,
-    new_metadata: bool,
+    metadata: ResourceMetadata,
     before_usage: Usage,
     reserved_bytes: u64,
     reserved_entries: u64,
@@ -362,6 +360,10 @@ impl NamespacePlan {
                 return Ok((None, None, Usage::default(), None));
             }
             let base = namespaces_root.open_directory(&base_token)?;
+            // The lock is the first file made and the last removed, so without it the folder is new.
+            if !base.exists("base.lock")? {
+                return Ok((None, None, Usage::default(), None));
+            }
             let lease = base.open_private("base.lock", false)?;
             let lease = base_lease(lease, deadline)?;
             if !namespaces_root.retains_child(&base_token, &base)? {
@@ -376,27 +378,22 @@ impl NamespacePlan {
         let expected = identity(request);
         let resource_identity = expected.encode()?;
         let base = existing_base.as_ref();
-        let new_metadata = if let Some(base) = base {
-            match (read_identity(base)?, marker_time(base)?) {
-                (Some((scope, values)), Some(_))
+        let metadata = match base {
+            None => ResourceMetadata::Missing,
+            Some(base) => match (read_identity(base)?, marker_time(base)?) {
+                (None, None) => ResourceMetadata::Missing,
+                (Some((scope, values)), marker)
                     if scope == expected.scope && values == expected.values =>
                 {
-                    false
+                    match marker {
+                        None => ResourceMetadata::Unmarked,
+                        Some(_) => ResourceMetadata::Complete,
+                    }
                 }
-                (None, None)
-                    if request.scope() == dekopon_capability::StorageScope::PrivateConversation =>
-                {
-                    true
-                }
-                (Some(_), Some(_)) | (None, Some(_)) | (None, None) => {
+                (Some(_), _) | (None, Some(_)) => {
                     return Err(base.corrupt("identity", "storage-resource-identity"));
                 }
-                (Some(_), None) => {
-                    return Err(base.corrupt("last-used", "storage-resource-metadata"));
-                }
-            }
-        } else {
-            true
+            },
         };
         let select = |reset| {
             select_generation(
@@ -440,9 +437,13 @@ impl NamespacePlan {
                     .ok_or(StorageHostError::Arithmetic)?
             }
         };
-        if new_metadata {
-            simulation.create_entry(resource_identity.len() as u64)?;
-            simulation.create_entry(0)?;
+        match metadata {
+            ResourceMetadata::Missing => {
+                simulation.create_entry(resource_identity.len() as u64)?;
+                simulation.create_entry(0)?;
+            }
+            ResourceMetadata::Unmarked => simulation.create_entry(0)?,
+            ResourceMetadata::Complete => {}
         }
         if let Some(pointer) = &selection.authority_pointer {
             simulation.replace(pointer_length, pointer.len() as u64)?;
@@ -461,7 +462,7 @@ impl NamespacePlan {
             existing_base,
             existing_base_lease,
             resource_identity,
-            new_metadata,
+            metadata,
             before_usage,
             reserved_bytes: simulation.peak_bytes,
             reserved_entries: simulation.peak_entries,
@@ -521,10 +522,14 @@ impl NamespacePlan {
             base.remove_file("current")?;
             base.sync()?;
         }
-        if self.new_metadata {
-            write_identity(&base, &self.resource_identity)?;
+        match self.metadata {
+            ResourceMetadata::Missing => {
+                base.replace_private("identity", &self.resource_identity)?;
+                touch_marker(&base, true)?;
+            }
+            ResourceMetadata::Unmarked => touch_marker(&base, true)?,
+            ResourceMetadata::Complete => touch_marker(&base, false)?,
         }
-        touch_marker(&base, self.new_metadata)?;
         Ok(Namespace {
             base_token: self.base_token,
             generation_token: self.generation_token,
@@ -779,13 +784,19 @@ fn retained_generation(
         Some(_) => return Err(located(base.corrupt(generation_token, "generation-type"))),
     };
     (|| {
+        let leased = generation.exists("lease.lock")?;
         let data = match generation.metadata("data")? {
             Some(metadata) if metadata.kind == EntryKind::Directory => {
                 generation.open_directory("data")?
             }
+            None if !leased => return Ok(None),
             _ => return Err(generation.corrupt("data", "generation-layout")),
         };
-        if !generation.exists("lease.lock")? {
+        if !leased {
+            // The lease is made last, so an empty generation without one was never granted.
+            if data.entries_prefix(1)?.is_empty() {
+                return Ok(None);
+            }
             return Err(generation.corrupt("lease.lock", "generation-layout"));
         }
         let _ = generation.open_private("lease.lock", false)?;
