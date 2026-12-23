@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
 use crate::asset::SessionAssets;
-use crate::transport::{ChatDriver, InboundMessage};
+use crate::transport::{ChatDriver, InboundMessage, deadline::within};
 
 pub(super) struct ThreadAssets {
     driver: Arc<dyn ChatDriver>,
@@ -79,7 +79,7 @@ impl ThreadAssetImport for ThreadAssets {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
-                asset = tokio::time::timeout(
+                asset = within(
                     tree.remaining().min(Duration::from_secs(5)),
                     history.attachment(&self.conversation, &message_ts, &file_id),
                 ) => Some(asset),
