@@ -749,6 +749,13 @@ jobs:
         with:
           command: check
           arguments: --all-features
+      # cargo-deny matches no advisory to a git crate, so the forked Wasmtime is covered only while
+      # it has the stock lock's version.
+      - name: Check that both locks name the same Wasmtime version
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONPATH: .github/scripts
+        run: python3 -B -c 'import release_prep; release_prep.check_wasmtime_locks()'
 
   chart:
     name: helm chart
