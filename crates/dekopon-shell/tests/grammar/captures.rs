@@ -1,5 +1,5 @@
 use super::ifs::{compare, compare_pair};
-use super::{ExitCode, Interpreter, Limits, WithJobs, output, shell_threads};
+use super::{ExitCode, Fixture, Interpreter, Limits, WithJobs, output, shell_threads};
 
 #[test]
 fn a_variable_keeps_the_json_text_a_command_printed_as_in_bash() {
@@ -141,4 +141,60 @@ fn a_captured_job_result_is_what_it_prints() {
         run("x=$(jobs --result 1); echo \"$x ${#x}\""),
         format!("{printed} {}", printed.chars().count())
     );
+}
+
+#[test]
+fn nounset_refuses_an_unset_name_in_a_subscript() {
+    for expansion in [
+        r#""${x[name]}""#,
+        r#""${#x[name]}""#,
+        r#""${x[name]:-fallback}""#,
+        r#""${x[name+1]}""#,
+        r#""${x[hop]}""#,
+        r#""${unset[name]:-fallback}""#,
+        r#""${a[name]}""#,
+        r#""$((name + 1))""#,
+    ] {
+        let script =
+            format!("set -u; x=abc; a=(1 2); hop=name; probe args {expansion}; echo after");
+        let fixture = Fixture::default();
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(&script, &fixture);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::FAILURE,
+            "{expansion}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.output, "dekopon-shell: name: unbound variable, and `set -u` is on",
+            "{expansion}"
+        );
+        assert!(fixture.calls.lock().is_empty(), "{expansion}");
+    }
+}
+
+#[test]
+fn a_bound_or_skipped_name_in_a_subscript_passes_nounset_as_in_bash() {
+    for script in [
+        r#"set -u; x=abc; name=; probe args "${x[name]}""#,
+        r#"set -u; x=abc; name=0; hop=name; probe args "${x[hop]}""#,
+        r#"set -u; x=abc; probe args "$((0 && name))" "$((1 || name))""#,
+        r#"set -u; a=([1]=y); probe args "$((a + 1))""#,
+        r#"set -u; x=abc; set +u; probe args "${x[name]}" "${x[name]:-fallback}""#,
+    ] {
+        compare(script);
+    }
+}
+
+#[test]
+fn the_declare_refusal_recommends_forms_that_run() {
+    super::worker();
+    for script in ["declare -A m", "declare -a a"] {
+        let refusal = output(script);
+        let quoted: Vec<_> = refusal.split('`').skip(1).step_by(2).collect();
+        let [_, array, read] = quoted.as_slice() else {
+            panic!("{refusal}");
+        };
+        assert_eq!(output(&format!("{array}; echo \"${{a[1]}}\"")), "y");
+        assert_eq!(output(&format!("m='{{\"key\":\"v\"}}'; {read}")), "v");
+    }
 }

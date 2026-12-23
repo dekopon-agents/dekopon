@@ -5377,8 +5377,17 @@ impl<'a> Evaluator<'a> {
         let mut retained = capture_charges(&mut captured);
         let mut text = reduce_charged(&self.budget, captured, &mut retained)?;
         text.truncate(text.trim_end_matches('\n').len());
+        text.shrink_to_fit();
         retain_bytes(&self.budget, text_bytes(&text), &mut retained)?;
         Ok(RetainedText { text, retained })
+    }
+
+    fn arithmetic_name(&self, name: &str) -> Result<&str, CommandFailure> {
+        match self.binding(name) {
+            Some(binding) => Ok(binding.element(0).unwrap_or_default()),
+            None if self.options.nounset => Err(unbound(name)),
+            None => Ok(""),
+        }
     }
 
     #[expect(
@@ -5396,7 +5405,7 @@ impl<'a> Evaluator<'a> {
                         let value = self.parameter_value(&Parameter::Positional(position))?;
                         to_number(name, &into_text(value))?
                     }
-                    Err(_) => to_number(name, self.lookup(name).unwrap_or_default())?,
+                    Err(_) => to_number(name, self.arithmetic_name(name)?)?,
                 };
                 let mut hops = 0;
                 loop {
@@ -5409,7 +5418,7 @@ impl<'a> Evaluator<'a> {
                                     "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
                                 )));
                             }
-                            operand = to_number(&next, self.lookup(&next).unwrap_or_default())?;
+                            operand = to_number(&next, self.arithmetic_name(&next)?)?;
                         }
                     }
                 }
