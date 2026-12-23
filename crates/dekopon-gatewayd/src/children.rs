@@ -1334,6 +1334,7 @@ pub(crate) mod tests {
                 .writer(Duration::from_secs(60), task("say hi"))
                 .await
                 .unwrap();
+            fixture.owner.drain().await;
         }
         assert_eq!(*fixture.script.workspace_notices.lock(), [1, 0]);
     }
