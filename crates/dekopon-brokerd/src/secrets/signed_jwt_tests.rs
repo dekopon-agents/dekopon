@@ -1248,7 +1248,7 @@ async fn invalid_or_duplicate_slots_and_a_foreign_bearer_each_block_an_otherwise
 async fn an_oversized_login_set_never_reaches_the_runner() {
     let directory = tempfile::tempdir().unwrap();
     let (_, jwks) = published();
-    let server = LoopbackServer::pooled(&http_json(&jwks), 24);
+    let server = LoopbackServer::serving(&http_json(&jwks), 24);
     let (broker, transport) =
         vm_broker(directory.path(), &format!("{}/jwks", server.url()), "").await;
     let (result, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {

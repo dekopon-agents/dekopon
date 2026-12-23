@@ -753,6 +753,15 @@ impl fmt::Debug for MapResolver {
 
 #[async_trait]
 impl SecretResolver for MapResolver {
+    fn control_operations(&self, secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
+        match self.entries.get(secret)?.minted.as_deref()? {
+            Minted::SignedJwt(Issuer::Control(issuer)) => Some(&issuer.operations),
+            Minted::SignedJwt(Issuer::Persona(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_) => {
+                None
+            }
+        }
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,
@@ -4182,6 +4191,7 @@ secrets:
             [
                 (Some(gateway::MAIL_LIST_OPERATION), gateway::MAIL_PATH),
                 (Some(gateway::MAIL_READ_OPERATION), gateway::MAIL_READ_PATH),
+                (Some(gateway::MAIL_WHO_OPERATION), gateway::MAIL_WHO_PATH),
                 (Some(gateway::MAIL_SEND_OPERATION), gateway::MAIL_SEND_PATH),
                 (
                     Some(gateway::MAIL_SEND_ACROSS_OPERATION),

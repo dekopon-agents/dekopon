@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use crate::builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError};
 
+pub(crate) const CAPABILITY: &str = "gateway-actions.ask";
+
 pub(crate) const HELP: &str = "ask QUESTION CHOICE CHOICE [CHOICE] [CHOICE] [--snippet TEXT] [--link HTTPS_URL]
 Example: ask 'Which month should the chart cover?' 'November' 'December so far'
 
@@ -47,7 +49,7 @@ pub(crate) fn ask(
                 "ask: this turn cannot show buttons. Ask in the text of your reply instead.",
             )
         })?;
-    context.authorize("gateway-actions.ask")?;
+    context.authorize(CAPABILITY)?;
     let mut slot = questions.0.lock();
     if slot.is_some() {
         return Err(CommandFailure::usage(

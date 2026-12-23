@@ -33,6 +33,7 @@ use crate::{
     transport::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
         Status, StreamedText, TextStream, TransportError,
+        deadline::within,
         slack::{Sent, plan::Plan},
     },
 };
@@ -54,6 +55,7 @@ enum Finalizing {
 
 enum EditFailure {
     Late,
+    Skipped,
     Refused(&'static str),
     MayHaveLanded(TransportError),
 }
@@ -69,6 +71,7 @@ impl EditFailure {
                 source,
                 ..
             })) => Err(Self::MayHaveLanded(*source)),
+            Ok(Err(TransportError::ProgressCooldown)) => Err(Self::Skipped),
             Ok(Err(error)) => Err(Self::Refused(error.category())),
             Err(_elapsed) => Err(Self::Late),
         }
@@ -77,19 +80,58 @@ impl EditFailure {
     fn category(&self) -> &'static str {
         match self {
             Self::Late => DEADLINE_MISSED,
+            Self::Skipped => TransportError::ProgressCooldown.category(),
             Self::Refused(category) => category,
             Self::MayHaveLanded(source) => source.category(),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CallFailure {
+    Late,
+    Skipped,
+    Refused(&'static str),
+}
+
+impl CallFailure {
+    pub(crate) fn category(self) -> &'static str {
+        match self {
+            Self::Late => DEADLINE_MISSED,
+            Self::Skipped => TransportError::ProgressCooldown.category(),
+            Self::Refused(category) => category,
+        }
+    }
+}
+
 pub(crate) async fn bounded<T>(
     call: impl std::future::Future<Output = Result<T, TransportError>>,
-) -> Result<T, &'static str> {
-    match tokio::time::timeout(CALL_DEADLINE, call).await {
+) -> Result<T, CallFailure> {
+    match within(CALL_DEADLINE, call).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.category()),
-        Err(_elapsed) => Err(DEADLINE_MISSED),
+        Ok(Err(TransportError::ProgressCooldown)) => Err(CallFailure::Skipped),
+        Ok(Err(error)) => Err(CallFailure::Refused(error.category())),
+        Err(_elapsed) => Err(CallFailure::Late),
+    }
+}
+
+impl ProgressCounters {
+    fn skipped(&self) {
+        self.cooldown_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn bounded<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, CallFailure> {
+        let outcome = bounded(call).await;
+        if let Err(failure) = &outcome {
+            match failure {
+                CallFailure::Skipped => self.skipped(),
+                CallFailure::Late | CallFailure::Refused(_) => {}
+            }
+        }
+        outcome
     }
 }
 
@@ -320,6 +362,7 @@ impl ProgressPolicy {
             text_tx,
             Arc::clone(&counters),
         ));
+        let counted = Arc::clone(&counters);
         let surface = Pending {
             inputs,
             coordination: Arc::clone(&coordination),
@@ -332,7 +375,13 @@ impl ProgressPolicy {
                       cancellation or the end of coordination is handled"
         )]
         let worker = tokio::spawn(tracing::Instrument::instrument(
-            run(surface, events_rx, text_rx, terminal_rx, cancellation),
+            async move {
+                run(surface, events_rx, text_rx, terminal_rx, cancellation).await;
+                let skips = counted.cooldown_skips.load(Ordering::Relaxed);
+                if skips > 0 {
+                    tracing::Span::current().record("progress.cooldown_skips", skips);
+                }
+            },
             tracing::Span::current(),
         ));
         (
@@ -403,9 +452,13 @@ impl ProgressPolicy {
             let outcome = runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    result = slack.post_now(&target, reply, &stop, &mut sent) => result,
+                    result = within(
+                        tree.remaining(),
+                        slack.post_now(&target, reply, &stop, &mut sent),
+                    ) => {
+                        result.unwrap_or(Err(PostError::Unclear { cause: "deadline" }))
+                    }
                     () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
-                    () = tokio::time::sleep(tree.remaining()) => Err(PostError::Unclear { cause: "deadline" }),
                 }
             });
             coordination.record_post(text, files, &outcome);
@@ -414,10 +467,12 @@ impl ProgressPolicy {
             runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    () = slack.name_posts(&target, sent, &mut messages) => {}
+                    _ = within(
+                        tree.remaining(),
+                        slack.name_posts(&target, sent, &mut messages),
+                    ) => {}
                     () = stop.cancelled() => {}
                     () = tree.cancelled() => {}
-                    () = tokio::time::sleep(tree.remaining()) => {}
                 }
             });
             PostReport { messages, outcome }
@@ -466,23 +521,33 @@ impl Breaker {
         self.failures = 0;
     }
 
-    fn failed(&mut self, transport: &str, primitive: &'static str, category: &str) {
-        self.observed(transport, primitive, category, MAX_CONSECUTIVE_FAILURES);
+    fn failed(&mut self, transport: &str, primitive: &'static str, failure: CallFailure) {
+        self.observed(transport, primitive, failure, MAX_CONSECUTIVE_FAILURES);
     }
 
     fn orphaned(&mut self, transport: &str, primitive: &'static str) {
-        self.observed(transport, primitive, DEADLINE_MISSED, 1);
+        self.observed(transport, primitive, CallFailure::Late, 1);
     }
 
-    fn observed(&mut self, transport: &str, primitive: &'static str, category: &str, ceiling: u8) {
-        tracing::debug!(
-            event = "gateway_progress_rendered",
-            transport = %transport,
-            primitive,
-            outcome = "error",
-            category,
-            "gateway.progress.rendered"
-        );
+    fn observed(
+        &mut self,
+        transport: &str,
+        primitive: &'static str,
+        failure: CallFailure,
+        ceiling: u8,
+    ) {
+        let category = failure.category();
+        match failure {
+            CallFailure::Skipped => {}
+            CallFailure::Late | CallFailure::Refused(_) => tracing::debug!(
+                event = "gateway_progress_rendered",
+                transport = %transport,
+                primitive,
+                outcome = "error",
+                category,
+                "gateway.progress.rendered"
+            ),
+        }
         self.failures = self.failures.saturating_add(1);
         if self.failures >= ceiling && !self.tripped {
             self.tripped = true;
@@ -728,6 +793,7 @@ impl Delivery {
                     | TransportError::Service { .. }
                     | TransportError::ReplyRefused { .. }
                     | TransportError::RestCooldown
+                    | TransportError::ProgressCooldown
                     | TransportError::AssetTooLarge { .. }
                     | TransportError::AssetRefused { .. }
                     | TransportError::DisallowedIntents
@@ -779,8 +845,8 @@ impl Pending {
 
 enum Reaction {
     Idle,
-    Adding(BoxFuture<'static, Option<Result<(), &'static str>>>),
-    Finished(Result<(), &'static str>),
+    Adding(BoxFuture<'static, Option<Result<(), CallFailure>>>),
+    Finished(Result<(), CallFailure>),
 }
 
 #[expect(
@@ -1076,13 +1142,14 @@ impl Live {
         let target = self.target.clone();
         let coordination = Arc::clone(&self.coordination);
         let cancellation = self.cancellation.clone();
+        let counters = Arc::clone(&self.counters);
         async move {
             let Some(target) = target else {
                 return Reaction::Idle;
             };
             let mut call = Box::pin(async move {
                 let reaction = driver.reaction()?;
-                Some(bounded(reaction.set(&target, true)).await)
+                Some(counters.bounded(reaction.set(&target, true)).await)
             });
             let changed = coordination.changed.notified();
             if !coordination.running() {
@@ -1166,7 +1233,7 @@ impl Live {
             self.typing.clear();
             return;
         };
-        let outcome = bounded(typing.renew(&target)).await;
+        let outcome = self.counters.bounded(typing.renew(&target)).await;
         self.indicator_active |= outcome.is_ok();
         self.observe(outcome, "typing");
         if !self.breakers.typing.allows() {
@@ -1295,17 +1362,22 @@ impl Live {
         let steers_at_post = self.counters.steers.load(Ordering::Relaxed);
         let outcome = if let Some(status_text) = status_text {
             self.status_text = StatusTextState::Showing;
-            bounded(status_text.show(&target, &text))
+            self.counters
+                .bounded(status_text.show(&target, &text))
                 .await
                 .map(|()| None)
         } else {
             let Some(progress) = progress else { return };
             let cancel = self.cancel_control();
             match self.message.clone() {
-                Some(message) => bounded(progress.edit(&message, &text, cancel))
+                Some(message) => self
+                    .counters
+                    .bounded(progress.edit(&message, &text, cancel))
                     .await
                     .map(|()| None),
-                None => bounded(progress.post(&target, &text, cancel))
+                None => self
+                    .counters
+                    .bounded(progress.post(&target, &text, cancel))
                     .await
                     .map(Some),
             }
@@ -1336,10 +1408,8 @@ impl Live {
                     "gateway.progress.rendered"
                 );
             }
-            Err(category) if creating && category == DEADLINE_MISSED => {
-                breaker.orphaned(&self.transport, primitive)
-            }
-            Err(category) => breaker.failed(&self.transport, primitive, category),
+            Err(CallFailure::Late) if creating => breaker.orphaned(&self.transport, primitive),
+            Err(failure) => breaker.failed(&self.transport, primitive, failure),
         }
     }
 
@@ -1349,7 +1419,10 @@ impl Live {
             (&self.target, native_status(&*driver, &self.settings))
         {
             self.status_attempted = true;
-            let outcome = bounded(status.set(target, Status::Working)).await;
+            let outcome = self
+                .counters
+                .bounded(status.set(target, Status::Working))
+                .await;
             self.status_active = outcome.is_ok();
             self.indicator_active |= self.status_active;
             self.observe(outcome, "status");
@@ -1367,7 +1440,7 @@ impl Live {
         self.status_text = StatusTextState::Waiting;
         let driver = Arc::clone(&self.driver);
         if let (Some(target), Some(status_text)) = (&self.target, driver.status_text()) {
-            let outcome = bounded(status_text.clear(target)).await;
+            let outcome = self.counters.bounded(status_text.clear(target)).await;
             self.observe(outcome, "status_text");
         }
     }
@@ -1424,7 +1497,10 @@ impl Live {
         let cancel = self.cancel_control();
         let creating = self.message.is_none();
         let steers_at_post = self.counters.steers.load(Ordering::Relaxed);
-        let outcome = bounded(stream.show(&target, self.message.as_ref(), &text, cancel)).await;
+        let outcome = self
+            .counters
+            .bounded(stream.show(&target, self.message.as_ref(), &text, cancel))
+            .await;
         self.stream.clear();
         self.stream.cooldown(limits.min_interval);
         match outcome {
@@ -1444,13 +1520,13 @@ impl Live {
                     "gateway.progress.rendered"
                 );
             }
-            Err(category) if creating && category == DEADLINE_MISSED => {
+            Err(CallFailure::Late) if creating => {
                 self.breakers.stream.orphaned(&self.transport, "stream");
             }
-            Err(category) => self
+            Err(failure) => self
                 .breakers
                 .stream
-                .failed(&self.transport, "stream", category),
+                .failed(&self.transport, "stream", failure),
         }
     }
 
@@ -1502,6 +1578,7 @@ impl Live {
         let target = target.clone();
         let driver = Arc::clone(&self.driver);
         let transport = self.transport.clone();
+        let counters = Arc::clone(&self.counters);
         let sending = send(self);
         tokio::pin!(sending);
         loop {
@@ -1510,9 +1587,19 @@ impl Live {
                 delivered = &mut sending => return delivered,
                 () = tokio::time::sleep_until(next) => {
                     let Some(status) = driver.status() else { return sending.await };
-                    let outcome = bounded(status.set(&target, Status::Working)).await;
-                    if let Err(category) = outcome {
-                        tracing::debug!(event = "gateway_progress_rendered", %transport, primitive = "status", outcome = "error", category, "gateway.progress.rendered");
+                    let outcome = counters.bounded(status.set(&target, Status::Working)).await;
+                    if let Err(failure) = outcome {
+                        match failure {
+                            CallFailure::Skipped => {}
+                            CallFailure::Late | CallFailure::Refused(_) => tracing::debug!(
+                                event = "gateway_progress_rendered",
+                                %transport,
+                                primitive = "status",
+                                outcome = "error",
+                                category = failure.category(),
+                                "gateway.progress.rendered"
+                            ),
+                        }
                     }
                     next = next_status(every, outcome);
                 }
@@ -1568,16 +1655,16 @@ impl Live {
                     self.clear_status_text().await
                 }
             }
-            let answered = matches!(terminal, Terminal::Answered(_));
+            let replying = matches!(terminal, Terminal::Answered(_) | Terminal::Question(_));
             let delivery = self
                 .deliver_with_status(async |live| {
                     live.send_terminal(terminal, generation, streamed).await
                 })
                 .await;
             self.coordination.accept(&delivery, self.sent.take());
-            // Only an answer is reported here: a stop or failure line that couldn't be posted keeps
-            // the cause it already has.
-            if answered
+            // Only an answer or question is reported here: a stop or failure line that couldn't be
+            // posted keeps the cause it already has.
+            if replying
                 && matches!(
                     delivery,
                     Delivery::Undelivered { .. } | Delivery::Stopped { .. }
@@ -1746,12 +1833,16 @@ impl Live {
             && let Some(progress) = self.driver.progress()
         {
             let text = self.liveness.templates.working(self.detail, &self.state);
-            match bounded(progress.post(target, &text, true)).await {
+            match self
+                .counters
+                .bounded(progress.post(target, &text, true))
+                .await
+            {
                 Ok(message) => self.message = Some(message),
-                Err(category) => self
+                Err(failure) => self
                     .breakers
                     .progress
-                    .failed(&self.transport, "post", category),
+                    .failed(&self.transport, "post", failure),
             }
         }
     }
@@ -1789,19 +1880,14 @@ impl Live {
             let finalized = if self.streaming {
                 match driver.stream() {
                     Some(stream) => Some(EditFailure::of(
-                        tokio::time::timeout(
-                            CALL_DEADLINE,
-                            stream.finalize(&message, &reply, generation),
-                        )
-                        .await,
+                        within(CALL_DEADLINE, stream.finalize(&message, &reply, generation)).await,
                     )),
                     None => None,
                 }
             } else {
                 match driver.progress() {
                     Some(progress) => Some(EditFailure::of(
-                        tokio::time::timeout(CALL_DEADLINE, progress.finalize(&message, &reply))
-                            .await,
+                        within(CALL_DEADLINE, progress.finalize(&message, &reply)).await,
                     )),
                     None => None,
                 }
@@ -1828,14 +1914,19 @@ impl Live {
                     };
                 }
                 Some(Err(failure)) => {
-                    tracing::debug!(
-                        event = "gateway_progress_rendered",
-                        transport = %self.transport,
-                        primitive = "finalize",
-                        outcome = "error",
-                        category = failure.category(),
-                        "gateway.progress.rendered"
-                    );
+                    match &failure {
+                        EditFailure::Skipped => self.counters.skipped(),
+                        EditFailure::Late
+                        | EditFailure::Refused(_)
+                        | EditFailure::MayHaveLanded(_) => tracing::debug!(
+                            event = "gateway_progress_rendered",
+                            transport = %self.transport,
+                            primitive = "finalize",
+                            outcome = "error",
+                            category = failure.category(),
+                            "gateway.progress.rendered"
+                        ),
+                    }
                     let slack = matches!(message.target, LivenessTarget::Slack { .. });
                     match (failure, finalizing) {
                         // The edit may still land, so the progress message is left as it is and the
@@ -1858,7 +1949,12 @@ impl Live {
                             self.message = None;
                             return self.deliver_as(reply, finalizing).await;
                         }
-                        (EditFailure::Refused(_) | EditFailure::MayHaveLanded(_), _) => {}
+                        (
+                            EditFailure::Skipped
+                            | EditFailure::Refused(_)
+                            | EditFailure::MayHaveLanded(_),
+                            _,
+                        ) => {}
                     }
                 }
                 None => {}
@@ -1895,7 +1991,11 @@ impl Live {
         thread: &ReplyTarget,
         images: Vec<dekopon_agent::attachment::GeneratedImage>,
     ) -> Delivery {
-        let count = images.len();
+        let names: Vec<_> = images
+            .iter()
+            .enumerate()
+            .map(|(index, image)| image.filename(index))
+            .collect();
         let sent = self
             .driver
             .reply(thread, OutboundReply::with_images(String::new(), images))
@@ -1907,10 +2007,24 @@ impl Live {
                 failed_attachments: failed,
                 ..
             } => Delivery::MissingAttachments(failed),
+            Delivery::Undelivered {
+                answer:
+                    UndeliveredAnswer {
+                        fate: PostFate::Unconfirmed,
+                        ..
+                    },
+                ..
+            } => {
+                let line = format!("I may not have attached: {}.", names.join(", "));
+                Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
+                Delivery::MissingAttachments((0..names.len()).collect())
+            }
             Delivery::NotDelivered
             | Delivery::Failed { .. }
             | Delivery::Stopped { .. }
-            | Delivery::Undelivered { .. } => Delivery::MissingAttachments((0..count).collect()),
+            | Delivery::Undelivered { .. } => {
+                Delivery::MissingAttachments((0..names.len()).collect())
+            }
         }
     }
 
@@ -1921,7 +2035,7 @@ impl Live {
         let driver = Arc::clone(&self.driver);
         if self.streaming {
             if let Some(stream) = driver.stream() {
-                let outcome = bounded(stream.discard(&message)).await;
+                let outcome = self.counters.bounded(stream.discard(&message)).await;
                 self.observe(outcome, "stream-discard");
             }
             return;
@@ -1929,7 +2043,7 @@ impl Live {
         let Some(progress) = driver.progress() else {
             return;
         };
-        let outcome = bounded(progress.delete(&message)).await;
+        let outcome = self.counters.bounded(progress.delete(&message)).await;
         self.observe(outcome, "delete");
     }
 
@@ -1980,7 +2094,10 @@ impl Live {
         };
         plan.stop();
         let text = ProgressText::from(plan);
-        let outcome = bounded(progress.edit(message, &text, false)).await;
+        let outcome = self
+            .counters
+            .bounded(progress.edit(message, &text, false))
+            .await;
         self.observe(outcome, "plan-finish");
         if outcome.is_ok() {
             self.message = None;
@@ -2006,7 +2123,10 @@ impl Live {
         if self.status_attempted
             && let Some(status) = native_status(&*driver, &self.settings)
         {
-            let outcome = bounded(status.set(&target, Status::Idle)).await;
+            let outcome = self
+                .counters
+                .bounded(status.set(&target, Status::Idle))
+                .await;
             self.observe(outcome, "status");
         }
         match &mut self.reaction {
@@ -2021,12 +2141,12 @@ impl Live {
             Reaction::Finished(_) => {}
         }
         if let Some(reaction) = driver.reaction() {
-            let outcome = bounded(reaction.set(&target, false)).await;
+            let outcome = self.counters.bounded(reaction.set(&target, false)).await;
             self.observe(outcome, "reaction");
         }
     }
 
-    fn observe(&mut self, outcome: Result<(), &'static str>, primitive: &'static str) {
+    fn observe(&mut self, outcome: Result<(), CallFailure>, primitive: &'static str) {
         let breaker = match primitive {
             "typing" => &mut self.breakers.typing,
             "status" => &mut self.breakers.status,
@@ -2045,12 +2165,12 @@ impl Live {
                     "gateway.progress.rendered"
                 );
             }
-            Err(category) => breaker.failed(&self.transport, primitive, category),
+            Err(failure) => breaker.failed(&self.transport, primitive, failure),
         }
     }
 }
 
-fn next_status(every: Duration, outcome: Result<(), &'static str>) -> Instant {
+fn next_status(every: Duration, outcome: Result<(), CallFailure>) -> Instant {
     Instant::now() + if outcome.is_ok() { every } else { STATUS_RETRY }
 }
 

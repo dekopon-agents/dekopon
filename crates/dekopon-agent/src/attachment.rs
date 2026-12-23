@@ -204,7 +204,7 @@ pub trait GeneratedAssetStore: Send + Sync {
     ) -> Result<u64, BlobError>;
     fn remove(&self, id: u64) -> Result<(), BlobError>;
     fn send(&self, id: u64) -> Result<Option<GeneratedImage>, BlobError>;
-    fn delivery_failed(&self);
+    fn delivery_failed(&self, files: Vec<String>);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -373,10 +373,15 @@ type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Resu
     + Send
     + Sync;
 
+struct QueuedFile {
+    id: u64,
+    name: String,
+}
+
 #[derive(Default)]
 struct Queued {
     images: Vec<GeneratedImage>,
-    ids: Vec<u64>,
+    files: Vec<QueuedFile>,
     spent: u8,
     bytes: usize,
     finished: bool,
@@ -445,7 +450,7 @@ impl ReplyAttachments {
                 | PostError::Unavailable,
             ) => AssetDeliveryDisposition::Failed,
         };
-        self.record(&batch.ids, disposition);
+        self.record(&batch.files, disposition);
         report
     }
     pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
@@ -464,7 +469,7 @@ impl ReplyAttachments {
     fn admit(&self, id: u64) -> Result<SendOutcome, SendRefusal> {
         // Concurrent commands must not see the store's sent flag before this reply records the ID.
         let mut queued = self.queued.lock();
-        if queued.ids.contains(&id) {
+        if queued.files.iter().any(|file| file.id == id) {
             return Ok(SendOutcome::AlreadyQueued);
         }
         let mut image = match self.registrar.send(id) {
@@ -496,10 +501,11 @@ impl ReplyAttachments {
                 queued.bytes = size;
             }
         }
-        queued.ids.push(id);
+        let name = image.filename(queued.files.len());
+        queued.files.push(QueuedFile { id, name });
         image.chat_asset = Some(id);
         queued.images.push(image);
-        Ok(SendOutcome::Queued(queued.ids.len()))
+        Ok(SendOutcome::Queued(queued.files.len()))
     }
     pub fn receive(
         &self,
@@ -541,7 +547,8 @@ impl ReplyAttachments {
                     note.push_str(&format!(
                         "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
                     ));
-                    self.registrar.delivery_failed();
+                    self.registrar
+                        .delivery_failed(vec![format!("chat-asset:{id}")]);
                 }
             }
         }
@@ -567,11 +574,11 @@ impl ReplyAttachments {
             return;
         }
         queued.finished = true;
-        self.record(&queued.ids, disposition);
+        self.record(&queued.files, disposition);
     }
-    fn record(&self, ids: &[u64], disposition: AssetDeliveryDisposition) {
-        let mut undelivered = false;
-        for (index, id) in ids.iter().enumerate() {
+    fn record(&self, files: &[QueuedFile], disposition: AssetDeliveryDisposition) {
+        let mut undelivered = Vec::new();
+        for (index, QueuedFile { id, name }) in files.iter().enumerate() {
             let error = match &disposition {
                 AssetDeliveryDisposition::Abandoned => Some("turn ended before reply"),
                 AssetDeliveryDisposition::Failed => Some("delivery failed"),
@@ -580,11 +587,13 @@ impl ReplyAttachments {
                     failed.contains(&index).then_some("upload failed")
                 }
             };
-            undelivered |= error.is_some();
+            if error.is_some() {
+                undelivered.push(format!("{name} (chat-asset:{id})"));
+            }
             tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
         }
-        if undelivered {
-            self.registrar.delivery_failed();
+        if !undelivered.is_empty() {
+            self.registrar.delivery_failed(undelivered);
         }
     }
 }
@@ -1085,7 +1094,7 @@ mod tests {
                     AssetEncoding::Identity,
                 )))
             }
-            fn delivery_failed(&self) {}
+            fn delivery_failed(&self, _: Vec<String>) {}
         }
         let capture = CaptureLayer::workspace();
         let _guard = tracing_subscriber::registry()
@@ -1177,7 +1186,7 @@ mod tests {
             fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
                 GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
             }
-            fn delivery_failed(&self) {}
+            fn delivery_failed(&self, _: Vec<String>) {}
         }
         let queue = ReplyAttachments::new(
             AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),

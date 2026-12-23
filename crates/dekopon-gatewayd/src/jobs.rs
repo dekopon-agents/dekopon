@@ -4,22 +4,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dekopon_agent::arrival::{AnswerBy, Arrival as _, Cause, RunsAs, Shown};
 use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
-use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
+use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
 use dekopon_core::{
     AgentId,
     spool::{CopyStatus, Receipt},
 };
 use dekopon_process::{
-    CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
+    CallBudget, CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
 use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
     JobRoom, JobSeed, JobWait,
 };
+use tokio::sync::oneshot;
 
 use crate::{
     asset::{AssetAccess, SessionAssets},
@@ -60,9 +62,29 @@ enum Stop {
     Shutdown,
 }
 
+#[derive(Clone)]
+pub(crate) enum MayAsk {
+    Granted(CallBudget),
+    Ungranted,
+}
+
+impl MayAsk {
+    fn answers(&self) -> AnswerBy {
+        match self {
+            Self::Granted(calls) if !calls.is_spent() => AnswerBy::Message,
+            Self::Granted(_) | Self::Ungranted => AnswerBy::FinalAnswer,
+        }
+    }
+}
+
+struct Attached {
+    child: Weak<Subagent>,
+    may_ask: MayAsk,
+}
+
 enum RowState {
     Running {
-        subagents: Vec<Weak<Subagent>>,
+        subagents: Vec<Attached>,
         progress: JobProgress,
     },
     Finished {
@@ -75,7 +97,7 @@ enum RowState {
 struct Row {
     id: JobId,
     owner: JobOwner,
-    conversation: Conversation,
+    anchor: Anchor,
     text: Arc<str>,
     state: RowState,
     started: Instant,
@@ -84,6 +106,7 @@ struct Row {
     ended_by_invitation: bool,
     unstopped_work: Option<Arc<WorkScope>>,
     cancel: Option<CancelHandle>,
+    stopped: CancelSignal,
     stop: Option<Stop>,
     stopped_by_owner: bool,
     waiters: usize,
@@ -94,7 +117,7 @@ impl Row {
     fn is_stopped_by(&self, request: &CancelRequest) -> bool {
         self.owner.transport == request.transport
             && self.owner.subject == request.subject
-            && request.place.is(&self.conversation)
+            && request.place.is(self.anchor.conversation())
     }
 
     fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
@@ -114,12 +137,47 @@ impl Row {
         }
     }
 
-    fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
+    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, &MayAsk)> {
         let children = match &self.state {
             RowState::Running { subagents, .. } => subagents.as_slice(),
             RowState::Finished { .. } => &[],
         };
-        children.iter().filter_map(Weak::upgrade)
+        children
+            .iter()
+            .filter_map(|entry| Some((entry.child.upgrade()?, &entry.may_ask)))
+    }
+
+    fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
+        self.attached().map(|(child, _)| child)
+    }
+
+    fn invitation_ended(&self) -> bool {
+        self.invitation
+            .as_ref()
+            .is_some_and(|invitation| invitation.signal.is_cancelled())
+    }
+
+    fn takes_questions(&self) -> Result<(), MessageRefusal> {
+        if self.invitation_ended() {
+            return Err(MessageRefusal::InvitationEnded);
+        }
+        match self.state {
+            RowState::Running { .. } if self.stop.is_none() => {}
+            RowState::Running { .. } | RowState::Finished { .. } => {
+                return Err(MessageRefusal::ParentBusy);
+            }
+        }
+        if self.waiters > 0 {
+            return Err(MessageRefusal::ParentWaiting);
+        }
+        Ok(())
+    }
+
+    fn answers(&self, may_ask: &MayAsk) -> AnswerBy {
+        match self.takes_questions() {
+            Ok(()) => may_ask.answers(),
+            Err(_not_now) => AnswerBy::FinalAnswer,
+        }
     }
 
     fn summary(&self, now: Instant) -> JobSummary {
@@ -161,7 +219,7 @@ impl Table {
         self.rows.push_back_mut(Row {
             id,
             owner,
-            conversation: anchor.conversation().clone(),
+            anchor: anchor.clone(),
             text,
             state,
             started,
@@ -170,6 +228,7 @@ impl Table {
             ended_by_invitation: false,
             unstopped_work: None,
             cancel: None,
+            stopped: CancelSignal::never(),
             stop: None,
             stopped_by_owner: false,
             waiters: 0,
@@ -218,8 +277,8 @@ pub(crate) struct Jobs {
     permits: Semaphore<Refuse>,
     maximum: usize,
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
-    notices: Sender<InboundMessage, Refuse>,
-    notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<InboundMessage>>>,
+    notices: Sender<Arrived, Refuse>,
+    notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<Arrived>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
 }
@@ -258,7 +317,9 @@ impl Jobs {
         reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
-        let (notices, receiver) = dekopon_concurrency::Queue::refusing("jobs.notices", maximum);
+        // Every running job can have a question and then its result waiting.
+        let (notices, receiver) =
+            dekopon_concurrency::Queue::refusing("jobs.notices", maximum.saturating_mul(2));
         Self {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
@@ -300,11 +361,16 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn take_notices(&self) -> dekopon_concurrency::Receiver<InboundMessage> {
+    pub(crate) fn take_arrivals(&self) -> dekopon_concurrency::Receiver<Arrived> {
         self.notice_receiver
             .lock()
             .take()
             .expect("one serve loop owns job notices")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_notices(&self) -> tests::Notices {
+        tests::Notices(self.take_arrivals())
     }
 
     #[cfg(test)]
@@ -370,6 +436,7 @@ impl Jobs {
         );
         row.invitation = invitation.cloned();
         row.cancel = Some(handle);
+        row.stopped = signal.clone();
         let id = row.id;
         drop(table);
         Ok(Admitted {
@@ -393,12 +460,7 @@ impl Jobs {
         let id = run.id;
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
-            if row.stop.is_none()
-                && row
-                    .invitation
-                    .as_ref()
-                    .is_some_and(|invitation| invitation.signal.is_cancelled())
-            {
+            if row.stop.is_none() && row.invitation_ended() {
                 row.stop = Some(Stop::Cancelled);
                 row.ended_by_invitation = true;
                 // Who ended the invitation, and where, arrives with `cancel_invitation`.
@@ -483,9 +545,11 @@ impl Jobs {
                 if let MessageId::Job { receipt, .. } = &mut message.message_id {
                     *receipt = Some(JobNotice { result, metadata });
                 }
-                if let Err(error) = self.notices.try_send(message)
-                    && let Some(notice) = Notice::of(&error.into_inner())
+                let notice = Notice::of(&message);
+                if let Err(error) = self.notices.try_send(Arrived::Finished(message))
+                    && let Some(notice) = notice
                 {
+                    tracing::debug!(%error, job.id = %id, "gateway.job.notice.unsent");
                     notice.record("dropped");
                 }
             }
@@ -665,29 +729,79 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn attach(&self, id: JobId, child: &Arc<Subagent>) {
+    pub(crate) fn attach(&self, id: JobId, child: &Arc<Subagent>, may_ask: &MayAsk) -> AnswerBy {
         let mut table = self.table.lock();
-        match table.rows.iter_mut().find(|row| row.id == id) {
-            Some(Row {
+        let Some(row) = table.rows.iter_mut().find(|row| row.id == id) else {
+            child.stop();
+            return AnswerBy::FinalAnswer;
+        };
+        match row {
+            Row {
                 state: RowState::Running { subagents, .. },
                 stop: None,
                 ..
-            }) => {
-                subagents.retain(|entry| entry.strong_count() != 0);
-                subagents.push(Arc::downgrade(child));
+            } => {
+                subagents.retain(|entry| entry.child.strong_count() != 0);
+                subagents.push(Attached {
+                    child: Arc::downgrade(child),
+                    may_ask: may_ask.clone(),
+                });
             }
-            Some(_) | None => child.stop(),
+            Row { .. } => child.stop(),
         }
+        row.answers(may_ask)
+    }
+
+    pub(crate) fn only_the_parent(&self, id: JobId, calls: &CallBudget) -> MessageRefusal {
+        let table = self.table.lock();
+        let row = table.rows.iter().find(|row| row.id == id);
+        match row.map(Row::takes_questions) {
+            Some(Ok(())) if !calls.is_spent() => MessageRefusal::ParentOnly,
+            Some(Ok(()) | Err(_)) | None => MessageRefusal::NoJobs,
+        }
+    }
+
+    pub(crate) fn ask(
+        &self,
+        id: JobId,
+        text: String,
+        asked_in: Option<TraceParent>,
+    ) -> Result<oneshot::Receiver<Landed>, MessageRefusal> {
+        if text.trim().is_empty() {
+            return Err(MessageRefusal::MissingText);
+        }
+        let (anchor, stopped) = {
+            let table = self.table.lock();
+            let row = table
+                .rows
+                .iter()
+                .find(|row| row.id == id)
+                .ok_or(MessageRefusal::ParentBusy)?;
+            row.takes_questions()?;
+            (row.anchor.clone(), row.stopped.clone())
+        };
+        let (landed, answer) = oneshot::channel();
+        let question = Question {
+            message: anchor.question_inbound(id, text, asked_in, stopped),
+            landed,
+        };
+        self.notices
+            .try_send(Arrived::Asked(question))
+            .map_err(|error| {
+                tracing::debug!(%error, job.id = %id, "gateway.question.unsent");
+                MessageRefusal::ParentBusy
+            })?;
+        Ok(answer)
     }
 
     pub(crate) fn message(
         &self,
         scope: &dekopon_broker_protocol::gateway_control::Scope,
         id: JobId,
-        message: crate::session::FromParent,
+        text: &str,
+        when: crate::session::When,
     ) -> Result<Reached, MessageRefusal> {
-        use dekopon_agent::arrival::{Arrival as _, Shown};
-        if message.text.trim().is_empty() {
+        if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
         }
         let owner = JobOwner {
@@ -722,20 +836,32 @@ impl Jobs {
                 RowState::Running { subagents, .. } if subagents.is_empty() => {
                     return Err(MessageRefusal::NotStarted(id));
                 }
-                RowState::Running { .. } => row.live().collect(),
+                RowState::Running { .. } => row
+                    .attached()
+                    .map(|(child, may_ask)| (child, row.answers(may_ask)))
+                    .collect(),
             }
         };
-        let lands = message.lands();
-        let text = Shown::new(
-            message
-                .words()
-                .at_arrival()
-                .ok_or(MessageRefusal::MissingText)?,
-        );
+        let who = RunsAs {
+            person: scope.subject.clone(),
+            agent: scope.agent.clone(),
+            cause: Cause::Asked,
+        };
         let mut accepted = 0;
         let mut full = 0;
-        for child in children {
-            match child.arrive(&lands, &text) {
+        for (child, answers) in children {
+            let message = crate::session::FromParent {
+                who: who.clone(),
+                text: text.to_owned(),
+                when,
+                answers,
+            };
+            let lands = message.lands();
+            let shown = message
+                .words()
+                .at_arrival()
+                .ok_or(MessageRefusal::MissingText)?;
+            match child.arrive(&lands, &Shown::new(shown)) {
                 Ok(()) => accepted += 1,
                 Err(Refused::Full) => full += 1,
                 Err(Refused::Finished) => {}
@@ -768,6 +894,61 @@ pub(crate) enum MessageRefusal {
     Full(JobId),
     #[error("the message is empty; include text after the job number")]
     MissingText,
+    #[error("no agent started you, so 0 reaches nobody; use a job number from jobs")]
+    NoParent,
+    #[error("--steer reaches only a subagent; send this to 0 without it")]
+    SteeredParent,
+    #[error("a subagent has no jobs of its own; put this in your final answer")]
+    NoJobs,
+    #[error("a subagent has no jobs of its own; send this to 0, the agent that started you")]
+    ParentOnly,
+    #[error(
+        "the script that started you is waiting for you to finish; put this in your final answer"
+    )]
+    ParentWaiting,
+    #[error("your parent agent is not taking messages now; put this in your final answer")]
+    ParentBusy,
+    #[error(
+        "the invitation your parent agent worked under has ended; put this in your final answer"
+    )]
+    InvitationEnded,
+}
+
+pub(crate) enum Arrived {
+    Finished(InboundMessage),
+    Asked(Question),
+}
+
+pub(crate) struct Question {
+    pub(crate) message: InboundMessage,
+    pub(crate) landed: oneshot::Sender<Landed>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Landed {
+    NextStep,
+    NextTurn,
+    NewTurn,
+}
+
+impl Landed {
+    pub(crate) const fn report(self) -> &'static str {
+        match self {
+            Self::NextStep => {
+                "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer"
+            }
+            Self::NextTurn => "your parent agent reads this in its next turn",
+            Self::NewTurn => "your parent agent is starting a turn with this",
+        }
+    }
+
+    pub(crate) const fn delivery(self) -> &'static str {
+        match self {
+            Self::NextStep => "steered",
+            Self::NextTurn => "queued",
+            Self::NewTurn => "new-turn",
+        }
+    }
 }
 
 pub(crate) struct Admitted {
@@ -850,6 +1031,7 @@ impl Notice {
             | MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
+            | MessageId::Subagent { .. }
             | MessageId::Wake { .. } => None,
         }
     }
@@ -986,7 +1168,10 @@ impl JobContext {
             MessageId::Native(id) | MessageId::QuestionAnswer(id) | MessageId::Follow(id, _) => {
                 crate::session::delivery_identity(message, id, &anchor.claim(Trigger::Job))
             }
-            MessageId::Job { .. } | MessageId::Wake { .. } | MessageId::Github(_) => None,
+            MessageId::Job { .. }
+            | MessageId::Subagent { .. }
+            | MessageId::Wake { .. }
+            | MessageId::Github(_) => None,
         };
         Self {
             jobs,
@@ -1437,7 +1622,7 @@ impl JobControl for JobContext {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use dekopon_broker_protocol::{
         Attestation, ChatTransportKind, FrameLimits, SendDecision, SendGate,
@@ -1533,6 +1718,34 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) struct Notices(pub(crate) dekopon_concurrency::Receiver<Arrived>);
+
+    impl Notices {
+        pub(crate) async fn question(&mut self) -> Question {
+            match self.0.recv().await.expect("a question") {
+                Arrived::Asked(question) => question,
+                Arrived::Finished(notice) => panic!("a result: {}", notice.text),
+            }
+        }
+
+        fn finished(arrived: Arrived) -> InboundMessage {
+            match arrived {
+                Arrived::Finished(notice) => notice,
+                Arrived::Asked(question) => panic!("a question: {}", question.message.text),
+            }
+        }
+
+        pub(crate) async fn recv(&mut self) -> Option<InboundMessage> {
+            self.0.recv().await.map(Self::finished)
+        }
+
+        pub(crate) fn try_recv(
+            &mut self,
+        ) -> Result<InboundMessage, tokio::sync::mpsc::error::TryRecvError> {
+            self.0.try_recv().map(Self::finished)
+        }
+    }
+
     pub(crate) struct Job {
         pub(crate) fixture: Fixture,
         broker: Broker,
@@ -1547,6 +1760,55 @@ pub(crate) mod tests {
             let job = Self::start(quiet(), |context| context).await;
             let (claim, invocation) = job.run();
             (job, scope_of(&claim, "alice", &invocation))
+        }
+
+        pub(crate) async fn invited() -> (
+            Self,
+            dekopon_broker_protocol::gateway_control::Scope,
+            dekopon_process::CancelHandle,
+        ) {
+            let (withdraw, signal) = CancelSignal::pair();
+            let invitation = crate::follow::RunningInvitation {
+                key: "follow".to_owned(),
+                id: 1,
+                signal,
+                gate: SendGate::new(
+                    Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
+                        "room.writes",
+                        (),
+                    )),
+                    || SendDecision::Admit,
+                ),
+            };
+            let job = Self::start(quiet(), |context| context.with_invitation(Some(invitation)));
+            let job = job.await;
+            let (claim, invocation) = job.run();
+            (job, scope_of(&claim, "alice", &invocation), withdraw)
+        }
+
+        pub(crate) async fn while_waited_for<T>(&self, during: impl Future<Output = T>) -> T {
+            let release = Arc::new(AtomicBool::new(false));
+            let (waiting, entered) = oneshot::channel();
+            let waiter = tokio::task::spawn_blocking({
+                let (jobs, owner) = (Arc::clone(&self.jobs), self.owner.clone());
+                let release = Arc::clone(&release);
+                let waiting = std::cell::Cell::new(Some(waiting));
+                move || {
+                    let id = jobs.list(&owner)[0].id;
+                    jobs.wait(&owner, &[id], &|| {
+                        if let Some(waiting) = waiting.take() {
+                            waiting.send(()).unwrap();
+                        }
+                        !release.load(Ordering::SeqCst)
+                    })
+                    .len()
+                }
+            });
+            entered.await.unwrap();
+            let result = during.await;
+            release.store(true, Ordering::SeqCst);
+            assert_eq!(waiter.await.unwrap(), 1);
+            result
         }
 
         async fn start(
@@ -1713,7 +1975,6 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_job_stop_wins_over_a_pending_steer() {
-        use dekopon_agent::arrival::{Cause, RunsAs};
         let (job, scope) = Job::with_call().await;
         let parent = job.fixture.live.parent(&scope).unwrap();
         let children = Arc::clone(&job.fixture.children);
@@ -1724,16 +1985,9 @@ pub(crate) mod tests {
         });
         job.fixture.script.entered().await;
         let id = job.jobs.list(&job.owner)[0].id;
-        let message = crate::session::FromParent {
-            who: RunsAs {
-                person: scope.subject.clone(),
-                agent: scope.agent.clone(),
-                cause: Cause::Asked,
-            },
-            text: "redirect".into(),
-            when: crate::session::When::Interrupt,
-        };
-        assert_eq!(job.jobs.message(&scope, id, message).unwrap().accepted, 1);
+        let steer = crate::session::When::Interrupt;
+        let reached = job.jobs.message(&scope, id, "redirect", steer).unwrap();
+        assert_eq!(reached.accepted, 1);
         assert!(settled(|| job.fixture.script.stopped()).await);
         job.jobs.kill(&job.owner, id).unwrap();
         job.fixture.script.release.notify_one();

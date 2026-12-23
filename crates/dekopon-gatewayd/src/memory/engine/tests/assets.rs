@@ -959,8 +959,8 @@ async fn an_image_model_removed_by_reload_stops_only_nonfinal_asset_parts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_document_at_the_attachment_ceiling_reaches_the_summary_model_whole() {
-    let size = dekopon_model::asset::MAX_ATTACHMENT_BYTES;
+async fn a_document_over_the_image_and_invocation_limits_reaches_the_summary_model_whole() {
+    let size = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES + 1;
     let world = World::with_budget(size);
     let mut document = b"%PDF-1.4".to_vec();
     document.resize(size, b' ');
@@ -984,6 +984,25 @@ async fn a_document_at_the_attachment_ceiling_reaches_the_summary_model_whole() 
         world.slots(&header, 0),
         [Slot::Generated("a scanne".into())]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_too_large_to_look_at_never_reaches_the_summary_model() {
+    let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+    let world = World::with_budget(4 * limit);
+    let fits = world.arrive(&["image/png"], Some(&vec![0; limit]), 1);
+    let over = world.arrive(&["image/png"], Some(&vec![1; limit + 1]), 1);
+    let script = world.run(&fits, 0, [Action::Text("a photo")]).await;
+    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
+    let script = world.run(&over, 0, []).await;
+    assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(world.slots(&over, 0), [Slot::Queued]);
+    assert!(matches!(
+        world
+            .store
+            .summary_input(&world.access, over.arrived[0].number, AssetKind::Image),
+        Err(crate::asset::NotReadable::LargeImage)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

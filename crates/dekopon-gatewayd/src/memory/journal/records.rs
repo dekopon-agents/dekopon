@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use super::{Journal, JournalError};
 use crate::memory::engine::Replacement;
 use crate::memory::record::{
-    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage,
-    Slot, SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
+    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId,
+    RetirementTold, RoomMessage, Slot, SlotLine, Subject, SummaryError, SummaryFailure,
+    SummaryPlan, TurnId, TurnRecord,
 };
 
 const BUFFER: usize = 64 * 1024;
@@ -33,6 +34,8 @@ pub(crate) struct Header {
     pub room_message: Option<RoomMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retirements_told: Vec<RetirementTold>,
     pub model: ModelKey,
     pub summaries: Vec<Slot>,
     pub plan: Option<SummaryPlan>,
@@ -554,6 +557,7 @@ pub(super) fn encode_record(
         grant: record.grant.clone(),
         room_message: record.room_message.clone(),
         next_notice: record.next_notice.clone(),
+        retirements_told: record.retirements_told.clone(),
         model: record.model.clone(),
         summaries: record.summaries.clone(),
         plan: record.plan.clone(),
@@ -825,6 +829,7 @@ impl Journal {
     ) -> Result<Adopted, JournalError> {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
+        let mut assets = super::AssetSync::new(self);
         let mut adopted = Adopted::default();
         let mut spools = Vec::new();
         let mut requeued = Vec::new();
@@ -838,6 +843,7 @@ impl Journal {
         let path = self.path(into);
         let held = match self.record_snapshot(into, false) {
             Err(JournalError::Corrupt) => {
+                assets.changed.insert(into.to_owned());
                 super::reset_file(&path);
                 None
             }
@@ -874,6 +880,7 @@ impl Journal {
             return Ok(adopted);
         }
         let next_asset_id = order_room_rows(&mut rows)?;
+        assets.changed.insert(into.to_owned());
         let destination = held.as_ref().and_then(|snapshot| snapshot.records.last());
         let first = held
             .as_ref()
@@ -967,7 +974,7 @@ impl Journal {
             tasks: requeued,
         });
         if let Some((agent, _)) = into.split_once('/') {
-            self.enforce_agent_cap(agent, requeue, &mut retired)?;
+            self.enforce_agent_cap(agent, requeue, &mut assets, &mut retired)?;
         }
         Ok(adopted)
     }

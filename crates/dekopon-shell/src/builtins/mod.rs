@@ -220,6 +220,51 @@ impl Builtin {
             | Self::Xargs => None,
         }
     }
+    const fn offered_for(self) -> &'static [&'static str] {
+        match self {
+            Self::Ask => &[crate::question::CAPABILITY],
+            Self::Wake => crate::wake::CAPABILITIES,
+            Self::Awk
+            | Self::Echo
+            | Self::Printf
+            | Self::Test
+            | Self::TestBracket
+            | Self::True
+            | Self::False
+            | Self::Progress
+            | Self::Sleep
+            | Self::Cat
+            | Self::Jobs
+            | Self::Wait
+            | Self::Kill
+            | Self::Cap
+            | Self::Head
+            | Self::Tail
+            | Self::Grep
+            | Self::Sed
+            | Self::Cut
+            | Self::Uniq
+            | Self::Wc
+            | Self::Sort
+            | Self::Jq
+            | Self::Base64
+            | Self::Xargs => &[],
+        }
+    }
+}
+
+pub struct BuiltinPage {
+    pub name: &'static str,
+    pub text: String,
+    pub offered_for: &'static [&'static str],
+}
+
+pub fn builtin_pages() -> impl Iterator<Item = BuiltinPage> {
+    BUILTINS.iter().map(|(builtin, name, help)| BuiltinPage {
+        name,
+        text: help_text(name, help, builtin.operand_help()),
+        offered_for: builtin.offered_for(),
+    })
 }
 
 pub(crate) fn lookup(name: &str) -> Option<Builtin> {
@@ -278,12 +323,16 @@ pub(crate) fn parse_flags(
         })
 }
 
-pub(crate) fn help_result(name: &str, help: &str, operand: Option<&str>) -> CommandResult {
+fn help_text(name: &str, help: &str, operand: Option<&str>) -> String {
     let help = if help.is_empty() { "no flags" } else { help };
-    CommandResult::value(Value::String(match operand {
+    match operand {
         Some(operand) => format!("{name}: {help}\n{operand}"),
         None => format!("{name}: {help}"),
-    }))
+    }
+}
+
+pub(crate) fn help_result(name: &str, help: &str, operand: Option<&str>) -> CommandResult {
+    CommandResult::value(Value::String(help_text(name, help, operand)))
 }
 
 #[cfg(test)]
@@ -567,9 +616,11 @@ mod tests {
 
     #[test]
     fn every_builtin_answers_help_at_exit_zero_before_its_own_usage_rules_apply() {
-        for name in names() {
+        for page in super::builtin_pages() {
+            let name = page.name;
             let outcome = Interpreter::new(Limits::default(), crate::test_threads())
                 .run(&format!("{name} --help"), &NoCapabilities);
+            assert_eq!(outcome.output, page.text);
             assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{name}: {outcome:?}");
             assert!(
                 outcome.output.starts_with(&format!("{name}: ")),
@@ -729,7 +780,7 @@ impl RejectedCommand {
                 "`bg` is excluded: jobs run detached and report when they finish; use `wait %N`"
             }
             Self::Declare => {
-                "`declare` is excluded: arrays and maps are real JSON values here, so `declare -A` has nothing to declare"
+                "`declare` is excluded: make an array with `a=(x y)`; there are no maps, so keep JSON text in a variable and read a field with `echo \"$m\" | jq -r .key`"
             }
             Self::Export => "`export` is excluded: there is no process environment to export into",
         }

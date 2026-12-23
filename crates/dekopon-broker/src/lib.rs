@@ -33,6 +33,7 @@ pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
 mod credentials;
 mod egress;
+mod question;
 mod vm_preconditions;
 pub use vm_preconditions::{IssuedToken, VmLoginError};
 
@@ -71,7 +72,7 @@ use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
     ProviderCapability, ProviderManifest, StorageRejection,
 };
-use dekopon_broker_protocol::gateway_control::{ConfirmedKey, Scope};
+use dekopon_broker_protocol::gateway_control::{ConfirmedKey, MAIL_WHO_OPERATION, Scope};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatMemorySurface, ChatScopeClaim, ChatTransportKind,
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
@@ -101,6 +102,7 @@ use dekopon_storage_host::{
     StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
     WorkspaceError,
 };
+pub use question::ForeignCapability;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -948,6 +950,11 @@ impl fmt::Debug for SecretMaterial {
 #[async_trait]
 pub trait SecretResolver: Send + Sync + fmt::Debug {
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError>;
+
+    // A resolver whose `resolve` returns `SecretMaterial::control` returns the same operations here.
+    fn control_operations(&self, _secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
+        None
+    }
 
     async fn vm_login(&self, _secret: &SecretDrn) -> Result<IssuedToken, VmLoginError> {
         Err(VmLoginError::Unavailable)
@@ -2257,6 +2264,24 @@ impl Broker {
         )
     }
 
+    fn request_policy(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+    ) -> RequestPolicy {
+        RequestPolicy {
+            engine: Arc::clone(&self.policy),
+            request: PolicyRequest {
+                principal: context.principal().clone(),
+                target: set.policy_target(capability),
+                context: policy_context(context),
+            },
+            space: context.space.clone(),
+            github: context.chat_scope().and_then(|scope| scope.github.clone()),
+        }
+    }
+
     fn evaluate(
         policy: &PolicyEngine,
         request: PolicyRequest,
@@ -3017,6 +3042,17 @@ impl Broker {
         .await
     }
 
+    pub fn workspace_isolations(
+        &self,
+        capabilities: &[AvailableCapability],
+    ) -> impl Iterator<Item = PoolIsolation> {
+        capabilities.iter().filter_map(|available| {
+            self.constraints
+                .get(&available.capability.id)?
+                .workspace_isolation()
+        })
+    }
+
     pub fn session_workspaces(
         &self,
         peer: &AuthenticatedContext,
@@ -3039,12 +3075,8 @@ impl Broker {
             channel: scope.conversation.id.clone(),
             thread: scope.conversation.thread.clone(),
         };
-        let pools: std::collections::HashSet<_> = capabilities
-            .iter()
-            .filter_map(|available| {
-                let set = self.constraints.get(&available.capability.id)?;
-                set.workspace_isolation()
-            })
+        let pools: std::collections::HashSet<_> = self
+            .workspace_isolations(capabilities)
             .map(|isolation| {
                 PoolIdentity::new(
                     claim.agent.as_str(),
@@ -4087,6 +4119,39 @@ impl Broker {
         })
     }
 
+    fn control_scope(
+        &self,
+        context: &AuthenticatedContext,
+        invocation: &InvocationId,
+        capability: &CapabilityId,
+        grant: &SecretUseGrant,
+        operations: &BTreeMap<String, Arc<str>>,
+    ) -> Option<(Arc<str>, Scope)> {
+        let operation = Arc::clone(operations.get(&grant.binding_id)?);
+        let chat = context
+            .chat_scope()
+            .filter(|chat| chat.transport.as_str() != CONSOLE_SMOKE_TRANSPORT)?;
+        let agent = match context.actor() {
+            Actor::Agent { agent } => agent.clone(),
+            Actor::Human { .. } | Actor::Service { .. } => return None,
+        };
+        let provider = (*operation == *MAIL_WHO_OPERATION)
+            .then(|| self.constraints.get(capability))
+            .flatten()
+            .map(|set| set.provider.clone());
+        let scope = Scope {
+            principal: context.principal().clone(),
+            subject: context.attested_subject()?.clone(),
+            agent,
+            transport: chat.transport.clone(),
+            transport_kind: chat.kind,
+            conversation: chat.conversation.clone(),
+            invocation: invocation.clone(),
+            provider,
+        };
+        Some((operation, scope))
+    }
+
     async fn resolve_credential(
         &self,
         context: &AuthenticatedContext,
@@ -4118,29 +4183,9 @@ impl Broker {
             .map_err(|source| CredentialFailure::resolution(secret, source))?;
         let unusable = |source| CredentialFailure::material(secret, source);
         if let Some(ControlSigning { key, operations }) = control {
-            let operation = operations
-                .get(&grant.binding_id)
-                .cloned()
+            let (operation, scope) = self
+                .control_scope(context, invocation, capability, grant, &operations)
                 .ok_or(CredentialFailure::Binding)?;
-            let chat = context.chat_scope().ok_or(CredentialFailure::Binding)?;
-            if chat.transport.as_str() == CONSOLE_SMOKE_TRANSPORT {
-                return Err(CredentialFailure::Binding);
-            }
-            let Actor::Agent { agent } = context.actor() else {
-                return Err(CredentialFailure::Binding);
-            };
-            let scope = Scope {
-                principal: context.principal().clone(),
-                subject: context
-                    .attested_subject()
-                    .ok_or(CredentialFailure::Binding)?
-                    .clone(),
-                agent: agent.clone(),
-                transport: chat.transport.clone(),
-                transport_kind: chat.kind,
-                conversation: chat.conversation.clone(),
-                invocation: invocation.clone(),
-            };
             let issue = Arc::new(move |origin: &str, window, body_sha256| {
                 match key.sign_http(origin, &operation, &scope, window, body_sha256) {
                     Ok(token) => Some(token),
@@ -4336,7 +4381,7 @@ impl Broker {
         )
         .with_secret_use(secret_use);
         let request_authorizer = set.constraints.http.as_ref().map(|_| {
-            let policy = Arc::clone(&self.policy);
+            let policy = self.request_policy(context, &capability, &set);
             let principal = context.principal().clone();
             let actor = context.actor().clone();
             let via = context.via().cloned();
@@ -4344,49 +4389,12 @@ impl Broker {
             let provider = set.provider.clone();
             let broker_principal = self.broker_principal.clone();
             let policy_digest = self.policy_digest.clone();
-            let effect = set.effect;
-            let risk = set.risk;
             let invocation = invocation_id.clone();
             let capability = capability.clone();
             let authority = authority.clone();
-            let space = context.space.clone();
-            let github = context.chat_scope().and_then(|scope| scope.github.clone());
-            let context = policy_context(context);
             let sequence = std::sync::atomic::AtomicUsize::new(0);
             Arc::new(move |facts: dekopon_broker_host::HttpRequestFacts| {
-                let request = PolicyRequest {
-                    principal: principal.clone(),
-                    target: PolicyTarget::Capability {
-                        capability: capability.clone(),
-                        provider: provider.clone(),
-                        effect,
-                        risk,
-                    },
-                    context: context.clone(),
-                };
-                let facts = dekopon_policy::HttpRequestFacts {
-                    method: facts.method,
-                    host: facts.host,
-                    path: facts.path,
-                    query: facts.query,
-                    headers: facts.headers,
-                    body: facts.body.map_or(
-                        dekopon_policy::RequestBody::Streamed,
-                        dekopon_policy::RequestBody::Buffered,
-                    ),
-                    content_type: facts.content_type,
-                };
-                // Cedar measures its recursion reserve against stacker's thread bounds, which a
-                // Wasmtime fiber stack falls outside, so it evaluates on a segment stacker tracks.
-                let result = stacker::grow(POLICY_STACK_BYTES, || {
-                    Self::evaluate(
-                        &policy,
-                        request,
-                        Some(facts),
-                        space.as_ref(),
-                        github.as_ref(),
-                    )
-                });
+                let result = policy.decide(facts);
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
                 authority.github_denial = result.github_denial.clone();
@@ -4409,6 +4417,7 @@ impl Broker {
                 }
                 let reason =
                     (!result.allowed).then(|| denial_reason(&result, "policy-denied").to_owned());
+                let verdict = result.verdict();
                 emit_audit_event(&AuditEvent::Decision {
                     authority,
                     invocation: invocation.clone(),
@@ -4432,13 +4441,7 @@ impl Broker {
                     storage_scope_commitment: None,
                     storage: None,
                 });
-                if result.policy.allowed {
-                    Ok(())
-                } else if result.policy.errors_present {
-                    Err(dekopon_broker_host::RequestRefusal::PolicyError)
-                } else {
-                    Err(dekopon_broker_host::RequestRefusal::Forbid)
-                }
+                verdict
             }) as dekopon_broker_host::RequestAuthorizer
         });
         let (authorized, digest) =
@@ -5360,6 +5363,54 @@ struct EvaluatedDecision {
     policy: PolicyDecision,
     space: Option<SpaceDecision>,
 }
+
+impl EvaluatedDecision {
+    const fn verdict(&self) -> Result<(), dekopon_broker_host::RequestRefusal> {
+        if self.policy.allowed {
+            Ok(())
+        } else if self.policy.errors_present {
+            Err(dekopon_broker_host::RequestRefusal::PolicyError)
+        } else {
+            Err(dekopon_broker_host::RequestRefusal::Forbid)
+        }
+    }
+}
+
+struct RequestPolicy {
+    engine: Arc<PolicyEngine>,
+    request: PolicyRequest,
+    space: Option<PrincipalId>,
+    github: Option<dekopon_core::github::GithubBatch>,
+}
+
+impl RequestPolicy {
+    fn decide(&self, facts: dekopon_broker_host::HttpRequestFacts) -> EvaluatedDecision {
+        let facts = dekopon_policy::HttpRequestFacts {
+            method: facts.method,
+            host: facts.host,
+            path: facts.path,
+            query: facts.query,
+            headers: facts.headers,
+            body: facts.body.map_or(
+                dekopon_policy::RequestBody::Streamed,
+                dekopon_policy::RequestBody::Buffered,
+            ),
+            content_type: facts.content_type,
+        };
+        // Cedar measures its recursion reserve against stacker's thread bounds, which a
+        // Wasmtime fiber stack falls outside, so it evaluates on a segment stacker tracks.
+        stacker::grow(POLICY_STACK_BYTES, || {
+            Broker::evaluate(
+                &self.engine,
+                self.request.clone(),
+                Some(facts),
+                self.space.as_ref(),
+                self.github.as_ref(),
+            )
+        })
+    }
+}
+
 impl std::ops::Deref for EvaluatedDecision {
     type Target = PolicyDecision;
     fn deref(&self) -> &Self::Target {

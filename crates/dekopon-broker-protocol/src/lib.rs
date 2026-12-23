@@ -94,6 +94,7 @@ impl SessionRefusal {
 }
 
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
+pub const ERROR_FOREIGN_CAPABILITY: &str = "foreign-capability";
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
 
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
@@ -801,6 +802,17 @@ pub struct SessionSurface {
     pub continuity_policy: ContinuityPolicy,
     pub participant: Option<SessionParticipant>,
     pub space: Option<Vec<CapabilityId>>,
+    pub retired_workspaces: Vec<RetiredWorkspace>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RetiredWorkspace {
+    pub generation: String,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    pub empty: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -958,6 +970,13 @@ pub enum BrokerRequest {
     Settle {
         write: HeldWrite,
     },
+    WouldPass {
+        attestation: Attestation,
+        #[serde(rename = "traceParent")]
+        trace_parent: TraceParent,
+        invocation: InvocationId,
+        question: SendQuestion,
+    },
     // Prepare compares the active digest; its response names the newly prepared digest.
     PrepareGeneration {
         digest: String,
@@ -972,6 +991,27 @@ pub enum BrokerRequest {
     ManageSpools {
         action: SpoolOperation,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendQuestion {
+    pub provider: ProviderId,
+    pub capability: CapabilityId,
+    pub requests: Vec<AskedRequest>,
+}
+
+impl SendQuestion {
+    pub const MAX_REQUESTS: usize = 64;
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1020,6 +1060,11 @@ impl BrokerRequest {
             Self::Invoke { assets, .. } if assets.len() > MAX_ASSET_ROWS => {
                 Err(ProtocolError::TooManyAssetRows)
             }
+            Self::WouldPass { question, .. }
+                if question.requests.len() > SendQuestion::MAX_REQUESTS =>
+            {
+                Err(ProtocolError::TooManyAskedRequests)
+            }
             Self::SpoolOutput { bytes, .. } if *bytes > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES => {
                 Err(ProtocolError::SpoolTooLarge)
             }
@@ -1038,6 +1083,7 @@ impl BrokerRequest {
             | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
             | Self::Settle { .. }
+            | Self::WouldPass { .. }
             | Self::PrepareGeneration { .. }
             | Self::CommitGeneration { .. }
             | Self::AbortGeneration { .. }
@@ -1119,6 +1165,7 @@ impl HeldRun {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1222,9 +1269,9 @@ pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
         "gateway-control.agent.spawn" => {
             reason.push_str("\nrun `dekopon agent models` to see what you can use")
         }
-        "gateway-control.agent.message" => {
-            reason.push_str("\nuse jobs to check progress while you wait for the answer")
-        }
+        gateway_control::MESSAGE_CAPABILITY => reason.push_str(
+            "\ncheck a subagent with jobs, or put a question for the agent that started you in your final answer",
+        ),
         _ => {}
     }
     reason
@@ -1476,6 +1523,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1492,6 +1540,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1508,6 +1557,26 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Generation(_) => {}
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_retired_workspaces(mut self, retired: Vec<RetiredWorkspace>) -> Self {
+        match &mut self.response {
+            BrokerResponse::Capabilities {
+                retired_workspaces, ..
+            } => *retired_workspaces = retired,
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Error { .. }
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1531,6 +1600,7 @@ impl ResponseEnvelope {
                 github_login: None,
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
+                retired_workspaces: Vec::new(),
             },
         }
     }
@@ -1555,6 +1625,7 @@ impl ResponseEnvelope {
                 github_login: None,
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
+                retired_workspaces: Vec::new(),
             },
         }
     }
@@ -1674,6 +1745,12 @@ pub enum BrokerResponse {
         space: Option<Vec<CapabilityId>>,
         #[serde(default, skip_serializing_if = "ContinuityPolicy::is_paranoid")]
         continuity_policy: ContinuityPolicy,
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            rename = "retiredWorkspaces"
+        )]
+        retired_workspaces: Vec<RetiredWorkspace>,
     },
     Invocation {
         result: InvocationResult,
@@ -1709,6 +1786,10 @@ pub enum BrokerResponse {
         message: String,
     },
     Generation(Generation),
+    // One verdict for each asked request, in order.
+    WouldPass {
+        passes: Vec<bool>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1997,6 +2078,8 @@ pub enum ProtocolError {
     InvalidGenerationDigest,
     #[error("broker frame has too many asset rows")]
     TooManyAssetRows,
+    #[error("a question asks about too many requests")]
+    TooManyAskedRequests,
     #[error("unknown asset index")]
     UnknownAssetIndex,
     #[error("unreferenced asset row")]
@@ -2191,6 +2274,7 @@ impl BrokerClient {
                 github_login,
                 space,
                 continuity_policy,
+                retired_workspaces,
             } => Ok(SessionSurface {
                 capabilities,
                 command_words,
@@ -2202,6 +2286,7 @@ impl BrokerClient {
                 }),
                 space,
                 continuity_policy,
+                retired_workspaces,
             }),
             BrokerResponse::Error { code, message } => {
                 match SessionRefusal::from_error(&code, &message) {
@@ -2219,6 +2304,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }?;
         Ok((surface, descriptors.pop()))
@@ -2324,6 +2410,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2390,6 +2477,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2428,6 +2516,7 @@ impl BrokerClient {
                 | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
+                | BrokerResponse::WouldPass { .. }
                 | BrokerResponse::Generation(_)) => return Ok((response, descriptors)),
             };
             let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
@@ -2463,6 +2552,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2499,6 +2589,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2547,6 +2638,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2564,12 +2656,47 @@ impl BrokerClient {
         {
             BrokerResponse::Spools { entries } => Ok(entries),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Ran { .. }
+            BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn would_pass(
+        &self,
+        attestation: &Attestation,
+        trace_parent: TraceParent,
+        invocation: InvocationId,
+        question: SendQuestion,
+    ) -> Result<Vec<bool>, ClientError> {
+        let asked = question.requests.len();
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::WouldPass {
+                    attestation: attestation.bound_to(invocation.clone()),
+                    trace_parent,
+                    invocation,
+                    question,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::WouldPass { passes } if passes.len() == asked => Ok(passes),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2606,6 +2733,7 @@ impl BrokerClient {
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::Settle { .. } => return Err(ClientError::UnexpectedResponse),
         };
         match self
@@ -2628,7 +2756,8 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2834,6 +2963,7 @@ fn validate_response_descriptors(
                 | RunOutcome::Held { .. },
         }
         | BrokerResponse::Spools { .. }
+        | BrokerResponse::WouldPass { .. }
         | BrokerResponse::CommandRun { .. }
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }

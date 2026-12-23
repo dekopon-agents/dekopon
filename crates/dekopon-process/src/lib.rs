@@ -77,6 +77,14 @@ pub struct CancelSignal {
     receiver: watch::Receiver<bool>,
 }
 
+impl PartialEq for CancelSignal {
+    fn eq(&self, other: &Self) -> bool {
+        self.receiver.same_channel(&other.receiver)
+    }
+}
+
+impl Eq for CancelSignal {}
+
 impl CancelSignal {
     #[must_use]
     pub fn pair() -> (CancelHandle, Self) {

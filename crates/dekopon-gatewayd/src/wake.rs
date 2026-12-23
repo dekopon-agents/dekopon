@@ -20,6 +20,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
+    session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
@@ -48,6 +49,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         }
 }
@@ -164,6 +166,27 @@ pub(crate) struct Anchor {
     scheduled_in: Option<TraceParent>,
     durability: Durability,
     level: Option<dekopon_broker_protocol::ConversationLevel>,
+    room: SlackRoom,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SlackRoom {
+    Outside,
+    Recorded,
+    Followed,
+}
+
+impl SlackRoom {
+    fn of(message: &InboundMessage) -> Self {
+        let in_room = TurnParticipation::of(message) == TurnParticipation::SlackRoom;
+        if message.slack_private_follow || (in_room && !message.is_slack_group_dm()) {
+            Self::Followed
+        } else if message.is_slack_group_dm() || message.slack_authored().is_some() {
+            Self::Recorded
+        } else {
+            Self::Outside
+        }
+    }
 }
 
 impl Anchor {
@@ -231,6 +254,7 @@ impl Anchor {
                 Durability::Memory
             },
             level: route.claim_level(),
+            room: SlackRoom::of(message),
         })
     }
 
@@ -287,6 +311,36 @@ impl Anchor {
             text,
             job,
         )
+    }
+
+    pub(crate) fn question_inbound(
+        &self,
+        job: dekopon_process::JobId,
+        text: String,
+        asked_in: Option<TraceParent>,
+        stopped: dekopon_process::CancelSignal,
+    ) -> InboundMessage {
+        let mut message = self.inbound_message(
+            MessageId::Subagent {
+                origin: self.origin.clone(),
+                job,
+                agent: self.agent.clone(),
+                asked: std::time::SystemTime::now(),
+                stopped,
+            },
+            text,
+            asked_in,
+        );
+        let recorded = || {
+            let shown = dekopon_agent::arrival::Speaker::Subagent(job).render(&message.text);
+            Some(crate::transport::SlackRoomText::Authored(shown))
+        };
+        (message.slack_private_follow, message.slack_room_text) = match self.room {
+            SlackRoom::Outside => (false, None),
+            SlackRoom::Recorded => (false, recorded()),
+            SlackRoom::Followed => (true, recorded()),
+        };
+        message
     }
 
     pub(crate) fn inbound(

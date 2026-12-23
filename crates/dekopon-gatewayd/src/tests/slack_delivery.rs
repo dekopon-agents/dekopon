@@ -151,11 +151,6 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
             "[gateway: Your previous answer may not have been delivered (response). The person may have seen it.]",
         ),
         (
-            "unreachable",
-            "I couldn't deliver my answer.",
-            "[gateway: Your previous answer was not delivered (request). The person has not seen it.]",
-        ),
-        (
             "stop-line-refused",
             crate::session::EMPTY_ANSWER_REPLY,
             "[gateway: the previous turn stopped before answering: the model returned an empty answer. Capability calls already made were not undone.]",
@@ -174,51 +169,47 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
         let route = persistent_route(model_config(), window());
         let posts = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&posts);
-        let endpoint = if case == "unreachable" {
-            "http://127.0.0.1:1".to_owned()
-        } else {
-            serve_http(move |path, _, body| {
-                let post: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-                let (status, response) = match path {
-                    "/api/chat.postMessage" => {
-                        recorded.lock().push(post.clone());
-                        let answer = post["text"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .contains("NEVER-SEEN");
-                        match (case, answer, post.get("blocks").is_some()) {
-                            ("refused", true, true) => {
-                                (200, json!({"ok": false, "error": "invalid_blocks"}))
-                            }
-                            ("refused", true, false) => {
-                                (200, json!({"ok": false, "error": "msg_too_long"}))
-                            }
-                            ("lost", true, _) => (503, json!({"ok": false})),
-                            ("internal", true, _) => {
-                                (200, json!({"ok": false, "error": "internal_error"}))
-                            }
-                            ("no-ts", true, _) => {
-                                (200, json!({"ok": true, "channel": post["channel"]}))
-                            }
-                            ("stop-line-refused", _, _) => {
-                                (200, json!({"ok": false, "error": "msg_too_long"}))
-                            }
-                            _ => (
-                                200,
-                                json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"}),
-                            ),
+        let endpoint = serve_http(move |path, _, body| {
+            let post: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let (status, response) = match path {
+                "/api/chat.postMessage" => {
+                    recorded.lock().push(post.clone());
+                    let answer = post["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("NEVER-SEEN");
+                    match (case, answer, post.get("blocks").is_some()) {
+                        ("refused", true, true) => {
+                            (200, json!({"ok": false, "error": "invalid_blocks"}))
                         }
+                        ("refused", true, false) => {
+                            (200, json!({"ok": false, "error": "msg_too_long"}))
+                        }
+                        ("lost", true, _) => (503, json!({"ok": false})),
+                        ("internal", true, _) => {
+                            (200, json!({"ok": false, "error": "internal_error"}))
+                        }
+                        ("no-ts", true, _) => {
+                            (200, json!({"ok": true, "channel": post["channel"]}))
+                        }
+                        ("stop-line-refused", _, _) => {
+                            (200, json!({"ok": false, "error": "msg_too_long"}))
+                        }
+                        _ => (
+                            200,
+                            json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"}),
+                        ),
                     }
-                    _ => (200, json!({"ok": true})),
-                };
-                let body = response.to_string();
-                format!(
+                }
+                _ => (200, json!({"ok": true})),
+            };
+            let body = response.to_string();
+            format!(
                     "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .into_bytes()
-            })
-        };
+        });
         let mut first = message("first question");
         first.reply = ReplyTarget::Slack {
             channel: "C1".into(),
@@ -266,10 +257,7 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
             "stop-line-refused" => {
                 assert_eq!(shown, [line], "{case}: the stop line, and no second line");
             }
-            _ => assert!(
-                posts.is_empty(),
-                "{case}: even the line could not be posted"
-            ),
+            _ => unreachable!("{case}"),
         }
     }
 }
@@ -391,4 +379,139 @@ async fn slack_and_telegram_never_accept_non_success_http_statuses() {
             .await
             .is_err()
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Remembered {
+    Resident,
+    Journal,
+    Nothing,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
+    for (error, line, refused) in [
+        ("not_in_channel", "I couldn't deliver my answer.", true),
+        (
+            "internal_error",
+            "I may not have delivered my answer.",
+            false,
+        ),
+    ] {
+        for (remembered, same_grants) in [
+            (Remembered::Resident, true),
+            (Remembered::Resident, false),
+            (Remembered::Journal, true),
+            (Remembered::Journal, false),
+            (Remembered::Nothing, true),
+        ] {
+            let case = format!("{error}, {remembered:?}, same grants: {same_grants}");
+            let directory = temporary();
+            let journal = temporary();
+            let second_grant = if same_grants {
+                "cli-probe.upper"
+            } else {
+                "cli-probe.reverse"
+            };
+            let (broker, _) = host_action_responses(
+                directory.path(),
+                ["cli-probe.upper", second_grant]
+                    .map(|grant| listings(1, &[grant]).remove(0))
+                    .into(),
+                &["gateway-actions.ask"],
+            )
+            .await;
+            let models = ModelScript::new([
+                script_call("ask 'Which format?' Text JSON"),
+                answer("second answer"),
+            ]);
+            let mut route = persistent_route(model_config(), window());
+            let runner = match remembered {
+                Remembered::Resident => runner(broker, Arc::clone(&models), 4),
+                Remembered::Journal => {
+                    journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path())
+                }
+                Remembered::Nothing => {
+                    route.memory = MemoryPolicy::OneShot;
+                    runner(broker, Arc::clone(&models), 4)
+                }
+            };
+            route.transport = "scientist-slack".to_owned();
+            let http = spawn_http_mock(move |path, body| {
+                if path == "/api/chat.postMessage" && body.contains("dekopon-answer-0") {
+                    json!({"ok": false, "error": error})
+                } else {
+                    json!({"ok": true, "channel": "C0123ABC", "ts": "1700000000.000100"})
+                }
+            });
+            let mut first = owned_slack_message("first question", false);
+            first.liveness = Some(LivenessTarget::Slack {
+                channel_id: "C0123ABC".into(),
+                thread_ts: "1700000000.000001".into(),
+                message_ts: "1700000000.000002".into(),
+                initiator_user_id: "U9XYZ".into(),
+                conversation_id: first.conversation.key(),
+            });
+            let mut second = owned_slack_message("second question", false);
+            // Without memory each speaker has their own conversation, so the same person returns.
+            if !matches!(remembered, Remembered::Nothing) {
+                second.subject = dekopon_core::AttestedSubject::one(
+                    "drn:slack:user:t0123abc:u8xyz".parse().expect("subject"),
+                )
+                .expect("second speaker");
+            }
+            second.message_id = MessageId::Native("1700000000.000003".to_owned());
+            second.thread_continuation = None;
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                first,
+                slack(&http.base).driver(),
+            )
+            .await;
+            run_session(runner, route, second, Arc::new(RecordingDriver::default())).await;
+
+            let quoted = match remembered {
+                Remembered::Resident | Remembered::Journal => same_grants,
+                Remembered::Nothing => false,
+            };
+            let what = if quoted {
+                r#"it was the question "Which format?""#
+            } else {
+                "it was a question"
+            };
+            let notice = if refused {
+                format!(
+                    "[gateway: Your previous answer was not delivered ({what}; Slack said {error}). The person has not seen it.]"
+                )
+            } else {
+                format!(
+                    "[gateway: Your previous answer may not have been delivered ({what}; Slack said {error}). The person may have seen it.]"
+                )
+            };
+            let prompt = models.prompt(1);
+            // The journal gives another grant neither the history nor its notice.
+            let told = !matches!((remembered, same_grants), (Remembered::Journal, false));
+            assert_eq!(
+                prompt.last().unwrap().1.contains(&notice),
+                told,
+                "{case}: {prompt:?}"
+            );
+            assert_eq!(
+                prompt
+                    .iter()
+                    .any(|(_, text)| text.contains("Which format?")),
+                quoted,
+                "{case}: {prompt:?}"
+            );
+            let shown = http
+                .calls()
+                .into_iter()
+                .filter(|(path, _)| path == "/api/chat.postMessage" || path == "/api/chat.update")
+                .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+                .filter(|body| body["text"] == line)
+                .count();
+            assert_eq!(shown, 1, "{case}: {:?}", http.calls());
+        }
+    }
 }

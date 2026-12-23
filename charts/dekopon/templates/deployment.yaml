@@ -199,9 +199,8 @@ spec:
                 echo "{{ .file }}: got $got, want {{ $seedUid }}:{{ $seedGid }}:600:1:regular file" >&2
                 rc=1
               fi
-              # 0700 on the directory is load-bearing, not hygiene: save_credentials creates a
-              # sibling temporary file here — chatgpt-auth.json becomes chatgpt-auth.tmp-<pid>,
-              # the extension is replaced rather than appended — and renames it over the target.
+              # 0700 on the directory is load-bearing, not hygiene: the daemon writes a sibling,
+              # chatgpt-auth.json.tmp-private-…, here and renames it over the target.
               # dekopon-brokerd additionally refuses to start when a chatgptSubscription authFile
               # sits in a directory it cannot write.
               chmod 0700 "{{ .dir }}"

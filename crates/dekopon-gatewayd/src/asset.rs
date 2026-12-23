@@ -39,7 +39,7 @@ use tokio::{
 
 use crate::{
     conversation::ConversationKey,
-    transport::{AssetFetcher, MediaRefusal},
+    transport::{AssetFetcher, MediaRefusal, deadline::within},
 };
 
 pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
@@ -251,6 +251,14 @@ impl AssetAccess {
         }
     }
 
+    // A one-shot access never does: nothing of its conversation is remembered.
+    pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
+        let fences = |access: &Self| {
+            [&access.fence, &access.participant].map(|fence| fence.as_ref().map(Arc::as_ptr))
+        };
+        self.fence.is_some() && fences(self) == fences(other)
+    }
+
     pub fn next_asset_id(&self) -> u64 {
         self.fence
             .as_ref()
@@ -316,7 +324,7 @@ struct ConversationAssets {
     derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
-    delivery_failed: bool,
+    undelivered: Vec<String>,
 }
 
 impl ConversationAssets {
@@ -326,7 +334,7 @@ impl ConversationAssets {
             derivation_locks: HashMap::new(),
             touched: now,
             fence,
-            delivery_failed: false,
+            undelivered: Vec::new(),
         }
     }
 }
@@ -832,6 +840,11 @@ enum Unreadable {
     Unsupported,
     #[error("this agent's model cannot be shown images")]
     ImagesOff,
+    #[error(
+        "a picture over {} is too large to look at. Have a command make a smaller copy or a crop, then open that",
+        kibibytes(MAX_VIEWED_IMAGE_BYTES)
+    )]
+    LargeImage,
     #[error("this agent's model cannot be shown documents")]
     DocumentsOff,
     #[error("this agent's model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
@@ -925,6 +938,10 @@ impl NoteLine {
             ) => {
                 format!("\n  chat-asset:{id} — {name} ({mime}, {size}) — {reason}{arrived}")
             }
+            Self::Refused(Unreadable::LargeImage) => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to look at (over {}); a command can take it as chat-asset:{id}{arrived}",
+                kibibytes(MAX_VIEWED_IMAGE_BYTES)
+            ),
             Self::Refused(Unreadable::Unsupported) => {
                 use dekopon_core::asset::AssetKind;
                 let name = match AssetKind::of(mime) {
@@ -1113,9 +1130,20 @@ impl AssetRef {
         match kind {
             AssetKind::TextDocument => Ok(()),
             AssetKind::Audio => inputs.hear(&self.mime),
-            AssetKind::Image | AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => {
-                inputs.check(kind)
+            AssetKind::Image => {
+                inputs.check(kind)?;
+                let limit = byte_limit(&self.mime, self.source.as_ref());
+                match (self.encoding, self.size) {
+                    // Over `limit` a command refuses it too, so only a smaller upload can help.
+                    (AssetEncoding::Identity, Some(size))
+                        if size > MAX_VIEWED_IMAGE_BYTES && size <= limit =>
+                    {
+                        Err(Unreadable::LargeImage)
+                    }
+                    (AssetEncoding::Identity | AssetEncoding::Base64, _) => Ok(()),
+                }
             }
+            AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => inputs.check(kind),
         }
     }
 
@@ -1193,6 +1221,8 @@ impl Registered {
     }
 }
 
+const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
+
 fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
     let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
     let gateway_media = match source {
@@ -1207,7 +1237,7 @@ fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
         )
         | None => false,
     };
-    if top.eq_ignore_ascii_case("image") || gateway_media {
+    if gateway_media {
         dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64
     } else {
         dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64
@@ -1718,11 +1748,24 @@ impl SessionAssets {
             .decoded_len()
             .map_err(AssetFailure::Storage)?;
         let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-        if AssetKind::of(&asset.mime) == AssetKind::Audio && decoded > limit {
-            return Err(AssetFailure::TooLarge {
-                size: decoded as u64,
-                limit: limit as u64,
-            });
+        if decoded > limit {
+            match AssetKind::of(&asset.mime) {
+                AssetKind::Audio => {
+                    return Err(AssetFailure::TooLarge {
+                        size: decoded as u64,
+                        limit: limit as u64,
+                    });
+                }
+                AssetKind::Image => {
+                    return Err(AssetFailure::Unreadable {
+                        reason: Unreadable::LargeImage,
+                    });
+                }
+                AssetKind::TextDocument
+                | AssetKind::BinaryDocument
+                | AssetKind::Video
+                | AssetKind::Other => (),
+            }
         }
         Ok(self.reference(asset.id, decoded))
     }
@@ -1833,7 +1876,7 @@ impl Attempt {
         if !self.ticket.access.is_active() {
             return Err(AssetFailure::Refused(ChatAssetRefusal::Revoked));
         }
-        let data = tokio::time::timeout(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
+        let data = within(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
             .await
             .map_err(|_elapsed| AssetFailure::TimedOut)?
             .map_err(|error| {
@@ -2258,6 +2301,7 @@ pub(crate) enum SummaryInput {
 pub(crate) enum NotReadable {
     Revoked,
     NotResident,
+    LargeImage,
 }
 
 impl NotReadable {
@@ -2265,6 +2309,7 @@ impl NotReadable {
         match self {
             Self::Revoked => "revoked",
             Self::NotResident => "not-resident",
+            Self::LargeImage => "large-image",
         }
     }
 }
@@ -2350,6 +2395,9 @@ impl AssetStore {
             .ok_or(NotReadable::Revoked)?
             .ok_or(NotReadable::NotResident)?;
         match kind {
+            AssetKind::Image if blob.len() as u64 > MAX_VIEWED_IMAGE_BYTES => {
+                Err(NotReadable::LargeImage)
+            }
             AssetKind::Image => Ok(SummaryInput::Image { mime, blob }),
             AssetKind::BinaryDocument => Ok(SummaryInput::Binary { mime, blob }),
             AssetKind::TextDocument => {
@@ -2715,10 +2763,14 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             })
             .transpose()
     }
-    fn delivery_failed(&self) {
+    fn delivery_failed(&self, files: Vec<String>) {
         self.access.with_active(|key| {
             if let Some(entry) = self.store.entries.lock().get_mut(key) {
-                entry.delivery_failed = true;
+                for file in files {
+                    if !entry.undelivered.contains(&file) {
+                        entry.undelivered.push(file);
+                    }
+                }
             }
         });
     }
@@ -2729,8 +2781,9 @@ impl AssetStore {
             .with_active(|key| {
                 let mut entries = self.entries.lock();
                 let entry = entries.get_mut(key)?;
-                std::mem::take(&mut entry.delivery_failed)
-                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed)
+                let files = std::mem::take(&mut entry.undelivered);
+                (!files.is_empty())
+                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed(files))
             })
             .flatten()
             .and_then(dekopon_agent::arrival::companion)
@@ -4078,6 +4131,285 @@ pub(crate) mod retention_tests {
         id
     }
 
+    struct Journaled {
+        directory: tempfile::TempDir,
+        journal: crate::memory::journal::Journal,
+        store: AssetStore,
+    }
+
+    impl Journaled {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = crate::memory::journal::Journal::open(
+                &directory.path().join("journal"),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+            let store = Self::attach(directory.path(), &journal);
+            Self {
+                directory,
+                journal,
+                store,
+            }
+        }
+
+        fn attach(
+            directory: &std::path::Path,
+            journal: &crate::memory::journal::Journal,
+        ) -> AssetStore {
+            let store = AssetStore::with_retention(8, Duration::from_secs(3600), 64)
+                .with_storage(&directory.join("assets"))
+                .unwrap();
+            store.attach_journal(journal).unwrap();
+            store
+        }
+
+        fn path(&self, access: &AssetAccess) -> std::path::PathBuf {
+            let stem = access.key.conversation.journal_stem();
+            self.directory
+                .path()
+                .join("journal")
+                .join(format!("{stem}.jsonl"))
+        }
+
+        fn file(&self, access: &AssetAccess, bytes: &[u8], at: SystemTime) {
+            let id = register(&self.store, access);
+            drop(self.store.admit(access, id, bytes).unwrap());
+            let mut inventory = self.store.inventory(access);
+            inventory.retain(|asset| asset.id == id);
+            journal_inventory(&self.journal, access, &inventory, at);
+        }
+
+        fn age(&self, access: &AssetAccess) {
+            std::fs::File::options()
+                .write(true)
+                .open(self.path(access))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+
+        fn maintain(&self, access: &AssetAccess) {
+            self.journal.maintain(
+                &access.key.conversation.journal_stem(),
+                SystemTime::now(),
+                access.next_asset_id(),
+                &mut |_| {},
+            );
+        }
+
+        fn stored(&self) -> Vec<Vec<u8>> {
+            let mut files: Vec<_> = std::fs::read_dir(self.directory.path().join("assets/blobs"))
+                .unwrap()
+                .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+                .collect();
+            files.sort();
+            files
+        }
+
+        fn room_message(&self, access: &AssetAccess, ts: &str, inventory: &[AssetRef]) {
+            self.journal
+                .append(
+                    &access.key.conversation.journal_stem(),
+                    &crate::memory::journal::Entry {
+                        at: SystemTime::now(),
+                        grant: &test_grant(),
+                        captured: &crate::tests::captured("room", Some("seen")),
+                        room_message: Some(crate::memory::record::RoomMessage {
+                            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+                            message_id: ts.to_owned(),
+                            native_root: ts.to_owned(),
+                        }),
+                        plan: None,
+                        attachments: Default::default(),
+                        arrivals: &[],
+                        inventory,
+                        next_asset_id: 1,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        }
+
+        fn adopt(&self, from: &AssetAccess, into: &AssetAccess) -> usize {
+            self.journal
+                .adopt(
+                    &from.key.conversation.journal_stem(),
+                    &into.key.conversation.journal_stem(),
+                    Duration::from_secs(3600),
+                    |_| true,
+                    &mut |_| {},
+                )
+                .unwrap()
+                .copied
+        }
+    }
+
+    fn reclaim_failures(capture: &dekopon_test_support::CaptureLayer) -> usize {
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_asset_reclaim_failed")],
+            )
+            .len()
+    }
+
+    #[test]
+    fn a_turn_reclaims_its_files_while_another_conversation_is_unreadable() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        let now = SystemTime::now();
+        world.file(&first, b"aaa", now);
+        world.file(&second, b"bbb", now);
+        std::fs::write(world.path(&second), b"{broken\n").unwrap();
+        // The older record leaves inside `maintain`, so only that pass can drop its file.
+        journal_inventory(&world.journal, &first, &[], now + Duration::from_secs(7200));
+        assert_eq!(world.stored(), [b"bbb"]);
+        assert_eq!(reclaim_failures(&capture), 0);
+    }
+
+    #[test]
+    fn a_file_only_another_conversation_names_survives_every_turn() {
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        let now = SystemTime::now();
+        world.file(&second, b"bbb", now);
+        for turn in 0..3 {
+            let at = now + Duration::from_secs(7200 * turn);
+            world.file(&first, format!("a{turn}").as_bytes(), at);
+            assert!(world.stored().contains(&b"bbb".to_vec()));
+        }
+        assert!(!world.stored().contains(&b"a0".to_vec()));
+    }
+
+    #[test]
+    fn forgetting_turns_reclaims_the_files_they_named() {
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        let stem = first.key.conversation.journal_stem();
+        let turns = world
+            .journal
+            .record_snapshot(&stem, true)
+            .unwrap()
+            .unwrap()
+            .records
+            .iter()
+            .map(|head| head.header.turn)
+            .collect();
+        world.journal.forget(&stem, &turns, &mut |_| {}).unwrap();
+        assert_eq!(world.stored(), [b"bbb"]);
+    }
+
+    #[test]
+    fn the_age_sweep_reclaims_the_files_of_another_conversation() {
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        world.age(&second);
+        world.maintain(&first);
+        assert_eq!(world.stored(), [b"aaa"]);
+    }
+
+    #[test]
+    fn the_agent_cap_reclaims_the_files_of_cut_and_corrupt_conversations() {
+        for corrupt in [false, true] {
+            let mut world = Journaled::new();
+            let (first, second) = (access("first"), access("second"));
+            let now = SystemTime::now();
+            world.file(&second, b"bbb", now - Duration::from_secs(60));
+            world.file(&first, b"aaa", now);
+            if corrupt {
+                std::fs::write(world.path(&second), b"{broken\n").unwrap();
+            }
+            let cap = std::fs::metadata(world.path(&first)).unwrap().len();
+            world.journal.agent_bytes.insert("reviewer".to_owned(), cap);
+            world.maintain(&first);
+            assert!(!world.path(&second).exists());
+            assert_eq!(world.stored(), [b"aaa"]);
+        }
+    }
+
+    #[test]
+    fn the_agent_cap_inside_a_room_move_reclaims_the_files_it_cuts() {
+        let mut world = Journaled::new();
+        let (from, into, cut) = (access("from"), access("into"), access("cut"));
+        world.file(&cut, b"ccc", SystemTime::now() - Duration::from_secs(60));
+        world.room_message(&from, "1700000000.000001", &[]);
+        let room = std::fs::metadata(world.path(&from)).unwrap().len();
+        world
+            .journal
+            .agent_bytes
+            .insert("reviewer".to_owned(), room * 2 + 64);
+        assert_eq!(world.adopt(&from, &into), 1);
+        assert!(!world.path(&cut).exists());
+        assert!(world.path(&into).exists());
+        assert!(world.stored().is_empty());
+    }
+
+    #[test]
+    fn a_room_move_reclaims_a_file_its_new_order_no_longer_names() {
+        let world = Journaled::new();
+        let from = access("from");
+        let into = AssetAccess::one_shot(access("into").key.conversation, String::new());
+        let id = register(&world.store, &into);
+        drop(world.store.admit(&into, id, b"bbb").unwrap());
+        let inventory = world.store.inventory(&into);
+        // The older message finished last, so its empty inventory replaces the newer one's.
+        world.room_message(&into, "1700000000.000003", &inventory);
+        world.room_message(&into, "1700000000.000001", &[]);
+        world.room_message(&from, "1700000000.000002", &[]);
+        assert_eq!(world.stored(), [b"bbb"]);
+        assert_eq!(world.adopt(&from, &into), 1);
+        assert!(world.stored().is_empty());
+    }
+
+    #[test]
+    fn a_room_move_that_resets_a_corrupt_destination_reclaims_its_files() {
+        let world = Journaled::new();
+        let (from, into) = (access("from"), access("into"));
+        // A private turn carries no room message, so nothing is copied after the reset.
+        world.file(&from, b"aaa", SystemTime::now());
+        world.file(&into, b"bbb", SystemTime::now());
+        std::fs::write(world.path(&into), b"{broken\n").unwrap();
+        assert_eq!(world.adopt(&from, &into), 0);
+        assert_eq!(world.stored(), [b"aaa"]);
+    }
+
+    #[test]
+    fn an_unreadable_file_keeps_its_references_while_the_others_are_reconciled() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        world.age(&second);
+        std::fs::remove_file(world.path(&first)).unwrap();
+        std::fs::create_dir(world.path(&first)).unwrap();
+        world.maintain(&first);
+        assert_eq!(world.stored(), [b"aaa"]);
+        assert_eq!(reclaim_failures(&capture), 1);
+    }
+
+    #[test]
+    fn a_restart_reclaims_what_a_cut_left_before_its_files_were_reconciled() {
+        let mut world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        world.age(&second);
+        world.store = AssetStore::with_retention(8, Duration::from_secs(3600), 64);
+        world.maintain(&first);
+        assert!(!world.path(&second).exists());
+        assert_eq!(world.stored().len(), 2);
+        world.store = Journaled::attach(world.directory.path(), &world.journal);
+        assert_eq!(world.stored(), [b"aaa"]);
+    }
+
     #[test]
     fn a_full_budget_evicts_the_oldest_inbound_file_before_any_generated_file() {
         let store = store(9);
@@ -4225,12 +4557,8 @@ pub(crate) mod retention_tests {
         let pending = store.publication(&access).unwrap();
         let id = register(&store, &access);
         drop(store.admit(&access, id, b"aaa").unwrap());
-        let unrelated = journal_path.join(format!(
-            "{}.jsonl",
-            self::access("malformed").key.conversation.journal_stem()
-        ));
-        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-        std::fs::write(&unrelated, b"{broken\n").unwrap();
+        let blocked = asset_path.join("index.pending");
+        std::fs::create_dir(&blocked).unwrap();
         assert!(matches!(
             journal.append(
                 &access.key.conversation.journal_stem(),
@@ -4256,6 +4584,7 @@ pub(crate) mod retention_tests {
                 )
                 .is_empty()
         );
+        std::fs::remove_dir(&blocked).unwrap();
         pending.finish_blocking();
         assert_eq!(
             store
@@ -5265,14 +5594,28 @@ pub(crate) mod retention_tests {
     #[test]
     fn release_tombstones_remain_bounded_under_budget_eviction() {
         let store = store(8);
+        let earlier = access("two");
         let access = access("one");
-        for _ in 0..MAX_RELEASE_TOMBSTONES + 5 {
+        for id in 0..MAX_RELEASE_TOMBSTONES as u64 {
+            store.retention.lock().tombstone((earlier.key.clone(), id));
+        }
+        let mut evicted = Vec::new();
+        for _ in 0..6 {
             let id = register(&store, &access);
             drop(store.admit(&access, id, &id.to_be_bytes()).unwrap());
+            evicted.push((access.key.clone(), id));
         }
+        evicted.pop();
         assert_eq!(residents(&store), 1);
         let cache = store.retention.lock();
         assert_eq!(cache.released.len(), MAX_RELEASE_TOMBSTONES);
+        assert!(
+            cache
+                .released
+                .iter()
+                .skip(MAX_RELEASE_TOMBSTONES - evicted.len())
+                .eq(&evicted)
+        );
         assert_eq!(cache.bytes, 8);
     }
 
@@ -6440,8 +6783,10 @@ pub(crate) mod retention_tests {
                 AssetDeliveryDisposition::Partial { .. } => unreachable!(),
             }
             assert_eq!(
-                store.take_delivery_notice(&access).is_some(),
-                disposition != AssetDeliveryDisposition::Delivered
+                store.take_delivery_notice(&access),
+                (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
+                    "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
+                ))
             );
             assert!(store.take_delivery_notice(&access).is_none());
         }
