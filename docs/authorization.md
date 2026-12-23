@@ -117,8 +117,7 @@ As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owne
 (`reader-may-select-archive`) and a binding, or the broker denies the call.
 Refusals conceal which names exist, but a public DRN can reveal its purpose.
 
-When a service takes its key in its own header, name that header in the secret-map binding. The key
-is sent bare.
+Name a service's own key header in its secret-map binding. The key is sent bare.
 
 ```yaml
 - id: search
@@ -142,8 +141,8 @@ Constrain each capability, bind it to the control signing key
 ([message](../examples/providers/gateway-control/message.cedar),
 [mail](../examples/providers/gateway-control/mail.cedar)).
 Injected text can redirect every running subagent of that person's job in this conversation, and
-any agent reading mail, within existing grants. Without the example `forbid`, senders reach
-every mailbox.
+any agent reading mail, within existing grants. Without the example `forbid`, senders list
+and reach every mailbox.
 
 ## Give one agent's VMs a login
 

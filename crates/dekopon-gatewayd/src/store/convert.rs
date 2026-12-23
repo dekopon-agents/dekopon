@@ -62,6 +62,7 @@ impl LegacyInputs {
         let mut snapshots: BTreeMap<ConversationKey, Snapshot> = BTreeMap::new();
         let mut wakes = 0;
         if let Some(path) = &self.wakes {
+            let unread = |error: io::Error| StoreError::from(error).at(path);
             match File::open(path) {
                 Ok(file) => {
                     for (index, line) in BufReader::new(file).lines().enumerate() {
@@ -69,7 +70,7 @@ impl LegacyInputs {
                             path: path.clone(),
                             line: index + 1,
                         };
-                        let (key, row) = serde_json::from_str::<Line>(&line?)
+                        let (key, row) = serde_json::from_str::<Line>(&line.map_err(unread)?)
                             .ok()
                             .and_then(Line::row)
                             .ok_or_else(legacy)?;
@@ -78,7 +79,7 @@ impl LegacyInputs {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(unread(error)),
             }
         }
         for (key, snapshot) in &snapshots {
@@ -173,21 +174,22 @@ fn follow_key(path: &Path) -> Option<String> {
 }
 
 fn legacy_follows(journal: &Path) -> Result<Vec<(String, FollowMarker)>, StoreError> {
+    let unread = |error: io::Error| StoreError::from(error).at(journal);
     let entries = match fs::read_dir(journal) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(unread(error)),
     };
     let mut follows = Vec::new();
     for entry in entries {
-        let path = entry?.path();
+        let path = entry.map_err(unread)?.path();
         let Some(key) = follow_key(&path) else {
             continue;
         };
         let mut bytes = Vec::new();
-        File::open(&path)?
-            .take(MAX_FOLLOW_BYTES + 1)
-            .read_to_end(&mut bytes)?;
+        File::open(&path)
+            .and_then(|file| file.take(MAX_FOLLOW_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|error| StoreError::from(error).at(&path))?;
         match serde_json::from_slice::<FollowMarker>(&bytes) {
             Ok(marker) if marker.at_ms < marker.until_ms => follows.push((key, marker)),
             Ok(_) => dekopon_core::warn_event!(

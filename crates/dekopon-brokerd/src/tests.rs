@@ -1598,6 +1598,46 @@ fn mapped_slack_channel_claim() -> dekopon_broker_protocol::Attestation {
     )
 }
 
+async fn probe_registry(root: &Path) -> dekopon_broker_host::BrokerProviderRegistry {
+    let probe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/providers/cli-probe-provider.wasm");
+    let storage = dekopon_storage_host::StorageHost::open(
+        root.canonicalize().unwrap().join("storage"),
+        Default::default(),
+    )
+    .unwrap();
+    dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
+        [probe],
+        dekopon_broker_host::BrokerHostLimits::default(),
+        Some(storage),
+    )
+    .await
+    .expect("load cli-probe fixture")
+}
+
+fn probe_workspace() -> ExecutionConstraints {
+    ExecutionConstraints {
+        storage: Some(dekopon_capability::StorageConstraints {
+            interface: dekopon_capability::StorageInterface::Workspace,
+            access: dekopon_capability::StorageAccess::ReadOnly,
+            scope: dekopon_capability::StorageScope::SharedConversation,
+            retention: Default::default(),
+            namespace: None,
+            isolation: dekopon_capability::StorageIsolation::Provider,
+        }),
+        ..Default::default()
+    }
+}
+
+fn probe_retired() -> Vec<dekopon_broker_protocol::RetiredWorkspace> {
+    vec![dekopon_broker_protocol::RetiredWorkspace {
+        generation: "0a".repeat(16),
+        at_ms: 1_792_159_380_000,
+        provider: Some("cli-probe".parse().unwrap()),
+        empty: false,
+    }]
+}
+
 #[tokio::test]
 async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     dekopon_broker_host::enable_test_component_memoization();
@@ -1605,17 +1645,13 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, IdentityDirectory,
         PolicyEngine, PolicyWorld,
     };
-    use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
     use dekopon_broker_protocol::ResponseEnvelope;
     use dekopon_core::{Actor, CapabilityId, PrincipalId};
 
     use super::{BrokerdError, MappedPeer, validate_capability_responses};
 
-    let probe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/cli-probe-provider.wasm");
-    let registry = BrokerProviderRegistry::load([probe], BrokerHostLimits::default())
-        .await
-        .expect("load cli-probe fixture");
+    let root = tempfile::tempdir().unwrap();
+    let registry = probe_registry(root.path()).await;
     let capability = "cli-probe.upper"
         .parse::<CapabilityId>()
         .expect("valid capability fixture");
@@ -1636,7 +1672,7 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             provider: "cli-probe".parse().expect("valid provider fixture"),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
-            constraints: ExecutionConstraints::default(),
+            constraints: probe_workspace(),
         },
     )])
     .expect("one capability builds a catalog");
@@ -1721,7 +1757,8 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         Some(principal),
     )
     .with_github_login(Some(login.clone()))
-    .with_space(Some(actual_space));
+    .with_space(Some(actual_space))
+    .with_retired_workspaces(probe_retired());
     let actual_bytes = super::encoded_capability_response(&actual_response).unwrap();
 
     let ceiling_bytes = serde_json::to_vec(
@@ -1733,7 +1770,8 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             broker.principal_ceiling(),
         )
         .with_github_login(Some(login))
-        .with_space(Some(ids)),
+        .with_space(Some(ids))
+        .with_retired_workspaces(probe_retired()),
     )
     .expect("ceiling response encodes")
     .len();
@@ -5030,21 +5068,58 @@ pub(super) async fn stopped_within(
         .expect("broker task")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_changed_lock_closes_admission_at_once_and_a_connected_call_still_finishes() {
+async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
+    tokio::net::UnixStream::connect(broker.socket())
+        .await
+        .expect("the broker accepts connections")
+}
+
+async fn answered(mut call: tokio::net::UnixStream) {
     use dekopon_broker_protocol::{
         BrokerResponse, FrameLimits, RequestEnvelope, ResponseEnvelope, read_frame, write_frame,
     };
 
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
-    let task = broker.serve(std::future::pending());
-    broker.ready(&task).await;
-    let mut connected = tokio::net::UnixStream::connect(broker.socket())
-        .await
-        .expect("connect before the change");
+    let limits = FrameLimits::default();
+    write_frame(
+        &mut call,
+        &RequestEnvelope::capabilities(None, None),
+        limits,
+    )
+    .await
+    .expect("send the request");
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        read_frame::<_, ResponseEnvelope>(&mut call, limits),
+    )
+    .await
+    .expect("the broker answers without waiting for another call")
+    .expect("read the response");
+    assert!(matches!(
+        response.response,
+        BrokerResponse::Capabilities { .. }
+    ));
+}
 
-    broker.publish_lock('2');
+async fn logged(
+    capture: &dekopon_test_support::CaptureLayer,
+    event: &str,
+) -> dekopon_test_support::Record {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(record) = capture
+                .events_where("dekopon_brokerd", &[("event", event)])
+                .pop()
+            {
+                return record;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{event} is logged"))
+}
+
+async fn socket_removed(broker: &ManagedBroker) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while broker.socket().exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -5052,37 +5127,116 @@ async fn a_changed_lock_closes_admission_at_once_and_a_connected_call_still_fini
     })
     .await
     .expect("admission close removes the socket pathname");
-    assert_eq!(
-        tokio::net::UnixStream::connect(broker.socket())
-            .await
-            .expect_err("a closed broker admits nothing new")
-            .kind(),
-        std::io::ErrorKind::NotFound
-    );
-    assert!(
-        !task.is_finished(),
-        "the connected call holds the drain open"
-    );
+}
 
-    let limits = FrameLimits::default();
-    write_frame(
-        &mut connected,
-        &RequestEnvelope::capabilities(None, None),
-        limits,
-    )
-    .await
-    .expect("send on the connection opened before the change");
-    let response = read_frame::<_, ResponseEnvelope>(&mut connected, limits)
-        .await
-        .expect("the draining broker answers");
-    assert!(matches!(
-        response.response,
-        BrokerResponse::Capabilities { .. }
-    ));
-    drop(connected);
+#[tokio::test]
+async fn a_changed_lock_keeps_serving_new_calls_until_no_call_is_open() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let broker = ManagedBroker::new();
+    broker.publish_lock('1');
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    let held = connect(&broker).await;
+    answered(connect(&broker).await).await;
+
+    broker.publish_lock('2');
+    logged(&capture, "broker_provider_lock_changed").await;
+    let waiting = std::time::Duration::from_millis(200);
+    tokio::time::sleep(waiting).await;
+    answered(connect(&broker).await).await;
+    assert!(!task.is_finished(), "the held call keeps the broker up");
+
+    answered(held).await;
     stopped_within(task)
         .await
-        .expect("a clean drain after a lock change exits successfully");
+        .expect("an idle broker stops successfully after a lock change");
+    assert!(!broker.socket().exists());
+    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    assert_eq!(stop.field("idle"), Some("true"));
+    let waited: u128 = stop.field("waited_ms").unwrap().parse().unwrap();
+    assert!(waited >= waiting.as_millis(), "waited {waited} ms");
+}
+
+#[tokio::test]
+async fn a_changed_lock_stops_a_broker_that_is_never_idle_at_the_shutdown_grace() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let broker = ManagedBroker::new();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(broker.config()).unwrap()).unwrap();
+    document["serverLimits"] = json!({"shutdownGraceMs": 1100, "ioTimeoutMs": 500});
+    document["hostLimits"] = json!({"maxTimeoutMs": 100});
+    for capabilities in document["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        capabilities["constraints"]["timeoutMs"] = json!(100);
+    }
+    write_config(&broker.config(), &document);
+    broker.publish_lock('1');
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    let mut open = connect(&broker).await;
+
+    broker.publish_lock('2');
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Ok(next) = tokio::net::UnixStream::connect(broker.socket()).await {
+            answered(std::mem::replace(&mut open, next)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the broker stops admitting calls at the bound");
+    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    assert_eq!(stop.field("idle"), Some("false"));
+    let waited: u64 = stop.field("waited_ms").unwrap().parse().unwrap();
+    assert!(waited >= 1100, "waited {waited} ms");
+
+    answered(open).await;
+    stopped_within(task)
+        .await
+        .expect("the call open at the bound still finishes");
+}
+
+#[tokio::test]
+async fn a_stop_signal_closes_admission_at_once_and_a_connected_call_still_finishes() {
+    use tracing_subscriber::prelude::*;
+
+    for lock_changed_first in [false, true] {
+        let capture = dekopon_test_support::CaptureLayer::new();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let broker = ManagedBroker::new();
+        broker.publish_lock('1');
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = broker.serve(async {
+            drop(stopped.await);
+        });
+        broker.ready(&task).await;
+        let connected = connect(&broker).await;
+        if lock_changed_first {
+            broker.publish_lock('2');
+            logged(&capture, "broker_provider_lock_changed").await;
+            answered(connect(&broker).await).await;
+        }
+
+        stop.send(()).expect("broker still serving");
+        socket_removed(&broker).await;
+        assert!(
+            !task.is_finished(),
+            "the connected call holds the drain open"
+        );
+        answered(connected).await;
+        stopped_within(task).await.expect("signal shutdown");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5117,7 +5271,10 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
 
     let task = broker.serve(std::future::pending());
     broker.ready(&task).await;
+    let connected = connect(&broker).await;
     fs::remove_file(broker.lock()).expect("remove lock");
+    socket_removed(&broker).await;
+    answered(connected).await;
     assert!(matches!(
         stopped_within(task).await,
         Err(super::BrokerdError::ProviderLockUnsettled)

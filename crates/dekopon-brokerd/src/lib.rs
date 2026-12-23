@@ -233,6 +233,7 @@ where
     ));
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
+    let open_connections = server.open_connections();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
@@ -245,7 +246,11 @@ where
         tokio::select! {
             biased;
             () = shutdown => {}
-            ended = self_reload::reload_ended(&mut reload) => reload_stop = ended,
+            ended = self_reload::reload_ended(
+                &mut reload,
+                open_connections,
+                limits.shutdown_grace,
+            ) => reload_stop = ended,
         }
         deadline.start(limits.shutdown_grace);
         // Unlinking at admission close sends a new connect to NotFound, which clients retry,
@@ -2252,6 +2257,19 @@ fn validate_capability_responses(
         .iter()
         .map(|available| available.capability.id.clone())
         .collect();
+    let retired = broker
+        .workspace_isolations(&capabilities)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|isolation| {
+            server::retired(dekopon_storage_host::RetiredWorkspace {
+                generation: "f".repeat(dekopon_storage_host::GENERATION_CHARS),
+                at: std::time::SystemTime::now(),
+                isolation,
+                empty: false,
+            })
+        })
+        .collect();
     let response = ResponseEnvelope::chat_capabilities(
         capabilities,
         command_words,
@@ -2266,7 +2284,8 @@ fn validate_capability_responses(
             .max_by_key(|login| login.as_str().len())
             .cloned(),
     )
-    .with_space(Some(space));
+    .with_space(Some(space))
+    .with_retired_workspaces(retired);
     let length = encoded_capability_response(&response)?;
     if length > maximum {
         return Err(BrokerdError::CapabilityCeilingTooLarge { length, maximum });

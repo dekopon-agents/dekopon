@@ -207,6 +207,10 @@ fn failed(error: TransportError) -> MessageError {
         MessageError::Refused {
             code: code.logged().into_owned(),
         }
+    } else if let TransportError::ProgressCooldown = &error {
+        MessageError::Refused {
+            code: "ratelimited".to_owned(),
+        }
     } else if let TransportError::Undelivered { source, .. } = &error {
         MessageError::Unclear {
             cause: source.category(),

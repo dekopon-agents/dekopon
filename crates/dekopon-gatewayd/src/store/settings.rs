@@ -205,7 +205,7 @@ mod tests {
         ));
         assert!(matches!(
             acquired.fatal.0.try_recv(),
-            Ok(StoreError::Sqlite { code: Some(_) })
+            Ok(StoreError::Sqlite { code: Some(_), .. })
         ));
     }
 

@@ -2523,6 +2523,25 @@ async fn real_guest_asset_effects_exist_only_on_success_and_caught_denials_stay_
         if mode == "attach" {
             assert_eq!(bytes, b"{\"ok\":true}\n");
         }
+        if mode == "timeout" {
+            // The deadline leaves no time to drain, so a file job can outlive the call. It unlinks
+            // its file before it returns the bytes, so only a full-size write shows it has ended.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while std::fs::read_dir(root.path()).unwrap().count() != 0
+                    || directory
+                        .allocate()
+                        .await
+                        .unwrap()
+                        .write(vec![0; 11])
+                        .await
+                        .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the timed-out call's file job releases its file and its bytes");
+        }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         directory
             .allocate()

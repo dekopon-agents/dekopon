@@ -490,6 +490,7 @@ fn spawn_scope() -> Scope {
             thread: None,
         },
         invocation: "spawn".parse().unwrap(),
+        provider: None,
     }
 }
 
