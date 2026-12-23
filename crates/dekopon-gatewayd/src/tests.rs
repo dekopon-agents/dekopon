@@ -38,6 +38,7 @@ use dekopon_model::{
         ModelToolCall,
     },
 };
+use dekopon_process::CancelSignal;
 use dekopon_test_support::{
     FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver, RecordingProgress,
     RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream, RecordingTyping,

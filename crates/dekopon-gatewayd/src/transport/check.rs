@@ -94,7 +94,9 @@ enum Answer {
 impl Answer {
     fn response(self) -> Response {
         let (outcome, failure) = match self {
-            Self::Ended(TurnEnd { outcome, failure }) => (outcome.label(), failure),
+            Self::Ended(TurnEnd {
+                outcome, failure, ..
+            }) => (outcome.label(), failure),
             Self::Busy => (MessageOutcome::Busy.label(), None),
             Self::Dropped => ("dropped", None),
             Self::Limit => ("timeout", None),
@@ -116,7 +118,8 @@ impl Answer {
                     | MessageOutcome::FollowInactive
                     | MessageOutcome::Steered
                     | MessageOutcome::Queued
-                    | MessageOutcome::RouteLost,
+                    | MessageOutcome::RouteLost
+                    | MessageOutcome::Unrouted,
                 ..
             })
             | Self::Dropped
@@ -482,10 +485,7 @@ mod tests {
         };
         assert_eq!(message.conversation, conversation());
         tokio::time::sleep(Duration::from_secs(60)).await;
-        message.tracking.finished(TurnEnd {
-            outcome: MessageOutcome::Answered,
-            failure: None,
-        });
+        message.tracking.finished(MessageOutcome::Answered);
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");

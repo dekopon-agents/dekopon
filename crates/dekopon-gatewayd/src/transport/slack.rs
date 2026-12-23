@@ -5834,16 +5834,204 @@ mod driver_tests {
         })
     }
 
+    async fn question_generation(directory: &std::path::Path) -> crate::gateway::CurrentGeneration {
+        slack_generation(
+            directory,
+            json!([{"transport": "scientist-slack", "conversation": {"kind": "any"},
+                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+        )
+        .await
+    }
+
+    fn asking_transport(mock: &SlackMock) -> SlackTransport {
+        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        transport.identity.user_id = Some(BOT_USER.to_owned());
+        transport.team_id = Some(TEAM.to_owned());
+        transport
+    }
+
+    fn pressed(transport: &SlackTransport, post: &Value, thread: &str) -> super::question::Press {
+        let button = &post["blocks"][1]["elements"][1];
+        transport
+            .question_press(
+                &json!({
+                    "type": "interactive",
+                    "envelope_id": "envelope-9",
+                    "payload": {
+                        "type": "block_actions",
+                        "team": { "id": TEAM },
+                        "user": { "id": USER },
+                        "channel": { "id": CHANNEL },
+                        "message": { "ts": POSTED_TS, "thread_ts": thread, "user": BOT_USER },
+                        "actions": [{
+                            "action_id": button["action_id"],
+                            "value": button["value"],
+                            "action_ts": STREAM_TS,
+                        }],
+                    },
+                }),
+                &Span::none(),
+            )
+            .unwrap()
+            .expect("the press is a question's")
+    }
+
+    fn first_post_answered(
+        status: u16,
+        response: Value,
+    ) -> impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static {
+        let posts = AtomicUsize::new(0);
+        move |path, body| {
+            if path == "/api/chat.postMessage" && posts.fetch_add(1, Ordering::SeqCst) == 0 {
+                (status, response.clone())
+            } else {
+                accepting(path, body)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_slack_may_have_posted_still_takes_its_press_once() {
+        use crate::progress::{ProgressPolicy, Terminal};
+        let directory = crate::tests::temporary();
+        let generation = question_generation(directory.path()).await;
+        let routes = &generation.load().routes;
+        for (status, response) in [
+            (1, Value::Null),
+            (0, Value::Null),
+            (503, json!({ "ok": false })),
+            (200, json!({ "ok": true })),
+        ] {
+            let case = format!("{status} {response}");
+            let mock = spawn_slack_mock(first_post_answered(status, response));
+            let transport = asking_transport(&mock);
+            let (mut policy, _sink) =
+                ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
+            tokio::join!(policy.terminal(Terminal::Question(which_format())), async {
+                if status == 1 {
+                    while answer_posts(&mock).is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    crate::tests::step_clock(SLACK_REQUEST_TIMEOUT).await;
+                }
+            });
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), 2, "{case}: {posts:?}");
+            assert_eq!(
+                posts[1]["text"], "I may not have delivered my answer.",
+                "{case}"
+            );
+
+            let press = |thread| {
+                transport
+                    .replier
+                    .answer_question(pressed(&transport, &posts[0], thread), routes)
+            };
+            assert!(press(STREAM_TS).is_none(), "{case}: another thread's press");
+            let resolution = press(INBOUND_TS).expect("the press is taken");
+            assert_eq!(resolution.edit["ts"], POSTED_TS, "{case}");
+            let resumed = resolution
+                .message
+                .unwrap_or_else(|| panic!("{case}: the press resumes the task"));
+            assert!(resumed.text.contains("Selected: JSON"), "{}", resumed.text);
+            assert!(press(INBOUND_TS).is_none(), "{case}: a second press");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_slack_refused_is_dropped() {
+        let directory = crate::tests::temporary();
+        let generation = question_generation(directory.path()).await;
+        let mock = spawn_slack_mock(first_post_answered(
+            200,
+            json!({ "ok": false, "error": "channel_not_found" }),
+        ));
+        let transport = asking_transport(&mock);
+        transport
+            .replier
+            .ask(&target(), which_format())
+            .await
+            .expect_err("Slack refuses the question");
+        let resolution = transport
+            .replier
+            .answer_question(
+                pressed(&transport, &answer_posts(&mock)[0], INBOUND_TS),
+                &generation.load().routes,
+            )
+            .expect("the press is answered");
+        assert_eq!(resolution.edit["text"], "This question has lapsed.");
+        assert!(resolution.message.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_closes_a_question_slack_may_have_posted_and_its_press_says_so() {
+        let directory = crate::tests::temporary();
+        let mut doc = crate::tests::document(directory.path());
+        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+            "appTokenEnv": "APP", "botTokenEnv": "BOT",
+            "indicators": {"templates": {"stopped": crate::tests::HALTED}}});
+        doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
+            "agent": "reviewer", "memory": {"mode": "oneShot"}});
+        let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
+        for while_posting in [true, false] {
+            let installed = Arc::new(std::sync::OnceLock::<Arc<SlackReplier>>::new());
+            let driver = Arc::clone(&installed);
+            let answered = first_post_answered(503, json!({ "ok": false }));
+            let mock = spawn_slack_mock(move |path, body| {
+                if while_posting && path == "/api/chat.postMessage" {
+                    driver.get().unwrap().cancel_questions(
+                        &super::CancelRequest {
+                            transport: "scientist-slack".to_owned(),
+                            place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
+                            subject: SUBJECT.to_owned(),
+                            via: CancelVia::Button,
+                        },
+                        crate::transport::OwnerStop::All,
+                    );
+                }
+                answered(path, body)
+            });
+            let transport = asking_transport(&mock);
+            let replier = installed.get_or_init(|| Arc::clone(&transport.replier));
+            replier
+                .ask(&target(), which_format())
+                .await
+                .expect_err("Slack's answer is lost");
+            if !while_posting {
+                let mut dispatcher = crate::tests::Dispatcher::new(&runner, &routes).with_drivers(
+                    std::collections::BTreeMap::from([(
+                        "scientist-slack".to_owned(),
+                        Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
+                    )]),
+                );
+                dispatcher.dispatch(
+                    &["stop".to_owned()],
+                    crate::tests::owned_slack_message("stop", false),
+                );
+                while let Some(ended) = dispatcher.sessions.join_next().await {
+                    ended.unwrap();
+                }
+                assert_eq!(posted_texts(&mock)[1..], [crate::tests::HALTED]);
+            }
+            let press = || {
+                replier.answer_question(
+                    pressed(&transport, &answer_posts(&mock)[0], INBOUND_TS),
+                    &routes,
+                )
+            };
+            let resolution = press().expect("the press is answered");
+            assert_eq!(resolution.edit["ts"], POSTED_TS);
+            assert_eq!(resolution.edit["text"], "Question cancelled.");
+            assert!(resolution.message.is_none(), "{while_posting}");
+            assert!(press().is_none(), "{while_posting}: a second press");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_question_outlasts_a_slow_post_a_429_and_another_calls_cooldown_and_its_buttons_work()
     {
         let directory = crate::tests::temporary();
-        let generation = slack_generation(
-            directory.path(),
-            json!([{"transport": "scientist-slack", "conversation": {"kind": "any"},
-                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
-        )
-        .await;
+        let generation = question_generation(directory.path()).await;
         for case in ["slow", "429", "cooldown"] {
             let tries = AtomicUsize::new(0);
             let mock = spawn_slack_mock(move |path, body| {
@@ -5855,9 +6043,7 @@ mod driver_tests {
                 }
                 accepting(path, body)
             });
-            let mut transport = transport(&mock.base, SlackExperience::Classic);
-            transport.identity.user_id = Some(BOT_USER.to_owned());
-            transport.team_id = Some(TEAM.to_owned());
+            let transport = asking_transport(&mock);
             if case == "cooldown" {
                 let (working, _) = rendered();
                 ProgressMessage::post(&*transport.replier, &target(), &working, false)
@@ -5872,31 +6058,7 @@ mod driver_tests {
                 .unwrap_or_else(|error| panic!("{case}: {error:?}"));
             let posts = answer_posts(&mock);
             assert_eq!(posts.len(), if case == "slow" { 1 } else { 2 }, "{case}");
-            let button = posts[posts.len() - 1]["blocks"][1]["elements"][1].clone();
-            let press = transport
-                .question_press(
-                    &json!({
-                        "type": "interactive",
-                        "envelope_id": "envelope-9",
-                        "payload": {
-                            "type": "block_actions",
-                            "team": { "id": TEAM },
-                            "user": { "id": USER },
-                            "channel": { "id": CHANNEL },
-                            "message": {
-                                "ts": POSTED_TS, "thread_ts": INBOUND_TS, "user": BOT_USER
-                            },
-                            "actions": [{
-                                "action_id": button["action_id"],
-                                "value": button["value"],
-                                "action_ts": STREAM_TS,
-                            }],
-                        },
-                    }),
-                    &Span::none(),
-                )
-                .unwrap()
-                .expect("the press is a question's");
+            let press = pressed(&transport, &posts[posts.len() - 1], INBOUND_TS);
             let resumed = transport
                 .replier
                 .answer_question(press, &generation.load().routes)
@@ -6613,6 +6775,8 @@ mod driver_tests {
         assert!(log.contains("[19 bytes of remote text]"), "{log}");
     }
 
+    const RETRIED: &[(&str, &str)] = &[("event", "gateway_slack_post_retried")];
+
     #[tokio::test]
     async fn a_post_that_never_reached_slack_is_tried_again() {
         let (capture, _guard) = crate::tests::capture_spans();
@@ -6620,24 +6784,17 @@ mod driver_tests {
         let address = reserved.local_addr().unwrap();
         drop(reserved);
         let endpoint = format!("http://{address}");
-        let retries = capture.clone();
-        let listening = tokio::spawn(async move {
-            while retries
-                .events_where(
-                    "dekopon_gatewayd::transport::slack",
-                    &[("event", "gateway_slack_post_retried")],
-                )
-                .len()
-                < 2
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting)
-        });
-        send_answer(&endpoint, &footed("Answer."), &CancelSignal::never())
-            .await
-            .unwrap();
-        let mock = listening.await.unwrap();
+        let waits = async {
+            crate::tests::wait_for_events(&capture, RETRIED, 1).await;
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            crate::tests::wait_for_events(&capture, RETRIED, 2).await;
+            let mock = serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting);
+            crate::tests::step_clock(Duration::from_secs(2)).await;
+            mock
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, mock) = tokio::join!(send_answer(&endpoint, &reply, &stop), waits);
+        sent.unwrap();
         assert_eq!(answer_posts(&mock).len(), 1);
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
@@ -6649,13 +6806,19 @@ mod driver_tests {
     #[tokio::test]
     async fn a_post_that_never_connects_is_tried_three_times_then_refused() {
         let (capture, _guard) = crate::tests::capture_spans();
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            send_answer(UNREACHABLE, &footed("Answer."), &CancelSignal::never()),
-        )
+        let waits = async {
+            for retry in 1..=2 {
+                crate::tests::wait_for_events(&capture, RETRIED, retry).await;
+                crate::tests::step_clock(Duration::from_secs(retry as u64)).await;
+            }
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send_answer(UNREACHABLE, &reply, &stop), waits)
+        })
         .await
-        .expect("the retries are bounded")
-        .unwrap_err();
+        .expect("the retries are bounded");
+        let error = sent.unwrap_err();
         let TransportError::Undelivered {
             confirmed: 0,
             fate: super::PostFate::Refused,

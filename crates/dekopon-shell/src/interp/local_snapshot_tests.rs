@@ -49,13 +49,13 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         output: OutputBuffer::new(&limits),
         globals: Arc::new(BTreeMap::from([(
             "big".into(),
-            Binding::Scalar(Value::String("x".repeat(64 * 1024))),
+            Binding::Scalar("x".repeat(64 * 1024)),
         )])),
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
         frames: vec![Frame {
             kind: super::FrameKind::Function,
-            locals: BTreeMap::from([("n".into(), Some(Binding::Scalar(Value::from(0))))]),
+            locals: BTreeMap::from([("n".into(), Some(Binding::Scalar("0".to_owned())))]),
             positional: Vec::new(),
             local_charges: BTreeMap::new(),
             _positional_charges: Vec::new(),
@@ -95,7 +95,7 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
     assert!(Arc::ptr_eq(&parent.globals, &snapshot.globals));
     let mut saved = None;
     snapshot
-        .assign_prefix("n", CommandResult::value(Value::from(1)), &mut saved)
+        .assign_prefix("n", "1".to_owned().into(), &mut saved)
         .expect("local assign");
     assert!(Arc::ptr_eq(&parent.globals, &snapshot.globals));
     snapshot.restore_all(saved);
@@ -155,7 +155,7 @@ fn capture_reduction_is_bounded_by_the_tree_value_limit() {
     ];
     let mut retained = Vec::new();
     let reduced = reduce_charged(&budget, captured, &mut retained).expect("within the tree limit");
-    assert_eq!(reduced.as_str().map(str::len), Some(201));
+    assert_eq!(reduced.len(), 201);
     assert_eq!(tree.value_bytes(), 217);
     assert_eq!(budget.max_value_bytes(), 1024);
 }

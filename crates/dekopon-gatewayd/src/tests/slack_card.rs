@@ -417,7 +417,7 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
         (Reply::Refused("invalid_blocks"), 3),
     ] {
         let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
-            ("chat.postMessage", 1) => reply,
+            ("chat.postMessage", 1) => reply.clone(),
             _ => Reply::Taken,
         });
         let job = Job::start(&slack);

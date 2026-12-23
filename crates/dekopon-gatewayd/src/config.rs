@@ -609,6 +609,19 @@ impl TransportConfig {
         }
     }
 
+    pub(crate) fn local_socket(&self) -> Option<&Path> {
+        match self {
+            Self::Local { socket_path, .. } => Some(socket_path),
+            Self::Fauxlack { .. }
+            | Self::SlackSocketMode { .. }
+            | Self::DiscordGateway { .. }
+            | Self::TelegramLongPoll { .. }
+            | Self::WhatsappCloudApi { .. }
+            | Self::GithubWebhook { .. }
+            | Self::CheckWebhook { .. } => None,
+        }
+    }
+
     pub(crate) fn env_names(&self) -> Vec<&str> {
         match self {
             Self::Fauxlack {
