@@ -10,10 +10,10 @@ use axum::{
 };
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Refuse, Sender};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 use tracing::Instrument as _;
 
 use super::{
@@ -165,7 +165,7 @@ struct StateData {
     name: String,
     secret: Arc<Redacted<Vec<u8>>>,
     generation: CurrentGeneration,
-    sender: mpsc::Sender<TransportEvent>,
+    sender: Sender<TransportEvent, Refuse>,
     // Serializes the acceptance decision with the only in-process dedupe owner.
     accepted: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
@@ -493,7 +493,7 @@ pub(crate) struct GithubTransport {
     name: String,
     bind: std::net::SocketAddr,
     state: StateData,
-    receiver: mpsc::Receiver<TransportEvent>,
+    receiver: dekopon_sync::Receiver<TransportEvent>,
     whatsapp: Option<WhatsappTransport>,
     pending_sibling_connect: bool,
     server: tokio::task::JoinSet<()>,
@@ -517,7 +517,7 @@ impl GithubTransport {
     #[cfg(test)]
     pub(crate) fn try_delivery_for_test(
         &mut self,
-    ) -> Result<TransportEvent, mpsc::error::TryRecvError> {
+    ) -> Result<TransportEvent, tokio::sync::mpsc::error::TryRecvError> {
         self.receiver.try_recv()
     }
 
@@ -533,7 +533,7 @@ impl GithubTransport {
         generation: CurrentGeneration,
         whatsapp: Option<WhatsappTransport>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel(QUEUE);
+        let (sender, receiver) = dekopon_sync::Queue::refusing("github.deliveries", QUEUE);
         let pending_sibling_connect = whatsapp.is_some();
         Self {
             name: name.clone(),
@@ -663,8 +663,8 @@ pub(crate) mod tests {
     use axum::body::Body;
     use serde_json::json;
 
-    pub(super) fn state() -> (StateData, mpsc::Receiver<TransportEvent>) {
-        let (sender, receiver) = mpsc::channel(1);
+    pub(super) fn state() -> (StateData, dekopon_sync::Receiver<TransportEvent>) {
+        let (sender, receiver) = dekopon_sync::Queue::refusing("github.deliveries", 1);
         (
             StateData {
                 name: "github".into(),
@@ -685,7 +685,7 @@ pub(crate) mod tests {
         )
     }
 
-    async fn routed_state() -> (StateData, mpsc::Receiver<TransportEvent>) {
+    async fn routed_state() -> (StateData, dekopon_sync::Receiver<TransportEvent>) {
         let directory = crate::tests::temporary();
         std::fs::write(
             directory.path().join("dekopon.yaml"),
@@ -1282,7 +1282,7 @@ pub(crate) mod tests {
     async fn duplicate_and_queue_full_never_record_unaccepted_identity() {
         use dekopon_test_support::Record;
         let (mut state, _unused) = routed_state().await;
-        let (sender, mut receiver) = mpsc::channel(1);
+        let (sender, mut receiver) = dekopon_sync::Queue::refusing("github.deliveries", 1);
         state.sender = sender;
         let (capture, _guard) = crate::tests::capture_spans();
         let body = serde_json::to_vec(&pr()).expect("signed JSON");

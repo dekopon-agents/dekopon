@@ -19,8 +19,8 @@ use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
     JobRoom, JobSeed, JobWait,
 };
-use dekopon_sync::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
+use dekopon_sync::{Mutex, Refuse, Sender};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::{
     asset::{AssetAccess, SessionAssets},
@@ -203,8 +203,8 @@ pub(crate) struct Jobs {
     permits: Arc<Semaphore>,
     maximum: usize,
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
-    notices: mpsc::Sender<InboundMessage>,
-    notice_receiver: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+    notices: Sender<InboundMessage, Refuse>,
+    notice_receiver: Mutex<Option<dekopon_sync::Receiver<InboundMessage>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
 }
@@ -243,7 +243,7 @@ impl Jobs {
         reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
-        let (notices, receiver) = mpsc::channel(maximum);
+        let (notices, receiver) = dekopon_sync::Queue::refusing("jobs.notices", maximum);
         Self {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
@@ -285,7 +285,7 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn take_notices(&self) -> mpsc::Receiver<InboundMessage> {
+    pub(crate) fn take_notices(&self) -> dekopon_sync::Receiver<InboundMessage> {
         self.notice_receiver
             .lock()
             .take()

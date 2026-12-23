@@ -184,7 +184,15 @@ impl ConsoleSink {
         thread_name: &str,
         mut output: ConsoleOutput,
     ) -> Result<(Self, ConsoleWorker), InstallError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: ConsoleSink carries tracing output; bound: MAX_LINES and MAX_BYTES, dropping on overflow"
+        )]
         let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(Self::MAX_LINES);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: ConsoleWorker; bound: one completion signal and the shutdown timeout"
+        )]
         let (completed, completion) = mpsc::sync_channel(1);
         #[expect(
             clippy::disallowed_types,

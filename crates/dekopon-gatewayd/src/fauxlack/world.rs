@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::Subject;
-use dekopon_sync::Mutex;
+use dekopon_sync::{Backpressure, Mutex, Sender};
 use thiserror::Error;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, watch};
 
 use crate::{config::ConfigProblem, transport::TransportIdentity};
 
@@ -44,7 +44,7 @@ struct State {
     completion: u64,
     messages: BTreeMap<u64, Row>,
     files: BTreeMap<String, File>,
-    attachments: BTreeMap<String, mpsc::Sender<Message>>,
+    attachments: BTreeMap<String, Sender<Message, Backpressure>>,
 }
 struct Row {
     message: Message,
@@ -220,12 +220,15 @@ impl Server {
     pub(crate) fn container(&self, id: &str) -> Option<&Container> {
         self.0.facts.containers.get(id)
     }
-    pub(crate) fn attach(&self, bot: &str) -> Option<(TransportIdentity, mpsc::Receiver<Message>)> {
+    pub(crate) fn attach(
+        &self,
+        bot: &str,
+    ) -> Option<(TransportIdentity, dekopon_sync::Receiver<Message>)> {
         let user = self.person(bot)?;
         if !user.bot {
             return None;
         }
-        let (sender, receiver) = mpsc::channel(64);
+        let (sender, receiver) = dekopon_sync::Queue::backpressure("fauxlack.attachments", 64);
         let mut state = self.0.state.lock();
         if state.attachments.contains_key(bot) {
             return None;

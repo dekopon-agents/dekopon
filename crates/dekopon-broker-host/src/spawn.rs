@@ -3,7 +3,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use dekopon_broker_protocol::{LeftWork, UpcallExit, UpcallStdin, UpcallStreams};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use wasmtime::component::Resource;
 
 use crate::stdio::{ReaderResource, StdioTrap};
@@ -47,7 +47,7 @@ pub struct StatusResource;
 
 #[derive(Debug, Default)]
 pub(crate) struct SpawnState {
-    pub(crate) upcalls: Option<mpsc::Sender<UpcallRequest>>,
+    pub(crate) upcalls: Option<dekopon_sync::Sender<UpcallRequest, dekopon_sync::Backpressure>>,
     max_script_bytes: usize,
     generation: u64,
     child: Option<Child>,
@@ -71,7 +71,7 @@ impl Drop for Child {
 
 impl SpawnState {
     pub(crate) fn invoke(
-        upcalls: Option<mpsc::Sender<UpcallRequest>>,
+        upcalls: Option<dekopon_sync::Sender<UpcallRequest, dekopon_sync::Backpressure>>,
         max_script_bytes: usize,
     ) -> Self {
         Self {
@@ -344,7 +344,6 @@ mod tests {
     #[tokio::test]
     async fn one_live_child_is_busy_and_abandoning_status_closes_stdout() {
         use std::io::Write as _;
-        use tokio::sync::mpsc;
         use wit::{Host as _, HostStatus as _};
 
         let runtime =
@@ -359,7 +358,7 @@ mod tests {
                 SettingsState::describe(),
             )
             .unwrap();
-        let (send, mut receive) = mpsc::channel(1);
+        let (send, mut receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
         store.data_mut().spawn = SpawnState::invoke(Some(send), 4);
         let oversized = store
             .data_mut()
@@ -409,7 +408,7 @@ mod tests {
     async fn inherited_stdin_is_duplicated_and_reader_stdin_is_pumped_to_eof() {
         use crate::stdio::ReaderResource;
         use std::io::{Read as _, Write as _};
-        use tokio::{net::UnixStream, sync::mpsc};
+        use tokio::net::UnixStream;
         use wit::{Host as _, HostStatus as _};
 
         let runtime =
@@ -424,7 +423,7 @@ mod tests {
                 SettingsState::describe(),
             )
             .unwrap();
-        let (send, mut receive) = mpsc::channel(1);
+        let (send, mut receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
         store.data_mut().spawn = SpawnState::invoke(Some(send), 32);
         let (parent, mut feeder) = std::os::unix::net::UnixStream::pair().unwrap();
         parent.set_nonblocking(true).unwrap();

@@ -731,7 +731,7 @@ async fn a_dispatcher_ignored_delivery_keeps_its_receipt_trace() {
         "removed-route",
         "pull_request",
     ));
-    let (sender, receiver) = mpsc::channel(1);
+    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 1);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let deliver = async {
         let event = fixture.transport.delivery_for_test().await;

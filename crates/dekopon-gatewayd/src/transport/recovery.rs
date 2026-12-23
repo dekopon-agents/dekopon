@@ -418,7 +418,7 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn a_service_that_never_starts_stops_the_gateway_beside_a_healthy_one() {
-        let (sender, mut events) = tokio::sync::mpsc::channel(4);
+        let (sender, mut events) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
         let mut readers = tokio::task::JoinSet::new();
         readers.spawn(crate::read_transport(
             Box::new(scripted([(Duration::ZERO, true)], vec![])),
@@ -456,7 +456,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn down_services_repeat_why_every_five_minutes_while_reconnecting() {
         let (capture, _guard) = crate::tests::capture_spans();
-        let (sender, _events) = tokio::sync::mpsc::channel(4);
+        let (sender, _events) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
         let mut readers = tokio::task::JoinSet::new();
         readers.spawn(crate::read_transport(
             Box::new(scripted(

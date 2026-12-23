@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Refuse, Sender};
 
 use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;
@@ -48,7 +48,7 @@ struct Switch {
 pub(crate) struct ProgressAdapter {
     tracking: crate::message_status::Tracking,
     transport: String,
-    events: mpsc::Sender<QueuedEvent>,
+    events: Sender<QueuedEvent, Refuse>,
     text: watch::Sender<StreamedText>,
     turn: AtomicU32,
     notes: AtomicU32,
@@ -61,7 +61,7 @@ impl ProgressAdapter {
     pub(crate) fn new(
         tracking: crate::message_status::Tracking,
         transport: String,
-        events: mpsc::Sender<QueuedEvent>,
+        events: Sender<QueuedEvent, Refuse>,
         text: watch::Sender<StreamedText>,
         counters: Arc<ProgressCounters>,
     ) -> Self {

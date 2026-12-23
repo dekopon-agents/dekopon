@@ -4,7 +4,7 @@ pub(crate) mod tests_media;
 #[cfg(test)]
 mod tests_redelivery;
 
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Refuse, Sender};
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
@@ -27,7 +27,7 @@ use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind}
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{Instrument as _, Span};
 
 use crate::{
@@ -63,7 +63,7 @@ pub(crate) struct WhatsappTransport {
     bind: std::net::SocketAddr,
     callback_path: String,
     state: WebhookState,
-    receiver: mpsc::Receiver<QueuedDelivery>,
+    receiver: dekopon_sync::Receiver<QueuedDelivery>,
     pending: VecDeque<QueuedDelivery>,
     driver: Arc<WhatsappDriver>,
     server: tokio::task::JoinSet<()>,
@@ -77,7 +77,7 @@ struct WebhookState {
     waba_id: String,
     phone_number_id: String,
     native: bool,
-    sender: mpsc::Sender<QueuedDelivery>,
+    sender: Sender<QueuedDelivery, Refuse>,
     seen: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
     queue_capacity: Arc<Semaphore>,
@@ -186,7 +186,8 @@ impl WhatsappTransport {
         access_token: String,
         liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
-        let (sender, receiver) = mpsc::channel(WEBHOOK_QUEUE);
+        let (sender, receiver) =
+            dekopon_sync::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
         let http = credential_client(GRAPH_REQUEST_TIMEOUT)
             .dns_resolver(Arc::new(media::WhatsappResolver))
             .build()
@@ -245,7 +246,7 @@ impl WhatsappTransport {
 
 async fn next_delivery(
     pending: &mut VecDeque<QueuedDelivery>,
-    receiver: &mut mpsc::Receiver<QueuedDelivery>,
+    receiver: &mut dekopon_sync::Receiver<QueuedDelivery>,
 ) -> Result<TransportEvent, TransportError> {
     loop {
         if let Some(delivery) = pending.front_mut() {
@@ -1078,8 +1079,8 @@ mod tests {
         state_and_receiver().0
     }
 
-    pub(super) fn state_and_receiver() -> (WebhookState, mpsc::Receiver<QueuedDelivery>) {
-        let (sender, receiver) = mpsc::channel(4);
+    pub(super) fn state_and_receiver() -> (WebhookState, dekopon_sync::Receiver<QueuedDelivery>) {
+        let (sender, receiver) = dekopon_sync::Queue::refusing("whatsapp.deliveries", 4);
         (
             WebhookState {
                 name: "wa".to_owned(),

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_core::TaskOutcome;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::{NO_STOP_WORDS, idle_routing_loop, temporary};
 use crate::{GatewaydError, ServeOutcome, gateway::Gateway};
@@ -13,7 +13,7 @@ where
 {
     let directory = temporary();
     let (runner, routes) = idle_routing_loop(directory.path()).await;
-    let (_sender, receiver) = mpsc::channel(4);
+    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
     Gateway::new(
         runner,
         routes,

@@ -69,7 +69,7 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
         "scientist-slack".into(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     );
-    let (sender, receiver) = mpsc::channel(4);
+    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(serve(
         runner,
