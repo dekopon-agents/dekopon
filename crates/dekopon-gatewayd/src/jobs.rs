@@ -1300,7 +1300,7 @@ impl JobContext {
         if let Some(run) = run {
             self.owner.keeper = Keeper::Run(run.id);
             self.anchor = self.anchor.unstored();
-            
+            self.origin = Origin::Turn(Trigger::Probe);
         }
         self
     }
