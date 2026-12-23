@@ -59,10 +59,13 @@ struct Fixture {
     sink: Arc<ProgressAdapter>,
     signal: Arc<Notify>,
     cancellation: SessionCancellation,
+    capture: dekopon_test_support::CaptureLayer,
+    _subscriber: tracing::subscriber::DefaultGuard,
 }
 
 impl Fixture {
     fn start(experience: SlackExperience) -> Self {
+        let (capture, subscriber) = capture_spans();
         let signal = Arc::new(Notify::new());
         let observed = Arc::clone(&signal);
         let http = spawn_http_mock(move |path, _| {
@@ -102,24 +105,54 @@ impl Fixture {
             sink,
             signal,
             cancellation,
+            capture,
+            _subscriber: subscriber,
         }
+    }
+
+    async fn past_edit_floor(&self, rendered: usize) {
+        wait_for_events(
+            &self.capture,
+            &[
+                ("event", "gateway_progress_rendered"),
+                ("primitive", "progress"),
+                ("outcome", "ok"),
+            ],
+            rendered,
+        )
+        .await;
+        step_clock(Duration::from_secs(3)).await;
+    }
+
+    async fn show_first_two_steps(&self) {
+        self.sink.emit(note_event(START, None).await);
+        shown(&self.signal).await;
+        self.sink.emit(note_event("plan: 2", None).await);
+        self.past_edit_floor(1).await;
+        shown(&self.signal).await;
     }
 }
 
 #[tokio::test]
 async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
+    let fixture = Fixture::start(SlackExperience::Classic);
+    for (rendered, note) in [START, "plan: 2", "plan: 3"].into_iter().enumerate() {
+        fixture.sink.emit(note_event(note, None).await);
+        fixture.sink.emit(ProgressEvent::ModelTurn {
+            turn: rendered as u32 + 2,
+            of: 8,
+        });
+        if rendered > 0 {
+            fixture.past_edit_floor(rendered).await;
+        }
+        shown(&fixture.signal).await;
+    }
     let Fixture {
         http,
         mut policy,
         sink,
-        signal,
         ..
-    } = Fixture::start(SlackExperience::Classic);
-    for (turn, note) in [(2, START), (3, "plan: 2"), (4, "plan: 3")] {
-        sink.emit(note_event(note, None).await);
-        sink.emit(ProgressEvent::ModelTurn { turn, of: 8 });
-        shown(&signal).await;
-    }
+    } = fixture;
     sink.emit(note_event("plan: done", None).await);
     assert!(
         policy
@@ -168,17 +201,14 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         private_follow: false,
     }));
     for ending in [Terminal::Answered(OutboundReply::text(ANSWER)), question] {
+        let fixture = Fixture::start(SlackExperience::Classic);
+        fixture.show_first_two_steps().await;
         let Fixture {
             http,
             mut policy,
             sink,
-            signal,
             ..
-        } = Fixture::start(SlackExperience::Classic);
-        for note in [START, "plan: 2"] {
-            sink.emit(note_event(note, None).await);
-            shown(&signal).await;
-        }
+        } = fixture;
         sink.emit(note_event("plan: done", None).await);
         assert!(policy.terminal(ending).await.accepted());
         let calls = chat_calls(&http);
@@ -199,17 +229,14 @@ async fn an_answer_without_done_or_after_a_failure_stops_the_slack_plan() {
         class: FailureClass::StepBudget,
     };
     for last in [None, Some(failed)] {
+        let fixture = Fixture::start(SlackExperience::Classic);
+        fixture.show_first_two_steps().await;
         let Fixture {
             http,
             mut policy,
             sink,
-            signal,
             ..
-        } = Fixture::start(SlackExperience::Classic);
-        for note in [START, "plan: 2"] {
-            sink.emit(note_event(note, None).await);
-            shown(&signal).await;
-        }
+        } = fixture;
         if let Some(failed) = last {
             sink.emit(note_event("plan: done", None).await);
             sink.emit(failed);
@@ -241,6 +268,7 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
             sink,
             signal,
             cancellation,
+            ..
         } = Fixture::start(SlackExperience::Agent);
         sink.emit(note_event(START, None).await);
         shown(&signal).await;
@@ -268,20 +296,18 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
 
 #[tokio::test]
 async fn a_steer_leaves_a_slack_plan_running_and_the_next_step_advances_it() {
+    let fixture = Fixture::start(SlackExperience::Classic);
+    fixture.show_first_two_steps().await;
+    fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
+    fixture.sink.emit(note_event("plan: 3", None).await);
+    fixture.past_edit_floor(2).await;
+    shown(&fixture.signal).await;
     let Fixture {
         http,
         mut policy,
         sink,
-        signal,
         ..
-    } = Fixture::start(SlackExperience::Classic);
-    for note in [START, "plan: 2"] {
-        sink.emit(note_event(note, None).await);
-        shown(&signal).await;
-    }
-    sink.emit(ProgressEvent::Steered { turn: 1 });
-    sink.emit(note_event("plan: 3", None).await);
-    shown(&signal).await;
+    } = fixture;
     sink.emit(note_event("plan: done", None).await);
     assert!(
         policy
@@ -318,6 +344,7 @@ async fn a_real_stop_after_a_steer_still_stops_the_slack_plan() {
             sink,
             signal,
             cancellation,
+            ..
         } = Fixture::start(SlackExperience::Agent);
         // Built first: building a note yields, and the steer and this step must still be queued when the stop arrives.
         let next = note_event("plan: 2", None).await;

@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_agent::progress::FOLLOW_ACTIVITY_DELAY;
 
 fn start_native_follow(
     kind: ConversationKind,
@@ -94,7 +95,7 @@ async fn quick_broker_help_followed_by_decline_keeps_native_slack_quiet() {
     assert!(http.calls().is_empty(), "{:?}", http.calls());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progress_grant() {
     for kind in [
         ConversationKind::GroupDirectMessage,
@@ -124,6 +125,7 @@ async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progr
         tokio::time::timeout(Duration::from_secs(10), reached.notified())
             .await
             .expect("the first command reached the broker");
+        step_clock(FOLLOW_ACTIVITY_DELAY).await;
         let opened = tokio::time::timeout(Duration::from_secs(4), working.notified()).await;
         let before_reply = http.calls();
         release.notify_one();

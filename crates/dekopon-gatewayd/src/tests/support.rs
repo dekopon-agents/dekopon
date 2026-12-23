@@ -1,4 +1,5 @@
 mod assets;
+mod clock;
 mod config;
 mod discord;
 mod dispatcher;
@@ -22,6 +23,7 @@ mod telegram;
 mod webhooks;
 
 pub(crate) use assets::*;
+pub(crate) use clock::*;
 pub(crate) use config::*;
 pub(crate) use discord::*;
 pub(crate) use dispatcher::*;

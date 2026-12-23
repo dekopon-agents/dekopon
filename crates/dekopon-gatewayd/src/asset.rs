@@ -5318,14 +5318,28 @@ pub(crate) mod retention_tests {
     #[test]
     fn release_tombstones_remain_bounded_under_budget_eviction() {
         let store = store(8);
+        let earlier = access("two");
         let access = access("one");
-        for _ in 0..MAX_RELEASE_TOMBSTONES + 5 {
+        for id in 0..MAX_RELEASE_TOMBSTONES as u64 {
+            store.retention.lock().tombstone((earlier.key.clone(), id));
+        }
+        let mut evicted = Vec::new();
+        for _ in 0..6 {
             let id = register(&store, &access);
             drop(store.admit(&access, id, &id.to_be_bytes()).unwrap());
+            evicted.push((access.key.clone(), id));
         }
+        evicted.pop();
         assert_eq!(residents(&store), 1);
         let cache = store.retention.lock();
         assert_eq!(cache.released.len(), MAX_RELEASE_TOMBSTONES);
+        assert!(
+            cache
+                .released
+                .iter()
+                .skip(MAX_RELEASE_TOMBSTONES - evicted.len())
+                .eq(&evicted)
+        );
         assert_eq!(cache.bytes, 8);
     }
 
