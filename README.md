@@ -49,19 +49,23 @@ Python 3; and an OpenRouter key. From the repository:
 python3 examples/native-readonly/render.py ~/dekopon-try
 ```
 
-Run each in its own terminal, in order:
+Run each in its own terminal, in order. The second hides the key you paste:
 
 ```console
 dekopon-brokerd --config ~/dekopon-try/broker.yaml
-OPENROUTER_API_KEY=... dekopon-gatewayd --config ~/dekopon-try/gatewayd.yaml
+echo 'OpenRouter key:' && read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY && dekopon-gatewayd --config ~/dekopon-try/gatewayd.yaml
 nc -U ~/dekopon-try/local.sock
 ```
 
-Paste the first line into `nc` and leave it open until `HELLO` comes back. Then paste the second,
-which is refused because `policies.cedar` and `broker.yaml` grant only `upper`:
+Paste this into `nc` and leave it open until `HELLO` comes back:
 
 ```json
 {"subject": "drn:tel:number::15550000001", "text": "shout hello"}
+```
+
+Then this, refused because `policies.cedar` and `broker.yaml` grant only `upper`:
+
+```json
 {"subject": "drn:tel:number::15550000001", "text": "run `probe reverse --text hello` and quote what it prints"}
 ```
 

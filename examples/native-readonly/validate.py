@@ -14,13 +14,13 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import termios
 import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render  # noqa: E402
 
-STAND_IN_KEY = "SMOKE_MODEL_KEY"
 CREDENTIAL = "native-readonly-loopback-credential"
 UNMAPPED = "drn:tel:number::15550000002"
 REMEMBER = "Earlier you said HELLO."
@@ -121,7 +121,7 @@ class Model:
             expect("HELLO" in history, "the earlier turn did not survive the restart")
             return {"role": "assistant", "content": REMEMBER, "tool_calls": []}
         command = re.search(r"`(probe .*?)`", text)
-        command = command.group(1) if command else "probe upper --text hello"
+        command = command.group(1) if command else "probe upper --text " + re.search(r"shout (\w+)", text).group(1)
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"call-{len(messages)}", "type": "function", "function": {
                 "name": "bash", "arguments": json.dumps({"command": command})}}]}
@@ -132,7 +132,7 @@ class Model:
     kind: openaiCompatible
     model: stand-in
     endpoint: http://127.0.0.1:{self.server.server_port}/v1
-    apiKeyEnv: {STAND_IN_KEY}
+    apiKeyEnv: {render.MODEL_KEY_ENV}
     timeoutMs: 30000
     stream: false
     classes: [reasoning]
@@ -180,6 +180,30 @@ class Run:
             env=self.env(env), stdout=subprocess.DEVNULL, stderr=stderr)
         stderr.close()
         self.processes.append(process)
+        return process
+
+    def start_printed(self, command, config, stand_in_config, log, path):
+        """Run the printed gateway command, with the key typed at its terminal."""
+        printed = f"dekopon-gatewayd --config {shlex.quote(str(config))}"
+        expect(command.endswith(printed), f"unexpected gateway command {command}")
+        ours = shlex.join(["exec", "dekopon-gatewayd", "--config", str(stand_in_config),
+                           "--log-file", str(self.directory / "logs" / f"{log}.log")])
+        keyboard, terminal = os.openpty()
+        try:
+            process = subprocess.Popen(
+                ["bash", "-c", command.removesuffix(printed) + ours], stdin=terminal,
+                env=self.env({"PATH": f"{self.binaries}{os.pathsep}{os.defpath}"}),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.processes.append(process)
+            end = time.monotonic() + 10
+            while termios.tcgetattr(terminal)[3] & termios.ECHO:
+                expect(time.monotonic() < end, "the gateway command never hid its key prompt")
+                time.sleep(0.05)
+            os.write(keyboard, CREDENTIAL.encode() + b"\n")
+            self.ready(process, path)
+        finally:
+            os.close(terminal)
+            os.close(keyboard)
         return process
 
     def ready(self, process, path, deadline=120):
@@ -254,7 +278,7 @@ def validate(binaries, directory):
     gateway_config = directory / "gatewayd.yaml"
     local = directory / "local.sock"
     broker_sock = directory / "broker.sock"
-    stand_in = {STAND_IN_KEY: CREDENTIAL}
+    stand_in = {render.MODEL_KEY_ENV: CREDENTIAL}
     database = directory / "state" / "state.sqlite"
     state = {}
 
@@ -278,11 +302,13 @@ def validate(binaries, directory):
                              capture_output=True, text=True)
         expect(out.returncode == 0, out.stderr.strip())
         expect(out.stdout.splitlines()[0] == render.SCOPE, "first output line is not the scope")
-        for config in (broker_config, gateway_config):
-            expect(f"--config {shlex.quote(str(config))}\n" in out.stdout, f"no command printed for {config.name}")
-        expect(f"nc -U {shlex.quote(str(local))}\n" in out.stdout, "no nc command printed")
-        state["lines"] = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("  {")]
-        expect(len(state["lines"]) == 2, "wanted two printed JSON lines")
+        printed = [line.strip() for line in out.stdout.splitlines() if line.startswith("  ")]
+        expect(len(printed) == 5, f"wanted three commands and two JSON lines, got {printed}")
+        broker_command, state["gateway command"], nc_command, *lines = printed
+        expect(broker_command == f"dekopon-brokerd --config {shlex.quote(str(broker_config))}",
+               f"unexpected broker command {broker_command}")
+        expect(nc_command == f"nc -U {shlex.quote(str(local))}", f"unexpected nc command {nc_command}")
+        state["lines"] = [json.loads(line) for line in lines]
         expect(stat.S_IMODE(directory.stat().st_mode) == 0o700, "setup directory is not 0700")
         uid = os.getuid()
         render.write(restricted, render.gatewayd_yaml(directory, uid, model.models_block(), [UNMAPPED]))
@@ -340,8 +366,7 @@ def validate(binaries, directory):
         expect(not model.calls, "model contacted despite the wrong serverUid")
 
     def start_gateway():
-        state["gateway"] = run.start("dekopon-gatewayd", smoke, "gatewayd", stand_in)
-        run.ready(state["gateway"], local)
+        state["gateway"] = run.start_printed(state["gateway command"], gateway_config, smoke, "gatewayd", local)
 
     def unlisted():
         gateway = run.start("dekopon-gatewayd", restricted, "gatewayd", stand_in)

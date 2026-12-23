@@ -130,18 +130,22 @@ def next_steps(directory):
     def path(name):
         return shlex.quote(str(directory / name))
 
-    lines = "\n".join("  " + json.dumps({"subject": SUBJECT, "text": text}) for text in (HELLO, REFUSED))
+    def message(text):
+        return json.dumps({"subject": SUBJECT, "text": text})
+
     return f"""\
 Rendered {directory}
 
-Run each in its own terminal, in order:
+Run each in its own terminal, in order. The second hides the key you paste:
   dekopon-brokerd --config {path("broker.yaml")}
-  {MODEL_KEY_ENV}=... dekopon-gatewayd --config {path("gatewayd.yaml")}
+  echo 'OpenRouter key:' && read -rs {MODEL_KEY_ENV} && export {MODEL_KEY_ENV} && dekopon-gatewayd --config {path("gatewayd.yaml")}
   nc -U {path("local.sock")}
 
-Paste the first line into nc and leave it open until HELLO comes back. Then paste the second,
-which is refused because policies.cedar and broker.yaml grant only upper:
-{lines}"""
+Paste this into nc and leave it open until HELLO comes back:
+  {message(HELLO)}
+
+Then this, refused because policies.cedar and broker.yaml grant only upper:
+  {message(REFUSED)}"""
 
 
 def main():
