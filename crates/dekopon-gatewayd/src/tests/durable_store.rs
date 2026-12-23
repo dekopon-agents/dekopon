@@ -569,9 +569,18 @@ fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
         "CREATE TABLE conversations (key TEXT);",
     ));
     let result = acquire_with(&settings(&path), &LegacyInputs::default(), &steps);
-    let Err(StoreError::MigrationFailed { from, backup, .. }) = result else {
+    let Err(StoreError::MigrationFailed {
+        from,
+        backup,
+        source,
+    }) = result
+    else {
         panic!("the migration must fail");
     };
+    assert!(source.to_string().starts_with(&format!(
+        "the durable store at {} failed: table conversations already exists",
+        path.display()
+    )));
     assert_eq!(from, SchemaVersion::CURRENT);
     assert_eq!(
         backup,
@@ -984,6 +993,124 @@ fn follows_and_thread_ownership_survive_a_restart() {
 }
 
 #[test]
+fn a_damaged_store_refuses_to_open_and_says_which_file_and_what_to_do() {
+    let directory = temporary();
+    let garbage = directory.path().join("garbage.sqlite");
+    fs::write(&garbage, "not a database ".repeat(1024)).unwrap();
+    let half = directory.path().join("half.sqlite");
+    drop(acquire(&half));
+    let whole = fs::read(&half).unwrap();
+    fs::write(&half, &whole[..whole.len() / 2]).unwrap();
+
+    for (path, reason) in [
+        (&garbage, "file is not a database"),
+        (&half, "database disk image is malformed"),
+    ] {
+        let error = DurableStore::acquire(&settings(path), &LegacyInputs::default())
+            .err()
+            .expect("a damaged store refuses to open");
+        assert_eq!(
+            dekopon_core::cause_chain(&crate::GatewaydError::Store(error)),
+            format!(
+                "the durable store at {} is damaged ({reason}). Move it and any {}-wal beside it \
+                 away, then restore a copy, or start without what it held: pending wakes, jobs, \
+                 followed threads, settings and mail.",
+                path.display(),
+                path.file_name().unwrap().display()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_finds_no_room_says_the_disk_is_full_and_names_the_store() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let mut acquired = acquire(&path);
+    acquired
+        .store
+        .hold_for_test()
+        .query_row("PRAGMA max_page_count = 1", [], |_| Ok(()))
+        .unwrap();
+    let now = SystemTime::now();
+    let (store, _replay) = restored(&acquired, now);
+    assert_eq!(
+        store.register(
+            anchor(),
+            "x".repeat(64 * 1024),
+            now,
+            Schedule::Once {
+                after: Duration::from_secs(1)
+            }
+        ),
+        Err(dekopon_agent::wake::WakeRefusal::Store)
+    );
+    assert_eq!(
+        dekopon_core::cause_chain(&acquired.fatal.failed().await),
+        format!(
+            "the durable store at {} can't be written: the disk is full. Free some space, then \
+             start the gateway again.",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn a_store_failure_names_the_file_that_failed_and_the_reason() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let refused = |legacy: &LegacyInputs| {
+        DurableStore::acquire(&settings(&path), legacy)
+            .err()
+            .expect("the store refuses to open")
+            .to_string()
+    };
+
+    let wakes = directory.path().join("wakes.jsonl");
+    fs::create_dir(&wakes).unwrap();
+    assert_eq!(
+        refused(&LegacyInputs {
+            wakes: Some(wakes.clone()),
+            journal: None,
+        }),
+        format!(
+            "could not read or write {}: is a directory",
+            wakes.display()
+        )
+    );
+
+    let acquired = acquire(&path);
+    acquired
+        .store
+        .hold_for_test()
+        .execute_batch("DROP TABLE conversations")
+        .unwrap();
+    let missing = format!(
+        "the durable store at {} failed: no such table: conversations",
+        path.display()
+    );
+    let error = acquired.store.restore(SystemTime::now()).err().unwrap();
+    assert!(error.to_string().starts_with(&missing), "{error}");
+    drop(acquired);
+    let error = refused(&LegacyInputs::default());
+    assert!(error.starts_with(&missing), "{error}");
+
+    let lock = directory.path().join("state.sqlite.lock");
+    assert_eq!(
+        StoreError::Io {
+            path: Some(lock.clone()),
+            kind: std::io::ErrorKind::StorageFull,
+        }
+        .to_string(),
+        format!(
+            "the durable store at {} can't be written: the disk is full. Free some space, then \
+             start the gateway again.",
+            lock.display()
+        )
+    );
+}
+
+#[test]
 fn store_errors_preserve_extended_sqlite_codes() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE items (id INTEGER UNIQUE)")
@@ -994,12 +1121,13 @@ fn store_errors_preserve_extended_sqlite_codes() {
     assert!(matches!(
         StoreError::from(error),
         StoreError::Sqlite {
-            code: Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+            code: Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+            ..
         }
     ));
     assert!(matches!(
         StoreError::from(rusqlite::Error::QueryReturnedNoRows),
-        StoreError::Sqlite { code: None }
+        StoreError::Sqlite { code: None, .. }
     ));
 }
 
