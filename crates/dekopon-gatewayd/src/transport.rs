@@ -164,13 +164,70 @@ pub(crate) enum MessageId {
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
     },
+    Subagent {
+        origin: crate::session::JobOrigin,
+        job: dekopon_process::JobId,
+        agent: dekopon_core::AgentId,
+        asked: std::time::SystemTime,
+        stopped: dekopon_process::CancelSignal,
+    },
 }
 
 impl MessageId {
+    pub(crate) fn withdrawn(&self) -> bool {
+        match self {
+            Self::Subagent { stopped, .. } => stopped.is_cancelled(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. }
+            | Self::Job { .. } => false,
+        }
+    }
+
+    pub(crate) fn asked_under(&self) -> Option<(&str, u64)> {
+        use crate::session::JobOrigin;
+        match self {
+            Self::Subagent {
+                origin: JobOrigin::Live { cause, .. },
+                ..
+            } => cause.invitation(),
+            Self::Subagent {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) fn room_id(&self) -> Option<String> {
+        match self {
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
+            Self::Subagent { job, asked, .. } => {
+                // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
+                let at = asked
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                Some(format!(
+                    "{}.{:06}-job-{job}",
+                    at.as_secs(),
+                    at.subsec_micros()
+                ))
+            }
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+        }
+    }
+
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
-            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
         }
     }
 
@@ -181,6 +238,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Subagent { .. }
             | Self::Job { .. } => None,
         }
     }
@@ -198,7 +256,7 @@ impl MessageId {
                 origin: WakeOrigin::Scheduled | WakeOrigin::Repeat | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
-            Self::Job { .. } => Trigger::Job,
+            Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,
         }
     }
 }
@@ -212,6 +270,7 @@ impl fmt::Display for MessageId {
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
+            Self::Subagent { job, .. } => write!(formatter, "job-{job}-question"),
         }
     }
 }

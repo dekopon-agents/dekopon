@@ -6188,3 +6188,122 @@ async fn a_group_post_behind_a_job_opens_its_own_record_and_replays() {
         "{replay}"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Starter {
+    Post,
+    JobResult,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_it() {
+    let rooms = [
+        (ConversationKind::GroupDirectMessage, MemoryLevel::Channel),
+        (ConversationKind::GroupDirectMessage, MemoryLevel::Thread),
+        (ConversationKind::Thread, MemoryLevel::Thread),
+    ];
+    for ((kind, level), starter) in rooms
+        .into_iter()
+        .flat_map(|room| [Starter::Post, Starter::JobResult].map(|starter| (room, starter)))
+    {
+        let case = format!("{kind} {level:?} {starter:?}");
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            ["alice", "alice", "bob"]
+                .map(|who| mapped(who, "cli-probe.upper"))
+                .into(),
+        )
+        .await;
+        let models = InterruptibleModel::at_request(
+            [
+                answer("Started."),
+                script_call("printf %s%s kum quat"),
+                answer("Told it."),
+                answer("It asked."),
+            ],
+            2,
+        );
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut route = level_route(level);
+        route.steering = crate::config::Steering::Boundary;
+        let mut started = said("u1", ROOT, ROOT, "Write the notes. The release is r-7313.");
+        let mut steer = said("u1", "1700000000.000002", ROOT, "Mention the new flag.");
+        let mut later = said("u2", "1700000000.000003", ROOT, "Did it ask anything?");
+        if kind == ConversationKind::Thread {
+            route.follow = true;
+            route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+            for post in [&mut started, &mut steer, &mut later] {
+                post.conversation.kind = kind;
+                post.slack_private_follow = true;
+            }
+        }
+        let posted = crate::wake::Anchor::for_job(&started, &route).unwrap();
+        let anchor = match starter {
+            Starter::Post => posted,
+            Starter::JobResult => {
+                let result =
+                    posted.job_inbound(dekopon_process::JobId::new(1), "job finished".into(), None);
+                crate::wake::Anchor::for_job(&result, &route).unwrap()
+            }
+        };
+        let question = anchor.question_inbound(
+            dekopon_process::JobId::new(1),
+            "which release?".into(),
+            None,
+            CancelSignal::never(),
+        );
+        let driver = Arc::new(RoomDriver::default());
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        run(started.clone()).await;
+        let asked = tokio::spawn(run(question));
+        models.wait_until_entered().await;
+        run(steer).await;
+        models.release();
+        asked.await.unwrap();
+        run(later).await;
+
+        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
+        let recalled = joined(&models.prompt(1));
+        assert!(recalled.contains("r-7313"), "{case}: {recalled}");
+        assert!(recalled.contains(shown), "{case}: {recalled}");
+        let stored = joined(&models.prompt(3));
+        for part in [shown, "kumquat", "Mention the new flag.", "Told it."] {
+            assert!(stored.contains(part), "{case} {part}: {stored}");
+        }
+        assert_eq!(
+            stored.matches("which release?").count(),
+            1,
+            "{case}: {stored}"
+        );
+        assert_eq!(driver.0.lock()[1], (started.reply, "Told it.".into()));
+    }
+}
+
+#[test]
+fn a_questions_room_id_sorts_among_the_posts_around_it() {
+    let started = said("u1", ROOT, ROOT, "start");
+    let asked = crate::wake::Anchor::for_job(&started, &room_route())
+        .unwrap()
+        .question_inbound(
+            dekopon_process::JobId::new(1),
+            "which release?".into(),
+            None,
+            CancelSignal::never(),
+        );
+    let id = asked.message_id.room_id().unwrap();
+    let after = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(id.as_str() > ROOT);
+    assert!(id < format!("{}.{:06}", after.as_secs() + 1, 0));
+    assert!(id.ends_with("-job-1"));
+}

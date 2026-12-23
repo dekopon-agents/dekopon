@@ -28,6 +28,7 @@ pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const SUBAGENTS_PATH: &str = "/v1/subagents";
 pub const MESSAGE_PATH: &str = "/v1/arrivals/message";
 pub const MESSAGE_OPERATION: &str = "agent.message";
+pub const MESSAGE_CAPABILITY: &str = "gateway-control.agent.message";
 pub const MAIL_PATH: &str = "/v1/mail";
 pub const MAIL_LIST_OPERATION: &str = "mail.list";
 pub const MAIL_READ_PATH: &str = "/v1/mail/read";
