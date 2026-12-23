@@ -5,11 +5,11 @@ use std::{
 
 use dekopon_core::Backoff;
 use futures_util::future::BoxFuture;
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep};
 
 use super::{
     AssetFetcher, ChatDriver, ChatTransport, RECONNECT_JITTER_MS, ThreadOwnership, TransportError,
-    TransportEvent, TransportIdentity, jitter_below, reconnect_backoff,
+    TransportEvent, TransportIdentity, deadline::within, jitter_below, reconnect_backoff,
 };
 
 const DOWN_AFTER: u32 = 10;
@@ -99,7 +99,7 @@ impl RecoveringTransport {
         } else {
             self.inner.connect()
         };
-        match timeout(CONNECT_TIMEOUT, attempt).await {
+        match within(CONNECT_TIMEOUT, attempt).await {
             Ok(result) => result,
             Err(_) => Err(TransportError::ConnectTimeout),
         }
@@ -236,6 +236,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use async_trait::async_trait;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::transport::{OutboundReply, ReplyTarget};
