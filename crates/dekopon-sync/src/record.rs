@@ -69,18 +69,37 @@ struct Site {
     name: &'static str,
     kind: Kind,
     caller: Caller,
-    blocked_by: Option<Caller>,
+    blocked_by: Option<Blocker>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Caller {
-    file: &'static str,
-    line: u32,
+#[derive(Clone, Copy, Debug, Eq)]
+pub(crate) struct Caller(&'static Location<'static>);
+
+impl PartialEq for Caller {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+            || (self.0.line() == other.0.line() && self.0.file() == other.0.file())
+    }
 }
 
 impl fmt::Display for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.file, self.line)
+        write!(f, "{}:{}", self.0.file(), self.0.line())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Blocker {
+    Holder(Caller),
+    HandingOver,
+}
+
+impl fmt::Display for Blocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Holder(caller) => caller.fmt(f),
+            Self::HandingOver => f.write_str("handing over"),
+        }
     }
 }
 
@@ -115,8 +134,8 @@ impl Site {
         if !recording() {
             return None;
         }
-        let hash = self.caller.line.wrapping_mul(0x9e37_79b9)
-            ^ (self.caller.file.len() as u32).rotate_left(24);
+        let hash = self.caller.0.line().wrapping_mul(0x9e37_79b9)
+            ^ (self.caller.0.file().len() as u32).rotate_left(24);
         let start = (hash >> (u32::BITS - SLOTS.ilog2())) as usize;
         for slot in (start..ROW_COUNT).chain(0..start) {
             let row = ROWS[slot].get_or_init(|| {
@@ -187,15 +206,11 @@ pub(crate) struct Take {
 impl Primitive {
     #[track_caller]
     pub fn take(self, now: fn() -> Instant) -> Take {
-        let caller = Location::caller();
         Take {
             site: Site {
                 name: self.name,
                 kind: self.kind,
-                caller: Caller {
-                    file: caller.file(),
-                    line: caller.line(),
-                },
+                caller: Caller(Location::caller()),
                 blocked_by: None,
             },
             threshold: self.hold_threshold,
@@ -210,7 +225,11 @@ impl Take {
     }
 
     pub fn behind(&mut self, caller: Option<Caller>) {
-        self.site.blocked_by = caller;
+        self.site.blocked_by = caller.map(Blocker::Holder);
+    }
+
+    pub fn behind_async(&mut self, holder: Option<Caller>) {
+        self.site.blocked_by = Some(holder.map_or(Blocker::HandingOver, Blocker::Holder));
     }
 
     pub fn slot(self) -> usize {
@@ -221,7 +240,7 @@ impl Take {
         self.site.blocked_by = ROWS
             .get(slot)
             .and_then(OnceLock::get)
-            .map(|row| row.site.caller);
+            .map(|row| Blocker::Holder(row.site.caller));
     }
 
     pub fn refuse_lock(self, wait: Option<Wait>, waited: Option<Duration>) -> crate::Refused {
