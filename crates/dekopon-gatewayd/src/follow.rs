@@ -51,6 +51,16 @@ struct Pending {
     latest: tokio::time::Instant,
 }
 
+fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
+    let Some(line) = companion(Overheard(from)) else {
+        return false;
+    };
+    to.earlier = std::mem::take(&mut from.earlier);
+    to.earlier.push(line);
+    to.tracking.absorb(std::mem::take(&mut from.tracking));
+    true
+}
+
 #[derive(Default)]
 pub(crate) struct Debounce {
     pending: HashMap<String, Pending>,
@@ -61,7 +71,7 @@ impl Debounce {
         &mut self,
         key: String,
         invitation: u64,
-        message: InboundMessage,
+        mut message: InboundMessage,
         now: tokio::time::Instant,
     ) -> bool {
         if self
@@ -75,13 +85,10 @@ impl Debounce {
             if pending.message.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
                 return false;
             }
-            let Some(line) = companion(Overheard(&mut pending.message)) else {
+            if !carry(&mut pending.message, &mut message) {
                 return false;
-            };
-            let mut previous = std::mem::replace(&mut pending.message, message);
-            pending.message.earlier = std::mem::take(&mut previous.earlier);
-            pending.message.earlier.push(line);
-            pending.message.tracking.absorb(previous.tracking);
+            }
+            pending.message = message;
             pending.latest = now;
             return true;
         }
@@ -100,14 +107,23 @@ impl Debounce {
         true
     }
 
-    pub(crate) fn cancel(&mut self, key: &str, subject: &dekopon_core::Subject) {
-        if self
-            .pending
-            .get(key)
-            .is_some_and(|pending| pending.message.subject.name() == subject)
-        {
-            self.pending.remove(key);
+    pub(crate) fn hand_over(
+        &mut self,
+        key: &str,
+        ticket: FollowTicket,
+        mention: &mut InboundMessage,
+    ) {
+        let Some(mut pending) = self.pending.remove(key) else {
+            return;
+        };
+        // An agent that leaves by its own command suspends the ticket without clearing this entry.
+        if ticket.invitation() != Some(pending.invitation) {
+            return;
         }
+        if pending.message.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
+            pending.message.earlier.remove(0);
+        }
+        carry(&mut pending.message, mention);
     }
 
     pub(crate) fn remove(&mut self, key: &str) {

@@ -262,7 +262,11 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
     assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
     assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
     assert!(pending.offer("key".into(), 0, later.clone(), first));
-    pending.cancel("key", later.subject.name());
+    let ticket = crate::follow::FollowTicket::Active {
+        until_ms: 0,
+        invitation: 0,
+    };
+    pending.hand_over("key", ticket, &mut later.clone());
     assert!(pending.deadline().is_none());
     for index in 0..1024 {
         assert!(pending.offer(index.to_string(), 0, later.clone(), first));
@@ -295,4 +299,24 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
     }
     assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
     assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
+}
+
+#[test]
+fn a_mention_after_a_full_batch_drops_only_the_oldest_line() {
+    let mut batch = crate::follow::Debounce::default();
+    let now = tokio::time::Instant::now();
+    for index in 0..crate::session::MAILBOX_CAPACITY {
+        assert!(batch.offer("key".into(), 1, message(&format!("line {index}")), now));
+    }
+    let mut mention = message("mention");
+    let ticket = crate::follow::FollowTicket::Active {
+        until_ms: 0,
+        invitation: 1,
+    };
+    batch.hand_over("key", ticket, &mut mention);
+    assert_eq!(mention.text, "mention");
+    assert_eq!(mention.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
+    for (index, line) in mention.earlier.iter().enumerate() {
+        assert!(line.ends_with(&format!("\nline {}", index + 1)));
+    }
 }
