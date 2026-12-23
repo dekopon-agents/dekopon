@@ -1476,6 +1476,7 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
@@ -5433,34 +5434,27 @@ async fn a_file_deleted_from_slack_is_refused_alike_in_a_room_and_a_private_chat
         refusals.push(tool_message(&chat.models, 2));
     }
     assert!(
-        refusals[0].contains(&dekopon_agent::attachment::ChatAssetRefusal::PlatformGone.note()),
+        refusals[0].contains(&dekopon_agent::attachment::ChatAssetRefusal::Unavailable.note()),
         "{refusals:?}"
     );
     assert_eq!(refusals[0], refusals[1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_import_takes_any_file_within_the_limits_the_chat_applies() {
-    const MIB: u64 = 1024 * 1024;
+async fn a_thread_import_hands_a_command_the_bytes_of_an_older_document() {
     const REPORT: &[u8] = b"%PDF-1.7 report";
-    let file = |name: &str, mime: &str, size: u64| {
-        json!({
-            "id": format!("F{}", name.to_ascii_uppercase()),
-            "name": name,
-            "mimetype": mime,
-            "size": size,
-            "url_private_download": format!("https://files.slack.com/files-pri/{name}")
-        })
-    };
-    let page = json!({"ok": true, "ts": "1700000000.000009", "messages": [{
-        "ts": ROOT,
-        "files": [
-            file("REPORT", "application/pdf", 9 * MIB),
-            file("PHOTO", "image/png", 8 * MIB + 1),
-            file("ARCHIVE", "application/pdf", 100 * MIB + 1),
-        ]
-    }]});
-    let slack_api = spawn_http_mock(move |_, _| page.clone());
+    let slack_api = spawn_http_mock(|_, _| {
+        json!({"ok": true, "ts": "1700000000.000009", "messages": [{
+            "ts": ROOT,
+            "files": [{
+                "id": "F0199",
+                "name": "report.pdf",
+                "mimetype": "application/pdf",
+                "size": REPORT.len(),
+                "url_private_download": "https://files.slack.com/files-pri/report.pdf"
+            }]
+        }]})
+    });
     let import = |file_id: &str| {
         [
             plain_response(ResponseEnvelope::command_run(
@@ -5479,7 +5473,6 @@ async fn a_thread_import_takes_any_file_within_the_limits_the_chat_applies() {
             )),
         ]
     };
-    let names = ["FREPORT", "FPHOTO", "FARCHIVE", "FGONE"];
     let mut room = SharedRoom::new(
         room_route(),
         [plain_response(ResponseEnvelope::chat_capabilities(
@@ -5493,19 +5486,20 @@ async fn a_thread_import_takes_any_file_within_the_limits_the_chat_applies() {
             Some("alice".parse().unwrap()),
         ))]
         .into_iter()
-        .chain(names.into_iter().flat_map(import))
+        .chain(import("F0000"))
+        .chain(import("F0199"))
         .chain(edit(LATER))
         .collect(),
-        names
-            .into_iter()
-            .map(|name| script_call(&format!("chat slack import {ROOT} {name}")))
-            .chain([edit_call(Some(1001)), answer("done")])
-            .collect(),
+        vec![
+            script_call(&format!("chat slack import {ROOT} F0000")),
+            script_call(&format!("chat slack import {ROOT} F0199")),
+            edit_call(Some(1001)),
+            answer("done"),
+        ],
     )
     .await;
-    room.route.limits.max_steps = 8;
     room.serve(Arc::new(Uploads {
-        files: BTreeMap::from([("FREPORT".to_owned(), REPORT)]),
+        files: BTreeMap::from([("F0199".to_owned(), REPORT)]),
         fetches: AtomicUsize::new(0),
     }));
     run_session(
@@ -5515,15 +5509,11 @@ async fn a_thread_import_takes_any_file_within_the_limits_the_chat_applies() {
         slack(&slack_api.base).driver(),
     )
     .await;
-    for (request, expected) in [
-        (1, "chat-asset:1001"),
-        (2, "Slack attachment exceeds 8 MiB"),
-        (3, "Slack attachment exceeds 100 MiB"),
-        (4, "the file is unavailable in this Slack thread"),
-    ] {
-        let output = tool_message(&room.models, request);
-        assert!(output.contains(expected), "{output}");
-    }
+    let refused = tool_message(&room.models, 1);
+    assert!(
+        refused.contains("the file is unavailable in this Slack thread. Check that"),
+        "{refused}"
+    );
     assert_eq!(room.inputs(), [(1001, REPORT.to_vec())]);
 }
 

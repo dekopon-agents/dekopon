@@ -2,11 +2,13 @@ mod message;
 pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
+mod removal;
 mod request;
 
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
+use removal::{Mark, Pauses, Removals, timed_out};
 
 use dekopon_concurrency::Mutex;
 use std::{
@@ -26,10 +28,7 @@ use dekopon_model_token_governor::UnixMillis;
 use dekopon_process::CancelSignal;
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout},
-};
+use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
@@ -188,13 +187,18 @@ impl SlackTransport {
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
                 questions: Mutex::new("slack.questions", Tracked::new(DEDUP_CAPACITY)),
-                added_reactions: Mutex::new(
+                added_reactions: Arc::new(Mutex::new(
                     "slack.added_reactions",
                     Tracked::new(MAX_TRACKED_REACTIONS),
-                ),
+                )),
+                working_threads: Arc::new(Mutex::new(
+                    "slack.working_threads",
+                    Tracked::new(OWNED_THREAD_CAPACITY),
+                )),
                 answers: Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
                 posted: Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
-                progress_cooldown_until: Mutex::new("slack.progress_cooldown", None),
+                pauses: Arc::new(Pauses::new()),
+                removals: Removals::new(),
             }),
             socket: None,
             identity: TransportIdentity::default(),
@@ -1119,7 +1123,7 @@ impl SlackTransport {
         if channel.is_empty() || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             return Err(ChannelKindLookupError::InvalidChannelId);
         }
-        if self.replier.progress_cooldown().is_some() {
+        if self.replier.pauses.until("conversations.info").is_some() {
             return Err(ChannelKindLookupError::RateLimited);
         }
         let request = self
@@ -1136,7 +1140,7 @@ impl SlackTransport {
             .await
             .map_err(ChannelKindLookupError::Request)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.replier.begin_cooldown("conversations.info", &response);
+            self.replier.pauses.begin("conversations.info", &response);
             return Err(ChannelKindLookupError::RateLimited);
         }
         let status = response.status();
@@ -1344,6 +1348,22 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
     })
 }
 
+fn is_refused_login(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Service { code }
+            if matches!(
+                code.as_str(),
+                "account_inactive"
+                    | "invalid_auth"
+                    | "not_allowed_token_type"
+                    | "not_authed"
+                    | "token_expired"
+                    | "token_revoked"
+            )
+    )
+}
+
 impl ChatTransport for SlackTransport {
     fn name(&self) -> &str {
         &self.name
@@ -1362,12 +1382,8 @@ impl ChatTransport for SlackTransport {
         })
     }
 
-    fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
-        Box::pin(async move {
-            self.socket = None;
-            self.open().await?;
-            Ok(self.identity.clone())
-        })
+    fn retryable(&self, error: &TransportError) -> bool {
+        !is_refused_login(error)
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
@@ -1408,10 +1424,12 @@ pub(crate) struct SlackReplier {
     assistant_status_available: AtomicBool,
     reaction_available: AtomicBool,
     questions: Mutex<Tracked<question::State>>,
-    added_reactions: Mutex<Tracked<()>>,
+    added_reactions: Arc<Mutex<Tracked<()>>>,
+    working_threads: Arc<Mutex<Tracked<()>>>,
     answers: Mutex<Tracked<Answer>>,
     posted: Mutex<Tracked<String>>,
-    progress_cooldown_until: Mutex<Option<Instant>>,
+    pauses: Arc<Pauses>,
+    removals: Removals,
 }
 
 pub(crate) struct TextPosts<'a> {
@@ -2063,13 +2081,23 @@ impl NativeStatus for SlackReplier {
                 code: "feature_disabled".into(),
             });
         }
-        let (state, initiator) = match status {
-            Status::Working => ("processing", Some(initiator_user_id.as_str())),
-            Status::Idle => ("active", None),
+        const METHOD: &str = "agents.sessions.setStatus";
+        let key = format!("{channel_id}:{thread_ts}");
+        let mut body = json!({ "channel_id": channel_id, "thread_ts": thread_ts });
+        let result = match status {
+            Status::Working => {
+                body["status"] = json!("processing");
+                body["initiator_user_id"] = json!(initiator_user_id);
+                self.working_threads.lock().insert(key, ());
+                self.liveness_call(METHOD, &body).await.map(|_| ())
+            }
+            Status::Idle => {
+                body["status"] = json!("active");
+                self.working_threads.lock().take(&key);
+                let shown = Arc::clone(&self.working_threads);
+                self.remove(METHOD, &body, Some(Mark { shown, key })).await
+            }
         };
-        let result = self
-            .set_agent_status(channel_id, thread_ts, state, initiator)
-            .await;
         if let Err(error) = &result
             && permanent_agent_error(error)
             && self.agent_status_available.swap(false, Ordering::AcqRel)
@@ -2121,12 +2149,12 @@ impl InboundReaction for SlackReplier {
             if self.added_reactions.lock().take(&key).is_none() {
                 return Ok(());
             }
+            let shown = Arc::clone(&self.added_reactions);
             return match self
-                .set_reaction(
-                    channel_id,
-                    message_ts,
+                .remove(
                     "reactions.remove",
-                    LIVENESS_REACTION,
+                    &reaction_body(channel_id, message_ts, LIVENESS_REACTION),
+                    Some(Mark { shown, key }),
                 )
                 .await
             {
@@ -2139,20 +2167,21 @@ impl InboundReaction for SlackReplier {
                 code: "missing_scope".into(),
             });
         }
-        match self
-            .set_reaction(channel_id, message_ts, "reactions.add", LIVENESS_REACTION)
-            .await
-        {
-            Ok(()) => {
-                self.added_reactions.lock().insert(key, ());
-                Ok(())
-            }
-            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
-            Err(error) => {
-                self.reaction_failed(&error);
-                Err(error)
-            }
+        // Remembered before it is sent, since a caller's deadline drops this call while Slack may
+        // still add the reaction.
+        let known = {
+            let mut added = self.added_reactions.lock();
+            let known = added.get(&key).is_some();
+            added.insert(key.clone(), ());
+            known
+        };
+        let added = self
+            .add_reaction(channel_id, message_ts, LIVENESS_REACTION)
+            .await;
+        if !known && added.as_ref().is_err_and(|error| !timed_out(error)) {
+            self.added_reactions.lock().take(&key);
         }
+        self.reaction_added(added)
     }
 }
 
@@ -2172,17 +2201,8 @@ impl SteerAck for SlackReplier {
                 code: "missing_scope".into(),
             });
         }
-        match self
-            .set_reaction(channel_id, message_ts, "reactions.add", "eyes")
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
-            Err(error) => {
-                self.reaction_failed(&error);
-                Err(error)
-            }
-        }
+        let added = self.add_reaction(channel_id, message_ts, "eyes").await;
+        self.reaction_added(added)
     }
 }
 
@@ -2263,12 +2283,12 @@ impl ProgressMessage for SlackReplier {
         let LivenessTarget::Slack { channel_id, .. } = &message.target else {
             return Err(TransportError::Response);
         };
-        self.liveness_call(
+        self.remove(
             "chat.delete",
             &json!({ "channel": channel_id, "ts": message.id }),
+            None,
         )
         .await
-        .map(|_| ())
     }
 
     async fn finalize(
@@ -2801,24 +2821,15 @@ impl SlackReplier {
         result
     }
 
-    async fn set_agent_status(
-        &self,
-        channel_id: &str,
-        thread_ts: &str,
-        status: &str,
-        initiator_user_id: Option<&str>,
-    ) -> Result<(), TransportError> {
-        let mut body = json!({
-            "channel_id": channel_id,
-            "thread_ts": thread_ts,
-            "status": status,
-        });
-        if let Some(initiator_user_id) = initiator_user_id {
-            body["initiator_user_id"] = Value::String(initiator_user_id.to_owned());
+    fn reaction_added(&self, added: Result<(), TransportError>) -> Result<(), TransportError> {
+        match added {
+            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
+            Err(error) => {
+                self.reaction_failed(&error);
+                Err(error)
+            }
+            Ok(()) => Ok(()),
         }
-        self.liveness_call("agents.sessions.setStatus", &body)
-            .await
-            .map(|_| ())
     }
 
     fn reaction_failed(&self, error: &TransportError) {
@@ -2835,23 +2846,15 @@ impl SlackReplier {
         }
     }
 
-    async fn set_reaction(
+    async fn add_reaction(
         &self,
         channel: &str,
         timestamp: &str,
-        method: &str,
         name: &str,
     ) -> Result<(), TransportError> {
-        self.liveness_call(
-            method,
-            &json!({
-                "channel": channel,
-                "timestamp": timestamp,
-                "name": name,
-            }),
-        )
-        .await
-        .map(|_| ())
+        self.liveness_call("reactions.add", &reaction_body(channel, timestamp, name))
+            .await
+            .map(|_| ())
     }
 
     fn progress_blocks(&self, text: &ProgressText, cancel: bool, conversation_id: &str) -> Value {
@@ -2874,40 +2877,56 @@ impl SlackReplier {
         Value::Array(blocks)
     }
 
-    fn begin_cooldown(&self, method: &str, refused: &request::Answer) {
-        let wait = retry_after(refused.headers());
-        *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
-        refused.span().in_scope(|| {
-            dekopon_core::warn_event!(
-                event: "gateway_slack_cooldown_started",
-                class: "rate-limited",
-                slack.method = method,
-                cooldown_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
-            );
-        });
-    }
-
     async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {
         let request = self
             .http
             .get(format!("{}/api/{method}", self.endpoint))
-            .query(query);
-        self.liveness_request(method, request).await
+            .query(query)
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            );
+        self.pauses.call(method, request).await
     }
 
-    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+    fn json_request(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, TransportError> {
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let request = self
+        Ok(self
             .http
             .post(format!("{}/api/{method}", self.endpoint))
             .header("content-type", "application/json; charset=utf-8")
-            .body(encoded);
-        self.liveness_request(method, request).await
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            )
+            .body(encoded))
+    }
+
+    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+        self.pauses
+            .call(method, self.json_request(method, body)?)
+            .await
+    }
+
+    async fn remove(
+        &self,
+        method: &'static str,
+        body: &Value,
+        mark: Option<Mark>,
+    ) -> Result<(), TransportError> {
+        let request = self.json_request(method, body)?;
+        self.removals
+            .remove(&self.pauses, method, request, mark)
+            .await
     }
 
     // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
@@ -2918,24 +2937,10 @@ impl SlackReplier {
             fate: PostFate::Unconfirmed,
             source: Box::new(source),
         };
-        if self.progress_cooldown().is_some() {
+        if self.pauses.until(method).is_some() {
             return Err(TransportError::ProgressCooldown);
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
-                      and serde_json::Number rejects non-finite floats"
-        )]
-        let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let request = self
-            .http
-            .post(format!("{}/api/{method}", self.endpoint))
-            .header("content-type", "application/json; charset=utf-8")
-            .header(
-                "authorization",
-                format!("Bearer {}", self.bot_token.expose()),
-            )
-            .body(encoded);
+        let request = self.json_request(method, body)?;
         let response = match request::send(method, LIVENESS_REQUEST_TIMEOUT, request).await {
             Err(error) => {
                 return Err(match send_fate(&error) {
@@ -2944,7 +2949,7 @@ impl SlackReplier {
                 });
             }
             Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                self.begin_cooldown(method, &response);
+                self.pauses.begin(method, &response);
                 return Err(TransportError::Service {
                     code: "ratelimited".into(),
                 });
@@ -2956,30 +2961,6 @@ impl SlackReplier {
             Err((PostFate::Refused, error)) => Err(error),
             Err((PostFate::Unconfirmed, error)) => Err(unconfirmed(error)),
         }
-    }
-
-    async fn liveness_request(
-        &self,
-        method: &str,
-        request: reqwest::RequestBuilder,
-    ) -> Result<Value, TransportError> {
-        if self.progress_cooldown().is_some() {
-            return Err(TransportError::ProgressCooldown);
-        }
-        let request = request.header(
-            "authorization",
-            format!("Bearer {}", self.bot_token.expose()),
-        );
-        let response = request::send(method, LIVENESS_REQUEST_TIMEOUT, request)
-            .await
-            .map_err(super::request_failed)?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.begin_cooldown(method, &response);
-            return Err(TransportError::Service {
-                code: "ratelimited".into(),
-            });
-        }
-        check_ok(response).await
     }
 
     async fn history_page(
@@ -3245,7 +3226,7 @@ impl SlackReplier {
         method: &str,
         query: &[(&str, &str)],
     ) -> Result<request::Answer, TransportError> {
-        if self.progress_cooldown().is_some() {
+        if self.pauses.until(method).is_some() {
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
@@ -3262,18 +3243,17 @@ impl SlackReplier {
             .await
             .map_err(super::request_failed)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.begin_cooldown(method, &response);
+            self.pauses.begin(method, &response);
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
         }
         Ok(response)
     }
+}
 
-    fn progress_cooldown(&self) -> Option<Duration> {
-        let until = (*self.progress_cooldown_until.lock())?;
-        until.checked_duration_since(Instant::now())
-    }
+fn reaction_body(channel: &str, timestamp: &str, name: &str) -> Value {
+    json!({ "channel": channel, "timestamp": timestamp, "name": name })
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
@@ -4547,16 +4527,18 @@ mod driver_tests {
                 "slack.questions",
                 Tracked::new(DEDUP_CAPACITY),
             ),
-            added_reactions: dekopon_concurrency::Mutex::new(
+            added_reactions: Arc::new(dekopon_concurrency::Mutex::new(
                 "slack.added_reactions",
                 Tracked::new(MAX_TRACKED_REACTIONS),
-            ),
+            )),
+            working_threads: Arc::new(dekopon_concurrency::Mutex::new(
+                "slack.working_threads",
+                Tracked::new(DEDUP_CAPACITY),
+            )),
             answers: dekopon_concurrency::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
             posted: dekopon_concurrency::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
-            progress_cooldown_until: dekopon_concurrency::Mutex::new(
-                "slack.progress_cooldown",
-                None,
-            ),
+            pauses: Arc::new(super::Pauses::new()),
+            removals: super::Removals::new(),
         }
     }
 
@@ -5806,8 +5788,7 @@ mod driver_tests {
                 if path == "/api/chat.postMessage" && tries.fetch_add(1, Ordering::SeqCst) == 0 {
                     match case {
                         "slow" => std::thread::sleep(Duration::from_secs(4)),
-                        "429" => return (429, json!({ "ok": false })),
-                        _ => {}
+                        _ => return (429, json!({ "ok": false })),
                     }
                 }
                 accepting(path, body)
@@ -5816,20 +5797,20 @@ mod driver_tests {
             transport.identity.user_id = Some(BOT_USER.to_owned());
             transport.team_id = Some(TEAM.to_owned());
             if case == "cooldown" {
-                *transport.replier.progress_cooldown_until.lock() =
-                    Some(tokio::time::Instant::now() + Duration::from_secs(60));
+                let (working, _) = rendered();
+                ProgressMessage::post(&*transport.replier, &target(), &working, false)
+                    .await
+                    .expect_err("Slack throttles another call's post");
+                assert!(transport.replier.pauses.until("chat.postMessage").is_some());
             }
             transport
                 .replier
                 .ask(&target(), which_format())
                 .await
                 .unwrap_or_else(|error| panic!("{case}: {error:?}"));
-            assert_eq!(
-                answer_posts(&mock).len(),
-                if case == "429" { 2 } else { 1 },
-                "{case}"
-            );
-            let button = answer_posts(&mock)[0]["blocks"][1]["elements"][1].clone();
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), if case == "slow" { 1 } else { 2 }, "{case}");
+            let button = posts[posts.len() - 1]["blocks"][1]["elements"][1].clone();
             let press = transport
                 .question_press(
                     &json!({
@@ -6214,7 +6195,11 @@ mod driver_tests {
                     .is_none()
             );
             assert_eq!(
-                transport.replier.progress_cooldown().is_some(),
+                transport
+                    .replier
+                    .pauses
+                    .until("conversations.info")
+                    .is_some(),
                 status == 429
             );
 
@@ -6566,6 +6551,8 @@ mod driver_tests {
         assert!(log.contains("[19 bytes of remote text]"), "{log}");
     }
 
+    const RETRIED: &[(&str, &str)] = &[("event", "gateway_slack_post_retried")];
+
     #[tokio::test]
     async fn a_post_that_never_reached_slack_is_tried_again() {
         let (capture, _guard) = crate::tests::capture_spans();
@@ -6573,24 +6560,17 @@ mod driver_tests {
         let address = reserved.local_addr().unwrap();
         drop(reserved);
         let endpoint = format!("http://{address}");
-        let retries = capture.clone();
-        let listening = tokio::spawn(async move {
-            while retries
-                .events_where(
-                    "dekopon_gatewayd::transport::slack",
-                    &[("event", "gateway_slack_post_retried")],
-                )
-                .len()
-                < 2
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting)
-        });
-        send_answer(&endpoint, &footed("Answer."), &CancelSignal::never())
-            .await
-            .unwrap();
-        let mock = listening.await.unwrap();
+        let waits = async {
+            crate::tests::wait_for_events(&capture, RETRIED, 1).await;
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            crate::tests::wait_for_events(&capture, RETRIED, 2).await;
+            let mock = serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting);
+            crate::tests::step_clock(Duration::from_secs(2)).await;
+            mock
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, mock) = tokio::join!(send_answer(&endpoint, &reply, &stop), waits);
+        sent.unwrap();
         assert_eq!(answer_posts(&mock).len(), 1);
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
@@ -6602,13 +6582,19 @@ mod driver_tests {
     #[tokio::test]
     async fn a_post_that_never_connects_is_tried_three_times_then_refused() {
         let (capture, _guard) = crate::tests::capture_spans();
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            send_answer(UNREACHABLE, &footed("Answer."), &CancelSignal::never()),
-        )
+        let waits = async {
+            for retry in 1..=2 {
+                crate::tests::wait_for_events(&capture, RETRIED, retry).await;
+                crate::tests::step_clock(Duration::from_secs(retry as u64)).await;
+            }
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send_answer(UNREACHABLE, &reply, &stop), waits)
+        })
         .await
-        .expect("the retries are bounded")
-        .unwrap_err();
+        .expect("the retries are bounded");
+        let error = sent.unwrap_err();
         let TransportError::Undelivered {
             confirmed: 0,
             fate: super::PostFate::Refused,

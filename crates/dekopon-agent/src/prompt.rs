@@ -107,6 +107,10 @@ pub trait ScriptRuntime {
     fn command_word_help(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
+
+    fn builtin_help(&self) -> BTreeMap<&'static str, String> {
+        BTreeMap::new()
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -949,7 +953,11 @@ where
         memory_tools,
         native_asset_bytes,
     } = extensions;
-    let mut script = script_tool(&runtime.command_words(), &runtime.command_word_help());
+    let mut script = script_tool(
+        &runtime.command_words(),
+        &runtime.command_word_help(),
+        &runtime.builtin_help(),
+    );
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
     }
@@ -1442,15 +1450,19 @@ where
                     );
                     outcome
                 };
-                check_cancelled(cancellation)?;
+                let stopped = check_cancelled(cancellation);
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let text = if let Some(whole) = outcome.whole.take() {
-                    let kept = if whole.copy().is_some() {
-                        runtime.keep_output(&whole, arguments.participant.as_deref())
-                    } else {
+                    let kept = if whole.copy().is_none() {
                         Kept::Nowhere
+                    } else if stopped.is_err() {
+                        Kept::Failed {
+                            reason: "the turn was stopped".to_owned(),
+                        }
+                    } else {
+                        runtime.keep_output(&whole, arguments.participant.as_deref())
                     };
                     let (preview, receipt) = whole.settle(kept);
                     outcome.output = format!("{preview}\n{receipt}");
@@ -1461,6 +1473,7 @@ where
                     record.exchange(call, &text, exit);
                     text
                 };
+                stopped?;
                 messages.push(ModelMessage::tool(call.id.clone(), text));
                 continue;
             } else {
@@ -1701,7 +1714,7 @@ fn reject_empty_tool_call(model_turn: u32, position: usize) {
 }
 
 const BAD_SCRIPT_ARGUMENTS_FEEDBACK: &str = "dekopon: bash requires a string argument named \
-    command holding the whole script, for example {\"command\":\"cap --list\"}. The optional `as` argument must be a string.";
+    command holding the whole script, for example {\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}. The optional `as` argument must be a string.";
 
 fn unknown_tool_feedback(tools: &[ModelTool]) -> String {
     let names = tools
@@ -1807,7 +1820,11 @@ impl<'a> Rejections<'a> {
     }
 }
 
-fn script_tool(command_words: &[String], help: &BTreeMap<String, String>) -> ModelTool {
+fn script_tool(
+    command_words: &[String],
+    help: &BTreeMap<String, String>,
+    builtins: &BTreeMap<&'static str, String>,
+) -> ModelTool {
     let mut description = SCRIPT_TOOL_DESCRIPTION.to_owned();
     if !command_words.is_empty() {
         let mut words = command_words.to_vec();
@@ -1834,6 +1851,9 @@ fn script_tool(command_words: &[String], help: &BTreeMap<String, String>) -> Mod
                 .join(", ");
             description.push_str(&format!("\n\n--help for {named}:\n{page}"));
         }
+    }
+    for (name, page) in builtins {
+        description.push_str(&format!("\n\n--help for `{name}`:\n{page}"));
     }
     ModelTool {
         name: SCRIPT_TOOL_NAME.to_owned(),
@@ -2427,27 +2447,27 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
 }
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
-Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments, for example \
-`{\"command\":\"cap --list\"}`; provider command words are not separate model \
-tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
-`[exit code: N]` trailer.
+Run one script in Dekopon's sandboxed shell. Call it with JSON arguments, for example \
+`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not separate model \
+tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
+then `[exit code: N]`.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
-- Run provider commands like `gh pr view 12`; their `--help` \
-pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
+- Provider `--help` pages are below, or run `<word> --help`. \
+`cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
 Name and type come from the list, contents only from a read that succeeded. \
 Text commands read workspace paths: `head -n 40 PATH`.
-- Sandbox: no processes, host files, environment variables, network, `ls` or `cd`; \
+- Sandbox: no processes, host files, environment variables, network or `cd`; \
 `case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; JSON values. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Use output as evidence. Never guess what a command returned, accepts, or whether it \
 exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
-budget; 124 deadline; 126 authorization refused this use, do not retry; 127 not a command here or \
+budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names. Variables are script-local.
-- Builtins: `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
+- Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
 Every builtin answers `--help`; there is no separate `help` builtin.";
 
@@ -2551,7 +2571,7 @@ mod tests {
 
     use parking_lot::Mutex;
     use std::{
-        collections::{BTreeMap, VecDeque},
+        collections::{BTreeMap, BTreeSet, VecDeque},
         ops::ControlFlow,
         sync::{
             Arc,
@@ -4713,6 +4733,7 @@ mod tests {
         let tool = script_tool(
             &["gh".to_owned(), "fly".to_owned(), "gh".to_owned()],
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         assert!(
             tool.description.contains("Command words: fly, gh."),
@@ -4732,7 +4753,11 @@ mod tests {
     fn script_tool_bakes_in_the_pages_it_was_given_after_the_word_listing() {
         let mut help = BTreeMap::new();
         help.insert("gh".to_owned(), "Usage: gh <command>".to_owned());
-        let tool = script_tool(&["gh".to_owned(), "fly".to_owned()], &help);
+        let tool = script_tool(
+            &["gh".to_owned(), "fly".to_owned()],
+            &help,
+            &BTreeMap::new(),
+        );
 
         let (listing, pages) = tool
             .description
@@ -4757,7 +4782,7 @@ mod tests {
                 "`ls` runs `fs ls`.\n\nUsage: fs ls [-l] <PATH>\n".to_owned(),
             ),
         ]);
-        let tool = script_tool(&["ls".to_owned(), "fs".to_owned()], &help);
+        let tool = script_tool(&["ls".to_owned(), "fs".to_owned()], &help, &BTreeMap::new());
 
         assert!(
             tool.description.contains("Command words: fs, ls."),
@@ -4782,7 +4807,7 @@ mod tests {
             ("openobserve".to_owned(), page),
         ]);
         let words = ["openobserve", "gh", "broker", "agent"].map(str::to_owned);
-        let tool = script_tool(&words, &help);
+        let tool = script_tool(&words, &help, &BTreeMap::new());
 
         assert_eq!(
             tool.description
@@ -4866,7 +4891,9 @@ mod tests {
                 .iter()
                 .find(|tool| tool.name == SCRIPT_TOOL_NAME)
                 .unwrap();
-            let mut expected = script_tool(&runtime.command_words(), &BTreeMap::new()).description;
+            let mut expected =
+                script_tool(&runtime.command_words(), &BTreeMap::new(), &BTreeMap::new())
+                    .description;
             if enabled {
                 expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
             }
@@ -4922,6 +4949,23 @@ mod tests {
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("prints what each wrote. Files appear then."));
+    }
+
+    #[test]
+    fn the_builtin_list_names_every_text_command() {
+        let listed = SCRIPT_TOOL_DESCRIPTION
+            .split_once("- Builtins: ")
+            .and_then(|(_, rest)| rest.split_once(". "))
+            .map(|(list, _)| list.split(", ").flat_map(|names| names.split('/')))
+            .expect("the description still lists the builtins")
+            .map(|name| name.trim_matches('`'))
+            .collect::<BTreeSet<_>>();
+        // `progress` is described on its own, only in sessions that offer it.
+        let table = dekopon_shell::builtin_pages()
+            .map(|page| page.name)
+            .filter(|name| *name != "progress")
+            .collect::<BTreeSet<_>>();
+        assert_eq!(listed, table);
     }
 
     #[test]
@@ -5120,7 +5164,7 @@ mod tests {
             (ExitCode::TIMEOUT, "124 deadline"),
             (
                 ExitCode::DENIED,
-                "126 authorization refused this use, do not retry",
+                "126 refused: the message says what. The same command gets the same answer.",
             ),
             (
                 ExitCode::NOT_FOUND,
@@ -5239,7 +5283,7 @@ mod tests {
 
     #[test]
     fn unmapped_route_schema_describes_as_as_ignored() {
-        let tool = script_tool(&[], &BTreeMap::new());
+        let tool = script_tool(&[], &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(
             tool.parameters["properties"]["as"]["description"],
             "One authenticated participant handle from this turn (for example p2). Omit to use the asker. Applies only in mapped channels; ignored on unmapped routes."
@@ -5249,7 +5293,7 @@ mod tests {
 
     #[test]
     fn offers_exactly_one_scripting_tool() {
-        let tool = script_tool(&[], &BTreeMap::new());
+        let tool = script_tool(&[], &BTreeMap::new(), &BTreeMap::new());
 
         assert_eq!(tool.name, "bash");
         assert_eq!(tool.parameters["properties"]["command"]["type"], "string");
@@ -5262,7 +5306,11 @@ mod tests {
             .map(|(example, _)| example)
             .expect("bash tool call example");
         let arguments: serde_json::Value = serde_json::from_str(example).unwrap();
-        assert_eq!(arguments, json!({ "command": "cap --list" }));
+        assert_eq!(
+            arguments,
+            json!({ "command": "gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200" })
+        );
+        assert!(BAD_SCRIPT_ARGUMENTS_FEEDBACK.contains(example));
         assert!(!tool.description.contains("`script`"));
         assert_eq!(
             tool.description.matches("run `<word> --help`").count(),
@@ -5276,6 +5324,7 @@ mod tests {
             "capability invocation",
             "cap --describe",
             "curl",
+            "`ls`",
         ] {
             assert!(
                 !tool.description.contains(retired),
@@ -6613,7 +6662,7 @@ mod tests {
                 BAD_SCRIPT_ARGUMENTS_FEEDBACK,
                 BAD_SCRIPT_ARGUMENTS_FEEDBACK,
                 &unknown_tool_feedback(&[
-                    script_tool(&[], &BTreeMap::new()),
+                    script_tool(&[], &BTreeMap::new(), &BTreeMap::new()),
                     crate::improvement::improvement_tool(),
                 ]),
                 "ran 11 bytes\n[exit code: 0]",
