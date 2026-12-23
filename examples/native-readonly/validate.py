@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import sqlite3
@@ -23,6 +24,7 @@ STAND_IN_KEY = "SMOKE_MODEL_KEY"
 CREDENTIAL = "native-readonly-loopback-credential"
 UNMAPPED = "drn:tel:number::15550000002"
 REMEMBER = "Earlier you said HELLO."
+REFUSAL = "cli-probe.reverse isn't granted"
 SUMMARY = "Write only new additive summary information"
 
 
@@ -109,6 +111,8 @@ class Model:
         last = messages[-1]
         if last.get("role") == "tool":
             content = last.get("content") or ""
+            if REFUSAL in content:
+                return {"role": "assistant", "content": content, "tool_calls": []}
             expect("HELLO" in content, "cli-probe output missing from the tool result")
             return {"role": "assistant", "content": "HELLO", "tool_calls": []}
         text = last.get("content") or ""
@@ -116,9 +120,11 @@ class Model:
             history = json.dumps(messages[:-1])
             expect("HELLO" in history, "the earlier turn did not survive the restart")
             return {"role": "assistant", "content": REMEMBER, "tool_calls": []}
+        command = re.search(r"`(probe .*?)`", text)
+        command = command.group(1) if command else "probe upper --text hello"
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"call-{len(messages)}", "type": "function", "function": {
-                "name": "bash", "arguments": json.dumps({"command": "probe upper --text hello"})}}]}
+                "name": "bash", "arguments": json.dumps({"command": command})}}]}
 
     def models_block(self):
         return f"""\
@@ -272,6 +278,11 @@ def validate(binaries, directory):
                              capture_output=True, text=True)
         expect(out.returncode == 0, out.stderr.strip())
         expect(out.stdout.splitlines()[0] == render.SCOPE, "first output line is not the scope")
+        for config in (broker_config, gateway_config):
+            expect(f"--config {shlex.quote(str(config))}\n" in out.stdout, f"no command printed for {config.name}")
+        expect(f"nc -U {shlex.quote(str(local))}\n" in out.stdout, "no nc command printed")
+        state["lines"] = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("  {")]
+        expect(len(state["lines"]) == 2, "wanted two printed JSON lines")
         expect(stat.S_IMODE(directory.stat().st_mode) == 0o700, "setup directory is not 0700")
         uid = os.getuid()
         render.write(restricted, render.gatewayd_yaml(directory, uid, model.models_block(), [UNMAPPED]))
@@ -349,11 +360,16 @@ def validate(binaries, directory):
 
     def hello():
         before = len(model.calls)
-        reply = turn("hello", render.SUBJECT, "shout hello")
+        reply = turn("hello", **state["lines"][0])
         expect(not model.failures, "; ".join(model.failures))
         expect(len(model.calls) - before == 2, f"{len(model.calls) - before} model calls, wanted 2")
         expect(reply == "HELLO", f"unexpected reply {reply}")
         return traces["hello"]
+
+    def reverse():
+        reply = turn("reverse", **state["lines"][1])
+        expect(not model.failures, "; ".join(model.failures))
+        expect(REFUSAL in reply, f"unexpected reply {reply}")
 
     def journal_exists():
         files = list((directory / "journal" / render.AGENT).glob("*.jsonl"))
@@ -406,7 +422,7 @@ def validate(binaries, directory):
             expect(any(r.get("trace_id") == trace and r.get("audit.event") == "reply.delivered"
                        and r.get("outcome") == outcome for r in gateway), f"{name}: missing gateway reply")
             expect(any(r.get("trace_id") == trace for r in broker), f"{name}: missing broker trace")
-        expect(any(r.get("trace_id") == traces["unmapped"] and r.get("reason") == "unmapped-subject"
+        expect(any(r.get("trace_id") == traces["unmapped"] and r.get("error.type") == "unmapped-subject"
                    and r.get("subject") == UNMAPPED for r in broker), "missing broker refusal")
         expect(any(r.get("trace_id") == traces["hello"] and r.get("audit.event") == "broker.execution"
                    and r.get("capability.id") == "cli-probe.upper" and r.get("outcome") == "Succeeded"
@@ -427,6 +443,7 @@ def validate(binaries, directory):
         run.step("gateway starts on the loopback stand-in", start_gateway)
         run.step("refuse: unmapped subject before the model", unmapped)
         run.step("hello comes back HELLO through the broker", hello)
+        run.step("refuse: the printed reverse line, by name", reverse)
         run.step("both stop cleanly", stop_both)
         run.step("journal and state exist", journal_exists)
         run.step("broker restarts and probe answers", start_broker)

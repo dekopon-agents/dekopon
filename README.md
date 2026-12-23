@@ -39,6 +39,32 @@ mTLS to say which VM it serves.
 
 [Inspirations](docs/inspirations.md) compares these ideas to Haskell and GHC, with the limits of each comparison.
 
+## Try it
+
+You need a release on your `PATH`, from [Homebrew](#install) or an unpacked
+[archive](https://github.com/dekopon-agents/dekopon/releases); this repository, at that release's tag;
+Python 3; and an OpenRouter key. From the repository:
+
+```console
+python3 examples/native-readonly/render.py ~/dekopon-try
+```
+
+Run each in its own terminal, in order:
+
+```console
+dekopon-brokerd --config ~/dekopon-try/broker.yaml
+OPENROUTER_API_KEY=... dekopon-gatewayd --config ~/dekopon-try/gatewayd.yaml
+nc -U ~/dekopon-try/local.sock
+```
+
+Paste the first line into `nc` and leave it open until `HELLO` comes back. Then paste the second,
+which is refused because `policies.cedar` and `broker.yaml` grant only `upper`:
+
+```json
+{"subject": "drn:tel:number::15550000001", "text": "shout hello"}
+{"subject": "drn:tel:number::15550000001", "text": "run `probe reverse --text hello` and quote what it prints"}
+```
+
 ## Install
 
 Kubernetes, preferred:
@@ -48,7 +74,7 @@ helm upgrade --install dekopon oci://ghcr.io/dekopon-agents/charts/dekopon \
   -n dekopon --create-namespace -f my-values.yaml
 ```
 
-A Mac, for people moving from OpenClaw or Hermes:
+A Mac, for people moving from OpenClaw or Hermes ([walkthrough](https://dekopon-agents.github.io/deploy/mac/)):
 
 ```console
 brew install dekopon-agents/tap/dekopon
@@ -56,16 +82,9 @@ brew pin dekopon
 ```
 
 [Release archives](https://github.com/dekopon-agents/dekopon/releases) cover Apple silicon and Linux
-on ARM64 and x86-64. Nothing starts until you write each daemon its configuration;
-[`examples/native-readonly`](examples/native-readonly/) renders a read-only starter, and
-[deploy](docs/deploy.md) covers accounts, credentials, the Slack app and upgrades for both paths.
+on ARM64 and x86-64. [Deploy](docs/deploy.md) covers configuration, accounts, credentials, the Slack
+app and upgrades for both paths.
 Neither the archives nor the formula include providers; each comes from its own release.
-
-## Find your next step
-
-- **Use an agent.** Ask in an enabled chat. Check command help before relying on a verb, and ask the operator about denied capabilities.
-- **Set up or troubleshoot.** Start with [deployment](docs/deploy.md) and check how [authorization](docs/authorization.md) maps the chat sender to a grant.
-- **Recover context.** See what is retained, projected, and available for read-back in [memory](docs/memory.md).
 
 ## Contributing
 
@@ -73,7 +92,3 @@ Neither the archives nor the formula include providers; each comes from its own 
 [`SECURITY.md`](SECURITY.md) covers reporting a vulnerability; the [Code of
 Conduct](CODE_OF_CONDUCT.md) applies everywhere. Dekopon is licensed under [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE), at your option.
-
-## Maintainers
-
-Run [release prep](scripts/release-prep.sh) at the cut commit and follow the [release procedure](docs/development.md#releases).

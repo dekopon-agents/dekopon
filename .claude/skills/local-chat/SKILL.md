@@ -34,7 +34,7 @@ PY
 ```
 
 Copy the first line into `grep -F -- '<traceId>' logs/gatewayd.log logs/brokerd.log`,
-even on failure. A local list refusal stops at the gateway. Keep logs private.
+even on failure. A daemon started without `--log-file` logs to its terminal instead. A local list refusal stops at the gateway. Keep logs private.
 If the socket times out, check the logs before repeating an action.
 
 Make the requested edit in `catalog.yaml` or `gatewayd.yaml`. Run
