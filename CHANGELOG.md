@@ -23,6 +23,7 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
+- A shell variable that holds JSON is plain text, as in Bash. Use `echo "$x" | jq -r .name` where a script used `${x[name]}`, and `echo "$x" | jq -c '.[]'` where it looped over `"${x[@]}"`.
 - `grep` refuses more than 65,536 patterns and `cut` more than 65,536 positions, and says so.
 - Agents see the `wake` and `ask` help pages in the shell tool's text where they hold the grants, and the tool shows a more useful example, names `awk` and explains exit code 126 better.
 - `dekopon --help` ends with worked examples for settings, listing models and starting a subagent, and `wake --help` covers time zones and repeating checks.
@@ -33,6 +34,8 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Fixed
 
+- `x=$(command)` keeps the text the command printed, even when it is JSON, instead of reformatting it.
+- With `set -u`, an unset name in arithmetic or in an array subscript stops the script, as in Bash.
 - The end of a turn no longer reads every conversation's journal, which made every reply's cleanup slower as conversations were added.
 - One unreadable conversation journal no longer stops other conversations' stored files from being reclaimed.
 - After Stop cuts a long Slack answer short, the next turn is told the person saw only the part that was delivered, or none of it.
