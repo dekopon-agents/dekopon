@@ -3920,9 +3920,9 @@ async fn session_turn(
         .map(|(store, anchor)| {
             SessionWakes::new(
                 (anchor, message.received_at.into_std()),
+                identifiers.clone(),
                 Arc::clone(store),
                 runner.broker.clone(),
-                tokio::runtime::Handle::current(),
                 dekopon_shell::Interpreter::new(
                     ShellLimits {
                         timeout: store.bounds().watch_probe_max_runtime,
