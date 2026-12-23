@@ -1,9 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use dekopon_broker::{
     AssetInvocationResult, Broker, BrokerBuildError, BrokerLimits, ConstraintSet,
@@ -76,7 +73,6 @@ struct Setup {
     credentials: Value,
     secret_policy: String,
     bindings: Vec<SecretUseBinding>,
-    runners: BTreeMap<SecretDrn, SecretDrn>,
     profile: Option<SecretDrn>,
     subscriptions: BTreeSet<SecretDrn>,
 }
@@ -87,7 +83,6 @@ impl Setup {
             credentials,
             secret_policy: String::new(),
             bindings: vec![secret_binding("app-a", APP_A, authority, PATH)],
-            runners: BTreeMap::new(),
             profile: None,
             subscriptions: BTreeSet::new(),
         }
@@ -111,13 +106,12 @@ impl Setup {
     fn with_persona(mut self, authority: &str) -> Self {
         self.bindings.extend([
             SecretUseBinding {
-                sink: SecretSinkKind::VmExecStdin,
+                sink: SecretSinkKind::VmPrecondition,
                 allowed_methods: vec!["GET".to_owned()],
                 ..secret_binding("login", LOGIN, authority, PATH)
             },
             secret_binding("runner", RUNNER, authority, PATH),
         ]);
-        self.runners = [(drn(LOGIN), drn(RUNNER))].into();
         self
     }
 
@@ -201,7 +195,6 @@ impl Setup {
                 self.bindings,
                 Arc::new(StaticSecretResolver(TOKEN.as_bytes())),
             )?
-            .with_signed_jwt_runners(self.runners)
             .with_subscription_profiles(self.subscriptions),
         )
     }
@@ -487,18 +480,17 @@ async fn a_listed_default_cedar_denies_refuses_the_call_instead_of_sending_it_ba
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_use_reaches_cedar_with_its_own_selection() {
-    let persona = || SecretUseProposal::VmExecStdin { secret: drn(LOGIN) };
     for (case, proposal, selections) in [
         ("an unnamed default", None, &["default"][..]),
         ("a named default", Some(bearer(APP_A)), &["default"]),
         ("a pick", Some(bearer(APP_B)), &["proposed"]),
         (
             "a persona and its runner",
-            Some(persona()),
-            &["proposed", "runner"],
+            Some(vm_proposal(APP_A)),
+            &["proposed", "default"],
         ),
     ] {
-        for admitted in [&["default"][..], &["proposed"], &["proposed", "runner"]] {
+        for admitted in [&["default"][..], &["proposed"], &["proposed", "default"]] {
             let upstream = private_upstream(1, r#"{"ok":true}"#);
             let authority = upstream.authority().to_owned();
             let policy = format!(
@@ -560,10 +552,7 @@ async fn without_a_deployment_permit_only_a_listed_default_is_admitted() {
         records[0].field("policy.ids"),
         Some("capabilities,dekopon-broker-default-secret-use")
     );
-    for proposal in [
-        bearer(APP_B),
-        SecretUseProposal::VmExecStdin { secret: drn(LOGIN) },
-    ] {
+    for proposal in [bearer(APP_B), vm_proposal(APP_A)] {
         let case = format!("{proposal:?}");
         let (refused, _) = call(&broker, "reader", FETCH, &authority, Some(proposal)).await;
         assert_secret_denied(&refused, &case);
@@ -571,72 +560,47 @@ async fn without_a_deployment_permit_only_a_listed_default_is_admitted() {
     upstream.join();
 }
 
+fn vm_proposal(runner: &str) -> SecretUseProposal {
+    SecretUseProposal::VmPreconditions {
+        secret: drn(runner),
+        preconditions: vec![dekopon_core::VmPrecondition {
+            name: "site".into(),
+            secret: drn(LOGIN),
+        }],
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_derived_runner_needs_its_own_permit_and_is_never_named() {
+async fn the_runner_and_login_each_need_a_listing_and_a_permit() {
     let upstream = LoopbackServer::stalled();
     let authority = upstream.authority().to_owned();
     let persona_only = r#"@id("persona") permit(principal, action == Dekopon::Action::"secret.use",
         resource == Dekopon::Secret::"drn:secret:example/login");"#;
-    for (policy, proposal) in [
-        (
-            persona_only,
-            SecretUseProposal::VmExecStdin { secret: drn(LOGIN) },
-        ),
-        (ANY_SECRET, bearer(RUNNER)),
+    for (policy, pick) in [
+        (persona_only, vec![LOGIN, RUNNER]),
+        (ANY_SECRET, vec![LOGIN]),
+        (ANY_SECRET, vec![RUNNER]),
     ] {
         let broker = Setup::new(
             &authority,
-            json!({ "reader": { "http-probe": { "pick": [LOGIN, RUNNER] } } }),
+            json!({ "reader": { "http-probe": { "pick": pick } } }),
         )
         .with_policy(policy)
         .with_persona(&authority)
         .build(&authority)
         .await
         .expect("broker");
-        let (refused, _) = call(&broker, "reader", FETCH, &authority, Some(proposal)).await;
+        let (refused, _) = call(
+            &broker,
+            "reader",
+            FETCH,
+            &authority,
+            Some(vm_proposal(RUNNER)),
+        )
+        .await;
         assert_secret_denied(&refused, policy);
     }
     assert!(upstream.recorded().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_persona_covers_its_derived_runner_in_the_access_table() {
-    let authority = "127.0.0.1:9";
-    let broker = Setup::new(
-        authority,
-        json!({ "reader": { "http-probe": { "default": [APP_A], "pick": [LOGIN] } } }),
-    )
-    .with_policy(ANY_SECRET)
-    .with_persona(authority)
-    .build(authority)
-    .await
-    .expect("broker");
-
-    let access = broker.credential_access();
-
-    assert_eq!(
-        access
-            .warnings
-            .iter()
-            .filter(|warning| warning.reason() == "unlisted-credential")
-            .count(),
-        0,
-        "{access}"
-    );
-    let persona = access
-        .credentials
-        .iter()
-        .find(|row| row.secret == drn(LOGIN))
-        .expect("the persona has a row");
-    assert_eq!(persona.runners.len(), 1);
-    assert_eq!(persona.runners[0].secret, drn(RUNNER));
-    assert!(
-        access
-            .credentials
-            .iter()
-            .all(|row| row.secret != drn(RUNNER)),
-        "the runner appears beneath its persona only"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -751,6 +715,9 @@ async fn a_credential_table_warns_of_each_entry_nothing_can_use() {
             unbound(CredentialRole::Pick, APP_B),
             unbound(CredentialRole::Egress, APP_B),
             CredentialWarning::Unlisted { secret: drn(APP_A) },
+            CredentialWarning::Unlisted {
+                secret: drn(RUNNER)
+            },
         ]
     );
     assert_eq!(

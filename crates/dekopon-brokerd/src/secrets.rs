@@ -130,10 +130,7 @@ struct SecretEntry<S = SecretSource> {
 
 enum SourceShape {
     Resolved(SecretSource),
-    Template {
-        runner_secret: Option<SecretDrn>,
-        subscription: bool,
-    },
+    Template { persona: bool, subscription: bool },
 }
 
 impl SourceShape {
@@ -162,15 +159,19 @@ impl<'de> Deserialize<'de> for SourceShape {
         let value = serde_yaml::Value::deserialize(deserializer)?;
         match serde_yaml::from_value::<SecretSource>(value.clone()) {
             Ok(source) => Ok(Self::Resolved(source)),
-            Err(_) if has_template(&value) => Ok(Self::Template {
-                runner_secret: value
-                    .get("runnerSecret")
-                    .map(SecretDrn::deserialize)
-                    .transpose()
-                    .map_err(serde::de::Error::custom)?,
-                subscription: value.get("kind").and_then(serde_yaml::Value::as_str)
-                    == Some("chatgptSubscription"),
-            }),
+            Err(_)
+                if has_template(&value)
+                    && value.get("runnerSecret").is_none()
+                    && value.get("helper").is_none() =>
+            {
+                Ok(Self::Template {
+                    persona: value.get("kind").and_then(serde_yaml::Value::as_str)
+                        == Some("signedJwt")
+                        && JwtSource::is_persona(&value),
+                    subscription: value.get("kind").and_then(serde_yaml::Value::as_str)
+                        == Some("chatgptSubscription"),
+                })
+            }
             Err(error) => Err(serde::de::Error::custom(error)),
         }
     }
@@ -449,14 +450,18 @@ impl Minted {
                 .resolve()
                 .await
                 .map(|token| SecretMaterial::new(token.into_inner().into_bytes())),
-            Self::SignedJwt(source) => {
-                source
-                    .resolve()
+            Self::SignedJwt(Issuer::Control(source)) => {
+                let key = source
+                    .confirmed()
                     .await
                     .map_err(|error| RefreshError::Unavailable {
                         category: error.category(),
-                    })
+                    })?;
+                Ok(SecretMaterial::control(key, Arc::clone(&source.operations)))
             }
+            Self::SignedJwt(Issuer::Persona(_)) => Err(RefreshError::Unavailable {
+                category: "vm-precondition-required",
+            }),
         }
     }
 }
@@ -727,6 +732,33 @@ impl fmt::Debug for MapResolver {
 
 #[async_trait]
 impl SecretResolver for MapResolver {
+    async fn vm_login(
+        &self,
+        secret: &SecretDrn,
+    ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
+        match self
+            .entries
+            .get(secret)
+            .and_then(|entry| entry.minted.as_deref())
+        {
+            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => {
+                issuer.issue().await.map_err(|error| {
+                    dekopon_core::warn_event!(
+                        event: "secret_source_resolution_failed",
+                        class: error.category(),
+                        error: &error,
+                        source_kind = "signed-jwt"
+                    );
+                    error.vm_failure()
+                })
+            }
+            Some(
+                Minted::SignedJwt(Issuer::Control(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
+            )
+            | None => Err(dekopon_broker::VmLoginError::Unavailable),
+        }
+    }
+
     async fn egress_profile(
         &self,
         profile: &SecretDrn,
@@ -1452,14 +1484,8 @@ impl SecretSource {
         matches!(self, Self::ChatgptSubscription { .. })
     }
 
-    fn runner_secret(&self) -> Option<&SecretDrn> {
-        if let Self::SignedJwt(config) = self
-            && let JwtSource::Persona(config) = config.as_ref()
-        {
-            Some(&config.runner_secret)
-        } else {
-            None
-        }
+    fn is_persona(&self) -> bool {
+        matches!(self, Self::SignedJwt(source) if matches!(source.as_ref(), JwtSource::Persona(_)))
     }
 
     fn bootstrap_path(&self) -> Option<PathBuf> {
@@ -1960,7 +1986,7 @@ pub(crate) async fn load_shapes(
     let mut problems = Vec::new();
     problems.extend(entry_count_problem(&secrets));
     let mut seen = BTreeSet::new();
-    let mut runners = BTreeMap::new();
+    let mut personas = BTreeSet::new();
     let mut subscriptions = BTreeSet::new();
     let mut ledger = BindingLedger::default();
     for mut entry in secrets {
@@ -1968,11 +1994,12 @@ pub(crate) async fn load_shapes(
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
         problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
-        let runner = match &entry.source {
-            SourceShape::Resolved(source) => source.runner_secret(),
-            SourceShape::Template { runner_secret, .. } => runner_secret.as_ref(),
-        };
-        runners.extend(runner.map(|runner| (entry.drn.clone(), runner.clone())));
+        if match &entry.source {
+            SourceShape::Resolved(source) => source.is_persona(),
+            SourceShape::Template { persona, .. } => *persona,
+        } {
+            personas.insert(entry.drn.clone());
+        }
         if entry.source.is_subscription() {
             subscriptions.insert(entry.drn.clone());
         }
@@ -2005,8 +2032,7 @@ pub(crate) async fn load_shapes(
         }
     }
     let bindings = ledger.finish(&mut problems);
-    let runners = runners.into_iter().collect::<Vec<_>>();
-    let jwt_problems = signed_jwt_binding_problems(&runners, &bindings);
+    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
     if !jwt_problems.is_empty() {
         return Err(SecretMapError::SignedJwtValidation {
             problems,
@@ -2017,14 +2043,7 @@ pub(crate) async fn load_shapes(
         return Err(SecretMapError::Validation { problems });
     }
     SecretCatalog::unresolved(bindings)
-        .map(|catalog| {
-            (
-                catalog
-                    .with_signed_jwt_runners(runners.into_iter().collect())
-                    .with_subscription_profiles(subscriptions),
-                bytes,
-            )
-        })
+        .map(|catalog| (catalog.with_subscription_profiles(subscriptions), bytes))
         .map_err(|source| SecretMapError::Catalog { source })
 }
 
@@ -2256,7 +2275,7 @@ fn entry_bindings(
             }
         } else if resolved_source && binding.operation.is_some() {
             problems.push(format!(
-                "{} binding #{} operation requires signedJwt without runnerSecret",
+                "{} binding #{} operation requires a control signedJwt",
                 drn,
                 position + 1
             ));
@@ -2359,23 +2378,50 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
         }
         Err(YamlError::Syntax(_)) => return None,
     };
-    let jwt_problems: Vec<_> = document
-        .get("secrets")?
-        .as_sequence()?
-        .iter()
-        .filter_map(|entry| {
-            let source = entry.get("source")?;
-            let problem = match source.get("kind")?.as_str()? {
-                "httpAssertion" => SignedJwtConfigError::AssertionRemoved,
-                "signedJwt" if source.get("kid").is_some() => SignedJwtConfigError::KidRemoved,
-                _ => return None,
-            };
-            Some(SignedJwtProblem {
-                secret: entry.get("drn")?.as_str()?.parse().ok()?,
-                source: problem,
+    let mut jwt_problems = Vec::new();
+    for entry in document.get("secrets")?.as_sequence()? {
+        let Some(secret) = entry
+            .get("drn")
+            .and_then(serde_yaml::Value::as_str)
+            .and_then(|value| value.parse::<SecretDrn>().ok())
+        else {
+            continue;
+        };
+        let mut report = |source| {
+            jwt_problems.push(SignedJwtProblem {
+                secret: secret.clone(),
+                source,
             })
-        })
-        .collect();
+        };
+        if let Some(source) = entry.get("source") {
+            match source.get("kind").and_then(serde_yaml::Value::as_str) {
+                Some("httpAssertion") => report(SignedJwtConfigError::AssertionRemoved),
+                Some("signedJwt") => {
+                    for (key, error) in [
+                        ("kid", SignedJwtConfigError::KidRemoved),
+                        ("runnerSecret", SignedJwtConfigError::RunnerRemoved),
+                        ("helper", SignedJwtConfigError::HelperRemoved),
+                    ] {
+                        if source.get(key).is_some() {
+                            report(error);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if entry
+            .get("bindings")
+            .and_then(serde_yaml::Value::as_sequence)
+            .is_some_and(|bindings| {
+                bindings.iter().any(|binding| {
+                    binding.get("sink").and_then(serde_yaml::Value::as_str) == Some("vmExecStdin")
+                })
+            })
+        {
+            report(SignedJwtConfigError::StdinRemoved);
+        }
+    }
     (!jwt_problems.is_empty()).then_some(SecretMapError::SignedJwtValidation {
         problems: Vec::new(),
         jwt_problems,
@@ -2519,11 +2565,12 @@ async fn validate_map(
             }
         }
     }
-    let runners = entries
+    let personas = entries
         .iter()
-        .filter_map(|(drn, (source, _))| Some((drn.clone(), source.runner_secret()?.clone())))
-        .collect::<Vec<_>>();
-    let jwt_problems = signed_jwt_binding_problems(&runners, &bindings);
+        .filter(|(_, (source, _))| source.is_persona())
+        .map(|(drn, _)| drn.clone())
+        .collect();
+    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
     let minting = entries
         .iter()
         .filter(|(_, (source, _))| {
@@ -2590,11 +2637,7 @@ async fn validate_map(
         .map(|(drn, _)| drn.clone())
         .collect();
     let catalog = SecretCatalog::new(bindings, dyn_resolver)
-        .map(|catalog| {
-            catalog
-                .with_signed_jwt_runners(runners.into_iter().collect())
-                .with_subscription_profiles(subscriptions)
-        })
+        .map(|catalog| catalog.with_subscription_profiles(subscriptions))
         .and_then(|catalog| catalog.with_authority_revision(file.map_revision))
         .map_err(|source| SecretMapError::Catalog { source })?;
     Ok(ValidatedMap {
@@ -2621,22 +2664,13 @@ struct MintedSources {
 }
 
 fn signed_jwt_binding_problems(
-    runners: &[(SecretDrn, SecretDrn)],
+    personas: &BTreeSet<SecretDrn>,
     bindings: &[SecretUseBinding],
 ) -> Vec<SignedJwtProblem> {
-    let personas = runners
-        .iter()
-        .map(|(persona, _)| persona)
-        .collect::<BTreeSet<_>>();
     let mut problems = Vec::new();
-    let mut capabilities = BTreeMap::<_, BTreeSet<_>>::new();
     for binding in bindings {
-        capabilities
-            .entry((binding.sink, &binding.secret))
-            .or_default()
-            .extend(&binding.capabilities);
         let jwt = personas.contains(&binding.secret);
-        if jwt != (binding.sink == SecretSinkKind::VmExecStdin)
+        if jwt != (binding.sink == SecretSinkKind::VmPrecondition)
             || jwt
                 && (binding.allow_query
                     || binding.max_injections != 1
@@ -2645,23 +2679,6 @@ fn signed_jwt_binding_problems(
             problems.push(SignedJwtProblem {
                 secret: binding.secret.clone(),
                 source: SignedJwtConfigError::SinkBinding,
-            });
-        }
-    }
-    for (secret, runner) in runners {
-        let persona_capabilities = capabilities.get(&(SecretSinkKind::VmExecStdin, secret));
-        if personas.contains(runner)
-            || capabilities
-                .get(&(SecretSinkKind::HttpBearer, runner))
-                .is_none_or(|runner_capabilities| {
-                    runner_capabilities.is_empty()
-                        || persona_capabilities
-                            .is_some_and(|required| !required.is_subset(runner_capabilities))
-                })
-        {
-            problems.push(SignedJwtProblem {
-                secret: secret.clone(),
-                source: SignedJwtConfigError::RunnerBinding,
             });
         }
     }
@@ -3926,7 +3943,6 @@ secrets:
                     "drn": "drn:secret:example/login",
                     "source": {
                         "kind": "signedJwt",
-                        "runnerSecret": "drn:secret:example/runner",
                         "privateKey": "/absent/persona.pem",
                         "ttl": "{{ .ttl }}"
                     },
@@ -3948,7 +3964,7 @@ secrets:
             }))
             .expect("map serializes")
         };
-        let fetch = binding("login", &["http-probe.fetch"], "vmExecStdin", "POST");
+        let fetch = binding("login", &["http-probe.fetch"], "vmPrecondition", "POST");
         write(&map, &document(fetch.clone(), None)).await;
         super::load_shapes(&map, uid(), None, &mut Vec::new())
             .await
@@ -3961,20 +3977,7 @@ secrets:
                 other => panic!("check accepts a persona serve refuses: {other:?}"),
             }
         };
-        let wide = binding(
-            "login",
-            &["http-probe.fetch", "http-probe.purge"],
-            "vmExecStdin",
-            "POST",
-        );
-        assert!(matches!(
-            refused(wide).await.as_slice(),
-            [super::SignedJwtProblem {
-                source: super::SignedJwtConfigError::RunnerBinding,
-                ..
-            }]
-        ));
-        let get = binding("login", &["http-probe.fetch"], "vmExecStdin", "GET");
+        let get = binding("login", &["http-probe.fetch"], "vmPrecondition", "GET");
         assert!(matches!(
             refused(get).await.as_slice(),
             [super::SignedJwtProblem {

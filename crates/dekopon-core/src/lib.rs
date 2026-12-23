@@ -419,7 +419,7 @@ pub enum SecretSinkKind {
     HttpBearer,
     HttpBasic,
     HttpBot,
-    VmExecStdin,
+    VmPrecondition,
     VmEgressProfile,
 }
 
@@ -429,7 +429,7 @@ impl fmt::Display for SecretSinkKind {
             Self::HttpBearer => "httpBearer",
             Self::HttpBasic => "httpBasic",
             Self::HttpBot => "httpBot",
-            Self::VmExecStdin => "vmExecStdin",
+            Self::VmPrecondition => "vmPrecondition",
             Self::VmEgressProfile => "vmEgressProfile",
         })
     }
@@ -449,9 +449,17 @@ pub enum SecretUseProposal {
     HttpBot {
         secret: SecretDrn,
     },
-    VmExecStdin {
+    VmPreconditions {
         secret: SecretDrn,
+        preconditions: Vec<VmPrecondition>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmPrecondition {
+    pub name: String,
+    pub secret: SecretDrn,
 }
 
 impl SecretUseProposal {
@@ -461,17 +469,16 @@ impl SecretUseProposal {
             Self::HttpBearer { secret }
             | Self::HttpBasic { secret, .. }
             | Self::HttpBot { secret }
-            | Self::VmExecStdin { secret } => secret,
+            | Self::VmPreconditions { secret, .. } => secret,
         }
     }
 
     #[must_use]
     pub const fn sink(&self) -> SecretSinkKind {
         match self {
-            Self::HttpBearer { .. } => SecretSinkKind::HttpBearer,
+            Self::HttpBearer { .. } | Self::VmPreconditions { .. } => SecretSinkKind::HttpBearer,
             Self::HttpBasic { .. } => SecretSinkKind::HttpBasic,
             Self::HttpBot { .. } => SecretSinkKind::HttpBot,
-            Self::VmExecStdin { .. } => SecretSinkKind::VmExecStdin,
         }
     }
 
@@ -479,7 +486,7 @@ impl SecretUseProposal {
     pub fn username(&self) -> Option<&str> {
         match self {
             Self::HttpBasic { username, .. } => Some(username),
-            Self::HttpBearer { .. } | Self::HttpBot { .. } | Self::VmExecStdin { .. } => None,
+            Self::HttpBearer { .. } | Self::HttpBot { .. } | Self::VmPreconditions { .. } => None,
         }
     }
 }

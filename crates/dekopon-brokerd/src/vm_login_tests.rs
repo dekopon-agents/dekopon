@@ -296,8 +296,12 @@ permit(principal == Dekopon::Principal::"alice",
     let broker = login.boot().await;
     let secret: SecretDrn = CLAUDE.parse().expect("DRN");
     for (index, proposal) in [
-        SecretUseProposal::VmExecStdin {
+        SecretUseProposal::VmPreconditions {
             secret: secret.clone(),
+            preconditions: vec![dekopon_core::VmPrecondition {
+                name: "site".into(),
+                secret: secret.clone(),
+            }],
         },
         SecretUseProposal::HttpBearer {
             secret: secret.clone(),
@@ -349,5 +353,39 @@ async fn the_config_check_names_a_vm_login_that_is_not_held_to_exact_paths() {
             assert!(!refusal.contains("drn:secret:vm/runner"), "{refusal}");
             assert!(!refusal.contains(TOKEN));
         }
+    }
+}
+
+#[tokio::test]
+async fn boot_and_reload_name_every_removed_vm_login_setting() {
+    use crate::token_issuer::SignedJwtConfigError;
+
+    let login = VmLogin::new("127.0.0.1:9");
+    let active = login.boot().await;
+    let config = login.path("broker.yaml");
+    login.write(
+        "secret-map.yaml",
+        r#"apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: obsolete
+secrets:
+  - drn: drn:secret:example/site
+    source:
+      kind: signedJwt
+      runnerSecret: drn:secret:vm/runner
+      helper: {}
+    bindings:
+      - sink: vmExecStdin
+"#,
+    );
+    for mode in [Mode::Boot, Mode::Reload(&active)] {
+        let (candidate, report) = candidate_or_refusal(&config, mode).await;
+        assert!(candidate.is_none());
+        assert!(report.problems.iter().any(|error| matches!(error,
+            crate::BrokerdError::Secrets(crate::secrets::SecretMapError::SignedJwtValidation { jwt_problems, .. })
+            if matches!(jwt_problems.iter()
+                .filter_map(|problem| std::error::Error::source(problem)?.downcast_ref::<SignedJwtConfigError>())
+                .collect::<Vec<_>>().as_slice(),
+                [SignedJwtConfigError::RunnerRemoved, SignedJwtConfigError::HelperRemoved, SignedJwtConfigError::StdinRemoved])
+        )), "{report:?}");
     }
 }
