@@ -2977,6 +2977,17 @@ impl Broker {
         .await
     }
 
+    pub fn workspace_isolations(
+        &self,
+        capabilities: &[AvailableCapability],
+    ) -> impl Iterator<Item = PoolIsolation> {
+        capabilities.iter().filter_map(|available| {
+            self.constraints
+                .get(&available.capability.id)?
+                .workspace_isolation()
+        })
+    }
+
     pub fn session_workspaces(
         &self,
         peer: &AuthenticatedContext,
@@ -2999,12 +3010,8 @@ impl Broker {
             channel: scope.conversation.id.clone(),
             thread: scope.conversation.thread.clone(),
         };
-        let pools: std::collections::HashSet<_> = capabilities
-            .iter()
-            .filter_map(|available| {
-                let set = self.constraints.get(&available.capability.id)?;
-                set.workspace_isolation()
-            })
+        let pools: std::collections::HashSet<_> = self
+            .workspace_isolations(capabilities)
             .map(|isolation| {
                 PoolIdentity::new(
                     claim.agent.as_str(),

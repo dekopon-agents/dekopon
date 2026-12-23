@@ -1598,6 +1598,46 @@ fn mapped_slack_channel_claim() -> dekopon_broker_protocol::Attestation {
     )
 }
 
+async fn probe_registry(root: &Path) -> dekopon_broker_host::BrokerProviderRegistry {
+    let probe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/providers/cli-probe-provider.wasm");
+    let storage = dekopon_storage_host::StorageHost::open(
+        root.canonicalize().unwrap().join("storage"),
+        Default::default(),
+    )
+    .unwrap();
+    dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
+        [probe],
+        dekopon_broker_host::BrokerHostLimits::default(),
+        Some(storage),
+    )
+    .await
+    .expect("load cli-probe fixture")
+}
+
+fn probe_workspace() -> ExecutionConstraints {
+    ExecutionConstraints {
+        storage: Some(dekopon_capability::StorageConstraints {
+            interface: dekopon_capability::StorageInterface::Workspace,
+            access: dekopon_capability::StorageAccess::ReadOnly,
+            scope: dekopon_capability::StorageScope::SharedConversation,
+            retention: Default::default(),
+            namespace: None,
+            isolation: dekopon_capability::StorageIsolation::Provider,
+        }),
+        ..Default::default()
+    }
+}
+
+fn probe_retired() -> Vec<dekopon_broker_protocol::RetiredWorkspace> {
+    vec![dekopon_broker_protocol::RetiredWorkspace {
+        generation: "0a".repeat(16),
+        at_ms: 1_792_159_380_000,
+        provider: Some("cli-probe".parse().unwrap()),
+        empty: false,
+    }]
+}
+
 #[tokio::test]
 async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     dekopon_broker_host::enable_test_component_memoization();
@@ -1605,17 +1645,13 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, IdentityDirectory,
         PolicyEngine, PolicyWorld,
     };
-    use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
     use dekopon_broker_protocol::ResponseEnvelope;
     use dekopon_core::{Actor, CapabilityId, PrincipalId};
 
     use super::{BrokerdError, MappedPeer, validate_capability_responses};
 
-    let probe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/cli-probe-provider.wasm");
-    let registry = BrokerProviderRegistry::load([probe], BrokerHostLimits::default())
-        .await
-        .expect("load cli-probe fixture");
+    let root = tempfile::tempdir().unwrap();
+    let registry = probe_registry(root.path()).await;
     let capability = "cli-probe.upper"
         .parse::<CapabilityId>()
         .expect("valid capability fixture");
@@ -1636,7 +1672,7 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             provider: "cli-probe".parse().expect("valid provider fixture"),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
-            constraints: ExecutionConstraints::default(),
+            constraints: probe_workspace(),
         },
     )])
     .expect("one capability builds a catalog");
@@ -1721,7 +1757,8 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         Some(principal),
     )
     .with_github_login(Some(login.clone()))
-    .with_space(Some(actual_space));
+    .with_space(Some(actual_space))
+    .with_retired_workspaces(probe_retired());
     let actual_bytes = super::encoded_capability_response(&actual_response).unwrap();
 
     let ceiling_bytes = serde_json::to_vec(
@@ -1733,7 +1770,8 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             broker.principal_ceiling(),
         )
         .with_github_login(Some(login))
-        .with_space(Some(ids)),
+        .with_space(Some(ids))
+        .with_retired_workspaces(probe_retired()),
     )
     .expect("ceiling response encodes")
     .len();
