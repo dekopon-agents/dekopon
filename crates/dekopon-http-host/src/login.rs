@@ -1,0 +1,200 @@
+use dekopon_capability::SecretUseGrant;
+use dekopon_concurrency::{Backpressure, Queue, Receiver, Sender};
+use dekopon_core::ProviderFailureDetail;
+use reqwest::{Method, Url};
+use tokio::{sync::oneshot, time::timeout};
+
+use super::{
+    BoundCredential, BufferedHttpClient, DEFAULT_HTTPS_PORT, ErrorCode, HttpError,
+    authority_matches, canonical_host, http_error, secret_allows_request,
+    secret_raw_path_is_ambiguous,
+};
+
+pub const SECRET_UNBOUND: &str = "secret-unbound";
+pub const SECRET_DENIED: &str = "secret-denied";
+pub const LOGIN_UNBOUND: &str = "this command's login isn't set up here";
+pub const LOGIN_CLOSED: &str = "this login isn't open to the person asking";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoginRefusal {
+    Unbound { host: String },
+    Closed,
+    Failed(LoginFailure),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoginFailure {
+    pub code: &'static str,
+    pub detail: Option<ProviderFailureDetail>,
+}
+
+#[derive(Clone)]
+pub enum HostLogin {
+    Credential(Box<BoundCredential>),
+    Nothing(Box<SecretUseGrant>),
+}
+
+struct Destination {
+    host: String,
+    port: u16,
+    scheme: String,
+}
+
+impl Destination {
+    fn new(host: &str, url: &Url) -> Self {
+        Self {
+            host: host.to_owned(),
+            port: url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT),
+            scheme: url.scheme().to_owned(),
+        }
+    }
+
+    fn reaches(&self, allowed: &str) -> bool {
+        authority_matches(allowed, &self.host, self.port, &self.scheme)
+    }
+
+    fn label(&self) -> String {
+        let host = canonical_host(&self.host);
+        match (self.scheme.as_str(), self.port) {
+            ("https", 443) | ("http", 80) => host.into_owned(),
+            (_, port) => format!("{host}:{port}"),
+        }
+    }
+}
+
+pub struct LoginRequest {
+    destination: Destination,
+    reply: oneshot::Sender<Result<HostLogin, LoginRefusal>>,
+}
+
+impl LoginRequest {
+    #[must_use]
+    pub fn reaches(&self, allowed: &str) -> bool {
+        self.destination.reaches(allowed)
+    }
+
+    #[must_use]
+    pub fn host(&self) -> String {
+        self.destination.label()
+    }
+
+    pub fn answer(self, login: Result<HostLogin, LoginRefusal>) {
+        // A request that hit its deadline or left with its peer no longer waits for the answer.
+        let _gone = self.reply.send(login);
+    }
+}
+
+pub struct HostLogins(Sender<LoginRequest, Backpressure>);
+
+impl HostLogins {
+    #[must_use]
+    pub fn queue() -> (Self, Receiver<LoginRequest>) {
+        let (sender, requests) = Queue::backpressure("http.logins", 1);
+        (Self(sender), requests)
+    }
+}
+
+pub(super) fn refused(refusal: LoginRefusal) -> HttpError {
+    let (code, message) = match &refusal {
+        LoginRefusal::Unbound { host } => {
+            (ErrorCode::Denied, format!("{LOGIN_UNBOUND} for {host}"))
+        }
+        LoginRefusal::Closed => (ErrorCode::Denied, LOGIN_CLOSED.to_owned()),
+        LoginRefusal::Failed(_) => (
+            ErrorCode::Internal,
+            "this command's login could not be used".to_owned(),
+        ),
+    };
+    HttpError {
+        login: Some(Box::new(refusal)),
+        ..http_error(code, message)
+    }
+}
+
+impl BufferedHttpClient {
+    #[must_use]
+    pub fn with_host_logins(mut self, logins: HostLogins) -> Self {
+        self.logins = Some(logins);
+        self
+    }
+
+    pub(super) fn forget_picked_login(&mut self) {
+        if self.logins.is_some() {
+            self.credential = None;
+            self.secret_grant = None;
+        }
+    }
+
+    pub(super) async fn settle_login(
+        &mut self,
+        raw_uri: &str,
+        method: &Method,
+        url: &Url,
+        host: &str,
+    ) -> Result<(), HttpError> {
+        let destination = Destination::new(host, url);
+        let Some(logins) = &self.logins else {
+            return match &self.secret_grant {
+                Some(grant)
+                    if !grant
+                        .allowed_hosts
+                        .iter()
+                        .any(|allowed| destination.reaches(allowed)) =>
+                {
+                    Err(refused(LoginRefusal::Unbound {
+                        host: destination.label(),
+                    }))
+                }
+                Some(_) | None => Ok(()),
+            };
+        };
+        let gone = || {
+            http_error(
+                ErrorCode::Internal,
+                "the broker stopped choosing logins for this call",
+            )
+        };
+        let remaining = self.remaining()?;
+        let (reply, answer) = oneshot::channel();
+        logins
+            .0
+            .send(LoginRequest { destination, reply })
+            .await
+            .map_err(|_closed| gone())?;
+        let login = timeout(remaining, dekopon_concurrency::wait("http.login", answer))
+            .await
+            .map_err(|_elapsed| {
+                http_error(
+                    ErrorCode::Timeout,
+                    "this command's login took longer than the request may",
+                )
+            })?
+            .map_err(|_closed| gone())?
+            .map_err(refused)?;
+        match login {
+            HostLogin::Credential(credential) => {
+                if secret_raw_path_is_ambiguous(raw_uri) {
+                    return Err(ambiguous_path());
+                }
+                self.secret_grant = credential
+                    .secret_binding
+                    .as_ref()
+                    .map(|identity| identity.grant.clone());
+                self.credential = Some(*credential);
+                Ok(())
+            }
+            HostLogin::Nothing(scope) if secret_allows_request(&scope, method, url, host) => Ok(()),
+            HostLogin::Nothing(_) => Err(http_error(
+                ErrorCode::Denied,
+                "request is outside what this host's `sink: none` binding allows",
+            )),
+        }
+    }
+}
+
+pub(super) fn ambiguous_path() -> HttpError {
+    http_error(
+        ErrorCode::Denied,
+        "secret-bearing request path uses prohibited encoding or separators",
+    )
+}

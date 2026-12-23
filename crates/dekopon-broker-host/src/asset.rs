@@ -2257,7 +2257,6 @@ mod tests {
                 None,
                 Default::default(),
                 None,
-                None,
                 inputs,
                 Some(directory.clone()),
             ),

@@ -16,7 +16,10 @@ use serde::Serialize;
 use thiserror::Error;
 use tracing::Instrument as _;
 
-use crate::{Broker, CredentialFailure, SecretResolutionError, SecretUseBinding};
+use crate::{
+    Broker, CredentialFailure, SecretResolutionError, SecretUseBinding,
+    credentials::same_destination,
+};
 
 const PREFIX: &str = "v1.";
 const MAX_HEADER_BYTES: usize = 16_384;
@@ -146,16 +149,13 @@ impl Failures {
 }
 
 fn shared_exec_scope(bearer: &SecretUseGrant, bindings: &[&SecretUseBinding]) -> bool {
-    fn host(authority: &str) -> &str {
-        authority.strip_suffix(":443").unwrap_or(authority)
-    }
     if !bearer.allowed_methods.iter().any(|method| method == "POST")
         || !bearer.allowed_hosts.iter().any(|runner| {
             bindings.iter().all(|binding| {
                 binding
                     .allowed_hosts
                     .iter()
-                    .any(|login| host(login).eq_ignore_ascii_case(host(runner)))
+                    .any(|login| same_destination(login, runner))
             })
         })
     {

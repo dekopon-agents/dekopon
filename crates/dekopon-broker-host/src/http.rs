@@ -3,7 +3,8 @@ use std::time::Duration;
 use dekopon_capability::{ChatSlotValues, HttpConstraints, SecretUseGrant};
 use dekopon_http_host::{
     BufferedHttpClient, ConfigurationError, ErrorCode as NativeErrorCode, Header as NativeHeader,
-    HttpError as NativeHttpError, HttpHostCeilings, Request as NativeRequest, RequestAuthorizer,
+    HostLogins, HttpError as NativeHttpError, HttpHostCeilings, Request as NativeRequest,
+    RequestAuthorizer,
 };
 
 use crate::bindings::dekopon::http1_1_0::client::{
@@ -22,6 +23,7 @@ pub(crate) type HttpCeilings = HttpHostCeilings;
 pub struct HttpInvocation {
     pub slots: ChatSlotValues,
     pub authorizer: Option<RequestAuthorizer>,
+    pub logins: Option<HostLogins>,
 }
 
 #[derive(Debug)]
@@ -64,6 +66,9 @@ impl HttpState {
         let mut client = client.with_chat_slots(invocation.slots);
         if let Some(authorizer) = invocation.authorizer {
             client = client.with_request_authorizer(authorizer);
+        }
+        if let Some(logins) = invocation.logins {
+            client = client.with_host_logins(logins);
         }
         Ok(Self { client })
     }

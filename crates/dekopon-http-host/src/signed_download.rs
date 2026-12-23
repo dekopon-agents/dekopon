@@ -224,7 +224,7 @@ impl BufferedHttpClient {
             Some(SignedDownload::GithubActionsLogsV1) => true,
             None => false,
         };
-        let result = if self.credential.is_none()
+        let result = if (self.credential.is_none() && self.logins.is_none())
             || !granted
             || length == 0
             || length > WINDOW_BYTES
@@ -233,6 +233,7 @@ impl BufferedHttpClient {
             Err(DownloadError::Denied)
         } else {
             match self.signed_api_request(&mut request).await {
+                Ok(_) if self.credential.is_none() => Err(DownloadError::Denied),
                 Ok(api) => self.signed_download_checked(api, window, directory).await,
                 Err(error) if error.code == ErrorCode::Denied => return Err(DownloadError::Denied),
                 Err(error) => Err(DownloadError::from(error)),

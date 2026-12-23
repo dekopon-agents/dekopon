@@ -2523,6 +2523,8 @@ mod control_reload_tests;
 #[cfg(test)]
 mod credential_tests;
 #[cfg(test)]
+mod login_tests;
+#[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod tests;

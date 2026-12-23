@@ -16,9 +16,9 @@ use thiserror::Error;
 
 use super::{
     AuthenticatedContext, AuthorityEncoder, Broker, BrokerError, ChatMemoryConfig,
-    ChatTransportKind, encode_asset_constraints, encode_host_limits, encode_memory_config,
-    encode_request_templates, encode_storage_constraints, encode_storage_limits, policy_context,
-    policy_contexts,
+    ChatTransportKind, encode_asset_constraints, encode_default_secrets, encode_host_limits,
+    encode_memory_config, encode_request_templates, encode_storage_constraints,
+    encode_storage_limits, policy_context, policy_contexts,
 };
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -417,15 +417,9 @@ impl Broker {
         encoded.number("capabilityCount", effective.len() as u128);
         for (capability, set) in &effective {
             encode_capability_identity(&mut encoded, capability, set);
-            match self.secret_use_or_default(context.actor(), capability, None) {
-                Some(default) => {
-                    encoded.byte("defaultSecret.present", 1);
-                    encoded.text("defaultSecretDrn", default.secret().as_str());
-                    encoded.text("defaultSecretSink", &default.sink().to_string());
-                    encoded.optional_text("defaultSecretBasicUsername", default.username());
-                }
-                None => encoded.byte("defaultSecret.present", 0),
-            }
+            let defaults = self.default_logins(context.actor(), capability);
+            encoded.byte("defaultSecret.present", u8::from(!defaults.is_empty()));
+            encode_default_secrets(&mut encoded, &defaults);
             encode_authority_constraints(&mut encoded, &set.constraints);
             // Request policies run only through the HTTP authorizer a constraint set with HTTP
             // receives, so no other capability has request authority to fingerprint.

@@ -28,6 +28,7 @@ const LONG: Duration = Duration::from_secs(3600);
 const SOON: Duration = Duration::from_secs(20);
 
 const LOGINS: [(&str, &str); 2] = [("ann", "a"), ("ben", "b")];
+const NEEDS_NONE: &str = "none";
 
 fn login(id: &str) -> SecretDrn {
     format!("drn:secret:farm/{id}").parse().unwrap()
@@ -42,11 +43,11 @@ struct Logins;
 
 impl Logins {
     fn catalog(authority: &str) -> SecretCatalog {
-        let bindings = LOGINS.map(|(_, id)| SecretUseBinding {
+        let binding = |id: &str, sink| SecretUseBinding {
             binding_id: format!("farm-{id}"),
             secret: login(id),
             capabilities: ALL.iter().map(|id| id.parse().unwrap()).collect(),
-            sink: SecretSinkKind::HttpBearer,
+            sink,
             basic_username: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
@@ -55,8 +56,13 @@ impl Logins {
             }],
             allow_query: false,
             max_injections: 1,
-        });
-        SecretCatalog::new(bindings.into(), Arc::new(Self)).unwrap()
+        };
+        let bindings = LOGINS
+            .map(|(_, id)| binding(id, SecretSinkKind::HttpBearer))
+            .into_iter()
+            .chain([binding(NEEDS_NONE, SecretSinkKind::Nothing)])
+            .collect();
+        SecretCatalog::new(bindings, Arc::new(Self)).unwrap()
     }
 }
 
@@ -337,7 +343,7 @@ impl Room {
             granted,
             cancellers,
             logins,
-            json!({"pick": LOGINS.map(|(_, id)| login(id))}),
+            json!({"default": [login(NEEDS_NONE)], "pick": LOGINS.map(|(_, id)| login(id))}),
         )
         .await
     }
@@ -398,7 +404,10 @@ impl Room {
         })
         .collect();
         let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
-        let names = LOGINS.map(|(_, id)| login(id));
+        let names = LOGINS
+            .into_iter()
+            .map(|(_, id)| login(id))
+            .chain([login(NEEDS_NONE)]);
         let world = PolicyWorld::new(
             people.clone(),
             capabilities
@@ -406,7 +415,7 @@ impl Room {
                 .map(|(id, set)| (id.clone(), set.provider.clone())),
         )
         .unwrap()
-        .with_secrets(names.clone());
+        .with_secrets(names);
         let mut policy: String = ["agent.prompt", "gateway-actions.start-job"]
             .iter()
             .chain(granted)

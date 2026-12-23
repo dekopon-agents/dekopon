@@ -9,6 +9,7 @@
     )
 )]
 pub mod asset;
+mod login;
 mod signed_download;
 mod stream;
 #[cfg(feature = "native-test")]
@@ -16,6 +17,10 @@ pub mod test_transport;
 mod usage;
 mod vm_preconditions;
 pub use dekopon_core::HttpErrorCode as ErrorCode;
+pub use login::{
+    HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure, LoginRefusal, LoginRequest,
+    SECRET_DENIED, SECRET_UNBOUND,
+};
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
     CHUNK_BYTES, FilePart, Part, Representation, StreamedRequest, StreamedResponse, read_decoded,
@@ -25,7 +30,7 @@ pub use vm_preconditions::{VmLogin, VmLoginRefusal, vm_login_message};
 
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error as _,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -107,6 +112,8 @@ pub enum RequestRefusal {
 enum DenialCause {
     Rule,
     Host(String),
+    UnboundLogin { host: String },
+    ClosedLogin,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,12 +155,37 @@ impl RequestDenial {
         let mut message = match cause {
             DenialCause::Rule => format!("a rule here refuses {method} {path}"),
             DenialCause::Host(reason) => format!("{method} {path}: {reason}"),
+            DenialCause::UnboundLogin { host } => {
+                return ProviderFailureDetail::new(
+                    self.label(),
+                    &format!("{LOGIN_UNBOUND} for {host}"),
+                );
+            }
+            DenialCause::ClosedLogin => {
+                return ProviderFailureDetail::new(self.label(), LOGIN_CLOSED);
+            }
         };
         if !advice.is_empty() {
             message.push('\n');
             message.push_str(advice);
         }
-        ProviderFailureDetail::new("denied", &message)
+        ProviderFailureDetail::new(self.label(), &message)
+    }
+
+    #[must_use]
+    pub fn unbound_login_host(&self) -> Option<&str> {
+        match &self.cause {
+            DenialCause::UnboundLogin { host } => Some(host),
+            DenialCause::Rule | DenialCause::Host(_) | DenialCause::ClosedLogin => None,
+        }
+    }
+
+    const fn label(&self) -> &'static str {
+        match self.cause {
+            DenialCause::Rule | DenialCause::Host(_) => "denied",
+            DenialCause::UnboundLogin { .. } => SECRET_UNBOUND,
+            DenialCause::ClosedLogin => SECRET_DENIED,
+        }
     }
 }
 
@@ -178,6 +210,7 @@ pub enum PolicyViolation {
     HostCallLimit { max_requests: Option<u32> },
     InvalidHttpRequest,
     ByteLimit(Option<ByteLimitExceeded>),
+    Login(Box<LoginFailure>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,11 +264,12 @@ impl fmt::Display for ByteLimitExceeded {
 impl PolicyViolation {
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::Denied(_) => "denied",
+            Self::Denied(denial) => denial.label(),
             Self::RedirectRefused => "redirect-refused",
             Self::HostCallLimit { .. } => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
             Self::ByteLimit(_) => "byte-limit",
+            Self::Login(failure) => failure.code,
         }
     }
 
@@ -244,6 +278,21 @@ impl PolicyViolation {
         request: &Request,
         credential: Option<&BoundCredential>,
     ) -> Option<Self> {
+        let denied = |cause| {
+            Some(Self::Denied(Box::new(RequestDenial::new(
+                request, cause, credential,
+            ))))
+        };
+        match error.login.as_deref() {
+            Some(LoginRefusal::Unbound { host }) => {
+                return denied(DenialCause::UnboundLogin { host: host.clone() });
+            }
+            Some(LoginRefusal::Closed) => return denied(DenialCause::ClosedLogin),
+            Some(LoginRefusal::Failed(failure)) => {
+                return Some(Self::Login(Box::new(failure.clone())));
+            }
+            None => {}
+        }
         match error.code {
             ErrorCode::Denied => {
                 let cause = match error.refusal {
@@ -253,9 +302,7 @@ impl PolicyViolation {
                     }
                     None => DenialCause::Host(denial_text(&error.message, credential)),
                 };
-                Some(Self::Denied(Box::new(RequestDenial::new(
-                    request, cause, credential,
-                ))))
+                denied(cause)
             }
             ErrorCode::HostCallLimit => Some(Self::HostCallLimit {
                 max_requests: error.request_limit,
@@ -284,6 +331,7 @@ pub struct HttpError {
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
+    login: Option<Box<LoginRefusal>>,
 }
 
 impl fmt::Display for HttpError {
@@ -1095,12 +1143,13 @@ pub struct BufferedHttpClient {
     request_authorizer: Option<RequestAuthorizer>,
     secret_grant: Option<SecretUseGrant>,
     credential: Option<BoundCredential>,
+    logins: Option<HostLogins>,
     slots: ChatSlotValues,
     ceilings: HttpHostCeilings,
     timeout: Duration,
     deadline: Instant,
     calls: u32,
-    secret_injections: u32,
+    secret_injections: BTreeMap<String, u32>,
     attempted: bool,
     policy_violation: Option<PolicyViolation>,
     asset_over_budget: bool,
@@ -1207,12 +1256,13 @@ impl BufferedHttpClient {
             request_authorizer: None,
             secret_grant,
             credential,
+            logins: None,
             slots: ChatSlotValues::default(),
             ceilings,
             timeout,
             deadline,
             calls: 0,
-            secret_injections: 0,
+            secret_injections: BTreeMap::new(),
             attempted: false,
             policy_violation: None,
             asset_over_budget: false,
@@ -1422,11 +1472,9 @@ impl BufferedHttpClient {
             .checked_add(self.timeout)
             .ok_or_else(|| http_error(ErrorCode::Internal, "request deadline overflowed"))?;
 
+        self.forget_picked_login();
         if self.secret_grant.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "secret-bearing request path uses prohibited encoding or separators",
-            ));
+            return Err(login::ambiguous_path());
         }
         #[cfg(feature = "native-test")]
         let guest = request.clone();
@@ -1444,13 +1492,17 @@ impl BufferedHttpClient {
             .and_then(|credential| credential.secret_binding.as_ref())
             .map(|identity| &identity.grant);
         if let Some(secret) = transport_grant {
-            if !secret_allows_request(secret, &prepared) {
+            if !secret_allows_request(secret, &prepared.method, &prepared.url, &prepared.host) {
                 return Err(http_error(
                     ErrorCode::Denied,
                     "request is outside this secret's authorized HTTP scope",
                 ));
             }
-            if self.secret_injections >= secret.max_injections {
+            if self
+                .secret_injections
+                .get(&secret.binding_id)
+                .is_some_and(|spent| *spent >= secret.max_injections)
+            {
                 return Err(http_error(
                     ErrorCode::HostCallLimit,
                     "the authorized secret injection limit is exhausted",
@@ -1519,8 +1571,12 @@ impl BufferedHttpClient {
                 credential.inject_preconditions(&mut prepared)?;
             }
             self.evidence[evidence_index].credential_injected = true;
-            if self.secret_grant.is_some() {
-                self.secret_injections = self.secret_injections.saturating_add(1);
+            if let Some(grant) = &self.secret_grant {
+                let spent = self
+                    .secret_injections
+                    .entry(grant.binding_id.clone())
+                    .or_default();
+                *spent = spent.saturating_add(1);
             }
         }
 
@@ -1763,16 +1819,7 @@ impl BufferedHttpClient {
                 .then(|| value.to_str().ok())
                 .flatten()
         });
-        if self.attested_with_body()
-            && (streamed.is_some()
-                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
-                || dekopon_core::strict_json::object(&request.body).is_err())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "an attested request body must be a strict JSON object",
-            ));
-        }
+        self.check_attested_body(streamed.is_some(), content_type, &request.body)?;
 
         if let Some(authorize) = &self.request_authorizer {
             let facts = HttpRequestFacts {
@@ -1789,6 +1836,12 @@ impl BufferedHttpClient {
                 error.refusal = Some(refusal);
                 return Err(error);
             }
+        }
+
+        self.settle_login(&request.uri, &method, &url, &host)
+            .await?;
+        if self.logins.is_some() {
+            self.check_attested_body(streamed.is_some(), content_type, &request.body)?;
         }
 
         #[cfg(feature = "native-test")]
@@ -2027,6 +2080,25 @@ impl BufferedHttpClient {
             .is_some_and(HttpAssertion::carries_body)
     }
 
+    fn check_attested_body(
+        &self,
+        streamed: bool,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<(), HttpError> {
+        if self.attested_with_body()
+            && (streamed
+                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
+                || dekopon_core::strict_json::object(body).is_err())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "an attested request body must be a strict JSON object",
+            ));
+        }
+        Ok(())
+    }
+
     fn pinned_client(
         &mut self,
         host: &str,
@@ -2223,23 +2295,21 @@ struct PreparedRequest {
     request_bytes: u64,
 }
 
-fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> bool {
-    let port = request
-        .url
-        .port_or_known_default()
-        .unwrap_or(DEFAULT_HTTPS_PORT);
+fn secret_allows_request(secret: &SecretUseGrant, method: &Method, url: &Url, host: &str) -> bool {
+    let port = url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT);
     secret
         .allowed_paths
         .iter()
-        .any(|rule| rule.matches(request.url.path()))
+        .any(|rule| rule.matches(url.path()))
         && secret
             .allowed_methods
             .iter()
-            .any(|method| method == request.method.as_str())
-        && secret.allowed_hosts.iter().any(|authority| {
-            authority_matches(authority, &request.host, port, request.url.scheme())
-        })
-        && (secret.allow_query || request.url.query().is_none())
+            .any(|allowed| allowed == method.as_str())
+        && secret
+            .allowed_hosts
+            .iter()
+            .any(|authority| authority_matches(authority, host, port, url.scheme()))
+        && (secret.allow_query || url.query().is_none())
 }
 
 async fn resolve_destination(
@@ -2531,6 +2601,7 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        login: None,
     }
 }
 
@@ -2546,6 +2617,7 @@ pub(crate) fn byte_limit_error(
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        login: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,

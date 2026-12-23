@@ -257,6 +257,7 @@ async fn overlapping_defaults_are_refused_at_boot_and_reload() {
                 .map(|secret| secret.parse().expect("DRN"))
                 .to_vec(),
             capabilities: vec!["http-probe.fetch".parse().expect("capability")],
+            hosts: vec!["127.0.0.1:9".to_owned()],
         },
         "agents.reader.credentials.http-probe.default",
     )

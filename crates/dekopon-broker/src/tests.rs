@@ -543,9 +543,9 @@ fn capability_authority_commits_exactly_these_fields() {
             .parse::<CapabilityId>()
             .expect("valid fixture"),
         &set,
-        Some(&SecretUseProposal::HttpBearer {
+        &[SecretUseProposal::HttpBearer {
             secret: "drn:secret:probe/token".parse().expect("secret DRN"),
-        }),
+        }],
         Some(&"drn:secret:vm/login".parse().expect("egress DRN")),
         "sha256:artifact",
     );
@@ -586,7 +586,7 @@ fn capability_authority_commits_exactly_these_fields() {
             .parse::<CapabilityId>()
             .expect("valid fixture"),
         &shared,
-        None,
+        &[],
         None,
         "sha256:artifact",
     );
@@ -2996,6 +2996,26 @@ async fn the_authority_generation_changes_with_the_secret_bindings_and_map_revis
         ),
         "a binding for a capability that is not effective changes no authority"
     );
+}
+
+#[tokio::test]
+async fn marking_a_command_as_needing_no_login_changes_no_authority() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("tempdir"));
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let unlisted = SurfaceBroker::new(dirs[0].path(), &fetch).build().await;
+    let marked = SurfaceBroker::new(dirs[1].path(), &fetch)
+        .with_secret(true, Some("r1"))
+        .with_binding(super::SecretUseBinding {
+            sink: dekopon_core::SecretSinkKind::Nothing,
+            ..http_probe_binding()
+        })
+        .with_credentials(serde_json::json!({
+            "reviewer": { "http-probe": [SECRET_DRN] }
+        }))
+        .build()
+        .await;
+
+    assert_eq!(surface(&marked, false), surface(&unlisted, false));
 }
 
 #[test]

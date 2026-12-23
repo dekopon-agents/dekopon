@@ -69,9 +69,10 @@ mod test_component_memo;
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    RequestRefusal, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
-    vm_login_message,
+    HostLogin, HostLogins, HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure,
+    LoginRefusal, LoginRequest, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
+    RequestRefusal, SECRET_DENIED, SECRET_UNBOUND, VmLogin, VmLoginRefusal, is_vm_exec_path,
+    reachable_destination_settings, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -137,7 +138,15 @@ impl HostCallRejection {
         use dekopon_provider_sdk::asset::AssetErrorCode;
         match self {
             Self::MonotonicOverflow | Self::RandomEntropy => true,
-            Self::Http(_) | Self::RandomTooLarge => false,
+            Self::Http(violation) => match violation {
+                dekopon_http_host::PolicyViolation::Login(_) => true,
+                dekopon_http_host::PolicyViolation::Denied(_)
+                | dekopon_http_host::PolicyViolation::RedirectRefused
+                | dekopon_http_host::PolicyViolation::HostCallLimit { .. }
+                | dekopon_http_host::PolicyViolation::InvalidHttpRequest
+                | dekopon_http_host::PolicyViolation::ByteLimit(_) => false,
+            },
+            Self::RandomTooLarge => false,
             Self::AssetCallRejected(rejection) => match rejection.code {
                 AssetErrorCode::Io | AssetErrorCode::Internal => true,
                 AssetErrorCode::UnknownReference
@@ -1319,8 +1328,7 @@ impl BrokerWasmProvider {
         input: &Value,
         constraints: &ExecutionConstraints,
         credential: Option<BoundCredential>,
-        slots: ChatSlotValues,
-        request_authorizer: Option<RequestAuthorizer>,
+        http: HttpInvocation,
         storage_transaction: Option<storage::Transaction>,
         mut assets: asset::AssetInputs,
         directory: Option<dekopon_http_host::asset::AssetDirectory>,
@@ -1364,6 +1372,8 @@ impl BrokerWasmProvider {
                     .cloned()
             });
         let derivable = match declared.reuse {
+            // The key covers the login a call was authorized with, which is not known yet here.
+            Reuse::Derived if http.logins.is_some() => None,
             Reuse::Derived => derivation::Derivable::for_invocation(
                 &derivation::Origin {
                     provider: self.manifest.id.as_str(),
@@ -1388,10 +1398,7 @@ impl BrokerWasmProvider {
             constraints.http.clone(),
             constraints.secret_use.clone(),
             credential,
-            HttpInvocation {
-                slots,
-                authorizer: request_authorizer,
-            },
+            http,
             ceilings,
             operation_timeout,
         ) {
@@ -2222,8 +2229,7 @@ impl BrokerProviderRegistry {
             authorized,
             credential,
             storage_grant,
-            invocation.slots,
-            invocation.authorizer,
+            invocation,
             assets,
             test_imports,
         )
@@ -2245,8 +2251,10 @@ impl BrokerProviderRegistry {
             authorized,
             credential,
             None,
-            slots,
-            None,
+            HttpInvocation {
+                slots,
+                ..HttpInvocation::default()
+            },
             assets,
             test_imports,
         )
@@ -2263,8 +2271,7 @@ impl BrokerProviderRegistry {
         authorized: AuthorizedInvocation,
         credential: Option<BoundCredential>,
         storage_grant: Option<StorageGrant>,
-        slots: ChatSlotValues,
-        request_authorizer: Option<RequestAuthorizer>,
+        http: HttpInvocation,
         assets: asset::AssetInputs,
         test_imports: Option<&TestImports>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
@@ -2369,8 +2376,7 @@ impl BrokerProviderRegistry {
                 &proposal.input,
                 authorized.constraints(),
                 credential,
-                slots,
-                request_authorizer,
+                http,
                 storage_transaction,
                 assets,
                 test_imports

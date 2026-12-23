@@ -1,0 +1,382 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+};
+
+use dekopon_broker_host::{
+    HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure, LoginRefusal, LoginRequest,
+    SECRET_DENIED, SECRET_UNBOUND,
+};
+use dekopon_concurrency::Receiver;
+use dekopon_core::{
+    Actor, CapabilityId, InvocationId, ProviderFailureDetail, SecretDrn, SecretSinkKind,
+};
+use dekopon_policy::SecretSelection;
+use tracing::Instrument as _;
+
+use crate::{
+    AuditEvent, AuthenticatedContext, Broker, CapabilityDecision, ConstraintSet, CredentialFailure,
+    EvaluatedDecision, InvocationRequest, Refusal, SecretUseBinding, actor_id,
+    credentials::{CommandLogin, SelectedSecret},
+    decision_authority, denial_reason, determined_refusal, emit_audit_event, joined, mark_fault,
+};
+
+const NEEDS_NAME: &str = "name a login with --secret";
+const LEAVE_OUT: &str = "; this command has a default login: leave out `--secret` to use it";
+
+fn missing_login(sentence: &str, listed: &BTreeSet<SecretDrn>, policy_ids: Vec<String>) -> Refusal {
+    Refusal {
+        detail: Some(Box::new(ProviderFailureDetail::new(
+            SECRET_UNBOUND,
+            sentence,
+        ))),
+        secrets: listed.iter().cloned().collect(),
+        ..determined_refusal(SECRET_UNBOUND, policy_ids)
+    }
+}
+
+pub(crate) fn drns(secrets: &[SecretDrn]) -> Option<String> {
+    joined(&secrets.iter().map(ToString::to_string).collect::<Vec<_>>())
+}
+
+enum LoginOutcome<'a> {
+    Unbound,
+    Decided(&'a EvaluatedDecision),
+}
+
+struct LoginUse<'a> {
+    context: &'a AuthenticatedContext,
+    invocation: &'a InvocationId,
+    capability: &'a CapabilityId,
+    set: &'a ConstraintSet,
+}
+
+pub(crate) struct LoginDesk<'a> {
+    pub(crate) broker: &'a Broker,
+    pub(crate) context: &'a AuthenticatedContext,
+    pub(crate) invocation: &'a InvocationId,
+    pub(crate) capability: &'a CapabilityId,
+    pub(crate) set: &'a ConstraintSet,
+    pub(crate) defaults: Vec<&'a SecretUseBinding>,
+    pub(crate) egress_profile: Option<&'a SecretDrn>,
+}
+
+impl LoginDesk<'_> {
+    // One login is decided and resolved at most once a call, however many requests spend it.
+    pub(crate) async fn serve(self, mut requests: Receiver<LoginRequest>) -> Infallible {
+        let mut picked = BTreeMap::new();
+        while let Some(request) = requests.recv().await {
+            let login = self.pick(&request, &mut picked).await;
+            request.answer(login);
+        }
+        std::future::pending().await
+    }
+
+    fn login_use(&self) -> LoginUse<'_> {
+        LoginUse {
+            context: self.context,
+            invocation: self.invocation,
+            capability: self.capability,
+            set: self.set,
+        }
+    }
+
+    async fn pick(
+        &self,
+        request: &LoginRequest,
+        picked: &mut BTreeMap<String, HostLogin>,
+    ) -> Result<HostLogin, LoginRefusal> {
+        let host = request.host();
+        let Some(binding) = self.defaults.iter().find(|binding| {
+            binding
+                .allowed_hosts
+                .iter()
+                .any(|allowed| request.reaches(allowed))
+        }) else {
+            let listed = self
+                .defaults
+                .iter()
+                .map(|binding| binding.secret.clone())
+                .collect();
+            self.broker
+                .record_unbound_host(&self.login_use(), listed, &host);
+            return Err(LoginRefusal::Unbound { host });
+        };
+        if let Some(login) = picked.get(&binding.binding_id) {
+            return Ok(login.clone());
+        }
+        let span = login_span(
+            self.context.actor(),
+            self.capability,
+            &host,
+            binding.secret.as_str(),
+        );
+        let login = self
+            .open(binding, &host)
+            .instrument(span)
+            .await
+            .inspect(|login| {
+                picked.insert(binding.binding_id.clone(), login.clone());
+            })?;
+        Ok(login)
+    }
+
+    async fn open(
+        &self,
+        binding: &SecretUseBinding,
+        host: &str,
+    ) -> Result<HostLogin, LoginRefusal> {
+        let span = tracing::Span::current();
+        let decision = self.broker.authorize_secret_sink(
+            self.context,
+            self.capability,
+            self.set,
+            (&binding.secret, binding.sink),
+            SecretSelection::Default,
+        );
+        self.broker.record_login(
+            &self.login_use(),
+            vec![binding.secret.clone()],
+            Some(binding.sink),
+            host,
+            &LoginOutcome::Decided(&decision),
+        );
+        if !decision.allowed {
+            if decision.errors_present {
+                dekopon_core::warn_event!(
+                    event: "broker_policy_evaluation_error",
+                    class: "policy-error",
+                    invocation = %self.invocation,
+                    policy.target = "secret"
+                );
+            }
+            span.record("outcome", SECRET_DENIED);
+            return Err(LoginRefusal::Closed);
+        }
+        let grant = self.broker.secrets.grant(binding);
+        let resolved = async {
+            let credential = self
+                .broker
+                .resolve_credential(
+                    self.context,
+                    self.invocation,
+                    self.capability,
+                    binding.proposal().as_ref(),
+                    Some(&grant),
+                )
+                .await?;
+            self.broker
+                .attach_egress_push(self.capability, self.egress_profile, None, credential)
+                .await
+        }
+        .await;
+        match resolved {
+            Ok(credential) => {
+                span.record("outcome", "allowed");
+                Ok(match credential {
+                    Some(credential) => HostLogin::Credential(Box::new(credential)),
+                    None => HostLogin::Nothing(Box::new(grant)),
+                })
+            }
+            Err(error) => {
+                let failure = credential_failure(error, self.invocation);
+                span.record("outcome", failure.code);
+                mark_fault(&span, failure.code);
+                Err(LoginRefusal::Failed(failure))
+            }
+        }
+    }
+}
+
+fn login_span(actor: &Actor, capability: &CapabilityId, host: &str, secret: &str) -> tracing::Span {
+    tracing::info_span!(
+        "broker.login",
+        secret,
+        agent = actor_id(actor),
+        capability = %capability,
+        server.address = host,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
+    )
+}
+
+pub(crate) fn credential_failure(
+    error: CredentialFailure,
+    invocation: &InvocationId,
+) -> LoginFailure {
+    let (code, detail) = match error {
+        CredentialFailure::Resolution(source) => {
+            dekopon_core::warn_event!(
+                event: "broker_secret_resolution_failed",
+                class: source.category,
+                error: &source,
+                invocation = %invocation
+            );
+            ("secret-resolution", None)
+        }
+        CredentialFailure::Binding => ("secret-authorization", None),
+        CredentialFailure::Preconditions(detail) => ("vm-precondition-failed", Some(detail)),
+        CredentialFailure::Material(source) => {
+            dekopon_core::warn_event!(
+                event: "broker_secret_credential_failed",
+                class: "invalid-material",
+                error: &source,
+                invocation = %invocation
+            );
+            ("secret-credential", None)
+        }
+        CredentialFailure::Egress(source) => {
+            dekopon_core::warn_event!(
+                event: "broker_egress_push_failed",
+                class: source.category(),
+                error: &source,
+                invocation = %invocation,
+                profile = source.profile().map(SecretDrn::as_str)
+            );
+            (
+                source.category(),
+                Some(ProviderFailureDetail::new(
+                    source.category(),
+                    &source.to_string(),
+                )),
+            )
+        }
+    };
+    LoginFailure { code, detail }
+}
+
+impl Broker {
+    pub(crate) fn bind_login(
+        &self,
+        context: &AuthenticatedContext,
+        request: &InvocationRequest,
+        login: &CommandLogin<'_>,
+        decision: &mut CapabilityDecision,
+    ) -> Result<(), Refusal> {
+        match login {
+            CommandLogin::Unbound(listed) => Err(missing_login(
+                LOGIN_UNBOUND,
+                listed,
+                decision.policy_ids.clone(),
+            )),
+            CommandLogin::NeedsName(listed) => Err(missing_login(
+                NEEDS_NAME,
+                listed,
+                decision.policy_ids.clone(),
+            )),
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::One(_)
+            | CommandLogin::ByHost(_) => self.bind_secret_use(
+                context,
+                &request.capability,
+                decision,
+                request.secret_use.as_ref(),
+            ),
+        }
+    }
+
+    pub(crate) fn closed_login(
+        &self,
+        actor: &Actor,
+        capability: &CapabilityId,
+        selected: &SelectedSecret<'_>,
+    ) -> ProviderFailureDetail {
+        let mut sentence = LOGIN_CLOSED.to_owned();
+        let has_default = match selected.selection {
+            SecretSelection::Proposed => !self.default_logins(actor, capability).is_empty(),
+            SecretSelection::Default | SecretSelection::Egress => false,
+        };
+        if has_default {
+            sentence.push_str(LEAVE_OUT);
+        }
+        ProviderFailureDetail::new(SECRET_DENIED, &sentence)
+    }
+
+    pub(crate) fn record_unbound_grant(
+        &self,
+        context: &AuthenticatedContext,
+        invocation: &InvocationId,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        host: &str,
+    ) {
+        let Some(grant) = &set.constraints.secret_use else {
+            return;
+        };
+        let login = LoginUse {
+            context,
+            invocation,
+            capability,
+            set,
+        };
+        self.record_unbound_host(&login, vec![grant.secret.clone()], host);
+    }
+
+    fn record_unbound_host(&self, login: &LoginUse<'_>, secrets: Vec<SecretDrn>, host: &str) {
+        let named = drns(&secrets).unwrap_or_default();
+        let span = login_span(login.context.actor(), login.capability, host, &named);
+        span.record("outcome", SECRET_UNBOUND);
+        span.in_scope(|| self.record_login(login, secrets, None, host, &LoginOutcome::Unbound));
+    }
+
+    fn record_login(
+        &self,
+        login: &LoginUse<'_>,
+        secrets: Vec<SecretDrn>,
+        secret_sink: Option<SecretSinkKind>,
+        host: &str,
+        outcome: &LoginOutcome<'_>,
+    ) {
+        let LoginUse {
+            context,
+            invocation,
+            capability,
+            set,
+        } = login;
+        let decision = match outcome {
+            LoginOutcome::Unbound => None,
+            LoginOutcome::Decided(decision) => Some(decision),
+        };
+        let mut authority = decision_authority(
+            context,
+            self.identities.principal_kind(context.principal()),
+            decision.and_then(|decision| decision.space.clone()),
+        );
+        authority.github_denial = decision.and_then(|decision| decision.github_denial.clone());
+        let reason = match outcome {
+            LoginOutcome::Unbound => Some(SECRET_UNBOUND),
+            LoginOutcome::Decided(decision) => {
+                (!decision.allowed).then(|| denial_reason(decision, SECRET_DENIED))
+            }
+        };
+        emit_audit_event(&AuditEvent::Decision {
+            authority,
+            invocation: (*invocation).clone(),
+            principal: Some(context.principal().clone()),
+            actor: Some(context.actor().clone()),
+            via: context.via().cloned(),
+            attested_subject: context.attested_subject().cloned(),
+            capability: (*capability).clone(),
+            secrets,
+            secret_sink,
+            provider: Some(set.provider.clone()),
+            authorized_by: Some(self.broker_principal.clone()),
+            decision_id: format!("login-{invocation}-{host}"),
+            policy_ids: decision
+                .map(|decision| decision.determining_policy_ids.clone())
+                .unwrap_or_default(),
+            policy_error_ids: decision
+                .map(|decision| decision.erroring_policy_ids.clone())
+                .unwrap_or_default(),
+            policy_errors_present: decision.map(|decision| decision.errors_present),
+            decision_point: "secret.use".to_owned(),
+            policy_digest: Some(self.policy_digest.clone()),
+            allowed: reason.is_none(),
+            reason: reason.map(str::to_owned),
+            storage_scope_commitment: None,
+            storage: None,
+        });
+    }
+}

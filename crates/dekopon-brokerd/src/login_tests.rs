@@ -1,0 +1,660 @@
+use std::{fs, io::Read as _, net::SocketAddr, os::unix::fs::PermissionsExt as _, path::PathBuf};
+
+use dekopon_broker::{
+    AssetInvocationResult, Attestation, CredentialAccess, CredentialWarning, LoginGap,
+};
+use dekopon_broker_host::{Streams, asset::AssetInputs};
+use dekopon_broker_protocol::GenerationOutcome;
+use dekopon_capability::InvocationOutcome::{self, Denied, Failed, Succeeded};
+use dekopon_core::{AttestedSubject, SecretUseProposal};
+use dekopon_test_support::{CaptureLayer, provider_fixture};
+use serde_json::{Value, json};
+use tracing_subscriber::prelude::*;
+
+use crate::{
+    BrokerdError, Candidate, Coordination, Mode, RECONCILIATION_OWNER,
+    test_tls::{TestTls, TokenApi, response},
+    tests::{candidate_or_refusal, generation_invocation, write_config, write_owner_only},
+};
+
+const LOGIN_A: &str = "drn:secret:example/service-a";
+const LOGIN_B: &str = "drn:secret:example/service-b";
+const NO_LOGIN: &str = "drn:secret:example/no-login";
+const TOKEN_A: &str = "made-up-service-a-token";
+const TOKEN_B: &str = "made-up-service-b-token";
+const FETCH: &str = "http-probe.fetch";
+const PURGE: &str = "http-probe.purge";
+const UPPER: &str = "cli-probe.upper";
+const COUNT: &str = "cli-probe.count";
+const UNBOUND: &str = "this command's login isn't set up here";
+const POLICIES: &str = r#"
+@id("prompt")
+permit(principal == Dekopon::Principal::"alice",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"reader");
+
+@id("commands")
+permit(principal == Dekopon::Principal::"alice",
+       action in [Dekopon::Action::"http-probe.fetch", Dekopon::Action::"http-probe.purge",
+                  Dekopon::Action::"cli-probe.upper", Dekopon::Action::"cli-probe.count"],
+       resource)
+when { context.agent == "reader" };
+"#;
+
+struct Service {
+    authority: String,
+    api: TokenApi,
+}
+
+impl Service {
+    fn answering(tls: &TestTls, responses: Vec<Vec<u8>>) -> Self {
+        let api = TokenApi::serving(tls, responses);
+        let address: SocketAddr = api
+            .endpoint
+            .trim_start_matches("https://")
+            .parse()
+            .expect("API address");
+        Self {
+            authority: format!("localhost:{}", address.port()),
+            api,
+        }
+    }
+
+    fn ok(tls: &TestTls, calls: usize) -> Self {
+        Self::answering(tls, vec![response("200 OK", "{}"); calls])
+    }
+
+    fn authorizations(&self) -> Vec<Option<String>> {
+        self.api
+            .requests
+            .try_iter()
+            .map(|request| {
+                String::from_utf8(request)
+                    .expect("a text request")
+                    .lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.to_owned())
+            })
+            .collect()
+    }
+}
+
+fn bearer(token: &str) -> Option<String> {
+    Some(format!("Bearer {token}"))
+}
+
+struct Deployment {
+    root: tempfile::TempDir,
+    document: Value,
+    secrets: Vec<Value>,
+    policies: String,
+}
+
+impl Deployment {
+    fn new(tls: &TestTls, hosts: &[&str]) -> Self {
+        let root = tempfile::tempdir().expect("deployment root");
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("private root");
+        for provider in ["http-probe", "cli-probe"] {
+            write_owner_only(
+                &root.path().join(format!("{provider}.wasm")),
+                &fs::read(provider_fixture(&format!("{provider}-provider.wasm")))
+                    .expect("provider fixture"),
+            );
+        }
+        write_owner_only(&root.path().join("service-a"), TOKEN_A.as_bytes());
+        write_owner_only(&root.path().join("service-b"), TOKEN_B.as_bytes());
+        write_owner_only(&root.path().join("ca.pem"), tls.ca_pem.as_bytes());
+        let http = json!({
+            "allowedHosts": hosts, "allowedMethods": ["GET", "DELETE"], "maxRequests": 1,
+            "maxRequestBytes": 4096, "maxResponseBytes": 4096
+        });
+        let document = json!({
+            "apiVersion": crate::config::CONFIG_API_VERSION,
+            "socketPath": "broker.sock",
+            "policiesPath": "policies.cedar",
+            "secretMapPath": "secret-map.yaml",
+            "providers": ["http-probe.wasm", "cli-probe.wasm"],
+            "http": {"extraCABundles": [root.path().join("ca.pem")], "nonPublicHttps": hosts},
+            "identities": [{
+                "uid": crate::current_uid(),
+                "principal": RECONCILIATION_OWNER,
+                "actor": {"type": "service", "principal": RECONCILIATION_OWNER},
+                "attestor": {"namespaces": ["drn:slack:*:t0123abc:*"]}
+            }],
+            "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u0123abc"]}},
+            "agents": {"reader": {"credentials": {}}},
+            "capabilities": {
+                "http-probe": {
+                    "constraints": {"timeoutMs": 10_000, "http": http},
+                    "capabilities": {FETCH: {}, PURGE: {}}
+                },
+                "cli-probe": {"capabilities": {
+                    UPPER: {"constraints": {"timeoutMs": 5_000}},
+                    COUNT: {"constraints": {"timeoutMs": 5_000, "http": http}}
+                }}
+            }
+        });
+        Self {
+            root,
+            document,
+            secrets: Vec::new(),
+            policies: POLICIES.to_owned(),
+        }
+    }
+
+    fn two_logins(tls: &TestTls, hosts: &[&str]) -> Self {
+        let mut deployment = Self::new(tls, hosts);
+        deployment.login(LOGIN_A, "service-a", &[FETCH, PURGE], hosts[0]);
+        deployment.login(LOGIN_B, "service-b", &[FETCH, PURGE], hosts[1]);
+        deployment.list("http-probe", json!({"default": [LOGIN_A, LOGIN_B]}));
+        deployment
+    }
+
+    fn config(&self) -> PathBuf {
+        self.root.path().join("broker.yaml")
+    }
+
+    fn login(&mut self, secret: &str, file: &str, commands: &[&str], host: &str) {
+        self.secrets.push(json!({
+            "drn": secret,
+            "source": {"kind": "secureFile", "path": self.root.path().join(file)},
+            "destinations": [host],
+            "bindings": [binding(file, "httpBearer", commands, &[host])]
+        }));
+    }
+
+    fn needs_none(&mut self, commands: &[&str], hosts: &[&str]) {
+        self.secrets.push(json!({
+            "drn": NO_LOGIN,
+            "destinations": hosts,
+            "bindings": [binding("no-login", "none", commands, hosts)]
+        }));
+    }
+
+    fn list(&mut self, provider: &str, logins: Value) {
+        self.document["agents"]["reader"]["credentials"][provider] = logins;
+    }
+
+    fn write(&self) {
+        write_owner_only(
+            &self.root.path().join("secret-map.yaml"),
+            &serde_json::to_vec(&json!({
+                "apiVersion": crate::SECRET_MAP_API_VERSION,
+                "mapRevision": "fixture",
+                "secrets": self.secrets
+            }))
+            .expect("secret map serializes"),
+        );
+        write_owner_only(
+            &self.root.path().join("policies.cedar"),
+            self.policies.as_bytes(),
+        );
+        write_config(&self.config(), &self.document);
+    }
+
+    async fn serving(&self) -> Coordination {
+        self.write();
+        let (candidate, report) = candidate_or_refusal(&self.config(), Mode::Boot).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        Coordination::new(self.config(), candidate.expect("the broker boots"))
+    }
+
+    async fn reload(&self, broker: &Coordination) {
+        self.write();
+        let uid = crate::current_uid();
+        let (_, report) =
+            candidate_or_refusal(&self.config(), Mode::Reload(&broker.active())).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        let prepared = broker.prepare(&broker.active().digest.clone(), uid).await;
+        assert_eq!(prepared.outcome, GenerationOutcome::Prepared);
+        assert_eq!(
+            broker.commit(&prepared.digest, uid).outcome,
+            GenerationOutcome::Applied
+        );
+    }
+
+    async fn checked(&self) -> Vec<CredentialWarning> {
+        self.write();
+        crate::check(self.config(), None, None)
+            .await
+            .problems
+            .into_iter()
+            .map(|problem| {
+                let BrokerdError::CredentialAccess(warning) = problem else {
+                    panic!("only credential warnings: {problem:?}");
+                };
+                warning
+            })
+            .collect()
+    }
+}
+
+fn binding(id: &str, sink: &str, commands: &[&str], hosts: &[&str]) -> Value {
+    json!({
+        "id": id, "capabilities": commands, "sink": sink, "allowedHosts": hosts,
+        "allowedMethods": ["GET", "DELETE"],
+        "allowedPaths": [{"match": "segmentPrefix", "path": "/"}]
+    })
+}
+
+async fn run(
+    candidate: &Candidate,
+    capability: &str,
+    input: Value,
+    secret: Option<&str>,
+) -> (AssetInvocationResult, String) {
+    let peer = &candidate.ready.identities[&crate::current_uid()];
+    let mut request = generation_invocation("login-call", false);
+    request.capability = capability.parse().expect("capability");
+    request.input = input;
+    request.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
+        secret: secret.parse().expect("DRN"),
+    });
+    let claim = Attestation::for_subject(
+        AttestedSubject::one("drn:slack:user:t0123abc:u0123abc".parse().expect("subject"))
+            .expect("one-form subject"),
+        "reader".parse().expect("agent"),
+    )
+    .bound_to(request.id.clone());
+    let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
+    let assets = AssetInputs {
+        streams: Some(Streams {
+            stdin: None,
+            stdout: stdout.into(),
+        }),
+        ..Default::default()
+    };
+    let result = candidate
+        .ready
+        .broker
+        .invoke(
+            &peer.context,
+            peer.attestor.as_ref(),
+            Some(&claim),
+            request,
+            assets,
+        )
+        .await
+        .expect("the broker answers");
+    let mut printed = String::new();
+    reader
+        .read_to_string(&mut printed)
+        .expect("the command's stdout");
+    (result, printed)
+}
+
+async fn visit(
+    broker: &Coordination,
+    capability: &str,
+    host: &str,
+) -> (InvocationOutcome, Option<String>) {
+    let (result, _) = run(
+        &broker.active(),
+        capability,
+        json!({"uri": format!("https://{host}/items")}),
+        None,
+    )
+    .await;
+    (
+        result.result.outcome,
+        result.result.detail.map(|detail| detail.message),
+    )
+}
+
+fn refused(message: &str) -> (InvocationOutcome, Option<String>) {
+    (Denied, Some(message.to_owned()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_command_sends_each_host_its_own_login_and_never_the_others() {
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 1), Service::ok(&tls, 1));
+    let deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let broker = deployment.serving().await;
+
+    for service in [&a, &b] {
+        assert_eq!(
+            visit(&broker, FETCH, &service.authority).await,
+            (Succeeded, None)
+        );
+    }
+
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+    assert_eq!(b.authorizations(), [bearer(TOKEN_B)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_from_one_logins_host_to_the_others_is_never_followed() {
+    let tls = TestTls::new();
+    let b = Service::ok(&tls, 1);
+    let a = Service::answering(
+        &tls,
+        vec![
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: https://{}/items\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                b.authority
+            )
+            .into_bytes(),
+        ],
+    );
+    let deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let broker = deployment.serving().await;
+
+    let (result, printed) = run(
+        &broker.active(),
+        FETCH,
+        json!({"uri": format!("https://{}/items", a.authority)}),
+        None,
+    )
+    .await;
+
+    assert_eq!(result.result.outcome, Succeeded);
+    assert_eq!(
+        serde_json::from_str::<Value>(&printed).expect("the probe prints JSON")["status"],
+        302
+    );
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+    assert_eq!(b.authorizations(), [], "the second server hears nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_no_login_covers_is_refused_until_it_is_marked_as_needing_none() {
+    let tls = TestTls::new();
+    let [a, b, c] = [1, 1, 1].map(|calls| Service::ok(&tls, calls));
+    let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
+    let mut deployment = Deployment::two_logins(&tls, &hosts);
+    let broker = deployment.serving().await;
+    let captured = CaptureLayer::new();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+
+    assert_eq!(
+        visit(&broker, FETCH, hosts[2]).await,
+        refused(&format!("{UNBOUND} for {}", hosts[2]))
+    );
+
+    assert_eq!(c.authorizations(), [], "nothing is sent");
+    drop(guard);
+    assert_recorded(
+        &captured,
+        "broker.login",
+        FETCH,
+        &format!("{LOGIN_A},{LOGIN_B}"),
+    );
+
+    deployment.needs_none(&[FETCH], &hosts[2..]);
+    deployment.list(
+        "http-probe",
+        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN]}),
+    );
+    deployment.reload(&broker).await;
+
+    assert_eq!(visit(&broker, FETCH, hosts[2]).await, (Succeeded, None));
+    assert_eq!(c.authorizations(), [None]);
+    assert_eq!(visit(&broker, FETCH, hosts[0]).await, (Succeeded, None));
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+}
+
+fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secrets: &str) {
+    let denied = captured.events_where(
+        "dekopon_broker::audit",
+        &[
+            ("audit.event", "broker.decision"),
+            ("decision.reason", "secret-unbound"),
+        ],
+    );
+    let [record] = denied.as_slice() else {
+        panic!("one refusal record: {}", captured.events_text());
+    };
+    assert_eq!(record.field("secret"), Some(secrets));
+    assert_eq!(record.field("capability.id"), Some(capability));
+    assert_eq!(record.field("decision.allowed"), Some("false"));
+    assert_eq!(record.field("actor.id"), Some("reader"));
+    let traced = captured
+        .spans()
+        .into_iter()
+        .filter(|(name, _)| *name == span)
+        .map(|(_, fields)| fields)
+        .collect::<String>();
+    for part in ["secret-unbound", "reader", capability, secrets] {
+        assert!(traced.contains(part), "{part}: {}", captured.spans_text());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
+    let tls = TestTls::new();
+    let a = Service::ok(&tls, 1);
+    let mut deployment = Deployment::new(&tls, &[&a.authority]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH, PURGE], &a.authority);
+    deployment.list("http-probe", json!(["drn:secret:example/servce-a"]));
+    let broker = deployment.serving().await;
+    let captured = CaptureLayer::new();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+
+    assert_eq!(visit(&broker, FETCH, &a.authority).await, refused(UNBOUND));
+
+    assert_eq!(a.authorizations(), []);
+    drop(guard);
+    assert_recorded(
+        &captured,
+        "broker.authorize",
+        FETCH,
+        "drn:secret:example/servce-a",
+    );
+
+    deployment.list("http-probe", json!([LOGIN_A]));
+    deployment.reload(&broker).await;
+    assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_missing_from_the_binding_sends_nothing_until_a_reload_adds_it() {
+    let tls = TestTls::new();
+    let a = Service::ok(&tls, 1);
+    let mut deployment = Deployment::new(&tls, &[&a.authority]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], &a.authority);
+    deployment.list("http-probe", json!([LOGIN_A]));
+    let broker = deployment.serving().await;
+
+    assert_eq!(visit(&broker, PURGE, &a.authority).await, refused(UNBOUND));
+    assert_eq!(a.authorizations(), []);
+
+    deployment.secrets[0]["bindings"][0]["capabilities"] = json!([FETCH, PURGE]);
+    deployment.reload(&broker).await;
+    assert_eq!(visit(&broker, PURGE, &a.authority).await, (Succeeded, None));
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_one_login_stops_that_service_only() {
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 2), Service::ok(&tls, 2));
+    let mut deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let broker = deployment.serving().await;
+    for service in [&a, &b] {
+        assert_eq!(
+            visit(&broker, FETCH, &service.authority).await,
+            (Succeeded, None)
+        );
+    }
+
+    deployment.policies.push_str(&format!(
+        r#"@id("revoked") forbid(principal, action == Dekopon::Action::"secret.use",
+            resource == Dekopon::Secret::"{LOGIN_B}");"#
+    ));
+    deployment.reload(&broker).await;
+
+    assert_eq!(
+        visit(&broker, FETCH, &b.authority).await,
+        refused("this login isn't open to the person asking")
+    );
+    assert_eq!(b.authorizations(), [bearer(TOKEN_B)]);
+    assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A), bearer(TOKEN_A)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_whose_material_is_gone_stops_that_service_only() {
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 1), Service::ok(&tls, 1));
+    let deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    fs::remove_file(deployment.root.path().join("service-b")).expect("drop one login's file");
+    let broker = deployment.serving().await;
+
+    let (broken, _) = run(
+        &broker.active(),
+        FETCH,
+        json!({"uri": format!("https://{}/items", b.authority)}),
+        None,
+    )
+    .await;
+
+    assert_eq!(broken.result.outcome, Failed);
+    assert_eq!(broken.result.error.as_deref(), Some("secret-resolution"));
+    assert_eq!(b.authorizations(), []);
+    assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
+    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_login_is_used_beside_two_defaults_without_picking_one_of_them() {
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 1), Service::ok(&tls, 1));
+    let deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let broker = deployment.serving().await;
+    let to = |service: &Service| json!({"uri": format!("https://{}/items", service.authority)});
+
+    let (named, _) = run(&broker.active(), FETCH, to(&b), Some(LOGIN_B)).await;
+    assert_eq!(named.result.outcome, Succeeded);
+    assert_eq!(b.authorizations(), [bearer(TOKEN_B)]);
+
+    let (elsewhere, _) = run(&broker.active(), FETCH, to(&a), Some(LOGIN_B)).await;
+    assert_eq!(
+        (
+            elsewhere.result.outcome,
+            elsewhere.result.detail.map(|detail| detail.message)
+        ),
+        refused(&format!("{UNBOUND} for {}", a.authority))
+    );
+    assert_eq!(a.authorizations(), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_probe_upper_without_web_access_runs_though_its_login_covers_only_cli_probe_count() {
+    let tls = TestTls::new();
+    let mut deployment = Deployment::new(&tls, &["localhost:9"]);
+    deployment.login(LOGIN_A, "service-a", &[COUNT], "localhost:9");
+    deployment.list("cli-probe", json!([LOGIN_A]));
+    assert_eq!(deployment.checked().await, []);
+    let broker = deployment.serving().await;
+
+    let (result, printed) = run(&broker.active(), UPPER, json!({"text": "log"}), None).await;
+
+    assert_eq!(result.result.outcome, Succeeded, "{result:?}");
+    assert!(printed.contains("LOG"), "{printed}");
+}
+
+#[tokio::test]
+async fn a_login_bound_to_a_command_without_web_access_is_refused_at_load() {
+    for no_login in [false, true] {
+        let mut deployment = Deployment::new(&TestTls::new(), &["localhost:9"]);
+        if no_login {
+            deployment.needs_none(&[UPPER], &["localhost:9"]);
+        } else {
+            deployment.login(LOGIN_A, "service-a", &[UPPER], "localhost:9");
+        }
+        deployment.write();
+
+        let (candidate, report) = candidate_or_refusal(&deployment.config(), Mode::Boot).await;
+
+        assert!(candidate.is_none());
+        let [problem] = report.problems.as_slice() else {
+            panic!("one problem: {report:?}");
+        };
+        let told = dekopon_core::error_chain(problem);
+        assert!(told.contains("no HTTP authority"), "{told}");
+    }
+}
+
+#[tokio::test]
+async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed() {
+    let hosts = ["localhost:9", "localhost:10", "localhost:11"];
+    let refusal = |provider: &str, commands: &[&str], gap| CredentialWarning::Refused {
+        agent: "reader".parse().expect("agent"),
+        provider: provider.parse().expect("provider"),
+        capabilities: commands
+            .iter()
+            .map(|command| command.parse().expect("capability"))
+            .collect(),
+        gap,
+    };
+    let refusals = |warnings: Vec<CredentialWarning>| {
+        warnings
+            .into_iter()
+            .filter(|warning| warning.reason() == "refused-command")
+            .collect::<Vec<_>>()
+    };
+    let mut deployment = Deployment::new(&TestTls::new(), &hosts);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], hosts[0]);
+    deployment.login(LOGIN_B, "service-b", &[FETCH], hosts[1]);
+    deployment.list("http-probe", json!({"default": [LOGIN_A, LOGIN_B]}));
+    deployment.list("cli-probe", json!(["drn:secret:example/servce-a"]));
+
+    let faults = refusals(deployment.checked().await);
+
+    assert_eq!(
+        faults,
+        [
+            refusal("cli-probe", &[COUNT], LoginGap::EveryHost),
+            refusal("http-probe", &[PURGE], LoginGap::EveryHost),
+            refusal(
+                "http-probe",
+                &[FETCH],
+                LoginGap::Hosts(vec![hosts[2].to_owned()])
+            ),
+        ]
+    );
+    for (fault, command) in faults.iter().zip([COUNT, PURGE, FETCH]) {
+        let told = fault.to_string();
+        assert!(
+            told.starts_with("REFUSED: ") && told.contains(command),
+            "{told}"
+        );
+    }
+
+    deployment.secrets[0]["bindings"][0]["capabilities"] = json!([FETCH, PURGE]);
+    deployment.secrets[1]["bindings"][0]["capabilities"] = json!([FETCH, PURGE]);
+    deployment.needs_none(&[FETCH, PURGE, COUNT], &hosts[2..]);
+    deployment.secrets[2]["bindings"][0]["capabilities"] = json!([FETCH, PURGE]);
+    deployment.secrets[2]["destinations"] = json!(hosts);
+    deployment.secrets[2]["bindings"]
+        .as_array_mut()
+        .expect("bindings")
+        .push(binding("count-no-login", "none", &[COUNT], &hosts));
+    deployment.list(
+        "http-probe",
+        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN]}),
+    );
+    deployment.list("cli-probe", json!([NO_LOGIN]));
+    assert_eq!(deployment.checked().await, []);
+
+    let broker = deployment.serving().await;
+    let access: CredentialAccess = broker
+        .active()
+        .ready
+        .credential_access
+        .clone()
+        .expect("a table");
+    let table = access.to_string();
+    for row in [
+        format!("{FETCH}\thttpBearer on {}", hosts[0]),
+        format!("{FETCH}\thttpBearer on {}", hosts[1]),
+        format!("{FETCH}\tnone on {}", hosts[2]),
+    ] {
+        assert!(table.contains(&row), "{row}: {table}");
+    }
+}

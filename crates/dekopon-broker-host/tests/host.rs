@@ -298,8 +298,8 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
                 None,
                 None,
                 dekopon_broker_host::HttpInvocation {
-                    slots: Default::default(),
                     authorizer: Some(Arc::clone(&authorizer)),
+                    ..Default::default()
                 },
                 Default::default(),
             )
