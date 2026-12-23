@@ -93,15 +93,14 @@ async fn one_conversation_runs_one_session_at_a_time() {
 #[tokio::test]
 async fn refusal_replies_waiting_on_a_chat_service_are_bounded_apart_from_sessions() {
     let gate = SessionGate::new(2);
-    let first = gate.refusal().expect("first refusal reply");
-    let _second = gate.refusal().expect("second refusal reply");
-    assert!(gate.refusal().is_none(), "one past the ceiling is skipped");
+    let mut held: Vec<_> = std::iter::from_fn(|| gate.refusal()).collect();
+    assert_eq!(held.len(), crate::session::MAX_REFUSALS);
     assert!(
         gate.admit_probe(("a".to_owned(), "a".to_owned())).is_some(),
         "pending refusals leave session admission alone"
     );
 
-    drop(first);
+    drop(held.pop());
     assert!(
         gate.refusal().is_some(),
         "a delivered reply releases its slot"

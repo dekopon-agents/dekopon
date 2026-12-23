@@ -1111,16 +1111,20 @@ impl Live {
         if !self.native() || !self.coordination.running() {
             return;
         }
-        if self.settings.working == WorkingReaction::On {
+        if let Some(sign) = self.sign.take() {
+            self.take_over(sign).await;
+        }
+        let reacted = match self.reaction {
+            Reaction::Idle => false,
+            Reaction::Adding(_) | Reaction::Finished(_) => true,
+        };
+        if self.settings.working == WorkingReaction::On && !reacted {
             let reaction = self.open_reaction();
             let (outcome, ()) = tokio::join!(biased; reaction, self.open_status_and_typing());
             self.observe_reaction(outcome);
         } else {
             self.open_status_and_typing().await;
             self.fallback_reaction().await;
-        }
-        if let Some(sign) = self.sign.take() {
-            sign.hand_over();
         }
     }
 

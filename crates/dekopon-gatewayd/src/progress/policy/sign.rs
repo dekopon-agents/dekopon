@@ -28,7 +28,7 @@ impl SignInputs {
 }
 
 enum Over {
-    HandedOver,
+    HandedOver(oneshot::Sender<Box<Live>>),
     Cleared(oneshot::Sender<Infallible>),
 }
 
@@ -45,9 +45,11 @@ impl WaitingSign {
         (Self(sign), Shown { inputs, over })
     }
 
-    pub(super) fn hand_over(self) {
+    async fn hand_over(self) -> Option<Box<Live>> {
+        let (give, shown) = oneshot::channel();
         // A sign that is no longer shown has nothing to hand over.
-        drop(self.0.send(Over::HandedOver));
+        self.0.send(Over::HandedOver(give)).ok()?;
+        dekopon_concurrency::wait("progress.sign", shown).await.ok()
     }
 
     pub(crate) async fn clear(self) {
@@ -67,7 +69,7 @@ impl Shown {
             ..ProgressCounters::default()
         });
         let (_no_text, text) = watch::channel(StreamedText::default());
-        let mut live = Live::new(
+        let mut live = Box::new(Live::new(
             ProgressInputs {
                 tracking: crate::message_status::Tracking::default(),
                 driver,
@@ -87,15 +89,20 @@ impl Shown {
             counters,
             text,
             Instant::now(),
-        );
+        ));
         live.open_indicators().await;
+        live.render(Line::Status, true).await;
         let over = tokio::select! {
             biased;
             over = &mut self.over => over,
             never = live.keep_indicators() => match never {},
         };
         match over {
-            Ok(Over::HandedOver) => {}
+            Ok(Over::HandedOver(turn)) => {
+                if let Err(mut unclaimed) = turn.send(live) {
+                    unclaimed.cleanup().await;
+                }
+            }
             Ok(Over::Cleared(done)) => {
                 live.cleanup().await;
                 drop(done);
@@ -113,5 +120,22 @@ impl Live {
                 () = self.typing.due() => self.renew_typing().await,
             }
         }
+    }
+
+    pub(super) async fn take_over(&mut self, sign: WaitingSign) {
+        let Some(mut shown) = sign.hand_over().await else {
+            return;
+        };
+        // A sign on another message, or with other settings, is not one this turn would clear.
+        if shown.target != self.target || shown.settings != self.settings {
+            shown.cleanup().await;
+            return;
+        }
+        self.message = shown.message.take();
+        self.edits = shown.edits;
+        self.reaction = std::mem::replace(&mut shown.reaction, Reaction::Idle);
+        self.indicator_active = shown.indicator_active;
+        self.status_attempted = shown.status_attempted;
+        self.status_active = shown.status_active;
     }
 }

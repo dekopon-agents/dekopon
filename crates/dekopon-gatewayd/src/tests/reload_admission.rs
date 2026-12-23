@@ -77,13 +77,6 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     let crate::session::Admit::Waiting(mut second) = admit("second") else {
         panic!("the lowered limit has no place for a second conversation");
     };
-    let refusal = runner.gate.refusal();
-    assert!(refusal.is_some());
-    assert!(
-        runner.gate.refusal().is_none(),
-        "the refusal budget follows the lowered limit"
-    );
-    drop(refusal);
 
     let digest = gateway.digest_for_test();
     document["sessions"] = json!({"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1});

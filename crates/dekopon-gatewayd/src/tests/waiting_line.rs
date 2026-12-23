@@ -1,8 +1,11 @@
 use super::*;
 use crate::session::{Admit, MAILBOX_CAPACITY, RESTARTING_REPLY, STOPPED_REPLY, WALL_CLOCK_REPLY};
+use dekopon_agent::{BudgetLimit, CancelSource};
+use dekopon_test_support::DriverCall;
 use tracing::instrument::WithSubscriber as _;
 
 const FIVE_MINUTES: Duration = Duration::from_secs(5 * 60);
+const OTHER: &str = "drn:tel:number::999";
 const TYPING: Duration = Duration::from_secs(5);
 
 fn sent(conversation: &str, text: &str) -> InboundMessage {
@@ -195,7 +198,9 @@ async fn a_gateway_that_does_not_reply_when_busy_ends_a_wait_silently() {
     let route = route(model_config());
     let _held = fill(&runner);
     let (waiting, refused) = (signing_driver(), signing_driver());
-    let second = start(&runner, &route, sent("second", "two"), &waiting);
+    let mut collected = sent("second", "two");
+    collected.constituents = vec![collected.receive_span.clone()];
+    let second = start(&runner, &route, collected, &waiting);
     waiting.status_object().unwrap().wait_for_calls(1).await;
     start(&runner, &route, sent("third", "three"), &refused)
         .await
@@ -285,12 +290,11 @@ async fn a_turn_still_saving_its_memory_has_given_up_its_place_and_only_its_thre
     assert!(!first.is_finished(), "the save is still held open");
 
     let next = sent("a", "remember two");
-    finished(start(&runner, &remembering, next.clone(), &driver)).await;
-    assert!(runner.gate.has_waiting(&next));
+    let second = start(&runner, &remembering, next.clone(), &driver);
+    until("the next message waits", || runner.gate.has_waiting(&next)).await;
     let held = fill(&runner);
-    let later = start(&runner, &forgetful, sent("c", "last"), &driver);
     runner.gate.resize(2);
-    finished(later).await;
+    finished(start(&runner, &forgetful, sent("c", "last"), &driver)).await;
     runner.gate.resize(1);
     assert_eq!(
         driver.replies(),
@@ -303,6 +307,7 @@ async fn a_turn_still_saving_its_memory_has_given_up_its_place_and_only_its_thre
 
     saving.release();
     finished(first).await;
+    finished(second).await;
     assert_eq!(driver.replies().len(), 4);
     let prompt = models.prompt(3);
     assert!(
@@ -337,27 +342,17 @@ async fn a_message_sent_during_a_memory_save_keeps_its_arrival_time_in_the_line(
             .unwrap(),
     ];
 
-    finished(start(
-        &runner,
-        &remembering,
-        sent("a", "second in a"),
-        &driver,
-    ))
-    .await;
+    let asking = signing_driver();
+    let second = start(&runner, &remembering, sent("a", "second in a"), &asking);
+    asking.status_object().unwrap().wait_for_calls(1).await;
     let other = signing_driver();
     let later = start(&runner, &route(model_config()), sent("b", "in b"), &other);
     other.status_object().unwrap().wait_for_calls(1).await;
-    let shown = driver.rendered().len();
     saving.release();
-    until("the next message in a joins the line", || {
-        driver.rendered()[shown..]
-            .iter()
-            .any(|call| call == "status:working")
-    })
-    .await;
+    finished(first).await;
     runner.gate.resize(1);
     drop(held);
-    finished(first).await;
+    finished(second).await;
     finished(later).await;
     assert!(models.prompt(1).last().unwrap().1.contains("second in a"));
     assert!(models.prompt(2).last().unwrap().1.contains("in b"));
@@ -365,6 +360,7 @@ async fn a_message_sent_during_a_memory_save_keeps_its_arrival_time_in_the_line(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_whose_route_is_gone_leaves_the_line_without_a_turn() {
+    let (capture, _subscriber) = capture_spans();
     let directory = temporary();
     let models = ModelScript::forbidden();
     let runner = runner(
@@ -374,19 +370,23 @@ async fn a_message_whose_route_is_gone_leaves_the_line_without_a_turn() {
     );
     let held = fill(&runner);
     let driver = signing_driver();
-    let session = tokio::spawn(crate::session::run_session_resolving(
-        Arc::clone(&runner),
-        route(model_config()),
-        sent("second", "two"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        (String::new(), None, None),
-        |_, _| None,
-    ));
+    let session = tokio::spawn(
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            route(model_config()),
+            sent("second", "two"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, None),
+            |_, _| None,
+        )
+        .with_current_subscriber(),
+    );
     driver.status_object().unwrap().wait_for_calls(1).await;
     drop(held);
     finished(session).await;
     assert!(driver.replies().is_empty());
     assert_eq!(driver.rendered().last().unwrap(), "status:idle");
+    assert_eq!(waits(&capture)[0].0, "route-lost");
     drop(fill(&runner));
 }
 
@@ -434,9 +434,9 @@ impl Served {
         }
     }
 
-    async fn wait_in_line(&self) {
+    async fn wait_in_line(&self, waiting: InboundMessage) {
         self.sender
-            .send(TransportEvent::Message(Box::new(sent("dev", "two"))))
+            .send(TransportEvent::Message(Box::new(waiting)))
             .await
             .unwrap();
         self.driver.status_object().unwrap().wait_for_calls(1).await;
@@ -458,7 +458,7 @@ async fn stopping_the_gateway_tells_a_waiting_thread_once_that_it_is_restarting(
     let directory = temporary();
     let served = Served::start(directory.path()).await;
     let _held = fill(&served.runner);
-    served.wait_in_line().await;
+    served.wait_in_line(sent("dev", "two")).await;
     let driver = Arc::clone(&served.driver);
     served.shut_down().await;
     assert_eq!(driver.replies(), [RESTARTING_REPLY]);
@@ -467,19 +467,29 @@ async fn stopping_the_gateway_tells_a_waiting_thread_once_that_it_is_restarting(
 
 #[tokio::test]
 async fn a_stop_while_waiting_answers_stopped_without_a_model_call() {
-    let typed = TransportEvent::Message(Box::new(sent("dev", "stop")));
-    let button = TransportEvent::CancelRequested(crate::transport::CancelRequest {
-        transport: "dev".to_owned(),
-        place: crate::transport::StopPlace::Conversation(sent("dev", "").conversation),
-        subject: SUBJECT.to_owned(),
-        via: CancelVia::NativeStop,
-    });
-    for stop in [typed, button] {
+    let typed = || TransportEvent::Message(Box::new(sent("dev", "stop")));
+    let button = || {
+        TransportEvent::CancelRequested(crate::transport::CancelRequest {
+            transport: "dev".to_owned(),
+            place: crate::transport::StopPlace::Conversation(sent("dev", "").conversation),
+            subject: SUBJECT.to_owned(),
+            via: CancelVia::NativeStop,
+        })
+    };
+    let mut choice = sent("dev", "Deploy it");
+    choice.message_id = MessageId::QuestionAnswer("native-id".into());
+    let asked = sent("dev", "two");
+    for (waiting, stop) in [
+        (asked.clone(), typed()),
+        (asked, button()),
+        (choice.clone(), typed()),
+        (choice, button()),
+    ] {
         let (capture, _subscriber) = capture_spans();
         let directory = temporary();
         let served = Served::start(directory.path()).await;
         let held = fill(&served.runner);
-        served.wait_in_line().await;
+        served.wait_in_line(waiting).await;
         served.sender.send(stop).await.unwrap();
         until("the stop is answered", || {
             served.driver.replies() == [STOPPED_REPLY]
@@ -601,6 +611,69 @@ fn another_thread_of_a_busy_group_dm_waits_for_its_own_place() {
 }
 
 #[test]
+fn a_stop_takes_out_a_waiting_choice_or_reaction_and_leaves_a_job_notice() {
+    let mut choice = message("Deploy it");
+    choice.message_id = MessageId::QuestionAnswer("native-id".into());
+    let mut reaction = message("");
+    reaction.trigger_instructions = Some(crate::transport::slack::SlackTrigger::ThumbsUp(
+        route(model_config()).agent,
+    ));
+    for waiting in [choice, reaction] {
+        let gate = SessionGate::new(1);
+        let _held = gate
+            .admit_probe(("probe".to_owned(), "probe".to_owned()))
+            .unwrap();
+        let _line = in_line(&gate, waiting);
+        assert!(
+            gate.cancel(&cancel(OTHER, CancelVia::StopReply))
+                .dropped
+                .is_empty()
+        );
+        assert_eq!(
+            gate.cancel(&cancel(SUBJECT, CancelVia::StopReply))
+                .dropped
+                .len(),
+            1
+        );
+        assert!(!gate.has_session(&message("")));
+    }
+
+    let gate = SessionGate::new(1);
+    let running = admit(&gate, message("go"));
+    assert!(matches!(running, Admit::Admitted(..)));
+    assert!(matches!(
+        admit(&gate, jobs_e2e::notice_for(&message(""), 1)),
+        Admit::Steered | Admit::Queued
+    ));
+    assert!(
+        gate.cancel(&cancel(SUBJECT, CancelVia::StopReply))
+            .dropped
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_job_notice_alone_does_not_keep_a_stopped_threads_waiting_place() {
+    let gate = SessionGate::new(1);
+    let _held = gate
+        .admit_probe(("probe".to_owned(), "probe".to_owned()))
+        .unwrap();
+    let _line = in_line(&gate, message("two"));
+    assert!(matches!(
+        admit(&gate, jobs_e2e::notice_for(&message(""), 1)),
+        Admit::Queued
+    ));
+    assert_eq!(
+        gate.cancel(&cancel(SUBJECT, CancelVia::StopReply))
+            .dropped
+            .len(),
+        1
+    );
+    assert!(!gate.has_session(&message("")));
+    in_line(&gate, message_in("next", ""));
+}
+
+#[test]
 fn a_stop_takes_only_its_senders_messages_out_of_a_waiting_thread() {
     let gate = SessionGate::new(1);
     let held = gate
@@ -637,4 +710,408 @@ fn a_waiting_thread_holds_a_bounded_number_of_messages() {
         );
     }
     assert!(matches!(admit(&gate, message("over")), Admit::Full(..)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_in_a_saving_thread_holds_the_only_waiting_place_from_its_arrival() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("one"), answer("two")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    runner.gate.resize(1);
+    let saving = memory::hold_journal(runner.journal.as_ref().unwrap());
+    let remembering = persistent_route(model_config(), window());
+    let driver = signing_driver();
+    let first = start(&runner, &remembering, sent("a", "first"), &driver);
+    until("the first reply is posted", || driver.replies().len() == 1).await;
+    let held = fill(&runner);
+
+    let (asking, refused) = (signing_driver(), signing_driver());
+    let second = start(&runner, &remembering, sent("a", "second"), &asking);
+    asking.status_object().unwrap().wait_for_calls(1).await;
+    finished(start(
+        &runner,
+        &route(model_config()),
+        sent("c", "third"),
+        &refused,
+    ))
+    .await;
+    assert_eq!(refused.replies(), [CAPACITY_REPLY]);
+
+    saving.release();
+    finished(first).await;
+    assert!(asking.replies().is_empty());
+    drop(held);
+    finished(second).await;
+    assert_eq!(asking.replies(), ["two"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_by_its_time_limit_gives_up_its_place_before_its_memory_is_saved() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = BlockedModel::new("never sent");
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    runner.gate.resize(1);
+    let remembering = persistent_route(model_config(), window());
+    let driver = signing_driver();
+    let session = start(&runner, &remembering, sent("a", "one"), &driver);
+    models.wait_until_entered().await;
+    let saving = memory::hold_journal(runner.journal.as_ref().unwrap());
+    let mut next = in_line(&runner.gate, message_in("b", ""));
+    assert!(!next.has_place());
+    let key = ("dev".to_owned(), message_in("a", "").conversation.key());
+    assert!(runner.gate.cancel_for_test(
+        &key,
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock
+        }
+    ));
+    models.release();
+    until("the stop line is posted", || driver.replies().len() == 1).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !next.has_place() {
+        assert!(tokio::time::Instant::now() < deadline, "the place is free");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!session.is_finished(), "the save is still held open");
+    saving.release();
+    finished(session).await;
+}
+
+fn shared_history(threads: [&str; 2]) -> (crate::routes::BoundRoute, [InboundMessage; 2]) {
+    let mut window = window();
+    window.level = crate::config::MemoryLevel::Channel;
+    let route = persistent_route(model_config(), window);
+    let inbound = threads.map(|thread| {
+        let mut inbound = group_turn("u1", thread);
+        inbound.assets.clear();
+        inbound.liveness = Some(LivenessTarget::Local { connection: 1 });
+        inbound
+    });
+    (route, inbound)
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_thread_of_a_group_dm_with_one_history_is_signed_and_told() {
+    let directory = temporary();
+    let runner = runner(
+        unused_broker(directory.path()).await,
+        ModelScript::forbidden(),
+        2,
+    );
+    let _held = [
+        fill(&runner),
+        runner
+            .gate
+            .admit_probe(("more".to_owned(), "more".to_owned()))
+            .unwrap(),
+    ];
+    let (route, waiting) = shared_history(["a", "b"]);
+    let drivers = [signing_driver(), signing_driver()];
+    let mut sessions = Vec::new();
+    for (inbound, driver) in waiting.into_iter().zip(&drivers) {
+        sessions.push(start(&runner, &route, inbound, driver));
+        driver.status_object().unwrap().wait_for_calls(1).await;
+    }
+    for session in sessions {
+        session.await.unwrap();
+    }
+    for driver in drivers {
+        assert_eq!(driver.replies(), [CAPACITY_REPLY]);
+    }
+}
+
+#[test]
+fn waiting_threads_that_share_a_history_get_their_places_one_after_the_other() {
+    let gate = SessionGate::new(2);
+    let probe = |name: &str| {
+        gate.admit_probe((name.to_owned(), name.to_owned()))
+            .unwrap()
+    };
+    let held = [probe("one"), probe("two")];
+    let (route, waiting) = shared_history(["a", "b"]);
+    let [mut first, mut second] = waiting.map(|inbound| {
+        let admitted = gate.admit(
+            &route,
+            inbound,
+            crate::collection::Dispositions::new(Vec::new()),
+        );
+        let Admit::Waiting(waiting) = admitted else {
+            panic!("every place is taken");
+        };
+        waiting
+    });
+    drop(held);
+    assert!(first.has_place());
+    assert!(!second.has_place(), "the first is about to use the history");
+    drop(first);
+    assert!(second.has_place());
+}
+
+fn classic_driver() -> Arc<RecordingDriver> {
+    Arc::new(
+        RecordingDriver::default()
+            .with_progress(4096, Duration::ZERO)
+            .with_reaction()
+            .with_cancel_button(),
+    )
+}
+
+fn classic_route() -> crate::routes::BoundRoute {
+    let mut route = route(model_config());
+    for resolved in route.indicators.values_mut() {
+        *resolved = Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                working: WorkingReaction::On,
+                ..resolved.settings
+            },
+            ..ResolvedLiveness::default()
+        });
+    }
+    route
+}
+
+fn posts(driver: &RecordingDriver) -> Vec<bool> {
+    driver
+        .calls()
+        .into_iter()
+        .filter_map(|call| {
+            if let DriverCall::Progress(ProgressCall::Post { cancel, .. }) = call {
+                Some(cancel)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_without_a_status_shows_a_message_with_stop_that_the_answer_replaces() {
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let runner = runner(broker, ModelScript::new([answer("done")]), 1);
+    let held = fill(&runner);
+    let driver = classic_driver();
+    let session = start(&runner, &classic_route(), sent("second", "two"), &driver);
+    until("the waiting message is posted", || posts(&driver) == [true]).await;
+    drop(held);
+    finished(session).await;
+    assert_eq!(posts(&driver), [true], "the turn posts no second one");
+    let mut ended = driver.replies();
+    for call in driver.calls() {
+        if let DriverCall::Progress(ProgressCall::Finalize { text, .. }) = call {
+            ended.push(text);
+        } else if let DriverCall::Progress(ProgressCall::Delete { message }) = call {
+            panic!("{message} is deleted");
+        }
+    }
+    assert_eq!(ended, ["done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_waiting_message_is_deleted_when_no_place_frees() {
+    let directory = temporary();
+    let runner = runner(
+        unused_broker(directory.path()).await,
+        ModelScript::forbidden(),
+        1,
+    );
+    let _held = fill(&runner);
+    let driver = classic_driver();
+    start(&runner, &classic_route(), sent("second", "two"), &driver)
+        .await
+        .unwrap();
+    assert_eq!(posts(&driver), [true]);
+    let deleted = driver
+        .calls()
+        .iter()
+        .any(|call| matches!(call, DriverCall::Progress(ProgressCall::Delete { .. })));
+    assert!(deleted, "{:?}", driver.rendered());
+    assert_eq!(driver.replies(), [CAPACITY_REPLY]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_on_a_message_its_sender_stopped_comes_down_when_another_sender_is_answered() {
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let runner = runner(broker, ModelScript::new([answer("done")]), 1);
+    let held = fill(&runner);
+    let driver = classic_driver();
+    let route = classic_route();
+    let first = start(&runner, &route, sent("second", "one"), &driver);
+    until("the sign is up", || posts(&driver).len() == 1).await;
+    let mut other = sent("second", "two");
+    other.subject = message_from(OTHER, "").subject;
+    other.liveness = Some(LivenessTarget::Local { connection: 2 });
+    finished(start(&runner, &route, other, &driver)).await;
+    let mut request = cancel(SUBJECT, CancelVia::StopReply);
+    request.place = crate::transport::StopPlace::Conversation(sent("second", "").conversation);
+    assert_eq!(runner.gate.cancel(&request).dropped.len(), 1);
+    drop(held);
+    finished(first).await;
+    let mut reacted = BTreeMap::new();
+    for call in driver.calls() {
+        if let DriverCall::Reaction { target, present } = call {
+            reacted.insert(target, present);
+        }
+    }
+    assert_eq!(
+        reacted,
+        BTreeMap::from([("local:1".to_owned(), false), ("local:2".to_owned(), false)])
+    );
+}
+
+#[tokio::test]
+async fn refused_and_stopped_people_are_told_while_an_earlier_reply_is_still_being_sent() {
+    let directory = temporary();
+    let (runner, routes) = idle_routing_loop(directory.path()).await;
+    runner.gate.resize(1);
+    let _held = fill(&runner);
+    let driver = Arc::new(ParkedReplyDriver::default());
+    let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+    let stop_words = ["stop".to_owned()];
+    dispatcher.dispatch(&stop_words, message_in("second", "two"));
+    for (conversation, text) in [("third", "three"), ("fourth", "four"), ("second", "stop")] {
+        dispatcher.dispatch(&stop_words, message_in(conversation, text));
+        tokio::time::timeout(Duration::from_secs(5), driver.delivering.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{conversation} is answered"));
+    }
+    driver.release.notify_waiters();
+    while dispatcher.sessions.join_next().await.is_some() {}
+    assert_eq!(
+        driver.delivered(),
+        [CAPACITY_REPLY, CAPACITY_REPLY, STOPPED_REPLY]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
+    const ROOT: &str = "1700000000.000001";
+    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        let fixture = SlackFollowFixture::new().await;
+        let generation = crate::gateway::CurrentGeneration::boot(
+            Arc::clone(&fixture.routes),
+            Arc::new(vec!["stop".to_owned()]),
+        );
+        generation.set_follow(Some(Arc::clone(&fixture.table)));
+        let socket = spawn_socket_mock(vec![
+            events_envelope(
+                "ask",
+                app_mention("u9xyz", ROOT, None, &format!("<@{BOT_USER}> go")),
+            ),
+            events_envelope(
+                "chatter",
+                channel_message("u9xyz", "1700000000.000002", Some(ROOT), "hold on"),
+            ),
+            events_envelope(
+                "other",
+                channel_message("u8other", "1700000000.000003", Some(ROOT), "stop"),
+            ),
+            events_envelope(
+                "stop",
+                channel_message("u9xyz", "1700000000.000004", Some(ROOT), "stop"),
+            ),
+        ]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
+            .with_generation(generation.clone());
+        transport.connect().await.unwrap();
+
+        let runner = runner(
+            unused_broker(fixture.directory.path()).await,
+            ModelScript::forbidden(),
+            1,
+        );
+        let held = fill(&runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let gateway = crate::gateway::Gateway::serving(
+            Arc::clone(&runner),
+            generation,
+            Arc::default(),
+            Arc::new(BTreeMap::from([(
+                "scientist-slack".to_owned(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )])),
+        );
+        let mut sessions = tokio::task::JoinSet::new();
+        let mut collector = crate::collection::Collector::new(&[], 4);
+        let mut pending = crate::follow::Debounce::default();
+        let asked = next_message(&mut transport).await;
+        gateway.dispatch(&mut sessions, &mut collector, &mut pending, asked.clone());
+        assert!(runner.gate.has_waiting(&asked));
+
+        let other = next_message(&mut transport).await;
+        assert_eq!(
+            other.control_text(),
+            "stop",
+            "ordinary talk is still dropped"
+        );
+        assert_eq!(other.addressed, Some(false));
+        gateway.dispatch(&mut sessions, &mut collector, &mut pending, other);
+        assert!(
+            runner.gate.has_waiting(&asked),
+            "only its sender may stop it"
+        );
+
+        let stop = next_message(&mut transport).await;
+        gateway.dispatch(&mut sessions, &mut collector, &mut pending, stop);
+        assert!(!runner.gate.has_waiting(&asked));
+        drop(held);
+        while let Some(session) = sessions.join_next().await {
+            session.unwrap();
+        }
+        assert_eq!(driver.replies(), [STOPPED_REPLY]);
+    }
+}
+
+#[tokio::test]
+async fn a_message_whose_trigger_a_reload_removed_leaves_the_line_without_a_turn() {
+    let (capture, _subscriber) = capture_spans();
+    let triggered = SlackFollowFixture::with_pull_request_links(true).await;
+    let plain = SlackFollowFixture::new().await;
+    let runner = runner(
+        unused_broker(triggered.directory.path()).await,
+        ModelScript::forbidden(),
+        1,
+    );
+    let held = fill(&runner);
+    let gateway = crate::gateway::Gateway::serving(
+        Arc::clone(&runner),
+        triggered.generation.clone(),
+        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            "scientist-slack".to_owned(),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )])),
+    );
+    let mut linked = in_channel(owned_slack_message("a linked pull request", false));
+    linked.addressed = Some(false);
+    linked.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
+        "Review the linked PR.".into(),
+    ));
+    let mut sessions = tokio::task::JoinSet::new();
+    gateway.dispatch(
+        &mut sessions,
+        &mut crate::collection::Collector::new(&[], 4),
+        &mut crate::follow::Debounce::default(),
+        linked.clone(),
+    );
+    assert!(runner.gate.has_waiting(&linked));
+    triggered
+        .generation
+        .replace_routes_for_test(Arc::clone(&plain.routes));
+    drop(held);
+    while let Some(session) = sessions.join_next().await {
+        session.unwrap();
+    }
+    assert_eq!(waits(&capture)[0].0, "route-lost");
 }

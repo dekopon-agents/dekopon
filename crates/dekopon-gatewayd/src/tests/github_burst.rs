@@ -56,6 +56,7 @@ struct Fixture {
     transport: GithubTransport,
     gateway: Gateway,
     gate: crate::session::SessionGate,
+    generation: CurrentGeneration,
 }
 
 async fn fixture(models: Arc<dyn ModelFactory>, maximum: usize) -> Fixture {
@@ -163,8 +164,14 @@ async fn fixture_with_subscriptions(
             Arc::new(RecordingDriver::default()),
         );
     }
-    let gateway = Gateway::serving(runner, generation, Arc::default(), Arc::new(drivers));
+    let gateway = Gateway::serving(
+        runner,
+        generation.clone(),
+        Arc::default(),
+        Arc::new(drivers),
+    );
     Fixture {
+        generation,
         _directory: directory,
         broker,
         transport,
@@ -935,6 +942,61 @@ async fn a_full_anchored_mailbox_returns_503_and_leaves_the_subscription_guid_re
 }
 
 #[tokio::test]
+async fn an_event_a_reload_stopped_listing_is_dropped_from_the_deliveries_that_wait() {
+    let models = ModelScript::new([answer("report")]);
+    let mut fixture = fixture(Arc::new(Arc::clone(&models)), 2).await;
+    let admissions = Admissions::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(admissions.clone()));
+    let held = ["one", "two"].map(|name| {
+        fixture
+            .gate
+            .admit_probe((name.to_owned(), name.to_owned()))
+            .unwrap()
+    });
+    let mut sessions = tokio::task::JoinSet::new();
+    for (id, event, number) in [
+        ("comment", "issue_comment", 7),
+        ("review", "pull_request_review", 7),
+        ("lone-comment", "issue_comment", 8),
+    ] {
+        let sent = body(event, number, 1);
+        assert_eq!(
+            post(&mut fixture, &mut sessions, id, event, &sent).await,
+            axum::http::StatusCode::OK
+        );
+    }
+    let mut document = document(fixture._directory.path());
+    document["transports"][0] =
+        json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});
+    document["routes"][0]["transport"] = json!("github");
+    document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+    document["routes"][0]["conversation"] =
+        json!({"kind":["channel"],"container":"owner","ids":["owner.repo"]});
+    document["routes"][0]["githubEvents"] = json!(["pull_request_review"]);
+    let config = resolved(fixture._directory.path(), &document).await;
+    fixture.generation.replace_routes_for_test(Arc::new(
+        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap(),
+    ));
+    drop(held);
+    while let Some(result) = sessions.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(models.requests(), 1);
+    let events = opening_events(models.prompt(0));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["delivery"], "review");
+    let removed: Vec<_> = admissions
+        .0
+        .lock()
+        .iter()
+        .filter(|row| row["busy.cause"] == "event-removed")
+        .map(|row| row["github.deliveries"].clone())
+        .collect();
+    assert_eq!(removed, [json!(["comment"]), json!(["lone-comment"])]);
+}
+
+#[tokio::test]
 async fn a_subscription_push_past_the_global_limit_waits_and_reaches_its_anchor() {
     let models = ModelScript::new([decline_reply()]);
     let mut fixture = fixture_with_subscriptions(
@@ -973,6 +1035,46 @@ async fn a_subscription_push_past_the_global_limit_waits_and_reaches_its_anchor(
         result.unwrap();
     }
     assert_eq!(models.requests(), 1);
+}
+
+#[tokio::test]
+async fn a_subscription_push_past_the_waiting_line_is_refused_and_traced() {
+    let mut fixture = fixture_with_subscriptions(
+        Arc::new(ModelScript::forbidden()),
+        1,
+        &[owned_slack_message("anchor", false)],
+    )
+    .await;
+    let capture = CaptureLayer::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let _held = fixture
+        .gate
+        .admit_probe(("other".into(), "other".into()))
+        .unwrap();
+    let _line = fixture.gate.wait_for_subscription_check().unwrap();
+    let mut push = body("pull_request", 7, 1);
+    push["action"] = json!("synchronize");
+    let mut sessions = tokio::task::JoinSet::new();
+    assert_eq!(
+        post(
+            &mut fixture,
+            &mut sessions,
+            "refused",
+            "pull_request",
+            &push
+        )
+        .await,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let refused = capture.events_where(
+        "dekopon_gatewayd::audit",
+        &[
+            ("audit.event", "gateway.place.wait"),
+            ("outcome", "line-full"),
+        ],
+    );
+    assert_eq!(refused.len(), 1);
 }
 
 #[tokio::test]

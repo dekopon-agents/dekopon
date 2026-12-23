@@ -5,12 +5,26 @@ use crate::progress::SignInputs;
 
 pub(crate) const WAIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-// Every permit is taken and dropped under this lock, and whoever drops one serves the line before
-// releasing it, so a free permit means that nobody waits for one.
+// Every permit is taken and dropped under this lock, and whoever drops one or ends a turn serves
+// the line before releasing it, so a free permit means that nobody who could start waits for one.
 #[derive(Default)]
 pub(super) struct Floor {
     pub(super) holders: BTreeMap<AdmissionKey, Holder>,
     pub(super) line: Line,
+}
+
+impl Floor {
+    // Only what may take a waiting place keeps one: an unaddressed line or a job notice rides along.
+    fn asks(&self, thread: &Thread) -> bool {
+        match self.holders.get(&thread.key) {
+            Some(Holder::Session(mailbox)) => mailbox.line.iter().any(|entry| {
+                thread.owns(&entry.message)
+                    && takes_a_waiting_place(&entry.message)
+                    && entry.plan.starts().is_some()
+            }),
+            Some(Holder::Probe) | None => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -51,24 +65,27 @@ enum Spot {
 pub(super) struct Thread {
     key: AdmissionKey,
     conversation: Conversation,
+    independent: bool,
 }
 
 impl Thread {
-    pub(super) fn of(key: &AdmissionKey, message: &InboundMessage) -> Self {
+    pub(super) fn of(key: &AdmissionKey, route: &BoundRoute, message: &InboundMessage) -> Self {
         Self {
             key: key.clone(),
             conversation: message.conversation.clone(),
+            independent: independent(route, message),
         }
     }
 
-    fn holds(&self, key: &AdmissionKey, route: &BoundRoute, message: &InboundMessage) -> bool {
-        self.key == *key
-            && (!independent(route, message)
-                || same_native_conversation(&self.conversation, &message.conversation))
+    pub(super) fn owns(&self, message: &InboundMessage) -> bool {
+        same_native_conversation(&self.conversation, &message.conversation)
     }
 
-    pub(super) fn owns(&self, entry: &FollowUp) -> bool {
-        self.holds(&self.key, &entry.route, &entry.message)
+    // Threads that share one history run one at a time.
+    fn excludes(&self, key: &AdmissionKey, independent: bool, conversation: &Conversation) -> bool {
+        self.key == *key
+            && (!(self.independent && independent)
+                || same_native_conversation(&self.conversation, conversation))
     }
 }
 
@@ -131,14 +148,19 @@ pub(super) enum Next<T> {
 }
 
 impl Line {
-    pub(super) fn holds(
+    pub(super) fn holds(&self, key: &AdmissionKey, message: &InboundMessage) -> bool {
+        self.threads()
+            .any(|thread| thread.key == *key && thread.owns(message))
+    }
+
+    pub(super) fn excludes(
         &self,
         key: &AdmissionKey,
         route: &BoundRoute,
         message: &InboundMessage,
     ) -> bool {
         self.threads()
-            .any(|thread| thread.holds(key, route, message))
+            .any(|thread| thread.excludes(key, independent(route, message), &message.conversation))
     }
 
     pub(super) fn waits_on(&self, key: &AdmissionKey) -> bool {
@@ -166,13 +188,14 @@ impl Line {
         &mut self,
         spot: Spot,
         since: tokio::time::Instant,
-        places: usize,
+        permits: &Semaphore<Refuse>,
     ) -> Result<(WaiterId, oneshot::Receiver<Called>), Unserved> {
         match self.doors {
             Doors::Open => {}
             Doors::Closed => return Err(Unserved::Shutdown),
         }
-        if self.pending() >= places {
+        // Threads waiting only for their own memory save don't fill the line while a place is free.
+        if self.pending() >= permits.capacity() && permits.available_permits() == 0 {
             return Err(Unserved::LineFull);
         }
         self.last += 1;
@@ -191,16 +214,20 @@ impl Line {
         Ok((id, called))
     }
 
-    pub(super) fn serve(&mut self, permits: &Semaphore<Refuse>) {
-        for waiter in &mut self.waiters {
-            match waiter.call {
-                Call::Pending(_) => {}
-                Call::Made => continue,
+    pub(super) fn serve(
+        &mut self,
+        holders: &BTreeMap<AdmissionKey, Holder>,
+        permits: &Semaphore<Refuse>,
+    ) {
+        for index in 0..self.waiters.len() {
+            match self.waiters[index].call {
+                Call::Pending(_) if !self.held_back(index, holders) => {}
+                Call::Pending(_) | Call::Made => continue,
             }
             let Ok(permit) = permits.try_acquire() else {
                 return;
             };
-            match std::mem::replace(&mut waiter.call, Call::Made) {
+            match std::mem::replace(&mut self.waiters[index].call, Call::Made) {
                 // A receiver leaves the line under this lock before it goes, so the call is heard.
                 Call::Pending(call) => drop(call.send(Called::Place(permit))),
                 Call::Made => {}
@@ -208,9 +235,54 @@ impl Line {
         }
     }
 
+    fn held_back(&self, index: usize, holders: &BTreeMap<AdmissionKey, Holder>) -> bool {
+        let thread = match &self.waiters[index].spot {
+            Spot::Thread(thread) => thread,
+            Spot::SubscriptionCheck => return false,
+        };
+        let running = match holders.get(&thread.key) {
+            Some(Holder::Session(mailbox)) => mailbox.active.iter().any(|turn| {
+                !thread.independent
+                    || same_native_conversation(&thread.conversation, &turn.native_conversation)
+            }),
+            Some(Holder::Probe) | None => false,
+        };
+        running
+            || self
+                .waiters
+                .iter()
+                .any(|other| match (&other.call, &other.spot) {
+                    (Call::Made, Spot::Thread(called)) => {
+                        called.excludes(&thread.key, thread.independent, &thread.conversation)
+                    }
+                    (Call::Made, Spot::SubscriptionCheck) | (Call::Pending(_), _) => false,
+                })
+    }
+
     fn remove(&mut self, id: WaiterId) -> Option<Waiter> {
         let at = self.waiters.iter().position(|waiter| waiter.id == id)?;
         self.waiters.remove(at)
+    }
+
+    // Takes a waiter that no place was given to, with everything its thread sent.
+    fn withdraw(
+        &mut self,
+        id: WaiterId,
+        holders: &mut BTreeMap<AdmissionKey, Holder>,
+    ) -> Option<(Call, Vec<FollowUp>)> {
+        let waiter = self.remove(id)?;
+        let thread = match waiter.spot {
+            Spot::Thread(thread) => thread,
+            Spot::SubscriptionCheck => return Some((waiter.call, Vec::new())),
+        };
+        let Some(Holder::Session(mailbox)) = holders.get_mut(&thread.key) else {
+            return Some((waiter.call, Vec::new()));
+        };
+        let entries = mailbox.take_thread(&thread);
+        if mailbox.active.is_empty() && !self.waits_on(&thread.key) {
+            holders.remove(&thread.key);
+        }
+        Some((waiter.call, entries))
     }
 }
 
@@ -218,7 +290,7 @@ impl Mailbox {
     pub(super) fn take_thread(&mut self, thread: &Thread) -> Vec<FollowUp> {
         let mut requests = Vec::new();
         for entry in std::mem::take(&mut self.line) {
-            if !thread.owns(&entry) {
+            if !thread.owns(&entry.message) {
                 self.line.push_back(entry);
             } else if entry.plan.starts().is_some() {
                 requests.push(entry);
@@ -230,40 +302,19 @@ impl Mailbox {
     }
 }
 
-impl Holder {
-    fn idle(&self) -> bool {
-        match self {
-            Self::Probe => false,
-            Self::Session(mailbox) => mailbox.active.is_empty() && mailbox.line.is_empty(),
-        }
-    }
-}
-
-fn withdraw(holders: &mut BTreeMap<AdmissionKey, Holder>, thread: &Thread) -> Vec<FollowUp> {
-    let Some(holder) = holders.get_mut(&thread.key) else {
-        return Vec::new();
-    };
-    let requests = match holder {
-        Holder::Probe => Vec::new(),
-        Holder::Session(mailbox) => mailbox.take_thread(thread),
-    };
-    if holder.idle() {
-        holders.remove(&thread.key);
-    }
-    requests
-}
-
 pub(crate) struct Waiting {
     gate: SessionGate,
     id: WaiterId,
     since: tokio::time::Instant,
     called: oneshot::Receiver<Called>,
     permit: Option<Permit>,
+    span: tracing::Span,
     pub(super) sign: Option<Box<SignInputs>>,
 }
 
 impl Waiting {
     pub(super) async fn seated(&mut self) -> Seated {
+        self.span = tracing::Span::current();
         if self.permit.is_some() {
             return Seated::Place;
         }
@@ -279,10 +330,9 @@ impl Waiting {
                 match self.called.try_recv() {
                     Ok(called) => Some(called),
                     Err(_not_called) => {
-                        let entries = match line.remove(self.id).map(|waiter| waiter.spot) {
-                            Some(Spot::Thread(thread)) => withdraw(holders, &thread),
-                            Some(Spot::SubscriptionCheck) | None => Vec::new(),
-                        };
+                        let entries = line
+                            .withdraw(self.id, holders)
+                            .map_or_else(Vec::new, |(_call, entries)| entries);
                         record_wait(Unserved::TimedOut.label(), self.since);
                         return Seated::TurnedAway(Unserved::TimedOut, entries);
                     }
@@ -292,7 +342,6 @@ impl Waiting {
         match called {
             Some(Called::Place(permit)) => {
                 self.permit = Some(permit);
-                record_wait("started", self.since);
                 Seated::Place
             }
             Some(Called::Shutdown(entries)) => {
@@ -308,7 +357,10 @@ impl Waiting {
 
     pub(crate) async fn subscription_check(&mut self) -> Result<(), Unserved> {
         match self.seated().await {
-            Seated::Place => Ok(()),
+            Seated::Place => {
+                record_wait("started", self.since);
+                Ok(())
+            }
             Seated::TurnedAway(why, _no_thread) => Err(why),
             Seated::Stopped => Err(Unserved::Shutdown),
         }
@@ -325,14 +377,27 @@ impl Waiting {
 
     pub(super) fn begin<T>(
         mut self,
-        resolve: &impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
+        resolve: &impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
     ) -> Vec<Next<T>> {
         let mut floor = self.gate.in_flight.lock();
         match floor.line.remove(self.id).map(|waiter| waiter.spot) {
             Some(Spot::Thread(thread)) => {
                 let permit = self.permit.take();
-                self.gate
-                    .start_ready(&mut floor, &thread.key, Some(&thread), permit, resolve)
+                let asked = floor.asks(&thread);
+                let next =
+                    self.gate
+                        .start_ready(&mut floor, &thread.key, Some(&thread), permit, resolve);
+                let started = next.iter().any(|next| match next {
+                    Next::Turn(_) => true,
+                    Next::Wait(..) | Next::TurnedAway(..) => false,
+                });
+                let outcome = match (started, asked) {
+                    (true, _) => "started",
+                    (false, true) => "route-lost",
+                    (false, false) => "stopped",
+                };
+                self.span.in_scope(|| record_wait(outcome, self.since));
+                next
             }
             Some(Spot::SubscriptionCheck) | None => Vec::new(),
         }
@@ -343,15 +408,10 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         let mut floor = self.gate.in_flight.lock();
         let Floor { holders, line } = &mut *floor;
-        if let Some(waiter) = line.remove(self.id) {
-            match waiter.spot {
-                Spot::Thread(thread) => drop(withdraw(holders, &thread)),
-                Spot::SubscriptionCheck => {}
-            }
-        }
+        drop(line.withdraw(self.id, holders));
         drop(self.called.try_recv());
         drop(self.permit.take());
-        line.serve(&self.gate.permits);
+        line.serve(holders, &self.gate.permits);
     }
 }
 
@@ -363,9 +423,9 @@ impl SessionGate {
         entry: &FollowUp,
     ) -> Result<Waiting, Unserved> {
         let (id, called) = line.join(
-            Spot::Thread(Thread::of(key, &entry.message)),
+            Spot::Thread(Thread::of(key, &entry.route, &entry.message)),
             entry.admitted_at,
-            self.permits.capacity(),
+            &self.permits,
         )?;
         record_admission(
             &entry.message,
@@ -379,6 +439,7 @@ impl SessionGate {
             since: entry.admitted_at,
             called,
             permit: None,
+            span: tracing::Span::none(),
             sign: match Attendance::of(&entry.message) {
                 Attendance::Person => SignInputs::of(&entry.route, &entry.message).map(Box::new),
                 Attendance::Unattended => None,
@@ -389,17 +450,18 @@ impl SessionGate {
     pub(crate) fn wait_for_subscription_check(&self) -> Result<Waiting, Unserved> {
         let since = tokio::time::Instant::now();
         let mut floor = self.in_flight.lock();
-        let (id, called) =
-            floor
-                .line
-                .join(Spot::SubscriptionCheck, since, self.permits.capacity())?;
-        floor.line.serve(&self.permits);
+        let Floor { holders, line } = &mut *floor;
+        let (id, called) = line
+            .join(Spot::SubscriptionCheck, since, &self.permits)
+            .inspect_err(|why| record_wait(why.label(), since))?;
+        line.serve(holders, &self.permits);
         Ok(Waiting {
             gate: self.clone(),
             id,
             since,
             called,
             permit: None,
+            span: tracing::Span::none(),
             sign: None,
         })
     }
@@ -413,7 +475,7 @@ impl SessionGate {
         };
         let next_in_thread = mailbox.line.iter().any(|queued| {
             queued.plan.starts().is_some()
-                && !line.holds(key, &queued.route, &queued.message)
+                && !line.holds(key, &queued.message)
                 && !mailbox.active.iter().any(|turn| {
                     !turn.owns(cancellation)
                         && (!independent(&queued.route, &queued.message)
@@ -422,36 +484,33 @@ impl SessionGate {
         });
         if !next_in_thread && let Some(turn) = mailbox.turn(cancellation) {
             drop(turn.place.take());
-            line.serve(&self.permits);
+            line.serve(holders, &self.permits);
         }
     }
 
     pub(super) fn leave_stopped(floor: &mut Floor, key: &AdmissionKey) {
-        let Floor { holders, line } = floor;
-        for waiter in std::mem::take(&mut line.waiters) {
-            let emptied = match (&waiter.spot, &waiter.call) {
-                (Spot::Thread(thread), Call::Pending(_)) if thread.key == *key => {
-                    match holders.get(key) {
-                        Some(Holder::Session(mailbox)) => !mailbox
-                            .line
-                            .iter()
-                            .any(|entry| thread.owns(entry) && entry.plan.starts().is_some()),
-                        Some(Holder::Probe) | None => true,
-                    }
+        let emptied: Vec<_> = floor
+            .line
+            .waiters
+            .iter()
+            .filter(|waiter| match (&waiter.spot, &waiter.call) {
+                (Spot::Thread(thread), Call::Pending(_)) => {
+                    thread.key == *key && !floor.asks(thread)
                 }
-                (Spot::Thread(_) | Spot::SubscriptionCheck, Call::Pending(_) | Call::Made) => false,
-            };
-            if !emptied {
-                line.waiters.push_back(waiter);
-                continue;
-            }
-            match waiter.spot {
-                Spot::Thread(thread) => drop(withdraw(holders, &thread)),
-                Spot::SubscriptionCheck => {}
-            }
-            match waiter.call {
-                Call::Pending(call) => drop(call.send(Called::Stopped)),
-                Call::Made => {}
+                (Spot::SubscriptionCheck, Call::Pending(_)) | (_, Call::Made) => false,
+            })
+            .map(|waiter| waiter.id)
+            .collect();
+        let Floor { holders, line } = floor;
+        for id in emptied {
+            if let Some((Call::Pending(call), riders)) = line.withdraw(id, holders) {
+                for notice in riders
+                    .iter()
+                    .filter_map(|rider| crate::jobs::Notice::of(&rider.message))
+                {
+                    notice.record("dropped");
+                }
+                drop(call.send(Called::Stopped));
             }
         }
     }
@@ -460,16 +519,18 @@ impl SessionGate {
         let mut floor = self.in_flight.lock();
         let Floor { holders, line } = &mut *floor;
         line.doors = Doors::Closed;
-        for waiter in std::mem::take(&mut line.waiters) {
-            match waiter.call {
-                Call::Pending(call) => {
-                    let entries = match &waiter.spot {
-                        Spot::Thread(thread) => withdraw(holders, thread),
-                        Spot::SubscriptionCheck => Vec::new(),
-                    };
-                    drop(call.send(Called::Shutdown(entries)));
-                }
-                Call::Made => line.waiters.push_back(waiter),
+        let pending: Vec<_> = line
+            .waiters
+            .iter()
+            .filter(|waiter| match waiter.call {
+                Call::Pending(_) => true,
+                Call::Made => false,
+            })
+            .map(|waiter| waiter.id)
+            .collect();
+        for id in pending {
+            if let Some((Call::Pending(call), entries)) = line.withdraw(id, holders) {
+                drop(call.send(Called::Shutdown(entries)));
             }
         }
     }

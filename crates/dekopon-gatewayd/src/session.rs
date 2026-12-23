@@ -466,6 +466,7 @@ impl ModelCache {
 
 pub(crate) const MAILBOX_CAPACITY: usize = 100;
 pub(crate) const MAX_INTERRUPTS: u8 = 8;
+pub(crate) const MAX_REFUSALS: usize = 100;
 
 #[derive(Clone)]
 pub(crate) struct SessionGate {
@@ -504,6 +505,14 @@ impl Mailbox {
         !self.active.is_empty()
             && (!independent(route, message)
                 || self.active.iter().any(|running| running.matches(message)))
+    }
+
+    // Every turn this message must wait for has posted its reply and is only saving its memory.
+    fn saving(&self, route: &BoundRoute, message: &InboundMessage) -> bool {
+        self.active
+            .iter()
+            .filter(|running| !independent(route, message) || running.matches(message))
+            .all(|running| running.place.is_none())
     }
 
     fn waiting(&self, message: &InboundMessage) -> usize {
@@ -926,6 +935,14 @@ pub(crate) struct FollowUp {
 }
 
 impl FollowUp {
+    // An answer to a question and a reaction are a person's request, though neither is their words.
+    fn asker(&self) -> Option<&Subject> {
+        self.plan.speaker().or_else(|| {
+            (self.plan.starts().is_some() && Attendance::of(&self.message) == Attendance::Person)
+                .then(|| self.message.subject.name())
+        })
+    }
+
     fn refused(self) -> (InboundMessage, Dispositions) {
         (self.message, self.receipts)
     }
@@ -1086,7 +1103,7 @@ impl SessionGate {
         Self {
             stranger_reply: Arc::new(Mutex::new("session.stranger_reply", None)),
             permits: Arc::new(Semaphore::refusing("session.permits", max_concurrent)),
-            refusals: Arc::new(Semaphore::refusing("session.refusals", max_concurrent)),
+            refusals: Arc::new(Semaphore::refusing("session.refusals", MAX_REFUSALS)),
             in_flight: Arc::new(Mutex::new("session.in_flight", Floor::default())),
         }
     }
@@ -1098,8 +1115,8 @@ impl SessionGate {
     pub(crate) fn resize(&self, max_concurrent: usize) {
         let mut floor = self.in_flight.lock();
         self.permits.resize(max_concurrent);
-        self.refusals.resize(max_concurrent);
-        floor.line.serve(&self.permits);
+        let Floor { holders, line } = &mut *floor;
+        line.serve(holders, &self.permits);
     }
 
     pub(crate) fn has_session(&self, message: &InboundMessage) -> bool {
@@ -1127,13 +1144,19 @@ impl SessionGate {
             return Admit::Saturated(message, receipts);
         };
         let plan = Plan::request(route, &mut message, &receipts);
-        let behind = mailbox.blocks(route, &message) || line.holds(&key, route, &message);
-        let place = if behind || mailbox.waiting(&message) != 0 {
-            None
-        } else {
-            self.permits.try_acquire().ok()
-        };
+        let takes_place = takes_a_waiting_place(&message);
+        let blocked = mailbox.blocks(route, &message);
+        let joins = line.holds(&key, &message);
+        // The store offers a delivery with a ticket again, so it never also waits in line.
+        let offered_again = !receipts.deliveries.is_empty();
+        let place =
+            if blocked || line.excludes(&key, route, &message) || mailbox.waiting(&message) != 0 {
+                None
+            } else {
+                self.permits.try_acquire().ok()
+            };
         let Some(place) = place else {
+            let behind = blocked && !(takes_place && mailbox.saving(route, &message));
             let entry = FollowUp {
                 scope: JoinScope::CurrentTurn,
                 plan,
@@ -1142,15 +1165,14 @@ impl SessionGate {
                 receipts,
                 admitted_at,
             };
-            let takes_place = takes_a_waiting_place(&entry.message);
-            if behind || (!takes_place && !mailbox.active.is_empty()) {
+            if behind || (joins && !offered_again) || (!takes_place && !mailbox.active.is_empty()) {
                 return mailbox.enqueue(entry);
             }
             if takes_place {
                 match self.wait_in(line, &key, &entry) {
                     Ok(waiting) => {
                         mailbox.line.push_back(entry);
-                        line.serve(&self.permits);
+                        line.serve(holders, &self.permits);
                         return Admit::Waiting(waiting);
                     }
                     Err(why) => record_wait(why.label(), admitted_at),
@@ -1391,7 +1413,7 @@ impl Mailbox {
         let mut keep = true;
         for mut followup in std::mem::take(&mut self.line) {
             if followup.scope != JoinScope::WithPost {
-                keep = followup.plan.speaker().is_none_or(|by| {
+                keep = followup.asker().is_none_or(|by| {
                     !scope.includes(
                         followup.message.received_at.into_std(),
                         followup.plan.following(),
@@ -1520,7 +1542,7 @@ impl SessionAdmission {
     #[cfg(test)]
     pub(crate) fn next_or_release_resolving(
         self,
-        resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<BoundRoute>,
+        resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<BoundRoute>,
     ) -> Option<(Self, FollowUp)> {
         let mut ready = self.next_or_release_with(&|message, queued| {
             resolve(message, queued).map(|route| (route, ()))
@@ -1534,7 +1556,7 @@ impl SessionAdmission {
 
     fn next_or_release_with<T>(
         self,
-        resolve: &impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
+        resolve: &impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
     ) -> Vec<Next<T>> {
         let gate = &self.lease.gate;
         let key = &self.lease.key;
@@ -1556,20 +1578,22 @@ impl SessionGate {
         key: &AdmissionKey,
         seated: Option<&places::Thread>,
         mut held: Option<Permit>,
-        resolve: &impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
+        resolve: &impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
     ) -> Vec<Next<T>> {
         let Floor { holders, line } = floor;
         let mut ready = Vec::new();
         let Some(Holder::Session(mailbox)) = holders.get_mut(key) else {
             drop(held);
-            line.serve(&self.permits);
+            line.serve(holders, &self.permits);
             return ready;
         };
         let mut index = 0;
-        while let Some(queued) = mailbox.line.get(index) {
+        while let Some(queued) = mailbox.line.get_mut(index) {
             let elsewhere = match seated {
-                Some(thread) => !thread.owns(queued),
-                None => line.holds(key, &queued.route, &queued.message),
+                Some(thread) => {
+                    !thread.owns(&queued.message) || !takes_a_waiting_place(&queued.message)
+                }
+                None => line.holds(key, &queued.message),
             };
             if elsewhere || queued.plan.starts().is_none() {
                 index += 1;
@@ -1586,7 +1610,7 @@ impl SessionGate {
                 index += 1;
                 continue;
             }
-            let resolved = resolve(&queued.message, &queued.route)
+            let resolved = resolve(&mut queued.message, &queued.route)
                 .filter(|(route, _)| arrivals::resolves(queued, route));
             let Some((route, evidence)) = resolved else {
                 if let Some(lost) = mailbox.line.remove(index) {
@@ -1630,7 +1654,7 @@ impl SessionGate {
                 let span = message_span(&queued.route, &queued.message, &queued.receipts);
                 let entries = if takes_a_waiting_place(&queued.message) {
                     span.in_scope(|| record_wait(why.label(), queued.admitted_at));
-                    let thread = places::Thread::of(key, &queued.message);
+                    let thread = places::Thread::of(key, &queued.route, &queued.message);
                     mailbox.take_thread(&thread)
                 } else {
                     mailbox.line.remove(index).into_iter().collect()
@@ -1667,7 +1691,7 @@ impl SessionGate {
             holders.remove(key);
         }
         drop(held);
-        line.serve(&self.permits);
+        line.serve(holders, &self.permits);
         ready
     }
 }
@@ -1704,7 +1728,7 @@ impl Drop for Lease {
                 holders.remove(&self.key);
             }
             drop(ended);
-            line.serve(&self.gate.permits);
+            line.serve(holders, &self.gate.permits);
         }
     }
 }
@@ -1718,9 +1742,10 @@ pub(crate) struct ProbeAdmission {
 impl Drop for ProbeAdmission {
     fn drop(&mut self) {
         let mut floor = self.gate.in_flight.lock();
-        floor.holders.remove(&self.key);
+        let Floor { holders, line } = &mut *floor;
+        holders.remove(&self.key);
         drop(self.place.take());
-        floor.line.serve(&self.gate.permits);
+        line.serve(holders, &self.gate.permits);
     }
 }
 
@@ -2225,7 +2250,7 @@ pub(crate) fn run_session_resolving(
         Option<crate::transport::github::AdmissionTicket>,
         Option<crate::wake::DeliveryTicket>,
     ),
-    resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, String)> + Send + 'static,
+    resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, String)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
     run_session_serving(
         runner,
@@ -2264,7 +2289,7 @@ pub(crate) fn run_session_serving(
         Option<crate::transport::github::AdmissionTicket>,
         Option<crate::wake::DeliveryTicket>,
     ),
-    resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
+    resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
     let receipts = match &message.message_id {
         MessageId::Github(_) => Dispositions::new(vec![message.receive_span.clone()]),
@@ -2439,11 +2464,7 @@ async fn turn_away(
             MessageId::Github(_) | MessageId::Follow(..) | MessageId::Wake { .. } => false,
             MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Job { .. } => true,
         };
-        if !told
-            && can_reply
-            && notice.is_none()
-            && (runner.reply_on_busy || !message.constituents.is_empty())
-        {
+        if !told && can_reply && notice.is_none() && runner.reply_on_busy {
             // A thread that waited was bounded by its waiting place, so it always hears the end.
             let slot = match why {
                 Unserved::LineFull => Some(runner.gate.refusal()),
@@ -4727,7 +4748,7 @@ async fn session_turn(
             } else {
                 remember_stop(runner, &key, StopCause::SessionTask)
             };
-            let delivery = progress.terminal(terminal).await;
+            let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
             let replied = delivery.accepted();
             if replied {
                 reply_delivered(MessageOutcome::Failed);
@@ -4930,7 +4951,14 @@ async fn session_turn(
         if is_digest && let MessageId::Wake { id, .. } = &message.message_id {
             crate::wake::record_digest(*id, crate::wake::WakeOperation::Declined, Some("model"));
         }
-        progress.terminal(Terminal::Silent).await;
+        end_reply(
+            runner,
+            message,
+            &mut progress,
+            &cancellation,
+            Terminal::Silent,
+        )
+        .await;
         commit_turn(&mut deferred, captured, None);
         return Ended {
             deferred,
@@ -5126,10 +5154,7 @@ async fn session_turn(
             None
         }
     };
-    let delivery = progress.terminal(terminal).await;
-    runner
-        .gate
-        .reply_posted(&admission_key(message), &cancellation);
+    let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
     if (answered || asked.is_some())
         && let Delivery::Undelivered { answer, .. } = &delivery
@@ -5553,6 +5578,20 @@ const fn seals(by: CancelSource) -> bool {
     }
 }
 
+async fn end_reply(
+    runner: &SessionRunner,
+    message: &InboundMessage,
+    progress: &mut ProgressPolicy,
+    cancellation: &SessionCancellation,
+    terminal: Terminal,
+) -> Delivery {
+    let delivery = progress.terminal(terminal).await;
+    runner
+        .gate
+        .reply_posted(&admission_key(message), cancellation);
+    delivery
+}
+
 async fn deliver_stop(
     runner: &SessionRunner,
     key: &ConversationKey,
@@ -5571,7 +5610,10 @@ async fn deliver_stop(
     } else {
         remember_stop(runner, key, StopCause::Cancelled(by))
     };
-    if progress.terminal(terminal).await.accepted() {
+    if end_reply(runner, message, progress, cancellation, terminal)
+        .await
+        .accepted()
+    {
         reply_delivered(MessageOutcome::Cancelled);
     }
     by
