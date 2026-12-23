@@ -115,6 +115,7 @@ pub struct BrokerServer {
     source: ServerSource,
     limits: ServerLimits,
     deadline: ShutdownDeadline,
+    open_connections: watch::Sender<usize>,
 }
 
 enum ServerSource {
@@ -148,6 +149,7 @@ impl BrokerServer {
             },
             limits,
             deadline: ShutdownDeadline::default(),
+            open_connections: watch::Sender::new(0),
         })
     }
 
@@ -171,6 +173,10 @@ impl BrokerServer {
         self
     }
 
+    pub(crate) fn open_connections(&self) -> watch::Receiver<usize> {
+        self.open_connections.subscribe()
+    }
+
     pub async fn serve<F>(self, listener: UnixListener, shutdown: F) -> Result<(), ServerError>
     where
         F: Future<Output = ()> + Send,
@@ -184,6 +190,7 @@ impl BrokerServer {
         tokio::pin!(shutdown);
 
         loop {
+            self.open_connections.send_replace(tasks.len());
             tokio::select! {
                 () = &mut shutdown => break,
                 // Without this branch, a finished connection's outcome is only logged once the next
