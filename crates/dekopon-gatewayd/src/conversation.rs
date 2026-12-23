@@ -4,10 +4,11 @@ use std::{
     collections::HashMap,
     fmt,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use dekopon_agent::prompt::{ConversationTurn, History};
+use dekopon_broker_protocol::RetiredWorkspace;
 use dekopon_core::{AgentId, Subject};
 use sha2::{Digest, Sha256, digest::Update};
 
@@ -15,7 +16,11 @@ use crate::{
     asset::{AssetAccess, AssetFence},
     cache_key::{self, CacheKeySecret},
     config::MemoryWindow,
-    memory::project::PriorRecord,
+    memory::{
+        journal::{millis, records::Snapshot},
+        project::PriorRecord,
+        record::{GrantDigest, RetirementTold},
+    },
     routes::BoundRoute,
 };
 
@@ -192,6 +197,52 @@ impl Window {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Past {
+    pub since_ms: u64,
+    pub told: Vec<RetirementTold>,
+}
+
+impl Past {
+    pub(crate) fn recalled(snapshot: &Snapshot) -> Option<Self> {
+        Some(Self {
+            since_ms: snapshot
+                .records
+                .iter()
+                .map(|head| head.header.at_ms)
+                .min()?,
+            told: snapshot
+                .records
+                .iter()
+                .flat_map(|head| head.header.retirements_told.iter().cloned())
+                .collect(),
+        })
+    }
+
+    // A thread that began after the workspace was emptied has no history to correct.
+    pub(crate) fn untold<'a>(
+        &self,
+        retired: &'a [RetiredWorkspace],
+        grant: &GrantDigest,
+    ) -> impl Iterator<Item = &'a RetiredWorkspace> {
+        retired.iter().filter(move |workspace| {
+            self.since_ms <= workspace.at_ms
+                && !self
+                    .told
+                    .iter()
+                    .any(|told| told.grant == *grant && told.generation == workspace.generation)
+        })
+    }
+
+    fn tell(&mut self, told: Vec<RetirementTold>) {
+        for told in told {
+            self.told
+                .retain(|old| old.grant != told.grant || old.provider != told.provider);
+            self.told.push(told);
+        }
+    }
+}
+
 pub(crate) enum Seed {
     Journal,
     Owned,
@@ -203,6 +254,7 @@ pub(crate) enum Commit {
 }
 
 struct Conversation {
+    past: Past,
     window: Window,
     cache_key: String,
     touched: Instant,
@@ -247,6 +299,7 @@ impl StoreState {
 }
 
 pub(crate) struct ConversationSeed<'a> {
+    pub past: Option<Past>,
     pub window: Window,
     pub cache_key: String,
     pub assets: AssetAccess,
@@ -269,10 +322,16 @@ pub(crate) struct ConversationLease<'a> {
     key: ConversationKey,
     generation: u64,
     granted: Vec<String>,
+    told: Vec<RetirementTold>,
     active: bool,
 }
 
 impl ConversationLease<'_> {
+    pub(crate) fn telling(mut self, told: Vec<RetirementTold>) -> Self {
+        self.told = told;
+        self
+    }
+
     pub fn commit(
         mut self,
         window: MemoryWindow,
@@ -292,6 +351,10 @@ impl ConversationLease<'_> {
                 .expect("the matching conversation slot exists");
             decrement_pending(slot);
             let conversation = slot.live.get_or_insert_with(|| Conversation {
+                past: Past {
+                    since_ms: millis(SystemTime::now()),
+                    told: Vec::new(),
+                },
                 window: match commit {
                     Commit::Journal { .. } => Window::Journal { prior: Vec::new() },
                     Commit::Owned(_) => Window::Owned(History::new(window.limits)),
@@ -314,6 +377,7 @@ impl ConversationLease<'_> {
                 }
             }
             conversation.touched = now;
+            conversation.past.tell(std::mem::take(&mut self.told));
             self.store.enforce_ceiling(&mut state);
         }
         self.active = false;
@@ -522,6 +586,10 @@ impl ConversationStore {
             }
         };
         ConversationSeed {
+            past: slot
+                .live
+                .as_ref()
+                .map(|conversation| conversation.past.clone()),
             created,
             window: window_seed,
             cache_key,
@@ -531,6 +599,7 @@ impl ConversationStore {
                 key: key.clone(),
                 generation: slot.generation,
                 granted: granted.to_vec(),
+                told: Vec::new(),
                 active: true,
             },
         }

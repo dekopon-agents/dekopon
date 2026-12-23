@@ -389,6 +389,7 @@ pub struct BrokerLeg {
     continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
     participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
+    retired_workspaces: Vec<dekopon_broker_protocol::RetiredWorkspace>,
     cancel: CancelSignal,
     script_tree: dekopon_concurrency::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
@@ -421,6 +422,7 @@ impl BrokerLeg {
             continuity_policy,
             participant,
             space,
+            retired_workspaces,
         } = surface;
         let reuse = available
             .iter()
@@ -442,6 +444,7 @@ impl BrokerLeg {
             continuity_policy,
             participant,
             space,
+            retired_workspaces,
             cancel: CancelSignal::never(),
             script_tree: dekopon_concurrency::Mutex::new("agent.script_tree", None),
             attachments: None,
@@ -590,6 +593,11 @@ impl BrokerLeg {
     #[must_use]
     pub fn continuity_policy(&self) -> dekopon_broker_protocol::ContinuityPolicy {
         self.continuity_policy
+    }
+
+    #[must_use]
+    pub fn retired_workspaces(&self) -> &[dekopon_broker_protocol::RetiredWorkspace] {
+        &self.retired_workspaces
     }
 
     #[must_use]
@@ -2991,6 +2999,7 @@ mod tests {
                 continuity_policy: Default::default(),
                 participant: None,
                 space: None,
+                retired_workspaces: Vec::new(),
                 cancel: CancelSignal::never(),
                 script_tree: dekopon_concurrency::Mutex::new("agent.script_tree", None),
                 attachments: None,

@@ -252,7 +252,7 @@ fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience(
             next_asset_id: 1,
         };
         journal
-            .append_turn(STEM, Vec::new(), Some(notice), &entry)
+            .append_turn(STEM, Vec::new(), Some(notice), Vec::new(), &entry)
             .unwrap()
             .unwrap();
         drop(journal);
@@ -303,6 +303,7 @@ fn a_notice_commits_with_its_turn_across_a_torn_header_and_an_append_retry() {
                 rest: true,
                 said: "response".into(),
             }),
+            Vec::new(),
             &entry,
         )
     };

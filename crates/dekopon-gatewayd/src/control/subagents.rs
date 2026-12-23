@@ -60,12 +60,12 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
     axum::Json(SubagentListing { you, models }).into_response()
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
     let fields = strict_json::object(bytes).map_err(serde::de::Error::custom)?;
     serde_json::from_value(serde_json::Value::Object(fields))
 }
 
-async fn signed_body(
+pub(super) async fn signed_body(
     state: &Control,
     request: Request<Body>,
     operation: &str,
@@ -356,15 +356,15 @@ const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
     }
 }
 
-fn usage(reason: &'static str) -> Response {
+pub(super) fn usage(reason: &'static str) -> Response {
     text(StatusCode::BAD_REQUEST, reason.to_owned())
 }
 
-fn text(status: StatusCode, body: String) -> Response {
+pub(super) fn text(status: StatusCode, body: String) -> Response {
     (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
-fn plain(description: &str) -> serde_json::Value {
+pub(super) fn plain(description: &str) -> serde_json::Value {
     serde_json::json!({
         "description": description,
         "content": {"text/plain": {"schema": {"type": "string"}}}
