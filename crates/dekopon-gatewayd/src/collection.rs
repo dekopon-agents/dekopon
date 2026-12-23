@@ -18,6 +18,12 @@ impl Dispositions {
         self.deliveries.append(&mut other.deliveries);
     }
 
+    pub(crate) fn stopped(&mut self) {
+        for receipt in self.spans.drain(..) {
+            disposition(&receipt, "stopped");
+        }
+    }
+
     pub(crate) fn finish(mut self, outcome: MessageOutcome) {
         for receipt in self.spans.drain(..) {
             disposition(&receipt, outcome.label());

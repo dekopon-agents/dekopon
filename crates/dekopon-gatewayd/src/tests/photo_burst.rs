@@ -144,12 +144,27 @@ async fn three_signed_photos_and_a_question_share_one_turn_that_fetches_every_fi
     }
 }
 
-#[tokio::test(start_paused = true)]
+async fn telegram_album_photo() -> InboundMessage {
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 300, "message": {
+            "message_id": 9, "media_group_id": "album-1",
+            "from": {"id": 123, "is_bot": false},
+            "chat": {"id": 123, "type": "private"},
+            "photo": [{"file_id": "full", "file_size": 12}]
+        }}),
+    ]));
+    let mut transport = telegram(&http.base);
+    transport.connect().await.unwrap();
+    next_message(&mut transport).await
+}
+
+#[tokio::test]
 async fn a_photo_alone_is_answered_without_the_clock_moving() {
-    for kind in [
-        dekopon_broker_protocol::ChatTransportKind::Whatsapp,
-        dekopon_broker_protocol::ChatTransportKind::Telegram,
-    ] {
+    let photos = [burst_photo(""), telegram_album_photo().await];
+    tokio::time::pause();
+    for mut photo in photos {
+        let kind = photo.transport_kind;
+        photo.transport = "dev".to_owned();
         let directory = temporary();
         let config = resolved(directory.path(), &document(directory.path())).await;
         let routes =
@@ -175,8 +190,6 @@ async fn a_photo_alone_is_answered_without_the_clock_moving() {
             },
             Duration::from_secs(5),
         ));
-        let mut photo = burst_photo("");
-        speak_from(&mut photo, kind);
         let arrived = tokio::time::Instant::now();
         sender
             .send(TransportEvent::Message(Box::new(photo)))
