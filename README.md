@@ -41,15 +41,13 @@ mTLS to say which VM it serves.
 
 ## Try it
 
-You need a release on your `PATH` ([Homebrew](#install) or
-[archive](https://github.com/dekopon-agents/dekopon/releases)), this repository at that
-release's tag, Python 3 and an OpenRouter key. From the repository:
+With a [release](#install) on your `PATH`, this repository at its tag, Python 3 and an OpenRouter key:
 
 ```console
 python3 examples/native-readonly/render.py ~/dekopon-try
 ```
 
-Run each in its own terminal, in order. The second hides your key:
+One terminal each, in order. The second hides your key:
 
 ```console
 dekopon-brokerd --config ~/dekopon-try/broker.yaml
@@ -57,7 +55,7 @@ echo 'OpenRouter key:' && OPENROUTER_API_KEY="$(read -rs key && printf %s "$key"
 nc -U ~/dekopon-try/local.sock
 ```
 
-Paste this into `nc` and leave it open until `HELLO` comes back:
+Paste into `nc` and leave it open until `HELLO` returns:
 
 ```json
 {"subject": "drn:tel:number::15550000001", "text": "shout hello"}
