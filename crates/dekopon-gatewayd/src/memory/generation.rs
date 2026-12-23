@@ -7,7 +7,10 @@ use tracing::Instrument as _;
 use super::{
     engine::{Sender, SlotTask},
     journal::{self, CorruptStem},
-    record::{ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage, SummaryPlan, TurnId},
+    record::{
+        ChoiceLine, GrantDigest, PinLine, RecordId, RetirementTold, RoomMessage, SummaryPlan,
+        TurnId,
+    },
 };
 use crate::{
     asset::{AssetAccess, AssetSourceRef},
@@ -25,6 +28,7 @@ pub(crate) struct PostReply {
     pub publication: Option<crate::asset::Publication>,
     pub captured: CapturedTurn,
     pub next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
+    pub retirements_told: Vec<RetirementTold>,
     pub arrivals: Vec<Vec<u64>>,
     pub attachments: crate::config::memory::AttachmentSummaries,
     pub room_message: Option<RoomMessage>,
@@ -188,6 +192,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 publication,
                 captured,
                 next_notice,
+                retirements_told,
                 arrivals,
                 attachments,
                 room_message,
@@ -213,6 +218,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 &stem,
                 spools.take_jobs(),
                 next_notice,
+                retirements_told,
                 &journal::Entry {
                     at: SystemTime::now(),
                     grant: &grant,

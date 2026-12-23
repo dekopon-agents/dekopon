@@ -205,6 +205,7 @@ pub(super) enum Voice {
     Said(Speaker),
     Result,
     Fact,
+    Mail,
 }
 
 pub(super) struct Plan {
@@ -302,6 +303,7 @@ impl Plan {
         let (voice, text) = match input.words() {
             Words::Said { by, text } => (Voice::Said(by), Some(text)),
             Words::Returned(text) => (Voice::Result, Some(text)),
+            Words::Fact(Fact::MailLanded) => (Voice::Mail, None),
             words @ Words::Fact(_) => (Voice::Fact, words.at_arrival()),
         };
         if let Some(text) = text {
@@ -391,7 +393,8 @@ impl Plan {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
             Voice::Said(Speaker::ParentAgent(_) | Speaker::Subagent(_))
             | Voice::Result
-            | Voice::Fact => None,
+            | Voice::Fact
+            | Voice::Mail => None,
         }
     }
 
@@ -401,7 +404,8 @@ impl Plan {
             Voice::Said(Speaker::Subagent(_)) => true,
             Voice::Said(Speaker::Person(_) | Speaker::PreviewOf(_) | Speaker::ParentAgent(_))
             | Voice::Result
-            | Voice::Fact => false,
+            | Voice::Fact
+            | Voice::Mail => false,
         }
     }
 
@@ -409,7 +413,10 @@ impl Plan {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
             Voice::Said(Speaker::Subagent(_)) => self.starts().map(|who| &who.person),
-            Voice::Said(Speaker::ParentAgent(_)) | Voice::Result | Voice::Fact => None,
+            Voice::Said(Speaker::ParentAgent(_))
+            | Voice::Result
+            | Voice::Fact
+            | Voice::Mail => None,
         }
     }
 
@@ -420,7 +427,8 @@ impl Plan {
             }
             Voice::Said(Speaker::Person(_) | Speaker::PreviewOf(_))
             | Voice::Result
-            | Voice::Fact => {}
+            | Voice::Fact
+            | Voice::Mail => {}
         }
     }
 
@@ -435,6 +443,7 @@ impl Plan {
                 Queued::Speech(message)
             }
             Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Mail => Queued::Mail,
         }
     }
 }

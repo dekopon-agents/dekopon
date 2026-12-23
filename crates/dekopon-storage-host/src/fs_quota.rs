@@ -10,6 +10,7 @@ use crate::StorageConfigError;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+const DEFAULT_RECLAIM_BUDGET_BYTES: u64 = 25 * GIB;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -79,17 +80,13 @@ impl FsConfig {
         .filter(|(_, value)| *value == 0)
         .map(|(field, _)| StorageConfigError::Zero { field })
         .collect::<Vec<_>>();
-        if let Some(budget) = self.reclaim_budget_bytes {
-            if budget == 0 {
-                conflicts.push(StorageConfigError::Zero {
-                    field: "fs.reclaimBudgetBytes",
-                });
-            }
-            if budget > self.max_total_bytes {
-                conflicts.push(StorageConfigError::Relationship {
-                    relationship: "fs.reclaimBudgetBytes <= fs.maxTotalBytes",
-                });
-            }
+        if self
+            .reclaim_budget_bytes
+            .is_some_and(|budget| budget > self.max_total_bytes)
+        {
+            conflicts.push(StorageConfigError::Relationship {
+                relationship: "fs.reclaimBudgetBytes <= fs.maxTotalBytes",
+            });
         }
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.overrides {
@@ -125,6 +122,14 @@ impl FsConfig {
             0 => Ok(()),
             1 => Err(conflicts.remove(0)),
             _ => Err(StorageConfigError::Conflicts(conflicts)),
+        }
+    }
+
+    pub(crate) fn reclaim_budget(&self) -> Option<u64> {
+        match self.reclaim_budget_bytes {
+            None => Some(DEFAULT_RECLAIM_BUDGET_BYTES.min(self.max_total_bytes)),
+            Some(0) => None,
+            Some(budget) => Some(budget),
         }
     }
 
@@ -229,9 +234,7 @@ impl BrokerLedger {
         Self {
             used: AtomicU64::new(used),
             in_flight: AtomicU64::new(0),
-            max_total_bytes: config
-                .reclaim_budget_bytes
-                .unwrap_or(config.max_total_bytes),
+            max_total_bytes: config.reclaim_budget().unwrap_or(config.max_total_bytes),
             min_free_disk_bytes: config.min_free_disk_bytes,
             volume,
             #[cfg(test)]

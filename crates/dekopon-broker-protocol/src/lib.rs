@@ -801,6 +801,17 @@ pub struct SessionSurface {
     pub continuity_policy: ContinuityPolicy,
     pub participant: Option<SessionParticipant>,
     pub space: Option<Vec<CapabilityId>>,
+    pub retired_workspaces: Vec<RetiredWorkspace>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RetiredWorkspace {
+    pub generation: String,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    pub empty: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1514,6 +1525,24 @@ impl ResponseEnvelope {
     }
 
     #[must_use]
+    pub fn with_retired_workspaces(mut self, retired: Vec<RetiredWorkspace>) -> Self {
+        match &mut self.response {
+            BrokerResponse::Capabilities {
+                retired_workspaces, ..
+            } => *retired_workspaces = retired,
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Error { .. }
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::Generation(_) => {}
+        }
+        self
+    }
+
+    #[must_use]
     pub const fn capabilities(
         capabilities: Vec<AvailableCapability>,
         command_words: Vec<String>,
@@ -1531,6 +1560,7 @@ impl ResponseEnvelope {
                 github_login: None,
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
+                retired_workspaces: Vec::new(),
             },
         }
     }
@@ -1555,6 +1585,7 @@ impl ResponseEnvelope {
                 github_login: None,
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
+                retired_workspaces: Vec::new(),
             },
         }
     }
@@ -1674,6 +1705,12 @@ pub enum BrokerResponse {
         space: Option<Vec<CapabilityId>>,
         #[serde(default, skip_serializing_if = "ContinuityPolicy::is_paranoid")]
         continuity_policy: ContinuityPolicy,
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            rename = "retiredWorkspaces"
+        )]
+        retired_workspaces: Vec<RetiredWorkspace>,
     },
     Invocation {
         result: InvocationResult,
@@ -2191,6 +2228,7 @@ impl BrokerClient {
                 github_login,
                 space,
                 continuity_policy,
+                retired_workspaces,
             } => Ok(SessionSurface {
                 capabilities,
                 command_words,
@@ -2202,6 +2240,7 @@ impl BrokerClient {
                 }),
                 space,
                 continuity_policy,
+                retired_workspaces,
             }),
             BrokerResponse::Error { code, message } => {
                 match SessionRefusal::from_error(&code, &message) {

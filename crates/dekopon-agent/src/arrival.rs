@@ -1,6 +1,9 @@
-use dekopon_core::{AgentId, Subject, github::GithubId};
+use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
 use dekopon_process::JobId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunsAs {
@@ -80,8 +83,10 @@ impl Words {
             Self::Returned(text) => Some(text),
             Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
-            // GitHub facts are rendered after coalescing, inside the session span.
-            Self::Fact(Fact::GithubBatch) => None,
+            Self::Fact(Fact::Unread(mail)) => Some(mail.render()),
+            // GitHub facts are rendered after coalescing, inside the session span, and landed mail
+            // when the turn takes it, so the notice never lists mail the turn has since read.
+            Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
         }
     }
 }
@@ -89,7 +94,90 @@ impl Words {
 pub enum Fact {
     Opening(Opening),
     GithubBatch,
+    MailLanded,
+    Unread(UnreadMail),
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailId(i64);
+
+impl MailId {
+    #[must_use]
+    pub const fn new(row: i64) -> Self {
+        Self(row)
+    }
+
+    #[must_use]
+    pub const fn row(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for MailId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Correspondent {
+    SamePerson(AgentId),
+    Across(AgentId, PrincipalId),
+}
+
+impl fmt::Display for Correspondent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SamePerson(agent) => write!(formatter, "{agent}"),
+            Self::Across(agent, person) => write!(formatter, "{agent}@{person}"),
+        }
+    }
+}
+
+// The notice is built from this alone, so a field for the sender's words would put them in a prompt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Envelope {
+    pub id: MailId,
+    pub from: Correspondent,
+    pub bytes: u32,
+}
+
+#[derive(Debug)]
+pub struct UnreadMail {
+    first: Envelope,
+    rest: Vec<Envelope>,
+}
+
+impl UnreadMail {
+    const SHOWN: usize = 10;
+
+    #[must_use]
+    pub fn new(unread: Vec<Envelope>) -> Option<Self> {
+        let mut unread = unread.into_iter();
+        Some(Self {
+            first: unread.next()?,
+            rest: unread.collect(),
+        })
+    }
+
+    fn render(&self) -> String {
+        let shown = std::iter::once(&self.first)
+            .chain(&self.rest)
+            .take(Self::SHOWN)
+            .map(|Envelope { id, from, bytes }| format!("{id} from {from} ({bytes} bytes)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let count = self.rest.len() + 1;
+        let more = match count.saturating_sub(Self::SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!(
+            "[gateway: {count} unread mail: {shown}{more}; read one with `mail read {}`]",
+            self.first.id
+        )
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -132,7 +220,14 @@ impl PreviousTurn {
 
 pub enum Opening {
     Time(String),
-    Resumed { hours: i64 },
+    Resumed {
+        hours: i64,
+    },
+    WorkspaceEmptied {
+        at: String,
+        provider: Option<dekopon_core::ProviderId>,
+        empty: bool,
+    },
     Switched(String),
     Previous(PreviousTurn),
     AssetSendFailed,
@@ -157,6 +252,19 @@ impl Opening {
             Self::Resumed { hours } => {
                 let unit = if hours == 1 { "hour" } else { "hours" };
                 format!("[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]")
+            }
+            Self::WorkspaceEmptied {
+                at,
+                provider,
+                empty,
+            } => {
+                let owner = provider.map_or_else(String::new, |provider| format!(" for {provider}"));
+                let now = if empty {
+                    "The workspace works and is empty."
+                } else {
+                    "The workspace works, and what it holds now was put there since."
+                };
+                format!("[gateway: this conversation's workspace{owner} was emptied at {at}. Files and checkouts from before then are gone, unpushed changes included. {now}]")
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
@@ -230,5 +338,35 @@ impl Shown {
             text.push_str(CUT);
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_emptied_workspace_is_named_by_its_provider_and_called_empty_only_while_it_is() {
+        for (provider, empty, owner, now) in [
+            (None, true, "", "The workspace works and is empty."),
+            (
+                Some("fs"),
+                false,
+                " for fs",
+                "The workspace works, and what it holds now was put there since.",
+            ),
+        ] {
+            assert_eq!(
+                companion(Opening::WorkspaceEmptied {
+                    at: "2026-12-20 14:03Z".into(),
+                    provider: provider.map(|provider| provider.parse().unwrap()),
+                    empty,
+                })
+                .unwrap(),
+                format!(
+                    "[gateway: this conversation's workspace{owner} was emptied at 2026-12-20 14:03Z. Files and checkouts from before then are gone, unpushed changes included. {now}]"
+                )
+            );
+        }
     }
 }

@@ -122,16 +122,18 @@ Refusals conceal which names exist, but a public DRN can reveal its purpose.
 For two GitHub organizations, install the app in each. Create two `githubApp` entries with
 distinct installation IDs and DRNs. Bind both to the required GitHub capabilities. List one
 as the default and the other under `pick`, and grant `secret.use` for the pick. Select it with
-`--secret`. The [GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
-covers `githubApp` and `--secret`.
+`--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
 
-## Message running subagents
+## Message and mail agents
 
-Add `gateway-control.agent.message` to provider constraints and the
-[binding](../examples/providers/gateway-control/message-binding.yaml) to the control signing key.
-Adapt both [permits](../examples/providers/gateway-control/message.cedar).
-Injected text can redirect every running subagent of that person's job in this conversation, or
-start a turn there as that person from a background job's subagent, within existing grants.
+Constrain each capability, bind it to the control signing key
+([message](../examples/providers/gateway-control/message-binding.yaml),
+[mail](../examples/providers/gateway-control/mail-bindings.yaml)) and adapt the permits
+([message](../examples/providers/gateway-control/message.cedar),
+[mail](../examples/providers/gateway-control/mail.cedar)).
+Injected text can redirect every running subagent of that person's job in this conversation, start
+a turn there as that person from a background job's subagent, and redirect any agent reading mail,
+within existing grants. Without the example `forbid`, senders reach every mailbox.
 
 ## Give one agent's VMs a login
 
@@ -185,5 +187,3 @@ forbid(principal, action == Dekopon::Action::"gh.pull-request.comment", resource
 when { context has request }
 unless { context.request has github && context.request.github.owner == "dekopon-agents" };
 ```
-
-A direct peer, another gateway or another agent matches neither permit.
