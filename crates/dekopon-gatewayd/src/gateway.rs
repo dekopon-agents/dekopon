@@ -32,7 +32,7 @@ use crate::{
     config::{self, GithubEvent},
     follow, jobs, observe_session,
     routes::RoutingTable,
-    session::{self, CancelOutcome, SessionRunner},
+    session::{self, CancelOutcome, MessageOutcome, SessionRunner},
     spawn_tick,
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
@@ -954,6 +954,8 @@ impl Gateway {
                         }
                         .instrument(receipt),
                     );
+                } else {
+                    message.tracking.finished(MessageOutcome::Steered);
                 }
                 return;
             }
@@ -965,6 +967,7 @@ impl Gateway {
                         via = "stop-reply",
                         "gateway.session.stop.requested"
                     );
+                    message.tracking.finished(MessageOutcome::Steered);
                     return;
                 }
                 outcome @ (CancelOutcome::AlreadyCancelled | CancelOutcome::Completing) => {
@@ -974,6 +977,7 @@ impl Gateway {
                         reason = outcome.ignored_reason(),
                         "gateway.session.stop.ignored"
                     );
+                    message.tracking.finished(MessageOutcome::Steered);
                     return;
                 }
                 CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
@@ -1028,6 +1032,7 @@ impl Gateway {
                     "gateway.message.ignored"
                 );
             }
+            message.tracking.finished(MessageOutcome::Unrouted);
             return;
         };
         if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {

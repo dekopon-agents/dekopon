@@ -1,0 +1,586 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use dekopon_core::{
+    Subject,
+    base64::{DecoderReader, Engine as _, STANDARD},
+    error_chain,
+};
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _},
+    net::{
+        UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
+};
+
+use crate::{
+    cli::ChatArgs,
+    message_status,
+    transport::local::wire::{
+        FILE_CHUNK_BYTES, FileChunk, FileHeader, MAX_LINE_BYTES, Outcome, Request, conversation,
+    },
+};
+
+#[derive(Debug, thiserror::Error)]
+enum ChatError {
+    #[error(
+        "found no running gateway with a `local` transport for this user; start one, or name its socket with --socket PATH"
+    )]
+    NoGateway,
+    #[error("several gateways are running; choose one with {}", choices(.0))]
+    SeveralGateways(Vec<PathBuf>),
+    #[error("could not look for a running gateway")]
+    Search(#[source] io::Error),
+    #[error("could not connect to {}; is the gateway running?", path.display())]
+    Connect { path: PathBuf, source: io::Error },
+    #[error("could not read {}", path.display())]
+    File { path: PathBuf, source: io::Error },
+    #[error("{} is not a regular file; save it to one and send that", path.display())]
+    NotAFile { path: PathBuf },
+    #[error("could not read the message from stdin")]
+    Stdin(#[source] io::Error),
+    #[error("the message on stdin is over {} KiB; send it with --file", MAX_LINE_BYTES / 1024)]
+    LongStdin,
+    #[error("--as names the person the message comes from")]
+    NoSubject,
+    #[error("could not create {}", path.display())]
+    Out { path: PathBuf, source: io::Error },
+    #[error("could not write the request")]
+    Encode(#[from] serde_json::Error),
+    #[error("the connection to the gateway broke")]
+    Connection(#[source] io::Error),
+    #[error(
+        "the gateway closed the connection before the turn ended; look for the trace id in its log"
+    )]
+    Unfinished,
+    #[error("the gateway sent a line this command cannot read")]
+    Line(#[source] serde_json::Error),
+    #[error("could not write to stdout")]
+    Stdout(#[source] io::Error),
+}
+
+fn choices(sockets: &[PathBuf]) -> String {
+    let choices: Vec<_> = sockets
+        .iter()
+        .map(|socket| format!("--socket {}", socket.display()))
+        .collect();
+    choices.join(" or ")
+}
+
+impl ChatError {
+    const fn code(&self) -> u8 {
+        match self {
+            Self::NoGateway
+            | Self::SeveralGateways(_)
+            | Self::Search(_)
+            | Self::Connect { .. }
+            | Self::File { .. }
+            | Self::NotAFile { .. }
+            | Self::Stdin(_)
+            | Self::LongStdin
+            | Self::NoSubject
+            | Self::Out { .. }
+            | Self::Encode(_) => 2,
+            Self::Connection(_) | Self::Unfinished | Self::Line(_) | Self::Stdout(_) => 1,
+        }
+    }
+}
+
+const fn exit_code(outcome: Outcome) -> u8 {
+    match outcome {
+        Outcome::Answered | Outcome::Steered => 0,
+        Outcome::Failed => 1,
+        Outcome::Refused => 2,
+        Outcome::Busy => 3,
+        Outcome::Stopped => 4,
+        Outcome::TimedOut => 5,
+    }
+}
+
+const fn explain(outcome: Outcome) -> Option<&'static str> {
+    match outcome {
+        Outcome::Answered => None,
+        Outcome::Steered => Some(
+            "Joined the turn already running in this conversation; the command that started it prints the answer.",
+        ),
+        Outcome::Failed => {
+            Some("The turn failed. Its trace id finds the cause in the gateway log.")
+        }
+        Outcome::Refused => Some(
+            "The gateway refused this message. Its trace id finds the reason in the gateway log.",
+        ),
+        Outcome::Busy => Some("The gateway is full. Try again when a running turn has ended."),
+        Outcome::Stopped => Some("The turn was stopped."),
+        Outcome::TimedOut => {
+            Some("The turn ran out of time. Ask for less, or raise the route's time limit.")
+        }
+    }
+}
+
+pub async fn run(args: &ChatArgs) -> u8 {
+    let ended = if args.pipe {
+        pipe(args).await
+    } else {
+        send(args).await
+    };
+    ended.unwrap_or_else(|error| {
+        eprintln!("dekopon-gatewayd: {}", error_chain(&error));
+        error.code()
+    })
+}
+
+async fn connect(socket: Option<&Path>) -> Result<UnixStream, ChatError> {
+    if let Some(path) = socket {
+        return UnixStream::connect(path)
+            .await
+            .map_err(|source| ChatError::Connect {
+                path: path.to_owned(),
+                source,
+            });
+    }
+    let mut found = message_status::chats(Path::new(message_status::GATEWAYS))
+        .await
+        .map_err(ChatError::Search)?;
+    if found.len() > 1 {
+        return Err(ChatError::SeveralGateways(found.into_keys().collect()));
+    }
+    found
+        .pop_first()
+        .map(|(_, stream)| stream)
+        .ok_or(ChatError::NoGateway)
+}
+
+async fn pipe(args: &ChatArgs) -> Result<u8, ChatError> {
+    let (from_gateway, mut to_gateway) = connect(args.socket.as_deref()).await?.into_split();
+    let requests = async {
+        let sent = tokio::io::copy(&mut tokio::io::stdin(), &mut to_gateway).await;
+        // The half-close tells the gateway that no more requests come; answers still do.
+        let closed = to_gateway.shutdown().await;
+        if let Err(error) = sent.and(closed) {
+            eprintln!("dekopon-gatewayd: stopped sending: {error}");
+        }
+        std::future::pending().await
+    };
+    tokio::select! {
+        code = requests => code,
+        code = relay(from_gateway) => code,
+    }
+}
+
+async fn relay(from_gateway: OwnedReadHalf) -> Result<u8, ChatError> {
+    let mut lines = tokio::io::BufReader::new(from_gateway);
+    let mut line = Vec::new();
+    let mut code = 0;
+    loop {
+        line.clear();
+        let read = lines
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(ChatError::Connection)?;
+        if read == 0 {
+            return Ok(code);
+        }
+        print(&line).await?;
+        let line: Ending = serde_json::from_slice(&line).map_err(ChatError::Line)?;
+        code = line.outcome.map_or(code, exit_code);
+    }
+}
+
+#[derive(Deserialize)]
+struct Ending {
+    outcome: Option<Outcome>,
+}
+
+struct Attachment {
+    path: PathBuf,
+    file: tokio::fs::File,
+    bytes: u64,
+}
+
+async fn attach(path: &Path) -> Result<Attachment, ChatError> {
+    let failed = |source| ChatError::File {
+        path: path.to_owned(),
+        source,
+    };
+    // Opening a pipe with no writer never returns, so the kind is checked first.
+    let metadata = tokio::fs::metadata(path).await.map_err(failed)?;
+    if !metadata.is_file() {
+        return Err(ChatError::NotAFile {
+            path: path.to_owned(),
+        });
+    }
+    Ok(Attachment {
+        path: path.to_owned(),
+        file: tokio::fs::File::open(path).await.map_err(failed)?,
+        bytes: metadata.len(),
+    })
+}
+
+async fn text(args: &ChatArgs) -> Result<Option<String>, ChatError> {
+    let message = args.message.as_deref();
+    if args.stop || (message.is_none() && !args.files.is_empty()) {
+        return Ok(None);
+    }
+    if let Some(message) = message
+        && message != "-"
+    {
+        return Ok(Some(message.to_owned()));
+    }
+    let mut text = Vec::new();
+    let read = tokio::io::stdin()
+        .take(MAX_LINE_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .await
+        .map_err(ChatError::Stdin)?;
+    if read > MAX_LINE_BYTES {
+        return Err(ChatError::LongStdin);
+    }
+    let text = String::from_utf8(text)
+        .map_err(|error| ChatError::Stdin(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
+    let subject = args.subject.clone().ok_or(ChatError::NoSubject)?;
+    let mut attachments = Vec::with_capacity(args.files.len());
+    for path in &args.files {
+        attachments.push(attach(path).await?);
+    }
+    let text = text(args).await?;
+    if let Some(out) = &args.out {
+        tokio::fs::create_dir_all(out)
+            .await
+            .map_err(|source| ChatError::Out {
+                path: out.clone(),
+                source,
+            })?;
+    }
+    let (reader, mut writer) = connect(args.socket.as_deref()).await?.into_split();
+    let request = request(subject, args, text, &attachments);
+    let sending = async {
+        // A gateway that hung up may have said why first, so a failed write leaves the reading be.
+        if let Err(error) = write(&mut writer, &request, attachments).await? {
+            eprintln!("dekopon-gatewayd: could not send the whole message: {error}");
+        }
+        std::future::pending().await
+    };
+    let answers = Listener {
+        json: args.json,
+        out: args.out.as_deref(),
+        traced: false,
+        progress: String::new(),
+        replies: Vec::new(),
+    };
+    // Reading while sending ends a refused upload at the refusal.
+    tokio::select! {
+        code = sending => code,
+        code = answers.listen(reader) => code,
+    }
+}
+
+fn request(
+    subject: Subject,
+    args: &ChatArgs,
+    text: Option<String>,
+    attachments: &[Attachment],
+) -> Request {
+    Request {
+        subject,
+        conversation: conversation(args.conversation.clone()),
+        text,
+        files: attachments
+            .iter()
+            .map(|attachment| FileHeader {
+                name: attachment.path.file_name().map_or_else(
+                    || "attachment".to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                bytes: attachment.bytes,
+            })
+            .collect(),
+        stop: args.stop,
+    }
+}
+
+async fn write(
+    writer: &mut OwnedWriteHalf,
+    request: &Request,
+    attachments: Vec<Attachment>,
+) -> Result<io::Result<()>, ChatError> {
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    if let Err(error) = writer.write_all(&line).await {
+        return Ok(Err(error));
+    }
+    let mut chunk = vec![0; FILE_CHUNK_BYTES];
+    for Attachment {
+        path,
+        mut file,
+        bytes,
+    } in attachments
+    {
+        let mut left = bytes;
+        while left > 0 {
+            let size = left.min(FILE_CHUNK_BYTES as u64);
+            let chunk = &mut chunk[..size as usize];
+            file.read_exact(chunk)
+                .await
+                .map_err(|source| ChatError::File {
+                    path: path.clone(),
+                    source,
+                })?;
+            left -= size;
+            let mut line = serde_json::to_vec(&FileChunk {
+                data: STANDARD.encode(chunk).into(),
+            })?;
+            line.push(b'\n');
+            if let Err(error) = writer.write_all(&line).await {
+                return Ok(Err(error));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+#[derive(Deserialize)]
+struct GatewayLine {
+    #[serde(rename = "traceId")]
+    trace_id: Option<String>,
+    progress: Option<Progress>,
+    cancel: Option<Cancel>,
+    reply: Option<String>,
+    #[serde(default)]
+    images: Vec<ReturnedFile>,
+    outcome: Option<Outcome>,
+}
+
+#[derive(Deserialize)]
+struct Progress {
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Cancel {
+    acked: bool,
+}
+
+#[derive(Deserialize)]
+struct ReturnedFile {
+    filename: String,
+    data: String,
+}
+
+struct Listener<'a> {
+    json: bool,
+    out: Option<&'a Path>,
+    traced: bool,
+    progress: String,
+    replies: Vec<String>,
+}
+
+impl Listener<'_> {
+    async fn listen(mut self, reader: OwnedReadHalf) -> Result<u8, ChatError> {
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line).await;
+            let ended = match read {
+                Ok(0) => Err(ChatError::Unfinished),
+                Err(error) => Err(ChatError::Connection(error)),
+                Ok(_) => self.take(&line).await,
+            };
+            match ended {
+                Ok(None) => {}
+                Ok(Some(code)) => return Ok(code),
+                Err(error) => {
+                    for reply in &self.replies {
+                        eprintln!("{reply}");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    async fn take(&mut self, line: &[u8]) -> Result<Option<u8>, ChatError> {
+        if self.json {
+            print(line).await?;
+        }
+        let line: GatewayLine = serde_json::from_slice(line).map_err(ChatError::Line)?;
+        if !self.json {
+            self.show(line.trace_id, line.progress.and_then(|shown| shown.text));
+        }
+        for file in line.images {
+            self.keep(file).await;
+        }
+        if line.cancel.is_some_and(|cancel| cancel.acked) {
+            if !self.json {
+                eprintln!("Asked the gateway to stop this conversation's turn.");
+            }
+            return Ok(Some(0));
+        }
+        let Some(outcome) = line.outcome else {
+            if !self.json {
+                self.replies.extend(line.reply);
+            }
+            return Ok(None);
+        };
+        if !self.json {
+            self.finish(outcome, line.reply).await?;
+        }
+        Ok(Some(exit_code(outcome)))
+    }
+
+    fn show(&mut self, trace: Option<String>, progress: Option<String>) {
+        if let Some(trace) = trace
+            && !self.traced
+        {
+            eprintln!("trace {trace}");
+            self.traced = true;
+        }
+        if let Some(progress) = progress
+            && progress != self.progress
+        {
+            eprintln!("{progress}");
+            self.progress = progress;
+        }
+    }
+
+    async fn finish(&mut self, outcome: Outcome, reason: Option<String>) -> Result<(), ChatError> {
+        let replies = std::mem::take(&mut self.replies);
+        if outcome == Outcome::Answered {
+            for reply in replies {
+                print(format!("{reply}\n").as_bytes()).await?;
+            }
+            return Ok(());
+        }
+        let explained = replies.is_empty() || outcome == Outcome::Steered;
+        for reply in replies.into_iter().chain(reason.clone()) {
+            eprintln!("{reply}");
+        }
+        if explained
+            && reason.is_none()
+            && let Some(explanation) = explain(outcome)
+        {
+            eprintln!("{explanation}");
+        }
+        Ok(())
+    }
+
+    // The turn is paid for and its answer may still come, so a file that cannot be kept is reported
+    // and the wait goes on.
+    async fn keep(&self, file: ReturnedFile) {
+        let ReturnedFile { filename, data } = file;
+        let name = safe_name(&filename);
+        let Some(out) = self.out else {
+            if !self.json {
+                eprintln!("The agent sent {name}. Give --out DIR to save the files it sends.");
+            }
+            return;
+        };
+        match save(out.to_owned(), name.clone(), data).await {
+            Ok(path) => eprintln!("saved {}", path.display()),
+            Err(error) => eprintln!("dekopon-gatewayd: could not save {name}: {error}"),
+        }
+    }
+}
+
+async fn print(bytes: &[u8]) -> Result<(), ChatError> {
+    let mut stdout = tokio::io::stdout();
+    stdout.write_all(bytes).await.map_err(ChatError::Stdout)?;
+    stdout.flush().await.map_err(ChatError::Stdout)
+}
+
+fn safe_name(filename: &str) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = base.chars().filter(|c| !c.is_control()).collect();
+    if name.trim_matches('.').is_empty() {
+        return "file".to_owned();
+    }
+    name
+}
+
+async fn save(directory: PathBuf, name: String, data: String) -> io::Result<PathBuf> {
+    dekopon_concurrency::offload(move || {
+        let (path, mut file) = create(&directory, &name)?;
+        io::copy(
+            &mut DecoderReader::new(data.as_bytes(), &STANDARD),
+            &mut file,
+        )?;
+        Ok(path)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn create(directory: &Path, name: &str) -> io::Result<(PathBuf, std::fs::File)> {
+    let shown = Path::new(name);
+    let stem = shown.file_stem().unwrap_or_default().to_string_lossy();
+    let suffix = shown.extension().map_or_else(String::new, |suffix| {
+        format!(".{}", suffix.to_string_lossy())
+    });
+    let mut copy = 1_u32;
+    loop {
+        let path = if copy == 1 {
+            directory.join(name)
+        } else {
+            directory.join(format!("{stem}-{copy}{suffix}"))
+        };
+        match std::fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => copy += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{safe_name, save};
+    use dekopon_core::base64::{Engine as _, STANDARD};
+
+    #[test]
+    fn a_returned_name_cannot_leave_the_directory_it_is_saved_in() {
+        for (sent, kept) in [
+            ("../../.ssh/config", "config"),
+            ("..", "file"),
+            ("a/..", "file"),
+            ("..\\x.png", "x.png"),
+            ("", "file"),
+            ("plot\u{1b}[2J.png", "plot[2J.png"),
+        ] {
+            assert_eq!(safe_name(sent), kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_file_of_the_same_name_keeps_the_first() {
+        let out = crate::tests::temporary();
+        let mut saved = Vec::new();
+        for bytes in [&b"one"[..], b"two"] {
+            let path = save(
+                out.path().to_owned(),
+                "plot.png".to_owned(),
+                STANDARD.encode(bytes),
+            )
+            .await
+            .unwrap();
+            saved.push((
+                path.file_name().unwrap().to_owned(),
+                std::fs::read(path).unwrap(),
+            ));
+        }
+        assert_eq!(
+            saved,
+            [
+                ("plot.png".into(), b"one".to_vec()),
+                ("plot-2.png".into(), b"two".to_vec())
+            ]
+        );
+    }
+}

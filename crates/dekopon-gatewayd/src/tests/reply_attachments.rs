@@ -991,6 +991,65 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_saves_the_file_an_agent_sends_whole() {
+    let directory = temporary();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0..300_000_u32).map(|byte| byte as u8));
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("plot")),
+            asset_response(&png, "image/png"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![1]),
+        ],
+    )
+    .await;
+    let model = ModelScript::new([
+        script_call("probe upper --text plot"),
+        script_call("probe upper --text send"),
+        answer("Here it is."),
+    ]);
+    let socket = directory.path().join("dev.sock");
+    let mut transport = crate::transport::local::LocalTransport::new(
+        "dev".to_owned(),
+        socket.clone(),
+        [subject()].into(),
+        LivenessSettings::default(),
+    );
+    transport.connect().await.unwrap();
+    let saved = directory.path().join("out");
+    let args = crate::cli::ChatArgs {
+        subject: Some(subject()),
+        conversation: "review".to_owned(),
+        files: Vec::new(),
+        out: Some(saved.clone()),
+        json: false,
+        stop: false,
+        pipe: false,
+        socket: Some(socket),
+        message: Some("plot it".to_owned()),
+    };
+    let chat = tokio::spawn(async move { crate::chat::run(&args).await });
+    let inbound = next_message(&mut transport).await;
+    run_session(
+        runner(broker, model, 4),
+        route(model_config()),
+        inbound,
+        transport.driver(),
+    )
+    .await;
+    assert_eq!(chat.await.unwrap(), 0);
+    let files: Vec<_> = std::fs::read_dir(saved)
+        .unwrap()
+        .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert!(files[0] == png, "the file arrived whole");
+}
+
 fn receipts(tool: &str) -> Vec<Value> {
     tool.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())

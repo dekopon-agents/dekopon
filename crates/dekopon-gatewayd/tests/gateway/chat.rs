@@ -1,0 +1,387 @@
+use std::{
+    io::{BufRead as _, BufReader, Write as _},
+    path::Path,
+    process::{Command, Output, Stdio},
+    sync::atomic::Ordering,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+use super::{
+    Audit, Fixture, MAPPED_SUBJECT, ModelHold, Timing, UNMAPPED_SUBJECT, boot, boot_held,
+    boot_with, field, final_answer, has, temporary,
+};
+
+const STRANGER: &str = "drn:tel:number::15550000009";
+
+fn command(socket: &Path, subject: &str, conversation: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
+    command
+        .args(["chat", "--as", subject, "-c", conversation, "--socket"])
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+async fn finish(mut command: Command) -> Output {
+    let child = command.spawn().expect("the command starts");
+    wait(child).await
+}
+
+async fn wait(child: std::process::Child) -> Output {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::task::spawn_blocking(move || child.wait_with_output()),
+    )
+    .await
+    .expect("the command ends")
+    .expect("the wait joins")
+    .expect("the command is reaped")
+}
+
+fn out(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).expect("UTF-8 stdout")
+}
+
+fn err(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).expect("UTF-8 stderr")
+}
+
+fn trace(output: &Output) -> &str {
+    err(output)
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("trace "))
+        .unwrap_or_else(|| panic!("stderr opens with the trace: {}", err(output)))
+}
+
+async fn pipe(socket: &Path, input: Vec<u8>) -> (Option<i32>, Vec<Value>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
+    command
+        .args(["chat", "--pipe", "--socket"])
+        .arg(socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().expect("the relay starts");
+    let mut stdin = child.stdin.take().expect("a stdin");
+    let writing = tokio::task::spawn_blocking(move || stdin.write_all(&input));
+    let output = wait(child).await;
+    writing
+        .await
+        .expect("the writer joins")
+        .expect("input relays");
+    let lines = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("a line")).expect("every line is JSON"))
+        .collect();
+    (output.status.code(), lines)
+}
+
+fn endings(lines: &[Value]) -> Vec<&str> {
+    lines
+        .iter()
+        .filter_map(|line| line["outcome"].as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_reaches_the_agent_and_only_the_answer_reaches_stdout() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![
+        json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "fetch_chat_asset", "arguments": "{\"id\":1}"}
+        }]}}]}),
+        final_answer("The risk is this.\nAnd that."),
+    ])
+    .await;
+    let file = fixture.directory.path().join("diff.txt");
+    std::fs::write(&file, "+ a line only the attached diff has\n").expect("the file is written");
+    let mut command = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    command
+        .arg("--file")
+        .arg(&file)
+        .arg("What would bite us here?");
+    let output = finish(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+    assert_eq!(out(&output), "The risk is this.\nAnd that.\n");
+    assert_eq!(trace(&output).len(), 32);
+    let (_, prompt) = fixture.prompt(0).pop().expect("a prompt");
+    assert!(prompt.contains("What would bite us here?"), "{prompt}");
+    assert!(prompt.contains("diff.txt"), "{prompt}");
+    let seen = serde_json::to_string(&*fixture.model_prompts.lock()).expect("prompts serialize");
+    assert!(
+        seen.contains("+ a line only the attached diff has"),
+        "{seen}"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_terminal_steers_the_turn_and_the_first_prints_the_answer() {
+    let audit = Audit::exclusive().await;
+    let hold = ModelHold::new();
+    let fixture = boot_held(
+        vec![final_answer("a draft"), final_answer("Both read.")],
+        &hold,
+    )
+    .await;
+    let socket = fixture.socket();
+    let mut first = command(&socket, MAPPED_SUBJECT, "review");
+    let first = first
+        .arg("What would bite us here?")
+        .spawn()
+        .expect("the first terminal starts");
+    hold.wait_until_entered().await;
+
+    let mut steer = command(&socket, MAPPED_SUBJECT, "review");
+    let steer = steer
+        .arg("Only the tests, please.")
+        .spawn()
+        .expect("the second terminal starts");
+    for _ in 0..3_000 {
+        if audit
+            .find("gateway.admission", &[("outcome", "\"steered\"")])
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    hold.release();
+    let steered = wait(steer).await;
+    assert_eq!(steered.status.code(), Some(0), "{}", err(&steered));
+    assert_eq!(out(&steered), "");
+    assert!(
+        err(&steered).contains("Joined the turn"),
+        "{}",
+        err(&steered)
+    );
+    let answered = wait(first).await;
+    assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
+    assert_eq!(out(&answered), "Both read.\n");
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_the_turn_another_terminal_is_waiting_for() {
+    let _audit = Audit::exclusive().await;
+    let hold = ModelHold::new();
+    let fixture = boot_held(vec![final_answer("never sent")], &hold).await;
+    let socket = fixture.socket();
+    let mut first = command(&socket, MAPPED_SUBJECT, "review");
+    let first = first
+        .arg("What would bite us here?")
+        .spawn()
+        .expect("the first terminal starts");
+    hold.wait_until_entered().await;
+
+    let mut stop = command(&socket, MAPPED_SUBJECT, "review");
+    stop.arg("--stop");
+    let stopping = finish(stop).await;
+    assert_eq!(stopping.status.code(), Some(0), "{}", err(&stopping));
+
+    let stopped = wait(first).await;
+    hold.release();
+    assert_eq!(stopped.status.code(), Some(4), "{}", err(&stopped));
+    assert_eq!(out(&stopped), "");
+    assert!(err(&stopped).contains("Stopped."), "{}", err(&stopped));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_past_the_session_limit_is_told_the_gateway_is_full() {
+    let _audit = Audit::exclusive().await;
+    let hold = ModelHold::new();
+    let fixture = boot_with(
+        temporary(),
+        vec![final_answer("done")],
+        "plain",
+        false,
+        &Timing {
+            model_hold: Some(hold.clone()),
+            max_concurrent_sessions: Some(1),
+            ..Timing::default()
+        },
+    )
+    .await;
+    let mut first = command(&fixture.socket(), MAPPED_SUBJECT, "one");
+    let first = first.arg("work").spawn().expect("the first turn starts");
+    hold.wait_until_entered().await;
+    let mut second = command(&fixture.socket(), MAPPED_SUBJECT, "two");
+    second.arg("more work");
+    let second = finish(second).await;
+    assert_eq!(second.status.code(), Some(3), "{}", err(&second));
+    assert_eq!(out(&second), "");
+    hold.release();
+    assert_eq!(wait(first).await.status.code(), Some(0));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_out_of_time_exits_differently_from_a_stopped_one() {
+    let _audit = Audit::exclusive().await;
+    let hold = ModelHold::new();
+    let fixture = boot_with(
+        temporary(),
+        vec![final_answer("too late")],
+        "plain",
+        false,
+        &Timing {
+            model_hold: Some(hold.clone()),
+            max_duration_ms: Some(1_000),
+            ..Timing::default()
+        },
+    )
+    .await;
+    let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    asked.arg("take your time");
+    let ended = finish(asked).await;
+    hold.release();
+    assert_eq!(ended.status.code(), Some(5), "{}", err(&ended));
+    assert_eq!(out(&ended), "");
+    fixture.shutdown().await;
+}
+
+async fn refused(fixture: &Fixture, command: Command, reason: &str) -> Output {
+    let output = finish(command).await;
+    assert_eq!(output.status.code(), Some(2), "{}", err(&output));
+    assert_eq!(out(&output), "");
+    assert!(err(&output).contains(reason), "{}", err(&output));
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
+    output
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_says_why_and_asks_no_model() {
+    let audit = Audit::exclusive().await;
+    let fixture = boot(vec![final_answer("never asked")]).await;
+    let socket = fixture.socket();
+
+    let mut unlisted = command(&socket, STRANGER, "review");
+    unlisted.arg("hello");
+    let unlisted = refused(&fixture, unlisted, "not listed in allowedSubjects").await;
+    let rejected = audit
+        .records()
+        .into_iter()
+        .find(|record| has(record, "event", "\"gateway_local_request_rejected\""))
+        .expect("the refusal is logged");
+    assert_eq!(field(&rejected, "subject"), Some(STRANGER));
+    assert_eq!(trace(&unlisted).len(), 32);
+
+    let mut unmapped = command(&socket, UNMAPPED_SUBJECT, "review");
+    unmapped.arg("hello");
+    refused(&fixture, unmapped, "").await;
+
+    for bytes in [16 * 1024, 100 * 1024] {
+        let mut long = command(&socket, MAPPED_SUBJECT, "review");
+        long.arg("x".repeat(bytes));
+        refused(&fixture, long, "file").await;
+    }
+
+    let mut empty = command(&socket, MAPPED_SUBJECT, "review");
+    empty.arg(" ");
+    refused(&fixture, empty, "nothing to do").await;
+
+    let huge = fixture.directory.path().join("huge.bin");
+    std::fs::File::create(&huge)
+        .and_then(|file| file.set_len(200 * 1024 * 1024))
+        .expect("a sparse file");
+    let mut oversized = command(&socket, MAPPED_SUBJECT, "review");
+    oversized.arg("--file").arg(&huge).arg("read this");
+    refused(&fixture, oversized, "huge.bin is 209715200 bytes").await;
+
+    let missing = temporary();
+    let mut nowhere = command(&missing.path().join("no.sock"), MAPPED_SUBJECT, "review");
+    nowhere.arg("hello");
+    refused(&fixture, nowhere, "is the gateway running?").await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_answers_every_line_and_keeps_the_connection_after_a_refusal() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![final_answer("still here")]).await;
+    let file_text = "eA==";
+    let input = [
+        json!({"subject": MAPPED_SUBJECT, "text": "hi", "colour": "red"}).to_string(),
+        "not json".to_owned(),
+        "x".repeat(70 * 1024),
+        json!({"subject": MAPPED_SUBJECT, "text": "hi", "stop": true}).to_string(),
+        json!({"subject": MAPPED_SUBJECT, "text": "hi",
+            "conversation": {"kind": "channel", "id": "nowhere"}})
+        .to_string(),
+        json!({"subject": MAPPED_SUBJECT, "files": [{"name": "a", "bytes": 4}]}).to_string(),
+        json!({"data": "!"}).to_string(),
+        json!({"data": file_text}).to_string(),
+        json!({"subject": MAPPED_SUBJECT, "text": "are you there?"}).to_string(),
+    ]
+    .join("\n");
+    let (code, lines) = pipe(&fixture.socket(), input.into_bytes()).await;
+    assert_eq!(code, Some(0));
+    assert!(lines.iter().all(|line| line["traceId"].is_string()));
+    let endings = endings(&lines);
+    assert_eq!(endings.len(), 7, "{lines:?}");
+    assert_eq!(
+        endings
+            .iter()
+            .filter(|outcome| **outcome == "refused")
+            .count(),
+        6
+    );
+    let said: Vec<_> = lines
+        .iter()
+        .filter_map(|line| line["reply"].as_str())
+        .collect();
+    for reason in [
+        "colour",
+        "not a request",
+        "over 64 KiB",
+        "A stop carries no text",
+        "No route takes this conversation",
+        "is not base64",
+        "still here",
+    ] {
+        assert!(
+            said.iter().any(|reply| reply.contains(reason)),
+            "{reason}: {said:?}"
+        );
+    }
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 1);
+    let unknown = json!({"subject": MAPPED_SUBJECT, "text": "hi", "colour": "red"}).to_string();
+    let (code, _) = pipe(&fixture.socket(), unknown.into_bytes()).await;
+    assert_eq!(code, Some(2));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_prints_the_connections_lines_with_one_trace() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![final_answer("Two would.")]).await;
+    let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    asked.arg("--json").arg("-");
+    asked.stdin(Stdio::piped());
+    let mut child = asked.spawn().expect("the command starts");
+    child
+        .stdin
+        .take()
+        .expect("a stdin")
+        .write_all(b"would the tests catch it?\n")
+        .expect("the message is written");
+    let output = wait(child).await;
+    assert_eq!(output.status.code(), Some(0));
+    let lines: Vec<Value> = BufReader::new(output.stdout.as_slice())
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("a line")).expect("every line is JSON"))
+        .collect();
+    assert_eq!(endings(&lines), ["answered"]);
+    assert!(lines.iter().any(|line| line["reply"] == "Two would."));
+    let (_, prompt) = fixture.prompt(0).pop().expect("a prompt");
+    assert!(prompt.contains("would the tests catch it?"), "{prompt}");
+    fixture.shutdown().await;
+}
