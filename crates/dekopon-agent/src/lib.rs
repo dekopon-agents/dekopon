@@ -3634,6 +3634,7 @@ mod tests {
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. }
+                    | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }

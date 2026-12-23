@@ -4,7 +4,7 @@ use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
-use dekopon_broker_protocol::BrokerClient;
+use dekopon_broker_protocol::{BrokerClient, ClientError};
 use dekopon_core::{Effort, RemoteText};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
@@ -161,6 +161,14 @@ impl Children {
         }
     }
 
+    pub(crate) fn client(&self) -> Result<BrokerClient, ClientError> {
+        BrokerClient::new(
+            &self.broker.socket_path,
+            self.broker.server_uid,
+            self.broker.frame,
+        )
+    }
+
     async fn child(
         &self,
         parent: &ParentCall,
@@ -169,12 +177,7 @@ impl Children {
         ticket: Ticket,
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
-        let mut client = BrokerClient::new(
-            &self.broker.socket_path,
-            self.broker.server_uid,
-            self.broker.frame,
-        )
-        .map_err(failed)?;
+        let mut client = self.client().map_err(failed)?;
         if let Some(gate) = &parent.gate {
             client.set_send_gate(gate.clone());
         }
@@ -669,6 +672,7 @@ pub(crate) mod tests {
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
+                    | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::SpoolOutput { .. } => None,
                 })
                 .collect()
@@ -699,9 +703,14 @@ pub(crate) mod tests {
             .unwrap();
         let base = crate::tests::catalog_text(true, Some("reasoning"));
         let second = base.replace("name: reviewer", "name: writer");
-        let catalog =
-            LocalCatalog::from_str(Path::new("catalog.yaml"), &format!("{base}\n---\n{second}"))
-                .unwrap();
+        let unrouted = base
+            .replace("name: reviewer", "name: helper")
+            .replace("Reviews things", "Helps out");
+        let catalog = LocalCatalog::from_str(
+            Path::new("catalog.yaml"),
+            &format!("{base}\n---\n{second}\n---\n{unrouted}"),
+        )
+        .unwrap();
         Arc::new(RoutingTable::bind(&config, &catalog).unwrap())
     }
 
@@ -759,6 +768,7 @@ pub(crate) mod tests {
             transport_kind: chat.kind,
             conversation: chat.conversation.clone(),
             invocation: invocation.clone(),
+            provider: None,
         }
     }
 
