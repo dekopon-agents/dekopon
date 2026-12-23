@@ -196,6 +196,13 @@ class ClassifyCiChangesTests(unittest.TestCase):
     def test_chart_only_change_does_not_compile_rust(self) -> None:
         self.assert_selected(["charts/dekopon/templates/configmap.yaml"], "run_chart")
 
+    def test_chart_values_the_example_tests_read_run_rust(self) -> None:
+        for name in ("values.yaml", "values-pr-summarizer-linter.yaml"):
+            with self.subTest(name=name):
+                self.assert_selected(
+                    [f"charts/dekopon/{name}"], "run_chart", "run_rust", "run_otel"
+                )
+
     def test_chart_shell_change_selects_its_own_shellcheck_lane(self) -> None:
         self.assert_selected(["charts/dekopon/ci/verify-init-permissions.sh"], "run_chart")
 
@@ -208,8 +215,12 @@ class ClassifyCiChangesTests(unittest.TestCase):
     def test_load_bearing_examples_and_provider_helper_run_rust(self) -> None:
         for path in (
             "examples/conditional-write/broker.yaml",
+            "examples/providers/gateway-actions/broker.yaml",
+            "examples/providers/gateway-actions/progress.cedar",
+            "examples/slack/follow.cedar",
             "examples/slack/manifest.yaml",
             "examples/standalone-gateways/telegram.yaml",
+            "examples/thread-reader/broker.yaml",
             "examples/vm-login/broker.yaml",
             "examples/native-readonly/catalog.yaml",
             "examples/providers/build-component.sh",

@@ -9,6 +9,7 @@ use dekopon_brokerd::{BrokerdConfig, capabilities};
 use dekopon_capability::EffectKind;
 use dekopon_core::{AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel};
 use dekopon_policy::{PolicyContext, PolicyRequest, PolicyTarget};
+use dekopon_test_support::provider_fixture;
 use serde::Deserialize;
 
 const GRANTED: [&str; 2] = ["http-probe.conditional-write", "http-probe.fetch"];
@@ -28,8 +29,11 @@ fn example(name: &str) -> PathBuf {
 }
 
 fn read(name: &str) -> String {
-    let path = example(name);
-    std::fs::read_to_string(&path)
+    read_file(&example(name))
+}
+
+fn read_file(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("{} reads: {error}", path.display()))
 }
 
@@ -435,7 +439,12 @@ fn broker_diff_command(
 }
 
 fn copy_broker_diff_example(root: &std::path::Path) -> PathBuf {
-    let config_dir = root.join("conditional-write");
+    copy_broker_example(root, "conditional-write")
+}
+
+fn copy_broker_example(root: &std::path::Path, name: &str) -> PathBuf {
+    let source = repository_root().join("examples").join(name);
+    let config_dir = root.join(name);
     let providers = root.join("providers");
     std::fs::create_dir_all(&config_dir).expect("create example config directory");
     std::fs::create_dir(&providers).expect("create example provider directory");
@@ -444,14 +453,135 @@ fn copy_broker_diff_example(root: &std::path::Path) -> PathBuf {
         providers.join("http-probe-provider.wasm"),
     )
     .expect("copy example provider");
-    write_broker_fixture(&config_dir.join("policies.cedar"), &read("policies.cedar"));
+    write_broker_fixture(
+        &config_dir.join("policies.cedar"),
+        &read_file(&source.join("policies.cedar")),
+    );
     write_broker_fixture(
         &config_dir.join("secret-map.yaml"),
-        &read("secret-map.yaml.example"),
+        &read_file(&source.join("secret-map.yaml.example")),
     );
     let config = config_dir.join("broker.yaml");
-    write_broker_fixture(&config, &read("broker.yaml"));
+    write_broker_fixture(&config, &read_file(&source.join("broker.yaml")));
     config
+}
+
+fn assert_broker_check_passes(name: &str, config: &std::path::Path) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+        .arg("check")
+        .arg(config)
+        .args(["--output", "json"])
+        .env_clear()
+        .output()
+        .expect("run broker check");
+    assert!(
+        output.status.success(),
+        "{name}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn copied_broker_examples_pass_check() {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let base = copy_broker_example(temporary.path(), "thread-reader");
+    assert_broker_check_passes("examples/thread-reader", &base);
+
+    let base = read_file(&base)
+        .replace("policiesPath: policies.cedar\n", "")
+        .replace(
+            "secretMapPath: secret-map.yaml",
+            "secretMapPath: ../thread-reader/secret-map.yaml",
+        );
+    for (number, (fragment, policy, provider)) in [
+        (
+            "examples/slack/follow-broker.yaml",
+            "examples/slack/follow.cedar",
+            "follow-provider.wasm",
+        ),
+        (
+            "examples/providers/gateway-actions/broker.yaml",
+            "examples/providers/gateway-actions/progress.cedar",
+            "gateway-actions-provider.wasm",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let directory = temporary.path().join(format!("fragment-{number}"));
+        fs::create_dir(&directory).expect("create config directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("secure config directory");
+        let provider = serde_json::json!({ "providers": [provider_fixture(provider)] });
+        for (file, contents) in [
+            ("broker.yaml", base.clone()),
+            (
+                "policies.cedar",
+                read_file(&repository_root().join("examples/thread-reader/policies.cedar")),
+            ),
+            ("provider.yaml", provider.to_string()),
+            (
+                "fragment.yaml",
+                read_file(&repository_root().join(fragment)),
+            ),
+            ("fragment.cedar", read_file(&repository_root().join(policy))),
+        ] {
+            write_broker_fixture(&directory.join(file), &contents);
+        }
+        assert_broker_check_passes(fragment, &directory);
+    }
+}
+
+#[test]
+fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
+    let chart = repository_root().join("charts/dekopon");
+    let load = |name: &str| {
+        serde_yaml::from_str::<serde_json::Value>(&read_file(&chart.join(name)))
+            .expect("chart values")
+    };
+    let sample = load("values-pr-summarizer-linter.yaml");
+    let inline = |file: &str| {
+        sample["broker"][file]["inline"]
+            .as_str()
+            .expect("the sample writes this file inline")
+    };
+
+    let decoded = serde_yaml::from_str::<BrokerdConfig>(inline("config"))
+        .expect("the sample decodes under the broker's own strict decoder");
+    let set = decoded
+        .provider_set
+        .expect("the sample names a provider set");
+    let mount = load("values.yaml")["broker"]["providerSet"]["mountPath"]
+        .as_str()
+        .map(PathBuf::from)
+        .expect("the chart mounts the provider set");
+    assert_eq!(set.lock_path, mount.join("providers.lock.yaml"));
+    assert_eq!(set.store_path, mount.join("store"));
+    for hook in ["providerSet", "providerSync"] {
+        assert_eq!(sample["broker"][hook]["enabled"], true, "{hook}");
+    }
+
+    // Checking a provider set resolves it from its registry, so the fetched component stands in.
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let root = temporary.path().to_str().expect("UTF-8 fixture root");
+    let mut config: serde_json::Value = serde_yaml::from_str(
+        &inline("config")
+            .replace("/etc/dekopon", root)
+            .replace("/run/dekopon", root),
+    )
+    .expect("the sample is a mapping");
+    config
+        .as_object_mut()
+        .expect("the sample is a mapping")
+        .remove("providerSet");
+    config["providers"] = serde_json::json!([provider_fixture("gh-provider.wasm")]);
+    write_broker_fixture(&temporary.path().join("policies.cedar"), inline("policies"));
+    let path = temporary.path().join("broker.yaml");
+    write_broker_fixture(&path, &config.to_string());
+    assert_broker_check_passes("charts/dekopon/values-pr-summarizer-linter.yaml", &path);
 }
 
 #[test]

@@ -142,7 +142,8 @@ administrator:
 
 1. Create the app from [`manifest.yaml`](../examples/slack/manifest.yaml). Without Slack's Agent
    features, [`manifest-legacy.yaml`](../examples/slack/manifest-legacy.yaml) with the transport's
-   `experience: classic` keeps a Stop button.
+   `experience: classic` and `indicators: { mode: native, cancelButton: true }` keeps a Stop
+   button.
 2. Generate an app-level token (`xapp-…`) with the `connections:write` scope, which no manifest can
    declare, then install the app for its bot token (`xoxb-…`).
 3. Put both in the gateway's environment under the names `appTokenEnv` and `botTokenEnv` give: its
