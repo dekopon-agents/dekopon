@@ -2198,7 +2198,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_asset_job_times_out_the_invocation_after_guest_success() {
         use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
-        use tokio::sync::oneshot;
+        use tokio::{io::AsyncReadExt as _, sync::oneshot};
         use tracing_subscriber::prelude::*;
 
         let registry = crate::BrokerProviderRegistry::load(
@@ -2209,7 +2209,9 @@ mod tests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), 11);
-        let (stdout, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (stdout, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
         let inputs = AssetInputs {
             streams: Some(crate::Streams {
                 stdin: None,
@@ -2236,19 +2238,21 @@ mod tests {
             .with(capture.clone())
             .set_default();
         let constraints = dekopon_capability::ExecutionConstraints {
-            timeout_ms: 1000,
+            timeout_ms: 30_000,
             asset: Some(AssetConstraints {
                 attach: true,
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let failure = tokio::time::timeout(
-            Duration::from_secs(5),
+        let capability = "http-probe.fetch".parse().unwrap();
+        let arguments = serde_json::json!({"assetMode":"attach"});
+        let invocation = tokio::time::timeout(
+            Duration::from_secs(90),
             registry.providers[0].invoke(
                 None,
-                &"http-probe.fetch".parse().unwrap(),
-                &serde_json::json!({"assetMode":"attach"}),
+                &capability,
+                &arguments,
                 &constraints,
                 None,
                 Default::default(),
@@ -2257,19 +2261,27 @@ mod tests {
                 inputs,
                 Some(directory.clone()),
             ),
-        )
-        .await
-        .expect("invocation waited for the held job")
-        .unwrap_err();
+        );
+        // Stdout closes only once the guest is done, so the budget is spent on the held job alone.
+        let spend_budget_after_guest = async {
+            let mut output = String::new();
+            peer.read_to_string(&mut output).await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(constraints.timeout_ms)).await;
+            tokio::time::resume();
+            output
+        };
+        let (failure, output) = tokio::join!(invocation, spend_budget_after_guest);
+        let failure = failure
+            .expect("invocation waited for the held job")
+            .unwrap_err();
         release.send(()).unwrap();
         job.await.unwrap();
-        let mut output = String::new();
-        std::io::Read::read_to_string(&mut peer, &mut output).unwrap();
         assert_eq!(output, "{\"ok\":true}\n");
         assert!(matches!(
             *failure.error,
             crate::BrokerHostError::Timeout {
-                timeout_ms: 1000,
+                timeout_ms: 30_000,
                 ..
             }
         ));

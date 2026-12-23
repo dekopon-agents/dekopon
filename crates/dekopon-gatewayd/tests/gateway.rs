@@ -2357,8 +2357,13 @@ async fn a_healthy_chat_serves_during_peer_recovery_then_fatal_failure_exits_non
             .spawn()
             .expect("gateway subprocess"),
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !healthy.exists() {
+    let logged = |event: &str| {
+        fs::read_to_string(&log_path)
+            .expect("subprocess logs")
+            .contains(event)
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !logged("gateway_transport_connected") {
             assert!(
                 child.0.try_wait().expect("child status").is_none(),
                 "gateway must stay alive during recovery"
@@ -2375,9 +2380,18 @@ async fn a_healthy_chat_serves_during_peer_recovery_then_fatal_failure_exits_non
     .expect("healthy request");
     assert_eq!(reply, "Healthy transport answered.");
 
-    fs::create_dir(&missing_parent).expect("create missing parent");
-    write_owner_only(&recovering, b"protected non-socket");
-    let status = tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !logged("gateway_transport_recovering") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the peer reports that it is recovering");
+    let staged = directory.join("staged");
+    fs::create_dir(&staged).expect("create staged parent");
+    write_owner_only(&staged.join("recovering.sock"), b"protected non-socket");
+    fs::rename(&staged, &missing_parent).expect("the parent appears with its file");
+    let status = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if let Some(status) = child.0.try_wait().expect("child status") {
                 break status;
