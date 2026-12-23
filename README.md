@@ -49,11 +49,11 @@ Python 3; and an OpenRouter key. From the repository:
 python3 examples/native-readonly/render.py ~/dekopon-try
 ```
 
-Run each in its own terminal, in order. The second hides the key you paste:
+Run each in its own terminal, in order. The second hides your key:
 
 ```console
 dekopon-brokerd --config ~/dekopon-try/broker.yaml
-echo 'OpenRouter key:' && read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY && dekopon-gatewayd --config ~/dekopon-try/gatewayd.yaml
+echo 'OpenRouter key:' && OPENROUTER_API_KEY="$(read -rs key && printf %s "$key")" dekopon-gatewayd --config ~/dekopon-try/gatewayd.yaml
 nc -U ~/dekopon-try/local.sock
 ```
 

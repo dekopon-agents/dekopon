@@ -136,9 +136,9 @@ def next_steps(directory):
     return f"""\
 Rendered {directory}
 
-Run each in its own terminal, in order. The second hides the key you paste:
+Run each in its own terminal, in order. The second hides your key:
   dekopon-brokerd --config {path("broker.yaml")}
-  echo 'OpenRouter key:' && read -rs {MODEL_KEY_ENV} && export {MODEL_KEY_ENV} && dekopon-gatewayd --config {path("gatewayd.yaml")}
+  echo 'OpenRouter key:' && {MODEL_KEY_ENV}="$(read -rs key && printf %s "$key")" dekopon-gatewayd --config {path("gatewayd.yaml")}
   nc -U {path("local.sock")}
 
 Paste this into nc and leave it open until HELLO comes back:
