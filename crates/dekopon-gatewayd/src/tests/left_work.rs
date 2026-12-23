@@ -404,10 +404,6 @@ impl Room {
         })
         .collect();
         let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
-        let names = LOGINS
-            .into_iter()
-            .map(|(_, id)| login(id))
-            .chain([login(NEEDS_NONE)]);
         let world = PolicyWorld::new(
             people.clone(),
             capabilities
@@ -415,7 +411,7 @@ impl Room {
                 .map(|(id, set)| (id.clone(), set.provider.clone())),
         )
         .unwrap()
-        .with_secrets(names);
+        .with_secrets(["a", "b", NEEDS_NONE].map(login));
         let mut policy: String = ["agent.prompt", "gateway-actions.start-job"]
             .iter()
             .chain(granted)
