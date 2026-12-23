@@ -4,8 +4,11 @@
 use std::time::Duration;
 
 use dekopon_capability::{ChatSlot, ChatSlotValues, HttpConstraints, RequestTemplate};
-use dekopon_http_host::{BufferedHttpClient, ErrorCode, Header, HttpHostCeilings, Request};
-use dekopon_test_support::{CaptureLayer, LoopbackServer};
+use dekopon_http_host::{
+    BufferedHttpClient, ErrorCode, Header, HttpError, HttpHostCeilings, Request, StreamedRequest,
+    asset::AssetDirectory,
+};
+use dekopon_test_support::{CaptureLayer, LoopbackServer, Record};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 #[tokio::test]
@@ -62,28 +65,112 @@ async fn http_span_carries_evidence_fields_and_no_payload() {
             "{sentinel} leaked into a span field: {recorded}"
         );
     }
-
-    refusals_carry_their_failure_class_and_are_still_accounted(&captured).await;
-    templated_requests_trace_the_rebuilt_url(&captured).await;
 }
 
-async fn templated_requests_trace_the_rebuilt_url(captured: &CaptureLayer) {
-    captured.clear();
+fn get(uri: &str) -> Request {
+    Request {
+        method: "GET".to_owned(),
+        uri: uri.to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+}
 
-    let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
-    let authority = server.authority().to_owned();
+struct Telemetry {
+    spans: CaptureLayer,
+    log: tempfile::NamedTempFile,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl Telemetry {
+    fn install() -> Self {
+        use dekopon_telemetry::{ConsoleFilter, ConsoleFormat};
+
+        let spans = CaptureLayer::workspace();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let console = ConsoleFormat::Json.layer(
+            &ConsoleFilter::Directive("info".to_owned()),
+            tracing_subscriber::fmt::writer::BoxMakeWriter::new(log.reopen().unwrap()),
+        );
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(console)
+                .with(spans.clone()),
+        );
+        Self {
+            spans,
+            log,
+            _guard: guard,
+        }
+    }
+
+    fn assert_spans_name(&self, count: usize, method: &str, address: Option<&str>, url: &str) {
+        let records = self.spans.records();
+        for (field, value) in [
+            ("http.request.method", Some(method)),
+            ("server.address", address),
+            ("url.full", Some(url)),
+        ] {
+            let recorded: Vec<&str> = records
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        record,
+                        Record::Span {
+                            name: "http.request",
+                            ..
+                        }
+                    )
+                })
+                .filter_map(|record| record.field(field))
+                .collect();
+            // An exported span keeps every value a field was given, so each is recorded once.
+            assert_eq!(
+                recorded,
+                vec![value; count].into_iter().flatten().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    fn accounting_without(&self, private: &[&str]) -> Vec<serde_json::Value> {
+        let console = std::fs::read_to_string(self.log.path()).unwrap();
+        for text in private {
+            assert!(!console.contains(text), "{text}: {console}");
+        }
+        console
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &serde_json::Value| event["audit.event"] == "accounting.http.request")
+            .collect()
+    }
+}
+
+async fn send_and_stream(
+    client: &mut BufferedHttpClient,
+    uri: &str,
+) -> [Result<u16, HttpError>; 2] {
+    let root = tempfile::tempdir().unwrap();
+    let sent = client.send(get(uri)).await.map(|response| response.status);
+    let streamed = client
+        .stream(
+            StreamedRequest {
+                method: "GET".to_owned(),
+                uri: uri.to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            &AssetDirectory::new(root.path().to_owned(), 65536),
+        )
+        .await
+        .map(|response| response.status);
+    [sent, streamed]
+}
+
+fn templated_client(authority: &str) -> BufferedHttpClient {
     let mut slots = ChatSlotValues::default();
     slots.insert(ChatSlot::ConversationApiChannel, "1122334455".to_owned());
-    let mut client = BufferedHttpClient::authorized(
+    BufferedHttpClient::authorized(
         HttpConstraints {
-            allowed_hosts: vec![authority.clone()],
-            propagate_trace: false,
-            allowed_methods: vec!["GET".to_owned()],
-            max_requests: 2,
-            max_request_bytes: 64 * 1024,
-            max_response_bytes: 64 * 1024,
-            allow_plaintext_loopback: true,
-            signed_download: None,
             request_templates: vec![
                 serde_json::from_value::<RequestTemplate>(serde_json::json!({
                     "method": "GET",
@@ -92,91 +179,153 @@ async fn templated_requests_trace_the_rebuilt_url(captured: &CaptureLayer) {
                 }))
                 .expect("template fixture"),
             ],
+            ..get_grant(&[authority])
         },
         HttpHostCeilings::default(),
         Duration::from_secs(5),
     )
     .expect("authorized fixture client")
-    .with_chat_slots(slots);
+    .with_chat_slots(slots)
+}
 
-    client
-        .send(Request {
-            method: "GET".to_owned(),
-            uri: format!(
-                "http://{authority}/channels/{{conversation.apiChannel}}/messages?limit=5"
-            ),
-            headers: Vec::new(),
-            body: Vec::new(),
-        })
-        .await
-        .expect("templated loopback request succeeds");
-    server.join();
-
-    let recorded = captured.spans_text();
-    assert!(
-        recorded.contains(&format!(
-            "url.full=\"http://{authority}/channels/1122334455/messages?limit=5\""
-        )),
-        "{recorded}"
+#[tokio::test]
+async fn templated_requests_trace_the_rebuilt_url() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let asked = format!("http://{authority}/channels/{{conversation.apiChannel}}/messages?limit=5");
+    let telemetry = Telemetry::install();
+    let mut client = templated_client(&authority);
+    let abandoned = async {
+        tokio::select! {
+            result = client.send(get(&asked)) => panic!("nothing answers: {result:?}"),
+            accepted = listener.accept() => drop(accepted.unwrap()),
+        }
+    };
+    abandoned.await;
+    telemetry.assert_spans_name(
+        1,
+        "GET",
+        Some(&authority),
+        &format!("http://{authority}/channels/1122334455/messages?limit=5"),
     );
 }
 
-fn get_client(authority: &str) -> BufferedHttpClient {
-    BufferedHttpClient::authorized(
-        HttpConstraints {
-            allowed_hosts: vec![authority.to_owned()],
-            propagate_trace: false,
-            allowed_methods: vec!["GET".to_owned()],
-            max_requests: 2,
-            max_request_bytes: 64 * 1024,
-            max_response_bytes: 64 * 1024,
-            allow_plaintext_loopback: true,
-            request_templates: Vec::new(),
-            signed_download: None,
-        },
-        HttpHostCeilings::default(),
-        Duration::from_secs(5),
-    )
-    .expect("authorized fixture client")
-}
-
-async fn refusals_carry_their_failure_class_and_are_still_accounted(captured: &CaptureLayer) {
-    captured.clear();
-
-    let mut client = get_client("127.0.0.1:9");
-    let error = client
-        .send(Request {
-            method: "GET".to_owned(),
-            uri: "http://127.0.0.1:10/REFUSED_PATH?REFUSED_QUERY=1".to_owned(),
-            headers: vec![Header {
-                name: "x-probe".to_owned(),
-                value: b"REFUSED_SECRET_HEADER".to_vec(),
-            }],
-            body: b"REFUSED_SECRET_BODY".to_vec(),
-        })
-        .await
-        .expect_err("an unauthorized destination is refused");
-    assert_eq!(error.code, ErrorCode::Denied);
-
-    let recorded = captured.text();
-    assert!(recorded.contains("Denied"), "{recorded}");
-    assert!(
-        recorded.contains("HTTP destination is not authorized for this invocation"),
-        "{recorded}"
-    );
-    assert!(recorded.contains("denied"), "{recorded}");
-    assert!(recorded.contains("accounting.http.request"), "{recorded}");
-    assert!(!recorded.contains("status_code"), "{recorded}");
-    for sentinel in [
-        "REFUSED_PATH",
-        "REFUSED_QUERY",
-        "REFUSED_SECRET_HEADER",
-        "REFUSED_SECRET_BODY",
-    ] {
-        assert!(
-            !recorded.contains(sentinel),
-            "{sentinel} leaked into failure telemetry: {recorded}"
+#[tokio::test]
+async fn a_request_its_template_refuses_traces_the_url_it_asked_for() {
+    let telemetry = Telemetry::install();
+    let uri = "http://127.0.0.1:9/channels/%7Bconversation.apiChannel%7D/messages?before=1";
+    for refused in send_and_stream(&mut templated_client("127.0.0.1:9"), uri).await {
+        assert_eq!(
+            refused.unwrap_err().message,
+            "request template GET /channels/{conversation.apiChannel}/messages does not allow one \
+             of the query keys"
         );
+    }
+    telemetry.assert_spans_name(2, "GET", Some("127.0.0.1:9"), uri);
+    let events = telemetry.accounting_without(&["GET", "127.0.0.1", "/channels", "before"]);
+    assert_eq!(events.len(), 2);
+}
+
+fn get_grant(hosts: &[&str]) -> HttpConstraints {
+    HttpConstraints {
+        allowed_hosts: hosts.iter().map(|&host| host.to_owned()).collect(),
+        propagate_trace: false,
+        allowed_methods: vec!["GET".to_owned()],
+        max_requests: 2,
+        max_request_bytes: 64 * 1024,
+        max_response_bytes: 64 * 1024,
+        allow_plaintext_loopback: true,
+        request_templates: Vec::new(),
+        signed_download: None,
+    }
+}
+
+fn get_client(hosts: &[&str]) -> BufferedHttpClient {
+    BufferedHttpClient::authorized(
+        get_grant(hosts),
+        HttpHostCeilings::default(),
+        Duration::from_secs(5),
+    )
+    .expect("authorized fixture client")
+}
+
+#[tokio::test]
+async fn refusals_carry_their_failure_class_and_are_still_accounted() {
+    let telemetry = Telemetry::install();
+    let mut client = get_client(&["a.example", "b.example"]);
+    let uri = "https://closed.example/a?b=1";
+    let refusal = "closed.example isn't open to this command here. Open: a.example, b.example";
+    for refused in send_and_stream(&mut client, uri).await {
+        let error = refused.expect_err("an unauthorized destination is refused");
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert_eq!(error.message, refusal);
+    }
+    telemetry.assert_spans_name(2, "GET", Some("closed.example:443"), uri);
+    let spans = telemetry.spans.spans_text();
+    assert_eq!(spans.matches(refusal).count(), 2, "{spans}");
+    assert!(!spans.contains("status_code"), "{spans}");
+
+    let events = telemetry.accounting_without(&["GET", "closed.example", "/a?b", "a.example"]);
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event["error.code"], "Denied");
+        assert_eq!(event["outcome"], "denied");
+        assert_eq!(
+            event["error.message"],
+            "destination host isn't open to this command"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_plaintext_refusal_names_the_host_in_the_trace_and_not_the_console() {
+    let telemetry = Telemetry::install();
+    let uri = "http://192.0.2.1/a?b=1";
+    for refused in send_and_stream(&mut get_client(&["192.0.2.1:80"]), uri).await {
+        assert!(refused.unwrap_err().message.contains("192.0.2.1"));
+    }
+    telemetry.assert_spans_name(2, "GET", Some("192.0.2.1:80"), uri);
+    let events = telemetry.accounting_without(&["GET", "192.0.2.1", "/a?b"]);
+    assert_eq!(events.len(), 2);
+}
+
+#[tokio::test]
+async fn a_request_that_works_leaves_its_url_out_of_the_console() {
+    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+    let server = LoopbackServer::sequence([answer.to_vec(), answer.to_vec()]);
+    let authority = server.authority().to_owned();
+    let uri = format!("http://{authority}/private-path?key=private-value");
+    let telemetry = Telemetry::install();
+    for answered in send_and_stream(&mut get_client(&[&authority]), &uri).await {
+        assert_eq!(answered.unwrap(), 200);
+    }
+    telemetry.assert_spans_name(2, "GET", Some(&authority), &uri);
+    let events = telemetry.accounting_without(&["GET", &authority, "private-", "http://"]);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event["outcome"] == "succeeded"));
+}
+
+#[tokio::test]
+async fn a_traced_url_carries_no_login() {
+    for (uri, address, traced) in [
+        (
+            "https://alice:hunter2@closed.example/a?b=1",
+            Some("closed.example:443"),
+            "https://closed.example/a?b=1",
+        ),
+        (
+            "https://alice:hun/ter2@closed.example/a?b=1",
+            None,
+            "closed.example/a?b=1",
+        ),
+    ] {
+        let telemetry = Telemetry::install();
+        for refused in send_and_stream(&mut get_client(&["closed.example"]), uri).await {
+            assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidUri);
+        }
+        telemetry.assert_spans_name(2, "GET", address, traced);
+        assert!(!telemetry.spans.text().contains("ter2"));
+        telemetry.accounting_without(&["alice", "ter2", "closed.example"]);
     }
 }
 
@@ -196,49 +345,16 @@ fn redacted_values_never_render_their_secret() {
 
 #[tokio::test]
 async fn a_broken_connection_logs_the_cause_without_the_request_url() {
-    use dekopon_http_host::{StreamedRequest, asset::AssetDirectory};
     use tokio::io::AsyncReadExt as _;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
-    let dir = tempfile::tempdir().unwrap();
-    let assets = AssetDirectory::new(dir.path().to_owned(), 65536);
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let _subscriber = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_current_span(true)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(log.reopen().unwrap())
-            .finish(),
-    );
+    let telemetry = Telemetry::install();
     let uri = format!("http://{authority}/private-path?key=private-value");
-    let mut client = get_client(&authority);
+    let mut client = get_client(&[&authority]);
     let requests = async {
-        let buffered = client
-            .send(Request {
-                method: "GET".to_owned(),
-                uri: uri.clone(),
-                headers: vec![],
-                body: vec![],
-            })
-            .await
-            .unwrap_err();
-        let streamed = client
-            .stream(
-                StreamedRequest {
-                    method: "GET".to_owned(),
-                    uri,
-                    headers: vec![],
-                    body: vec![],
-                },
-                &assets,
-            )
-            .await
-            .err()
-            .expect("stream fails");
-        for error in [buffered, streamed] {
+        for broken in send_and_stream(&mut client, &uri).await {
+            let error = broken.unwrap_err();
             assert_eq!(error.code, ErrorCode::Protocol);
             assert_eq!(error.message, "HTTP transport failed");
         }
@@ -263,20 +379,8 @@ async fn a_broken_connection_logs_the_cause_without_the_request_url() {
     })
     .await
     .unwrap();
-    let records = std::fs::read_to_string(log.path()).unwrap();
-    for private in [
-        "private-path",
-        "private-value",
-        authority.as_str(),
-        "http://",
-    ] {
-        assert!(!records.contains(private));
-    }
-    let events: Vec<serde_json::Value> = records
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|event: &serde_json::Value| event["audit.event"] == "accounting.http.request")
-        .collect();
+    telemetry.assert_spans_name(2, "GET", Some(&authority), &uri);
+    let events = telemetry.accounting_without(&["GET", &authority, "private-", "http://"]);
     assert_eq!(events.len(), 2);
     assert_eq!(
         events[0]["error.cause"],

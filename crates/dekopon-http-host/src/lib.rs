@@ -171,6 +171,38 @@ fn denial_text(text: &str, credential: Option<&BoundCredential>) -> String {
     text[..end].to_owned()
 }
 
+fn traced_text<'a>(text: &'a str, credential: Option<&BoundCredential>) -> Cow<'a, str> {
+    if credential.is_some_and(|credential| {
+        credential
+            .echo_values()
+            .any(|secret| contains_bytes(text.as_bytes(), secret.expose()))
+    }) {
+        return Cow::Borrowed(dekopon_core::REDACTION_MARKER);
+    }
+    dekopon_core::bounded_attribute(text)
+}
+
+fn traced_destination(uri: &str) -> (Option<String>, String) {
+    let Ok(mut url) = Url::parse(uri) else {
+        // An address that does not parse has no reliable place for a login except before an `@`.
+        let url = uri.rsplit_once('@').map_or(uri, |(_login, rest)| rest);
+        return (None, url.to_owned());
+    };
+    if (!url.username().is_empty() || url.password().is_some())
+        && (url.set_username("").is_err() || url.set_password(None).is_err())
+    {
+        return (None, dekopon_core::REDACTION_MARKER.to_owned());
+    }
+    let address = url.host_str().map(|host| {
+        let host = unbracketed_host(host);
+        url.port_or_known_default().map_or_else(
+            || canonical_host(host).into_owned(),
+            |port| canonical_authority(host, port),
+        )
+    });
+    (address, url.into())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PolicyViolation {
     Denied(Box<RequestDenial>),
@@ -284,6 +316,8 @@ pub struct HttpError {
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
+    // Set when `message` names where the request was going, which the console never prints.
+    console_message: Option<&'static str>,
 }
 
 impl fmt::Display for HttpError {
@@ -1106,6 +1140,8 @@ pub struct BufferedHttpClient {
     asset_over_budget: bool,
     asset_spool_failed: bool,
     evidence: Vec<HttpCallEvidence>,
+    // The address a templated request asked for, until its span records that or the rebuilt one.
+    asked_url: Option<String>,
     usage_format: Option<UsageFormat>,
     egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
@@ -1218,6 +1254,7 @@ impl BufferedHttpClient {
             asset_over_budget: false,
             asset_spool_failed: false,
             evidence: Vec::new(),
+            asked_url: None,
             usage_format: None,
             egress_returns: Vec::new(),
             resolved: HashMap::new(),
@@ -1288,6 +1325,23 @@ impl BufferedHttpClient {
     }
 
     pub async fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
+        let span = self.open_request_span(&request);
+        let evidence_index = self.evidence.len();
+        self.attempted = true;
+        // This must use instrument, not enter: holding an entered guard across these awaits would
+        // leave the span current on whatever thread happens to poll unrelated tasks.
+        let mut in_flight = InFlight::armed(&span);
+        let result = self
+            .send_with_metadata(&mut request, ResponseMetadata::Ordinary)
+            .instrument(span.clone())
+            .await;
+
+        self.record_request(&span, evidence_index, &request, &result);
+        in_flight.settle();
+        result
+    }
+
+    fn open_request_span(&mut self, request: &Request) -> tracing::Span {
         let span = tracing::info_span!(
             "http.request",
             "http.request.method" = tracing::field::Empty,
@@ -1303,20 +1357,29 @@ impl BufferedHttpClient {
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-
-        let evidence_index = self.evidence.len();
-        self.attempted = true;
-        // This must use instrument, not enter: holding an entered guard across these awaits would
-        // leave the span current on whatever thread happens to poll unrelated tasks.
-        let mut in_flight = InFlight::armed(&span);
-        let result = self
-            .send_with_metadata(&mut request, ResponseMetadata::Ordinary)
-            .instrument(span.clone())
-            .await;
-
-        self.record_request(&span, evidence_index, &request, &result);
-        in_flight.settle();
-        result
+        let credential = self.credential.as_ref();
+        let (address, url) = traced_destination(&request.uri);
+        span.record(
+            "http.request.method",
+            &*traced_text(&request.method, credential),
+        );
+        if let Some(address) = address {
+            span.record("server.address", &*traced_text(&address, credential));
+        }
+        let url = traced_text(&url, credential);
+        // The exporter keeps every value recorded for a field, so a request a template may still
+        // rebuild waits for its final address.
+        self.asked_url = if self
+            .grant
+            .as_ref()
+            .is_some_and(|grant| !grant.request_templates.is_empty())
+        {
+            Some(url.into_owned())
+        } else {
+            span.record("url.full", &*url);
+            None
+        };
+        span
     }
 
     fn record_request<T>(
@@ -1337,10 +1400,10 @@ impl BufferedHttpClient {
         let byte_limit = failure.and_then(|error| error.byte_limit);
         span.in_scope(|| {
             let evidence = self.evidence.get(evidence_index);
-            let address = evidence.filter(|_| result.is_ok()).map(|call| call.authority.as_str());
+            if let Some(url) = self.asked_url.take() {
+                span.record("url.full", url);
+            }
             if let Some(evidence) = evidence {
-                span.record("http.request.method", evidence.method.as_str());
-                span.record("server.address", address);
                 span.record(
                     "dekopon.http.request.accounted_bytes",
                     evidence.request_bytes,
@@ -1355,7 +1418,10 @@ impl BufferedHttpClient {
             }
             if let Some(error) = failure {
                 span.record("error.code", tracing::field::debug(error.code));
-                span.record("error.message", error.message.as_str());
+                span.record(
+                    "error.message",
+                    &*traced_text(&error.message, self.credential.as_ref()),
+                );
             }
             if let Some(exceeded) = byte_limit {
                 span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
@@ -1373,8 +1439,6 @@ impl BufferedHttpClient {
                 target: "dekopon_http_host::audit",
                 {
                     audit.event = "accounting.http.request",
-                    "http.request.method" = evidence.map(|evidence| evidence.method.as_str()),
-                    "server.address" = address,
                     "http.response.status_code" = evidence.and_then(|evidence| evidence.status),
                     "dekopon.http.request.accounted_bytes" =
                         evidence.map(|evidence| evidence.request_bytes),
@@ -1382,7 +1446,8 @@ impl BufferedHttpClient {
                         evidence.map(|evidence| evidence.response_bytes),
                     "error.code" = failure.map(|error| tracing::field::debug(error.code)),
                     "error.cause" = failure.and_then(|error| error.transport_cause.as_deref()),
-                    "error.message" = failure.map(|error| error.message.as_str()),
+                    "error.message" = failure
+                        .map(|error| error.console_message.unwrap_or(&error.message)),
                     "dekopon.http.byte_limit.key" = byte_limit.map(|exceeded| exceeded.key.as_str()),
                     "dekopon.http.byte_limit.bytes" = byte_limit.map(|exceeded| exceeded.limit),
                     outcome = outcome,
@@ -1645,9 +1710,17 @@ impl BufferedHttpClient {
             .iter()
             .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
         {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "HTTP destination is not authorized for this invocation",
+            let asked = if url.scheme() == "https" && port == DEFAULT_HTTPS_PORT {
+                canonical_host(&host)
+            } else {
+                Cow::Borrowed(authority.as_str())
+            };
+            return Err(destination_denied(
+                format!(
+                    "{asked} isn't open to this command here. Open: {}",
+                    grant.allowed_hosts.join(", ")
+                ),
+                "destination host isn't open to this command",
             ));
         }
 
@@ -1668,6 +1741,12 @@ impl BufferedHttpClient {
             }
         }
         apply_request_templates(grant, &self.slots, &method, &mut url)?;
+        if self.asked_url.take().is_some() {
+            tracing::Span::current().record(
+                "url.full",
+                &*traced_text(url.as_str(), self.credential.as_ref()),
+            );
+        }
         if !grant.request_templates.is_empty()
             && (method == Method::GET || method == Method::HEAD)
             && (bounded_body_bytes > 0 || streamed.is_some())
@@ -1848,12 +1927,13 @@ impl BufferedHttpClient {
             &addresses,
             &self.ceilings.plaintext_hosts,
         ) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!(
                     "plaintext HTTP to {host} is refused: not a loopback destination, and not \
                      listed in the broker's http.plaintextHosts"
                 ),
+                "plaintext HTTP is refused: not a loopback destination, and not listed in the \
+                 broker's http.plaintextHosts",
             ));
         }
         if url.scheme() == "https" {
@@ -2006,9 +2086,6 @@ impl BufferedHttpClient {
         {
             return Err(stream::echoed());
         }
-        if let ResponseMetadata::Ordinary = metadata {
-            decoded.record_url();
-        }
         Ok(response)
     }
 
@@ -2128,25 +2205,25 @@ fn apply_request_templates(
         .collect::<Vec<_>>();
     for (key, _) in &pairs {
         if template.query.pinned.contains_key(key) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!("query key {key:?} is host-filled by request template {template}"),
+                "a query key is host-filled by its request template",
             ));
         }
         if !template.query.allowed.contains(key) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!("request template {template} does not allow one of the query keys"),
+                "the request template does not allow one of the query keys",
             ));
         }
     }
     let slot_value = |slot| {
         slots.get(slot).ok_or_else(|| {
-            http_error(
-                ErrorCode::Denied,
+            destination_denied(
                 format!(
                     "request template {template} needs {{{slot}}}, which this invocation lacks"
                 ),
+                "the request template needs a value this invocation lacks",
             )
         })
     };
@@ -2531,6 +2608,14 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        console_message: None,
+    }
+}
+
+fn destination_denied(message: impl AsRef<str>, console_message: &'static str) -> HttpError {
+    HttpError {
+        console_message: Some(console_message),
+        ..http_error(ErrorCode::Denied, message)
     }
 }
 
@@ -2546,6 +2631,7 @@ pub(crate) fn byte_limit_error(
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        console_message: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,
@@ -2721,6 +2807,11 @@ mod tests {
 
     #[tokio::test]
     async fn credential_echoes_in_the_request_and_advice_stay_out_of_the_denial() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let authority = "example.test";
         let mut client = BufferedHttpClient::authorized_with_credential(
             grant(authority.to_owned(), "POST"),
@@ -2746,6 +2837,8 @@ mod tests {
             denial.detail().message,
             "GET [REDACTED]: HTTP method is not authorized for this invocation\n[REDACTED]"
         );
+        assert!(!capture.text().contains("fixture-secret-value"));
+        assert!(capture.spans_text().contains("url.full=\"[REDACTED]\""));
     }
 
     #[tokio::test]
@@ -3570,8 +3663,53 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Denied);
         assert_eq!(
             error.message,
-            "HTTP destination is not authorized for this invocation"
+            "api.example.test:80 isn't open to this command here. Open: other.example.test:80"
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_refusal_names_a_port_the_open_hosts_exclude_and_keeps_the_message_limit() {
+        let many: Vec<String> = (0..40).map(|n| format!("host-{n}.example")).collect();
+        for (uri, hosts, expected) in [
+            (
+                "http://a.example/",
+                vec!["a.example".to_owned()],
+                "a.example:80 isn't open to this command here. Open: a.example".to_owned(),
+            ),
+            (
+                "https://a.example:8443/",
+                vec!["a.example".to_owned()],
+                "a.example:8443 isn't open to this command here. Open: a.example".to_owned(),
+            ),
+            (
+                "https://a.example/",
+                many.clone(),
+                format!(
+                    "a.example isn't open to this command here. Open: {}",
+                    many.join(", ")
+                )[..super::MAX_ERROR_MESSAGE_BYTES]
+                    .to_owned(),
+            ),
+        ] {
+            let mut client = BufferedHttpClient::authorized(
+                HttpConstraints {
+                    allowed_hosts: hosts,
+                    ..grant("unused.example".to_owned(), "GET")
+                },
+                HttpHostCeilings::default(),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let error = client
+                .send(json_request("GET", uri, b""))
+                .await
+                .unwrap_err();
+            assert_eq!(error.message, expected);
+            let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation("") else {
+                panic!("expected an HTTP denial");
+            };
+            assert_eq!(denial.detail().message, format!("GET /: {expected}"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
