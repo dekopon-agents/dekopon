@@ -64,7 +64,7 @@ use crate::{
     metering::ChatProviderGovernor,
     progress::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
-        UndeliveredAnswer, Visibility,
+        UndeliveredAnswer, Visibility, stopped_partway,
     },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -4907,6 +4907,11 @@ async fn session_turn(
             Some(question) => PendingNotice::question(answer, &question, asked_in),
             None => PendingNotice::of(answer.notice()),
         };
+        runner.pending_notices.lock().insert(key.clone(), notice);
+    }
+    if answered && let Delivery::Stopped { confirmed } = &delivery {
+        let by = cancellation.source().unwrap_or(CancelSource::Operator);
+        let notice = PendingNotice::of(stopped_partway(by, *confirmed));
         runner.pending_notices.lock().insert(key.clone(), notice);
     }
     let delivered = delivery.accepted();

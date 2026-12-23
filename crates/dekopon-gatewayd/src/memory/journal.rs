@@ -705,6 +705,7 @@ impl Journal {
             let seal = match notice {
                 PreviousTurn::TimedOut => None,
                 PreviousTurn::Stopped { .. }
+                | PreviousTurn::StoppedPartway { .. }
                 | PreviousTurn::Refused { .. }
                 | PreviousTurn::Unconfirmed { .. } => seal_ms,
             };

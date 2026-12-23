@@ -169,6 +169,7 @@ impl UnreadMail {
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },
+    StoppedPartway { rest: bool, reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
 }
@@ -190,6 +191,15 @@ impl PreviousTurn {
         match self {
             Self::TimedOut => stopped("it reached its time limit"),
             Self::Stopped { reason } => stopped(&reason),
+            Self::StoppedPartway { rest: true, reason } => format!(
+                "[gateway: your previous answer was stopped partway: {reason}. The person saw only the part kept above.]"
+            ),
+            Self::StoppedPartway {
+                rest: false,
+                reason,
+            } => format!(
+                "[gateway: your previous answer was stopped before any of it was delivered: {reason}. The person has not seen it.]"
+            ),
             Self::Refused { rest, said } => format!(
                 "[gateway: {} was not delivered ({said}). The person has not seen it.]",
                 answer(rest)
