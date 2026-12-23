@@ -708,7 +708,6 @@ async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::re
         memory.slots.requeued = boot.requeued,
         memory.slots.enqueued = enqueued,
         memory.slots.overflowed = boot.overflowed,
-        memory.boot.crashed_files = boot.crashed_files,
         "gateway.memory.startup"
     );
 }
