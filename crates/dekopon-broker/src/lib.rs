@@ -55,12 +55,13 @@ pub use egress::{
     CookieEntry, CookieSet, EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial,
     EgressPush, EgressReturn, PushedToken, TokenTarget,
 };
-use logins::{LoginDesk, credential_failure, drns};
+use logins::{LoginDesk, LoginUse, credential_failure, drns};
 
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HostLogins,
-    HttpCallEvidence, LoginFailure, ProviderCapability, ProviderManifest, StorageRejection,
+    HttpCallEvidence, LoginFailure, LoginsByHost, ProviderCapability, ProviderManifest,
+    StorageRejection, WorkByHost,
 };
 use dekopon_broker_protocol::gateway_control::{ConfirmedKey, MAIL_WHO_OPERATION, Scope};
 pub use dekopon_broker_protocol::{
@@ -3905,7 +3906,7 @@ impl Broker {
                 Some(_) => CommandLogin::Named,
                 None => self.unnamed_login(context.actor(), &request.capability),
             };
-            if let CommandLogin::One(binding) = &login {
+            if let CommandLogin::One { binding, .. } = &login {
                 request.secret_use = binding.proposal();
             }
             let mut decision = match self.authorize_invocation(context, &request.capability) {
@@ -3966,9 +3967,9 @@ impl Broker {
                     .map(ControlFlow::Break);
             }
             authorize.record("outcome", "allowed");
-            Ok(ControlFlow::Continue((decision, login.by_host())))
+            Ok(ControlFlow::Continue((decision, login)))
         })?;
-        let (decision, defaults) = match authorized {
+        let (decision, login) = match authorized {
             ControlFlow::Break(denied) => return Ok(denied),
             ControlFlow::Continue(allowed) => allowed,
         };
@@ -3996,7 +3997,7 @@ impl Broker {
             execute.record("storage", true);
         }
         self.execute(
-            context, request, set, defaults, policy_ids, slots, space, assets, outputs,
+            context, request, set, login, policy_ids, slots, space, assets, outputs,
         )
         .instrument(execute)
         .await
@@ -4267,7 +4268,7 @@ impl Broker {
         context: &AuthenticatedContext,
         mut request: InvocationRequest,
         set: ConstraintSet,
-        defaults: Vec<&SecretUseBinding>,
+        login: CommandLogin<'_>,
         policy_ids: Vec<String>,
         slots: ChatSlotValues,
         space: Option<SpaceDecision>,
@@ -4556,7 +4557,16 @@ impl Broker {
         };
 
         let credential = async {
-            match self
+            match &login {
+                // The desk resolves the login a request picks and hangs the egress push on it.
+                CommandLogin::ByHost { .. } => return Ok(None),
+                CommandLogin::Named
+                | CommandLogin::Anonymous
+                | CommandLogin::One { .. }
+                | CommandLogin::Unbound(_)
+                | CommandLogin::NeedsName(_) => {}
+            }
+            let credential = self
                 .resolve_credential(
                     context,
                     &invocation_id,
@@ -4564,19 +4574,14 @@ impl Broker {
                     authorized.proposal().secret_use.as_ref(),
                     authorized.constraints().secret_use.as_ref(),
                 )
-                .await
-            {
-                Ok(credential) => {
-                    self.attach_egress_push(
-                        &capability,
-                        egress.as_ref().map(|egress| egress.profile),
-                        None,
-                        credential,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            }
+                .await?;
+            self.attach_egress_push(
+                &capability,
+                egress.as_ref().map(|egress| egress.profile),
+                None,
+                credential,
+            )
+            .await
         }
         .instrument(tracing::info_span!("broker.credential"))
         .await;
@@ -4607,11 +4612,28 @@ impl Broker {
             .loaded_provider_metadata()
             .find(|metadata| metadata.manifest.id == set.provider)
             .map(|metadata| metadata.artifact_sha256);
-        let (logins, requests) = if defaults.is_empty() {
-            (None, None)
-        } else {
-            let (logins, requests) = HostLogins::queue();
-            (Some(logins), Some(requests))
+        let (logins, desk) = match &login {
+            CommandLogin::ByHost { bindings, listed } => {
+                let (logins, requests) = HostLogins::queue();
+                let work = WorkByHost::default();
+                let desk = LoginDesk {
+                    broker: self,
+                    context,
+                    invocation: &invocation_id,
+                    capability: &capability,
+                    set: &set,
+                    defaults: bindings,
+                    listed,
+                    egress_profile: egress.as_ref().map(|egress| egress.profile),
+                    work: work.clone(),
+                };
+                (Some(LoginsByHost { logins, work }), Some((desk, requests)))
+            }
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::One { .. }
+            | CommandLogin::Unbound(_)
+            | CommandLogin::NeedsName(_) => (None, None),
         };
         let started = Instant::now();
         let invocation = self.registry.invoke_with_storage(
@@ -4625,23 +4647,12 @@ impl Broker {
             },
             assets,
         );
-        let invocation = match requests {
+        let invocation = match desk {
             None => invocation.await,
-            Some(requests) => {
-                let desk = LoginDesk {
-                    broker: self,
-                    context,
-                    invocation: &invocation_id,
-                    capability: &capability,
-                    set: &set,
-                    defaults,
-                    egress_profile: egress.as_ref().map(|egress| egress.profile),
-                };
-                tokio::select! {
-                    invocation = invocation => invocation,
-                    never = desk.serve(requests) => match never {},
-                }
-            }
+            Some((desk, requests)) => tokio::select! {
+                invocation = invocation => invocation,
+                never = desk.serve(requests) => match never {},
+            },
         };
         let duration_ms = duration_millis(started.elapsed());
         let execution = tracing::Span::current();
@@ -4718,7 +4729,16 @@ impl Broker {
                 {
                     // A login picked by host records its own refusal; one bound up front does here.
                     if let Some(host) = denial.unbound_login_host() {
-                        self.record_unbound_grant(context, &invocation_id, &capability, &set, host);
+                        self.record_unbound_grant(
+                            &LoginUse {
+                                context,
+                                invocation: &invocation_id,
+                                capability: &capability,
+                                set: &set,
+                            },
+                            &login,
+                            host,
+                        );
                     }
                     (InvocationOutcome::Denied, Some(denial.detail()))
                 } else {

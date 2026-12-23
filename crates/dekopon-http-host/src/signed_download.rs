@@ -233,7 +233,6 @@ impl BufferedHttpClient {
             Err(DownloadError::Denied)
         } else {
             match self.signed_api_request(&mut request).await {
-                Ok(_) if self.credential.is_none() => Err(DownloadError::Denied),
                 Ok(api) => self.signed_download_checked(api, window, directory).await,
                 Err(error) if error.code == ErrorCode::Denied => return Err(DownloadError::Denied),
                 Err(error) => Err(DownloadError::from(error)),
@@ -1654,6 +1653,46 @@ mod tests {
         assert_eq!(result.err(), Some(DownloadError::Denied));
         assert_eq!(parent.calls, 0);
         assert!(parent.evidence.is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_signed_download_on_a_host_marked_as_needing_no_login_is_refused_before_it_is_sent() {
+        let (uri, ceilings, server) =
+            tls_api(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+                .await;
+        let authority = Url::parse(&uri).unwrap().authority().to_owned();
+        let (logins, mut requests) = crate::HostLogins::queue();
+        let mut parent =
+            BufferedHttpClient::authorized(grant(&authority), ceilings, Duration::from_secs(5))
+                .unwrap()
+                .with_host_logins(logins);
+        let no_login = dekopon_capability::SecretUseGrant {
+            secret: "drn:secret:example/no-login".parse().unwrap(),
+            sink: dekopon_core::SecretSinkKind::Nothing,
+            basic_username: None,
+            allowed_hosts: vec![authority],
+            allowed_methods: vec!["GET".to_owned()],
+            allowed_paths: vec![dekopon_capability::HttpPathRule::SegmentPrefix {
+                path: "/".to_owned(),
+            }],
+            allow_query: false,
+            max_injections: 1,
+            binding_id: "no-login".to_owned(),
+            map_revision: None,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 131072);
+        let (result, ()) = tokio::join!(
+            parent.signed_download(uri, Window::Tail(64), &directory),
+            async {
+                let asked = requests.recv().await.expect("a login request");
+                asked.answer(Ok(crate::HostLogin::Nothing(Box::new(no_login))));
+            }
+        );
+        assert_eq!(result.err(), Some(DownloadError::Denied));
+        assert!(!server.is_finished(), "nothing connected");
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }

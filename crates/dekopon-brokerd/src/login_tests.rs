@@ -20,8 +20,11 @@ use crate::{
 const LOGIN_A: &str = "drn:secret:example/service-a";
 const LOGIN_B: &str = "drn:secret:example/service-b";
 const NO_LOGIN: &str = "drn:secret:example/no-login";
+const MISSPELLED: &str = "drn:secret:example/servce-b";
+const PUSHED: &str = "drn:secret:example/pushed";
 const TOKEN_A: &str = "made-up-service-a-token";
 const TOKEN_B: &str = "made-up-service-b-token";
+const TOKEN_PUSHED: &str = "made-up-pushed-token";
 const FETCH: &str = "http-probe.fetch";
 const PURGE: &str = "http-probe.purge";
 const UPPER: &str = "cli-probe.upper";
@@ -65,18 +68,49 @@ impl Service {
     }
 
     fn authorizations(&self) -> Vec<Option<String>> {
-        self.api
-            .requests
-            .try_iter()
-            .map(|request| {
-                String::from_utf8(request)
-                    .expect("a text request")
-                    .lines()
-                    .filter_map(|line| line.split_once(": "))
-                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                    .map(|(_, value)| value.to_owned())
-            })
+        self.heard()
+            .into_iter()
+            .map(|heard| heard.authorization)
             .collect()
+    }
+
+    fn heard(&self) -> Vec<Heard> {
+        self.api.requests.try_iter().map(Heard::new).collect()
+    }
+}
+
+struct Heard {
+    authorization: Option<String>,
+    push: Option<String>,
+}
+
+impl Heard {
+    fn new(request: Vec<u8>) -> Self {
+        let request = String::from_utf8(request).expect("a text request");
+        assert!(request.contains(" /items HTTP/1.1\r\n"), "the asked target");
+        let header = |wanted: &str| {
+            let mut values = request
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                .map(|(_, value)| value.to_owned());
+            let value = values.next();
+            assert_eq!(values.next(), None, "one {wanted} header at most");
+            value
+        };
+        let heard = Self {
+            authorization: header("authorization"),
+            push: header("x-dekopon-egress-push"),
+        };
+        for token in [TOKEN_A, TOKEN_B] {
+            let sent = usize::from(heard.authorization == bearer(token));
+            assert_eq!(
+                request.matches(token).count(),
+                sent,
+                "{token} anywhere else"
+            );
+        }
+        heard
     }
 }
 
@@ -104,6 +138,7 @@ impl Deployment {
         }
         write_owner_only(&root.path().join("service-a"), TOKEN_A.as_bytes());
         write_owner_only(&root.path().join("service-b"), TOKEN_B.as_bytes());
+        write_owner_only(&root.path().join("pushed"), TOKEN_PUSHED.as_bytes());
         write_owner_only(&root.path().join("ca.pem"), tls.ca_pem.as_bytes());
         let http = json!({
             "allowedHosts": hosts, "allowedMethods": ["GET", "DELETE"], "maxRequests": 1,
@@ -394,6 +429,81 @@ async fn a_host_no_login_covers_is_refused_until_it_is_marked_as_needing_none() 
     assert_eq!(c.authorizations(), [None]);
     assert_eq!(visit(&broker, FETCH, hosts[0]).await, (Succeeded, None));
     assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_misspelled_default_is_named_when_its_host_is_refused_beside_one_or_two_others() {
+    let tls = TestTls::new();
+    for bound in [&[LOGIN_A][..], &[LOGIN_A, LOGIN_B]] {
+        let [a, b, c] = [0, 0, 0].map(|calls| Service::ok(&tls, calls));
+        let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
+        let mut deployment = Deployment::two_logins(&tls, &hosts);
+        let listed = [&[MISSPELLED], bound].concat();
+        deployment.list("http-probe", json!({"default": listed}));
+        let broker = deployment.serving().await;
+        let captured = CaptureLayer::new();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+
+        assert_eq!(
+            visit(&broker, FETCH, hosts[2]).await,
+            refused(&format!("{UNBOUND} for {}", hosts[2]))
+        );
+
+        drop(guard);
+        assert_recorded(&captured, "broker.login", FETCH, &listed.join(","));
+        assert_eq!(c.authorizations(), []);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_egress_push_rides_whichever_login_the_host_picks_and_never_an_empty_one() {
+    let tls = TestTls::new();
+    let [a, b, c] = [1, 1, 0].map(|calls| Service::ok(&tls, calls));
+    let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
+    let mut deployment = Deployment::two_logins(&tls, &hosts);
+    deployment.needs_none(&[FETCH], &hosts[2..]);
+    deployment.secrets.push(json!({
+        "drn": PUSHED,
+        "source": {"kind": "secureFile", "path": deployment.root.path().join("pushed")},
+        "destinations": ["model.example"],
+        "bindings": [{
+            "id": "pushed", "capabilities": [FETCH], "sink": "vmEgressProfile",
+            "allowedHosts": ["model.example"], "allowedMethods": ["POST"],
+            "allowedPaths": [{"match": "exact", "path": "/v1/messages"}]
+        }]
+    }));
+    deployment.list(
+        "http-probe",
+        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN], "egress": [PUSHED]}),
+    );
+    deployment.document["capabilities"]["http-probe"]["capabilities"][FETCH] =
+        json!({"egressProfile": {"drn": PUSHED}});
+    deployment.policies.push_str(&format!(
+        r#"@id("push") permit(principal == Dekopon::Principal::"alice",
+            action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PUSHED}")
+            when {{ context.selection == "egress" }};"#
+    ));
+    let broker = deployment.serving().await;
+
+    for (service, token) in [(&a, TOKEN_A), (&b, TOKEN_B)] {
+        assert_eq!(
+            visit(&broker, FETCH, &service.authority).await,
+            (Succeeded, None)
+        );
+        let heard = service.heard();
+        let [heard] = heard.as_slice() else {
+            panic!("one request");
+        };
+        assert_eq!(heard.authorization, bearer(token));
+        assert!(heard.push.is_some(), "the push rides the picked login");
+    }
+
+    let uri = json!({"uri": format!("https://{}/items", hosts[2])});
+    let (unbound, _) = run(&broker.active(), FETCH, uri, None).await;
+    assert_eq!(unbound.result.outcome, Failed);
+    assert_eq!(unbound.result.error.as_deref(), Some("egress-unbound"));
+    assert_eq!(c.authorizations(), []);
 }
 
 fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secrets: &str) {

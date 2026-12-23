@@ -501,9 +501,19 @@ async fn a_person_naming_a_login_not_open_to_them_reads_so_and_the_log_names_the
             json!({ "default": [APP_A], "pick": [APP_B] }),
             format!("{CLOSED}; this command has a default login: leave out `--secret` to use it"),
         ),
+        (
+            json!({ "default": [LOGIN], "pick": [APP_B] }),
+            format!("{CLOSED}; this command has a default login: leave out `--secret` to use it"),
+        ),
     ] {
         let broker = Setup::new(&authority, json!({ "reader": { "http-probe": list } }))
-            .with_bindings([secret_binding("app-b", APP_B, &authority, PATH)])
+            .with_bindings([
+                secret_binding("app-b", APP_B, &authority, PATH),
+                SecretUseBinding {
+                    sink: SecretSinkKind::Nothing,
+                    ..secret_binding("no-login", LOGIN, &authority, PATH)
+                },
+            ])
             .build(&authority)
             .await
             .expect("broker");

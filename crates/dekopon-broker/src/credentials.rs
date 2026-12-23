@@ -476,8 +476,14 @@ impl SecretCatalog {
             [] if !list.default.is_empty() => CommandLogin::Unbound(&list.default),
             [] if !list.pick.is_empty() => CommandLogin::NeedsName(&list.pick),
             [] => CommandLogin::Anonymous,
-            [only] if !only.sends_nothing() => CommandLogin::One(only),
-            [_, ..] => CommandLogin::ByHost(defaults),
+            [only] if !only.sends_nothing() => CommandLogin::One {
+                binding: only,
+                listed: &list.default,
+            },
+            [_, ..] => CommandLogin::ByHost {
+                bindings: defaults,
+                listed: &list.default,
+            },
         }
     }
 
@@ -635,23 +641,16 @@ fn shared_hosts(defaults: &[&SecretUseBinding]) -> BTreeMap<Vec<SecretDrn>, Vec<
 pub(crate) enum CommandLogin<'a> {
     Named,
     Anonymous,
-    One(&'a SecretUseBinding),
-    ByHost(Vec<&'a SecretUseBinding>),
+    One {
+        binding: &'a SecretUseBinding,
+        listed: &'a BTreeSet<SecretDrn>,
+    },
+    ByHost {
+        bindings: Vec<&'a SecretUseBinding>,
+        listed: &'a BTreeSet<SecretDrn>,
+    },
     Unbound(&'a BTreeSet<SecretDrn>),
     NeedsName(&'a BTreeSet<SecretDrn>),
-}
-
-impl<'a> CommandLogin<'a> {
-    pub(crate) fn by_host(self) -> Vec<&'a SecretUseBinding> {
-        match self {
-            Self::ByHost(defaults) => defaults,
-            Self::Named
-            | Self::Anonymous
-            | Self::One(_)
-            | Self::Unbound(_)
-            | Self::NeedsName(_) => Vec::new(),
-        }
-    }
 }
 
 pub(crate) struct SelectedSecret<'a> {
@@ -773,8 +772,8 @@ impl Broker {
                     CommandLogin::NeedsName(_) | CommandLogin::Unbound(_) => {
                         (Some(UnnamedCall::Refused), Some(LoginGap::EveryHost))
                     }
-                    CommandLogin::One(binding) => (None, uncovered(&[binding], http)),
-                    CommandLogin::ByHost(bindings) => (None, uncovered(&bindings, http)),
+                    CommandLogin::One { binding, .. } => (None, uncovered(&[binding], http)),
+                    CommandLogin::ByHost { bindings, .. } => (None, uncovered(&bindings, http)),
                 };
                 if let Some(call) = call {
                     unnamed.entry(call).or_default().push(capability.clone());

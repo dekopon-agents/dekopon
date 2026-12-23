@@ -77,7 +77,7 @@ pub use dekopon_http_host::{
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
-    NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
+    LoginsByHost, NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
 };
 use http::{HttpCeilings, HttpState};
 pub use metadata::LoadedProviderMetadata;
@@ -90,6 +90,7 @@ pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
+pub use stop::{ConversationClosed, WorkByHost};
 pub use storage::CommitHold;
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
@@ -1390,6 +1391,11 @@ impl BrokerWasmProvider {
         };
         let reused = derivable.as_ref().and_then(derivation::Derivable::retained);
 
+        let work_login = match (&http.logins, &constraints.secret_use) {
+            (Some(logins), _) => stop::WorkIdentity::ByHost(logins.work.clone()),
+            (None, Some(grant)) => stop::WorkIdentity::Bound(grant.secret.clone()),
+            (None, None) => stop::WorkIdentity::Anonymous,
+        };
         let operation_timeout = Duration::from_millis(constraints.timeout_ms);
         let mut ceilings = self.runtime.http_ceilings();
         if let Some(pin) = test_imports.and_then(|imports| imports.loopback_https_pin.as_ref()) {
@@ -1439,13 +1445,7 @@ impl BrokerWasmProvider {
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
             spawn::SpawnState::invoke(assets.upcalls.take(), self.runtime.limits.max_input_bytes);
-        store.data_mut().stop = stop::StopState::invoke(
-            &self.manifest.capabilities,
-            constraints
-                .secret_use
-                .as_ref()
-                .map(|grant| grant.secret.clone()),
-        );
+        store.data_mut().stop = stop::StopState::invoke(&self.manifest.capabilities, work_login);
         store.data_mut().assets = asset::AssetState::invoke(
             assets,
             constraints.asset.clone().unwrap_or_default(),

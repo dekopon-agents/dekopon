@@ -5,7 +5,7 @@ use std::{
 
 use dekopon_broker_host::{
     HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure, LoginRefusal, LoginRequest,
-    SECRET_DENIED, SECRET_UNBOUND,
+    SECRET_DENIED, SECRET_UNBOUND, WorkByHost,
 };
 use dekopon_broker_protocol::pre_execution_denial;
 use dekopon_concurrency::Receiver;
@@ -55,11 +55,11 @@ enum LoginOutcome<'a> {
     Decided(&'a EvaluatedDecision),
 }
 
-struct LoginUse<'a> {
-    context: &'a AuthenticatedContext,
-    invocation: &'a InvocationId,
-    capability: &'a CapabilityId,
-    set: &'a ConstraintSet,
+pub(crate) struct LoginUse<'a> {
+    pub(crate) context: &'a AuthenticatedContext,
+    pub(crate) invocation: &'a InvocationId,
+    pub(crate) capability: &'a CapabilityId,
+    pub(crate) set: &'a ConstraintSet,
 }
 
 pub(crate) struct LoginDesk<'a> {
@@ -68,8 +68,10 @@ pub(crate) struct LoginDesk<'a> {
     pub(crate) invocation: &'a InvocationId,
     pub(crate) capability: &'a CapabilityId,
     pub(crate) set: &'a ConstraintSet,
-    pub(crate) defaults: Vec<&'a SecretUseBinding>,
+    pub(crate) defaults: &'a [&'a SecretUseBinding],
+    pub(crate) listed: &'a BTreeSet<SecretDrn>,
     pub(crate) egress_profile: Option<&'a SecretDrn>,
+    pub(crate) work: WorkByHost,
 }
 
 impl LoginDesk<'_> {
@@ -104,31 +106,43 @@ impl LoginDesk<'_> {
                 .iter()
                 .any(|allowed| request.reaches(allowed))
         }) else {
-            let listed = self
-                .defaults
-                .iter()
-                .map(|binding| binding.secret.clone())
-                .collect();
-            self.broker
-                .record_unbound_host(&self.login_use(), listed, &host);
+            self.broker.record_unbound_host(
+                &self.login_use(),
+                self.listed.iter().cloned().collect(),
+                &host,
+            );
             return Err(LoginRefusal::Unbound { host });
         };
-        if let Some(login) = picked.get(&binding.binding_id) {
-            return Ok(login.clone());
-        }
-        let span = login_span(
-            self.context.actor(),
-            self.capability,
-            &host,
-            binding.secret.as_str(),
-        );
-        let login = self
-            .open(binding, &host)
-            .instrument(span)
-            .await
-            .inspect(|login| {
-                picked.insert(binding.binding_id.clone(), login.clone());
-            })?;
+        let login = if let Some(login) = picked.get(&binding.binding_id) {
+            login.clone()
+        } else {
+            let span = login_span(
+                self.context.actor(),
+                self.capability,
+                &host,
+                binding.secret.as_str(),
+            );
+            self.open(binding, &host)
+                .instrument(span)
+                .await
+                .inspect(|login| {
+                    picked.insert(binding.binding_id.clone(), login.clone());
+                })?
+        };
+        let work_login = (!binding.sends_nothing()).then(|| binding.secret.clone());
+        // A job starts only once the gateway can match a Stop to it.
+        self.work.settle(work_login).await.map_err(|error| {
+            tracing::debug!(
+                event = "broker_work_undeclared",
+                invocation = %self.invocation,
+                %error,
+                "broker.work.undeclared"
+            );
+            LoginRefusal::Failed(LoginFailure {
+                code: "work-undeclared",
+                detail: None,
+            })
+        })?;
         Ok(login)
     }
 
@@ -280,8 +294,8 @@ impl Broker {
             )),
             CommandLogin::Named
             | CommandLogin::Anonymous
-            | CommandLogin::One(_)
-            | CommandLogin::ByHost(_) => self.bind_secret_use(
+            | CommandLogin::One { .. }
+            | CommandLogin::ByHost { .. } => self.bind_secret_use(
                 context,
                 &request.capability,
                 decision,
@@ -298,7 +312,13 @@ impl Broker {
     ) -> ProviderFailureDetail {
         let mut sentence = LOGIN_CLOSED.to_owned();
         let has_default = match selected.selection {
-            SecretSelection::Proposed => !self.default_logins(actor, capability).is_empty(),
+            SecretSelection::Proposed => match self.unnamed_login(actor, capability) {
+                CommandLogin::One { .. } | CommandLogin::ByHost { .. } => true,
+                CommandLogin::Named
+                | CommandLogin::Anonymous
+                | CommandLogin::Unbound(_)
+                | CommandLogin::NeedsName(_) => false,
+            },
             SecretSelection::Default | SecretSelection::Egress => false,
         };
         if has_default {
@@ -309,22 +329,25 @@ impl Broker {
 
     pub(crate) fn record_unbound_grant(
         &self,
-        context: &AuthenticatedContext,
-        invocation: &InvocationId,
-        capability: &CapabilityId,
-        set: &ConstraintSet,
+        login_use: &LoginUse<'_>,
+        login: &CommandLogin<'_>,
         host: &str,
     ) {
-        let Some(grant) = &set.constraints.secret_use else {
-            return;
+        let secrets = match login {
+            CommandLogin::One { listed, .. } => listed.iter().cloned().collect(),
+            CommandLogin::Named => login_use
+                .set
+                .constraints
+                .secret_use
+                .iter()
+                .map(|grant| grant.secret.clone())
+                .collect(),
+            CommandLogin::ByHost { .. }
+            | CommandLogin::Anonymous
+            | CommandLogin::Unbound(_)
+            | CommandLogin::NeedsName(_) => return,
         };
-        let login = LoginUse {
-            context,
-            invocation,
-            capability,
-            set,
-        };
-        self.record_unbound_host(&login, vec![grant.secret.clone()], host);
+        self.record_unbound_host(login_use, secrets, host);
     }
 
     fn record_unbound_host(&self, login: &LoginUse<'_>, secrets: Vec<SecretDrn>, host: &str) {

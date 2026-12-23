@@ -11,6 +11,8 @@ use crate::bindings::dekopon::http1_1_0::client::{
     ErrorCode, Header, HttpError, Request, Response,
 };
 
+use crate::stop::WorkByHost;
+
 pub use dekopon_http_host::{
     BoundCredential, ConfigurationError as HttpConfigurationError, EgressPushHeaders,
     HttpCallEvidence, NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts,
@@ -23,7 +25,12 @@ pub(crate) type HttpCeilings = HttpHostCeilings;
 pub struct HttpInvocation {
     pub slots: ChatSlotValues,
     pub authorizer: Option<RequestAuthorizer>,
-    pub logins: Option<HostLogins>,
+    pub logins: Option<LoginsByHost>,
+}
+
+pub struct LoginsByHost {
+    pub logins: HostLogins,
+    pub work: WorkByHost,
 }
 
 #[derive(Debug)]
@@ -68,7 +75,7 @@ impl HttpState {
             client = client.with_request_authorizer(authorizer);
         }
         if let Some(logins) = invocation.logins {
-            client = client.with_host_logins(logins);
+            client = client.with_host_logins(logins.logins);
         }
         Ok(Self { client })
     }

@@ -1600,6 +1600,15 @@ impl BufferedHttpClient {
         metadata: ResponseMetadata,
     ) -> Result<Response, HttpError> {
         let (prepared, grant, evidence_index) = self.authorize_request(request, None).await?;
+        match metadata {
+            ResponseMetadata::SignedDownload if self.credential.is_none() => {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "a signed download needs a login",
+                ));
+            }
+            ResponseMetadata::SignedDownload | ResponseMetadata::Ordinary => {}
+        }
         let response = self
             .execute(prepared, &grant, evidence_index, metadata)
             .await?;
