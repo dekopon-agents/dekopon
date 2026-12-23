@@ -1,6 +1,6 @@
 use std::{future::ready, pin::pin, time::Duration};
 
-use dekopon_sync::{FileLock, Pool, offload, report, wait};
+use dekopon_concurrency::{FileLock, Pool, offload, report, wait};
 use dekopon_test_support::{CaptureLayer, Record};
 use tokio::time::timeout;
 use tracing_subscriber::prelude::*;

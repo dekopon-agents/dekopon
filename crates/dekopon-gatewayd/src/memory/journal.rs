@@ -3,7 +3,7 @@ pub(crate) mod records;
 pub(crate) mod tools;
 pub(crate) use tools::JournalMemoryTools;
 
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
@@ -1375,7 +1375,7 @@ impl Journal {
     }
 
     #[track_caller]
-    pub(crate) fn hold_io_for_test(&self) -> dekopon_sync::MutexGuard<'_, ()> {
+    pub(crate) fn hold_io_for_test(&self) -> dekopon_concurrency::MutexGuard<'_, ()> {
         self.lock.lock()
     }
 }

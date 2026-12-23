@@ -322,7 +322,7 @@ change exists to remove.
 
 Own only what you store; a clone that satisfies the borrow checker is a design smell.
 
-- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<dekopon_sync::Mutex<Table>>`.
+- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<dekopon_concurrency::Mutex<Table>>`.
 - No: `fn register(&mut self, content_type: String, blob: &DiskBlob) { … blob.clone() … }`; `Rc`.
 - Yes: fixed lifecycle steps encoded as types or consumed tickets, not a `finished: bool` checked at run time.
 
@@ -330,7 +330,7 @@ Own only what you store; a clone that satisfies the borrow checker is a design s
 
 tokio is the runtime; the `bindgen!` host traits are already `async fn` in traits, so ours are too.
 
-- Yes: `async fn` in a trait [Dispatch](#dispatch) admits, spelled `-> impl Future<Output = …> + Send` where a spawn needs it; `dekopon_sync::offload(move || blob.read()).await`.
+- Yes: `async fn` in a trait [Dispatch](#dispatch) admits, spelled `-> impl Future<Output = …> + Send` where a spawn needs it; `dekopon_concurrency::offload(move || blob.read()).await`.
 - No: `#[async_trait]`, `Pin<Box<dyn Future<Output = …>>>` in a signature, `std::fs::read` inside an `async fn`.
 
 ### Concurrency
@@ -341,15 +341,15 @@ apply [Delete before adding](#proportionate-remedies).
 `disallowed-types`, beside the workspace `await_holding_*` lints. A production use needs a site
 `#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the registry,
 and rustc fails an expectation that stops firing. Raw Tokio blocking spawns are confined to
-`dekopon_sync::offload`. Tests are exempt at each crate root.
+`dekopon_concurrency::offload`. Tests are exempt at each crate root.
 With telemetry, every take is counted by call site. Waits and holds of 1 ms or more emit
 `sync.wait` and `sync.hold` spans at `TRACE`. A helper that only takes a lock and returns its
 guard carries `#[track_caller]`. A `max_level_debug` build removes both counts and spans.
 
-- Yes: locks by key through `dekopon_sync::KeyedLock`, sorted, with its deadline.
-- Yes: a file lock through `dekopon_sync::FileLock`, with its deadline.
-- Yes: an await on a reply or library future that can be slow goes through `dekopon_sync::wait`.
-- Yes: tasks in a `JoinSet` the owner joins at shutdown; `dekopon_sync::Queue`, named, its full behaviour chosen at construction; `dekopon_sync::Semaphore::try_acquire` **before** spawning, the permit moved into the task; `dekopon_sync::Mutex`, named, for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_sync::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
+- Yes: locks by key through `dekopon_concurrency::KeyedLock`, sorted, with its deadline.
+- Yes: a file lock through `dekopon_concurrency::FileLock`, with its deadline.
+- Yes: an await on a reply or library future that can be slow goes through `dekopon_concurrency::wait`.
+- Yes: tasks in a `JoinSet` the owner joins at shutdown; `dekopon_concurrency::Queue`, named, its full behaviour chosen at construction; `dekopon_concurrency::Semaphore::try_acquire` **before** spawning, the permit moved into the task; `dekopon_concurrency::Mutex`, named, for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_concurrency::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
 - No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `AsyncMutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation).
 - Yes: a peer-claimed length enforced, never preallocated from; state kept across turns deduplicated or evicted; deadlines and exit observers on spawned threads, connections and network reads.
 - Yes: one owner of a terminal race's compare-and-swap, returning a `#[must_use]` result.

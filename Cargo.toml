@@ -22,7 +22,7 @@ members = [
     "crates/dekopon-protocol",
     "crates/dekopon-shell",
     "crates/dekopon-storage-host",
-    "crates/dekopon-sync",
+    "crates/dekopon-concurrency",
     "crates/dekopon-telemetry",
     "crates/dekopon-test-support",
     "crates/dekopon-gatewayd",
@@ -147,7 +147,7 @@ dekopon-process = { version = "=0.127.0", path = "crates/dekopon-process" }
 dekopon-protocol = { version = "=0.127.0", path = "crates/dekopon-protocol", default-features = false }
 dekopon-shell = { version = "=0.127.0", path = "crates/dekopon-shell" }
 dekopon-storage-host = { version = "=0.127.0", path = "crates/dekopon-storage-host" }
-dekopon-sync = { version = "=0.127.0", path = "crates/dekopon-sync" }
+dekopon-concurrency = { version = "=0.127.0", path = "crates/dekopon-concurrency" }
 dekopon-telemetry = { version = "=0.127.0", path = "crates/dekopon-telemetry" }
 dekopon-gatewayd = { version = "=0.127.0", path = "crates/dekopon-gatewayd" }
 

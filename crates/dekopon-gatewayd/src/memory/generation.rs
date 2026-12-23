@@ -1,7 +1,7 @@
 use std::{num::NonZeroU8, sync::Arc, time::SystemTime};
 
 use dekopon_agent::memory::CapturedTurn;
-use dekopon_sync::offload;
+use dekopon_concurrency::offload;
 use tracing::Instrument as _;
 
 use super::{

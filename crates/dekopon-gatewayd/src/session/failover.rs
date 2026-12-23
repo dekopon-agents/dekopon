@@ -1,11 +1,11 @@
 use super::{ModelConfig, SessionError, SharedModel};
 use crate::config::FailoverSticky;
+use dekopon_concurrency::Mutex;
 use dekopon_model::{
     TurnEvent,
     error::{InferenceError, RequestError},
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage, ModelTool},
 };
-use dekopon_sync::Mutex;
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::time::Instant;
 

@@ -48,7 +48,8 @@ pub struct StatusResource;
 
 #[derive(Debug, Default)]
 pub(crate) struct SpawnState {
-    pub(crate) upcalls: Option<dekopon_sync::Sender<UpcallRequest, dekopon_sync::Backpressure>>,
+    pub(crate) upcalls:
+        Option<dekopon_concurrency::Sender<UpcallRequest, dekopon_concurrency::Backpressure>>,
     max_script_bytes: usize,
     generation: u64,
     child: Option<Child>,
@@ -72,7 +73,9 @@ impl Drop for Child {
 
 impl SpawnState {
     pub(crate) fn invoke(
-        upcalls: Option<dekopon_sync::Sender<UpcallRequest, dekopon_sync::Backpressure>>,
+        upcalls: Option<
+            dekopon_concurrency::Sender<UpcallRequest, dekopon_concurrency::Backpressure>,
+        >,
         max_script_bytes: usize,
     ) -> Self {
         Self {
@@ -359,7 +362,7 @@ mod tests {
                 SettingsState::describe(),
             )
             .unwrap();
-        let (send, mut receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
+        let (send, mut receive) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
         store.data_mut().spawn = SpawnState::invoke(Some(send), 4);
         let oversized = store
             .data_mut()
@@ -424,7 +427,7 @@ mod tests {
                 SettingsState::describe(),
             )
             .unwrap();
-        let (send, mut receive) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
+        let (send, mut receive) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
         store.data_mut().spawn = SpawnState::invoke(Some(send), 32);
         let (parent, mut feeder) = std::os::unix::net::UnixStream::pair().unwrap();
         parent.set_nonblocking(true).unwrap();

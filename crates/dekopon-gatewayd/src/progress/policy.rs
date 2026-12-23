@@ -159,8 +159,8 @@ struct TerminalRequest {
 struct Coordination {
     state: AtomicU8,
     changed: Notify,
-    accepted: dekopon_sync::Mutex<Option<String>>,
-    posts: dekopon_sync::Mutex<Vec<PostReceipt>>,
+    accepted: dekopon_concurrency::Mutex<Option<String>>,
+    posts: dekopon_concurrency::Mutex<Vec<PostReceipt>>,
 }
 
 impl Default for Coordination {
@@ -168,8 +168,8 @@ impl Default for Coordination {
         Self {
             state: AtomicU8::default(),
             changed: Notify::new(),
-            accepted: dekopon_sync::Mutex::new("progress.accepted", None),
-            posts: dekopon_sync::Mutex::new("progress.posts", Vec::new()),
+            accepted: dekopon_concurrency::Mutex::new("progress.accepted", None),
+            posts: dekopon_concurrency::Mutex::new("progress.posts", Vec::new()),
         }
     }
 }
@@ -299,7 +299,8 @@ impl ProgressPolicy {
             session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
             ..ProgressCounters::default()
         });
-        let (events_tx, events_rx) = dekopon_sync::Queue::refusing("progress.events", EVENT_QUEUE);
+        let (events_tx, events_rx) =
+            dekopon_concurrency::Queue::refusing("progress.events", EVENT_QUEUE);
         let card = active_stream(
             inputs.driver.as_ref(),
             inputs.settings,
@@ -355,7 +356,7 @@ impl ProgressPolicy {
         self.seal();
         let (done, wait) = oneshot::channel();
         let mut delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
-            dekopon_sync::wait("progress.terminal", wait)
+            dekopon_concurrency::wait("progress.terminal", wait)
                 .await
                 .unwrap_or(Delivery::NotDelivered)
         } else {
@@ -1955,7 +1956,7 @@ impl Live {
         Delivery::of(result)
     }
 
-    fn drain_plan(&mut self, events: &mut dekopon_sync::Receiver<QueuedEvent>) {
+    fn drain_plan(&mut self, events: &mut dekopon_concurrency::Receiver<QueuedEvent>) {
         let Some(plan) = &mut self.plan else { return };
         // The terminal request can overtake the last authorized step in the progress queue.
         events.close();
@@ -2138,7 +2139,7 @@ fn ended(partial: &str, ending: &str) -> String {
 
 async fn run(
     pending: Pending,
-    mut events: dekopon_sync::Receiver<QueuedEvent>,
+    mut events: dekopon_concurrency::Receiver<QueuedEvent>,
     text: watch::Receiver<StreamedText>,
     mut terminal: oneshot::Receiver<TerminalRequest>,
     cancellation: SessionCancellation,
@@ -2213,7 +2214,7 @@ async fn run(
 
 async fn run_live(
     mut surface: Live,
-    mut events: dekopon_sync::Receiver<QueuedEvent>,
+    mut events: dekopon_concurrency::Receiver<QueuedEvent>,
     mut text: watch::Receiver<StreamedText>,
     mut terminal: oneshot::Receiver<TerminalRequest>,
     cancellation: &SessionCancellation,

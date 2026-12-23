@@ -7,9 +7,9 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use dekopon_gatewayd::cli;
 #[cfg(unix)]
-use dekopon_sync::offload;
+use dekopon_concurrency::offload;
+use dekopon_gatewayd::cli;
 #[cfg(unix)]
 mod auth;
 #[cfg(unix)]
@@ -164,7 +164,7 @@ fn main() -> ExitCode {
         }
     };
     match bounded_runtime(builder, BLOCKING_EXIT_TIMEOUT, async {
-        dekopon_sync::Pool::install("gatewayd.blocking", blocking_threads(&cli));
+        dekopon_concurrency::Pool::install("gatewayd.blocking", blocking_threads(&cli));
         serve(config, cli.shell_threads.get(), log).await
     }) {
         Ok(code) => code,
@@ -565,7 +565,7 @@ async fn serve(
         tokio::select! {
             biased;
             result = serving => result,
-            never = dekopon_sync::report() => match never {},
+            never = dekopon_concurrency::report() => match never {},
         }
     } else {
         serving.await

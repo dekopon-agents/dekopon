@@ -21,7 +21,7 @@ use crate::{
 pub(crate) struct FauxlackTransport {
     name: String,
     driver: Arc<Driver>,
-    receiver: Option<dekopon_sync::Receiver<Message>>,
+    receiver: Option<dekopon_concurrency::Receiver<Message>>,
 }
 struct Driver {
     server: Server,

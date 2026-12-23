@@ -23,6 +23,7 @@ use dekopon_broker_protocol::DerivedAsset;
 use dekopon_capability::{
     AuthorizedInvocation, ChatSlotValues, ExecutionConstraints, StorageInterface,
 };
+use dekopon_concurrency::offload;
 use dekopon_core::{CallUsage, CapabilityId, ProviderId};
 use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
@@ -31,7 +32,6 @@ pub use dekopon_provider_sdk::{
 use dekopon_storage_host::{
     StorageEvidence, StorageFailureClass, StorageGrant, StorageHost, StorageLimits,
 };
-use dekopon_sync::offload;
 pub use host::ProviderConflicts;
 use host::{
     CommandExport, CommandExportProblem, ConflictScan, EngineError, RUN_COMMAND_EXPORT,
@@ -1513,7 +1513,7 @@ impl BrokerWasmProvider {
             && let Some(hold) = hold
             && data.storage.holds_commits()
         {
-            match dekopon_sync::wait(
+            match dekopon_concurrency::wait(
                 "broker.held_commit",
                 hold.wait(usage, clock.remaining(operation_timeout, started)),
             )

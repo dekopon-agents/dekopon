@@ -55,8 +55,8 @@ async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
     });
     tracing::debug!(target: "job", "job.started");
     tracing::info!(target: "meter", "meter");
-    let report = dekopon_sync::report();
-    dekopon_sync::wait("test.gateway", std::future::ready(())).await;
+    let report = dekopon_concurrency::report();
+    dekopon_concurrency::wait("test.gateway", std::future::ready(())).await;
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(3601), report)
             .await

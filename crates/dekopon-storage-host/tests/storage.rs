@@ -2174,7 +2174,7 @@ fn a_generation_lease_timeout_releases_the_base_for_retry() {
     let first = grant();
     let base = only_base(&root);
     let lease = base.join(generations(&base).remove(0)).join("lease.lock");
-    let lock = dekopon_sync::FileLock::new("test.generation", Duration::ZERO, None);
+    let lock = dekopon_concurrency::FileLock::new("test.generation", Duration::ZERO, None);
     let take = || lock.try_acquire(fs::File::open(&lease).unwrap(), None);
     let holder = take().unwrap();
     let start = Instant::now();
@@ -2185,7 +2185,7 @@ fn a_generation_lease_timeout_releases_the_base_for_retry() {
     let handle = host.begin(grant()).unwrap();
     assert!(matches!(
         take(),
-        Err(dekopon_sync::FileLockError::Refused(_))
+        Err(dekopon_concurrency::FileLockError::Refused(_))
     ));
     handle.finish_read().unwrap();
     drop(take().unwrap());

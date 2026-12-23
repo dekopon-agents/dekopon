@@ -247,7 +247,7 @@ async fn replay(
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), transport.driver())])),
     );
 
-    let (send, receive) = dekopon_sync::Queue::refusing("gateway.inbound", 2);
+    let (send, receive) = dekopon_concurrency::Queue::refusing("gateway.inbound", 2);
     for (index, sender) in order.into_iter().enumerate() {
         let message = next_message(&mut transport).await;
         assert_eq!(
@@ -539,7 +539,7 @@ async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvi
                 Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
             )])),
         );
-        let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 8);
+        let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 8);
         let gateway_task = tokio::spawn(gateway.serve(
             receiver,
             std::future::pending(),

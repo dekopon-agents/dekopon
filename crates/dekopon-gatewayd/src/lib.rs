@@ -54,9 +54,9 @@ use std::{
 };
 
 use dekopon_broker_protocol::BrokerClient;
+use dekopon_concurrency::{Backpressure, Sender, offload};
 use dekopon_config::LocalCatalog;
 use dekopon_process::ShellThreads;
-use dekopon_sync::{Backpressure, Sender, offload};
 use thiserror::Error;
 use tokio::task::JoinSet;
 
@@ -247,7 +247,8 @@ where
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     let mut asset_fetchers: HashMap<String, Arc<dyn AssetFetcher>> = HashMap::new();
     let mut thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>> = HashMap::new();
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
+    let (sender, receiver) =
+        dekopon_concurrency::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
     let mut readers = JoinSet::new();
     for transport in built_transports {
         let transport = register_transport(
@@ -349,8 +350,11 @@ where
     }
     let thread_owner = threads::Owner::new(shell_threads);
     let runner = Arc::new(SessionRunner {
-        pending_notices: dekopon_sync::Mutex::new("session.pending_notices", Default::default()),
-        sealed_conversations: dekopon_sync::Mutex::new(
+        pending_notices: dekopon_concurrency::Mutex::new(
+            "session.pending_notices",
+            Default::default(),
+        ),
+        sealed_conversations: dekopon_concurrency::Mutex::new(
             "session.sealed_conversations",
             Default::default(),
         ),

@@ -553,7 +553,7 @@ pub struct Deadline(Duration);
 
 /// ```compile_fail,E0308
 /// # async fn acquire() {
-/// let lock = dekopon_sync::AsyncMutex::backpressure("example", ());
+/// let lock = dekopon_concurrency::AsyncMutex::backpressure("example", ());
 /// if let Err(refused) = lock.lock().await { drop(refused); }
 /// # }
 /// ```

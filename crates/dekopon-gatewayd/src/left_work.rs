@@ -5,10 +5,10 @@ use dekopon_broker_protocol::{
     Attestation, ChildUsage, ClientError, Conversation, InvocationOutcome, InvocationRequest,
     InvokeAssets, LeftWork as Declared, Streams, UpcallExit, WorkLogin, WorkPhase, WorkSink,
 };
+use dekopon_concurrency::Mutex;
 use dekopon_core::{
     AgentId, CapabilityId, InvocationId, SecretDrn, SecretUseProposal, Subject, TransportId,
 };
-use dekopon_sync::Mutex;
 use futures_util::StreamExt as _;
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};

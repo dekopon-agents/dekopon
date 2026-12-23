@@ -438,7 +438,7 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
         "dev".to_owned(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )]));
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(crate::serve(
         Arc::clone(&runner),
@@ -632,7 +632,7 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
         "dev".to_owned(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )]));
-    let (sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(
         crate::serve(
@@ -902,7 +902,7 @@ async fn a_job_with_no_matching_route_drops_the_notice_once() {
         "dev".to_owned(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )]));
-    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(
         crate::serve(
@@ -2157,7 +2157,7 @@ fn serve_shutdown_cancels_a_sleeping_job_whose_thread_exits_within_two_seconds()
             "dev".to_owned(),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )]));
-        let (transport, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+        let (transport, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
         let service = tokio::spawn(crate::serve(
             Arc::clone(&runner),
             routes,
@@ -2651,7 +2651,7 @@ async fn a_job_started_after_shutdown_runs_in_the_turn_or_probe() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )]));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let (transport, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (transport, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let service = tokio::spawn(crate::serve(
         Arc::clone(&runner),
         routes,

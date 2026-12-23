@@ -7,11 +7,11 @@ use std::{
     process::{Child, ExitStatus},
 };
 
+use dekopon_concurrency::{OffloadError, offload};
 use dekopon_core::{
     Redacted,
     private_file::{PrivateFileError, replace_private_file},
 };
-use dekopon_sync::{OffloadError, offload};
 use pty_process::blocking::Pty;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},

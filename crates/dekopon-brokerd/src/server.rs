@@ -19,12 +19,12 @@ use dekopon_broker_protocol::{
     GenerationOutcome, InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope,
     ResponseEnvelope, Streams, TraceParent, UpcallExit, WorkLogin, write_frame,
 };
+use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
     SecretDrn, SecretUseProposal, retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
-use dekopon_sync::{Refuse, Semaphore};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
@@ -617,7 +617,7 @@ async fn handle(
                     let held = match session {
                         None => Ok(None),
                         Some(Err(error)) => Err(error),
-                        Some(Ok(hold)) => dekopon_sync::offload(hold)
+                        Some(Ok(hold)) => dekopon_concurrency::offload(hold)
                             .await
                             .map_err(io::Error::other)
                             .and_then(|result| result.map(Some).map_err(io::Error::other)),
@@ -828,7 +828,7 @@ async fn handle(
             }
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
+            let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
             let (hold, held) = if hold_commit {
                 let (held, signal) = oneshot::channel();
                 let (write, decision) = oneshot::channel();
@@ -910,7 +910,7 @@ async fn handle(
             let parent = invocation.id.clone();
             let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
-            let (upcalls, requests) = dekopon_sync::Queue::backpressure("broker.upcalls", 1);
+            let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
                 .invoke(
                     context,
@@ -1145,7 +1145,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        requests: dekopon_sync::Receiver<UpcallRequest>,
+        requests: dekopon_concurrency::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
     ) -> F::Output {
         self.converse_holding(stream, operation, requests, cancel, None)
@@ -1158,7 +1158,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        mut requests: dekopon_sync::Receiver<UpcallRequest>,
+        mut requests: dekopon_concurrency::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
         mut held: Option<HeldReply>,
     ) -> F::Output {
@@ -1326,7 +1326,7 @@ impl Upcaller<'_> {
             .await
             .map_err(UpcallError::Frame)?;
         drop(streams);
-        let read = dekopon_sync::wait(
+        let read = dekopon_concurrency::wait(
             "broker.upcall_reply",
             stream.read_frame_when_ready::<RequestEnvelope>(self.limits),
         )

@@ -22,10 +22,10 @@ pub enum TryAcquireError {
 }
 
 /// ```compile_fail,E0599
-/// drop(dekopon_sync::Semaphore::refusing("example", 1).acquire());
+/// drop(dekopon_concurrency::Semaphore::refusing("example", 1).acquire());
 /// ```
 /// ```compile_fail,E0599
-/// drop(dekopon_sync::Semaphore::backpressure("example", 1).try_acquire());
+/// drop(dekopon_concurrency::Semaphore::backpressure("example", 1).try_acquire());
 /// ```
 #[derive(Debug)]
 pub struct Semaphore<P> {
@@ -65,6 +65,15 @@ impl Permit {
             raw: self.raw.split(units)?,
             hold: self.hold.as_ref().map(|hold| Box::new(hold.split())),
         })
+    }
+
+    #[track_caller]
+    pub fn merge(&mut self, other: Self) {
+        self.raw.merge(other.raw);
+    }
+
+    pub fn forget(self) {
+        self.raw.forget();
     }
 }
 

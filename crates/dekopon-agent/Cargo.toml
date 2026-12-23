@@ -14,7 +14,7 @@ categories = ["development-tools"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
-dekopon-sync.workspace = true
+dekopon-concurrency.workspace = true
 dekopon-broker-protocol.workspace = true
 dekopon-process.workspace = true
 # Loaded skills: the session shows a model text `dekopon-config` already read and bounded.

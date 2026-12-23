@@ -1,7 +1,7 @@
 use super::*;
 use dekopon_agent::prompt::ScriptRuntime;
 use dekopon_broker_protocol::WorkSink;
-use dekopon_sync::{Backpressure, Sender};
+use dekopon_concurrency::{Backpressure, Sender};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber as _;
@@ -287,7 +287,7 @@ impl Drain {
             if self.requests.send(Request { mode, reply }).await.is_err() {
                 return self.failed();
             }
-            match dekopon_sync::wait("participants.reply", result).await {
+            match dekopon_concurrency::wait("participants.reply", result).await {
                 Ok(batch) => batch,
                 Err(_) => self.failed(),
             }
@@ -305,11 +305,14 @@ impl Drain {
 pub(super) fn channel(
     mapped: bool,
     cancellation: &SessionCancellation,
-) -> (Option<Drain>, Option<dekopon_sync::Receiver<Request>>) {
+) -> (
+    Option<Drain>,
+    Option<dekopon_concurrency::Receiver<Request>>,
+) {
     if !mapped {
         return (None, None);
     }
-    let (requests, receiver) = dekopon_sync::Queue::backpressure("participants.drain", 1);
+    let (requests, receiver) = dekopon_concurrency::Queue::backpressure("participants.drain", 1);
     (
         Some(Drain {
             requests,
@@ -345,7 +348,10 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn start(requests: Option<dekopon_sync::Receiver<Request>>, inputs: Inputs) -> Self {
+    pub(super) fn start(
+        requests: Option<dekopon_concurrency::Receiver<Request>>,
+        inputs: Inputs,
+    ) -> Self {
         let mut tasks = JoinSet::new();
         let stop = requests.map(|mut requests| {
             let (stop, stopped) = oneshot::channel();

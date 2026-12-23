@@ -1,4 +1,4 @@
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
@@ -14,8 +14,8 @@ use std::{
 };
 
 use dekopon_capability::{StorageAccess, StorageRetention};
+use dekopon_concurrency::{KeyedLock, KeyedLockGuard, Refused};
 use dekopon_core::{InvocationId, spool::SpoolInfo};
-use dekopon_sync::{KeyedLock, KeyedLockGuard, Refused};
 
 use crate::{
     RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
@@ -190,7 +190,7 @@ pub enum StageFrom {
 
 #[derive(Debug)]
 struct Shared {
-    _writer_lock: Arc<dekopon_sync::FileLockGuard>,
+    _writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
     ledger: BrokerLedger,
     lock_timeout: Duration,
     max_call_bytes: u64,
@@ -235,7 +235,7 @@ impl Workspace {
     pub(crate) fn boot(
         root: &Path,
         limits: &StorageLimits,
-        writer_lock: Arc<dekopon_sync::FileLockGuard>,
+        writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
     ) -> Result<Arc<Self>, StorageHostError> {
         let config = limits.fs.clone();
         let io_error = |path: &Path| {
@@ -2195,9 +2195,9 @@ mod tests {
         assert!(!capture.text().contains("private-name"));
     }
 
-    pub(super) fn writer_lock() -> Arc<dekopon_sync::FileLockGuard> {
+    pub(super) fn writer_lock() -> Arc<dekopon_concurrency::FileLockGuard> {
         Arc::new(
-            dekopon_sync::FileLock::new("test", Duration::ZERO, None)
+            dekopon_concurrency::FileLock::new("test", Duration::ZERO, None)
                 .try_acquire(tempfile::tempfile().unwrap(), None)
                 .unwrap(),
         )

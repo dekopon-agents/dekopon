@@ -1,4 +1,4 @@
-use dekopon_sync::{FileLock, FileLockError};
+use dekopon_concurrency::{FileLock, FileLockError};
 use sha2::{Digest as _, Sha256};
 use std::{
     ffi::OsStr,

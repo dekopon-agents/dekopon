@@ -7,7 +7,7 @@ pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -4499,14 +4499,20 @@ mod driver_tests {
             agent_status_available: AtomicBool::new(true),
             assistant_status_available: AtomicBool::new(true),
             reaction_available: AtomicBool::new(true),
-            questions: dekopon_sync::Mutex::new("slack.questions", Tracked::new(DEDUP_CAPACITY)),
-            added_reactions: dekopon_sync::Mutex::new(
+            questions: dekopon_concurrency::Mutex::new(
+                "slack.questions",
+                Tracked::new(DEDUP_CAPACITY),
+            ),
+            added_reactions: dekopon_concurrency::Mutex::new(
                 "slack.added_reactions",
                 Tracked::new(MAX_TRACKED_REACTIONS),
             ),
-            answers: dekopon_sync::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
-            posted: dekopon_sync::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
-            progress_cooldown_until: dekopon_sync::Mutex::new("slack.progress_cooldown", None),
+            answers: dekopon_concurrency::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
+            posted: dekopon_concurrency::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
+            progress_cooldown_until: dekopon_concurrency::Mutex::new(
+                "slack.progress_cooldown",
+                None,
+            ),
         }
     }
 

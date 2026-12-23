@@ -779,7 +779,10 @@ async fn stop_waits_for_the_complete_request_frame_and_finishes_before_the_reply
     );
 }
 
-fn send(sender: &dekopon_sync::Sender<TransportEvent, dekopon_sync::Refuse>, msg: InboundMessage) {
+fn send(
+    sender: &dekopon_concurrency::Sender<TransportEvent, dekopon_concurrency::Refuse>,
+    msg: InboundMessage,
+) {
     sender
         .try_send(TransportEvent::Message(Box::new(msg)))
         .unwrap();
@@ -791,7 +794,7 @@ fn start_gateway(
     identity: Option<TransportIdentity>,
     driver: Arc<dyn ChatDriver>,
 ) -> (
-    dekopon_sync::Sender<TransportEvent, dekopon_sync::Refuse>,
+    dekopon_concurrency::Sender<TransportEvent, dekopon_concurrency::Refuse>,
     tokio::task::JoinHandle<crate::ServeOutcome>,
 ) {
     let gateway = Gateway::serving(
@@ -805,7 +808,7 @@ fn start_gateway(
         ),
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
     );
-    let (sender, receiver) = dekopon_sync::Queue::refusing("gateway.inbound", 8);
+    let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
     let task = tokio::spawn(gateway.serve(
         receiver,
         std::future::pending(),
@@ -816,7 +819,7 @@ fn start_gateway(
 }
 
 async fn finish_gateway(
-    sender: dekopon_sync::Sender<TransportEvent, dekopon_sync::Refuse>,
+    sender: dekopon_concurrency::Sender<TransportEvent, dekopon_concurrency::Refuse>,
     task: tokio::task::JoinHandle<crate::ServeOutcome>,
 ) {
     drop(sender);

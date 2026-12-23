@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use dekopon_sync::Semaphore;
+use dekopon_concurrency::Semaphore;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use sha2::Sha256;

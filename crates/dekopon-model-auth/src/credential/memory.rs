@@ -1,7 +1,7 @@
 use std::{fmt, future::Future, io, sync::Arc, time::Duration};
 
+use dekopon_concurrency::{Mutex, Permit};
 use dekopon_core::Redacted;
-use dekopon_sync::{Mutex, Permit};
 use futures_util::future::BoxFuture;
 
 use super::{

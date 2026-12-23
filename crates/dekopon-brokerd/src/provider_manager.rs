@@ -17,6 +17,7 @@ use dekopon_broker_host::{
     CompiledCacheMode, LoadedProviderMetadata, LockedProviderSource,
 };
 use dekopon_capability::EffectKind;
+use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, offload};
 use dekopon_core::{
     AncestorOwners, AncestorPolicy, CapabilityId, FileHygieneError, FileTier, ProviderId,
     check_trusted_ancestors, check_trusted_metadata,
@@ -27,7 +28,6 @@ use dekopon_core::{
     read_trusted_file,
     yaml::{self, YamlError},
 };
-use dekopon_sync::{FileLock, FileLockError, FileLockGuard, offload};
 use futures_util::{StreamExt as _, stream};
 use http_auth::parser::ChallengeParser;
 use reqwest::{
@@ -1400,7 +1400,7 @@ async fn load_registry_ca_bundle(
 struct RegistryClient {
     client: reqwest::Client,
     plaintext: BTreeSet<String>,
-    tokens: Arc<dekopon_sync::Mutex<BTreeMap<String, RegistryToken>>>,
+    tokens: Arc<dekopon_concurrency::Mutex<BTreeMap<String, RegistryToken>>>,
 }
 
 #[derive(Clone)]
@@ -1526,7 +1526,10 @@ impl RegistryClient {
         Ok(Self {
             client,
             plaintext: allowed,
-            tokens: Arc::new(dekopon_sync::Mutex::new("registry.tokens", BTreeMap::new())),
+            tokens: Arc::new(dekopon_concurrency::Mutex::new(
+                "registry.tokens",
+                BTreeMap::new(),
+            )),
         })
     }
 
@@ -2039,7 +2042,7 @@ struct ProviderStore {
     root: PathBuf,
     sha256: PathBuf,
     uid: u32,
-    usage: dekopon_sync::Mutex<StoreUsage>,
+    usage: dekopon_concurrency::Mutex<StoreUsage>,
     capacity_changed: tokio::sync::Notify,
 }
 
@@ -2092,7 +2095,7 @@ impl ProviderStore {
             root,
             sha256,
             uid: expected_uid,
-            usage: dekopon_sync::Mutex::new("registry.usage", Default::default()),
+            usage: dekopon_concurrency::Mutex::new("registry.usage", Default::default()),
             capacity_changed: tokio::sync::Notify::new(),
         })
     }
@@ -2159,7 +2162,7 @@ impl ProviderStore {
             if let Some(reservation) = self.ensure_capacity(descriptor.size)? {
                 break reservation;
             }
-            dekopon_sync::wait("provider.store_capacity", capacity_changed).await;
+            dekopon_concurrency::wait("provider.store_capacity", capacity_changed).await;
         };
         let temporary = tempfile::Builder::new()
             .prefix(BLOB_TEMPORARY_PREFIX)

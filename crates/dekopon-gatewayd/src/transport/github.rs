@@ -9,8 +9,8 @@ use axum::{
     routing::post,
 };
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
+use dekopon_concurrency::{Mutex, Refuse, Semaphore, Sender};
 use dekopon_core::{AttestedSubject, Redacted};
-use dekopon_sync::{Mutex, Refuse, Semaphore, Sender};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -328,7 +328,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     record_conversation(&receipt, &message.conversation);
     // A closed receiver can drop the ticket synchronously, and its Drop reacquires accepted.
     permit.send(TransportEvent::Delivery(Box::new(message), ticket));
-    match dekopon_sync::wait("github.admission", receiver).await {
+    match dekopon_concurrency::wait("github.admission", receiver).await {
         Ok(Acked::Admitted | Acked::Queued | Acked::Ignored) => {
             webhook::content_free(StatusCode::OK)
         }
@@ -493,7 +493,7 @@ pub(crate) struct GithubTransport {
     name: String,
     bind: std::net::SocketAddr,
     state: StateData,
-    receiver: dekopon_sync::Receiver<TransportEvent>,
+    receiver: dekopon_concurrency::Receiver<TransportEvent>,
     whatsapp: Option<WhatsappTransport>,
     pending_sibling_connect: bool,
     server: tokio::task::JoinSet<()>,
@@ -533,7 +533,7 @@ impl GithubTransport {
         generation: CurrentGeneration,
         whatsapp: Option<WhatsappTransport>,
     ) -> Self {
-        let (sender, receiver) = dekopon_sync::Queue::refusing("github.deliveries", QUEUE);
+        let (sender, receiver) = dekopon_concurrency::Queue::refusing("github.deliveries", QUEUE);
         let pending_sibling_connect = whatsapp.is_some();
         Self {
             name: name.clone(),
@@ -666,19 +666,19 @@ pub(crate) mod tests {
     use axum::body::Body;
     use serde_json::json;
 
-    pub(super) fn state() -> (StateData, dekopon_sync::Receiver<TransportEvent>) {
-        let (sender, receiver) = dekopon_sync::Queue::refusing("github.deliveries", 1);
+    pub(super) fn state() -> (StateData, dekopon_concurrency::Receiver<TransportEvent>) {
+        let (sender, receiver) = dekopon_concurrency::Queue::refusing("github.deliveries", 1);
         (
             StateData {
                 name: "github".into(),
                 secret: Arc::new(Redacted::new(b"secret".to_vec())),
                 generation: CurrentGeneration::boot(Arc::default(), Arc::default()),
                 sender,
-                accepted: Arc::new(dekopon_sync::Mutex::new(
+                accepted: Arc::new(dekopon_concurrency::Mutex::new(
                     "github.accepted",
                     SeenIds::new(RECENT_DELIVERIES),
                 )),
-                refusals: Arc::new(dekopon_sync::Mutex::new(
+                refusals: Arc::new(dekopon_concurrency::Mutex::new(
                     "github.refusals",
                     RefusalLog::default(),
                 )),
@@ -688,7 +688,7 @@ pub(crate) mod tests {
         )
     }
 
-    async fn routed_state() -> (StateData, dekopon_sync::Receiver<TransportEvent>) {
+    async fn routed_state() -> (StateData, dekopon_concurrency::Receiver<TransportEvent>) {
         let directory = crate::tests::temporary();
         std::fs::write(
             directory.path().join("dekopon.yaml"),
@@ -1285,7 +1285,7 @@ pub(crate) mod tests {
     async fn duplicate_and_queue_full_never_record_unaccepted_identity() {
         use dekopon_test_support::Record;
         let (mut state, _unused) = routed_state().await;
-        let (sender, mut receiver) = dekopon_sync::Queue::refusing("github.deliveries", 1);
+        let (sender, mut receiver) = dekopon_concurrency::Queue::refusing("github.deliveries", 1);
         state.sender = sender;
         let (capture, _guard) = crate::tests::capture_spans();
         let body = serde_json::to_vec(&pr()).expect("signed JSON");

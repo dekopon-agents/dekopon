@@ -86,7 +86,7 @@ struct StreamBody {
     dispatch: tracing::Dispatch,
     parts: VecDeque<Part>,
     active: Option<ActiveFile>,
-    pending: Option<dekopon_sync::Offload<Completed<Result<Chunk, AssetIoError>>>>,
+    pending: Option<dekopon_concurrency::Offload<Completed<Result<Chunk, AssetIoError>>>>,
     remaining: u64,
     upload: Arc<Upload>,
 }

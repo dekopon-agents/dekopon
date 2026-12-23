@@ -22,6 +22,8 @@ use dekopon_broker_protocol::{
     ClientError, Conversation, ConversationKind, DeliveredAnswer, DeliveredTurnRequest,
     DeliveryIdentity, FrameLimits, InvocationOutcome, ResolvedBrokerSocket, TraceParent, Trigger,
 };
+use dekopon_concurrency::Mutex;
+use dekopon_concurrency::offload;
 use dekopon_config::Skill;
 use dekopon_core::{AgentId, AttestedSubject, Subject};
 use dekopon_model::{
@@ -36,8 +38,6 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
-use dekopon_sync::Mutex;
-use dekopon_sync::offload;
 use thiserror::Error;
 use tokio::sync::{mpsc::unbounded_channel, watch};
 

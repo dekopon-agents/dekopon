@@ -20,6 +20,7 @@ use dekopon_capability::{
     AssetConstraints, ChatSlot, ChatSlotValues, ExecutionConstraints, HttpConstraints,
     ProposedInvocation, RequestTemplate, StorageAccess, broker::AuthorizationGate,
 };
+use dekopon_concurrency::offload;
 use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId};
 use dekopon_http_host::{LoopbackHttpsPin, PolicyViolation, test_transport::Transport};
 use dekopon_provider_sdk::provider::{
@@ -27,7 +28,6 @@ use dekopon_provider_sdk::provider::{
     NativeStdio, NativeWorkspace, Port, Provider, Request, Response, StreamedRequest,
     StreamedResponse,
 };
-use dekopon_sync::offload;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -452,7 +452,7 @@ impl<P: Provider> Run<P> {
             Some((end, feeder)) => (Some(end.into()), Some(feeder)),
             None => (None, None),
         };
-        let (upcalls, answers) = dekopon_sync::Queue::backpressure("testkit.upcalls", 1);
+        let (upcalls, answers) = dekopon_concurrency::Queue::backpressure("testkit.upcalls", 1);
         assets.streams = Some(dekopon_broker_host::Streams {
             stdin: stdin_end,
             stdout: host_end.into(),
@@ -532,7 +532,7 @@ fn capture_stdout(
     stdout: std::os::unix::net::UnixStream,
     close_after: Option<usize>,
 ) -> (
-    dekopon_sync::Offload<std::io::Result<Vec<u8>>>,
+    dekopon_concurrency::Offload<std::io::Result<Vec<u8>>>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
     let (closed, ready) = tokio::sync::oneshot::channel();
@@ -565,7 +565,7 @@ struct Answered {
 }
 
 async fn answer_upcalls(
-    mut upcalls: dekopon_sync::Receiver<UpcallRequest>,
+    mut upcalls: dekopon_concurrency::Receiver<UpcallRequest>,
     mut scripts: VecDeque<ChildScript>,
 ) -> Result<Answered, HarnessError> {
     let mut answered = Answered::default();

@@ -197,7 +197,7 @@ fn next_at_waits_behind_the_wake_state_holder_committing_a_change() {
         assert_eq!(store.next_at(), Some(now + Duration::from_secs(1)));
         return;
     }
-    drop(dekopon_sync::report());
+    drop(dekopon_concurrency::report());
     let writer = CaptureLayer::new();
     let reader = CaptureLayer::new();
     let wait_site = |capture: &CaptureLayer, name: &str| {
@@ -1021,7 +1021,7 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
         ModelScript::forbidden(),
         &store,
     );
-    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
+    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(crate::serve(
         runner,

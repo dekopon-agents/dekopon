@@ -52,18 +52,18 @@ impl Activity {
     }
 
     pub(super) fn live(&mut self) -> bool {
-        let lock = dekopon_sync::FileLock::new("workspace.session", Duration::ZERO, None);
+        let lock = dekopon_concurrency::FileLock::new("workspace.session", Duration::ZERO, None);
         let probe = File::open(self.directory.join("live"))
-            .map_err(dekopon_sync::FileLockError::Io)
+            .map_err(dekopon_concurrency::FileLockError::Io)
             .and_then(|file| lock.try_acquire(file, None));
         let _guard = match probe {
-            Err(dekopon_sync::FileLockError::Refused(_)) => return true,
-            Err(dekopon_sync::FileLockError::Io(error))
+            Err(dekopon_concurrency::FileLockError::Refused(_)) => return true,
+            Err(dekopon_concurrency::FileLockError::Io(error))
                 if error.kind() == io::ErrorKind::NotFound =>
             {
                 None
             }
-            Err(dekopon_sync::FileLockError::Io(error)) => {
+            Err(dekopon_concurrency::FileLockError::Io(error)) => {
                 crate::trace_io_failure(&error);
                 return true;
             }

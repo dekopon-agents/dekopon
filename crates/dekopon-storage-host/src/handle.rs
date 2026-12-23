@@ -6,7 +6,7 @@ use crate::{
     quota::{QuotaLedger, Reservation},
 };
 use dekopon_capability::{StorageAccess, StorageInterface};
-use dekopon_sync::{FileLock, FileLockGuard};
+use dekopon_concurrency::{FileLock, FileLockGuard};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
@@ -106,7 +106,7 @@ pub struct StorageHandle {
     lease: Option<FileLockGuard>,
     finalized: bool,
     failed: bool,
-    _writer_lock: Arc<dekopon_sync::FileLockGuard>,
+    _writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
 }
 
 impl std::fmt::Debug for StorageHandle {
@@ -119,7 +119,7 @@ impl StorageHandle {
     pub(crate) fn begin(
         grant: StorageGrant,
         ledger: Arc<QuotaLedger>,
-        writer_lock: Arc<dekopon_sync::FileLockGuard>,
+        writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
     ) -> Result<Self, StorageHostError> {
         let crate::GrantTarget::Namespace(namespace) = grant.target else {
             return Err(StorageHostError::InvalidArgument);

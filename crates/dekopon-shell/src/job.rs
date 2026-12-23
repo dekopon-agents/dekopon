@@ -266,13 +266,13 @@ pub trait JobControl: Send + Sync {
 }
 
 pub(crate) struct LocalJobs {
-    rows: dekopon_sync::Mutex<BTreeMap<JobId, (JobSummary, Arc<JobResult>)>>,
+    rows: dekopon_concurrency::Mutex<BTreeMap<JobId, (JobSummary, Arc<JobResult>)>>,
 }
 
 impl Default for LocalJobs {
     fn default() -> Self {
         Self {
-            rows: dekopon_sync::Mutex::new("shell.jobs", BTreeMap::new()),
+            rows: dekopon_concurrency::Mutex::new("shell.jobs", BTreeMap::new()),
         }
     }
 }

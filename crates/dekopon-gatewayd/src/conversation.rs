@@ -1,4 +1,4 @@
-use dekopon_sync::Mutex;
+use dekopon_concurrency::Mutex;
 use std::{
     borrow::Cow,
     collections::HashMap,

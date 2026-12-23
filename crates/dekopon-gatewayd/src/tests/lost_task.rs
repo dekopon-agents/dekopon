@@ -23,7 +23,7 @@ pub(super) async fn cold_asset_broker(
                 .unwrap();
             if let BrokerRequest::Run { assets, .. } = &request.request {
                 assert_eq!(assets.len(), 1);
-                dekopon_sync::offload(move || consume(inputs))
+                dekopon_concurrency::offload(move || consume(inputs))
                     .await
                     .unwrap();
             }
