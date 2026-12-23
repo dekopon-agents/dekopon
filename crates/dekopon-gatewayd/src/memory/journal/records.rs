@@ -825,6 +825,7 @@ impl Journal {
     ) -> Result<Adopted, JournalError> {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
+        let mut assets = super::AssetSync::new(self);
         let mut adopted = Adopted::default();
         let mut spools = Vec::new();
         let mut requeued = Vec::new();
@@ -838,6 +839,7 @@ impl Journal {
         let path = self.path(into);
         let held = match self.record_snapshot(into, false) {
             Err(JournalError::Corrupt) => {
+                assets.changed.insert(into.to_owned());
                 super::reset_file(&path);
                 None
             }
@@ -874,6 +876,7 @@ impl Journal {
             return Ok(adopted);
         }
         let next_asset_id = order_room_rows(&mut rows)?;
+        assets.changed.insert(into.to_owned());
         let destination = held.as_ref().and_then(|snapshot| snapshot.records.last());
         let first = held
             .as_ref()
@@ -967,7 +970,7 @@ impl Journal {
             tasks: requeued,
         });
         if let Some((agent, _)) = into.split_once('/') {
-            self.enforce_agent_cap(agent, requeue, &mut retired)?;
+            self.enforce_agent_cap(agent, requeue, &mut assets, &mut retired)?;
         }
         Ok(adopted)
     }
