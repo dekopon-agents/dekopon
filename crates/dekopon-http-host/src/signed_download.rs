@@ -1,7 +1,10 @@
 use super::{
     BufferedHttpClient, ErrorCode, Header, HttpCallEvidence, HttpError, Request, Response,
 };
-use crate::asset::{AssetDirectory, AssetFile};
+use crate::{
+    asset::{AssetDirectory, AssetFile},
+    body::BufferedBody,
+};
 use dekopon_capability::{HttpConstraints, SignedDownload};
 use reqwest::{Method, Url};
 use tokio::time::timeout_at;
@@ -883,37 +886,31 @@ impl ApiRedactor {
     pub(super) fn push(
         &mut self,
         bytes: &[u8],
-        output: &mut Vec<u8>,
-        maximum: u64,
+        output: &mut BufferedBody,
     ) -> Result<(), HttpError> {
         self.pending.extend_from_slice(bytes);
         if self.pending.len() < self.overlap + super::stream::CHUNK_BYTES {
             return Ok(());
         }
-        self.render(self.pending.len() - self.overlap, output, maximum)
+        self.render(self.pending.len() - self.overlap, output)
     }
 
-    pub(super) fn finish(&mut self, output: &mut Vec<u8>, maximum: u64) -> Result<(), HttpError> {
-        self.render(self.pending.len(), output, maximum)
+    pub(super) fn finish(&mut self, output: &mut BufferedBody) -> Result<(), HttpError> {
+        self.render(self.pending.len(), output)
     }
 
-    fn render(
-        &mut self,
-        ready: usize,
-        output: &mut Vec<u8>,
-        maximum: u64,
-    ) -> Result<(), HttpError> {
+    fn render(&mut self, ready: usize, output: &mut BufferedBody) -> Result<(), HttpError> {
         let mut consumed = 0;
         for found in self.matcher.find_iter(&self.pending) {
             if found.start() >= ready {
                 break;
             }
-            append_redacted(output, &self.pending[consumed..found.start()], maximum)?;
-            append_redacted(output, b"[redacted]", maximum)?;
+            append_redacted(output, &self.pending[consumed..found.start()])?;
+            append_redacted(output, b"[redacted]")?;
             consumed = found.end();
         }
         if consumed < ready {
-            append_redacted(output, &self.pending[consumed..ready], maximum)?;
+            append_redacted(output, &self.pending[consumed..ready])?;
             consumed = ready;
         }
         self.pending.drain(..consumed);
@@ -928,15 +925,14 @@ fn split_secret_part(bytes: &[u8], separator: u8) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-fn append_redacted(output: &mut Vec<u8>, bytes: &[u8], maximum: u64) -> Result<(), HttpError> {
-    if (output.len() as u64).saturating_add(bytes.len() as u64) > maximum {
+fn append_redacted(output: &mut BufferedBody, bytes: &[u8]) -> Result<(), HttpError> {
+    if !output.fits(bytes.len()) {
         return Err(super::http_error(
             ErrorCode::ResponseTooLarge,
             "redacted response exceeds the authorized byte limit",
         ));
     }
-    output.extend_from_slice(bytes);
-    Ok(())
+    output.append(bytes)
 }
 
 pub(super) fn redact_api_locations(headers: &mut [Header]) {
@@ -1734,19 +1730,15 @@ mod tests {
                 value: b"https://storage.test/log?sig=private-query&other=private-query-long#private-fragment".to_vec(),
             }];
             let mut redactor = ApiRedactor::new(&mut headers).unwrap();
-            let mut output = Vec::new();
+            let mut output = BufferedBody::new(131072, None);
             let prefix = vec![b'.'; super::super::stream::CHUNK_BYTES - split];
-            redactor.push(&prefix, &mut output, 131072).unwrap();
-            redactor
-                .push(&source[..split], &mut output, 131072)
-                .unwrap();
-            redactor
-                .push(&source[split..], &mut output, 131072)
-                .unwrap();
-            redactor.finish(&mut output, 131072).unwrap();
+            redactor.push(&prefix, &mut output).unwrap();
+            redactor.push(&source[..split], &mut output).unwrap();
+            redactor.push(&source[split..], &mut output).unwrap();
+            redactor.finish(&mut output).unwrap();
             let mut expected = prefix;
             expected.extend_from_slice(b"before [redacted] [redacted] [redacted] after");
-            assert_eq!(output, expected);
+            assert_eq!(output.into_bytes(), expected);
             assert!(redactor.pending.is_empty());
         }
     }
@@ -1758,13 +1750,13 @@ mod tests {
             value: b"https://storage.test/log?sig=x".to_vec(),
         }];
         let mut redactor = ApiRedactor::new(&mut headers).unwrap();
-        let mut output = Vec::new();
-        redactor.push(b"xxxx", &mut output, 16).unwrap();
+        let mut output = BufferedBody::new(16, None);
+        redactor.push(b"xxxx", &mut output).unwrap();
         assert_eq!(
-            redactor.finish(&mut output, 16).unwrap_err().code,
+            redactor.finish(&mut output).unwrap_err().code,
             ErrorCode::ResponseTooLarge
         );
-        assert!(output.len() <= 16);
+        assert!(output.into_bytes().len() <= 16);
     }
 
     async fn reflected_api(status: u16) -> (Response, Vec<HttpCallEvidence>) {
