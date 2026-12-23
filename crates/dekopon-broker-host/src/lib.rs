@@ -69,8 +69,9 @@ mod test_component_memo;
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    RequestRefusal, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
+    AssertionScope, Header as HttpHeader, HttpHostCeilings, HttpRequestFacts, PolicyViolation,
+    ReachableDestinationSettings, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
+    RequestRules, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
     vm_login_message,
 };
 pub use http::{
@@ -2115,6 +2116,15 @@ impl BrokerProviderRegistry {
             extra_ca_bundles: &runtime.extra_ca_bundles,
             non_public_https: &runtime.non_public_https,
         }
+    }
+
+    #[must_use]
+    pub fn http_ceilings(&self) -> HttpHostCeilings {
+        self.providers
+            .first()
+            .expect("a registry is constructed with at least one provider")
+            .runtime
+            .http_ceilings()
     }
 
     #[must_use]

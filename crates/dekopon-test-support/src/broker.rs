@@ -184,6 +184,7 @@ pub fn next_broker_reply(
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Spools { .. }
+        | BrokerResponse::WouldPass { .. }
         | BrokerResponse::Generation(_)) => {
             return Some((
                 ResponseEnvelope {

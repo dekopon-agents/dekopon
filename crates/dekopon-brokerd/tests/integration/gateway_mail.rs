@@ -7,7 +7,13 @@ use dekopon_policy::{
     HttpRequestFacts, PolicyContext, PolicyRequest, PolicyTarget, RequestBody, SecretSelection,
 };
 
-const CAPABILITIES: [&str; 4] = ["mail.list", "mail.read", "mail.send", "mail.send-across"];
+const CAPABILITIES: [&str; 5] = [
+    "mail.list",
+    "mail.read",
+    "mail.who",
+    "mail.send",
+    "mail.send-across",
+];
 const SECRET: &str = "drn:secret:control/assertion";
 
 fn engine() -> PolicyEngine {
@@ -102,7 +108,7 @@ fn the_example_policy_signs_mail_for_the_agents_that_may_read_it() {
         engine.authorize(request("alice", agent, target)).allowed
     };
     for agent in ["planner", "reviewer"] {
-        for name in ["mail.list", "mail.read"] {
+        for name in ["mail.list", "mail.read", "mail.who"] {
             assert!(
                 engine
                     .authorize(request("alice", agent, capability(name)))

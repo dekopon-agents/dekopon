@@ -1,6 +1,7 @@
 @id("read-own-mail")
 permit(principal == Dekopon::Principal::"alice",
-       action in [Dekopon::Action::"mail.list", Dekopon::Action::"mail.read"],
+       action in [Dekopon::Action::"mail.list", Dekopon::Action::"mail.read",
+                  Dekopon::Action::"mail.who"],
        resource == Dekopon::Provider::"mail")
 when { context.via == "gateway" && ["planner", "reviewer"].contains(context.agent) };
 
@@ -23,5 +24,5 @@ permit(principal == Dekopon::Principal::"alice",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:control/assertion")
 when { context.via == "gateway" && ["planner", "reviewer"].contains(context.agent)
-    && ["mail.list", "mail.read", "mail.send", "mail.send-across"].contains(context.capability)
+    && ["mail.list", "mail.read", "mail.who", "mail.send", "mail.send-across"].contains(context.capability)
     && context.provider == "mail" && context.sink == "httpBearer" };
