@@ -24,7 +24,7 @@ use dekopon_capability::{
 use dekopon_storage_host::{
     Carried, EntryKind, Expect, Failure, FsConfig, GrantContinuity, MAX_LIST_ENTRIES, Op,
     OverrideMatch, Pool, PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QueueError,
-    QuotaLimit, QuotaRefusal, RetentionPolicies, StageFrom, StorageConfigError,
+    QuotaLimit, QuotaRefusal, RetentionPolicies, RetiredWorkspace, StageFrom, StorageConfigError,
     StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
     WorkspaceSession,
 };
@@ -2286,36 +2286,109 @@ fn channel(host: &StorageHost, channel: &str) -> Arc<Pool> {
 }
 
 #[test]
-fn only_an_explicit_positive_reclaim_budget_permits_retirement() {
-    for old in [
-        "{}",
-        r#"{"maxTotalBytes":4,"perPool":{"maxBytes":4,"maxFileBytes":4}}"#,
+fn reclaiming_starts_at_25_gib_unless_a_size_or_zero_is_configured() {
+    const GIB: u64 = 1024 * MIB;
+    for (config, idle, kept) in [
+        (r#"{"minFreeDiskBytes":0}"#, 25 * GIB, false),
+        (r#"{"minFreeDiskBytes":0}"#, 25 * GIB - 1, true),
+        (
+            r#"{"minFreeDiskBytes":0,"reclaimBudgetBytes":26843545601}"#,
+            25 * GIB,
+            true,
+        ),
+        (r#"{"minFreeDiskBytes":0,"reclaimBudgetBytes":4}"#, 4, false),
+        (
+            r#"{"minFreeDiskBytes":0,"reclaimBudgetBytes":0}"#,
+            25 * GIB,
+            true,
+        ),
+        (
+            r#"{"minFreeDiskBytes":0,"maxTotalBytes":4,"perPool":{"maxBytes":4,"maxFileBytes":4}}"#,
+            4,
+            false,
+        ),
     ] {
         let fixture = Fixture::new();
-        let config: FsConfig = serde_json::from_str(old).unwrap();
-        assert_eq!(config.reclaim_budget_bytes, None);
+        let config: FsConfig = serde_json::from_str(config).unwrap();
         let host = fixture.open(config.clone());
         put(&channel(&host, "old"), "f", b"data").unwrap();
         drop(host);
+        let file = walk(&fixture.root.join("workspace/pools"))
+            .into_iter()
+            .find(|path| path.ends_with("tree/f"))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len(idle)
+            .unwrap();
+        let config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
         let host = fixture.open(config);
-        let result = put(&pool_of(&host), "new", b"x");
-        if old == "{}" {
-            result.unwrap();
-        } else {
-            assert_eq!(refusal(result.unwrap_err()).limit, QuotaLimit::TotalBytes);
-        }
-        assert_eq!(read_all(&channel(&host, "old"), "f").unwrap(), b"data");
-        assert!(!fixture.root.join("workspace/retired").exists());
+        put(&pool_of(&host), "new", b"x").unwrap();
+        assert_eq!(
+            channel(&host, "old").stat("f").unwrap().is_some(),
+            kept,
+            "{idle}"
+        );
     }
-    let mut invalid = budget(0);
-    invalid.per_pool.max_files = 0;
-    assert!(
-        matches!(invalid.validate(), Err(StorageConfigError::Conflicts(errors)) if errors.len() == 2 && errors.contains(&StorageConfigError::Zero {field:"fs.reclaimBudgetBytes"}))
+}
+
+#[test]
+fn a_budget_of_zero_refuses_at_the_total_and_a_budget_above_it_is_refused() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig {
+        reclaim_budget_bytes: Some(0),
+        ..small(4, 4, 4, 100)
+    });
+    put(&channel(&host, "old"), "f", b"data").unwrap();
+    assert_eq!(
+        refusal(put(&pool_of(&host), "new", b"x").unwrap_err()).limit,
+        QuotaLimit::TotalBytes
     );
+    assert_eq!(read_all(&channel(&host, "old"), "f").unwrap(), b"data");
+    assert!(!fixture.root.join("workspace/retired").exists());
     assert!(matches!(
         budget(65).validate(),
         Err(StorageConfigError::Relationship { .. })
     ));
+}
+
+fn retired(host: &StorageHost, name: &str) -> Vec<RetiredWorkspace> {
+    host.retired_workspaces(&[channel(host, name).identity().clone()].into())
+}
+
+#[test]
+fn the_newest_retirement_of_a_workspace_is_kept_across_restarts_and_names_no_other() {
+    let fixture = Fixture::new();
+    let mut host = fixture.open(budget(3));
+    let mut last: Option<RetiredWorkspace> = None;
+    for _ in 0..2 {
+        put(&channel(&host, "old"), "f", b"abc").unwrap();
+        let before = SystemTime::now();
+        put(&channel(&host, "other"), "f", b"xyz").unwrap();
+        let after = SystemTime::now();
+        let [told] = retired(&host, "old").try_into().unwrap();
+        assert!((before..=after).contains(&told.at));
+        assert!(told.empty);
+        assert_eq!(told.isolation, PoolIsolation::Shared);
+        assert!(last.is_none_or(|last| last.generation != told.generation));
+        std::fs::write(fixture.root.join("workspace/retired/stray"), []).unwrap();
+        drop(host);
+        host = fixture.open(budget(3));
+        assert_eq!(retired(&host, "old"), std::slice::from_ref(&told));
+        assert_eq!(retired(&host, "never"), []);
+        last = Some(told);
+    }
+    put(&channel(&host, "old"), "f", b"new").unwrap();
+    let last = last.unwrap();
+    assert_eq!(
+        retired(&host, "old"),
+        [RetiredWorkspace {
+            empty: false,
+            ..last
+        }]
+    );
 }
 
 #[test]
@@ -2455,6 +2528,7 @@ fn a_failed_move_keeps_the_workspace_charged_and_leaves_no_record() {
     assert_eq!(host.workspace_used_bytes(), 3);
     assert_eq!(read_all(&channel(&host, "old"), "f").unwrap(), b"abc");
     assert!(!fixture.root.join("workspace/retired").exists());
+    assert_eq!(retired(&host, "old"), []);
     std::fs::remove_file(trash).unwrap();
     put(&pool_of(&host), "f", b"new").unwrap();
     assert_eq!(walk(&fixture.root.join("workspace/retired")).len(), 1);

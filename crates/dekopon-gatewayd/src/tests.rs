@@ -207,3 +207,4 @@ mod voice_notes;
 mod wakes;
 mod wall_clock_stop;
 mod whatsapp_media;
+mod workspace_notice;

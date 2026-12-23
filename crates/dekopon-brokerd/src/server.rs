@@ -23,6 +23,7 @@ use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
     SecretDrn, SecretUseProposal, retryable_accept_error,
 };
+use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_sync::{Refuse, Semaphore};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
@@ -36,6 +37,25 @@ use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
+
+fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
+    let RetiredWorkspace {
+        generation,
+        at,
+        isolation,
+        empty,
+    } = workspace;
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    dekopon_broker_protocol::RetiredWorkspace {
+        generation,
+        at_ms: u64::try_from(at.as_millis()).unwrap_or(u64::MAX),
+        provider: match isolation {
+            PoolIsolation::Shared => None,
+            PoolIsolation::Provider(provider) => Some(provider),
+        },
+        empty,
+    }
+}
 
 fn generation_response(reply: Generation) -> ResponseEnvelope {
     ResponseEnvelope {
@@ -584,8 +604,13 @@ async fn handle(
                             &capabilities,
                         )?;
                         Some(
-                            dekopon_broker_protocol::workspace_session_key(claim)
-                                .map(|key| move || host.hold_workspaces(pools, &key)),
+                            dekopon_broker_protocol::workspace_session_key(claim).map(|key| {
+                                move || {
+                                    let retired = host.retired_workspaces(&pools);
+                                    host.hold_workspaces(pools, &key)
+                                        .map(|lease| (lease, retired))
+                                }
+                            }),
                         )
                     });
                     drop(_entered);
@@ -609,7 +634,8 @@ async fn handle(
                                 "workspace session unavailable, try again later",
                             )
                         }
-                        Ok(lease) => {
+                        Ok(held) => {
+                            let (lease, emptied) = held.unzip();
                             workspace_lease = lease;
                             let mut reply = ResponseEnvelope::chat_capabilities(
                                 capabilities,
@@ -624,7 +650,10 @@ async fn handle(
                                 context,
                                 peer.attestor.as_ref(),
                                 attestation.as_ref(),
-                            ));
+                            ))
+                            .with_retired_workspaces(
+                                emptied.into_iter().flatten().map(retired).collect(),
+                            );
                             if let dekopon_broker_protocol::BrokerResponse::Capabilities {
                                 workspace_lease: held,
                                 ..

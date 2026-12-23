@@ -177,6 +177,7 @@ impl Entry<'_> {
         let mut record = TurnRecord {
             next_notice: None,
             job_receipts: Vec::new(),
+            retirements_told: Vec::new(),
             id,
             turn: TurnId(mint_turn_id()),
             at_ms: millis(self.at),
@@ -770,7 +771,7 @@ impl Journal {
         stem: &str,
         entry: &Entry<'_>,
     ) -> Result<Option<records::Header>, AppendError> {
-        self.append_turn(stem, Vec::new(), None, entry)
+        self.append_turn(stem, Vec::new(), None, Vec::new(), entry)
     }
 
     pub(crate) fn append_turn(
@@ -778,6 +779,7 @@ impl Journal {
         stem: &str,
         job_receipts: Vec<dekopon_core::spool::Receipt>,
         next_notice: Option<dekopon_agent::arrival::PreviousTurn>,
+        retirements_told: Vec<String>,
         entry: &Entry<'_>,
     ) -> Result<Option<records::Header>, AppendError> {
         let _lock = self.lock.lock();
@@ -801,6 +803,7 @@ impl Journal {
         let (mut record, arrived) = entry.record(RecordId(next_record_id))?;
         record.job_receipts = job_receipts;
         record.next_notice = next_notice;
+        record.retirements_told = retirements_told;
         let mut size = records::Counted(0);
         records::encode_record(&mut size, &record, arrived.clone())?;
         let agent = stem.split_once('/').map(|(agent, _)| agent);

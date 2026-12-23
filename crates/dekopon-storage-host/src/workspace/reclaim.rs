@@ -95,7 +95,7 @@ impl Workspace {
         let Err(refusal) = reserve() else {
             return Ok(());
         };
-        if self.config.reclaim_budget_bytes.is_none() || refusal.limit != QuotaLimit::TotalBytes {
+        if self.config.reclaim_budget().is_none() || refusal.limit != QuotaLimit::TotalBytes {
             return Err(refusal);
         }
         let Ok(_guard) = self.reclaiming.lock([()], None) else {
@@ -231,7 +231,8 @@ impl Workspace {
         private_dir(&self.trash)?;
         private_dir(&self.records)?;
         let workspace = pool.identity.token();
-        let now = SystemTime::now()
+        let at = SystemTime::now();
+        let now = at
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
@@ -241,8 +242,90 @@ impl Workspace {
             pool.generation
         ));
         fs::rename(&pool.dir, &path)?;
+        self.retired.lock().insert(
+            workspace,
+            Retired {
+                at,
+                generation: pool.generation.clone(),
+            },
+        );
         Ok(path)
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Retired {
+    pub(super) at: SystemTime,
+    pub(super) generation: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetiredWorkspace {
+    pub generation: String,
+    pub at: SystemTime,
+    pub isolation: PoolIsolation,
+    pub empty: bool,
+}
+
+impl crate::StorageHost {
+    #[must_use]
+    pub fn retired_workspaces(&self, pools: &HashSet<PoolIdentity>) -> Vec<RetiredWorkspace> {
+        let workspace = &self.inner.workspace;
+        let mut found = {
+            let retired = workspace.retired.lock();
+            pools
+                .iter()
+                .filter_map(|id| Some((id, retired.get(&id.token())?.clone())))
+                .collect::<Vec<_>>()
+        };
+        found.sort_unstable_by(|(a, _), (b, _)| a.isolation().cmp(b.isolation()));
+        let live = workspace.pools.lock();
+        found
+            .into_iter()
+            .map(|(id, Retired { at, generation })| RetiredWorkspace {
+                generation,
+                at,
+                isolation: id.isolation().clone(),
+                empty: live.get(id).is_none_or(|pool| pool.ledger.files() == 0),
+            })
+            .collect()
+    }
+}
+
+// Records are written only by `finish`, as `<workspace token>.<unix nanoseconds>.<generation>`.
+fn parse_record(name: &str) -> Option<(&str, Retired)> {
+    let mut fields = name.split('.');
+    let workspace = fields.next()?;
+    let nanos = fields.next()?.parse().ok()?;
+    let generation = fields.next()?.to_owned();
+    let at = UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))?;
+    Some((workspace, Retired { at, generation }))
+}
+
+pub(super) fn newest_records(records: &Path) -> io::Result<HashMap<String, Retired>> {
+    let mut newest = HashMap::<String, Retired>::new();
+    let entries = match fs::read_dir(records) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(newest),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some((workspace, retired)) = name.to_str().and_then(parse_record) else {
+            crate::trace_io_failure(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid retirement record {name:?}"),
+            ));
+            continue;
+        };
+        if newest
+            .get(workspace)
+            .is_none_or(|known| known.at < retired.at)
+        {
+            newest.insert(workspace.to_owned(), retired);
+        }
+    }
+    Ok(newest)
 }
 
 enum Cleanup<'a> {

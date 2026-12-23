@@ -21,7 +21,7 @@ use crate::{
     RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
     fs_quota::{BrokerLedger, FsConfig, PoolLedger, PoolUsage, QuotaLimit, QuotaRefusal},
     key::{DOMAIN_DECISION_EVIDENCE, commitment},
-    pool_identity::{PoolCarry, PoolIdentity},
+    pool_identity::{PoolCarry, PoolIdentity, PoolIsolation},
     workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
 
@@ -31,6 +31,7 @@ mod reclaim;
 use activity::Activity;
 pub use queue::{CommitRefusal, Expect, Op};
 use queue::{Location, Pending, Roots, apply, resolve};
+pub use reclaim::RetiredWorkspace;
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
@@ -204,6 +205,7 @@ pub(crate) struct Workspace {
     shared: Arc<Shared>,
     pools: Mutex<HashMap<PoolIdentity, Arc<PoolState>>>,
     records: PathBuf,
+    retired: Mutex<HashMap<String, reclaim::Retired>>,
     reclaiming: KeyedLock<()>,
     sessions: PathBuf,
     activity: Mutex<Vec<Activity>>,
@@ -295,11 +297,21 @@ impl Workspace {
             storage.fs.used_bytes = total,
             storage.fs.entries = entries,
             storage.fs.max_total_bytes = config.max_total_bytes,
-            storage.fs.reclaim_budget_bytes = config.reclaim_budget_bytes,
+            storage.fs.reclaim_budget_bytes = config.reclaim_budget(),
             storage.fs.headroom_bytes = shared.ledger.headroom(),
             storage.fs.stale_stage_files = stale,
             "storage.fs.boot"
         );
+        // A notice is worth less than a serving broker, so unreadable records cost only the notices.
+        let retired = reclaim::newest_records(&records).unwrap_or_else(|error| {
+            dekopon_core::warn_event!(
+                event: "storage_fs_retired_records_unread",
+                class: "records",
+                error: &error,
+                error.kind = tracing::field::debug(error.kind())
+            );
+            HashMap::new()
+        });
         let sessions = root.join("sessions");
         let activity = Activity::restore(&sessions, &pools).map_err(io_error(&sessions))?;
         Ok(Arc::new(Self {
@@ -310,6 +322,7 @@ impl Workspace {
             shared,
             pools: Mutex::new("workspace.pools", pools),
             records,
+            retired: Mutex::new("workspace.retired", retired),
             sessions,
             activity: Mutex::new("workspace.activity", activity),
             carrying: Mutex::new("workspace.carry", ()),
@@ -3078,6 +3091,10 @@ mod tests {
             generation
         );
         assert_ne!(pool.generation, generation);
+        let told = workspace.retired.lock();
+        let told = told.get(&pool.identity.token()).unwrap();
+        assert_eq!(told.generation, generation);
+        assert_eq!(nanos(told.at), when);
     }
 
     #[test]

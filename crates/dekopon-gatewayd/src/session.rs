@@ -49,7 +49,7 @@ use crate::{
         Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
-        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason,
+        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
         SealedConversation, Seed, Window,
     },
     jobs::JobContext,
@@ -2654,6 +2654,18 @@ fn thread_pause_note(
     companion(Opening::Resumed { hours })
 }
 
+fn workspace_emptied_note(
+    workspace: &dekopon_broker_protocol::RetiredWorkspace,
+) -> Result<Option<String>, time::error::ComponentRange> {
+    let seconds = i64::try_from(workspace.at_ms / 1_000).unwrap_or(i64::MAX);
+    let at = time::OffsetDateTime::from_unix_timestamp(seconds)?;
+    Ok(companion(Opening::WorkspaceEmptied {
+        at: format!("{} {:02}:{:02}Z", at.date(), at.hour(), at.minute()),
+        provider: workspace.provider.clone(),
+        empty: workspace.empty,
+    }))
+}
+
 async fn session(
     runner: &SessionRunner,
     route: &BoundRoute,
@@ -3168,6 +3180,7 @@ async fn session_turn(
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
     let mut recalled_notice = None;
+    let mut past = None;
     let (seeded, cache_key, conversation_lease, asset_access) = match window {
         Some(window) => {
             let recalled = recall
@@ -3194,6 +3207,7 @@ async fn session_turn(
                 None => (Vec::new(), 1),
             };
             let ConversationSeed {
+                past: resident,
                 window: history,
                 cache_key,
                 assets,
@@ -3240,6 +3254,13 @@ async fn session_turn(
             } else if room.is_some() {
                 assets.advance_asset_id(next_asset_id);
             }
+            past = if runner.journal.is_some() {
+                recalled_journal
+                    .as_ref()
+                    .and_then(|snapshot| Past::recalled(snapshot, &GrantDigest::of(&granted)))
+            } else {
+                resident
+            };
             (history, cache_key, Some(lease), assets)
         }
         None => (
@@ -3421,7 +3442,26 @@ async fn session_turn(
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
         .and_then(|snapshot| thread_pause_note(now, snapshot));
-    if let Some(notice) = chain.as_ref().and_then(|chain| chain.notice(start)) {
+    let mut retirements_told = Vec::new();
+    let mut notices = Vec::new();
+    for workspace in past
+        .iter()
+        .flat_map(|past| past.untold(leg.retired_workspaces()))
+    {
+        match workspace_emptied_note(workspace) {
+            Ok(note) => {
+                notices.extend(note);
+                retirements_told.push(workspace.generation.clone());
+            }
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_workspace_notice_failed",
+                class: "time",
+                error: &error
+            ),
+        }
+    }
+    notices.extend(chain.as_ref().and_then(|chain| chain.notice(start)));
+    for notice in notices {
         pause = Some(match pause {
             Some(pause) => format!("{pause}\n{notice}"),
             None => notice,
@@ -4451,7 +4491,16 @@ async fn session_turn(
                     )
                 }
             });
-            if lease.commit(window, commit, &cache_key, Instant::now()) && runner.journal.is_some()
+            // Without the notice in its stored text, a turn that said nothing leaves no trace of it.
+            let told = if (journaled && !shared_room) || answer.is_some() {
+                retirements_told
+            } else {
+                Vec::new()
+            };
+            if lease
+                .telling(told.clone())
+                .commit(window, commit, &cache_key, Instant::now())
+                && runner.journal.is_some()
             {
                 let mut captured = captured;
                 let source = room_record.map(|(source, text)| {
@@ -4484,6 +4533,7 @@ async fn session_turn(
                     } else {
                         runner.pending_notices.lock().get(&key).cloned()
                     },
+                    retirements_told: told,
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
                         .chain([registered.arrived])

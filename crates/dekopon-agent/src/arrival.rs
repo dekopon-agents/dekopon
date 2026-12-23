@@ -116,7 +116,14 @@ impl PreviousTurn {
 
 pub enum Opening {
     Time(String),
-    Resumed { hours: i64 },
+    Resumed {
+        hours: i64,
+    },
+    WorkspaceEmptied {
+        at: String,
+        provider: Option<dekopon_core::ProviderId>,
+        empty: bool,
+    },
     Switched(String),
     Previous(PreviousTurn),
     AssetSendFailed,
@@ -141,6 +148,19 @@ impl Opening {
             Self::Resumed { hours } => {
                 let unit = if hours == 1 { "hour" } else { "hours" };
                 format!("[gateway: This thread resumed after about {hours} {unit}. Recheck any live state you're relying on before acting.]")
+            }
+            Self::WorkspaceEmptied {
+                at,
+                provider,
+                empty,
+            } => {
+                let owner = provider.map_or_else(String::new, |provider| format!(" for {provider}"));
+                let now = if empty {
+                    "The workspace works and is empty."
+                } else {
+                    "The workspace works, and what it holds now was put there since."
+                };
+                format!("[gateway: this conversation's workspace{owner} was emptied at {at}. Files and checkouts from before then are gone, unpushed changes included. {now}]")
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
@@ -214,5 +234,35 @@ impl Shown {
             text.push_str(CUT);
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_emptied_workspace_is_named_by_its_provider_and_called_empty_only_while_it_is() {
+        for (provider, empty, owner, now) in [
+            (None, true, "", "The workspace works and is empty."),
+            (
+                Some("fs"),
+                false,
+                " for fs",
+                "The workspace works, and what it holds now was put there since.",
+            ),
+        ] {
+            assert_eq!(
+                companion(Opening::WorkspaceEmptied {
+                    at: "2026-12-20 14:03Z".into(),
+                    provider: provider.map(|provider| provider.parse().unwrap()),
+                    empty,
+                })
+                .unwrap(),
+                format!(
+                    "[gateway: this conversation's workspace{owner} was emptied at 2026-12-20 14:03Z. Files and checkouts from before then are gone, unpushed changes included. {now}]"
+                )
+            );
+        }
     }
 }
