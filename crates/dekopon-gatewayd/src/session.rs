@@ -49,7 +49,7 @@ use crate::{
         Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
-        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason,
+        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
         SealedConversation, Seed, Window,
     },
     jobs::JobContext,
@@ -58,11 +58,13 @@ use crate::{
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
-        record::{GrantDigest, RoomMessage},
+        record::{GrantDigest, RetirementTold, RoomMessage},
     },
     message_status::{Stage, Tracking},
     metering::ChatProviderGovernor,
-    progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
+    progress::{
+        CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
+    },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
@@ -80,6 +82,8 @@ use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsA
 mod failover;
 pub(crate) use failover::Failover;
 mod learned;
+mod mail;
+pub(crate) use mail::MailRoom;
 mod participants;
 mod slack_history;
 mod slack_messages;
@@ -515,7 +519,10 @@ impl Mailbox {
         } else {
             self.line.len()
         };
-        if let Some(tail) = self.line.back_mut()
+        if let Some(tail) = self
+            .line
+            .iter_mut()
+            .rfind(|part| part.plan.voice != Voice::Mail)
             && let Lands::NextTurn(who) = &entry.plan.lands
             && tail.plan.starts() == Some(who)
             && tail.route.route_index == entry.route.route_index
@@ -701,6 +708,7 @@ struct Running {
     joined: BTreeSet<Subject>,
     refused: BTreeSet<Subject>,
     turn: VecDeque<TurnId>,
+    reader: Option<mail::Reader>,
 }
 
 struct TurnId {
@@ -713,6 +721,7 @@ pub(crate) enum Queued {
     Notice(InboundMessage),
     Enrichment(InboundMessage, Subject),
     Speech(InboundMessage),
+    Mail,
 }
 
 #[cfg(test)]
@@ -723,6 +732,7 @@ impl Queued {
             | Self::Notice(message)
             | Self::Enrichment(message, _)
             | Self::Speech(message) => message,
+            Self::Mail => panic!("a mail notice is written when it is shown"),
         }
     }
 }
@@ -845,7 +855,7 @@ impl Running {
             Lands::OwnTurn(_) => Company::Alone,
             Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
                 Voice::Result => Company::Results,
-                Voice::Said(_) | Voice::Fact => Company::Open,
+                Voice::Said(_) | Voice::Fact | Voice::Mail => Company::Open,
             },
             Lands::RidesWith(_) | Lands::Rides => return None,
         };
@@ -863,6 +873,7 @@ impl Running {
             joined: BTreeSet::new(),
             refused: BTreeSet::new(),
             turn: turn_ids(message),
+            reader: None,
         })
     }
 }
@@ -1801,6 +1812,7 @@ pub(crate) struct SessionRunner {
     pub thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>>,
     pub wakes: Option<Arc<crate::wake::WakeStore>>,
     pub durable: Option<Arc<crate::store::DurableStore>>,
+    pub mail: Arc<crate::store::MailStore>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub metering: Arc<dekopon_model_token_governor::Metering>,
     pub shell_threads: ShellThreads,
@@ -2023,6 +2035,7 @@ fn message_span(
         otel.status_code = tracing::field::Empty,
         error.type = tracing::field::Empty,
         busy.cause = tracing::field::Empty,
+        progress.cooldown_skips = tracing::field::Empty,
         batch.members = receipts.spans.len(),
     );
     for receipt in &receipts.spans {
@@ -2288,9 +2301,16 @@ async fn acknowledge_steer(
         resolved.settings.mode == crate::config::LivenessMode::Native
             && resolved.settings.seen == SeenReaction::On
     }) && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
-        && let Err(error) = crate::progress::bounded(ack.seen(target)).await
+        && let Err(failure) = crate::progress::bounded(ack.seen(target)).await
     {
-        tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = %error, "gateway.steer.ack.failed");
+        match failure {
+            CallFailure::Skipped => {
+                tracing::Span::current().record("progress.cooldown_skips", 1);
+            }
+            CallFailure::Late | CallFailure::Refused(_) => {
+                tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = failure.category(), "gateway.steer.ack.failed");
+            }
+        }
     }
 }
 
@@ -2325,6 +2345,7 @@ async fn run_admitted(
         conversation.recall_source = tracing::field::Empty,
         conversation.recalled_turns = tracing::field::Empty,
         conversation.carried_assets = tracing::field::Empty,
+        progress.cooldown_skips = tracing::field::Empty,
     );
     let Ended {
         outcome,
@@ -2453,6 +2474,7 @@ struct SessionSteers {
     stop_notice: Option<String>,
     participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
+    mail: Option<mail::TurnMail>,
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
@@ -2503,6 +2525,7 @@ impl SessionSteers {
             Queued::Enrichment(late, by) => participants::Authorized::Preview(late, by),
             Queued::Speech(message) => participants::Authorized::Speech(message),
             Queued::Notice(notice) => participants::Authorized::Notice(notice),
+            Queued::Mail => participants::Authorized::Mail,
         }))
     }
 
@@ -2546,6 +2569,12 @@ impl SessionSteers {
                     }
                     self.raw_texts.lock().push(TakenSteer::Notice);
                     shown.push(Shown::new(notice.text));
+                }
+                participants::Authorized::Mail => {
+                    if let Some(notice) = self.mail.as_ref().and_then(mail::TurnMail::landed) {
+                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        shown.push(Shown::new(notice));
+                    }
                 }
             }
         }
@@ -2652,6 +2681,18 @@ fn thread_pause_note(
     }
     let hours = elapsed.saturating_add(HOUR_MS / 2) / HOUR_MS;
     companion(Opening::Resumed { hours })
+}
+
+fn workspace_emptied_note(
+    workspace: &dekopon_broker_protocol::RetiredWorkspace,
+) -> Result<Option<String>, time::error::ComponentRange> {
+    let seconds = i64::try_from(workspace.at_ms / 1_000).unwrap_or(i64::MAX);
+    let at = time::OffsetDateTime::from_unix_timestamp(seconds)?;
+    Ok(companion(Opening::WorkspaceEmptied {
+        at: format!("{} {:02}:{:02}Z", at.date(), at.hour(), at.minute()),
+        provider: workspace.provider.clone(),
+        empty: workspace.empty,
+    }))
 }
 
 async fn session(
@@ -3048,6 +3089,7 @@ async fn session_turn(
     }
     // Same-sender steers use this leg; other senders and wakes open their own follow-up leg.
     let granted = leg.granted();
+    let personal_grant = GrantDigest::of(&granted);
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
@@ -3168,6 +3210,7 @@ async fn session_turn(
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
     let mut recalled_notice = None;
+    let mut past = None;
     let (seeded, cache_key, conversation_lease, asset_access) = match window {
         Some(window) => {
             let recalled = recall
@@ -3194,6 +3237,7 @@ async fn session_turn(
                 None => (Vec::new(), 1),
             };
             let ConversationSeed {
+                past: resident,
                 window: history,
                 cache_key,
                 assets,
@@ -3240,6 +3284,11 @@ async fn session_turn(
             } else if room.is_some() {
                 assets.advance_asset_id(next_asset_id);
             }
+            past = if runner.journal.is_some() {
+                recalled_journal.as_ref().and_then(Past::recalled)
+            } else {
+                resident
+            };
             (history, cache_key, Some(lease), assets)
         }
         None => (
@@ -3421,15 +3470,50 @@ async fn session_turn(
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
         .and_then(|snapshot| thread_pause_note(now, snapshot));
+    let mut retirements_told = Vec::new();
+    let mut live_notes = Vec::new();
+    for workspace in past
+        .iter()
+        .flat_map(|past| past.untold(leg.retired_workspaces(), &personal_grant))
+    {
+        match workspace_emptied_note(workspace) {
+            Ok(note) => {
+                live_notes.extend(note);
+                retirements_told.push(RetirementTold {
+                    grant: personal_grant.clone(),
+                    provider: workspace.provider.clone(),
+                    generation: workspace.generation.clone(),
+                });
+            }
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_workspace_notice_failed",
+                class: "time",
+                error: &error
+            ),
+        }
+    }
     if let Some(notice) = chain.as_ref().and_then(|chain| chain.notice(start)) {
         pause = Some(match pause {
             Some(pause) => format!("{pause}\n{notice}"),
             None => notice,
         });
     }
-    if !shared_room && let Some(note) = pause.take() {
+    if let Some(note) = pause {
+        if shared_room {
+            live_notes.insert(0, note);
+        } else {
+            text.push_str("\n\n");
+            text.push_str(&note);
+        }
+    }
+    // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
+    let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
+    let mail = mail::TurnMail::of(runner, route, &leg);
+    if let Some(mail) = &mail
+        && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
+    {
         text.push_str("\n\n");
-        text.push_str(&note);
+        text.push_str(&notice);
     }
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
@@ -3485,6 +3569,7 @@ async fn session_turn(
         stop_notice,
         participant: participant.clone(),
         participants: participant_drain,
+        mail,
         received_at: message.received_at,
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
@@ -4169,7 +4254,7 @@ async fn session_turn(
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
-                .with_live_note(pause.as_deref())
+                .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
@@ -4433,6 +4518,7 @@ async fn session_turn(
         captured
     };
 
+    let finished = !cancelled && outcome.is_ok();
     let commit_turn = |deferred: &mut Deferred,
                        captured: Option<dekopon_agent::prompt::CapturedTurn>,
                        answer: Option<&str>| {
@@ -4451,7 +4537,21 @@ async fn session_turn(
                     )
                 }
             });
-            if lease.commit(window, commit, &cache_key, Instant::now()) && runner.journal.is_some()
+            // The note isn't in the stored text, so an unfinished turn leaves no trace of it.
+            let told = if finished && answer.is_some() {
+                retirements_told
+            } else {
+                Vec::new()
+            };
+            let (told, resident) = if journaled {
+                (told, Vec::new())
+            } else {
+                (Vec::new(), told)
+            };
+            if lease
+                .telling(resident)
+                .commit(window, commit, &cache_key, Instant::now())
+                && runner.journal.is_some()
             {
                 let mut captured = captured;
                 let source = room_record.map(|(source, text)| {
@@ -4484,6 +4584,7 @@ async fn session_turn(
                     } else {
                         runner.pending_notices.lock().get(&key).cloned()
                     },
+                    retirements_told: told,
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
                         .chain([registered.arrived])

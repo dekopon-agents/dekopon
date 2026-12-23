@@ -7,6 +7,7 @@ mod check_access;
 mod credentials;
 mod env_file;
 mod examples;
+mod gateway_mail;
 mod ipc_process;
 mod mail_server;
 mod probe;
