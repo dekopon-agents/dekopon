@@ -143,9 +143,6 @@ impl Host {
                     json!({ "text": text }),
                 ),
                 PROVIDER.parse().unwrap(),
-                "held-decision".to_owned(),
-                "held-broker".parse().unwrap(),
-                "a".repeat(64),
                 ExecutionConstraints {
                     asset: None,
                     timeout_ms,

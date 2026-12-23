@@ -580,7 +580,17 @@ fn assert_inspect_outcome(
             (InvocationOutcome::Failed, Some("provider-failure"))
         }
         Expected::Echo => {
-            assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
+            let records = capture.events_where(
+                "dekopon_broker::audit",
+                &[
+                    ("audit.event", "broker.execution"),
+                    ("invocation.id", result.invocation.as_str()),
+                ],
+            );
+            assert_eq!(records.len(), 1, "{records:?}");
+            let calls: Vec<serde_json::Value> =
+                serde_json::from_str(records[0].field("http.calls").unwrap()).unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
             (InvocationOutcome::Denied, Some("denied"))
         }
     };

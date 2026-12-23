@@ -33,14 +33,8 @@ pub(crate) fn memory_surface_response() -> ResponseEnvelope {
 pub(crate) fn record_result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
     serde_json::from_value(json!({
         "invocation": "record-result-fixture",
-        "decision": {
-            "decisionId": "record-result-decision",
-            "authorizedBy": "broker",
-            "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
         "outcome": outcome,
-        "error": error,
-        "evidence": []
+        "error": error
     }))
     .expect("record result fixture decodes")
 }

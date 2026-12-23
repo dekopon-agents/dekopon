@@ -2379,24 +2379,6 @@ fn a_rendered_evidence_value_is_absent_when_it_is_an_empty_list_or_null() {
     assert_eq!(super::rendered(&None::<u8>), None);
 }
 
-#[test]
-fn the_http_calls_digest_is_the_digest_of_the_calls() {
-    let call = |status| super::HttpCallEvidence {
-        method: "GET".to_owned(),
-        authority: "api.example.internal".to_owned(),
-        status: Some(status),
-        request_bytes: 0,
-        response_bytes: 2,
-        upstream_request_id: None,
-        vm_session: None,
-        credential_injected: false,
-        usage: None,
-    };
-    let digest = super::http_calls_digest(&[call(200)]);
-    assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);
-    assert_ne!(digest, super::http_calls_digest(&[call(404)]));
-}
-
 fn permit(principal: &str, action: &str, kind: &str, resource: &str) -> String {
     format!(
         r#"@id("{principal}-{action}") permit(principal == Dekopon::Principal::"{principal}",
@@ -3536,28 +3518,6 @@ async fn without_memory_or_identities_the_ceilings_are_absent() {
     assert!(broker.chat_memory_ceiling().is_none());
 }
 
-#[tokio::test]
-async fn a_chat_route_and_a_storage_constrained_capability_each_use_storage() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let broker = SurfaceBroker::new(root.path(), &[])
-        .with_memory()
-        .build()
-        .await;
-    for (capability, uses_storage) in [
-        ("memory.chat.recent", true),
-        ("storage-probe.run", true),
-        ("cli-probe.upper", false),
-        ("http-probe.fetch", false),
-        ("unconstrained.capability", false),
-    ] {
-        assert_eq!(
-            broker.capability_uses_storage(&capability.parse().expect("capability")),
-            uses_storage,
-            "{capability}"
-        );
-    }
-}
-
 fn memory_policy() -> [(&'static str, &'static str); 3] {
     [
         ("memory.chat.record", "memory"),
@@ -4274,7 +4234,6 @@ async fn only_a_private_conversation_grant_builds_the_authority_surface() {
             [
                 "5f33bc5fd5e2e9ae72ef4d2bee8a2d3860722f1485aff7d700bfd3e8cc241a9c",
                 "sha256:4b9e80c3f6cfed3901a0054480030f890c8e59319eaec7facc0f05f70b7b6c48",
-                "sha256:a29e2811698cccc8005008d21b83cab3c9518e4f4ebb1688f8a0719e76cb8ef4",
             ],
             Some(
                 "workspace/pools/reviewer/thread/shared/slack/scientist-slack/c0123abc/\
@@ -4288,7 +4247,6 @@ async fn only_a_private_conversation_grant_builds_the_authority_surface() {
             [
                 agent_namespace,
                 "sha256:63c2530920dd881a29b5452cf5039f019c7784ca01b5f2c982e47c56b5cfdaa1",
-                "sha256:55f0e9a43736c1b097d66f08143502eaa8f71301bb9fedfd2b6d3d1a40571187",
             ],
             Some(format!(
                 "namespaces/{agent_namespace}/\
@@ -4301,7 +4259,6 @@ async fn only_a_private_conversation_grant_builds_the_authority_surface() {
             [
                 "671569aef9379c395bbd15dd9dd12437ab24707221006a9523b33ea52c32e0cf",
                 "sha256:a2572f3f45e0e1d0c36b9de4cc88053a1335f14ea89d13b5e1a936ff980b7c5b",
-                "sha256:3e5e51a3dd9703b217b172cbbc75f18ecf99f73120a8f378241cb646b91ec6a4",
             ],
             None,
         ),
@@ -4336,7 +4293,6 @@ async fn only_a_private_conversation_grant_builds_the_authority_surface() {
         let recorded = [
             preparation.namespace().to_owned(),
             preparation.scope_commitment().as_str().to_owned(),
-            preparation.evidence_commitment("authorized-invocation", b"decision"),
         ];
         assert_eq!(recorded, expected.map(str::to_owned), "{storage:?}");
         drop(preparation.materialize().expect("materialized"));
@@ -4409,7 +4365,6 @@ async fn each_step_between_execute_and_the_provider_has_its_own_span() {
         .collect::<Vec<_>>();
     for name in [
         "broker.storage_grant",
-        "broker.decision_evidence",
         "broker.storage_materialize",
         "broker.credential",
     ] {
@@ -4624,46 +4579,8 @@ fn only_cli_probe(mut broker: SurfaceBroker<'_>) -> SurfaceBroker<'_> {
 }
 
 #[tokio::test]
-async fn a_denial_digests_the_same_with_or_without_a_storage_host_unless_the_capability_stores() {
-    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("tempdir"));
-    let context = AuthenticatedContext::new(
-        "maintainer".parse().expect("principal"),
-        Actor::Service {
-            principal: "maintainer".parse().expect("principal"),
-        },
-    )
-    .expect("context");
-    let request = dekopon_broker_protocol::InvocationRequest {
-        capability: "cli-probe.upper".parse().expect("capability"),
-        ..invocation_with_input(serde_json::json!({"text": "hi"}))
-    };
-    let mut digests = Vec::new();
-    for with_storage in [true, false] {
-        let mut broker = only_cli_probe(SurfaceBroker::new(
-            dirs[usize::from(with_storage)].path(),
-            &[],
-        ));
-        broker.storage = with_storage;
-        let broker = broker.build().await;
-        let result = broker
-            .deny(
-                &context,
-                &request,
-                super::unevaluated_refusal("policy-denied"),
-            )
-            .expect("a denial is recorded");
-        assert_eq!(
-            result.outcome,
-            dekopon_capability::InvocationOutcome::Denied
-        );
-        digests.push(result.evidence[0].digest.clone());
-    }
-    assert_eq!(digests[0], digests[1]);
-}
-
-#[tokio::test]
 async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
-    use dekopon_capability::{Evidence, InvocationOutcome};
+    use dekopon_capability::InvocationOutcome;
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::prelude::*;
 
@@ -4706,15 +4623,8 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
         &invocation,
         &capability,
         "decision-early",
-        broker.decision_reference("decision-early"),
         &set,
         &[],
-        Evidence {
-            kind: "policy-decision".to_owned(),
-            digest: "sha256:early".to_owned(),
-            media_type: "application/json".to_owned(),
-            uri: None,
-        },
         "storage-io",
         None,
     );

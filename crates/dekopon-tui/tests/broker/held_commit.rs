@@ -103,24 +103,16 @@ async fn serve_held_put(
     if decision == HeldWrite::Commit && !failed {
         fs::write(target, bytes).unwrap();
     }
-    let decision = serde_json::from_value(json!({
-        "decisionId": "test-decision",
-        "authorizedBy": "test-broker",
-        "policyDigest": "a".repeat(64),
-    }))
-    .unwrap();
     let terminal = response(RunOutcome::Invoked {
         capability,
         input,
         secret_use: None,
         result: InvocationResult {
             invocation,
-            decision,
             outcome: reply_outcome,
             exit_status: None,
             error: failed.then(|| PUBLISH_ERROR.to_owned()),
             detail: None,
-            evidence: vec![],
             usage: None,
         },
         attached: vec![],

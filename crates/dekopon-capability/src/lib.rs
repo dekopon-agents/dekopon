@@ -6,7 +6,6 @@
 //!     let _forged = AuthorizedInvocation {
 //!         proposal,
 //!         provider: todo!(),
-//!         receipt: todo!(),
 //!         constraints,
 //!     };
 //! }
@@ -46,8 +45,8 @@ mod template;
 use std::{collections::BTreeSet, fmt, num::NonZeroU8};
 
 use dekopon_core::{
-    Actor, CallUsage, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
-    SecretDrn, SecretSinkKind, SecretUseProposal, TraceId,
+    Actor, CallUsage, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
+    SecretSinkKind, SecretUseProposal, TraceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -743,37 +742,10 @@ impl Default for ExecutionConstraints {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthorizationReceipt {
-    decision_id: String,
-    authorized_by: PrincipalId,
-    policy_digest: String,
-}
-
-impl AuthorizationReceipt {
-    #[must_use]
-    pub fn decision_id(&self) -> &str {
-        &self.decision_id
-    }
-
-    #[must_use]
-    pub fn authorized_by(&self) -> &PrincipalId {
-        &self.authorized_by
-    }
-
-    #[must_use]
-    pub fn policy_digest(&self) -> &str {
-        &self.policy_digest
-    }
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq)]
 pub struct AuthorizedInvocation {
     proposal: ProposedInvocation,
     provider: ProviderId,
-    receipt: AuthorizationReceipt,
     constraints: ExecutionConstraints,
 }
 
@@ -789,53 +761,9 @@ impl AuthorizedInvocation {
     }
 
     #[must_use]
-    pub fn receipt(&self) -> &AuthorizationReceipt {
-        &self.receipt
-    }
-
-    #[must_use]
     pub fn constraints(&self) -> &ExecutionConstraints {
         &self.constraints
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct DecisionReference {
-    pub decision_id: String,
-    pub authorized_by: PrincipalId,
-    #[serde(deserialize_with = "deserialize_policy_digest")]
-    pub policy_digest: String,
-}
-
-fn valid_policy_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn deserialize_policy_digest<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<String, D::Error> {
-    let digest = String::deserialize(deserializer)?;
-    if valid_policy_digest(&digest) {
-        Ok(digest)
-    } else {
-        Err(serde::de::Error::custom(
-            "policyDigest must be 64 lowercase hexadecimal characters",
-        ))
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Evidence {
-    pub kind: String,
-    pub digest: String,
-    pub media_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uri: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -850,7 +778,6 @@ pub enum InvocationOutcome {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct InvocationResult {
     pub invocation: InvocationId,
-    pub decision: DecisionReference,
     pub outcome: InvocationOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_status: Option<NonZeroU8>,
@@ -858,18 +785,12 @@ pub struct InvocationResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<ProviderFailureDetail>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<Evidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<CallUsage>,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum AuthorizationError {
-    #[error("authorization decision identifier must not be empty")]
-    EmptyDecisionId,
-    #[error("authorization policy digest must be 64 lowercase hexadecimal characters")]
-    InvalidPolicyDigest,
     #[error("authorization timeout must be greater than zero")]
     ZeroTimeout,
     #[error(transparent)]
@@ -881,11 +802,10 @@ pub enum AuthorizationError {
 }
 
 pub mod broker {
-    use dekopon_core::{PrincipalId, ProviderId};
+    use dekopon_core::ProviderId;
 
     use super::{
-        AuthorizationError, AuthorizationReceipt, AuthorizedInvocation, ExecutionConstraints,
-        ProposedInvocation,
+        AuthorizationError, AuthorizedInvocation, ExecutionConstraints, ProposedInvocation,
     };
 
     #[derive(Debug)]
@@ -903,25 +823,12 @@ pub mod broker {
             Self { _private: () }
         }
 
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "reshaped by the unit that next rewrites this"
-        )]
         pub fn authorize(
             &self,
             proposal: ProposedInvocation,
             provider: ProviderId,
-            decision_id: String,
-            authorized_by: PrincipalId,
-            policy_digest: String,
             constraints: ExecutionConstraints,
         ) -> Result<AuthorizedInvocation, AuthorizationError> {
-            if decision_id.trim().is_empty() {
-                return Err(AuthorizationError::EmptyDecisionId);
-            }
-            if !super::valid_policy_digest(&policy_digest) {
-                return Err(AuthorizationError::InvalidPolicyDigest);
-            }
             if constraints.timeout_ms == 0 {
                 return Err(AuthorizationError::ZeroTimeout);
             }
@@ -948,11 +855,6 @@ pub mod broker {
             Ok(AuthorizedInvocation {
                 proposal,
                 provider,
-                receipt: AuthorizationReceipt {
-                    decision_id,
-                    authorized_by,
-                    policy_digest,
-                },
                 constraints,
             })
         }
@@ -961,13 +863,15 @@ pub mod broker {
 
 #[cfg(test)]
 mod tests {
-    use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
+    use dekopon_core::{
+        Actor, AgentId, CapabilityId, InvocationId, SecretSinkKind, SecretUseProposal, TraceId,
+    };
     use serde_json::json;
 
     use super::{
         AuthorizationError, EffectKind, ExecutionConstraints, HttpConstraints,
         HttpConstraintsError, HttpPathRule, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation,
-        SecretUseGrantError, broker,
+        SecretUseGrant, SecretUseGrantError, broker,
     };
 
     fn proposal() -> ProposedInvocation {
@@ -1006,16 +910,12 @@ mod tests {
             .authorize(
                 proposal(),
                 "github".parse().expect("valid provider fixture"),
-                "decision-1".to_owned(),
-                "broker".parse::<PrincipalId>().expect("valid fixture"),
-                "a".repeat(64),
                 ExecutionConstraints::default(),
             )
             .expect("valid broker decision");
 
         assert_eq!(authorized.proposal().id.as_str(), "invoke-1");
         assert_eq!(authorized.provider().as_str(), "github");
-        assert_eq!(authorized.receipt().decision_id(), "decision-1");
         assert_eq!(authorized.constraints().timeout_ms, 30_000);
     }
 
@@ -1029,14 +929,73 @@ mod tests {
             .authorize(
                 proposal(),
                 "github".parse().expect("valid provider fixture"),
-                "decision-1".to_owned(),
-                "broker".parse::<PrincipalId>().expect("valid fixture"),
-                "a".repeat(64),
                 constraints,
             )
             .expect_err("zero timeout must fail");
 
         assert_eq!(error, AuthorizationError::ZeroTimeout);
+    }
+
+    #[test]
+    fn broker_gate_rejects_a_secret_use_its_grant_does_not_cover() {
+        let grant = SecretUseGrant {
+            secret: "drn:secret:example/granted".parse().expect("valid fixture"),
+            sink: SecretSinkKind::HttpBearer,
+            basic_username: None,
+            allowed_hosts: vec!["api.example.test".to_owned()],
+            allowed_methods: vec!["GET".to_owned()],
+            allowed_paths: vec![HttpPathRule::Exact { path: "/".into() }],
+            allow_query: false,
+            max_injections: 1,
+            binding_id: "binding".to_owned(),
+            map_revision: None,
+        };
+        let authorize = |secret: &str, grant: SecretUseGrant| {
+            broker::AuthorizationGate::new()
+                .authorize(
+                    proposal().with_secret_use(Some(SecretUseProposal::HttpBearer {
+                        secret: secret.parse().expect("valid fixture"),
+                    })),
+                    "github".parse().expect("valid provider fixture"),
+                    ExecutionConstraints {
+                        http: Some(HttpConstraints {
+                            allowed_hosts: grant.allowed_hosts.clone(),
+                            allowed_methods: grant.allowed_methods.clone(),
+                            max_requests: 1,
+                            max_request_bytes: 1024,
+                            max_response_bytes: 1024,
+                            allow_plaintext_loopback: false,
+                            propagate_trace: false,
+                            request_templates: Vec::new(),
+                            signed_download: None,
+                        }),
+                        secret_use: Some(grant),
+                        ..ExecutionConstraints::default()
+                    },
+                )
+                .map(|_| ())
+        };
+
+        assert_eq!(
+            authorize("drn:secret:example/granted", grant.clone()),
+            Ok(())
+        );
+        assert_eq!(
+            authorize("drn:secret:example/other", grant.clone()),
+            Err(AuthorizationError::SecretUseMismatch)
+        );
+        assert_eq!(
+            authorize(
+                "drn:secret:example/granted",
+                SecretUseGrant {
+                    max_injections: 0,
+                    ..grant
+                }
+            ),
+            Err(AuthorizationError::InvalidSecretUse(
+                SecretUseGrantError::ZeroInjections
+            ))
+        );
     }
 
     #[test]
@@ -1137,9 +1096,6 @@ mod tests {
                 .authorize(
                     proposal(),
                     "github".parse().expect("valid provider fixture"),
-                    "decision-1".to_owned(),
-                    "broker".parse::<PrincipalId>().expect("valid fixture"),
-                    "a".repeat(64),
                     ExecutionConstraints {
                         http: Some(http),
                         ..ExecutionConstraints::default()
@@ -1245,88 +1201,5 @@ mod tests {
         };
 
         http.validate().expect("an exact grant is enforceable");
-    }
-
-    #[test]
-    fn policy_digest_is_required_and_has_the_same_shape_on_receipt_and_reference() {
-        for invalid in ["", "policy-1", &"A".repeat(64), &"g".repeat(64)] {
-            let err = broker::AuthorizationGate::new()
-                .authorize(
-                    proposal(),
-                    "github".parse().unwrap(),
-                    "decision-1".into(),
-                    "broker".parse().unwrap(),
-                    invalid.into(),
-                    ExecutionConstraints::default(),
-                )
-                .expect_err("malformed receipt digest must fail");
-            assert!(matches!(err, AuthorizationError::InvalidPolicyDigest));
-            let value = json!({"decisionId": "decision-1", "authorizedBy": "broker", "policyDigest": invalid});
-            assert!(serde_json::from_value::<super::DecisionReference>(value).is_err());
-        }
-        let old = json!({"decisionId": "decision-1", "authorizedBy": "broker", "policyRevision": "a".repeat(64)});
-        assert!(serde_json::from_value::<super::DecisionReference>(old).is_err());
-        let valid = json!({"decisionId": "decision-1", "authorizedBy": "broker", "policyDigest": "a".repeat(64)});
-        let reference: super::DecisionReference =
-            serde_json::from_value(valid.clone()).expect("new record decodes");
-        assert_eq!(serde_json::to_value(reference).unwrap(), valid);
-    }
-
-    #[test]
-    fn authorized_invocation_serialization_preserves_linkage() {
-        let constraints = ExecutionConstraints {
-            http: Some(HttpConstraints {
-                allowed_hosts: vec!["api.github.com".to_owned()],
-                allowed_methods: vec!["POST".to_owned()],
-                max_requests: 1,
-                max_request_bytes: 65_536,
-                max_response_bytes: 1_048_576,
-                allow_plaintext_loopback: false,
-                propagate_trace: false,
-                request_templates: Vec::new(),
-                signed_download: None,
-            }),
-            ..ExecutionConstraints::default()
-        };
-        let authorized = broker::AuthorizationGate::new()
-            .authorize(
-                proposal(),
-                "github".parse().expect("valid provider fixture"),
-                "decision-1".to_owned(),
-                "broker".parse::<PrincipalId>().expect("valid fixture"),
-                "a".repeat(64),
-                constraints,
-            )
-            .expect("valid broker decision");
-        let value = serde_json::to_value(authorized).expect("authorization serializes");
-
-        assert_eq!(
-            value,
-            json!({
-                "proposal": {
-                    "id": "invoke-1",
-                    "capability": "github.pull-request.comment",
-                    "actor": {"type": "agent", "agent": "reviewer"},
-                    "trace": "0000000000000000000000000000f1c7",
-                    "input": {"body": "Looks good"}
-                },
-                "provider": "github",
-                "receipt": {
-                    "decisionId": "decision-1",
-                    "authorizedBy": "broker",
-                    "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                },
-                "constraints": {
-                    "timeoutMs": 30_000,
-                    "http": {
-                        "allowedHosts": ["api.github.com"],
-                        "allowedMethods": ["POST"],
-                        "maxRequests": 1,
-                        "maxRequestBytes": 65_536,
-                        "maxResponseBytes": 1_048_576
-                    }
-                }
-            })
-        );
     }
 }

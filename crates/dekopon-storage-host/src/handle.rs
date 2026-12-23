@@ -1,6 +1,6 @@
 use crate::{
     StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
-    key::{DOMAIN_OPERATION_EVIDENCE, commitment, logical_path_token},
+    key::logical_path_token,
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
     namespace::{Namespace, lease_error, logical_file},
     quota::{QuotaLedger, Reservation},
@@ -721,24 +721,12 @@ impl StorageHandle {
     }
 
     fn make_evidence(&self) -> StorageEvidence {
-        let operations = self.evidence.operations.to_be_bytes();
-        let syncs = self.evidence.syncs.to_be_bytes();
-        let denials = self.evidence.quota_denials.to_be_bytes();
         StorageEvidence {
             operations: self.evidence.operations,
             syncs: self.evidence.syncs,
             quota_denials: self.evidence.quota_denials,
             read_bytes: self.evidence.read_bytes,
             write_bytes: self.evidence.write_bytes,
-            evidence_commitment: commitment(
-                DOMAIN_OPERATION_EVIDENCE,
-                &[
-                    self.namespace.scope_commitment.as_bytes(),
-                    &operations,
-                    &syncs,
-                    &denials,
-                ],
-            ),
         }
     }
 }

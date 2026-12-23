@@ -1225,10 +1225,6 @@ impl From<AssetIndex> for u8 {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the frozen wire contract keeps InvocationResult inline"
-)]
 pub enum RunOutcome {
     Rendered {
         stdout: String,
