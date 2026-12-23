@@ -13,16 +13,15 @@ fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &D
 }
 
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
-    let id = message.message_id.native_id()?;
+    let message_id = message.message_id.room_id()?;
     Some(RoomMessage {
         author: message.subject.name().clone(),
-        message_id: id.to_owned(),
         native_root: message
             .conversation
             .thread
-            .as_deref()
-            .unwrap_or(id)
-            .to_owned(),
+            .clone()
+            .unwrap_or_else(|| message_id.clone()),
+        message_id,
     })
 }
 
@@ -208,6 +207,7 @@ async fn record_message(
             };
             attributed_prompt(Some(participant), authored)
         }
+        None if message.message_id.native_id().is_none() => return,
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
     let stem = key

@@ -230,6 +230,13 @@ fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience(
             false,
         ),
         (
+            PreviousTurn::StoppedPartway {
+                rest: true,
+                reason: "cancelled".into(),
+            },
+            false,
+        ),
+        (
             PreviousTurn::Refused {
                 rest: false,
                 said: "refused".into(),

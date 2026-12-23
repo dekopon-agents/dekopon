@@ -3505,12 +3505,17 @@ fn native_stop(inbound: &InboundMessage) -> crate::transport::CancelRequest {
 }
 
 fn assert_recalls_the_stopped_request(prompt: &[(String, String)], request: &str) {
+    let opening = &prompt.last().unwrap().1;
+    assert_eq!(
+        opening
+            .matches("the previous turn stopped before answering: the person stopped it")
+            .count(),
+        1,
+        "{opening}"
+    );
     assert!(
-        prompt
-            .last()
-            .unwrap()
-            .1
-            .contains("the previous turn stopped before answering: the person stopped it")
+        !opening.contains("your previous answer was stopped"),
+        "{opening}"
     );
     assert!(
         prompt
