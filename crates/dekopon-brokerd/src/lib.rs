@@ -13,9 +13,11 @@ mod assets;
 pub mod capabilities;
 
 const EGRESS_USER_AGENT: &str = concat!("dekopon-brokerd/", env!("CARGO_PKG_VERSION"));
+pub const OTEL_LOG_FILTER: &str = "dekopon_=warn,dekopon_brokerd=trace,dekopon_broker=trace,dekopon_broker_host=trace,dekopon_http_host=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off";
 const BROKER_PRINCIPAL: &str = "dekopon-broker";
 const RECONCILIATION_OWNER: &str = "dekopon-gatewayd";
 mod config;
+mod decode_refusal;
 mod github_app;
 mod lock_watch;
 #[cfg(test)]
@@ -162,6 +164,13 @@ pub async fn telemetry_settings(
     uid: u32,
 ) -> Result<Option<ResolvedTelemetry>, BrokerdError> {
     Ok(config::load(config_path, uid).await?.telemetry)
+}
+
+pub async fn refused_config_telemetry(
+    config_path: impl AsRef<Path>,
+    uid: u32,
+) -> Result<Option<ResolvedTelemetry>, BrokerdError> {
+    Ok(config::load_telemetry(config_path, uid).await?)
 }
 
 pub async fn run<F>(

@@ -244,6 +244,7 @@ async fn policy_and_constraint_configuration_is_resolved_and_owner_only() {
         Err(config::ConfigError::Decode {
             line: Some(1),
             column: Some(_),
+            ..
         })
     ));
 }
@@ -276,6 +277,7 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                     config::ConfigError::Decode {
                         line: Some(1),
                         column: Some(1),
+                        ..
                     },
                     false,
                     _,
@@ -284,6 +286,7 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                     config::ConfigError::DecodeFragment {
                         line: Some(1),
                         column: Some(1),
+                        ..
                     },
                     true,
                     true,
@@ -292,6 +295,7 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                     config::ConfigError::Decode {
                         line: None,
                         column: None,
+                        ..
                     },
                     true,
                     false,
@@ -312,8 +316,16 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                 .output()
                 .expect("run built brokerd");
             assert_eq!(output.status.code(), Some(1));
-            let event: serde_json::Value = serde_json::from_slice(&output.stderr)
-                .expect("observed.rs emits one broker_exit JSON event");
+            let exits = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).expect("a JSON log line"))
+                .filter(|event: &serde_json::Value| event["event"] == "broker_exit")
+                .collect::<Vec<_>>();
+            let [event] = exits.as_slice() else {
+                panic!("one broker_exit event: {exits:?}");
+            };
             assert_eq!(event["event"], "broker_exit");
             assert_eq!(event["message"], "broker.exit");
             assert_eq!(event["error.type"], "startup-or-serve");
@@ -473,6 +485,7 @@ async fn managed_provider_configuration_is_strict_and_network_free() {
             config::ConfigError::Decode {
                 line: Some(1),
                 column: Some(_),
+                ..
             }
         ),
         "{error:?}"
@@ -797,6 +810,7 @@ async fn plaintext_hosts_are_validated_at_startup() {
             config::ConfigError::Decode {
                 line: Some(1),
                 column: Some(_),
+                ..
             }
         ),
         "unexpected error: {error}"
@@ -1190,6 +1204,7 @@ async fn aggregate_memory_defaults_and_partial_limits_are_resolved_and_validated
         Err(config::ConfigError::Decode {
             line: Some(1),
             column: Some(_),
+            ..
         })
     ));
 }
@@ -3633,7 +3648,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
             "..broken",
             "bad.yaml",
             "strict: \"open\n",
-            "broker configuration is invalid: broker configuration is not strict valid YAML/JSON (line 2, column 1)",
+            "broker configuration is invalid: broker configuration in bad.yaml, line 2, column 1: not strict valid YAML/JSON",
         ),
     ] {
         publish(name, &[("grant.cedar", grant), (key, body)]);

@@ -233,9 +233,6 @@ enum ProviderCommand {
 const OTEL_TRACE_FILTER: &str = "dekopon_brokerd=trace,dekopon_broker=trace,dekopon_broker_host=trace,dekopon_http_host=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off";
 
 #[cfg(unix)]
-const OTEL_LOG_FILTER: &str = OTEL_TRACE_FILTER;
-
-#[cfg(unix)]
 fn blocking_threads(cli: &Cli) -> usize {
     cli.blocking_threads
         .map_or(512, std::num::NonZeroUsize::get)
@@ -484,17 +481,22 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             let config = cli
                 .config
                 .expect("validate_cli requires daemon configuration");
-            let settings =
-                dekopon_brokerd::telemetry_settings(&config, dekopon_brokerd::current_uid())
+            let uid = dekopon_brokerd::current_uid();
+            let settings = match dekopon_brokerd::telemetry_settings(&config, uid).await {
+                Ok(settings) => settings,
+                // The server's own load refuses the same configuration and reports why.
+                Err(_) => dekopon_brokerd::refused_config_telemetry(&config, uid)
                     .await
                     .ok()
-                    .flatten();
+                    .flatten(),
+            };
             // Telemetry setup must never block broker startup: authorization and audit are the
             // service's contract, observability is not, so a telemetry failure costs a missing
             // dashboard, not a working authority boundary.
             let exporter = settings.as_ref().map(|telemetry| &telemetry.settings);
             let logger_provider =
                 dekopon_telemetry::optional_logger_provider(exporter, "dekopon-brokerd");
+            let logs_to_file = log.is_some();
             let mut install = Install::new(Console {
                 format: ConsoleFormat::Json,
                 writer: match log {
@@ -508,12 +510,13 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             })
             .with_trace_settings(exporter, "dekopon-brokerd", OTEL_TRACE_FILTER);
             if let Some(provider) = logger_provider {
-                install = install.with_logs(provider, OTEL_LOG_FILTER);
+                install = install.with_logs(provider, dekopon_brokerd::OTEL_LOG_FILTER);
             }
             let deadline = dekopon_brokerd::ShutdownDeadline::default();
             let serving = execute_server(config, deadline.clone());
+            let begun = deadline.clone();
             let work = async {
-                if exporter.is_some() {
+                let result = if exporter.is_some() {
                     tokio::select! {
                         biased;
                         result = serving => result,
@@ -521,7 +524,17 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                     }
                 } else {
                     serving.await
+                };
+                if let Err(error) = &result
+                    && logs_to_file
+                    && begun.get().is_none()
+                {
+                    observed::diagnostic(
+                        &format!("dekopon-brokerd: {}\n", dekopon_core::cause_chain(error)),
+                        ExitCode::FAILURE,
+                    );
                 }
+                result
             };
             observed(install, work, Some(deadline)).await
         }

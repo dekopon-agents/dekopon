@@ -29,15 +29,19 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             const CLASS: &str = "startup-or-serve";
-            if deadline.is_none() {
-                dekopon_core::error_event!(
-                    event: "broker_exit",
-                    class: CLASS,
-                    error: &error
-                );
-                ExitCode::FAILURE
-            } else {
-                diagnostic(
+            match deadline
+                .as_ref()
+                .and_then(dekopon_brokerd::ShutdownDeadline::get)
+            {
+                None => {
+                    dekopon_core::error_event!(
+                        event: "broker_exit",
+                        class: CLASS,
+                        error: &error
+                    );
+                    ExitCode::FAILURE
+                }
+                Some(_) => diagnostic(
                     &format!(
                         "{}\n",
                         serde_json::json!({
@@ -50,7 +54,7 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
                         })
                     ),
                     ExitCode::FAILURE,
-                )
+                ),
             }
         }
     };
@@ -108,7 +112,7 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
     code
 }
 
-fn diagnostic(message: &str, code: ExitCode) -> ExitCode {
+pub(crate) fn diagnostic(message: &str, code: ExitCode) -> ExitCode {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
     let stderr = std::io::stderr();

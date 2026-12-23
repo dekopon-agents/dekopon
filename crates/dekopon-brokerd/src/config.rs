@@ -33,7 +33,9 @@ use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
 
-use crate::{capabilities::ProviderCapabilities, lock_watch::LoadedLock};
+use crate::{
+    capabilities::ProviderCapabilities, decode_refusal::DecodeRefusal, lock_watch::LoadedLock,
+};
 use thiserror::Error;
 
 pub use crate::HARD_MAX_PROVIDERS;
@@ -819,10 +821,12 @@ pub async fn load_in(
     let config = match yaml::from_slice::<BrokerdConfig>(&bytes) {
         Ok(config) => config,
         Err(error) => {
-            let keys = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
-                .map_or_else(|_| Vec::new(), |raw| retired_credential_keys(&path, &raw));
+            let raw = yaml::from_slice::<serde_yaml::Mapping>(&bytes).ok();
+            let keys = raw
+                .as_ref()
+                .map_or_else(Vec::new, |raw| retired_credential_keys(&path, raw));
             return Err(if keys.is_empty() {
-                ConfigError::yaml(&path, error)
+                ConfigError::refused(&path, error, raw)
             } else {
                 ConfigError::RetiredCredentialKeys { keys }
             });
@@ -862,6 +866,62 @@ pub async fn load_in(
         .snapshot
         .record_lock(resolved.provider_lock.as_ref());
     Ok((resolved, None))
+}
+
+#[derive(Deserialize)]
+struct TelemetrySection {
+    telemetry: Option<TelemetryConfig>,
+}
+
+impl TelemetrySection {
+    fn read(path: &Path, bytes: &[u8]) -> Result<Option<ResolvedTelemetry>, ConfigError> {
+        yaml::from_slice::<Self>(bytes)
+            .map_err(|error| ConfigError::yaml(path, error))?
+            .telemetry
+            .map(|telemetry| {
+                Ok(ResolvedTelemetry {
+                    settings: telemetry.resolve()?,
+                })
+            })
+            .transpose()
+    }
+}
+
+pub async fn load_telemetry(
+    path: impl AsRef<Path>,
+    expected_uid: u32,
+) -> Result<Option<ResolvedTelemetry>, ConfigError> {
+    let path = absolute(path.as_ref())?;
+    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
+        return TelemetrySection::read(&path, &bytes);
+    }
+    let projection = Projection::is_root(&path)
+        .then(|| resolve_directory_projection(&path, expected_uid))
+        .transpose()?;
+    let (source, owner, selection) = match &projection {
+        Some(mount) => (mount.target(), mount.owner(), Selection::VisibleMatching),
+        None => (path.as_path(), expected_uid, Selection::Matching),
+    };
+    let [fragments] = fragments::scan_entries(source, owner, [FRAGMENT_EXTENSION], selection)?;
+    let mut refused = None;
+    for fragment in fragments {
+        let section = match read_owner_only(&fragment, owner, HARD_MAX_CONFIG_BYTES).await {
+            Ok(bytes) => TelemetrySection::read(&fragment, &bytes),
+            Err(error) => Err(error),
+        };
+        match section {
+            Ok(None) => {}
+            Ok(Some(telemetry)) => {
+                if let Some(mount) = projection {
+                    mount.confirm()?;
+                }
+                return Ok(Some(telemetry));
+            }
+            Err(error) => refused = Some(error),
+        }
+    }
+    refused.map_or(Ok(None), Err)
 }
 
 const MERGE_RULES: MergeRules = MergeRules {
@@ -930,6 +990,7 @@ async fn load_directory(
             Err(YamlError::Syntax(source)) => {
                 let location = source.location();
                 return Err(ConfigError::DecodeFragment {
+                    file: path,
                     line: location.as_ref().map(serde_yaml::Location::line),
                     column: location.as_ref().map(serde_yaml::Location::column),
                 });
@@ -945,7 +1006,7 @@ async fn load_directory(
     if !retired.is_empty() {
         return Err(ConfigError::RetiredCredentialKeys { keys: retired });
     }
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed.clone(), &MERGE_RULES);
     let refusal = match (refusal, mode) {
         (Some(refusal), LoadMode::Boot | LoadMode::Reload { .. }) => return Err(refusal.into()),
         (refusal, _) => refusal.map(ConfigError::from),
@@ -955,7 +1016,10 @@ async fn load_directory(
     let snapshot = ConfigSnapshot::from_mapping(&merged);
     let config = match serde_yaml::from_value::<BrokerdConfig>(serde_yaml::Value::Mapping(merged)) {
         Ok(config) => config,
-        Err(source) => return Err(later(ConfigError::decode(source), refusal)),
+        Err(source) => {
+            let error = ConfigError::refused_fragment(&directory, parsed, &source);
+            return Err(later(error, refusal));
+        }
     };
     if config.policies_path.is_some() {
         return Err(later(ConfigError::PoliciesPathInDirectory, refusal));
@@ -1721,14 +1785,15 @@ pub enum ConfigError {
     },
     #[error("broker configuration is {length} bytes; maximum is {maximum}")]
     TooLarge { length: u64, maximum: usize },
-    #[error(
-        "broker configuration is not strict valid YAML/JSON (line {}, column {})",
-        line.map_or_else(|| "unknown".to_owned(), |line| line.to_string()),
-        column.map_or_else(|| "unknown".to_owned(), |column| column.to_string())
-    )]
+    #[error("broker configuration in {}{}{refusal}", name(file), match refusal {
+        DecodeRefusal::Document => position(*line, *column),
+        DecodeRefusal::Setting { .. } => position(*line, None),
+    })]
     Decode {
+        file: PathBuf,
         line: Option<usize>,
         column: Option<usize>,
+        refusal: DecodeRefusal,
     },
     #[error("secret map references could not be decoded: {diagnostic}")]
     SecretMapDecode { diagnostic: String },
@@ -1800,11 +1865,13 @@ pub enum ConfigError {
     #[error("configuration directory {path} holds no *.yaml fragment")]
     EmptyConfigDirectory { path: PathBuf },
     #[error(
-        "broker configuration is not strict valid YAML/JSON (line {}, column {})",
-        line.map_or_else(|| "unknown".to_owned(), |line| line.to_string()),
-        column.map_or_else(|| "unknown".to_owned(), |column| column.to_string())
+        "broker configuration in {}{}{}",
+        name(file),
+        position(*line, *column),
+        DecodeRefusal::Document
     )]
     DecodeFragment {
+        file: PathBuf,
         line: Option<usize>,
         column: Option<usize>,
     },
@@ -1879,22 +1946,65 @@ pub enum ConfigError {
     },
 }
 
+fn name(file: &Path) -> std::path::Display<'_> {
+    file.file_name().map_or(file, Path::new).display()
+}
+
+fn position(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(", line {line}, column {column}"),
+        (Some(line), None) => format!(", line {line}"),
+        (None, _) => String::new(),
+    }
+}
+
 impl ConfigError {
     fn yaml(path: &Path, error: YamlError) -> Self {
-        match error {
-            YamlError::Syntax(source) => Self::decode(source),
-            YamlError::Expansion { budget } => Self::Expansion {
-                path: path.to_path_buf(),
-                budget,
-            },
+        Self::refused(path, error, None)
+    }
+
+    fn refused(path: &Path, error: YamlError, raw: Option<serde_yaml::Mapping>) -> Self {
+        let source = match error {
+            YamlError::Syntax(source) => source,
+            YamlError::Expansion { budget } => {
+                return Self::Expansion {
+                    path: path.to_path_buf(),
+                    budget,
+                };
+            }
+        };
+        let location = source.location();
+        // A parsed mapping reads some scalars more strictly than the text does, so its first
+        // refusal names the place only when it is the refusal that stopped the file.
+        let refusal = raw
+            .and_then(|raw| DecodeRefusal::of(&serde_yaml::Value::Mapping(raw)))
+            .filter(|(_, error)| source.to_string().contains(&error.to_string()))
+            .map_or(DecodeRefusal::Document, |(refusal, _)| refusal);
+        Self::Decode {
+            file: path.to_path_buf(),
+            line: location.as_ref().map(serde_yaml::Location::line),
+            column: location.as_ref().map(serde_yaml::Location::column),
+            refusal,
         }
     }
 
-    fn decode(source: serde_yaml::Error) -> Self {
-        let location = source.location();
+    fn refused_fragment(
+        directory: &Path,
+        fragments: Vec<(PathBuf, serde_yaml::Mapping)>,
+        merged: &serde_yaml::Error,
+    ) -> Self {
+        let (file, refusal) = fragments
+            .into_iter()
+            .find_map(|(file, fragment)| {
+                let (refusal, _) = DecodeRefusal::of(&serde_yaml::Value::Mapping(fragment))?;
+                (!refusal.is_missing_from_document()).then_some((file, refusal))
+            })
+            .unwrap_or_else(|| (directory.to_path_buf(), DecodeRefusal::at_top_level(merged)));
         Self::Decode {
-            line: location.as_ref().map(serde_yaml::Location::line),
-            column: location.as_ref().map(serde_yaml::Location::column),
+            file,
+            line: None,
+            column: None,
+            refusal,
         }
     }
 }
@@ -2014,30 +2124,130 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
             single_file(&format!("{base}strict: \"open\n")).await,
             ConfigError::Decode {
                 line: Some(4),
-                column: Some(1)
+                column: Some(1),
+                ..
             }
         ));
         assert!(matches!(
             single_file(&format!("{base}strict: maybe\n")).await,
             ConfigError::Decode {
                 line: Some(3),
-                column: Some(9)
+                column: Some(9),
+                ..
             }
         ));
         assert!(matches!(
             directory(&[("00-base.yaml", base), ("10-bad.yaml", "strict: \"open\n")]).await,
             ConfigError::DecodeFragment {
                 line: Some(2),
-                column: Some(1)
+                column: Some(1),
+                ..
             }
         ));
         assert!(matches!(
             directory(&[("00-base.yaml", base), ("10-bad.yaml", "strict: maybe\n")]).await,
             ConfigError::Decode {
                 line: None,
-                column: None
+                column: None,
+                ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_setting_names_its_place_and_nothing_the_file_wrote() {
+        const WRITTEN: &str = "sentinel-7b4e926a";
+        const NUMBER: &str = "4155550100";
+        let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
+        for (settings, expected) in [
+            (
+                format!("strict: true\n{WRITTEN}: 1\n"),
+                "line 4, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("{NUMBER}: 1\n"),
+                "line 3, column 1: not strict valid YAML/JSON",
+            ),
+            (
+                format!("hostLimits:\n  fuel: 1\n  {WRITTEN}: 1\n"),
+                "line 5, under hostLimits: a key dekopon doesn't know",
+            ),
+            (
+                format!("strict: {WRITTEN}\n"),
+                "line 3, under strict: a value dekopon can't use",
+            ),
+            (
+                "identities:\n  - uid: 1\n".to_owned(),
+                "line 4, under identities: missing key principal",
+            ),
+            (
+                format!(
+                    "telemetry: {{endpoint: 12, serviceName: a, exportTimeoutMs: 1}}\n{WRITTEN}: 1\n"
+                ),
+                "line 4, column 1: not strict valid YAML/JSON",
+            ),
+        ] {
+            let error = single_file(&format!("{base}{settings}")).await;
+            assert_eq!(
+                error.to_string(),
+                format!("broker configuration in brokerd.yaml, {expected}")
+            );
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(WRITTEN) && !debug.contains(NUMBER),
+                "{debug}"
+            );
+        }
+        for (settings, expected) in [
+            (
+                format!("hostLimits: {{{WRITTEN}: 1}}"),
+                "under hostLimits: a key dekopon doesn't know",
+            ),
+            (
+                format!("{WRITTEN}: 1"),
+                "at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("{NUMBER}: 1"),
+                "at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("capabilities: {{{WRITTEN}: {{constraints: {{http: {{{WRITTEN}: 1}}}}}}}}"),
+                "under capabilities: a key dekopon doesn't know",
+            ),
+            (
+                "identities: [{uid: 2}]".to_owned(),
+                "under identities: missing key principal",
+            ),
+        ] {
+            let error = directory(&[
+                ("00-base.yaml", base),
+                ("10-peers.yaml", "identities: [{uid: 1, principal: alice}]"),
+                ("20-bad.yaml", &settings),
+            ])
+            .await;
+            assert_eq!(
+                error.to_string(),
+                format!("broker configuration in 20-bad.yaml, {expected}")
+            );
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(WRITTEN) && !debug.contains(NUMBER),
+                "{debug}"
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("broker.d");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        owner_only(
+            &folder.join("base.yaml"),
+            "apiVersion: dekopon.dev/brokerd/v1alpha1",
+        );
+        assert_eq!(
+            refusal(&folder).await.to_string(),
+            "broker configuration in broker.d, at the top level: missing key socketPath"
+        );
     }
 
     #[tokio::test]
