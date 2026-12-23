@@ -820,18 +820,23 @@ pub(crate) fn run_tick(
     TickEnd { wake, result }
 }
 
-pub(crate) fn digest_reply(text: &str) -> String {
+pub(crate) fn digest_reply(text: &str, limit: Option<&str>) -> String {
     const MAXIMUM: usize = 1_900;
     const MARKER: &str = "\n[truncated]";
+    if let Some(line) = limit {
+        let room = MAXIMUM.saturating_sub(line.len() + "\n\n".len());
+        return dekopon_agent::prompt::line_under(&digest_text(text, room, MARKER), line);
+    }
+    digest_text(text, MAXIMUM, MARKER)
+}
+
+fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
     let escaped = text.replace('<', "&lt;").replace('>', "&gt;");
-    if escaped.len() <= MAXIMUM {
+    if escaped.len() <= maximum {
         return escaped;
     }
-    let mut end = MAXIMUM - MARKER.len();
-    while !escaped.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{MARKER}", &escaped[..end])
+    let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
+    format!("{}{marker}", &escaped[..end])
 }
 
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {

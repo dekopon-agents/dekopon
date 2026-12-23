@@ -65,6 +65,10 @@ impl ArrivalSource for GateMailbox {
         }
     }
 
+    fn hold_interrupts(&self) {
+        self.gate.hold_interrupts(&key(), &self.cancellation);
+    }
+
     fn seal(&self) -> Seal {
         self.gate.seal(&key(), &self.cancellation)
     }
@@ -98,6 +102,32 @@ impl ScriptRuntime for SteeringTool {
     fn capability_calls_used(&self) -> u32 {
         0
     }
+}
+
+#[test]
+fn held_interrupts_spare_the_last_call_from_a_new_post_but_not_from_a_stop() {
+    let gate = SessionGate::new(1);
+    let mut route = route(model_config());
+    route.steering = Steering::Abort;
+    let admission = held(&gate, &route);
+    let cancellation = admission.cancellation();
+    let model = cancellation.model_watch();
+    assert!(matches!(
+        admit(&gate, &route, native(SUBJECT, "before", "before")),
+        Admit::Steered
+    ));
+    assert!(*model.borrow());
+    gate.hold_interrupts(&key(), &cancellation);
+    assert!(!*model.borrow());
+    assert!(matches!(
+        admit(&gate, &route, native(SUBJECT, "during", "during")),
+        Admit::Steered
+    ));
+    assert!(!*model.borrow());
+    assert!(cancellation.cancel(dekopon_agent::CancelSource::Operator));
+    assert!(*model.borrow());
+    gate.hold_interrupts(&key(), &cancellation);
+    assert!(*model.borrow());
 }
 
 #[test]

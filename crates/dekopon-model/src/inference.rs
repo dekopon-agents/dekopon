@@ -5,7 +5,7 @@ use crate::{
         InferenceError, InferenceErrorKind, ProtocolFailure, RateLimitError, TransportFailure,
     },
     http::StreamEnd,
-    model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
+    model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool, Spending},
     openai::OpenAiClient,
     stream::{ModelText, TurnEvent},
 };
@@ -34,15 +34,17 @@ pub enum AttemptOutcome {
 
 impl CallBudget<'_> {
     pub(crate) fn admit(&self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
-        self.metering
-            .admit(
-                Call {
-                    effort: options.effort,
-                    ..self.call.clone()
-                },
-                self.estimate,
-            )
-            .map_err(InferenceError::OverBudget)
+        let call = Call {
+            effort: options.effort,
+            ..self.call.clone()
+        };
+        match options.spending {
+            Spending::WithinBudget => self
+                .metering
+                .admit(call, self.estimate)
+                .map_err(InferenceError::OverBudget),
+            Spending::PastLimit => Ok(self.metering.admit_past_limit(call, self.estimate)),
+        }
     }
 }
 

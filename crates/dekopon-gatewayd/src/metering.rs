@@ -963,6 +963,52 @@ mod tests {
         assert_eq!(inner.emitted(), 0);
     }
 
+    #[tokio::test]
+    async fn a_retry_of_a_call_past_the_limit_is_charged_and_not_refused() {
+        use dekopon_model::{
+            blocking::BlockingModel, inference::ModelClient, model::Spending, openai::OpenAiClient,
+        };
+        use dekopon_test_support::LoopbackServer;
+
+        let server = LoopbackServer::sequence(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"found\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9}}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ]);
+        let timeout = Duration::from_secs(30);
+        let client = OpenAiClient::new(server.url(), "fixture", None, timeout, &[]).unwrap();
+        let inner = BlockingModel::new(
+            Arc::new(ModelClient::OpenAiCompatible(client)),
+            tokio::runtime::Handle::current(),
+            tokio::sync::watch::channel(false).1,
+            timeout,
+        );
+        let meter = metering(10);
+        let model = governed(Arc::new(inner), &meter);
+        let turn = tokio::task::spawn_blocking(move || {
+            model.complete(
+                &[ModelMessage::user("wrap up")],
+                &[],
+                &CompletionOptions::default().with_spending(Spending::PastLimit),
+                &mut |_| ControlFlow::Continue(()),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(turn.content.as_deref(), Some("found"));
+        assert!(used(&meter) >= 109);
+        assert_eq!(server.recorded().len(), 2);
+        server.join();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_attempt_settles_usage_before_retry_admission() {
         use dekopon_model::{

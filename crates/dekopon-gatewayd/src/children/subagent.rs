@@ -151,6 +151,13 @@ impl ArrivalSource for Subagent {
         }
     }
 
+    fn hold_interrupts(&self) {
+        if let State::Open { interrupts, .. } = &mut *self.state.lock() {
+            *interrupts = MAX_INTERRUPTS;
+            self.interrupt.send_replace(false);
+        }
+    }
+
     fn seal(&self) -> Seal {
         Self::close(&mut self.state.lock())
     }
@@ -195,6 +202,27 @@ mod tests {
             child.seal_or_take(),
             Handoff::Sealed(Seal::Stopped)
         ));
+    }
+
+    #[test]
+    fn held_interrupts_queue_a_steer_and_still_allow_a_stop() {
+        let running = Subagent::start("reviewer", Instant::now());
+        let child = &running.child;
+        let model = child.model_watch();
+        let steer = Lands::Interrupt(RunsAs {
+            person: crate::children::tests::SUBJECT.parse().unwrap(),
+            agent: "writer".parse().unwrap(),
+            cause: Cause::Asked,
+        });
+        let note = Shown::new("wrap it up".to_owned());
+        assert!(child.arrive(&steer, &note).is_ok());
+        child.hold_interrupts();
+        assert!(!*model.borrow());
+        assert!(child.arrive(&steer, &note).is_ok());
+        assert!(!*model.borrow());
+        child.stop();
+        assert!(child.is_cancelled() && *model.borrow());
+        assert!(matches!(child.seal(), Seal::Stopped));
     }
 
     #[test]
