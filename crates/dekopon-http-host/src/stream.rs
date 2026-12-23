@@ -459,32 +459,15 @@ impl BufferedHttpClient {
     ) -> Result<StreamedResponse, HttpError> {
         self.attempted = true;
         self.asset_spool_failed = false;
-        let span = tracing::info_span!(
-            "http.request",
-            "url.full" = tracing::field::Empty,
-            "http.request.method" = tracing::field::Empty,
-            "server.address" = tracing::field::Empty,
-            "http.response.status_code" = tracing::field::Empty,
-            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
-            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
-            "error.code" = tracing::field::Empty,
-            "error.message" = tracing::field::Empty,
-            "dekopon.http.byte_limit.key" = tracing::field::Empty,
-            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            "agent.message.route" = tracing::field::Empty,
-            "agent.message.to" = tracing::field::Empty,
-            "agent.message.bytes" = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty
-        );
         let index = self.evidence.len();
-        let mut in_flight = super::InFlight::armed(&span);
         let mut head = Request {
             method: request.method,
             uri: request.uri,
             headers: request.headers,
             body: Vec::new(),
         };
+        let span = self.open_request_span(&head);
+        let mut in_flight = super::InFlight::armed(&span);
         let result = self
             .stream_checked(&mut head, request.body, directory)
             .instrument(span.clone())
@@ -510,7 +493,7 @@ impl BufferedHttpClient {
     fn select(
         &mut self,
         head: &Request,
-        result: Result<(StreamedResponse, ResponseBody), HttpError>,
+        result: Result<StreamedResponse, HttpError>,
         spool: Option<AssetIoError>,
     ) -> Result<StreamedResponse, HttpError> {
         let spool = spool.map(|failure| self.asset_error(failure));
@@ -522,10 +505,7 @@ impl BufferedHttpClient {
                 Err(error)
             }
             (_, Some(spool)) => Err(spool),
-            (result, None) => result.map(|(response, body)| {
-                body.record_url();
-                response
-            }),
+            (result, None) => result,
         }
     }
 
@@ -535,7 +515,7 @@ impl BufferedHttpClient {
         body: StreamBody,
         lengths: RequestLengths,
         directory: &AssetDirectory,
-    ) -> Result<(StreamedResponse, ResponseBody), HttpError> {
+    ) -> Result<StreamedResponse, HttpError> {
         let (prepared, grant, index) = self.authorize_request(head, Some(lengths)).await?;
         let mut spool = directory
             .allocate()
@@ -604,12 +584,11 @@ impl BufferedHttpClient {
             .await
             .map_err(|error| self.asset_error(error))?;
         self.evidence[index].usage = usage;
-        let response = StreamedResponse {
+        Ok(StreamedResponse {
             status,
             headers,
             body: file,
-        };
-        Ok((response, body))
+        })
     }
 }
 
@@ -683,10 +662,6 @@ pub(crate) struct ResponseBody {
 }
 
 impl ResponseBody {
-    pub(super) fn record_url(&self) {
-        tracing::Span::current().record("url.full", self.response.url().as_str());
-    }
-
     pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, HttpError> {
         let Some(decoder) = &mut self.decoder else {
             return next_chunk(&mut self.response, self.deadline).await;
@@ -1536,9 +1511,13 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let capture = dekopon_test_support::CaptureLayer::workspace();
+        let console = tempfile::NamedTempFile::new().unwrap();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::registry()
-                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(dekopon_telemetry::ConsoleFormat::Json.layer(
+                    &dekopon_telemetry::ConsoleFilter::Directive("info".to_owned()),
+                    tracing_subscriber::fmt::writer::BoxMakeWriter::new(console.reopen().unwrap()),
+                ))
                 .with(capture.clone()),
         );
         let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
@@ -1546,7 +1525,6 @@ mod tests {
         client.grant.as_mut().unwrap().max_request_bytes = 1024;
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), 1024);
-        let span = tracing::info_span!("http.request", "url.full" = tracing::field::Empty);
         let (body, lengths) = StreamBody::new(vec![]).unwrap();
         let upload = Arc::clone(&body.upload);
         let reading = upload.start().unwrap();
@@ -1556,6 +1534,7 @@ mod tests {
             headers: vec![],
             body: vec![],
         };
+        let span = client.open_request_span(&head);
         let response = client
             .exchange(&mut head, body, lengths, &directory)
             .instrument(span.clone())
@@ -1577,7 +1556,12 @@ mod tests {
         let result = span.in_scope(|| client.select(&head, Ok(response), spool));
         client.record_request(&span, 0, &head, &result);
         assert_eq!(result.err().unwrap().code, ErrorCode::Internal);
-        let log = capture.text();
+        assert!(
+            capture
+                .spans_text()
+                .contains("private-path?key=private-value")
+        );
+        let log = std::fs::read_to_string(console.path()).unwrap();
         assert!(log.contains("http.spool.failed"));
         assert!(log.contains("accounting.http.request"));
         assert!(!log.contains("private-value"));

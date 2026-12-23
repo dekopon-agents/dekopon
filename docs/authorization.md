@@ -117,6 +117,15 @@ As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owne
 (`reader-may-select-archive`) and a binding, or the broker denies the call.
 Refusals conceal which names exist, but a public DRN can reveal its purpose.
 
+Custom key header:
+
+```yaml
+- id: search
+  capabilities: [search.web]
+  sink: httpHeader
+  header: X-Subscription-Token
+```
+
 `dekopon-brokerd check` prints who may hold each credential, even from a templated secret map.
 
 For two GitHub organizations, install the app in each. Create two `githubApp` entries with
@@ -131,9 +140,9 @@ Constrain each capability, bind it to the control signing key
 [mail](../examples/providers/gateway-control/mail-bindings.yaml)) and adapt the permits
 ([message](../examples/providers/gateway-control/message.cedar),
 [mail](../examples/providers/gateway-control/mail.cedar)).
-Injected text can redirect every running subagent of that person's job in this conversation, and
-any agent reading mail, within existing grants. Without the example `forbid`, senders reach
-every mailbox.
+Injected text can redirect every running subagent of that person's job in this conversation, start
+a turn there as that person from a background job's subagent, and redirect any agent reading mail,
+within existing grants. Without the example `forbid`, senders list and reach every mailbox.
 
 ## Give one agent's VMs a login
 
@@ -161,10 +170,9 @@ when the request names no valid owner, as in `/repositories/<id>`. GraphQL names
 `variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
 effect, so deny `/graphql` where the owner must hold.
 
-A mail server takes mail for anyone, and every JMAP request posts to `/jmap`, so fence each mail
-capability on `context.request.mail.to` ([example](../examples/mail-server/policies.cedar)).
+Fence every mail capability on `context.request.mail.to` ([example](../examples/mail-server/policies.cedar)).
 
-Cedar sees the request. Upstream token scope bounds what the endpoint does.
+Upstream token scope bounds effects.
 
 ## Example
 

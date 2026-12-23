@@ -1535,7 +1535,7 @@ mod tests {
                 Word {
                     parts: vec![WordPart::Parameter(crate::ast::Parameter::Named {
                         name: "x".to_owned(),
-                        indices: vec![],
+                        index: None,
                         length: false,
                         modifier: crate::ast::Modifier::Default {
                             colon: true,
@@ -1559,7 +1559,7 @@ mod tests {
                     parts: vec![WordPart::DoubleQuoted(vec![WordPart::Parameter(
                         crate::ast::Parameter::Named {
                             name: "x".to_owned(),
-                            indices: vec![],
+                            index: None,
                             length: false,
                             modifier: crate::ast::Modifier::Default {
                                 colon: true,

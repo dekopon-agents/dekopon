@@ -794,6 +794,7 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
                 capabilities: ["cli-probe.upper".parse().unwrap()].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec!["127.0.0.1:9".to_owned()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {

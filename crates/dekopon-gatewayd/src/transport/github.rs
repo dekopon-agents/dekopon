@@ -993,6 +993,8 @@ pub(crate) mod tests {
     async fn delayed_headers_still_receive_503_when_admission_times_out() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        const LIMIT: Duration = Duration::from_millis(2_500);
+
         let (state, mut receiver) = routed_state().await;
         let (capture, _guard) = crate::tests::capture_spans();
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
@@ -1002,19 +1004,13 @@ pub(crate) mod tests {
             .route(CALLBACK, post(receive))
             .with_state(state);
         let mut server = tokio::task::JoinSet::new();
-        webhook::listen(
-            address,
-            router,
-            "github".into(),
-            webhook::WEBHOOK_REQUEST_TIMEOUT,
-            &mut server,
-        )
-        .await
-        .expect("listen");
+        webhook::listen(address, router, "github".into(), LIMIT, &mut server)
+            .await
+            .expect("listen");
         let mut socket = tokio::net::TcpStream::connect(address)
             .await
             .expect("connect");
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
         let body = serde_json::to_vec(&pr()).expect("body");
         let request = signed(&body, b"secret", "delayed-headers", "pull_request");
         let mut headers = format!(
@@ -1032,7 +1028,7 @@ pub(crate) mod tests {
         };
         let mut response = String::new();
         tokio::time::timeout(
-            webhook::WEBHOOK_REQUEST_TIMEOUT + Duration::from_secs(2),
+            LIMIT + Duration::from_secs(2),
             socket.read_to_string(&mut response),
         )
         .await
@@ -1073,7 +1069,7 @@ pub(crate) mod tests {
             address,
             router,
             "github".into(),
-            webhook::WEBHOOK_REQUEST_TIMEOUT,
+            Duration::from_millis(1_500),
             &mut server,
         )
         .await
@@ -1096,7 +1092,7 @@ pub(crate) mod tests {
         assert_eq!(first.status(), StatusCode::OK);
         let close = first.headers().get(axum::http::header::CONNECTION).cloned();
         first.bytes().await.expect("drain first response");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
         let body = serde_json::to_vec(&pr()).expect("body");
         let request = signed(&body, b"secret", "pooled-second", "pull_request");
         let send = client

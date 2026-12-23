@@ -86,6 +86,7 @@ async fn post(engine: &Arc<PolicyEngine>, capability: &str, body: Vec<u8>) -> At
         secret: "drn:secret:mail/assertion".parse().unwrap(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![SERVER.to_owned()],
         allowed_methods: vec!["POST".to_owned()],
         allowed_paths: vec![HttpPathRule::SegmentPrefix {

@@ -69,8 +69,9 @@ mod test_component_memo;
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    RequestRefusal, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
+    AssertionScope, Header as HttpHeader, HttpHostCeilings, HttpRequestFacts, PolicyViolation,
+    ReachableDestinationSettings, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
+    RequestRules, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
     vm_login_message,
 };
 pub use http::{
@@ -513,9 +514,9 @@ impl Runtime {
         signed_download::bindings::dekopon::http0_1_0::signed_download::add_to_linker::<
             _,
             HasSelf<_>,
-        >(&mut linker, |state| state)
+        >(&mut linker, StoreState::host_call)
         .map_err(|source| BrokerHostError::Linker { source })?;
-        bindings::Provider::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+        bindings::Provider::add_to_linker::<_, HasSelf<_>>(&mut linker, StoreState::host_call)
             .map_err(|source| BrokerHostError::Linker { source })?;
         asset::link_bounded_writer(&mut linker)
             .map_err(|source| BrokerHostError::Linker { source })?;
@@ -562,19 +563,23 @@ impl Runtime {
     fn store_with_fuel(
         &self,
         StoreProfile { provider, fuel }: StoreProfile<'_>,
-        http: HttpState,
+        mut http: HttpState,
         storage: storage::StorageState,
         clock: ClockState,
         settings: SettingsState,
     ) -> Result<Store<StoreState>, BrokerHostError> {
+        let limits = memory::MemoryLimiter::new(
+            self.limits.store_bounds(),
+            self.memory_budget.clone(),
+            provider,
+        );
+        if let Some(reserve) = limits.body_reserve() {
+            http.client.set_body_reserve(reserve);
+        }
         let mut store = Store::new(
             &self.engine,
             StoreState {
-                limits: memory::MemoryLimiter::new(
-                    self.limits.store_bounds(),
-                    self.memory_budget.clone(),
-                    provider,
-                ),
+                limits,
                 http,
                 storage,
                 clock,
@@ -635,6 +640,12 @@ struct InvocationFinalization {
 }
 
 impl StoreState {
+    // The component copies a returned body before it can call the host again, so the broker's copy is gone here.
+    fn host_call(&mut self) -> &mut Self {
+        self.limits.release_responses();
+        self
+    }
+
     fn finish_guest(self, derivable: Option<derivation::Derivable>) -> Box<InvocationFinalization> {
         let Self {
             mut assets,
@@ -785,7 +796,9 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
             bindings::dekopon::http1_1_0::client::HttpError,
         >,
     > {
-        Ok(self.http.send(request).await)
+        let response = self.http.send(request).await;
+        self.limits.check_responses()?;
+        Ok(response)
     }
 }
 struct CompiledComponent {
@@ -2089,14 +2102,17 @@ impl BrokerProviderRegistry {
             })
     }
 
-    #[must_use]
-    pub fn host_limits(&self) -> &BrokerHostLimits {
+    fn runtime(&self) -> &Runtime {
         &self
             .providers
             .first()
             .expect("a registry is constructed with at least one provider")
             .runtime
-            .limits
+    }
+
+    #[must_use]
+    pub fn host_limits(&self) -> &BrokerHostLimits {
+        &self.runtime().limits
     }
 
     pub fn set_assets(&mut self, directory: dekopon_http_host::asset::AssetDirectory) {
@@ -2105,16 +2121,17 @@ impl BrokerProviderRegistry {
 
     #[must_use]
     pub fn http_destination_options(&self) -> HttpDestinationOptions<'_> {
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         HttpDestinationOptions {
             plaintext_hosts: &runtime.plaintext_hosts,
             extra_ca_bundles: &runtime.extra_ca_bundles,
             non_public_https: &runtime.non_public_https,
         }
+    }
+
+    #[must_use]
+    pub fn http_ceilings(&self) -> HttpHostCeilings {
+        self.runtime().http_ceilings()
     }
 
     #[must_use]
@@ -2169,11 +2186,7 @@ impl BrokerProviderRegistry {
         if constraints.storage.is_some() && self.storage.is_none() {
             return Err(BrokerHostError::StorageDisabled);
         }
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         validate_authorized_constraints(constraints, &runtime.limits)
     }
 

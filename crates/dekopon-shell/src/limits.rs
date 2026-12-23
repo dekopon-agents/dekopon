@@ -119,7 +119,7 @@ impl Budget {
     }
 
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
-        self.tree.check_deadline()
+        self.tree.check_active()
     }
 
     #[must_use]

@@ -371,6 +371,7 @@ impl Anchor {
             scheduled_in: row.scheduled_in,
             durability: Durability::Durable,
             level: row.level,
+            room: super::SlackRoom::Outside,
         })
     }
 

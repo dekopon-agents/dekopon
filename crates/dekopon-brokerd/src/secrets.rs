@@ -27,7 +27,10 @@ use dekopon_core::{
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use futures_util::StreamExt as _;
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use reqwest::{Url, header};
+use reqwest::{
+    Url,
+    header::{self, HeaderName},
+};
 use serde::{
     Deserialize,
     de::{MapAccess, SeqAccess, Visitor},
@@ -409,6 +412,8 @@ struct Binding {
     sink: SecretSinkKind,
     #[serde(default)]
     basic_username: Option<String>,
+    #[serde(default)]
+    header: Option<String>,
     allowed_hosts: Vec<String>,
     allowed_methods: Vec<String>,
     #[serde(default)]
@@ -732,6 +737,15 @@ impl fmt::Debug for MapResolver {
 
 #[async_trait]
 impl SecretResolver for MapResolver {
+    fn control_operations(&self, secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
+        match self.entries.get(secret)?.minted.as_deref()? {
+            Minted::SignedJwt(Issuer::Control(issuer)) => Some(&issuer.operations),
+            Minted::SignedJwt(Issuer::Persona(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_) => {
+                None
+            }
+        }
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,
@@ -2298,12 +2312,25 @@ fn entry_bindings(
             capabilities: binding.capabilities,
             sink: binding.sink,
             basic_username: binding.basic_username,
+            header: binding.header.map(|header| header.to_ascii_lowercase()),
             allowed_hosts: binding.allowed_hosts,
             allowed_methods: binding.allowed_methods,
             allowed_paths: binding.allowed_paths,
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
         };
+        if let Some(name) = resolved
+            .header
+            .as_deref()
+            .and_then(|header| header.parse::<HeaderName>().ok())
+            .filter(dekopon_http_host::is_forbidden_request_header)
+        {
+            problems.push(format!(
+                "{} binding #{} header {name} is reserved; name the service's own key header",
+                drn,
+                position + 1
+            ));
+        }
         if let Err(error) = resolved.validate() {
             let reason = if let SecretUseGrantError::InvalidPath { .. } = error {
                 "secret path is not canonical".to_owned()
@@ -3945,6 +3972,7 @@ secrets:
             [
                 (Some(gateway::MAIL_LIST_OPERATION), gateway::MAIL_PATH),
                 (Some(gateway::MAIL_READ_OPERATION), gateway::MAIL_READ_PATH),
+                (Some(gateway::MAIL_WHO_OPERATION), gateway::MAIL_WHO_PATH),
                 (Some(gateway::MAIL_SEND_OPERATION), gateway::MAIL_SEND_PATH),
                 (
                     Some(gateway::MAIL_SEND_ACROSS_OPERATION),
@@ -4494,6 +4522,87 @@ secrets:
                 .any(|problem| problem.contains("binding #1 is invalid")),
             "{problems:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn check_and_boot_name_the_binding_of_every_refused_header() {
+        const MISSING: &str = "is invalid: an httpHeader binding needs `header`, the request header that carries the secret";
+        const MALFORMED: &str = "is invalid: `header` is not an HTTP header name";
+        let rows = [
+            ("httpHeader", Some("X-Subscription-Token"), None),
+            ("httpHeader", None, Some(MISSING)),
+            ("httpHeader", Some(""), Some(MALFORMED)),
+            ("httpHeader", Some("X Api Key"), Some(MALFORMED)),
+            (
+                "httpBearer",
+                Some("X-Api-Key"),
+                Some("is invalid: only an httpHeader binding takes `header`"),
+            ),
+            (
+                "httpHeader",
+                Some("Authorization"),
+                Some("header authorization is reserved; name the service's own key header"),
+            ),
+            (
+                "httpHeader",
+                Some("COOKIE"),
+                Some("header cookie is reserved; name the service's own key header"),
+            ),
+            (
+                "httpHeader",
+                Some("host"),
+                Some("header host is reserved; name the service's own key header"),
+            ),
+        ];
+        let bindings = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (sink, header, _))| {
+                serde_json::json!({
+                    "id": format!("key-{index}"), "capabilities": [format!("http-probe.c{index}")],
+                    "sink": sink, "header": header,
+                    "allowedHosts": ["api.example.test"], "allowedMethods": ["GET"],
+                    "allowedPaths": [{"match": "exact", "path": "/v1/search"}]
+                })
+            })
+            .collect::<Vec<_>>();
+        let expected = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, _, problem))| {
+                problem.map(|problem| {
+                    format!("drn:secret:search/key binding #{} {problem}", index + 1)
+                })
+            })
+            .collect::<Vec<_>>();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let map = directory.path().join("map.yaml");
+        write(
+            &map,
+            &serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+                "mapRevision": "test",
+                "secrets": [{
+                    "drn": "drn:secret:search/key",
+                    "source": {"kind": "secureFile", "path": "/run/search-key"},
+                    "destinations": ["api.example.test"],
+                    "bindings": bindings
+                }]
+            }))
+            .expect("map serializes"),
+        )
+        .await;
+
+        let checked = super::load_shapes(&map, uid(), None, &mut Vec::new())
+            .await
+            .map(|_| ());
+        let booted = load(&map, uid()).await.map(|_| ());
+        for refused in [checked, booted] {
+            let Err(SecretMapError::Validation { problems }) = refused else {
+                panic!("refused header names must not load: {refused:?}");
+            };
+            assert_eq!(problems, expected);
+        }
     }
 
     #[tokio::test]

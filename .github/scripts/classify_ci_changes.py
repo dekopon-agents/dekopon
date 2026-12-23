@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-TIP_CATEGORIES = (
+CATEGORIES = (
     "run_rust",
     "run_otel",
     "run_package",
@@ -22,21 +22,17 @@ TIP_CATEGORIES = (
     "run_chart",
     "run_docs",
 )
-CATEGORIES = (*TIP_CATEGORIES, "run_macos_descriptors")
 
-CI_CONTROL_INPUTS = {
-    ".github/workflows/ci.yml",
-    ".github/scripts/classify_ci_changes.py",
-}
-
-BROAD_CI_INPUTS = CI_CONTROL_INPUTS | {
+BROAD_CI_INPUTS = {
     ".github/dependabot.yml",
     ".github/workflows/cache-warm.yml",
+    ".github/workflows/ci.yml",
     ".github/workflows/container-image.yml",
     ".github/workflows/release.yml",
     ".github/workflows/wasmtime-optimization.yml",
     ".github/scripts/test_stage_image_context.py",
     "ci/stage-image-context.sh",
+    ".github/scripts/classify_ci_changes.py",
     ".github/scripts/test_classify_ci_changes.py",
     ".github/scripts/test_daemon_dependency_gates.py",
     ".github/scripts/render-homebrew-formula.py",
@@ -60,6 +56,14 @@ RUST_ROOT_INPUTS = {
     "wit/clock/clock.wit",
     "wit/http/http.wit",
     "wit/storage/storage.wit",
+}
+
+COPIED_CONFIG_INPUTS = {
+    "charts/dekopon/values-pr-summarizer-linter.yaml",
+    "charts/dekopon/values.yaml",
+    "examples/providers/gateway-actions/broker.yaml",
+    "examples/providers/gateway-actions/progress.cedar",
+    "examples/slack/follow.cedar",
 }
 
 PACKAGE_ROOT_INPUTS = {
@@ -97,8 +101,8 @@ PROVIDER_INPUT = re.compile(
 PACKAGE_INPUT = re.compile(r"^crates/[^/]+/(Cargo\.toml|build\.rs|README\.md|wit/.+)$")
 
 
-def _classify_tip_path(path: str) -> dict[str, bool]:
-    flags = dict.fromkeys(TIP_CATEGORIES, path in BROAD_CI_INPUTS)
+def _classify_path(path: str) -> dict[str, bool]:
+    flags = dict.fromkeys(CATEGORIES, path in BROAD_CI_INPUTS)
 
     if path.startswith(".cargo/"):
         flags.update(
@@ -122,10 +126,12 @@ def _classify_tip_path(path: str) -> dict[str, bool]:
         or re.fullmatch(r"examples/slack/[^/]+\.yaml", path)
         or path.startswith("examples/mail-server/")
         or path.startswith("examples/standalone-gateways/")
+        or path.startswith("examples/thread-reader/")
         or path.startswith("examples/vm-login/")
         or path.startswith("examples/whatsapp/")
         or path == "examples/native-readonly/catalog.yaml"
         or path == "examples/providers/build-component.sh"
+        or path in COPIED_CONFIG_INPUTS
     ):
         flags["run_rust"] = True
 
@@ -173,23 +179,10 @@ def _classify_tip_path(path: str) -> dict[str, bool]:
     return flags
 
 
-def classify(
-    paths: list[str], *, macos_paths: list[str] | None = None, verbose: bool = False
-) -> dict[str, bool]:
-    inputs = {path: _classify_tip_path(path) for path in paths}
-    if macos_paths is None:
-        macos_paths = paths
-    for path in macos_paths:
-        if (
-            path.startswith("crates/dekopon-broker-protocol/")
-            or path == "rust-toolchain.toml"
-            or path in CI_CONTROL_INPUTS
-        ):
-            inputs.setdefault(path, {})["run_macos_descriptors"] = True
-
+def classify(paths: list[str], *, verbose: bool = False) -> dict[str, bool]:
     result = dict.fromkeys(CATEGORIES, False)
-    for path, flags in inputs.items():
-        selected = [name for name, enabled in flags.items() if enabled]
+    for path in paths:
+        selected = [name for name, enabled in _classify_path(path).items() if enabled]
         for category in selected:
             result[category] = True
         if verbose and selected:
@@ -221,16 +214,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--github-output", type=Path, required=True)
     parser.add_argument("--summary", type=Path)
-    parser.add_argument("--macos-paths", type=Path)
     args = parser.parse_args()
 
     paths = _paths(sys.stdin.buffer.read())
-    macos_paths = _paths(args.macos_paths.read_bytes()) if args.macos_paths else None
-    result = classify(paths, macos_paths=macos_paths, verbose=True)
+    result = classify(paths, verbose=True)
 
     _write_outputs(args.github_output, result)
     if args.summary:
-        _write_summary(args.summary, len(set(paths).union(macos_paths or [])), result)
+        _write_summary(args.summary, len(set(paths)), result)
     return 0
 
 

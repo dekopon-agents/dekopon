@@ -236,3 +236,65 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_larger_than_a_line_reach_the_gateway_whole_and_in_order() {
+    let directory = temporary();
+    let socket = directory.path().join("dev.sock");
+    let mut transport = crate::transport::local::LocalTransport::new(
+        "dev".to_owned(),
+        socket.clone(),
+        [subject()].into(),
+        LivenessSettings::default(),
+    );
+    transport.connect().await.unwrap();
+    let sent = [
+        (
+            "noise.bin",
+            (0..300_001_u32).map(|n| (n % 251) as u8).collect(),
+        ),
+        ("empty.txt", Vec::new()),
+        ("diff.txt", b"+ one line\n".to_vec()),
+    ];
+    for (name, bytes) in &sent {
+        std::fs::write(directory.path().join(name), bytes).unwrap();
+    }
+    let args = crate::cli::ChatArgs {
+        subject: Some(subject()),
+        conversation: "review".to_owned(),
+        files: sent
+            .iter()
+            .map(|(name, _)| directory.path().join(name))
+            .collect(),
+        out: None,
+        json: false,
+        stop: false,
+        pipe: false,
+        socket: Some(socket),
+        message: None,
+    };
+    let chat = tokio::spawn(async move { crate::chat::run(&args).await });
+    let mut message = next_message(&mut transport).await;
+    let arrived: Vec<_> = std::mem::take(&mut message.assets)
+        .into_iter()
+        .map(|asset| {
+            let Some(crate::asset::AssetSourceRef::Local {
+                arriving: Some(bytes),
+            }) = asset.source
+            else {
+                panic!("{} arrived without its bytes", asset.name);
+            };
+            (asset.name, bytes.read().unwrap())
+        })
+        .collect();
+    assert!(
+        arrived
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes))
+            .eq(sent.iter().map(|(name, bytes)| (*name, bytes)))
+    );
+    message
+        .tracking
+        .finished(crate::session::MessageOutcome::Answered);
+    assert_eq!(chat.await.unwrap(), 0);
+}

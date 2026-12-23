@@ -47,7 +47,7 @@ fn serve() -> Result<(), super::builtins::jq::WorkerFailure> {
         })?;
     let documents = serde_json::Deserializer::from_reader(stdin).into_iter::<Val>();
     let input: Box<dyn Iterator<Item = Result<Val, serde_json::Error>>> = if slurp {
-        Box::new(documents.take(1))
+        Box::new(std::iter::once(documents.collect()))
     } else {
         Box::new(documents)
     };

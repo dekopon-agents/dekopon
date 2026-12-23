@@ -38,6 +38,7 @@ use dekopon_model::{
         ModelToolCall,
     },
 };
+use dekopon_process::CancelSignal;
 use dekopon_test_support::{
     FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver, RecordingProgress,
     RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream, RecordingTyping,
@@ -134,6 +135,7 @@ mod local_transport;
 #[path = "tests/lost_task.rs"]
 mod lost_task;
 mod mail;
+mod mail_who;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;
@@ -177,6 +179,7 @@ mod slack_follow_route;
 mod slack_forwards;
 mod slack_plan;
 mod slack_reactions;
+mod slack_removals;
 mod slack_requests;
 #[path = "tests/slack_room_journal.rs"]
 mod slack_room_journal;
