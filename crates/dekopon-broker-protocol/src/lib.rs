@@ -1269,9 +1269,9 @@ pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
         "gateway-control.agent.spawn" => {
             reason.push_str("\nrun `dekopon agent models` to see what you can use")
         }
-        "gateway-control.agent.message" => {
-            reason.push_str("\nuse jobs to check progress while you wait for the answer")
-        }
+        gateway_control::MESSAGE_CAPABILITY => reason.push_str(
+            "\ncheck a subagent with jobs, or put a question for the agent that started you in your final answer",
+        ),
         _ => {}
     }
     reason

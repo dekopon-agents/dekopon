@@ -17,7 +17,7 @@ fn capture_job_records() -> (CaptureLayer, tracing::Dispatch) {
 }
 
 async fn notices_until(
-    notices: &mut dekopon_concurrency::Receiver<InboundMessage>,
+    notices: &mut crate::jobs::tests::Notices,
     count: usize,
     within: Duration,
 ) -> Vec<InboundMessage> {

@@ -1,5 +1,3 @@
-use std::num::NonZeroU64;
-
 use dekopon_provider_sdk::clap::Args;
 
 use super::*;
@@ -7,9 +5,9 @@ use super::*;
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageInput {
-    /// The job its `&` started; `jobs` lists them
-    job: NonZeroU64,
-    /// Text for every running subagent in the job, up to 8 KiB as a JSON string
+    /// The job its `&` started; `jobs` lists them. 0 is the agent that started you
+    job: u64,
+    /// Text for every running subagent in the job, or for the agent that started you, up to 8 KiB as a JSON string
     text: String,
     /// Stop the reply it is writing. It hears you seconds sooner, and that reply's tokens are lost
     #[arg(long)]
@@ -47,7 +45,8 @@ pub(super) struct Message;
 impl Capability for Message {
     type Provider = Control;
     const NAME: &'static str = "agent.message";
-    const DESCRIPTION: &'static str = "Send a message to every running subagent of a job";
+    const DESCRIPTION: &'static str =
+        "Send a message to every running subagent of a job, or to the agent that started you";
     const EFFECT: EffectKind = EffectKind::ExternalWrite;
     const RISK: RiskLevel = RiskLevel::Medium;
     type Input = MessageInput;
@@ -61,7 +60,11 @@ impl Capability for Message {
     ) -> Result<(), Self::Error> {
         let path = format!("/v1/arrivals/message/{job}");
         let request = json_request("POST", &path, settings, Body { text, steer }.encode()?)?;
-        send(&http, request, Reply::Message, out)
+        let reply = match job {
+            0 => Reply::Question,
+            _ => Reply::Message,
+        };
+        send(&http, request, reply, out)
     }
 }
 

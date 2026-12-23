@@ -4,7 +4,7 @@ use std::{
 };
 
 use dekopon_agent::{
-    BrokerLeg, current_trace_parent,
+    BrokerLeg, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
     wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
@@ -20,6 +20,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
+    session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
@@ -48,6 +49,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         }
 }
@@ -164,6 +166,27 @@ pub(crate) struct Anchor {
     scheduled_in: Option<TraceParent>,
     durability: Durability,
     level: Option<dekopon_broker_protocol::ConversationLevel>,
+    room: SlackRoom,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SlackRoom {
+    Outside,
+    Recorded,
+    Followed,
+}
+
+impl SlackRoom {
+    fn of(message: &InboundMessage) -> Self {
+        let in_room = TurnParticipation::of(message) == TurnParticipation::SlackRoom;
+        if message.slack_private_follow || (in_room && !message.is_slack_group_dm()) {
+            Self::Followed
+        } else if message.is_slack_group_dm() || message.slack_authored().is_some() {
+            Self::Recorded
+        } else {
+            Self::Outside
+        }
+    }
 }
 
 impl Anchor {
@@ -231,6 +254,7 @@ impl Anchor {
                 Durability::Memory
             },
             level: route.claim_level(),
+            room: SlackRoom::of(message),
         })
     }
 
@@ -287,6 +311,36 @@ impl Anchor {
             text,
             job,
         )
+    }
+
+    pub(crate) fn question_inbound(
+        &self,
+        job: dekopon_process::JobId,
+        text: String,
+        asked_in: Option<TraceParent>,
+        stopped: dekopon_process::CancelSignal,
+    ) -> InboundMessage {
+        let mut message = self.inbound_message(
+            MessageId::Subagent {
+                origin: self.origin.clone(),
+                job,
+                agent: self.agent.clone(),
+                asked: std::time::SystemTime::now(),
+                stopped,
+            },
+            text,
+            asked_in,
+        );
+        let recorded = || {
+            let shown = dekopon_agent::arrival::Speaker::Subagent(job).render(&message.text);
+            Some(crate::transport::SlackRoomText::Authored(shown))
+        };
+        (message.slack_private_follow, message.slack_room_text) = match self.room {
+            SlackRoom::Outside => (false, None),
+            SlackRoom::Recorded => (false, recorded()),
+            SlackRoom::Followed => (true, recorded()),
+        };
+        message
     }
 
     pub(crate) fn inbound(
@@ -506,6 +560,7 @@ impl From<ScriptOutcome> for Verdict {
 pub(crate) struct SessionWakes {
     anchor: Anchor,
     turn_received_at: std::time::Instant,
+    identifiers: IdSequence,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
     broker: ResolvedBroker,
@@ -521,20 +576,21 @@ pub(crate) struct SessionWakes {
 impl SessionWakes {
     pub(crate) fn new(
         (anchor, turn_received_at): (Anchor, std::time::Instant),
+        identifiers: IdSequence,
         store: Arc<WakeStore>,
         broker: ResolvedBroker,
-        runtime: tokio::runtime::Handle,
         shell: Interpreter,
         job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     ) -> Self {
         Self {
             job_control,
             turn_received_at,
+            identifiers,
             bounds: store.bounds(),
             anchor,
             store,
             broker,
-            runtime,
+            runtime: tokio::runtime::Handle::current(),
             shell,
             started: SystemTime::now(),
             space_access: false,
@@ -577,7 +633,8 @@ impl SessionWakes {
     ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
             .probe_leg(&self.broker, &self.runtime)
-            .ok_or(WakeRefusal::Unavailable)?;
+            .ok_or(WakeRefusal::Unavailable)?
+            .with_identifiers(self.identifiers.clone());
         if let Some(invitation) = &self.invitation {
             leg = leg
                 .with_cancel_signal(invitation.signal.clone())
