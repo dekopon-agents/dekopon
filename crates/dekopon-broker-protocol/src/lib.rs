@@ -1119,7 +1119,7 @@ impl HeldRun {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 }
@@ -1133,7 +1133,6 @@ fn run_response(
         RunOutcome::Held { .. } => Err(ClientError::UnexpectedResponse),
         outcome @ (RunOutcome::Rendered { .. }
         | RunOutcome::Refused { .. }
-        | RunOutcome::NotGranted { .. }
         | RunOutcome::NotFound
         | RunOutcome::Invoked { .. }) => Ok(RunResponse {
             outcome,
@@ -1192,9 +1191,6 @@ pub enum RunOutcome {
     Refused {
         error: ComponentFailure,
     },
-    NotGranted {
-        capability: CapabilityId,
-    },
     NotFound,
     Invoked {
         capability: CapabilityId,
@@ -1220,12 +1216,12 @@ pub enum RunOutcome {
     },
 }
 
-/// The shell's stderr when `word` proposes `capability` and the session lacks it.
 #[must_use]
-pub fn not_granted_stderr(word: &str, capability: &CapabilityId) -> String {
-    format!(
-        "dekopon-shell: {word}: requires capability {capability}, which is not granted in this session\n"
-    )
+pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
+    if capability == "gateway-control.agent.spawn" {
+        reason.push_str("\nrun `dekopon agent models` to see what you can use");
+    }
+    reason
 }
 
 pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
@@ -1474,7 +1470,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => {}
+            | BrokerResponse::Generation(_) => {}
         }
         self
     }
@@ -1490,7 +1486,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => {}
+            | BrokerResponse::Generation(_) => {}
         }
         self
     }
@@ -1506,7 +1502,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => {}
+            | BrokerResponse::Generation(_) => {}
         }
         self
     }
@@ -1704,10 +1700,15 @@ pub enum BrokerResponse {
         code: String,
         message: String,
     },
-    Generation {
-        digest: String,
-        outcome: GenerationOutcome,
-    },
+    Generation(Generation),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generation {
+    pub digest: String,
+    pub outcome: GenerationOutcome,
+    pub files: Vec<gateway_control::ConfigFile>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -2210,7 +2211,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }?;
         Ok((surface, descriptors.pop()))
     }
@@ -2315,7 +2316,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2381,7 +2382,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2419,7 +2420,7 @@ impl BrokerClient {
                 | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
-                | BrokerResponse::Generation { .. }) => return Ok((response, descriptors)),
+                | BrokerResponse::Generation(_)) => return Ok((response, descriptors)),
             };
             let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
             let exit = upcalls(Upcall {
@@ -2454,7 +2455,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2490,7 +2491,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2538,7 +2539,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2561,72 +2562,34 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
-    pub async fn prepare_generation(
-        &self,
-        expected_active: String,
-    ) -> Result<(String, GenerationOutcome), ClientError> {
-        match self
-            .exchange(RequestEnvelope {
-                api_version: ProtocolVersion::V1Alpha3,
-                request: BrokerRequest::PrepareGeneration {
-                    digest: expected_active,
-                },
-            })
-            .await?
-        {
-            BrokerResponse::Generation { digest, outcome } => Ok((digest, outcome)),
-            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Capabilities { .. }
-            | BrokerResponse::Ran { .. }
-            | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
-        }
+    pub async fn prepare_generation(&self, digest: String) -> Result<Generation, ClientError> {
+        self.generation(BrokerRequest::PrepareGeneration { digest })
+            .await
     }
 
-    pub async fn commit_generation(
-        &self,
-        digest: String,
-    ) -> Result<GenerationOutcome, ClientError> {
+    pub async fn commit_generation(&self, digest: String) -> Result<Generation, ClientError> {
         self.generation(BrokerRequest::CommitGeneration { digest })
             .await
     }
 
-    pub async fn abort_generation(&self, digest: String) -> Result<GenerationOutcome, ClientError> {
+    pub async fn abort_generation(&self, digest: String) -> Result<Generation, ClientError> {
         self.generation(BrokerRequest::AbortGeneration { digest })
             .await
     }
 
-    pub async fn observe_generation(&self) -> Result<(String, GenerationOutcome), ClientError> {
-        match self
-            .exchange(RequestEnvelope {
-                api_version: ProtocolVersion::V1Alpha3,
-                request: BrokerRequest::ObserveGeneration,
-            })
-            .await?
-        {
-            BrokerResponse::Generation { digest, outcome } => Ok((digest, outcome)),
-            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Capabilities { .. }
-            | BrokerResponse::Ran { .. }
-            | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
-        }
+    pub async fn observe_generation(&self) -> Result<Generation, ClientError> {
+        self.generation(BrokerRequest::ObserveGeneration).await
     }
 
-    async fn generation(&self, request: BrokerRequest) -> Result<GenerationOutcome, ClientError> {
-        let digest = match &request {
+    async fn generation(&self, request: BrokerRequest) -> Result<Generation, ClientError> {
+        let expected = match &request {
             BrokerRequest::CommitGeneration { digest }
-            | BrokerRequest::AbortGeneration { digest } => digest,
+            | BrokerRequest::AbortGeneration { digest } => Some(digest.clone()),
+            BrokerRequest::PrepareGeneration { .. } | BrokerRequest::ObserveGeneration => None,
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
@@ -2635,11 +2598,8 @@ impl BrokerClient {
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::ObserveGeneration => return Err(ClientError::UnexpectedResponse),
+            | BrokerRequest::Settle { .. } => return Err(ClientError::UnexpectedResponse),
         };
-        let expected = digest.clone();
         match self
             .exchange(RequestEnvelope {
                 api_version: ProtocolVersion::V1Alpha3,
@@ -2647,9 +2607,13 @@ impl BrokerClient {
             })
             .await?
         {
-            BrokerResponse::Generation { digest, outcome } if digest == expected => Ok(outcome),
+            BrokerResponse::Generation(reply)
+                if expected.is_none_or(|digest| reply.digest == digest) =>
+            {
+                Ok(reply)
+            }
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Generation { .. }
+            BrokerResponse::Generation(_)
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
@@ -2858,7 +2822,6 @@ fn validate_response_descriptors(
             outcome:
                 RunOutcome::Rendered { .. }
                 | RunOutcome::Refused { .. }
-                | RunOutcome::NotGranted { .. }
                 | RunOutcome::NotFound
                 | RunOutcome::Held { .. },
         }

@@ -17,6 +17,7 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{
     DEFAULT_IO_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError,
+    gateway_control::ConfigFile,
 };
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
@@ -679,6 +680,7 @@ fn canonical_value(value: &serde_yaml::Value) -> Result<serde_json::Value, serde
 pub struct ResolvedConfig {
     pub source: PathBuf,
     pub(crate) snapshot: ConfigSnapshot,
+    pub(crate) files: Vec<ConfigFile>,
     pub socket_path: PathBuf,
     pub secret_map_path: Option<PathBuf>,
     pub providers: Vec<PathBuf>,
@@ -837,8 +839,12 @@ pub async fn load_in(
         &yaml::from_slice(&bytes).map_err(|error| ConfigError::yaml(&file, error))?,
     );
     resolved.snapshot = snapshot;
+    resolved.files.push(ConfigFile::at_root(&file, &bytes));
     if let Some(policies_path) = resolved.policies_path.clone() {
         let bytes = read_config_source(&policies_path, expected_uid, HARD_MAX_POLICY_BYTES).await?;
+        resolved
+            .files
+            .push(ConfigFile::at_root(&policies_path, &bytes));
         resolved.policies = String::from_utf8(bytes).map_err(|_| ConfigError::PolicyNotUtf8 {
             path: policies_path,
         })?;
@@ -909,11 +915,13 @@ async fn load_directory(
         .ok_or_else(|| ConfigError::EmptyConfigDirectory {
             path: directory.clone(),
         })?;
+    let mut files = Vec::with_capacity(fragments.len() + policy_files.len());
     let mut parsed = Vec::with_capacity(fragments.len());
     let mut credential_files = CredentialFiles::default();
     let mut retired = Vec::new();
     for path in fragments {
         let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
+        files.push(ConfigFile::at_root(&path, &bytes));
         let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
             Ok(mapping) => mapping,
             Err(YamlError::Expansion { budget }) => {
@@ -964,6 +972,7 @@ async fn load_directory(
     let mut policies = String::new();
     for path in policy_files {
         let bytes = read_owner_only(&path, owner, HARD_MAX_POLICY_BYTES).await?;
+        files.push(ConfigFile::at_root(&path, &bytes));
         let text = String::from_utf8(bytes).map_err(|_| ConfigError::PolicyNotUtf8 { path })?;
         policies.push_str(&text);
         policies.push('\n');
@@ -977,6 +986,7 @@ async fn load_directory(
     if let Some(mount) = projection {
         mount.confirm()?;
     }
+    resolved.files = files;
     resolved.policies = policies;
     resolved
         .snapshot
@@ -1618,6 +1628,7 @@ async fn resolve(
     Ok(ResolvedConfig {
         source,
         snapshot: ConfigSnapshot::default(),
+        files: Vec::new(),
         socket_path,
         secret_map_path,
         providers,

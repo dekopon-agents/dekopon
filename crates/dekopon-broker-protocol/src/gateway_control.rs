@@ -24,6 +24,7 @@ pub const SETTINGS_READ_OPERATION: &str = "settings.read";
 pub const SETTINGS_PATCH_OPERATION: &str = "settings.patch";
 pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const SUBAGENTS_PATH: &str = "/v1/subagents";
+pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
@@ -93,6 +94,68 @@ pub struct AgentInspection {
     pub configured_model: String,
     pub max_steps: u32,
     pub max_capability_calls: u32,
+    #[schemars(
+        description = "Files of the serving generation, excluding the secret map, mounted secrets, certificates and provider lock."
+    )]
+    pub config: ServingConfig,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ServingConfig {
+    pub gateway: Vec<ConfigFile>,
+    pub broker: Vec<ConfigFile>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigFile {
+    #[schemars(
+        description = "Path relative to the source directory, including the skill directory for mounted skills."
+    )]
+    pub path: String,
+    #[schemars(description = "Git SHA-1 blob ID of the exact bytes loaded.")]
+    pub blob: String,
+}
+
+impl ConfigFile {
+    #[must_use]
+    pub fn from_bytes(path: &std::path::Path, bytes: &[u8]) -> Self {
+        let mut hash = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        hash.update(format!("blob {}\0", bytes.len()).as_bytes());
+        hash.update(bytes);
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            blob: hash
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn at_root(path: &std::path::Path, bytes: &[u8]) -> Self {
+        Self::from_bytes(
+            std::path::Path::new(path.file_name().unwrap_or_default()),
+            bytes,
+        )
+    }
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentListing<'a> {
+    pub you: Option<&'a str>,
+    pub models: Vec<SubagentModel<'a>>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentModel<'a> {
+    pub name: &'a str,
+    pub upstream: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]

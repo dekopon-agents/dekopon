@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
@@ -204,7 +204,7 @@ pub(crate) struct Workspace {
     shared: Arc<Shared>,
     pools: Mutex<HashMap<PoolIdentity, Arc<PoolState>>>,
     records: PathBuf,
-    reclaiming: Mutex<()>,
+    reclaiming: KeyedLock<()>,
     sessions: PathBuf,
     activity: Mutex<Vec<Activity>>,
     carrying: Mutex<()>,
@@ -306,13 +306,13 @@ impl Workspace {
             pools_root,
             trash,
             config,
+            reclaiming: KeyedLock::new("workspace.reclaim", shared.lock_timeout),
             shared,
-            pools: Mutex::new(pools),
+            pools: Mutex::new("workspace.pools", pools),
             records,
-            reclaiming: Mutex::default(),
             sessions,
-            activity: Mutex::new(activity),
-            carrying: Mutex::new(()),
+            activity: Mutex::new("workspace.activity", activity),
+            carrying: Mutex::new("workspace.carry", ()),
         }))
     }
 
@@ -863,7 +863,7 @@ impl PoolState {
             ledger: PoolLedger::new(limits, bytes, entries),
             locks: KeyedLock::new("workspace.paths", shared.lock_timeout),
             shared: Arc::clone(shared),
-            spools: Mutex::new(spools),
+            spools: Mutex::new("workspace.spools", spools),
         })
     }
 }
@@ -883,7 +883,7 @@ impl Pool {
         Ok(Arc::new(Self {
             workspace: Arc::clone(workspace),
             state,
-            placed: Mutex::default(),
+            placed: Mutex::new("workspace.placed", Default::default()),
         }))
     }
 
@@ -1066,7 +1066,7 @@ impl Pool {
         }
         Ok(WorkspaceFile {
             path,
-            held: Mutex::default(),
+            held: Mutex::new("workspace.held", Default::default()),
             file,
             _pool: Arc::clone(&self.state),
         })
@@ -1828,10 +1828,13 @@ impl WorkspaceSession {
             limits,
             pending: Vec::new(),
             private_conditions: HashMap::new(),
-            roots: Arc::new(Mutex::new(SessionRoots {
-                roots: Roots::new(),
-                closed: false,
-            })),
+            roots: Arc::new(Mutex::new(
+                "workspace.roots",
+                SessionRoots {
+                    roots: Roots::new(),
+                    closed: false,
+                },
+            )),
             operations: 0,
             read_bytes: 0,
             write_bytes: 0,
@@ -2160,7 +2163,7 @@ mod tests {
         let workspace =
             Workspace::boot(dir.path(), &StorageLimits::default(), writer_lock()).unwrap();
         let file = WorkspaceFile {
-            held: Mutex::default(),
+            held: Mutex::new("workspace.held", Default::default()),
             _pool: Arc::clone(&pool(&workspace).state),
             path: WsPath::parse("/private-name").unwrap(),
             file: File::create(dir.path().join("write-only")).unwrap(),

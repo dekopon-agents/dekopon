@@ -98,7 +98,7 @@ impl Workspace {
         if self.config.reclaim_budget_bytes.is_none() || refusal.limit != QuotaLimit::TotalBytes {
             return Err(refusal);
         }
-        let Some(_guard) = self.reclaiming.try_lock_for(self.shared.lock_timeout) else {
+        let Ok(_guard) = self.reclaiming.lock([()], None) else {
             tracing::info!(event = "storage_fs_reclaim_busy", "storage.fs.reclaim.busy");
             return reserve();
         };
@@ -160,7 +160,11 @@ impl Workspace {
     }
 
     pub(crate) fn sweep(&self, policies: &RetentionPolicies, now: SystemTime) -> WorkspaceSweep {
-        let _guard = self.reclaiming.lock();
+        let _guard = loop {
+            if let Ok(guard) = self.reclaiming.lock([()], None) {
+                break guard;
+            }
+        };
         let reason = Reason::Idle(policies, now);
         let (examined, idle) = self.candidates(reason);
         let mut summary = WorkspaceSweep {

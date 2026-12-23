@@ -1,6 +1,7 @@
 use std::{fmt, sync::Arc};
 
-use tokio::sync::{RwLock, RwLockReadGuard, watch};
+use dekopon_sync::{AsyncRwLock, AsyncRwLockReadGuard, Backpressure};
+use tokio::sync::watch;
 
 use crate::ClientError;
 
@@ -12,13 +13,13 @@ pub enum SendDecision {
 
 #[derive(Clone)]
 pub struct SendGate {
-    writes: Arc<RwLock<()>>,
+    writes: Arc<AsyncRwLock<(), Backpressure>>,
     decision: Arc<dyn Fn() -> SendDecision + Send + Sync>,
 }
 
 impl SendGate {
     pub fn new(
-        writes: Arc<RwLock<()>>,
+        writes: Arc<AsyncRwLock<(), Backpressure>>,
         decision: impl Fn() -> SendDecision + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -27,7 +28,7 @@ impl SendGate {
         }
     }
 
-    pub(super) async fn acquire(&self) -> Result<RwLockReadGuard<'_, ()>, ClientError> {
+    pub(super) async fn acquire(&self) -> Result<AsyncRwLockReadGuard<'_, ()>, ClientError> {
         loop {
             let permit = self.writes.read().await;
             let mut pending = match (self.decision)() {

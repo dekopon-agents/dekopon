@@ -137,7 +137,7 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
 
     assert_eq!(
         tool_message(&models, senders.len() * 2 + 1),
-        "dekopon-shell: fs: requires capability fs.write, which is not granted in this session\n[exit code: 127]"
+        "dekopon-shell: fs: fs.write isn't granted in this chat. Granted here: fs.read. `fs --help` shows command syntax.\n[exit code: 127]"
     );
 }
 
@@ -317,4 +317,54 @@ fn check_startup_sweep(root: &Path) {
         (1, 1, 0)
     );
     assert_eq!(host.workspace_used_bytes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_command_lists_only_the_speakers_grants_and_the_next_command_runs() {
+    let directory = temporary();
+    let config = json!({
+        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+        "principals": {
+            "alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
+            "bob":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}
+        },
+        "capabilities":{"cli-probe":{"constraints":{"timeoutMs":30000},
+            "capabilities":{"cli-probe.upper":{}, "cli-probe.count":{}, "cli-probe.reverse":{}}}}
+    });
+    let policy = r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("upper") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource);
+        @id("count") permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"cli-probe.count", resource);
+    "#;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(directory.path(), policy, config, stopped).await;
+    for (sender, granted) in [
+        (9, "cli-probe.count, cli-probe.upper"),
+        (8, "cli-probe.upper"),
+    ] {
+        let models = ModelScript::new([
+            script_call("probe reverse --text hello"),
+            script_call("probe upper --text hello"),
+            answer("Done"),
+        ]);
+        run_settled(
+            runner(broker.clone(), Arc::clone(&models), 1),
+            participants::shared_route(),
+            participants::speaker(sender, "Transform hello"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        assert_eq!(
+            tool_message(&models, 1),
+            format!(
+                "dekopon-shell: probe: cli-probe.reverse isn't granted in this chat. Granted here: {granted}. `probe --help` shows command syntax.\n[exit code: 127]"
+            )
+        );
+        assert_eq!(
+            tool_message(&models, 2),
+            "{\"text\":\"HELLO\"}\n[exit code: 0]"
+        );
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }

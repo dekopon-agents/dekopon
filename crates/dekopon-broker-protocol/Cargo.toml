@@ -17,6 +17,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 jwks = ["dep:reqwest"]
 
 [dependencies]
+dekopon-sync.workspace = true
 reqwest = { workspace = true, optional = true }
 base64.workspace = true
 ring.workspace = true

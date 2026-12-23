@@ -85,27 +85,44 @@ async fn refresh_respects_login_and_logout_in_another_process() {
     let first = open(&removed, &logout_server).await;
     let second = open(&replaced, &login_server).await;
 
+    let stdout = temp.path().join("stdout");
+    let stderr = temp.path().join("stderr");
     let mut child = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "refresh_respects_login_and_logout_in_another_process",
         ])
         .env(CHILD_DIR, temp.path())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
+            break Some(status);
         }
         if Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("child did not finish the login and logout");
+            break None;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    };
+    let stdout = std::fs::read(stdout).unwrap();
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = std::fs::read(stderr).unwrap();
+    let stderr = String::from_utf8_lossy(&stderr);
+    let status = status.unwrap_or_else(|| {
+        panic!("child did not finish the login and logout\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    });
+    assert!(
+        status.success()
+            && stdout.trim_end().lines().next_back().is_some_and(|line| {
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+            }),
+        "expected one passing child test ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
     assert!(!removed.exists());
     assert!(
         second.status().unwrap().expires_at

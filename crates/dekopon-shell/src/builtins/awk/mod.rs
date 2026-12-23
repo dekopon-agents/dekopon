@@ -192,6 +192,7 @@ impl From<CommandFailure> for RunError {
             other @ (CommandFailure::Status { .. }
             | CommandFailure::Fatal(
                 FatalError::Unsupported(_)
+                | FatalError::Asked
                 | FatalError::Assertion(_)
                 | FatalError::IncompleteCapture { .. },
             )) => Self::Output(other),

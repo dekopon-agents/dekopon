@@ -43,7 +43,6 @@ CASE_PREFIX = r"test (.+?)(?: - should panic)? \.\.\. "
 CASE_RESULT = re.compile(CASE_PREFIX + OUTCOME)
 CASE_START = re.compile(CASE_PREFIX)
 CASE_END = re.compile(OUTCOME)
-JOINED_WRITE = re.compile(rb"(?:test .+? \.\.\. (?=test )|(?:test .+? \.\.\. )?(?:ok|FAILED)(?=test |ok|FAILED))")
 COUNTS = ("passed", "failed", "ignored", "measured", "filtered")
 CASE_STATUS = {"ok": "passed", "FAILED": "failed", "ignored": "ignored", "bench": "measured"}
 
@@ -284,28 +283,13 @@ def list_cases(output):
     return entries
 
 
-def harness_records(output):
-    # Two libtest processes share a pipe. A label, outcome and newline are
-    # separate writes. Split only adjacent tokens, preserving every byte so
-    # the profiler's read timestamps still refer to the original positions.
-    for raw in output.splitlines(keepends=True):
-        while joined := JOINED_WRITE.match(raw):
-            yield raw[:joined.end()]
-            raw = raw[joined.end():]
-        yield raw
-
-
 def parse_harness(output, cases, selected_name=None, marks=()):
     expected = {case["name"]: case for case in cases if selected_name is None or case["name"] == selected_name}
-    scopes = []
-    open_scopes = []
+    run = None
+    pending = None
     rows = []
-    partial = []
-    offsets = []
     offset = 0
-    lines = list(harness_records(output))
-    for number, raw in enumerate(lines, 1):
-        offsets.append(offset)
+    for number, raw in enumerate(output.splitlines(keepends=True), 1):
         start_offset = offset
         offset += len(raw)
         line = raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
@@ -319,83 +303,55 @@ def parse_harness(output, cases, selected_name=None, marks=()):
                     raise ProfileError(f"malformed log after case at stdout line {number}") from error
                 if {"timestamp", "level", "message", "target"} <= event.keys():
                     line = line[:at]
-        depth = len(open_scopes)
         if beginning := RUNNING.fullmatch(line):
-            if len(open_scopes) >= 2 or (scopes and not open_scopes):
-                raise ProfileError(f"ambiguous libtest start at stdout line {number}")
-            scope = {"start_line": number, "running": int(beginning[1])}
-            scopes.append(scope)
-            open_scopes.append(scope)
+            if run is not None:
+                raise ProfileError(f"second libtest start at stdout line {number}: "
+                                   "a test let a child write to its stdout")
+            run = {"start_line": number, "running": int(beginning[1])}
         elif summary := RESULT.fullmatch(line):
-            if not open_scopes or len(partial) >= depth:
+            if run is None or "end_line" in run:
                 raise ProfileError(f"libtest result without a start at stdout line {number}")
-            scope = open_scopes.pop()
-            scope.update(dict(zip(COUNTS, map(int, summary.groups()[1:6]))),
-                         status=summary[1], harness_s=float(summary[7]), end_line=number)
-            if scope["running"] != sum(scope[key] for key in COUNTS[:-1]):
+            if pending:
+                raise ProfileError(f"incomplete libtest case at stdout line {number}")
+            run.update(dict(zip(COUNTS, map(int, summary.groups()[1:6]))),
+                       status=summary[1], harness_s=float(summary[7]), end_line=number)
+            if run["running"] != sum(run[key] for key in COUNTS[:-1]):
                 raise ProfileError(f"libtest result at stdout line {number} disagrees with its start count")
-            if (scope["status"] == "ok") != (scope["failed"] == 0):
+            if (run["status"] == "ok") != (run["failed"] == 0):
                 raise ProfileError(f"libtest status and failure count disagree at stdout line {number}")
-        elif result := CASE_RESULT.fullmatch(line):
-            if not open_scopes:
-                raise ProfileError(f"libtest case result outside a harness at stdout line {number}")
-            status = result[2].split(",", 1)[0].split(":", 1)[0]
-            prefix_end = start_offset + len(line[:result.start(2)].encode()) - 1
-            rows.append((number, result[1], CASE_STATUS[status], prefix_end))
-        elif (start := CASE_START.match(line)) and depth and start[1] in expected:
-            if len(partial) >= depth:
-                raise ProfileError(f"ambiguous partial libtest case at stdout line {number}")
-            partial.append((start[1], start_offset + len(start[0].encode()) - 1))
-        elif partial and (result := CASE_END.fullmatch(line)):
-            # The roster and each process summary below must also reconcile.
-            name, prefix_end = partial.pop()
-            status = result[1].split(",", 1)[0].split(":", 1)[0]
-            rows.append((number, name, CASE_STATUS[status], prefix_end))
         elif line.startswith(("running ", "test result:")):
             raise ProfileError(f"malformed libtest output at stdout line {number}: {line!r}")
-    if not scopes or open_scopes or partial:
+        elif result := CASE_RESULT.fullmatch(line):
+            if run is None or "end_line" in run or pending:
+                raise ProfileError(f"unexpected libtest case result at stdout line {number}")
+            prefix_end = start_offset + len(line[:result.start(2)].encode()) - 1
+            rows.append((result[1], result[2], prefix_end, start_offset + len(line.encode()) - 1))
+        elif (start := CASE_START.match(line)) and start[1] in expected:
+            if run is None or "end_line" in run or pending:
+                raise ProfileError(f"unexpected libtest case start at stdout line {number}")
+            pending = (start[1], start_offset + len(start[0].encode()) - 1)
+        elif pending and (result := CASE_END.fullmatch(line)):
+            name, prefix_end = pending
+            pending = None
+            rows.append((name, result[1], prefix_end, start_offset + len(line.encode()) - 1))
+    if run is None or "end_line" not in run:
         raise ProfileError("missing or incomplete libtest summary")
+    if run["running"] != len(expected) or run["filtered"] != len(cases) - len(expected):
+        raise ProfileError("libtest selection disagrees with the inventory")
+    if Counter(name for name, *_ in rows) != Counter(expected.keys()):
+        raise ProfileError("libtest did not report exactly one outcome for all expected cases")
 
-    outer, *nested = scopes
-    if outer["running"] != len(expected) or outer["filtered"] != len(cases) - len(expected):
-        raise ProfileError("top-level libtest selection disagrees with the inventory")
-
-    # A parallel outer harness can print a case while a child is running.
-    excess = Counter(row[1] for row in rows)
-    excess.subtract(expected.keys())
-    if any(count < 0 for count in excess.values()):
-        raise ProfileError("libtest did not report outcomes for all expected cases")
-    child_lines = set()
-    nested_names = Counter()
-    for child in nested:
-        # The last two success tokens may be indistinguishable. The label
-        # establishes which named case ran inside the child's lifetime.
-        child_rows = [row for row in rows
-                      if offsets[child["start_line"]] <= row[3] < offsets[child["end_line"] - 1]
-                      and excess[row[1]] > 0]
-        completed = sum(child["start_line"] < row[0] < child["end_line"] for row in rows)
-        if len(child_rows) != child["running"] or completed < child["running"]:
-            raise ProfileError(f"ambiguous nested case identities at stdout line {child['start_line']}")
-        add_case_results(child, child_rows)
-        for line, name, _, _ in child_rows:
-            child_lines.add(line)
-            nested_names[name] += 1
-    if +excess != nested_names:
-        raise ProfileError("extra libtest case outcomes cannot be attributed to a nested harness")
-
-    outer_rows = [row for row in rows if row[0] not in child_lines]
-    add_case_results(outer, outer_rows)
-    for test in outer["cases"]:
-        case = expected[test["name"]]
+    run["cases"] = []
+    for name, outcome, start_byte, end_byte in rows:
+        status = CASE_STATUS[outcome.split(",", 1)[0].split(":", 1)[0]]
+        test = {"name": name, "status": status}
+        run["cases"].append(test)
+        case = expected[name]
         desired = "ignored" if case["ignored"] else "measured" if case["kind"] == "benchmark" else None
         allowed = {desired} if desired else {"passed", "failed"}
-        if test["status"] not in allowed:
-            raise ProfileError(f"case status differs from its listing: {test['name']} ({test['status']})")
-    if marks:
-        for test, (end_line, _, _, start_byte) in zip(outer["cases"], outer_rows):
-            if test["status"] == "ignored":
-                continue
-            end_byte = offsets[end_line - 1] + len(lines[end_line - 1].rstrip(b"\r\n")) - 1
+        if status not in allowed:
+            raise ProfileError(f"case status differs from its listing: {name} ({status})")
+        if marks and status != "ignored":
             first = bisect_right(marks, (start_byte, math.inf))
             last = bisect_right(marks, (end_byte, math.inf))
             if first == last:
@@ -403,17 +359,10 @@ def parse_harness(output, cases, selected_name=None, marks=()):
                 test["timing_issue"] = "start and outcome arrived in the same read"
             else:
                 test["observed_s"] = marks[last][1] - marks[first][1]
-    return outer, nested
-
-
-def add_case_results(scope, rows):
-    counts = Counter(status for _, _, status, _ in rows)
-    if any(counts[key] != scope[key] for key in COUNTS[:-1]):
-        raise ProfileError(f"libtest outcome counts disagree with its summary at stdout line {scope['end_line']}")
-    names = [name for _, name, _, _ in rows]
-    if len(set(names)) != len(names):
-        raise ProfileError(f"duplicate case names in libtest harness at stdout line {scope['start_line']}")
-    scope["cases"] = [{"name": name, "status": status} for _, name, status, _ in rows]
+    counts = Counter(test["status"] for test in run["cases"])
+    if any(counts[key] != run[key] for key in COUNTS[:-1]):
+        raise ProfileError(f"libtest outcome counts disagree with its summary at stdout line {run['end_line']}")
+    return run
 
 
 def runner(request_path, executable):
@@ -474,13 +423,10 @@ def runner(request_path, executable):
                     result["error"] = str(error)
         else:
             try:
-                outer, child = parse_harness(stdout_path.read_bytes(), binary["cases"], name, marks)
+                outer = parse_harness(stdout_path.read_bytes(), binary["cases"], name, marks)
                 result["outer"] = outer
-                result["nested"] = child
                 if (result["exit_code"] == 0) != (outer["status"] == "ok"):
                     result["error"] = "process exit status disagrees with libtest"
-                elif any(run["status"] != "ok" for run in child):
-                    result["error"] = "nested libtest invocation failed"
             except ProfileError as error:
                 result["error"] = str(error)
         jobs.append(result)
@@ -521,8 +467,8 @@ def cargo_run(root, work_dir, mode, binaries, selected, settings, env, test_name
             evidence = work_dir / job["stderr"]
             if job["exit_code"] or "error" in job:
                 cause = job.get("error") or f"exit {job['exit_code']}"
-                failed = sorted({case["name"] for scope in [job.get("outer", {}), *job.get("nested", [])]
-                                 for case in scope.get("cases", []) if case["status"] == "failed"})
+                failed = sorted(case["name"] for case in job.get("outer", {}).get("cases", [])
+                                if case["status"] == "failed")
                 if failed:
                     cause += f"; failed cases: {', '.join(failed)}"
                 errors.append(f"{record['id']}: {cause} (logs in {evidence.parent})")

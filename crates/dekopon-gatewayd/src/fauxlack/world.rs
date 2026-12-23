@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::Subject;
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -138,7 +138,7 @@ impl Fauxlack {
                     Server(Arc::new(ServerData {
                         id,
                         facts,
-                        state: Mutex::new(state),
+                        state: Mutex::new("fauxlack.state", state),
                         posting: Semaphore::new(1),
                         changed: changed.clone(),
                     })),
@@ -303,7 +303,7 @@ impl Server {
                 server: self.clone(),
                 container: container.into(),
                 root: root.clone(),
-                cursor: Arc::new(Mutex::new(state.completion)),
+                cursor: Arc::new(Mutex::new("fauxlack.cursor", state.completion)),
             };
             let message = Message {
                 id,

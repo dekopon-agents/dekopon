@@ -296,8 +296,12 @@ permit(principal == Dekopon::Principal::"alice",
     let broker = login.boot().await;
     let secret: SecretDrn = CLAUDE.parse().expect("DRN");
     for (index, proposal) in [
-        SecretUseProposal::VmExecStdin {
+        SecretUseProposal::VmPreconditions {
             secret: secret.clone(),
+            preconditions: vec![dekopon_core::VmPrecondition {
+                name: "site".into(),
+                secret: secret.clone(),
+            }],
         },
         SecretUseProposal::HttpBearer {
             secret: secret.clone(),
@@ -320,6 +324,34 @@ permit(principal == Dekopon::Principal::"alice",
         }
     }
     assert!(runner.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn check_boot_and_reload_suggest_the_correct_runner_prefix() {
+    let login = VmLogin::new("127.0.0.1:1");
+    let path = login.path("broker.yaml");
+    let active = login.boot().await;
+    login.edit("secret-map.yaml", "/v1/sessions", "/v1/sessions/");
+    login.edit("secret-map.yaml", "/v1/messages", "/v1//messages");
+
+    for report in [
+        crate::check(&path, None, None).await,
+        candidate_or_refusal(&path, Mode::Boot).await.1,
+        candidate_or_refusal(&path, Mode::Reload(&active)).await.1,
+    ] {
+        let [crate::BrokerdError::Secrets(crate::SecretMapError::Validation { problems })] =
+            report.problems.as_slice()
+        else {
+            panic!("expected secret map conflicts: {report:?}");
+        };
+        assert_eq!(
+            problems,
+            &[
+                r#"drn:secret:vm/runner binding #1 is invalid: segmentPrefix "/v1/sessions/" ends in a slash. Use "/v1/sessions" instead."#,
+                "drn:secret:anthropic/claude binding #1 is invalid: secret path is not canonical",
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -349,5 +381,39 @@ async fn the_config_check_names_a_vm_login_that_is_not_held_to_exact_paths() {
             assert!(!refusal.contains("drn:secret:vm/runner"), "{refusal}");
             assert!(!refusal.contains(TOKEN));
         }
+    }
+}
+
+#[tokio::test]
+async fn boot_and_reload_name_every_removed_vm_login_setting() {
+    use crate::token_issuer::SignedJwtConfigError;
+
+    let login = VmLogin::new("127.0.0.1:9");
+    let active = login.boot().await;
+    let config = login.path("broker.yaml");
+    login.write(
+        "secret-map.yaml",
+        r#"apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: obsolete
+secrets:
+  - drn: drn:secret:example/site
+    source:
+      kind: signedJwt
+      runnerSecret: drn:secret:vm/runner
+      helper: {}
+    bindings:
+      - sink: vmExecStdin
+"#,
+    );
+    for mode in [Mode::Boot, Mode::Reload(&active)] {
+        let (candidate, report) = candidate_or_refusal(&config, mode).await;
+        assert!(candidate.is_none());
+        assert!(report.problems.iter().any(|error| matches!(error,
+            crate::BrokerdError::Secrets(crate::secrets::SecretMapError::SignedJwtValidation { jwt_problems, .. })
+            if matches!(jwt_problems.iter()
+                .filter_map(|problem| std::error::Error::source(problem)?.downcast_ref::<SignedJwtConfigError>())
+                .collect::<Vec<_>>().as_slice(),
+                [SignedJwtConfigError::RunnerRemoved, SignedJwtConfigError::HelperRemoved, SignedJwtConfigError::StdinRemoved])
+        )), "{report:?}");
     }
 }

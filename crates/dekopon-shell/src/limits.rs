@@ -9,7 +9,8 @@ use std::{
 use crate::window::{Counts, Window, ceiling};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
-use dekopon_process::{LimitExceeded, Limits, RetainedBytes, TreeContext};
+use dekopon_process::{JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
+use dekopon_sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug)]
 enum Audience {
@@ -142,20 +143,29 @@ pub struct OutputBuffer {
     truncated: bool,
     pending: String,
     pending_truncated: bool,
-    whole: Option<Box<Capture>>,
+    whole: Option<Arc<Mutex<Capture>>>,
+    copy: Spill,
 }
 
 // Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Capture {
     strategy: Arc<Strategy>,
     total: Counts,
     bound: Option<Unit>,
     reserved: usize,
-    head: Vec<u8>,
+    previews: Vec<JobPreview>,
+    head: Arc<Vec<u8>>,
     tail: Vec<u8>,
-    copy: Spill,
     gap: bool,
+}
+
+#[derive(Debug)]
+struct JobPreview {
+    at: usize,
+    id: JobId,
+    result: Arc<crate::JobResult>,
+    _charge: RetainedBytes,
 }
 
 // Held in memory until the output passes the spool size, so a short result never opens a file.
@@ -165,6 +175,27 @@ enum Spill {
     Disabled,
     Spilled(SpoolCopy),
     Lost(io::ErrorKind),
+}
+
+impl Spill {
+    fn spill(&mut self, capture: MutexGuard<'_, Capture>, bytes: &[u8], rest: &[u8]) {
+        *self = match std::mem::replace(self, Self::Held) {
+            Self::Held if !capture.strategy.spool => Self::Disabled,
+            Self::Held => {
+                let head = Arc::clone(&capture.head);
+                drop(capture);
+                match SpoolCopy::open(&head) {
+                    Ok(copy) => copy.append(rest),
+                    Err(error) => lost(&error),
+                }
+            }
+            Self::Spilled(copy) => {
+                drop(capture);
+                copy.append(bytes)
+            }
+            other @ (Self::Lost(_) | Self::Disabled) => other,
+        };
+    }
 }
 
 fn spool_ceiling() -> usize {
@@ -195,33 +226,28 @@ impl Capture {
             total: Counts::default(),
             bound: None,
             reserved: 0,
-            head: Vec::new(),
+            previews: Vec::new(),
+            head: Arc::default(),
             tail: Vec::new(),
-            copy: Spill::Held,
             gap: false,
         }
     }
 
-    fn spill(&mut self, rest: &[u8]) {
-        self.copy = match std::mem::replace(&mut self.copy, Spill::Held) {
-            Spill::Held if !self.strategy.spool => Spill::Disabled,
-            Spill::Held => match SpoolCopy::open(&self.head) {
-                Ok(copy) => copy.append(rest),
-                Err(error) => lost(&error),
-            },
-            Spill::Spilled(copy) => copy.append(rest),
-            other @ (Spill::Lost(_) | Spill::Disabled) => other,
-        };
-    }
-
-    fn push(&mut self, bytes: &[u8]) {
+    fn push<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
         if bytes.is_empty() {
-            return;
+            return bytes;
         }
-        self.total.push(bytes);
-        if self.bound.is_none() && self.total.bytes > self.reserved as u64 {
-            self.bound = self.total.bound(&self.strategy.budget);
+        let mut total = self.total;
+        total.push(bytes);
+        if self.bound.is_none() && total.bytes > self.reserved as u64 {
+            let bound = total.bound(&self.strategy.budget);
+            if bound.is_some() && !self.previews.is_empty() {
+                self.expand_previews();
+                return self.push(bytes);
+            }
+            self.bound = bound;
         }
+        self.total = total;
         if !self.strategy.keep.tail.is_empty() {
             let limits = if self.strategy.keep.head.is_empty() && self.strategy.budget.len() > 1 {
                 &self.strategy.budget
@@ -240,19 +266,96 @@ impl Capture {
             }
         }
         if self.gap {
-            return;
+            return bytes;
         }
         let cap = ceiling(&self.strategy.budget).max(self.reserved) + 4;
         let n = bytes.len().min(cap.saturating_sub(self.head.len()));
-        if let Spill::Spilled(_) | Spill::Lost(_) | Spill::Disabled = self.copy {
-            self.spill(bytes);
-            self.head.extend_from_slice(&bytes[..n]);
-        } else {
-            self.head.extend_from_slice(&bytes[..n]);
-            if self.bound.is_some() {
-                self.spill(&bytes[n..]);
-            }
+        Arc::make_mut(&mut self.head).extend_from_slice(&bytes[..n]);
+        &bytes[n..]
+    }
+
+    fn expand_previews(&mut self) {
+        if let Some(expanded) = self.expanded() {
+            *self = expanded;
         }
+    }
+
+    fn expanded(&self) -> Option<Self> {
+        if self.previews.is_empty() || self.bound.is_some() {
+            return None;
+        }
+        // Reserved result metadata can already exceed the budget, leaving no room for previews.
+        if let Some(bound) = self.total.bound(&self.strategy.budget) {
+            return Some(Self {
+                total: self.total,
+                bound: Some(bound),
+                head: Arc::clone(&self.head),
+                tail: self.tail.clone(),
+                ..Self::new(Arc::clone(&self.strategy))
+            });
+        }
+        let mut total = self.total;
+        let mut full = Some(total);
+        let mut order = Vec::with_capacity(self.previews.len());
+        for (index, preview) in self.previews.iter().enumerate() {
+            let size = preview.result.output.inline_size();
+            full = full.zip(size).map(|(mut sum, size)| {
+                sum.append(size);
+                sum
+            });
+            order.push((index, size));
+        }
+        let bound = full.and_then(|sum| sum.bound(&self.strategy.budget));
+        let shared = full.is_none() || bound.is_some();
+        if shared {
+            order.sort_by_key(|(_, size)| {
+                size.map_or(u64::MAX, |size| match bound {
+                    Some(Unit::Lines) => size.lines(),
+                    Some(Unit::Chars) => size.chars,
+                    Some(Unit::Bytes | Unit::Tokens) | None => size.bytes,
+                })
+            });
+        }
+        let mut rendered = vec![String::new(); order.len()];
+        for (position, (index, _)) in order.into_iter().enumerate() {
+            let preview = &self.previews[index];
+            let output = &preview.result.output;
+            let copies = if shared {
+                (self.previews.len() - position) as u64
+            } else {
+                1
+            };
+            let fits = |text: &str| {
+                let mut size = Counts::default();
+                size.push(text.as_bytes());
+                let mut next = total;
+                next.bytes += copies * size.bytes;
+                next.chars += copies * size.chars;
+                next.newlines += copies * size.newlines;
+                next.open |= size.open;
+                next.bound(&self.strategy.budget).is_none()
+            };
+            let text = match output.fit_for(Some(preview.id), fits) {
+                Ok((text, _)) => text,
+                Err(crate::NoRoom { .. }) => {
+                    let hint = format!("[see jobs --result {}]\n", preview.id);
+                    if fits(&hint) { hint } else { String::new() }
+                }
+            };
+            let open = total.open;
+            total.push(text.as_bytes());
+            total.open |= open;
+            rendered[index] = text;
+        }
+        let mut expanded = Self::new(Arc::clone(&self.strategy));
+        let mut cursor = 0;
+        for (preview, text) in self.previews.iter().zip(rendered) {
+            expanded.push(&self.head[cursor..preview.at]);
+            expanded.push(text.as_bytes());
+            cursor = preview.at;
+        }
+        expanded.push(&self.head[cursor..]);
+        Some(expanded)
     }
 
     fn window(&self, bound: Unit) -> Window {
@@ -355,6 +458,47 @@ impl SpoolCopy {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct JobProgress(Arc<Mutex<Capture>>);
+
+impl Default for JobProgress {
+    fn default() -> Self {
+        Self(shared(Capture::default()))
+    }
+}
+
+fn shared(capture: Capture) -> Arc<Mutex<Capture>> {
+    Arc::new(Mutex::new("shell.capture", capture))
+}
+
+impl JobProgress {
+    pub(crate) fn new(strategy: Arc<Strategy>) -> Self {
+        Self(shared(Capture::new(strategy)))
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> crate::JobOutput {
+        let capture = self.0.lock();
+        let expanded = capture.expanded();
+        let capture = expanded.as_ref().unwrap_or(&capture);
+        let receipt = Receipt {
+            bytes: capture.total.bytes,
+            lines: capture.total.lines(),
+            copy: CopyStatus::NotKept {
+                reason: "job still running".into(),
+            },
+        };
+        match capture.bound {
+            Some(bound) => crate::JobOutput::cut(capture.window(bound), receipt),
+            None => crate::JobOutput::inline(
+                capture.render(None),
+                receipt,
+                Some(Arc::clone(&capture.strategy)),
+            ),
+        }
+    }
+}
+
 impl OutputBuffer {
     #[must_use]
     pub fn new(limits: &Limits) -> Self {
@@ -370,30 +514,42 @@ impl OutputBuffer {
             pending: String::new(),
             pending_truncated: false,
             whole: None,
+            copy: Spill::Held,
         }
     }
 
     #[must_use]
     pub(crate) fn spooling(mut self, strategy: Option<Arc<Strategy>>) -> Self {
-        self.whole = strategy.map(|strategy| Box::new(Capture::new(strategy)));
+        self.whole = strategy.map(|strategy| shared(Capture::new(strategy)));
         self
     }
 
+    pub(crate) fn for_job(limits: &Limits, progress: JobProgress) -> Self {
+        Self {
+            whole: Some(progress.0),
+            ..Self::new(limits)
+        }
+    }
+
     pub(crate) fn capture(&mut self, bytes: &[u8]) {
-        if let Some(whole) = &mut self.whole {
-            whole.push(bytes);
+        let Some(whole) = &self.whole else { return };
+        let mut capture = whole.lock();
+        let rest = capture.push(bytes);
+        if capture.bound.is_some() && !capture.gap {
+            self.copy.spill(capture, bytes, rest);
         }
     }
 
     pub(crate) fn omitted(&mut self, omitted: Counts) {
         if omitted.bytes != 0
-            && let Some(whole) = &mut self.whole
+            && let Some(whole) = &self.whole
         {
-            whole.total.append(omitted);
-            whole.bound.get_or_insert(Unit::Bytes);
-            whole.gap = true;
-            whole.tail.clear();
-            whole.spill(&[]);
+            let mut capture = whole.lock();
+            capture.total.append(omitted);
+            capture.bound.get_or_insert(Unit::Bytes);
+            capture.gap = true;
+            capture.tail.clear();
+            self.copy.spill(capture, &[], &[]);
         }
     }
 
@@ -405,8 +561,33 @@ impl OutputBuffer {
         (self.max_bytes / 2).max(1)
     }
 
+    pub(crate) fn reserve_preview(
+        &mut self,
+        id: JobId,
+        result: &Arc<crate::JobResult>,
+        budget: &Budget,
+    ) -> Result<Option<usize>, LimitExceeded> {
+        let Some(capture) = &mut self.whole else {
+            return Ok(None);
+        };
+        let mut capture = capture.lock();
+        if capture.bound.is_some() || result.output.receipt.bytes == 0 {
+            return Ok(None);
+        }
+        let bytes = result.output.retained_bytes();
+        let at = capture.head.len();
+        capture.previews.push(JobPreview {
+            at,
+            id,
+            result: Arc::clone(result),
+            _charge: budget.charge_value_bytes(bytes as u64)?,
+        });
+        Ok(Some(bytes))
+    }
+
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
         if let Some(capture) = &mut self.whole {
+            let mut capture = capture.lock();
             if capture.total.bytes == 0 {
                 capture.reserved = bytes.min(spool_ceiling());
             }
@@ -424,12 +605,12 @@ impl OutputBuffer {
     pub(crate) fn fits_job(&self, text: &str) -> bool {
         match &self.whole {
             Some(capture) => {
+                let capture = capture.lock();
                 let mut total = capture.total;
                 total.push(text.as_bytes());
-                total.push(b"\n");
                 total.bound(&capture.strategy.budget).is_none()
             }
-            None => text.len() < self.job_room(),
+            None => text.len() <= self.job_room(),
         }
     }
 
@@ -500,6 +681,15 @@ impl OutputBuffer {
     }
 
     pub fn finish(&mut self) {
+        if let Some(whole) = &self.whole {
+            let mut capture = whole.lock();
+            capture.expand_previews();
+            if capture.bound.is_some()
+                && let Spill::Held = self.copy
+            {
+                self.copy.spill(capture, &[], &[]);
+            }
+        }
         if !self.pending.is_empty() || self.pending_truncated {
             self.flush_pending();
         }
@@ -537,13 +727,13 @@ impl OutputBuffer {
     pub fn is_truncated(&self) -> bool {
         self.whole
             .as_ref()
-            .map_or(self.truncated, |c| c.bound.is_some())
+            .map_or(self.truncated, |c| c.lock().bound.is_some())
     }
 
     #[must_use]
     pub fn render(&self) -> String {
         if let Some(capture) = &self.whole {
-            return capture.render(None);
+            return capture.lock().render(None);
         }
         let mut lines = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         lines.extend(self.head.iter().cloned());
@@ -574,12 +764,13 @@ impl OutputBuffer {
             return crate::JobOutput::cut(window, receipt);
         }
         let output = self.render();
-        let (bytes, lines) = self
-            .whole
-            .as_ref()
-            .map_or((output.len() as u64, self.total_lines as u64), |capture| {
-                (capture.total.bytes, capture.total.lines())
-            });
+        let (bytes, lines) =
+            self.whole
+                .as_ref()
+                .map_or((output.len() as u64, self.total_lines as u64), |capture| {
+                    let capture = capture.lock();
+                    (capture.total.bytes, capture.total.lines())
+                });
         crate::JobOutput::inline(
             output,
             Receipt {
@@ -589,19 +780,21 @@ impl OutputBuffer {
                     reason: "within the spool threshold".into(),
                 },
             },
-            self.whole.map(|c| c.strategy),
+            self.whole.map(|c| Arc::clone(&c.lock().strategy)),
         )
     }
 
     pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {
-        let bound = self.whole.as_ref()?.bound?;
-        let whole = self.whole.take()?;
-        Some(WholeOutput {
-            window: whole.window(bound),
+        let whole = self.whole.as_ref()?.lock();
+        let output = WholeOutput {
+            window: whole.window(whole.bound?),
             bytes: whole.total.bytes,
             lines: whole.total.lines(),
-            copy: whole.copy,
-        })
+            copy: std::mem::replace(&mut self.copy, Spill::Held),
+        };
+        drop(whole);
+        self.whole = None;
+        Some(output)
     }
 }
 

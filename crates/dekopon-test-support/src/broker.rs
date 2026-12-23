@@ -147,40 +147,35 @@ pub fn next_broker_reply(
                     secret_use,
                 },
         } => {
-            if responses.front().is_some_and(|(reply, _)| {
-                matches!(&reply.response, BrokerResponse::Invocation { .. })
-            }) {
-                let (response, descriptors) = responses
-                    .pop_front()
-                    .expect("the scripted invocation follows its proposal");
-                let BrokerResponse::Invocation {
-                    result,
-                    attached,
-                    removed,
-                    sent,
-                } = response.response
-                else {
-                    unreachable!();
-                };
-                return Some((
-                    ResponseEnvelope {
-                        api_version: ProtocolVersion::V1Alpha2,
-                        response: BrokerResponse::Ran {
-                            outcome: RunOutcome::Invoked {
-                                capability,
-                                input,
-                                secret_use,
-                                result,
-                                attached,
-                                removed,
-                                sent,
-                            },
+            let (response, descriptors) = responses
+                .pop_front()
+                .expect("the scripted invocation follows its proposal");
+            let BrokerResponse::Invocation {
+                result,
+                attached,
+                removed,
+                sent,
+            } = response.response
+            else {
+                unreachable!();
+            };
+            return Some((
+                ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: BrokerResponse::Ran {
+                        outcome: RunOutcome::Invoked {
+                            capability,
+                            input,
+                            secret_use,
+                            result,
+                            attached,
+                            removed,
+                            sent,
                         },
                     },
-                    descriptors,
-                ));
-            }
-            RunOutcome::NotGranted { capability }
+                },
+                descriptors,
+            ));
         }
         other @ (BrokerResponse::Ran { .. }
         | BrokerResponse::Capabilities { .. }
@@ -189,7 +184,7 @@ pub fn next_broker_reply(
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Spools { .. }
-        | BrokerResponse::Generation { .. }) => {
+        | BrokerResponse::Generation(_)) => {
             return Some((
                 ResponseEnvelope {
                     api_version: response.api_version,

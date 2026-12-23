@@ -84,10 +84,10 @@ async fn a_route_without_limits_allows_thirty_minutes_per_turn() {
 }
 
 #[tokio::test]
-async fn steering_defaults_to_abort_and_each_mode_survives_route_binding() {
+async fn steering_defaults_to_boundary_and_each_mode_survives_route_binding() {
     let directory = temporary();
     for (value, expected) in [
-        (None, crate::config::Steering::Abort),
+        (None, crate::config::Steering::Boundary),
         (Some("abort"), crate::config::Steering::Abort),
         (Some("boundary"), crate::config::Steering::Boundary),
         (Some("queue"), crate::config::Steering::Queue),
@@ -257,6 +257,7 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
 fn a_model_api_key_variable_is_absent_or_usable_and_never_silently_empty() {
     let variable = "DEKOPON_GATEWAYD_TEST_MODEL_KEY_4F1A62";
     let model = |api_key_env: Option<&str>| ModelConfig::OpenaiCompatible {
+        description: None,
         effort: None,
         ca_bundles: Default::default(),
         name: "fast".to_owned(),

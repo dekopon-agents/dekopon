@@ -83,18 +83,24 @@ mod ast;
 mod builtins;
 mod interp;
 mod job;
-pub use job::{JobControl, JobOutput, JobRefusal, JobResult, JobSeed, START_JOB_CAPABILITY};
+pub use job::{
+    FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
+    JobSeed, JobWait, START_JOB_CAPABILITY,
+};
 mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
 pub mod limits;
 mod window;
-pub use limits::{Kept, WholeOutput};
+pub use limits::{JobProgress, Kept, WholeOutput};
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
+mod question;
+pub use question::{Question, Questions};
 pub mod value;
+pub mod wake;
 
 use dekopon_core::{ProviderFailureDetail, SecretUseProposal};
 
@@ -325,30 +331,9 @@ pub fn authorize_host_action(
     input: Value,
     tree: &TreeContext,
 ) -> bool {
-    use std::net::Shutdown;
-
-    if tree.is_cancelled() || tree.expired() || !invoker.is_granted(capability) {
-        return false;
-    }
-    let Ok((sink, stdout)) = Streams::socket_pair().inspect_err(Streams::open_failed) else {
-        return false;
-    };
-    // These capabilities do not return data. Do not let an unexpected writer block.
-    if sink.shutdown(Shutdown::Read).is_err() || tree.calls().charge().is_err() {
-        return false;
-    }
-    matches!(
-        invoker.invoke(
-            CommandProposal::new(capability, input, None),
-            Streams {
-                stdin: None,
-                stdout: stdout.into()
-            },
-            tree,
-        ),
-        CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
-    ) && !tree.is_cancelled()
-        && !tree.expired()
+    interp::check_host_action(invoker, capability, input, tree)
+        .inspect_err(|failure| tracing::debug!(capability, ?failure, "host action refused"))
+        .is_ok()
 }
 
 pub trait CapabilityInvoker: Send + Sync {
@@ -409,6 +394,18 @@ pub trait CapabilityInvoker: Send + Sync {
     fn script_started(&self, _tree: &mut TreeContext) {}
 
     fn script_finished(&self) {}
+
+    fn spool_output(&self, _whole: &WholeOutput, _name: String) -> Kept {
+        Kept::Nowhere
+    }
+
+    fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
+        None
+    }
+
+    fn questions(&self) -> Option<&Questions> {
+        None
+    }
 
     fn job_control(&self) -> Option<&dyn JobControl> {
         None
@@ -491,6 +488,18 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
         self.as_ref().script_finished();
     }
 
+    fn spool_output(&self, whole: &WholeOutput, name: String) -> Kept {
+        self.as_ref().spool_output(whole, name)
+    }
+
+    fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
+        self.as_ref().wakes()
+    }
+
+    fn questions(&self) -> Option<&Questions> {
+        self.as_ref().questions()
+    }
+
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.as_ref().job_control()
     }
@@ -521,6 +530,7 @@ impl From<&CapabilityCallResult> for ExitCode {
 
 #[derive(Debug)]
 pub struct SeedOutcome {
+    pub assets: Vec<u64>,
     pub exit_code: ExitCode,
     pub output: limits::OutputBuffer,
 }
@@ -564,6 +574,11 @@ pub struct Interpreter {
     tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
     limits: Limits,
     threads: ShellThreads,
+}
+
+pub enum ProbeRun<'a> {
+    Initial(&'a TreeContext),
+    Tick(&'a str),
 }
 
 impl Interpreter {
@@ -657,19 +672,27 @@ impl Interpreter {
     pub fn run_probe(
         &self,
         script: &str,
-        prev: Option<&str>,
+        run: ProbeRun<'_>,
         invoker: &dyn CapabilityInvoker,
     ) -> ScriptOutcome {
         let limits = Limits {
             max_output_lines: self.limits.max_output_bytes,
             ..self.limits
         };
-        let mut tree = TreeContext::new(
-            limits,
-            CallBudget::new(self.limits.max_capability_calls),
-            self.threads.clone(),
-        )
-        .with_cancel(invoker.cancel_signals());
+        let (prev, mut tree) = match run {
+            ProbeRun::Initial(parent) => (None, parent.clone().with_timeout(limits.timeout)),
+            ProbeRun::Tick(prev) => (
+                Some(prev),
+                TreeContext::new(
+                    limits,
+                    CallBudget::new(limits.max_capability_calls),
+                    self.threads.clone(),
+                ),
+            ),
+        };
+        for signal in invoker.cancel_signals() {
+            tree = tree.with_parent_cancel(signal);
+        }
         tree.tool_output = self.tool_output.clone();
         interp::run_with_tree(
             script,
@@ -991,7 +1014,7 @@ mod tests {
         handle.cancel();
         let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run_probe(
             "echo ok",
-            Some(""),
+            crate::ProbeRun::Tick(""),
             &Cancellation(signal),
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);

@@ -33,8 +33,8 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
+use dekopon_sync::Mutex;
 use dekopon_sync::{KeyedLock, Refused};
-use parking_lot::Mutex;
 use std::{
     collections::BTreeSet,
     fmt,
@@ -585,7 +585,7 @@ impl StorageHost {
                     Duration::from_millis(limits.lock_timeout_ms),
                 ),
                 limits,
-                namespace_observation_lock: Mutex::new(()),
+                namespace_observation_lock: Mutex::new("storage.namespace_observation", ()),
                 workspace,
             }),
         })

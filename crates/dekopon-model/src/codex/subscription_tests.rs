@@ -397,7 +397,7 @@ async fn an_appended_turn_extends_the_request_input_and_leaves_its_prefix_untouc
 }
 
 #[tokio::test]
-async fn a_system_message_anywhere_in_history_rewrites_the_front_of_the_request() {
+async fn only_an_unbounded_system_message_rewrites_the_front_of_the_request() {
     let tools = vec![bash_tool()];
     let assistant = scripted_turn(1, "call_1", "ls | wc -l");
     let history = vec![
@@ -422,6 +422,21 @@ async fn a_system_message_anywhere_in_history_rewrites_the_front_of_the_request(
         "the injected system message is invisible in input, which is what makes this a trap"
     );
     assert_eq!(plain["instructions"], "Be concise.");
+    let bounded = request_body_json(
+        "gpt-test",
+        &injected,
+        &tools,
+        &CompletionOptions::default().with_instruction_prefix(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bounded["instructions"], plain["instructions"]);
+    assert_eq!(bounded["input"][0], plain["input"][0]);
+    assert_eq!(bounded["input"][1]["role"], "user");
+    assert_eq!(
+        bounded["input"][1]["content"][0]["text"],
+        "Prefer relative paths."
+    );
     assert_eq!(
         hoisted["instructions"], "Be concise.\n\nPrefer relative paths.",
         "a mid-history system message is joined onto the front of the request"

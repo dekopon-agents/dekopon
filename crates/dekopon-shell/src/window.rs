@@ -291,6 +291,10 @@ impl Window {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
     fn render_at(&self, path: Option<&str>, width: usize) -> String {
         let shrink = |side: Side, s: &str| {
             let n = (s.len() as u64 * width as u64) / self.width().max(1) as u64;

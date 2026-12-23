@@ -35,7 +35,7 @@ pub(crate) const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/re
 pub struct CodexClient {
     name: String,
     model: String,
-    identity: parking_lot::RwLock<ModelKey>,
+    identity: dekopon_sync::RwLock<ModelKey>,
     credential: Arc<CredentialFile>,
     http: InferenceHttp,
     refresh: RefreshClient,
@@ -100,7 +100,10 @@ impl CodexClient {
         let http = InferenceHttp::new(timeout, extra_ca_bundles)?;
         Ok(Self {
             name: model.clone(),
-            identity: parking_lot::RwLock::new(ModelKey::new(crate::model::Backend::Codex, &model)),
+            identity: dekopon_sync::RwLock::new(
+                "codex.identity",
+                ModelKey::new(crate::model::Backend::Codex, &model),
+            ),
             model,
             credential,
             refresh: RefreshClient::new(http.client(), timeout),
@@ -1136,6 +1139,7 @@ async fn build_request_body<'a>(
 ) -> Result<ResponsesRequest<'a>, InferenceError> {
     let instructions = messages
         .iter()
+        .take(options.instruction_prefix())
         .filter(|message| message.role() == "system")
         .filter_map(ModelMessage::content)
         .collect::<Vec<_>>()
@@ -1147,7 +1151,7 @@ async fn build_request_body<'a>(
         instructions
     };
     let mut input = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message {
             ModelMessage::Journal { message } => {
                 if !message.is_empty_for(identity) {
@@ -1157,12 +1161,14 @@ async fn build_request_body<'a>(
                     });
                 }
             }
-            ModelMessage::System { .. } => {}
-            ModelMessage::User { .. } => input.push(ResponsesItem::Message(ResponsesMessage {
-                kind: "message",
-                role: "user",
-                content: responses_content(message).await?,
-            })),
+            ModelMessage::System { .. } if index < options.instruction_prefix() => {}
+            ModelMessage::System { .. } | ModelMessage::User { .. } => {
+                input.push(ResponsesItem::Message(ResponsesMessage {
+                    kind: "message",
+                    role: "user",
+                    content: responses_content(message).await?,
+                }));
+            }
             ModelMessage::Assistant { turn } => {
                 if let Some(items) = turn.codex_items().filter(|items| {
                     !items.is_empty() && turn.model_key().is_some_and(|key| key == identity)
@@ -2519,8 +2525,10 @@ mod tests {
         let changed = include_str!("fixtures/codex-answer.sse").replace("gpt-test", "reported-b");
         let (_directory_b, server_b, mut client_b) = fixture(vec![MockResponse::sse(&changed)]);
         client_b.model = "configured-b".to_owned();
-        client_b.identity =
-            parking_lot::RwLock::new(ModelKey::new(crate::model::Backend::Codex, "configured-b"));
+        client_b.identity = dekopon_sync::RwLock::new(
+            "codex.identity",
+            ModelKey::new(crate::model::Backend::Codex, "configured-b"),
+        );
         let answer = client_b
             .generate(
                 GenerateRequest {

@@ -372,7 +372,7 @@ impl Pending {
                 reservation = Some(Reservation::new(
                     pool,
                     &path,
-                    Charge::Tree(Arc::new(Mutex::new(Counts::one(0)))),
+                    Charge::Tree(Arc::new(Mutex::new("workspace.tally", Counts::one(0)))),
                 )?);
                 Action::Directory
             }
@@ -397,7 +397,10 @@ impl Pending {
                 staged = Some(Temporary {
                     pool: Arc::clone(pool),
                     name,
-                    charge: Some(Charge::Tree(Arc::new(Mutex::new(Counts::one(0))))),
+                    charge: Some(Charge::Tree(Arc::new(Mutex::new(
+                        "workspace.tally",
+                        Counts::one(0),
+                    )))),
                 });
                 Action::Directory
             }
@@ -992,7 +995,7 @@ impl Step {
                 pool,
                 &backup,
                 if meta.is_dir() {
-                    Charge::Tree(Arc::new(Mutex::new(change.counts)))
+                    Charge::Tree(Arc::new(Mutex::new("workspace.tally", change.counts)))
                 } else {
                     Charge::File(meta.len())
                 },

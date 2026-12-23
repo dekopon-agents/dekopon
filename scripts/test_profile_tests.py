@@ -24,88 +24,25 @@ def summary(passed=0, failed=0, ignored=0, filtered=0):
 
 
 class HarnessTests(unittest.TestCase):
-    def test_parent_child_write_interleavings(self):
-        from itertools import combinations
+    def test_rejects_child_start_before_its_summary_can_be_split(self):
+        output = """running 2 tests
+running 1 test
+test install::log_file::tests::a_partial_write_before_an_error_counts_toward_the_ceiling ... test exporter::tests::settings_reject_endpoints_the_http_transport_cannot_use ... ok
+ok
 
-        parent = ["test other ... ", "ok", "\n"]
-        child = ["\nrunning 1 test\n", "test child ... ", "ok", "\n",
-                 "\n" + summary(passed=1, filtered=1)]
-        count = len(parent) + len(child)
-        cases = [case("child"), case("other")]
-        for positions in combinations(range(count), len(parent)):
-            a, b = iter(parent), iter(child)
-            writes = "".join(next(a if i in positions else b) for i in range(count))
-            output = "running 2 tests\n" + writes + "test child ... ok\n" + summary(passed=2)
-            with self.subTest(positions=positions, writes=writes):
-                outer, children = profile.parse_harness(output.encode(), cases)
-                self.assertEqual(outer["passed"], 2)
-                self.assertEqual(children[0]["cases"], [{"name": "child", "status": "passed"}])
-                for damaged in ["FAILED", ""]:
-                    with self.assertRaises(profile.ProfileError):
-                        profile.parse_harness(output.replace("ok", damaged, 1).encode(), cases)
-
-    def test_ci_1216_keeps_86_top_level_results_separate_from_eight_children(self):
-        passed = [
-            217, 3, 4, 20, 89, 1, 1, 59, 3, 5, 1, 1, 1, 1, 98, 1, 1, 1, 3, 5, 49, 10,
-            11, 13, 122, 291, 20, 2, 1, 1, 71, 3, 13, 33, 3, 17, 27, 106, 1548, 12,
-            50, 16, 126, 1, 2, 4, 247, 31, 33, 62, 23, 5, 41, 3, 1, 28, 6, 8, 6, 8, 27,
-            2, 394, 0, 15, 310, 27, 1, 1, 1, 9, 21, 9, 44, 27, 49, 1, 1, 4, 9, 2, 92, 7, 12, 0, 2,
-        ]
-        ignored = {38: 19, 39: 1}
-        children = {25: [0, 1, 2], 31: [0, 0, 0], 67: [0], 76: [0]}
-        observations = []
-        for launch, passed_count in enumerate(passed, 1):
-            ignored_count = ignored.get(launch, 0)
-            total = passed_count + ignored_count
-            names = [f"case_{index}" for index in range(total)]
-            cases = [case(name, index >= passed_count) for index, name in enumerate(names)]
-            statuses = [f"test {name} ... {'ok' if i < passed_count else 'ignored'}\n"
-                        for i, name in enumerate(names)]
-            scoped = [f"running {total} tests\n"]
-            for child in children.get(launch, []):
-                scoped.append("running 1 test\n")
-                if launch == 76:
-                    scoped.append(f"test {names[child]} ... " + statuses.pop(30))
-                    scoped.append("ok\n")
-                else:
-                    scoped.append(statuses[child])
-                scoped.append(summary(passed=1, filtered=total - 1))
-            scoped.extend(statuses)
-            scoped.append(summary(passed=passed_count, ignored=ignored_count))
-            observations.append(profile.parse_harness("".join(scoped).encode(), cases))
-        self.assertEqual(len(observations), 86)
-        self.assertEqual(sum(outer["passed"] for outer, _ in observations), 4636)
-        self.assertEqual(sum(outer["ignored"] for outer, _ in observations), 20)
-        self.assertEqual(sum(len(nested) for _, nested in observations), 8)
-        self.assertEqual([child["filtered"] for _, nested in observations for child in nested],
-                         [121, 121, 121, 70, 70, 70, 26, 48])
-        self.assertEqual(observations[75][1][0]["cases"], [{"name": "case_0", "status": "passed"}])
-
-    def test_parent_finishes_after_a_child_header_before_the_child_case(self):
-        output = ("running 3 tests\ntest first ... \nrunning 1 test\nok\n"
-                  "test child ... test other ... ok\nok\n"
-                  + summary(passed=1, filtered=2)
-                  + "test child ... ok\n" + summary(passed=3))
-        cases = [case(name) for name in ("first", "child", "other")]
-        outer, children = profile.parse_harness(output.encode(), cases)
-        self.assertEqual(outer["passed"], 3)
-        self.assertEqual(children[0]["cases"], [{"name": "child", "status": "passed"}])
-        for damaged in (output.replace("test\nok\n", "test\n", 1),
-                        output.replace("test\nok\n", "test\nFAILED\n", 1)):
-            with self.subTest(damaged=damaged), self.assertRaises(profile.ProfileError):
-                profile.parse_harness(damaged.encode(), cases)
-
-    def test_rejects_overlapping_child_summaries_without_independent_scope(self):
-        output = b"running 1 test\nrunning 1 test\nrunning 1 test\n"
-        with self.assertRaisesRegex(profile.ProfileError, "ambiguous"):
-            profile.parse_harness(output, [case("one")])
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered outtest install::log_file::tests::an_oversized_record_is_refused_without_writing ... ok
+; finished in 0.01s
+""" + summary(passed=2)
+        cases = [case("exporter::tests::settings_reject_endpoints_the_http_transport_cannot_use"),
+                 case("install::log_file::tests::an_oversized_record_is_refused_without_writing")]
+        with self.assertRaisesRegex(profile.ProfileError, "stdout line 2.*child.*stdout"):
+            profile.parse_harness(output.encode(), cases)
 
     def test_broker_log_can_follow_a_complete_case_before_its_newline(self):
         log = '{"timestamp":"2026-12-12T10:20:22Z","level":"INFO","message":"loaded","target":"broker"}'
         output = "running 1 test\ntest one ... ok" + log + "\n\n" + summary(passed=1)
-        outer, children = profile.parse_harness(output.encode(), [case("one")])
+        outer = profile.parse_harness(output.encode(), [case("one")])
         self.assertEqual(outer["cases"], [{"name": "one", "status": "passed"}])
-        self.assertEqual(children, [])
         for damaged in [output.replace("ok{", "{"), output.replace("ok{", "FAILED{"),
                         output.replace(log, log[:-1]), output.replace(log, log + "test one ... ok")]:
             with self.subTest(damaged=damaged), self.assertRaises(profile.ProfileError):
@@ -119,16 +56,15 @@ class HarnessTests(unittest.TestCase):
     def test_reports_failed_and_ignored_cases_without_conflating_execution(self):
         output = ("running 2 tests\ntest one ... FAILED\ntest two ... ignored, unsupported\n\n"
                   "failures:\n    one\n\n" + summary(failed=1, ignored=1))
-        outer, nested = profile.parse_harness(output.encode(), [case("one"), case("two", ignored=True)])
+        outer = profile.parse_harness(output.encode(), [case("one"), case("two", ignored=True)])
         self.assertEqual(outer["status"], "FAILED")
         self.assertEqual(outer["cases"], [{"name": "one", "status": "failed"},
                                           {"name": "two", "status": "ignored"}])
-        self.assertEqual(nested, [])
 
     def test_expected_panic_decoration_preserves_identity_and_timing(self):
         chunks = [b"running 1 test\ntest raises - should panic", b" ... ", b"ok\n", summary(passed=1).encode()]
         marks = [(sum(map(len, chunks[:n])), stamp) for n, stamp in enumerate((0.1, 0.2, 0.5, 0.6), 1)]
-        outer, _ = profile.parse_harness(b"".join(chunks), [case("raises")], marks=marks)
+        outer = profile.parse_harness(b"".join(chunks), [case("raises")], marks=marks)
         observed, = outer["cases"]
         self.assertEqual(observed["name"], "raises")
         self.assertAlmostEqual(observed["observed_s"], 0.3)
@@ -136,17 +72,17 @@ class HarnessTests(unittest.TestCase):
     def test_serial_case_accepts_inherited_child_stdout_on_start_line(self):
         output = ('running 1 test\ntest launches_daemon ... {"message":"broker.started"}\n'
                   '{"message":"broker.stopped"}\nok\n' + summary(passed=1, filtered=1))
-        outer, nested = profile.parse_harness(output.encode(), [case("another"), case("launches_daemon")],
-                                             selected_name="launches_daemon")
+        outer = profile.parse_harness(output.encode(), [case("another"), case("launches_daemon")],
+                                      selected_name="launches_daemon")
         self.assertEqual(outer["cases"], [{"name": "launches_daemon", "status": "passed"}])
-        self.assertEqual(nested, [])
 
-    def test_exact_selection_reconciles_filtered_count_and_child(self):
-        output = ("running 1 test\ntest one ... \nrunning 1 test\ntest one ... ok\n"
-                  + summary(passed=1, filtered=1) + "ok\n" + summary(passed=1, filtered=1))
-        outer, nested = profile.parse_harness(output.encode(), [case("one"), case("two")], selected_name="one")
+    def test_exact_selection_reconciles_filtered_count(self):
+        output = "running 1 test\ntest one ... ok\n" + summary(passed=1, filtered=1)
+        cases = [case("one"), case("two")]
+        outer = profile.parse_harness(output.encode(), cases, selected_name="one")
         self.assertEqual(outer["filtered"], 1)
-        self.assertEqual(nested[0]["cases"], [{"name": "one", "status": "passed"}])
+        with self.assertRaisesRegex(profile.ProfileError, "selection"):
+            profile.parse_harness(output.replace("1 filtered", "0 filtered").encode(), cases, selected_name="one")
 
     def test_serial_estimates_only_when_start_and_result_are_read_separately(self):
         chunks = [
@@ -156,7 +92,7 @@ class HarnessTests(unittest.TestCase):
         ]
         marks = [(len(chunks[0]), 0.1), (len(chunks[0]) + len(chunks[1]), 0.4),
                  (sum(map(len, chunks)), 0.5)]
-        outer, _ = profile.parse_harness(b"".join(chunks), [case("one"), case("two")], marks=marks)
+        outer = profile.parse_harness(b"".join(chunks), [case("one"), case("two")], marks=marks)
         one, two = outer["cases"]
         self.assertAlmostEqual(one["observed_s"], 0.3)
         self.assertIsNone(two["observed_s"])

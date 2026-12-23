@@ -239,12 +239,18 @@ async fn a_failed_seal_leaves_the_stop_notice_for_the_next_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_sealed_conversation_stays_sealed_after_a_restart() {
-    for kind in [ConversationKind::Thread, ConversationKind::DirectMessage] {
+async fn a_seal_keeps_threads_closed_and_carries_only_the_timeout_into_a_fresh_chat() {
+    for (kind, restart) in [
+        (ConversationKind::Thread, true),
+        (ConversationKind::DirectMessage, false),
+        (ConversationKind::DirectMessage, true),
+        (ConversationKind::Channel, false),
+        (ConversationKind::Channel, true),
+    ] {
         let directory = temporary();
         let journal = temporary();
         let (broker, _observed) =
-            stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+            stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
         let first = ModelScript::new([answer("old answer")]);
         let mut runner = journaled_runner(broker.clone(), Arc::new(first), journal.path());
         let mut route = persistent_route(model_config(), window());
@@ -268,18 +274,25 @@ async fn a_sealed_conversation_stays_sealed_after_a_restart() {
         )
         .await;
         finish_wall_clock_turn(&model, session).await;
-        drop(runner);
         let next = match kind {
             ConversationKind::Thread => ModelScript::forbidden(),
-            ConversationKind::DirectMessage => ModelScript::new([answer("fresh answer")]),
-            ConversationKind::GroupDirectMessage | ConversationKind::Channel => unreachable!(),
+            ConversationKind::DirectMessage | ConversationKind::Channel => {
+                ModelScript::new([answer("fresh answer"), answer("again")])
+            }
+            ConversationKind::GroupDirectMessage => unreachable!(),
         };
-        let restarted = journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path());
+        if restart {
+            drop(runner);
+            runner = journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path());
+        } else {
+            Arc::get_mut(&mut runner).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        }
         inbound.text = "after restart".to_owned();
         run_session(
-            restarted,
-            route,
-            inbound,
+            Arc::clone(&runner),
+            route.clone(),
+            inbound.clone(),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
@@ -291,17 +304,25 @@ async fn a_sealed_conversation_stays_sealed_after_a_restart() {
                 );
                 assert_eq!(next.requests(), 0);
             }
-            ConversationKind::DirectMessage => {
+            ConversationKind::DirectMessage | ConversationKind::Channel => {
                 assert_eq!(next.prompt(0).len(), 3);
                 assert_eq!(
                     next.prompt(0)[2],
                     (
                         "user".to_owned(),
-                        "[gateway: unmapped participant]\nafter restart".to_owned()
+                        "[gateway: unmapped participant]\n[gateway: the previous turn stopped before answering: it reached its time limit. Capability calls already made were not undone.]\nafter restart".to_owned()
                     )
                 );
+                inbound.text = "one more".into();
+                run_session(runner, route, inbound, driver).await;
+                let prompt = next.prompt(1);
+                assert_eq!(prompt[2], next.prompt(0)[2]);
+                assert_eq!(
+                    prompt.last().unwrap().1,
+                    "[gateway: unmapped participant]\none more"
+                );
             }
-            ConversationKind::GroupDirectMessage | ConversationKind::Channel => unreachable!(),
+            ConversationKind::GroupDirectMessage => unreachable!(),
         }
     }
 }

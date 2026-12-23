@@ -5,7 +5,7 @@ use dekopon_model::{
     error::{InferenceError, RequestError},
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage, ModelTool},
 };
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -33,7 +33,7 @@ impl Failover {
             steps,
             sticky,
             capacity,
-            conversations: Mutex::default(),
+            conversations: Mutex::new("failover.conversations", Default::default()),
         }
     }
 
@@ -79,10 +79,10 @@ impl Failover {
     pub(super) fn notice(&self, step: usize) -> Option<String> {
         let from = self.steps.get(step.checked_sub(1)?)?;
         let to = self.steps.get(step)?;
-        Some(format!(
-            "[gateway: {}]",
-            crate::progress::switch(to.vendor_model(), from.vendor_model())
-        ))
+        super::companion(super::Opening::Switched(crate::progress::switch(
+            to.vendor_model(),
+            from.vendor_model(),
+        )))
     }
 }
 
@@ -91,6 +91,7 @@ type Bind<'a> = dyn Fn(&Arc<ModelConfig>) -> Result<SharedModel, SessionError> +
 pub(super) struct Model<'a> {
     pub chain: &'a Failover,
     pub current: Mutex<Active>,
+    pub running: Option<tokio::sync::watch::Sender<Arc<ModelConfig>>>,
     pub bind: &'a Bind<'a>,
     pub cancel: &'a tokio::sync::watch::Receiver<bool>,
     pub progress: &'a crate::progress::ProgressAdapter,
@@ -164,6 +165,9 @@ impl ChatModel for Model<'_> {
             })?;
             self.progress
                 .switched(from.upstream(), client.model_key().upstream());
+            if let Some(running) = &self.running {
+                running.send_replace(Arc::clone(next));
+            }
             active = Active { step, client };
             *self.current.lock() = active.clone();
         }

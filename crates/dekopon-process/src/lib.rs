@@ -14,7 +14,7 @@ mod threads;
 mod tree;
 mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
-pub use tree::{CallBudget, RetainedBytes, TreeContext};
+pub use tree::{CallBudget, JobAssets, RetainedBytes, TreeContext};
 pub use usage::{UsageMeter, UsageTotal};
 
 pub const DEFAULT_MAX_STEPS: u64 = 100_000;
@@ -110,7 +110,7 @@ mod exit;
 mod job;
 pub mod pipe;
 pub use exit::ExitCode;
-pub use job::{JOBS_OFF, JobId, JobOutcome, JobState, JobSummary, JobWait};
+pub use job::{JobId, JobOutcome, JobState, JobSummary};
 
 #[cfg(test)]
 mod tests;

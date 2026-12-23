@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![allow(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -6,9 +7,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dekopon_process::{ExitCode, JobId, JobSummary, JobWait, LimitExceeded, Limits};
+use dekopon_process::{ExitCode, JobId, JobSummary, LimitExceeded, Limits};
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, JobRefusal, JobSeed,
+    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, JobRefusal, JobSeed, JobWait,
     ScriptOutcome,
 };
 use parking_lot::{Mutex, MutexGuard};

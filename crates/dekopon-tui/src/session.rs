@@ -36,8 +36,8 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
+use dekopon_sync::Mutex;
 use dekopon_sync::offload;
-use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::{mpsc::unbounded_channel, watch};
 
@@ -370,10 +370,19 @@ impl CapabilityInvoker for NoDirect {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct StopFlag {
     requested: watch::Sender<bool>,
     broker: Arc<Mutex<Option<CancelHandle>>>,
+}
+
+impl Default for StopFlag {
+    fn default() -> Self {
+        Self {
+            requested: watch::Sender::default(),
+            broker: Arc::new(Mutex::new("console.broker", None)),
+        }
+    }
 }
 
 impl StopFlag {

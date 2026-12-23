@@ -150,11 +150,12 @@ async fn asset_ls_includes_every_number_omitted_from_the_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_granted_listing_guides_a_wrong_number_and_only_success_writes_files() {
     let directory = temporary();
+    let refusal = "dekopon-shell: asset: asset.ls isn't granted in this chat. Granted here: asset.send. `asset --help` shows command syntax.\n";
     let (broker, _) = stub_broker(
         directory.path(),
         vec![
             listing(&["asset.send"]),
-            proposal("asset.ls"),
+            refused_command(refusal),
             listing(&["asset.ls", "asset.send"]),
             proposal("asset.ls"),
             ResponseEnvelope::invocation(
@@ -194,7 +195,7 @@ async fn only_a_granted_listing_guides_a_wrong_number_and_only_success_writes_fi
     );
     assert_eq!(
         tool_message(&models, 2),
-        "dekopon-shell: asset: requires capability asset.ls, which is not granted in this session\n[exit code: 127]"
+        format!("{refusal}[exit code: 127]")
     );
     assert_eq!(
         tool_message(&models, 4),

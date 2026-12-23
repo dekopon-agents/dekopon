@@ -52,7 +52,7 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_turns: usize,
     pub max_bytes: usize,
     pub model: &'a ModelKey,
-    pub thread_reader: Option<(&'a str, ThreadReader)>,
+    pub thread_reader: Option<(Option<&'a str>, ThreadReader)>,
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
 }
 
@@ -368,7 +368,8 @@ fn instruction(
 ) -> Result<Option<ModelMessage>, JournalError> {
     let model = input.model;
     let anthropic = model.is_for(Backend::Anthropic, model.upstream());
-    if !anthropic && !model.is_for(Backend::OpenRouter, model.upstream()) {
+    let room = head.header.room_message.is_some();
+    if room && !anthropic && !model.is_for(Backend::OpenRouter, model.upstream()) {
         return Ok(None);
     }
     let mut text = instruction_text(input.file, head, span, usize::MAX)?;
@@ -376,11 +377,11 @@ fn instruction(
         head.header
             .room_message
             .as_ref()
-            .is_none_or(|message| message.native_root == root)
+            .is_none_or(|message| Some(message.native_root.as_str()) == root)
             .then_some(reader)
     });
     MemoryNotice::filter_thread_hint(&mut text, reader);
-    Ok(Some(if anthropic {
+    Ok(Some(if room && anthropic {
         ModelMessage::Journal {
             message: ReplayMessage::User(vec![Text::Owned(text)]),
         }

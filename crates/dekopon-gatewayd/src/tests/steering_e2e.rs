@@ -6,6 +6,8 @@ use crate::{
 use dekopon_test_support::{DriverCall, Record};
 use tracing::instrument::WithSubscriber as _;
 
+pub(super) const WITHHELD: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
+
 async fn finish_run(task: tokio::task::JoinHandle<()>) {
     tokio::time::timeout(Duration::from_secs(10), task)
         .await
