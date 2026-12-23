@@ -23,13 +23,13 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
-- A shell variable that holds JSON is plain text, as in Bash. Use `echo "$x" | jq -r .name` where a script used `${x[name]}`, and `echo "$x" | jq -c '.[]' | while IFS= read -r item; do ...; done` where it looped over `"${x[@]}"`.
+- **Breaking:** a shell variable that holds JSON is plain text, as in Bash. `x=$(command)` then `${x[name]}` used to read a field; it now reads index 0, returns the whole JSON and reports no error, so a check like `[ "${x[isDraft]}" = true ]` never passes. Use `echo "$x" | jq -r .name` instead, and `echo "$x" | jq -rc '.[]' | while IFS= read -r item; do ...; done` where a script looped over `"${x[@]}"`.
 - `grep` refuses more than 65,536 patterns and `cut` more than 65,536 positions, and says so.
 - Agents see the `wake` and `ask` help pages in the shell tool's text where they hold the grants, and the tool shows a more useful example, names `awk` and explains exit code 126 better.
 - `dekopon --help` ends with worked examples for settings, listing models and starting a subagent, and `wake --help` covers time zones and repeating checks.
 - The agent's next turn names the files a previous reply could not attach, including in conversations it follows.
 - Idle workspaces are now reclaimed by default once workspaces reach 25 GiB (or `maxTotalBytes` if smaller), unpushed changes included; set `storage.fs.reclaimBudgetBytes` to another size, or to `0` to turn it off.
-- **Breaking:** the gateway store moves to schema 5, and earlier versions refuse to start on it. The gateway saves `<store>.schema-4.bak` beside the store before it upgrades. To go back, stop the gateway, move the store and its `-wal` and `-shm` files aside, and put that copy in their place; what the store saved since is lost.
+- **Breaking:** the gateway store moves to schema 5, and earlier versions refuse to start on it. The gateway saves `<store>.schema-4.bak` beside the store before it upgrades. To go back, stop the gateway, move the store and its `-wal` and `-shm` files aside, and put that copy in their place; what the store saved since is lost. Copy the `sessions.memory.path` folder before you upgrade and put it back too: 0.128.0 deletes any conversation history that holds a field added in 0.129.0.
 - Upgrade brokerd, gatewayd and the console together. A 0.128.0 gateway or console rejects this broker's reply for a session whose workspace was reclaimed.
 
 ### Fixed
