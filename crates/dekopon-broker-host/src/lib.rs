@@ -89,7 +89,6 @@ pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
-pub use storage::CommitHold;
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
 pub(crate) mod bindings {
@@ -1439,7 +1438,6 @@ impl BrokerWasmProvider {
             SettingsState::invoke(settings),
         )?;
         let cancel = assets.cancel.take();
-        let hold = assets.hold.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
@@ -1519,36 +1517,9 @@ impl BrokerWasmProvider {
             }),
             Err(error) => Err(error),
         };
-        let mut commit = executed.is_ok();
+        let commit = executed.is_ok();
         let usage = record_store_outcome(&mut store, initial_fuel);
         let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
-        if commit
-            && let Some(hold) = hold
-            && data.storage.holds_commits()
-        {
-            match dekopon_concurrency::wait(
-                "broker.held_commit",
-                hold.wait(usage, clock.remaining(operation_timeout, started)),
-            )
-            .await
-            {
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
-                    commit = false;
-                }
-                storage::Settled::Gone => {
-                    commit = false;
-                    executed = Err(BrokerHostError::PeerDisconnected);
-                }
-                storage::Settled::Expired => {
-                    commit = false;
-                    executed = Err(BrokerHostError::Timeout {
-                        operation: format!("hold {capability}"),
-                        timeout_ms: constraints.timeout_ms,
-                    });
-                }
-            }
-        }
         if let Err(source) = data.storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
