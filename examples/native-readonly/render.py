@@ -129,8 +129,8 @@ def main():
                     "into a new 0700 directory. " + SCOPE,
         epilog=f"Then: dekopon-brokerd --config DIR/broker.yaml --log-file DIR/logs/brokerd.log; "
                f"{MODEL_KEY_ENV}=... dekopon-gatewayd --config DIR/gatewayd.yaml "
-               f"--log-file DIR/logs/gatewayd.log; send JSON lines such as "
-               f'{{"subject": "{SUBJECT}", "text": "shout hello"}} to DIR/local.sock.')
+               f"--log-file DIR/logs/gatewayd.log; and: "
+               f"dekopon-gatewayd chat --as {SUBJECT} --socket DIR/local.sock 'shout hello'.")
     parser.add_argument("dir", help="setup directory to create; an existing path is refused")
     args = parser.parse_args()
     print(SCOPE)

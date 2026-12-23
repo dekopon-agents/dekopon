@@ -60,7 +60,7 @@ use crate::{
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
         record::{GrantDigest, RetirementTold, RoomMessage},
     },
-    message_status::{Stage, Tracking},
+    message_status::{Stage, Tracking, TurnEnd},
     metering::ChatProviderGovernor,
     progress::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
@@ -936,7 +936,10 @@ impl FollowUp {
         } else {
             MessageOutcome::ReplyFailed
         };
-        self.message.tracking.set(Stage::Finished(outcome));
+        self.message.tracking.finished(TurnEnd {
+            stopped_by: Some(CancelSource::Operator),
+            ..outcome.into()
+        });
         self.receipts.finish(outcome);
     }
 }
@@ -983,6 +986,7 @@ pub(crate) enum MessageOutcome {
     Queued,
     Busy,
     RouteLost,
+    Unrouted,
 }
 
 impl MessageOutcome {
@@ -1001,6 +1005,7 @@ impl MessageOutcome {
             Self::Queued => "queued",
             Self::Busy => "busy",
             Self::RouteLost => "route-lost",
+            Self::Unrouted => "unrouted",
         }
     }
 
@@ -1017,7 +1022,8 @@ impl MessageOutcome {
             | Self::Steered
             | Self::Queued
             | Self::Busy
-            | Self::RouteLost => false,
+            | Self::RouteLost
+            | Self::Unrouted => false,
         }
     }
 }
@@ -1372,10 +1378,10 @@ impl Mailbox {
                 });
             }
             if !keep {
-                followup
-                    .message
-                    .tracking
-                    .set(Stage::Finished(MessageOutcome::Cancelled));
+                followup.message.tracking.finished(TurnEnd {
+                    stopped_by: Some(CancelSource::User { via: request.via }),
+                    ..MessageOutcome::Cancelled.into()
+                });
                 if followup.plan.starts().is_none() {
                     crate::collection::disposition(&followup.message.receive_span, "stopped");
                 }
@@ -1454,6 +1460,7 @@ struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
+    arriving: Vec<crate::asset::PendingAsset>,
 }
 
 pub(crate) struct Serving {
@@ -1559,9 +1566,7 @@ impl SessionAdmission {
                 .filter(|(route, _)| arrivals::resolves(queued, route));
             let Some((route, evidence)) = resolved else {
                 if let Some(lost) = mailbox.line.remove(index) {
-                    lost.message
-                        .tracking
-                        .set(Stage::Finished(MessageOutcome::RouteLost));
+                    lost.message.tracking.finished(MessageOutcome::RouteLost);
                     lost.receipts.finish(MessageOutcome::RouteLost);
                     while mailbox
                         .line
@@ -2392,10 +2397,7 @@ async fn execute(
                 answer(driver, &message, BUSY_REPLY).await;
             }
             tracing::Span::current().record("outcome", MessageOutcome::Busy.label());
-            message.tracking.finished(crate::message_status::TurnEnd {
-                outcome: MessageOutcome::Busy,
-                failure: None,
-            });
+            message.tracking.finished(MessageOutcome::Busy);
             receipts.finish(MessageOutcome::Busy);
             None
         }
@@ -2458,9 +2460,11 @@ async fn run_admitted(
         conversation.carried_assets = tracing::field::Empty,
         progress.cooldown_skips = tracing::field::Empty,
     );
+    let arriving = std::mem::take(&mut message.assets);
     let Ended {
         outcome,
         failure,
+        stopped_by,
         span_failure,
         deferred,
         delivery,
@@ -2473,6 +2477,7 @@ async fn run_admitted(
             cancellation,
             timing: crate::progress::TurnTiming::start(admission.admitted_at),
             calls: serving.calls.clone(),
+            arriving,
         },
     )
     .instrument(session_span)
@@ -2486,9 +2491,11 @@ async fn run_admitted(
         }
         None => None,
     };
-    message
-        .tracking
-        .finished(crate::message_status::TurnEnd { outcome, failure });
+    message.tracking.finished(TurnEnd {
+        outcome,
+        failure,
+        stopped_by,
+    });
     span.record("outcome", outcome.label());
     if outcome.is_error() {
         span.record("otel.status_code", "error");
@@ -2506,6 +2513,7 @@ async fn run_admitted(
 struct Ended {
     outcome: MessageOutcome,
     failure: Option<&'static str>,
+    stopped_by: Option<CancelSource>,
     span_failure: Option<&'static str>,
     deferred: Deferred,
     delivery: crate::wake::DeliveryDisposition,
@@ -2525,6 +2533,7 @@ impl From<MessageOutcome> for Ended {
         Self {
             outcome,
             failure: None,
+            stopped_by: None,
             span_failure: None,
             deferred: Deferred::default(),
             delivery: crate::wake::DeliveryDisposition::Handled,
@@ -2886,6 +2895,7 @@ async fn session_turn(
         timing,
         cancellation,
         calls: turn_calls,
+        arriving,
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
@@ -3522,7 +3532,6 @@ async fn session_turn(
         .flatten();
     let store = Arc::clone(&runner.assets);
     let access = asset_access.clone();
-    let arriving = message.assets.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
     let journaled = window.is_some() && runner.journal.is_some();
     let listing = if journaled && !shared_room {
@@ -4576,8 +4585,7 @@ async fn session_turn(
                             deferred,
                         },
                     )
-                    .await
-                    .into();
+                    .await;
                 }
                 Seal::Sealed { .. } => {}
             }
@@ -4620,6 +4628,7 @@ async fn session_turn(
                     MessageOutcome::ReplyFailed
                 },
                 failure: Some("session-task"),
+                stopped_by: None,
                 span_failure: delivery.failure(),
                 deferred,
                 delivery: crate::wake::DeliveryDisposition::Handled,
@@ -4787,8 +4796,7 @@ async fn session_turn(
                 deferred,
             },
         )
-        .await
-        .into();
+        .await;
     }
 
     if matches!(
@@ -5104,7 +5112,8 @@ async fn session_turn(
             | MessageOutcome::Steered
             | MessageOutcome::Queued
             | MessageOutcome::Busy
-            | MessageOutcome::RouteLost => false,
+            | MessageOutcome::RouteLost
+            | MessageOutcome::Unrouted => false,
         };
         if let Some((table, key, stop)) = leave {
             let index = route.route_index;
@@ -5181,6 +5190,7 @@ async fn session_turn(
         Ended {
             outcome: completed_outcome,
             failure,
+            stopped_by: None,
             span_failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
@@ -5193,6 +5203,7 @@ async fn session_turn(
                 MessageOutcome::ReplyFailed
             },
             failure: None,
+            stopped_by: stopped.then(|| cancellation.source()).flatten(),
             // A reply with no transport error behind it, such as a question with no thread to
             // ask in, still names why the span is red.
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
@@ -5461,7 +5472,7 @@ async fn stopped(
     message: &InboundMessage,
     progress: &ProgressPolicy,
     turn: StoppedTurn<'_>,
-) -> MessageOutcome {
+) -> Ended {
     let StoppedTurn {
         by,
         participant,
@@ -5488,7 +5499,10 @@ async fn stopped(
         }
         runner.conversations.remove(key, EvictionReason::Sealed);
     }
-    MessageOutcome::Cancelled
+    Ended {
+        stopped_by: Some(by),
+        ..MessageOutcome::Cancelled.into()
+    }
 }
 
 pub(crate) fn reply_delivered(outcome: MessageOutcome) {
@@ -5966,7 +5980,7 @@ pub(crate) async fn answer_outside_session(
     } else {
         MessageOutcome::ReplyFailed
     };
-    message.tracking.set(Stage::Finished(outcome));
+    message.tracking.finished(outcome);
 }
 
 async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {

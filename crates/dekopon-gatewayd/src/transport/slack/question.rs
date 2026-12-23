@@ -4,11 +4,13 @@ use dekopon_process::CancelSignal;
 
 use super::{
     AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, ReplyTarget, SlackReplier, SlackTransport, Span, Subject,
-    TransportError, Value, bound_inbound, canonical_timestamp, json, record_conversation,
+    LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
+    Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json,
+    record_conversation,
 };
 
 const ACTION: &str = "dekopon-answer-";
+const CANCELLED: &str = "Question cancelled.";
 
 #[derive(Debug)]
 pub(crate) struct Pending {
@@ -28,6 +30,9 @@ pub(super) enum State {
         timestamp: String,
         task: Box<Pending>,
     },
+    Unconfirmed(Box<Pending>),
+    // Stopped before its timestamp was known, so only a press can name the message to edit.
+    Stopped,
     Closed,
 }
 
@@ -43,6 +48,14 @@ pub(crate) struct Press {
     action_ts: String,
     user: String,
     index: usize,
+}
+
+impl Press {
+    fn answers(&self, task: &Pending) -> bool {
+        task.subject == *self.subject.name()
+            && task.conversation.thread == self.thread
+            && self.index < task.question.choices.len()
+    }
 }
 
 impl SlackTransport {
@@ -183,15 +196,35 @@ impl SlackReplier {
         let cancelled = {
             let mut questions = self.questions.lock();
             let state = questions.take(&key);
-            let timestamp = posted.map_err(|failure| failure.after(0))?;
+            let timestamp = match posted {
+                Ok(timestamp) => timestamp,
+                Err(failure) => {
+                    if let PostFailure::Lost(PostFate::Unconfirmed, _) = &failure
+                        && let Some(state) = state
+                    {
+                        let kept = match state {
+                            State::Posting(task) => State::Unconfirmed(task),
+                            State::Open { .. }
+                            | State::Unconfirmed(_)
+                            | State::Stopped
+                            | State::Closed => state,
+                        };
+                        questions.insert(key, kept);
+                    }
+                    return Err(failure.after(0));
+                }
+            };
             match state {
                 Some(State::Posting(task)) => {
                     questions.insert(key, State::Open { timestamp, task });
                     None
                 }
-                Some(State::Closed | State::Open { .. }) | None => {
+                Some(
+                    State::Open { .. } | State::Unconfirmed(_) | State::Stopped | State::Closed,
+                )
+                | None => {
                     questions.insert(key, State::Closed);
-                    Some(closed(channel_id, &timestamp, "Question cancelled."))
+                    Some(closed(channel_id, &timestamp, CANCELLED))
                 }
             }
         };
@@ -205,26 +238,29 @@ impl SlackReplier {
         &self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
-    ) -> Vec<Value> {
-        let mut edits = Vec::new();
+    ) -> Option<Vec<Value>> {
+        let mut edits = None;
         for (_, state) in &mut self.questions.lock().entries {
             let task = match state {
-                State::Posting(task) | State::Open { task, .. } => task,
-                State::Closed => continue,
+                State::Posting(task) | State::Open { task, .. } | State::Unconfirmed(task) => task,
+                State::Stopped | State::Closed => continue,
             };
             if !request.is_from(&task.subject, &task.conversation)
                 || !scope.includes(task.received, false)
             {
                 continue;
             }
-            if let State::Open { timestamp, task } = state {
+            let edits = edits.get_or_insert_with(Vec::new);
+            *state = if let State::Open { timestamp, task } = state {
                 edits.push(closed(
                     &task.conversation.id.to_ascii_uppercase(),
                     timestamp,
-                    "Question cancelled.",
+                    CANCELLED,
                 ));
-            }
-            *state = State::Closed;
+                State::Closed
+            } else {
+                State::Stopped
+            };
         }
         edits
     }
@@ -236,23 +272,27 @@ impl SlackReplier {
     ) -> Option<Resolution> {
         let task = {
             let mut questions = self.questions.lock();
-            match questions.get(&press.key) {
+            let takes = match questions.get(&press.key) {
                 Some(State::Open { timestamp, task }) => {
-                    if timestamp != &press.timestamp
-                        || task.subject != *press.subject.name()
-                        || task.conversation.thread != press.thread
-                        || press.index >= task.question.choices.len()
-                    {
-                        return None;
-                    }
+                    *timestamp == press.timestamp && press.answers(task)
                 }
-                Some(State::Posting(_) | State::Closed) => return None,
-                None => {}
+                Some(State::Unconfirmed(task)) => press.answers(task),
+                Some(State::Posting(_) | State::Closed) => false,
+                Some(State::Stopped) | None => true,
+            };
+            if !takes {
+                return None;
             }
             let state = questions.take(&press.key);
             questions.insert(press.key, State::Closed);
             match state {
-                Some(State::Open { task, .. }) => Some(task),
+                Some(State::Open { task, .. } | State::Unconfirmed(task)) => Some(task),
+                Some(State::Stopped) => {
+                    return Some(Resolution {
+                        edit: closed(&press.channel, &press.timestamp, CANCELLED),
+                        message: None,
+                    });
+                }
                 Some(State::Posting(_) | State::Closed) | None => None,
             }
         };
