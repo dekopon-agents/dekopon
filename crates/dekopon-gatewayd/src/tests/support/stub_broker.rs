@@ -389,8 +389,8 @@ pub(crate) async fn start_chat_broker(
     config["apiVersion"] = json!(dekopon_brokerd::CONFIG_API_VERSION);
     config["socketPath"] = json!(socket);
     config["policiesPath"] = json!(policy_path);
-    config["identities"] = json!([{"uid": crate::current_uid(), "principal": "gateway",
-        "actor": {"type":"service", "principal":"gateway"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}]);
+    config["identities"] = json!([{"uid": crate::current_uid(), "principal": "dekopon-gatewayd",
+        "actor": {"type":"service", "principal":"dekopon-gatewayd"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}]);
     fs::write(&policy_path, policy).unwrap();
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();

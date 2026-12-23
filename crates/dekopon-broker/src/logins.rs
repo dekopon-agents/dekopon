@@ -7,6 +7,7 @@ use dekopon_broker_host::{
     HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure, LoginRefusal, LoginRequest,
     SECRET_DENIED, SECRET_UNBOUND,
 };
+use dekopon_broker_protocol::pre_execution_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
     Actor, CapabilityId, InvocationId, ProviderFailureDetail, SecretDrn, SecretSinkKind,
@@ -24,11 +25,21 @@ use crate::{
 const NEEDS_NAME: &str = "name a login with --secret";
 const LEAVE_OUT: &str = "; this command has a default login: leave out `--secret` to use it";
 
-fn missing_login(sentence: &str, listed: &BTreeSet<SecretDrn>, policy_ids: Vec<String>) -> Refusal {
+fn told(code: &str, capability: &CapabilityId, sentence: String) -> ProviderFailureDetail {
+    ProviderFailureDetail::new(code, &pre_execution_denial(capability.as_str(), sentence))
+}
+
+fn missing_login(
+    sentence: &str,
+    capability: &CapabilityId,
+    listed: &BTreeSet<SecretDrn>,
+    policy_ids: Vec<String>,
+) -> Refusal {
     Refusal {
-        detail: Some(Box::new(ProviderFailureDetail::new(
+        detail: Some(Box::new(told(
             SECRET_UNBOUND,
-            sentence,
+            capability,
+            sentence.to_owned(),
         ))),
         secrets: listed.iter().cloned().collect(),
         ..determined_refusal(SECRET_UNBOUND, policy_ids)
@@ -257,11 +268,13 @@ impl Broker {
         match login {
             CommandLogin::Unbound(listed) => Err(missing_login(
                 LOGIN_UNBOUND,
+                &request.capability,
                 listed,
                 decision.policy_ids.clone(),
             )),
             CommandLogin::NeedsName(listed) => Err(missing_login(
                 NEEDS_NAME,
+                &request.capability,
                 listed,
                 decision.policy_ids.clone(),
             )),
@@ -291,7 +304,7 @@ impl Broker {
         if has_default {
             sentence.push_str(LEAVE_OUT);
         }
-        ProviderFailureDetail::new(SECRET_DENIED, &sentence)
+        told(SECRET_DENIED, capability, sentence)
     }
 
     pub(crate) fn record_unbound_grant(

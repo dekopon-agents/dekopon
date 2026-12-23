@@ -130,8 +130,8 @@ Constrain each capability, bind it to the control signing key
 ([message](../examples/providers/gateway-control/message.cedar),
 [mail](../examples/providers/gateway-control/mail.cedar)).
 Injected text can redirect every running subagent of that person's job in this conversation, and
-any agent reading mail, within existing grants. Without the example `forbid`, senders reach
-every mailbox.
+any agent reading mail, within existing grants. Without the example `forbid`, senders list
+and reach every mailbox.
 
 ## Give one agent's VMs a login
 

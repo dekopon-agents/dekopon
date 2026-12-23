@@ -163,14 +163,7 @@ impl BoundCredential {
                     if let Err(reason) = login.check_expiry(now.as_secs()) {
                         problems.entry(reason).or_default().push(index);
                     }
-                    if exec
-                        && !secret_allows_request(
-                            &login.grant,
-                            &request.method,
-                            &request.url,
-                            &request.host,
-                        )
-                    {
+                    if exec && !secret_allows_request(&login.grant, request) {
                         problems
                             .entry(VmLoginRefusal::Outside)
                             .or_default()

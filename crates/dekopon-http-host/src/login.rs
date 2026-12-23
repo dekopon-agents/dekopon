@@ -1,13 +1,12 @@
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::{Backpressure, Queue, Receiver, Sender};
 use dekopon_core::ProviderFailureDetail;
-use reqwest::{Method, Url};
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
-    BoundCredential, BufferedHttpClient, DEFAULT_HTTPS_PORT, ErrorCode, HttpError,
-    authority_matches, canonical_host, http_error, secret_allows_request,
-    secret_raw_path_is_ambiguous,
+    AssertionScope, BoundCredential, BufferedHttpClient, DEFAULT_HTTPS_PORT, ErrorCode, HttpError,
+    PreparedRequest, authority_matches, canonical_host, http_error, secret_allows_request,
+    secret_raw_path_is_ambiguous, single_content_type,
 };
 
 pub const SECRET_UNBOUND: &str = "secret-unbound";
@@ -41,9 +40,10 @@ struct Destination {
 }
 
 impl Destination {
-    fn new(host: &str, url: &Url) -> Self {
+    fn new(request: &PreparedRequest) -> Self {
+        let url = &request.url;
         Self {
-            host: host.to_owned(),
+            host: request.host.clone(),
             port: url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT),
             scheme: url.scheme().to_owned(),
         }
@@ -128,26 +128,13 @@ impl BufferedHttpClient {
     pub(super) async fn settle_login(
         &mut self,
         raw_uri: &str,
-        method: &Method,
-        url: &Url,
-        host: &str,
+        prepared: &PreparedRequest,
+        streamed: bool,
     ) -> Result<(), HttpError> {
-        let destination = Destination::new(host, url);
         let Some(logins) = &self.logins else {
-            return match &self.secret_grant {
-                Some(grant)
-                    if !grant
-                        .allowed_hosts
-                        .iter()
-                        .any(|allowed| destination.reaches(allowed)) =>
-                {
-                    Err(refused(LoginRefusal::Unbound {
-                        host: destination.label(),
-                    }))
-                }
-                Some(_) | None => Ok(()),
-            };
+            return Ok(());
         };
+        let destination = Destination::new(prepared);
         let gone = || {
             http_error(
                 ErrorCode::Internal,
@@ -181,15 +168,74 @@ impl BufferedHttpClient {
                     .as_ref()
                     .map(|identity| identity.grant.clone());
                 self.credential = Some(*credential);
-                Ok(())
+                let assertion = self.assertion_scope();
+                check_attested_body(
+                    assertion,
+                    streamed,
+                    single_content_type(&prepared.headers),
+                    &prepared.body,
+                )?;
+                check_scope(self.secret_grant.as_ref(), assertion, prepared, streamed)
             }
-            HostLogin::Nothing(scope) if secret_allows_request(&scope, method, url, host) => Ok(()),
+            HostLogin::Nothing(scope) if secret_allows_request(&scope, prepared) => Ok(()),
             HostLogin::Nothing(_) => Err(http_error(
                 ErrorCode::Denied,
                 "request is outside what this host's `sink: none` binding allows",
             )),
         }
     }
+}
+
+pub(super) fn check_attested_body(
+    assertion: Option<&AssertionScope>,
+    streamed: bool,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<(), HttpError> {
+    if assertion.is_some_and(AssertionScope::carries_body)
+        && (streamed
+            || !content_type.is_some_and(dekopon_core::strict_json::is_json)
+            || dekopon_core::strict_json::object(body).is_err())
+    {
+        return Err(http_error(
+            ErrorCode::Denied,
+            "an attested request body must be a strict JSON object",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_scope(
+    secret: Option<&SecretUseGrant>,
+    assertion: Option<&AssertionScope>,
+    request: &PreparedRequest,
+    streamed: bool,
+) -> Result<(), HttpError> {
+    if let Some(secret) = secret {
+        let destination = Destination::new(request);
+        if !secret
+            .allowed_hosts
+            .iter()
+            .any(|allowed| destination.reaches(allowed))
+        {
+            return Err(refused(LoginRefusal::Unbound {
+                host: destination.label(),
+            }));
+        }
+        if !secret_allows_request(secret, request) {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "request is outside this secret's authorized HTTP scope",
+            ));
+        }
+    }
+    if assertion.is_some_and(|scope| !scope.permits(request, streamed)) {
+        return Err(http_error(
+            ErrorCode::Denied,
+            "request is outside the assertion scope",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn ambiguous_path() -> HttpError {

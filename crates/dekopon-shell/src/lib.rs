@@ -81,6 +81,7 @@ use serde_json::Value;
 
 mod ast;
 mod builtins;
+pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
 mod job;
 pub use job::{

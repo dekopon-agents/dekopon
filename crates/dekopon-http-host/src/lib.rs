@@ -585,14 +585,53 @@ pub type AssertionIssuer = Arc<
 
 #[derive(Clone)]
 struct HttpAssertion {
-    method: Method,
-    path: HttpPathRule,
+    scope: AssertionScope,
     issue: AssertionIssuer,
 }
 
-impl HttpAssertion {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssertionScope {
+    method: Method,
+    path: HttpPathRule,
+}
+
+impl AssertionScope {
     fn carries_body(&self) -> bool {
         self.method != Method::GET
+    }
+
+    fn permits(&self, request: &PreparedRequest, streamed: bool) -> bool {
+        request.method == self.method
+            && request.url.scheme() == "https"
+            && self.path.matches(request.url.path())
+            && request.url.query().is_none()
+            && !streamed
+            && (self.carries_body() || request.body.is_empty())
+    }
+}
+
+impl TryFrom<&SecretUseGrant> for AssertionScope {
+    type Error = ConfigurationError;
+
+    fn try_from(grant: &SecretUseGrant) -> Result<Self, ConfigurationError> {
+        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
+        else {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
+            });
+        };
+        if grant.sink != SecretSinkKind::HttpBearer
+            || grant.max_injections != 1
+            || grant.allow_query
+        {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one injection without a query",
+            });
+        }
+        Ok(Self {
+            method,
+            path: path.clone(),
+        })
     }
 }
 
@@ -697,25 +736,10 @@ impl BoundCredential {
         grant: &SecretUseGrant,
         issue: AssertionIssuer,
     ) -> Result<Self, ConfigurationError> {
-        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
-        else {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
-            });
-        };
-        if grant.sink != SecretSinkKind::HttpBearer
-            || grant.max_injections != 1
-            || grant.allow_query
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one injection without a query",
-            });
-        }
         Ok(Self {
             header_value: Redacted::new(String::new()),
             assertion: Some(HttpAssertion {
-                method,
-                path: path.clone(),
+                scope: AssertionScope::try_from(grant)?,
                 issue,
             }),
             companion_header: None,
@@ -729,31 +753,19 @@ impl BoundCredential {
         })
     }
 
-    fn authorize_assertion(
+    fn sign_assertion(
         &mut self,
         request: &PreparedRequest,
-        streamed: bool,
         remaining: Duration,
     ) -> Result<(), HttpError> {
         let Some(assertion) = &self.assertion else {
             return Ok(());
         };
-        if request.method != assertion.method
-            || request.url.scheme() != "https"
-            || !assertion.path.matches(request.url.path())
-            || request.url.query().is_some()
-            || streamed
-            || (!assertion.carries_body() && !request.body.is_empty())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "request is outside the assertion scope",
-            ));
-        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
         let body_sha256 = assertion
+            .scope
             .carries_body()
             .then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
@@ -1473,9 +1485,6 @@ impl BufferedHttpClient {
             .ok_or_else(|| http_error(ErrorCode::Internal, "request deadline overflowed"))?;
 
         self.forget_picked_login();
-        if self.secret_grant.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
-            return Err(login::ambiguous_path());
-        }
         #[cfg(feature = "native-test")]
         let guest = request.clone();
         let mut prepared = self.prepare(request, &grant, streamed).await?;
@@ -1486,33 +1495,20 @@ impl BufferedHttpClient {
         // Credential injection happens strictly after every guest-facing check, and its binding is
         // narrower than the grant and fails closed: an allowed-but-unbound destination is refused
         // rather than sent unauthenticated.
-        let transport_grant = self
-            .credential
-            .as_ref()
-            .and_then(|credential| credential.secret_binding.as_ref())
-            .map(|identity| &identity.grant);
-        if let Some(secret) = transport_grant {
-            if !secret_allows_request(secret, &prepared.method, &prepared.url, &prepared.host) {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "request is outside this secret's authorized HTTP scope",
-                ));
-            }
-            if self
+        if let Some(secret) = &self.secret_grant
+            && self
                 .secret_injections
                 .get(&secret.binding_id)
                 .is_some_and(|spent| *spent >= secret.max_injections)
-            {
-                return Err(http_error(
-                    ErrorCode::HostCallLimit,
-                    "the authorized secret injection limit is exhausted",
-                ));
-            }
+        {
+            return Err(http_error(
+                ErrorCode::HostCallLimit,
+                "the authorized secret injection limit is exhausted",
+            ));
         }
         if let Some(credential) = self.credential.as_mut() {
-            credential.authorize_assertion(
+            credential.sign_assertion(
                 &prepared,
-                streamed.is_some(),
                 self.deadline.saturating_duration_since(Instant::now()),
             )?;
         }
@@ -1618,231 +1614,24 @@ impl BufferedHttpClient {
         Ok(response)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     async fn prepare(
         &mut self,
         request: &mut Request,
         grant: &HttpConstraints,
         streamed: Option<stream::RequestLengths>,
     ) -> Result<PreparedRequest, HttpError> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "`http::method::InvalidMethod` is an opaque unit error whose whole content is \
-                      \"invalid HTTP method\", which the replacement already states"
-        )]
-        let method = Method::from_bytes(request.method.as_bytes()).map_err(|_| {
-            http_error(ErrorCode::InvalidMethod, "method is not a valid HTTP token")
-        })?;
-        if !request
-            .method
-            .bytes()
-            .all(|byte| !byte.is_ascii_lowercase())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "HTTP method must be uppercase",
-            ));
+        let mut prepared = RequestRules {
+            grant,
+            secret: self.secret_grant.as_ref(),
+            assertion: self.assertion_scope(),
+            slots: &self.slots,
+            ceilings: &self.ceilings,
+            authorizer: self.request_authorizer.as_ref(),
         }
-        if !grant
-            .allowed_methods
-            .iter()
-            .any(|allowed| allowed == method.as_str())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "HTTP method is not authorized for this invocation",
-            ));
-        }
-        let bounded_body_bytes =
-            streamed.map_or(request.body.len() as u64, |lengths| lengths.literal);
-        let minimum_request_bytes =
-            encoded_request_bytes(method.as_str(), &request.uri, 0, bounded_body_bytes)
-                .ok_or_else(|| http_error(ErrorCode::RequestTooLarge, "request size overflowed"))?;
-        if minimum_request_bytes > grant.max_request_bytes {
-            return Err(byte_limit_error(
-                ByteLimitKey::MaxRequestBytes,
-                grant.max_request_bytes,
-                minimum_request_bytes,
-                "request exceeds the authorized byte limit",
-            ));
-        }
+        .prepare(request, streamed)?;
 
-        let mut url = Url::parse(&request.uri).map_err(|error| {
-            http_error(
-                ErrorCode::InvalidUri,
-                format!("URI is not a valid absolute URL: {error}"),
-            )
-        })?;
-        if url.username() != "" || url.password().is_some() || url.fragment().is_some() {
-            return Err(http_error(
-                ErrorCode::InvalidUri,
-                "URI user information and fragments are prohibited",
-            ));
-        }
-        // host_str() returns IPv6 addresses bracketed, but resolution, pinning, and credential
-        // matching all require the bare unbracketed form.
-        let host = unbracketed_host(
-            url.host_str()
-                .ok_or_else(|| http_error(ErrorCode::InvalidUri, "URI has no host"))?,
-        )
-        .to_ascii_lowercase();
-        let port = url.port_or_known_default().ok_or_else(|| {
-            http_error(
-                ErrorCode::InvalidUri,
-                "URI scheme has no recognized default port",
-            )
-        })?;
-        let authority = canonical_authority(&host, port);
-        if !grant
-            .allowed_hosts
-            .iter()
-            .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "HTTP destination is not authorized for this invocation",
-            ));
-        }
-
-        match url.scheme() {
-            "https" => {}
-            "http" if grant.allow_plaintext_loopback => {}
-            "http" => {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "plaintext HTTP is not authorized",
-                ));
-            }
-            _ => {
-                return Err(http_error(
-                    ErrorCode::InvalidUri,
-                    "only HTTP and HTTPS URLs are supported",
-                ));
-            }
-        }
-        apply_request_templates(grant, &self.slots, &method, &mut url)?;
-        if !grant.request_templates.is_empty()
-            && (method == Method::GET || method == Method::HEAD)
-            && (bounded_body_bytes > 0 || streamed.is_some())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "a request template's GET or HEAD rule takes no body",
-            ));
-        }
-
-        if request.headers.len() > self.ceilings.max_headers {
-            return Err(http_error(
-                ErrorCode::RequestTooLarge,
-                "request has too many headers",
-            ));
-        }
-        let mut headers = HeaderMap::new();
-        let mut guest_headers = Vec::with_capacity(request.headers.len());
-        let mut header_bytes = 0_u64;
-        for header in std::mem::take(&mut request.headers) {
-            header_bytes = header_bytes
-                .checked_add(header.name.len() as u64)
-                .and_then(|size| size.checked_add(header.value.len() as u64))
-                .and_then(|size| size.checked_add(4))
-                .ok_or_else(|| {
-                    http_error(ErrorCode::RequestTooLarge, "request header size overflowed")
-                })?;
-            if header_bytes > self.ceilings.max_header_bytes as u64 {
-                return Err(http_error(
-                    ErrorCode::RequestTooLarge,
-                    "request headers exceed the host limit",
-                ));
-            }
-            #[allow(
-                clippy::map_err_ignore,
-                reason = "`InvalidHeaderName` is an opaque unit error naming neither the offending \
-                          byte nor its position"
-            )]
-            let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
-                http_error(ErrorCode::InvalidHeader, "request header name is invalid")
-            })?;
-            if is_forbidden_request_header(&name) {
-                return Err(http_error(
-                    ErrorCode::InvalidHeader,
-                    "request header is broker-owned or hop-by-hop",
-                ));
-            }
-            #[allow(
-                clippy::map_err_ignore,
-                reason = "`InvalidHeaderValue` is an opaque unit error naming neither the \
-                          offending byte nor its position"
-            )]
-            let value = HeaderValue::from_bytes(&header.value).map_err(|_| {
-                http_error(ErrorCode::InvalidHeader, "request header value is invalid")
-            })?;
-            guest_headers.push((name.as_str().to_owned(), header.value));
-            headers.append(name, value);
-        }
-        let agent = user_agent(&headers)?;
-        headers
-            .try_insert(USER_AGENT, agent)
-            .and_then(|_previous| headers.try_reserve(LATER_HEADERS))
-            .map_err(|cause| {
-                http_error(
-                    ErrorCode::RequestTooLarge,
-                    format!(
-                        "request headers leave no room for host and transport headers: {cause}"
-                    ),
-                )
-            })?;
-
-        let request_bytes = encoded_request_bytes(
-            method.as_str(),
-            url.as_str(),
-            header_bytes,
-            bounded_body_bytes,
-        )
-        .ok_or_else(|| http_error(ErrorCode::RequestTooLarge, "request size overflowed"))?;
-        if request_bytes > grant.max_request_bytes {
-            return Err(byte_limit_error(
-                ByteLimitKey::MaxRequestBytes,
-                grant.max_request_bytes,
-                request_bytes,
-                "request exceeds the authorized byte limit",
-            ));
-        }
-
-        let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
-        let content_type = types.next().and_then(|value| {
-            types
-                .next()
-                .is_none()
-                .then(|| value.to_str().ok())
-                .flatten()
-        });
-        self.check_attested_body(streamed.is_some(), content_type, &request.body)?;
-
-        if let Some(authorize) = &self.request_authorizer {
-            let facts = HttpRequestFacts {
-                method: method.as_str().to_owned(),
-                host: host.clone(),
-                path: url.path().to_owned(),
-                query: url.query().unwrap_or_default().to_owned(),
-                headers: guest_headers,
-                body: (streamed.is_none()).then_some(request.body.clone()),
-                content_type: content_type.map(str::to_owned),
-            };
-            if let Err(refusal) = authorize(facts) {
-                let mut error = http_error(ErrorCode::Denied, "HTTP request denied by policy");
-                error.refusal = Some(refusal);
-                return Err(error);
-            }
-        }
-
-        self.settle_login(&request.uri, &method, &url, &host)
+        self.settle_login(&request.uri, &prepared, streamed.is_some())
             .await?;
-        if self.logins.is_some() {
-            self.check_attested_body(streamed.is_some(), content_type, &request.body)?;
-        }
 
         #[cfg(feature = "native-test")]
         if let Some(transport) = &self.test_transport {
@@ -1852,22 +1641,19 @@ impl BufferedHttpClient {
                     "streamed requests have no test script",
                 ));
             }
-            transport.admit(&url)?;
-            return Ok(PreparedRequest {
-                method,
-                url,
-                headers,
-                body: std::mem::take(&mut request.body),
-                host,
-                authority,
-                addresses: Vec::new(),
-                request_bytes,
-            });
+            transport.admit(&prepared.url)?;
+            return Ok(prepared);
         }
+        let PreparedRequest {
+            url,
+            host,
+            authority,
+            ..
+        } = &prepared;
 
         // DNS resolution is cached for this context's lifetime, but every cached address is still
         // validated on each call, so caching narrows latency, not what may be reached.
-        let answer = if let Some(answer) = self.resolved.get(&authority) {
+        let answer = if let Some(answer) = self.resolved.get(authority) {
             answer.clone()
         } else {
             let remaining = self.remaining()?;
@@ -1880,13 +1666,19 @@ impl BufferedHttpClient {
                 .ceilings
                 .loopback_https_pin
                 .as_ref()
-                .filter(|pin| pin.authority == authority && url.scheme() == "https")
+                .filter(|pin| pin.authority == *authority && url.scheme() == "https")
             {
                 vec![pin.address]
             } else {
                 timeout(
                     remaining,
-                    dekopon_concurrency::wait("http.dns", self.resolve(&host, port)),
+                    dekopon_concurrency::wait(
+                        "http.dns",
+                        self.resolve(
+                            host,
+                            url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT),
+                        ),
+                    ),
                 )
                 .await
                 .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??
@@ -1897,7 +1689,7 @@ impl BufferedHttpClient {
         let addresses = bounded_addresses(answer.iter().copied())?;
         if !plaintext_permitted(
             url.scheme(),
-            &host,
+            host,
             &addresses,
             &self.ceilings.plaintext_hosts,
         ) {
@@ -1914,13 +1706,13 @@ impl BufferedHttpClient {
                 .ceilings
                 .non_public_https
                 .iter()
-                .any(|entry| entry.authority == authority);
+                .any(|entry| entry.authority == *authority);
             let classified = if non_public { &answer } else { &addresses };
             let pinned_loopback = self
                 .ceilings
                 .loopback_https_pin
                 .as_ref()
-                .is_some_and(|pin| pin.authority == authority && addresses == [pin.address]);
+                .is_some_and(|pin| pin.authority == *authority && addresses == [pin.address]);
             if !pinned_loopback && !https_addresses_permitted(non_public, classified) {
                 return Err(http_error(
                     ErrorCode::Denied,
@@ -1933,16 +1725,8 @@ impl BufferedHttpClient {
             }
         }
 
-        Ok(PreparedRequest {
-            method,
-            url,
-            headers,
-            body: std::mem::take(&mut request.body),
-            host,
-            authority,
-            addresses,
-            request_bytes: streamed.map_or(request_bytes, |lengths| lengths.total),
-        })
+        prepared.addresses = addresses;
+        Ok(prepared)
     }
 
     async fn execute(
@@ -2073,30 +1857,9 @@ impl BufferedHttpClient {
         resolve_destination(tokio::net::lookup_host((host, port))).await
     }
 
-    fn attested_with_body(&self) -> bool {
-        self.credential
-            .as_ref()
-            .and_then(|credential| credential.assertion.as_ref())
-            .is_some_and(HttpAssertion::carries_body)
-    }
-
-    fn check_attested_body(
-        &self,
-        streamed: bool,
-        content_type: Option<&str>,
-        body: &[u8],
-    ) -> Result<(), HttpError> {
-        if self.attested_with_body()
-            && (streamed
-                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
-                || dekopon_core::strict_json::object(body).is_err())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "an attested request body must be a strict JSON object",
-            ));
-        }
-        Ok(())
+    fn assertion_scope(&self) -> Option<&AssertionScope> {
+        let credential = self.credential.as_ref()?;
+        Some(&credential.assertion.as_ref()?.scope)
     }
 
     fn pinned_client(
@@ -2120,7 +1883,10 @@ impl BufferedHttpClient {
             )]))
             .connect_timeout(budget)
             .resolve_to_addrs(host, addresses);
-        if self.attested_with_body() {
+        if self
+            .assertion_scope()
+            .is_some_and(AssertionScope::carries_body)
+        {
             builder = builder.retry(reqwest::retry::never());
         }
         let pinned_ca = self
@@ -2159,6 +1925,256 @@ impl BufferedHttpClient {
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| http_error(ErrorCode::Timeout, "invocation deadline expired"))
+    }
+}
+
+pub struct RequestRules<'a> {
+    pub grant: &'a HttpConstraints,
+    pub secret: Option<&'a SecretUseGrant>,
+    pub assertion: Option<&'a AssertionScope>,
+    pub slots: &'a ChatSlotValues,
+    pub ceilings: &'a HttpHostCeilings,
+    pub authorizer: Option<&'a RequestAuthorizer>,
+}
+
+impl RequestRules<'_> {
+    pub fn check(&self, mut request: Request) -> Result<(), HttpError> {
+        self.prepare(&mut request, None).map(drop)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reshaped by the unit that next rewrites this"
+    )]
+    fn prepare(
+        &self,
+        request: &mut Request,
+        streamed: Option<stream::RequestLengths>,
+    ) -> Result<PreparedRequest, HttpError> {
+        let grant = self.grant;
+        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
+            return Err(login::ambiguous_path());
+        }
+        #[allow(
+            clippy::map_err_ignore,
+            reason = "`http::method::InvalidMethod` is an opaque unit error whose whole content is \
+                      \"invalid HTTP method\", which the replacement already states"
+        )]
+        let method = Method::from_bytes(request.method.as_bytes()).map_err(|_| {
+            http_error(ErrorCode::InvalidMethod, "method is not a valid HTTP token")
+        })?;
+        if !request
+            .method
+            .bytes()
+            .all(|byte| !byte.is_ascii_lowercase())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "HTTP method must be uppercase",
+            ));
+        }
+        if !grant
+            .allowed_methods
+            .iter()
+            .any(|allowed| allowed == method.as_str())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "HTTP method is not authorized for this invocation",
+            ));
+        }
+        let bounded_body_bytes =
+            streamed.map_or(request.body.len() as u64, |lengths| lengths.literal);
+        let minimum_request_bytes =
+            encoded_request_bytes(method.as_str(), &request.uri, 0, bounded_body_bytes)
+                .ok_or_else(|| http_error(ErrorCode::RequestTooLarge, "request size overflowed"))?;
+        if minimum_request_bytes > grant.max_request_bytes {
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxRequestBytes,
+                grant.max_request_bytes,
+                minimum_request_bytes,
+                "request exceeds the authorized byte limit",
+            ));
+        }
+
+        let mut url = Url::parse(&request.uri).map_err(|error| {
+            http_error(
+                ErrorCode::InvalidUri,
+                format!("URI is not a valid absolute URL: {error}"),
+            )
+        })?;
+        if url.username() != "" || url.password().is_some() || url.fragment().is_some() {
+            return Err(http_error(
+                ErrorCode::InvalidUri,
+                "URI user information and fragments are prohibited",
+            ));
+        }
+        // host_str() returns IPv6 addresses bracketed, but resolution, pinning, and credential
+        // matching all require the bare unbracketed form.
+        let host = unbracketed_host(
+            url.host_str()
+                .ok_or_else(|| http_error(ErrorCode::InvalidUri, "URI has no host"))?,
+        )
+        .to_ascii_lowercase();
+        let port = url.port_or_known_default().ok_or_else(|| {
+            http_error(
+                ErrorCode::InvalidUri,
+                "URI scheme has no recognized default port",
+            )
+        })?;
+        let authority = canonical_authority(&host, port);
+        if !grant
+            .allowed_hosts
+            .iter()
+            .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "HTTP destination is not authorized for this invocation",
+            ));
+        }
+
+        match url.scheme() {
+            "https" => {}
+            "http" if grant.allow_plaintext_loopback => {}
+            "http" => {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "plaintext HTTP is not authorized",
+                ));
+            }
+            _ => {
+                return Err(http_error(
+                    ErrorCode::InvalidUri,
+                    "only HTTP and HTTPS URLs are supported",
+                ));
+            }
+        }
+        apply_request_templates(grant, self.slots, &method, &mut url)?;
+        if !grant.request_templates.is_empty()
+            && (method == Method::GET || method == Method::HEAD)
+            && (bounded_body_bytes > 0 || streamed.is_some())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "a request template's GET or HEAD rule takes no body",
+            ));
+        }
+
+        if request.headers.len() > self.ceilings.max_headers {
+            return Err(http_error(
+                ErrorCode::RequestTooLarge,
+                "request has too many headers",
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        let mut guest_headers = Vec::with_capacity(request.headers.len());
+        let mut header_bytes = 0_u64;
+        for header in std::mem::take(&mut request.headers) {
+            header_bytes = header_bytes
+                .checked_add(header.name.len() as u64)
+                .and_then(|size| size.checked_add(header.value.len() as u64))
+                .and_then(|size| size.checked_add(4))
+                .ok_or_else(|| {
+                    http_error(ErrorCode::RequestTooLarge, "request header size overflowed")
+                })?;
+            if header_bytes > self.ceilings.max_header_bytes as u64 {
+                return Err(http_error(
+                    ErrorCode::RequestTooLarge,
+                    "request headers exceed the host limit",
+                ));
+            }
+            #[allow(
+                clippy::map_err_ignore,
+                reason = "`InvalidHeaderName` is an opaque unit error naming neither the offending \
+                          byte nor its position"
+            )]
+            let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
+                http_error(ErrorCode::InvalidHeader, "request header name is invalid")
+            })?;
+            if is_forbidden_request_header(&name) {
+                return Err(http_error(
+                    ErrorCode::InvalidHeader,
+                    "request header is broker-owned or hop-by-hop",
+                ));
+            }
+            #[allow(
+                clippy::map_err_ignore,
+                reason = "`InvalidHeaderValue` is an opaque unit error naming neither the \
+                          offending byte nor its position"
+            )]
+            let value = HeaderValue::from_bytes(&header.value).map_err(|_| {
+                http_error(ErrorCode::InvalidHeader, "request header value is invalid")
+            })?;
+            guest_headers.push((name.as_str().to_owned(), header.value));
+            headers.append(name, value);
+        }
+        let agent = user_agent(&headers)?;
+        headers
+            .try_insert(USER_AGENT, agent)
+            .and_then(|_previous| headers.try_reserve(LATER_HEADERS))
+            .map_err(|cause| {
+                http_error(
+                    ErrorCode::RequestTooLarge,
+                    format!(
+                        "request headers leave no room for host and transport headers: {cause}"
+                    ),
+                )
+            })?;
+
+        let request_bytes = encoded_request_bytes(
+            method.as_str(),
+            url.as_str(),
+            header_bytes,
+            bounded_body_bytes,
+        )
+        .ok_or_else(|| http_error(ErrorCode::RequestTooLarge, "request size overflowed"))?;
+        if request_bytes > grant.max_request_bytes {
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxRequestBytes,
+                grant.max_request_bytes,
+                request_bytes,
+                "request exceeds the authorized byte limit",
+            ));
+        }
+
+        let content_type = single_content_type(&headers);
+        login::check_attested_body(
+            self.assertion,
+            streamed.is_some(),
+            content_type,
+            &request.body,
+        )?;
+
+        if let Some(authorize) = self.authorizer {
+            let facts = HttpRequestFacts {
+                method: method.as_str().to_owned(),
+                host: host.clone(),
+                path: url.path().to_owned(),
+                query: url.query().unwrap_or_default().to_owned(),
+                headers: guest_headers,
+                body: (streamed.is_none()).then_some(request.body.clone()),
+                content_type: content_type.map(str::to_owned),
+            };
+            if let Err(refusal) = authorize(facts) {
+                let mut error = http_error(ErrorCode::Denied, "HTTP request denied by policy");
+                error.refusal = Some(refusal);
+                return Err(error);
+            }
+        }
+
+        let prepared = PreparedRequest {
+            method,
+            url,
+            headers,
+            body: std::mem::take(&mut request.body),
+            host,
+            authority,
+            addresses: Vec::new(),
+            request_bytes: streamed.map_or(request_bytes, |lengths| lengths.total),
+        };
+        login::check_scope(self.secret, self.assertion, &prepared, streamed.is_some())?;
+        Ok(prepared)
     }
 }
 
@@ -2295,21 +2311,32 @@ struct PreparedRequest {
     request_bytes: u64,
 }
 
-fn secret_allows_request(secret: &SecretUseGrant, method: &Method, url: &Url, host: &str) -> bool {
-    let port = url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT);
+fn single_content_type(headers: &HeaderMap) -> Option<&str> {
+    let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+    let value = types.next()?;
+    if types.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
+fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> bool {
+    let port = request
+        .url
+        .port_or_known_default()
+        .unwrap_or(DEFAULT_HTTPS_PORT);
     secret
         .allowed_paths
         .iter()
-        .any(|rule| rule.matches(url.path()))
+        .any(|rule| rule.matches(request.url.path()))
         && secret
             .allowed_methods
             .iter()
-            .any(|allowed| allowed == method.as_str())
-        && secret
-            .allowed_hosts
-            .iter()
-            .any(|authority| authority_matches(authority, host, port, url.scheme()))
-        && (secret.allow_query || url.query().is_none())
+            .any(|method| method == request.method.as_str())
+        && secret.allowed_hosts.iter().any(|authority| {
+            authority_matches(authority, &request.host, port, request.url.scheme())
+        })
+        && (secret.allow_query || request.url.query().is_none())
 }
 
 async fn resolve_destination(
