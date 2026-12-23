@@ -35,7 +35,7 @@ fn request(principal: &str, agent: &str, target: PolicyTarget) -> PolicyRequest 
         principal: principal.parse().unwrap(),
         target,
         context: PolicyContext {
-            via: Some("gateway".to_owned()),
+            via: Some("dekopon-gatewayd".to_owned()),
             agent: Some(agent.to_owned()),
             ..PolicyContext::default()
         },

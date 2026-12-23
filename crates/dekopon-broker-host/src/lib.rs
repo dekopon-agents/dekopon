@@ -2090,14 +2090,17 @@ impl BrokerProviderRegistry {
             })
     }
 
-    #[must_use]
-    pub fn host_limits(&self) -> &BrokerHostLimits {
+    fn runtime(&self) -> &Runtime {
         &self
             .providers
             .first()
             .expect("a registry is constructed with at least one provider")
             .runtime
-            .limits
+    }
+
+    #[must_use]
+    pub fn host_limits(&self) -> &BrokerHostLimits {
+        &self.runtime().limits
     }
 
     pub fn set_assets(&mut self, directory: dekopon_http_host::asset::AssetDirectory) {
@@ -2106,11 +2109,7 @@ impl BrokerProviderRegistry {
 
     #[must_use]
     pub fn http_destination_options(&self) -> HttpDestinationOptions<'_> {
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         HttpDestinationOptions {
             plaintext_hosts: &runtime.plaintext_hosts,
             extra_ca_bundles: &runtime.extra_ca_bundles,
@@ -2120,11 +2119,7 @@ impl BrokerProviderRegistry {
 
     #[must_use]
     pub fn http_ceilings(&self) -> HttpHostCeilings {
-        self.providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime
-            .http_ceilings()
+        self.runtime().http_ceilings()
     }
 
     #[must_use]
@@ -2179,11 +2174,7 @@ impl BrokerProviderRegistry {
         if constraints.storage.is_some() && self.storage.is_none() {
             return Err(BrokerHostError::StorageDisabled);
         }
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         validate_authorized_constraints(constraints, &runtime.limits)
     }
 

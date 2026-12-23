@@ -241,12 +241,7 @@ pub(in crate::control) async fn who(
         .iter()
         .map(|to| Reachable {
             to: to.as_seen_by(&from.principal).to_string(),
-            about: generation
-                .routes
-                .routes()
-                .iter()
-                .find(|route| route.agent == to.agent)
-                .map(|route| route.description.clone()),
+            about: generation.routes.description(&to.agent).map(str::to_owned),
         })
         .collect::<Vec<_>>();
     Json(reachable).into_response()

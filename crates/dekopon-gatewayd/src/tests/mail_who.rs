@@ -213,7 +213,7 @@ impl Rig {
         .layer(middleware::from_fn(
             move |request: Request<Body>, next: middleware::Next| {
                 let answered = Arc::clone(&answered);
-                seen.lock().insert(operation_and_provider(&request));
+                seen.lock().extend(operation_and_provider(&request));
                 async move {
                     let asked = request.uri().path() == MAIL_WHO_PATH;
                     let (parts, body) = next.run(request).await.into_parts();
@@ -422,15 +422,15 @@ impl Rig {
     }
 }
 
-fn operation_and_provider(request: &Request<Body>) -> Token {
-    let token = request.headers()[AUTHORIZATION].to_str().unwrap();
+fn operation_and_provider(request: &Request<Body>) -> Option<Token> {
+    let token = request.headers().get(AUTHORIZATION)?.to_str().unwrap();
     let claims = token.split('.').nth(1).unwrap();
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
     let provider = claims["scope"].get("provider");
-    (
+    Some((
         claims["operation"].as_str().unwrap().to_owned(),
         provider.map(|provider| provider.as_str().unwrap().to_owned()),
-    )
+    ))
 }
 
 fn sender_of(reader: &MailAddress) -> &'static str {
@@ -454,22 +454,24 @@ async fn the_list_is_the_pair_the_fence_names_and_follows_a_reload() {
         &policy(&only_path("/v1/mail/send/reviewer"), ""),
     )
     .await;
-    let about = &rig
-        .routes
-        .routes()
-        .iter()
-        .find(|route| route.agent.as_str() == "reviewer")
-        .unwrap()
-        .description;
     assert_eq!(
         rig.who(Store::Gateway).await,
-        [json!({"to": "reviewer", "about": about})]
+        [json!({"to": "reviewer", "about": "Reviews things"})]
     );
     rig.agrees(Store::Gateway, &["reviewer"]).await;
 
     rig.reload(&policy(&only_path("/v1/mail/send/helper"), ""))
         .await;
-    assert_eq!(rig.who(Store::Gateway).await, [json!({"to": "helper"})]);
+    assert!(
+        rig.routes
+            .routes()
+            .iter()
+            .all(|route| route.agent.as_str() != "helper")
+    );
+    assert_eq!(
+        rig.who(Store::Gateway).await,
+        [json!({"to": "helper", "about": "Helps out"})]
+    );
     rig.agrees(Store::Gateway, &["helper"]).await;
     assert_eq!(
         *rig.tokens.lock(),
@@ -512,8 +514,11 @@ async fn an_agent_that_lists_no_sending_token_gets_an_empty_list() {
         rig.ask(&rig.question(Store::Gateway, FETCH)).await,
         (200, "[]".to_owned())
     );
-    rig.agrees(Store::Gateway, &[]).await;
-    rig.agrees(Store::Server, &[]).await;
+    for store in [Store::Gateway, Store::Server] {
+        rig.agrees(store, &[]).await;
+        let (_, output) = rig.reached_by_sending(store).await;
+        assert_eq!(output.matches(r#""status":401"#).count(), 4, "{output}");
+    }
     rig.finish().await;
 }
 
@@ -538,7 +543,9 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
         assert!(rig.room.store.opened(&address(&name)).unwrap().is_none());
     }
     rig.reload(&policy(ANYONE, "")).await;
-    assert_eq!(rig.who(Store::Server).await.len(), EXTRA + 4);
+    let listed = rig.who(Store::Server).await;
+    assert_eq!(listed.len(), EXTRA + 4);
+    assert!(listed.contains(&json!({"to": "extra-0@bob"})));
     rig.finish().await;
 }
 

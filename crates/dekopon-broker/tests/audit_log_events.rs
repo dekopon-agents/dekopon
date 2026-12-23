@@ -139,6 +139,36 @@ fn assert_a_question_leaves_one_info_record(
     ] {
         assert_eq!(asked.field(name), Some(value), "{name}: {asked:?}");
     }
+    let refused = captured.events_where(
+        "dekopon_broker::question",
+        &[("event", "broker_request_would_not_pass")],
+    );
+    let causes = refused
+        .iter()
+        .map(|record| {
+            (
+                record.field("index").unwrap(),
+                record.field("error").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        causes,
+        [
+            (
+                "1",
+                "Denied: request is outside this secret's authorized HTTP scope"
+            ),
+            (
+                "2",
+                "InvalidHeader: request header is broker-owned or hop-by-hop"
+            ),
+            (
+                "3",
+                "Denied: HTTP method is not authorized for this invocation"
+            ),
+        ]
+    );
 }
 
 async fn invoke_as_caller(

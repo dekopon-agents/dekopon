@@ -62,7 +62,21 @@ impl Broker {
                 };
                 requests
                     .into_iter()
-                    .map(|request| rules.check(native(request)).is_ok())
+                    .enumerate()
+                    .map(|(index, request)| match rules.check(native(request)) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::debug!(
+                                event = "broker_request_would_not_pass",
+                                invocation = %invocation,
+                                capability = %capability,
+                                index,
+                                %error,
+                                "broker.request.would.not.pass"
+                            );
+                            false
+                        }
+                    })
                     .collect()
             }
             Err(_) => vec![false; asked],
