@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use dekopon_capability::{ChatSlot, ChatSlotValues, HttpConstraints, RequestTemplate};
 use dekopon_http_host::{
-    BufferedHttpClient, ErrorCode, Header, HttpError, HttpHostCeilings, Request, StreamedRequest,
-    asset::AssetDirectory,
+    BufferedHttpClient, ErrorCode, Header, HttpError, HttpHostCeilings, Part, Request,
+    StreamedRequest, asset::AssetDirectory,
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, Record};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -105,30 +105,35 @@ impl Telemetry {
     }
 
     fn assert_spans_name(&self, count: usize, method: &str, address: Option<&str>, url: &str) {
-        let records = self.spans.records();
-        for (field, value) in [
-            ("http.request.method", Some(method)),
-            ("server.address", address),
-            ("url.full", Some(url)),
-        ] {
-            let recorded: Vec<&str> = records
-                .iter()
-                .filter(|record| {
-                    matches!(
-                        record,
-                        Record::Span {
-                            name: "http.request",
-                            ..
-                        }
-                    )
-                })
-                .filter_map(|record| record.field(field))
-                .collect();
-            // An exported span keeps every value a field was given, so each is recorded once.
-            assert_eq!(
-                recorded,
-                vec![value; count].into_iter().flatten().collect::<Vec<_>>()
-            );
+        let mut requests: Vec<Vec<Record>> = Vec::new();
+        for record in self.spans.records() {
+            if let Record::Span {
+                name: "http.request",
+                fields,
+                ..
+            } = &record
+            {
+                // The span opens with every field empty, and requests here never overlap.
+                if fields.values().next().is_none() {
+                    requests.push(Vec::new());
+                }
+                requests.last_mut().unwrap().push(record);
+            }
+        }
+        assert_eq!(requests.len(), count);
+        for request in &requests {
+            for (field, value) in [
+                ("http.request.method", Some(method)),
+                ("server.address", address),
+                ("url.full", Some(url)),
+            ] {
+                let recorded: Vec<&str> = request
+                    .iter()
+                    .filter_map(|record| record.field(field))
+                    .collect();
+                // An exported span keeps every value a field was given, so each is recorded once.
+                assert_eq!(recorded, Vec::from_iter(value), "{field}");
+            }
         }
     }
 
@@ -147,17 +152,20 @@ impl Telemetry {
 
 async fn send_and_stream(
     client: &mut BufferedHttpClient,
-    uri: &str,
+    request: Request,
 ) -> [Result<u16, HttpError>; 2] {
     let root = tempfile::tempdir().unwrap();
-    let sent = client.send(get(uri)).await.map(|response| response.status);
+    let sent = client
+        .send(request.clone())
+        .await
+        .map(|response| response.status);
     let streamed = client
         .stream(
             StreamedRequest {
-                method: "GET".to_owned(),
-                uri: uri.to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
+                method: request.method,
+                uri: request.uri,
+                headers: request.headers,
+                body: vec![Part::Literal(request.body)],
             },
             &AssetDirectory::new(root.path().to_owned(), 65536),
         )
@@ -212,18 +220,25 @@ async fn templated_requests_trace_the_rebuilt_url() {
 
 #[tokio::test]
 async fn a_request_its_template_refuses_traces_the_url_it_asked_for() {
-    let telemetry = Telemetry::install();
-    let uri = "http://127.0.0.1:9/channels/%7Bconversation.apiChannel%7D/messages?before=1";
-    for refused in send_and_stream(&mut templated_client("127.0.0.1:9"), uri).await {
-        assert_eq!(
-            refused.unwrap_err().message,
+    for (uri, refusal) in [
+        (
+            "http://127.0.0.1:9/channels/9988776655/messages?before=1",
+            "request matches no request template of this capability",
+        ),
+        (
+            "http://127.0.0.1:9/channels/%7Bconversation.apiChannel%7D/messages?before=1",
             "request template GET /channels/{conversation.apiChannel}/messages does not allow one \
-             of the query keys"
-        );
+             of the query keys",
+        ),
+    ] {
+        let telemetry = Telemetry::install();
+        for refused in send_and_stream(&mut templated_client("127.0.0.1:9"), get(uri)).await {
+            assert_eq!(refused.unwrap_err().message, refusal);
+        }
+        telemetry.assert_spans_name(2, "GET", Some("127.0.0.1:9"), uri);
+        let events = telemetry.accounting_without(&["GET", "127.0.0.1", "/channels", "before"]);
+        assert_eq!(events.len(), 2);
     }
-    telemetry.assert_spans_name(2, "GET", Some("127.0.0.1:9"), uri);
-    let events = telemetry.accounting_without(&["GET", "127.0.0.1", "/channels", "before"]);
-    assert_eq!(events.len(), 2);
 }
 
 fn get_grant(hosts: &[&str]) -> HttpConstraints {
@@ -255,17 +270,28 @@ async fn refusals_carry_their_failure_class_and_are_still_accounted() {
     let mut client = get_client(&["a.example", "b.example"]);
     let uri = "https://closed.example/a?b=1";
     let refusal = "closed.example isn't open to this command here. Open: a.example, b.example";
-    for refused in send_and_stream(&mut client, uri).await {
+    let request = Request {
+        headers: vec![Header {
+            name: "x-probe".to_owned(),
+            value: b"SECRET_HEADER".to_vec(),
+        }],
+        body: b"SECRET_BODY".to_vec(),
+        ..get(uri)
+    };
+    for refused in send_and_stream(&mut client, request).await {
         let error = refused.expect_err("an unauthorized destination is refused");
         assert_eq!(error.code, ErrorCode::Denied);
         assert_eq!(error.message, refusal);
     }
     telemetry.assert_spans_name(2, "GET", Some("closed.example:443"), uri);
+    let recorded = telemetry.spans.text();
+    assert!(!recorded.contains("SECRET_"), "{recorded}");
     let spans = telemetry.spans.spans_text();
     assert_eq!(spans.matches(refusal).count(), 2, "{spans}");
     assert!(!spans.contains("status_code"), "{spans}");
 
-    let events = telemetry.accounting_without(&["GET", "closed.example", "/a?b", "a.example"]);
+    let events =
+        telemetry.accounting_without(&["GET", "closed.example", "/a?b", "a.example", "SECRET_"]);
     assert_eq!(events.len(), 2);
     for event in events {
         assert_eq!(event["error.code"], "Denied");
@@ -281,7 +307,7 @@ async fn refusals_carry_their_failure_class_and_are_still_accounted() {
 async fn a_plaintext_refusal_names_the_host_in_the_trace_and_not_the_console() {
     let telemetry = Telemetry::install();
     let uri = "http://192.0.2.1/a?b=1";
-    for refused in send_and_stream(&mut get_client(&["192.0.2.1:80"]), uri).await {
+    for refused in send_and_stream(&mut get_client(&["192.0.2.1:80"]), get(uri)).await {
         assert!(refused.unwrap_err().message.contains("192.0.2.1"));
     }
     telemetry.assert_spans_name(2, "GET", Some("192.0.2.1:80"), uri);
@@ -296,7 +322,7 @@ async fn a_request_that_works_leaves_its_url_out_of_the_console() {
     let authority = server.authority().to_owned();
     let uri = format!("http://{authority}/private-path?key=private-value");
     let telemetry = Telemetry::install();
-    for answered in send_and_stream(&mut get_client(&[&authority]), &uri).await {
+    for answered in send_and_stream(&mut get_client(&[&authority]), get(&uri)).await {
         assert_eq!(answered.unwrap(), 200);
     }
     telemetry.assert_spans_name(2, "GET", Some(&authority), &uri);
@@ -318,9 +344,24 @@ async fn a_traced_url_carries_no_login() {
             None,
             "closed.example/a?b=1",
         ),
+        (
+            "alice:hunter2@closed.example/a?b=1",
+            None,
+            "closed.example/a?b=1",
+        ),
+        (
+            "alice:/hunter2@closed.example/a?b=1",
+            None,
+            "closed.example/a?b=1",
+        ),
+        (
+            "alice:///hunter2@closed.example/a?b=1",
+            None,
+            "closed.example/a?b=1",
+        ),
     ] {
         let telemetry = Telemetry::install();
-        for refused in send_and_stream(&mut get_client(&["closed.example"]), uri).await {
+        for refused in send_and_stream(&mut get_client(&["closed.example"]), get(uri)).await {
             assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidUri);
         }
         telemetry.assert_spans_name(2, "GET", address, traced);
@@ -353,7 +394,7 @@ async fn a_broken_connection_logs_the_cause_without_the_request_url() {
     let uri = format!("http://{authority}/private-path?key=private-value");
     let mut client = get_client(&[&authority]);
     let requests = async {
-        for broken in send_and_stream(&mut client, &uri).await {
+        for broken in send_and_stream(&mut client, get(&uri)).await {
             let error = broken.unwrap_err();
             assert_eq!(error.code, ErrorCode::Protocol);
             assert_eq!(error.message, "HTTP transport failed");

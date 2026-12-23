@@ -186,8 +186,12 @@ fn traced_text<'a>(text: &'a str, credential: Option<&BoundCredential>) -> Cow<'
 }
 
 fn traced_destination(uri: &str) -> (Option<String>, String) {
-    let Ok(mut url) = Url::parse(uri) else {
-        // An address that does not parse has no reliable place for a login except before an `@`.
+    let hosted = Url::parse(uri)
+        .ok()
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()));
+    let Some(mut url) = hosted else {
+        // `alice:password@host/a` parses with `alice` as its scheme, so without a host a login has
+        // no reliable place except before an `@`.
         let url = uri.rsplit_once('@').map_or(uri, |(_login, rest)| rest);
         return (None, url.to_owned());
     };
