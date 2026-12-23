@@ -136,6 +136,7 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
     ] {
         let root = catalog_root();
         let mut document = document(root.path());
+        document["routes"][0]["steering"] = json!("abort");
         document["broker"]["serverUid"] = json!(crate::current_uid());
         let path = write_config(root.path(), &document);
         let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
@@ -343,6 +344,7 @@ async fn refused_broker_digest_is_adopted_for_next_prepare_and_publication() {
 
     let root = catalog_root();
     let mut document = document(root.path());
+    document["routes"][0]["steering"] = json!("abort");
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
@@ -504,6 +506,7 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
 
     let root = catalog_root();
     let mut document = document(root.path());
+    document["routes"][0]["steering"] = json!("abort");
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();

@@ -224,7 +224,7 @@ async fn steered_slack_links_share_the_next_model_call_command_and_outcome() {
     let mut transport = incoming(&fixture, false, "u9xyz", &mut tasks).await;
     let first = next_message(&mut transport).await;
     let route = fixture.routes.route(&first).unwrap().clone();
-    assert_eq!(route.steering, config::Steering::Abort);
+    assert_eq!(route.steering, config::Steering::Boundary);
     let (broker, reached, release) = parked_broker(
         fixture.directory.path(),
         vec![probe_listing(), upper_proposal("hi")],

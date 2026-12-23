@@ -35,11 +35,11 @@ pub(crate) fn spool_id(value: u128) -> String {
 impl Live {
     pub(crate) fn keep(
         &self,
-        leg: &dekopon_agent::BrokerLeg,
+        leg: &dyn dekopon_shell::CapabilityInvoker,
         whole: &dekopon_shell::WholeOutput,
     ) -> dekopon_shell::Kept {
         match self.mint() {
-            Ok(id) => leg.keep_output(whole, id),
+            Ok(id) => leg.spool_output(whole, id),
             Err(error) => dekopon_shell::Kept::Failed {
                 reason: format!("could not mint spool id ({error})"),
             },

@@ -9,14 +9,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub const HELP: &str = "Usage: exa search [QUERY] [--input-json JSON] [--start-published-date TIMESTAMP] [--end-published-date TIMESTAMP] [--max-age-hours HOURS] [--text]";
 #[cfg(test)]
 pub const NOW: &str = "2026-10-31T18:40:00Z";
-pub const REFERENCE_PREFIX: &str =
-    "[gateway: Dekopon runtime time reference, sampled for this task: ";
+const REFERENCE_PREFIX: &str = "[gateway: time ";
 
 pub fn supplied_reference(instruction: &str) -> Option<&str> {
     instruction
         .rsplit_once(REFERENCE_PREFIX)?
         .1
-        .split_once(" (UTC).")
+        .split_once(']')
         .map(|(reference, _)| reference)
 }
 

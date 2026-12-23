@@ -375,7 +375,6 @@ type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Resu
 
 #[derive(Default)]
 struct Queued {
-    job_assets: Option<Vec<u64>>,
     images: Vec<GeneratedImage>,
     ids: Vec<u64>,
     spent: u8,
@@ -456,14 +455,6 @@ impl ReplyAttachments {
     pub fn remaining(&self) -> u8 {
         self.limit.count.saturating_sub(self.queued.lock().spent)
     }
-    pub fn for_job(registrar: Arc<dyn GeneratedAssetStore>, transport: String) -> Self {
-        let mut slot = Self::new(AttachmentLimit::NONE, registrar, transport);
-        slot.queued.get_mut().job_assets = Some(Vec::new());
-        slot
-    }
-    pub fn take_job_assets(&self) -> Vec<u64> {
-        self.queued.lock().job_assets.take().unwrap_or_default()
-    }
     pub fn has_queued(&self) -> bool {
         !self.queued.lock().images.is_empty()
     }
@@ -510,25 +501,20 @@ impl ReplyAttachments {
         queued.images.push(image);
         Ok(SendOutcome::Queued(queued.ids.len()))
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     pub fn receive(
         &self,
-        attached: Vec<NewAsset>,
-        descriptors: Vec<OwnedFd>,
+        attached: impl IntoIterator<Item = (NewAsset, OwnedFd)>,
         removed: Vec<u64>,
         sent: Vec<u64>,
-        capability: &str,
-        invocation: &str,
+        (capability, invocation): (&str, &str),
+        job_assets: Option<&dekopon_process::JobAssets>,
     ) -> String {
         let mut note = String::new();
         for id in removed {
             match self.registrar.remove(id) {
                 Ok(()) => {
-                    if let Some(ids) = &mut self.queued.lock().job_assets {
-                        ids.retain(|number| *number != id);
+                    if let Some(ids) = job_assets {
+                        ids.remove(id);
                     }
                 }
                 Err(error) => {
@@ -559,12 +545,12 @@ impl ReplyAttachments {
                 }
             }
         }
-        for (metadata, descriptor) in attached.into_iter().zip(descriptors) {
+        for (metadata, descriptor) in attached {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
-                    if let Some(ids) = &mut self.queued.lock().job_assets {
-                        ids.push(id);
+                    if let Some(ids) = job_assets {
+                        ids.record(id);
                         note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
                     } else {
                         note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) attached, not sent]\n", metadata.bytes));
@@ -1124,18 +1110,17 @@ mod tests {
             assert!(
                 queue
                     .receive(
-                        vec![metadata],
-                        vec![blob.descriptor().unwrap()],
+                        [(metadata, blob.descriptor().unwrap())],
                         vec![],
                         vec![],
-                        "",
-                        ""
+                        ("", ""),
+                        None
                     )
                     .contains("attached, not sent")
             );
             assert!(queue.take().is_empty(), "attachment alone is not a send");
             assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-            queue.receive(vec![], vec![], vec![], vec![7], "", "");
+            queue.receive([], vec![], vec![7], ("", ""), None);
             let images = queue.take();
             assert_eq!(images[0].filename(0), "asset-1.mp4");
             assert_eq!(images[0].media_type(), "video/mp4");
@@ -1146,7 +1131,7 @@ mod tests {
                 store,
                 "local".into(),
             );
-            cancelled.receive(vec![], vec![], vec![], vec![7], "", "");
+            cancelled.receive([], vec![], vec![7], ("", ""), None);
             cancelled.finish(AssetDeliveryDisposition::Abandoned);
         }
         assert_eq!(

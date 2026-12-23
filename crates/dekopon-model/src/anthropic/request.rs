@@ -183,7 +183,7 @@ pub(super) async fn encode(
     let mut system = Vec::new();
     let prefix = request.options.stable_prefix().unwrap_or(usize::MAX);
     while let Some(&(index, ModelMessage::System { content })) = remaining.peek()
-        && index < prefix
+        && index < prefix.min(request.options.instruction_prefix())
     {
         if !content.trim().is_empty() {
             system.push((index, content));

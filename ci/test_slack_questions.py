@@ -3,12 +3,13 @@ import http.server
 import importlib
 import json
 from pathlib import Path
+import shlex
 import shutil
 import tempfile
 import threading
 import unittest
 
-from model_fixture import completion, latest_user_lines, read_messages
+from model_fixture import bash_call, completion, latest_user_lines, read_messages
 from slack_socket_fixture import SlackSocketFixture
 
 fixture = importlib.import_module("slack-rollback-rehearsal")
@@ -35,12 +36,13 @@ class Questions(unittest.TestCase):
                 calls.append(lines)
                 if "Selected: Use an iterator" in lines:
                     message = {"role": "assistant", "content": "Using an iterator."}
+                elif messages[-1]["role"] == "tool":
+                    message = {"role": "assistant", "content": messages[-1]["content"]}
                 else:
-                    message = {"role": "assistant", "content": None, "tool_calls": [{
-                        "id": "decision", "type": "function", "function": {
-                            "name": "ask_question", "arguments": json.dumps(QUESTION),
-                        },
-                    }]}
+                    message = bash_call(shlex.join([
+                        "ask", QUESTION["question"], *QUESTION["choices"],
+                        "--snippet", QUESTION["snippet"], "--link", QUESTION["diff_url"],
+                    ]))
                 data = json.dumps(completion(message)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -58,6 +60,22 @@ class Questions(unittest.TestCase):
                                                      (fixture.MODEL_KEY,)))
         shutil.copyfile(REPO / "examples/providers/http-probe-provider.wasm", root / "provider.wasm")
         fixture.configure(root, slack.endpoint, server.server_port)
+        shutil.copyfile(REPO / "examples/providers/gateway-actions-provider.wasm", root / "actions.wasm")
+        broker_path = root / "broker.yaml"
+        broker_config = json.loads(broker_path.read_text())
+        broker_config["providers"].append("actions.wasm")
+        broker_config["capabilities"]["gateway-actions"] = {
+            "constraints": {"timeoutMs": 2000}, "capabilities": {"gateway-actions.ask": {}},
+        }
+        fixture.write_json(broker_path, broker_config)
+        policy = root / "policies.cedar"
+        prompt_only = policy.read_text()
+        policy.write_text(prompt_only + """
+@id("fixture-ask")
+permit(principal == Dekopon::Principal::"fixture-user",
+       action == Dekopon::Action::"gateway-actions.ask", resource == Dekopon::Provider::"gateway-actions")
+when { context.via == "dekopon-gatewayd" && context.agent == "fixture" };
+""")
         config = root / "gateway.yaml"
         gateway_config = json.loads(config.read_text())
         gateway_config["routes"][0]["memory"] = {"mode": "oneShot"}
@@ -121,8 +139,15 @@ class Questions(unittest.TestCase):
             pending = ask("Leave this question open.")
             revoked = ask("Check permission again.")
             brokers.close()
-            policy = root / "policies.cedar"
-            policy.write_text(policy.read_text().replace("permit(", "forbid(", 1))
+            policy.write_text(prompt_only)
+            start_broker("without-ask")
+            envelope, ts = slack.emit_mention(fixture.USER, "Ask without permission.")
+            slack.wait_ack(envelope)
+            refused = slack.wait_reply(thread_ts=ts)
+            self.assertIn("Not authorized: gateway-actions.ask.", refused["text"])
+            self.assertNotIn("actions", [block["type"] for block in refused.get("blocks", [])])
+            brokers.close()
+            policy.write_text(prompt_only.replace("permit(", "forbid(", 1))
             log = start_broker("revoked")
             slack.press(fixture.USER, revoked, 1)
             fixture.wait_for(lambda: any(event.get("event") == "broker_capabilities_refused"
@@ -136,7 +161,7 @@ class Questions(unittest.TestCase):
             edit = slack.wait_edit(stale)
             self.assertIn("lapsed", edit["text"])
             self.assertNotIn("actions", [block["type"] for block in edit["blocks"]])
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 8)
         self.assertEqual(len([call for call in slack.calls if call["path"] == "/api/chat.update"]), 5)
 
 

@@ -219,6 +219,123 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
 }
 
 #[test]
+fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience() {
+    use dekopon_agent::arrival::PreviousTurn;
+    let now = SystemTime::now();
+    for (notice, timeout) in [
+        (
+            PreviousTurn::Stopped {
+                reason: "cancelled".into(),
+            },
+            false,
+        ),
+        (
+            PreviousTurn::Refused {
+                rest: false,
+                said: "refused".into(),
+            },
+            false,
+        ),
+        (PreviousTurn::TimedOut, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        let entry = Entry {
+            at: now,
+            grant: &grant(),
+            captured: &captured("sealed", None),
+            room_message: None,
+            plan: None,
+            attachments: Default::default(),
+            arrivals: &[],
+            inventory: &[],
+            next_asset_id: 1,
+        };
+        journal
+            .append_turn(STEM, Vec::new(), Some(notice), &entry)
+            .unwrap()
+            .unwrap();
+        drop(journal);
+        let journal = open(dir.path());
+        let recall = |at, grant| {
+            journal
+                .recall(STEM, &Audience::Grant(grant), window(), at)
+                .unwrap()
+        };
+        assert!(recall(now, grant()).next_notice.is_some());
+        journal.seal(STEM, now).unwrap();
+        let sealed = recall(now, grant());
+        assert_eq!(sealed.next_notice.is_some(), timeout);
+        assert!(sealed.snapshot.unwrap().records.is_empty());
+        assert!(recall(now, GrantDigest::of(&[])).next_notice.is_none());
+        assert!(
+            recall(now + RETENTION + Duration::from_secs(1), grant())
+                .next_notice
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_notice_commits_with_its_turn_across_a_torn_header_and_an_append_retry() {
+    use dekopon_agent::arrival::PreviousTurn;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "first");
+    let entry = Entry {
+        at: now,
+        grant: &grant(),
+        captured: &captured("second", None),
+        room_message: None,
+        plan: None,
+        attachments: Default::default(),
+        arrivals: &[],
+        inventory: &[],
+        next_asset_id: 1,
+    };
+    let append = |journal: &Journal| {
+        journal.append_turn(
+            STEM,
+            Vec::new(),
+            Some(PreviousTurn::Unconfirmed {
+                rest: true,
+                said: "response".into(),
+            }),
+            &entry,
+        )
+    };
+    let path = journal.path(STEM);
+    journal.fail_next_append();
+    assert!(matches!(
+        append(&journal),
+        Err(AppendError::Lost(JournalError::Io {
+            kind: io::ErrorKind::StorageFull
+        }))
+    ));
+    assert_eq!(users(&path), ["first"]);
+    append(&journal).unwrap().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    drop(journal);
+    let header = bytes.iter().rposition(|b| *b == b'\n').unwrap();
+    let body = bytes[..header].iter().rposition(|b| *b == b'\n').unwrap();
+    for cut in [body + 1, header] {
+        fs::write(&path, &bytes[..cut]).unwrap();
+        let recovered = open(dir.path());
+        assert_eq!(users(&path), ["first"]);
+        append(&recovered).unwrap().unwrap();
+        drop(recovered);
+        let reopened = open(dir.path());
+        let snapshot = reopened.record_snapshot(STEM, true).unwrap().unwrap();
+        assert_eq!(users(&path), ["first", "second"]);
+        assert!(snapshot.records[0].header.next_notice.is_none());
+        assert!(matches!(&snapshot.records[1].header.next_notice,
+            Some(PreviousTurn::Unconfirmed { rest: true, said }) if said == "response"));
+    }
+}
+
+#[test]
 fn the_next_writer_discards_only_the_unfinished_tail() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());
@@ -1827,4 +1944,25 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
         .await
         .unwrap();
     assert!(files.lock().entries.is_empty());
+}
+
+#[test]
+fn historical_wake_exchanges_still_replay_after_reopening_the_journal() {
+    use dekopon_agent::memory::Tool;
+    use dekopon_model::replay::ReplayMessage;
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = spool_turn("example");
+    let Item::Exchange(exchange) = &mut turn.original[1] else {
+        panic!("missing tool exchange");
+    };
+    exchange.call.tool = Tool::Wake;
+    exchange.call.arguments = Kept::new(r#"{"action":"list"}"#, 64);
+    exchange.result.receipt = None;
+    exchange.result.text = Kept::new("No pending wakes.", 64);
+    append_turn(&open(dir.path()), STEM, SystemTime::now(), &turn, None);
+    let messages = project_native(&open(dir.path()));
+    assert!(messages.iter().any(|message| matches!(message,
+        ModelMessage::Journal {message: ReplayMessage::Assistant {calls, ..}}
+        if calls.iter().any(|call| call.name == "wake")
+    )));
 }

@@ -1,7 +1,7 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{self, PipeReader, PipeWriter, ReadOutcome, WriteOutcome};
 use dekopon_process::{
-    ExitCode, JOBS_OFF, JobId, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
+    ExitCode, JobId, JobOutcome, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
     TreeContext,
 };
 mod array;
@@ -30,7 +30,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, JobSeed, ScriptOutcome,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, ScriptOutcome,
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
         CaseStatement, Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument,
@@ -246,6 +246,10 @@ impl Builtin {
             Self::False => {
                 return evaluator.run_simple_builtin(builtins::misc::fail, arguments, input);
             }
+            Self::Ask => {
+                return evaluator.run_simple_builtin(crate::question::ask, arguments, input);
+            }
+            Self::Wake => return evaluator.run_simple_builtin(crate::wake::wake, arguments, input),
             Self::Progress => {
                 return evaluator.run_simple_builtin(builtins::misc::progress, arguments, input);
             }
@@ -253,25 +257,34 @@ impl Builtin {
                 return evaluator.run_simple_builtin(builtins::misc::sleep, arguments, input);
             }
             Self::Jobs => {
-                let mut executed =
+                let executed =
                     evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input)?;
-                if let Executed::Result(result) = &mut executed
-                    && let Some(job) = result.job.take()
-                {
-                    StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
-                        &mut result.value,
-                        &mut evaluator.output,
-                        &job.output,
-                        evaluator.budget.strategy().map(Arc::as_ref),
-                    );
+                let mut result = match executed {
+                    Executed::Flow(_) => return Ok(executed),
+                    Executed::Result(result) => result,
+                };
+                match result.job.take() {
+                    Some(builtins::jobs::Display::Result(job)) => {
+                        StageOut::new(evaluator, stdout_sink, OutputMode::Value).fit_job_result(
+                            &mut result.value,
+                            &mut evaluator.output,
+                            job.output(),
+                            evaluator.budget.strategy().map(Arc::as_ref),
+                        );
+                    }
+                    Some(builtins::jobs::Display::Room(line)) => {
+                        evaluator.emit_to(result, stdout_sink)?;
+                        evaluator.write_line(&line);
+                        result = CommandResult::status(ExitCode::SUCCESS);
+                    }
+                    None => {}
                 }
-                return Ok(executed);
+                return Ok(Executed::Result(result));
             }
             Self::Wait => {
                 let executed = evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
-                for waited in std::mem::take(&mut evaluator.jobs.ready) {
-                    evaluator.collect_job(waited)?;
-                }
+                let ready = std::mem::take(&mut evaluator.jobs.ready);
+                evaluator.collect_waited(ready, executed.as_ref().err())?;
                 return executed;
             }
             Self::Kill => {
@@ -703,7 +716,7 @@ pub(crate) fn run_with_tree(
         jobs: ScriptJobs::default(),
         tail: TailHold::Off,
     };
-    let exit_code = conclude(&mut evaluator, |evaluator| {
+    let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
     });
     ScriptOutcome {
@@ -725,22 +738,39 @@ pub(crate) fn run_seed(
     limits: Limits,
     tree: &TreeContext,
 ) -> crate::SeedOutcome {
+    evaluate_seed(seed, invoker, limits, tree, Execution::Root).0
+}
+
+enum Execution {
+    Root,
+    Foreground(nesting::Nesting),
+}
+
+fn evaluate_seed(
+    seed: JobSeed,
+    invoker: &dyn CapabilityInvoker,
+    limits: Limits,
+    tree: &TreeContext,
+    execution: Execution,
+) -> (crate::SeedOutcome, Option<LimitExceeded>) {
     let JobSeed {
         statement,
         scope,
         tree: parent,
         ..
     } = seed;
+    let assets = dekopon_process::JobAssets::default();
+    let mut job = tree.clone();
+    job.job_assets = Some(assets.clone());
     let mut evaluator = Evaluator {
         invoker,
-        budget: Budget::start_tree(limits, tree.clone()),
-        nesting: nesting::Nesting::root(),
+        budget: Budget::start_tree(limits, job),
+        nesting: match &execution {
+            Execution::Root => nesting::Nesting::root(),
+            Execution::Foreground(depth) => depth.fork(),
+        },
         limits,
-        output: OutputBuffer::new(&limits).spooling(Some(
-            tree.tool_output
-                .clone()
-                .unwrap_or_else(|| Arc::new(crate::limits::byte_strategy(limits.max_output_bytes))),
-        )),
+        output: OutputBuffer::for_job(&limits, seed.progress),
         globals: scope.globals,
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
@@ -767,12 +797,14 @@ pub(crate) fn run_seed(
         counters: telemetry::ScriptCounters::default(),
         last_status: scope.last_status,
         last_substitution_status: ExitCode::SUCCESS,
-        jobs: ScriptJobs::default(),
+        jobs: ScriptJobs {
+            local: scope.local,
+            ..Default::default()
+        },
         tail: TailHold::Off,
     };
-    let charged = evaluator.adopt();
-    let exit_code = conclude(&mut evaluator, |evaluator| {
-        charged.map_err(FatalError::Limit)?;
+    let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
+        evaluator.adopt()?;
         evaluator.execute_statement(&statement)
     });
     if let Some(files) = scope.files.upgrade()
@@ -795,16 +827,22 @@ pub(crate) fn run_seed(
             .collect();
         files.get_or_init(|| written);
     }
-    crate::SeedOutcome {
-        exit_code,
-        output: evaluator.output,
-    }
+    (
+        crate::SeedOutcome {
+            assets: assets.take(),
+            exit_code,
+            output: evaluator.output,
+        },
+        limit,
+    )
 }
 
 fn conclude(
     evaluator: &mut Evaluator<'_>,
+    execution: &Execution,
     body: impl FnOnce(&mut Evaluator<'_>) -> Result<Flow, FatalError>,
-) -> ExitCode {
+) -> (ExitCode, Option<LimitExceeded>) {
+    let mut limit = None;
     let script = telemetry::script_span();
     let exit_code = {
         let _entered = script.enter();
@@ -819,14 +857,24 @@ fn conclude(
             }
             Err(fatal) => {
                 script.record("outcome", telemetry::fatal_outcome(&fatal));
-                evaluator.report_fatal(&fatal)
+                if let FatalError::Limit(error) = &fatal {
+                    limit = Some(*error);
+                    let targets = std::mem::take(&mut evaluator.jobs.targets);
+                    evaluator.collect_finished_jobs(targets);
+                }
+                match (execution, limit) {
+                    (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
+                    (Execution::Root, _) | (Execution::Foreground(_), None) => {
+                        evaluator.report_fatal(&fatal)
+                    }
+                }
             }
         }
     };
     evaluator.counters.record_on(&script);
 
     evaluator.output.finish();
-    exit_code
+    (exit_code, limit)
 }
 
 enum IndexKeys {
@@ -954,6 +1002,7 @@ struct HeldTail<'a> {
 }
 
 pub(crate) struct JobScope {
+    local: Arc<crate::job::LocalJobs>,
     files: std::sync::Weak<ReturnedFiles>,
     globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
@@ -966,6 +1015,7 @@ pub(crate) struct JobScope {
 
 pub(crate) fn fatal_message(fatal: &FatalError) -> String {
     match fatal {
+        FatalError::Asked => "Question requested.".to_owned(),
         FatalError::Limit(LimitExceeded::Steps { maximum }) => format!(
             "dekopon-shell: step budget exhausted after {maximum} steps; the script is doing too much work or looping without progress"
         ),
@@ -1016,7 +1066,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn capture_stderr(&self, sink: &Sink) -> StderrCapture {
-        StderrCapture::new(&self.limits, &self.budget, Destination::for_job(self, sink))
+        let mut destination = Destination::for_job(self, sink);
+        if let Destination::Buffer(_, stream) = &mut destination {
+            *stream = Stream::Stderr;
+        }
+        StderrCapture::new(&self.limits, &self.budget, destination)
     }
 
     fn output_discarded(&self) -> bool {
@@ -1905,9 +1959,6 @@ impl<'a> Evaluator<'a> {
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
-                    for waited in outcome.forwarded {
-                        self.collect_job(waited)?;
-                    }
                     match outcome.status {
                         Ok(status) => {
                             if index == 0
@@ -1923,6 +1974,8 @@ impl<'a> Evaluator<'a> {
                             stages.push(ExitCode::FAILURE);
                         }
                     }
+                    let pending = fatal.as_ref().or(executed.as_ref().err());
+                    self.collect_waited(outcome.forwarded, pending)?;
                 }
                 Err(StageFailure::Refused(message)) => {
                     self.write_line(&message);
@@ -1930,11 +1983,12 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        for waited in deferred.into_iter().flatten() {
-            self.collect_job(waited)?;
+        let executed = fatal.map_or(executed, Err);
+        if let Some(ready) = deferred {
+            self.collect_waited(ready, executed.as_ref().err())?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
-        let executed = fatal.map_or(executed, Err).inspect_err(|error| {
+        let executed = executed.inspect_err(|error| {
             // A fatal stage abandons the write without sending a settlement frame.
             if let TailHold::Held(held) = &tail {
                 let status = telemetry::fatal_exit_code(error);
@@ -2043,6 +2097,12 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 })();
+                let mut targets = std::mem::take(&mut stage.jobs.targets);
+                if let Err(FatalError::Limit(_)) = &status {
+                    stage.collect_finished_jobs(
+                        targets.extract_if(.., |_, job| job.output == Some(Destination::Pipe)),
+                    );
+                }
                 stage.stdout = None;
                 let enclosing = if inherited { stage.stdin.pop() } else { None };
                 let diagnostics = stage
@@ -2050,7 +2110,7 @@ impl<'a> Evaluator<'a> {
                     .pop()
                     .map(StderrCapture::finish)
                     .unwrap_or_default();
-                stage.jobs.targets.retain(|_, target| {
+                targets.retain(|_, target| {
                     if let Some(output) = &mut target.output {
                         output.close_pipe();
                         true
@@ -2060,7 +2120,7 @@ impl<'a> Evaluator<'a> {
                 });
                 StageOutcome {
                     forwarded: stage.jobs.forwarded.unwrap_or_default(),
-                    targets: stage.jobs.targets,
+                    targets,
                     status,
                     diagnostics,
                     enclosing,
@@ -2147,6 +2207,7 @@ impl<'a> Evaluator<'a> {
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
             jobs: ScriptJobs {
+                local: Arc::clone(&self.jobs.local),
                 targets: self
                     .jobs
                     .targets
@@ -2177,6 +2238,7 @@ impl<'a> Evaluator<'a> {
 
     fn scope(&self, files: &Arc<ReturnedFiles>) -> Result<JobScope, LimitExceeded> {
         Ok(JobScope {
+            local: Arc::clone(&self.jobs.local),
             files: Arc::downgrade(files),
             globals: Arc::clone(&self.globals),
             buffers: Arc::clone(&self.buffers),
@@ -2188,11 +2250,29 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    fn start_job(&mut self, background: &Background) -> Result<ExitCode, LimitExceeded> {
-        let Some(control) = self.invoker.job_control() else {
-            self.write_line(JOBS_OFF);
-            return Ok(ExitCode::FAILURE);
-        };
+    fn seed(
+        &self,
+        background: &Background,
+        files: &Arc<ReturnedFiles>,
+        completion: &crate::JobCompletion,
+    ) -> Result<JobSeed, LimitExceeded> {
+        Ok(JobSeed {
+            progress: crate::JobProgress::new(
+                self.budget.tree().tool_output.clone().unwrap_or_else(|| {
+                    Arc::new(crate::limits::byte_strategy(self.limits.max_output_bytes))
+                }),
+            ),
+            completion: completion.clone(),
+            statement: Arc::clone(&background.statement),
+            text: Arc::clone(&background.text),
+            scope: self.scope(files)?,
+            tree: self.budget.tree().clone(),
+        })
+    }
+
+    fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
+        let local = Arc::clone(&self.jobs.local);
+        let control = self.invoker.job_control().unwrap_or(local.as_ref());
         if control.requires_authorization()
             && !crate::authorize_host_action(
                 self.invoker,
@@ -2201,23 +2281,32 @@ impl<'a> Evaluator<'a> {
                 self.budget.tree(),
             )
         {
-            self.write_line("Starting background jobs is not authorized.");
+            self.write_line(
+                "Starting background jobs is not authorized. Run the command without `&`.",
+            );
             return Ok(ExitCode::FAILURE);
         }
         let files = Arc::default();
-        let seed = JobSeed {
-            statement: Arc::clone(&background.statement),
-            text: Arc::clone(&background.text),
-            scope: self.scope(&files)?,
-            tree: self.budget.tree().clone(),
-        };
-        Ok(match control.start(seed) {
-            Ok(id) => {
+        let completion = crate::JobCompletion::default();
+        let started = control
+            .start(self.seed(background, &files, &completion)?)
+            .map(|id| (id, None))
+            .or_else(|error| {
+                let reason = error.foreground_reason().ok_or(error)?;
+                self.write_line(&format!("{reason}, so this job runs in the foreground"));
+                self.nested(|evaluator| {
+                    let seed = evaluator.seed(background, &files, &completion)?;
+                    evaluator.run_foreground(control, seed)
+                })
+            });
+        Ok(match started {
+            Ok((id, limit)) => {
                 self.write_line(&format!("[{id}]"));
                 let output = Destination::for_job(self, &Sink::Value);
                 self.jobs.targets.insert(
                     id,
                     Started {
+                        completion,
                         output: Some(output),
                         files,
                     },
@@ -2226,13 +2315,88 @@ impl<'a> Evaluator<'a> {
                     capture.jobs.insert(id);
                 }
                 self.jobs.last = Some(id);
+                if let Some(error) = limit {
+                    return Err(error.into());
+                }
                 ExitCode::SUCCESS
             }
+            Err(JobRefusal::Limit(error)) => return Err(error.into()),
             Err(refusal) => {
                 self.write_line(&refusal.to_string());
                 ExitCode::FAILURE
             }
         })
+    }
+
+    fn run_foreground(
+        &self,
+        control: &dyn crate::JobControl,
+        seed: JobSeed,
+    ) -> Result<(JobId, Option<LimitExceeded>), JobRefusal> {
+        let completion = seed.completion.clone();
+        let text = Arc::clone(seed.text());
+        let started = std::time::Instant::now();
+        let (ran, limit) = evaluate_seed(
+            seed,
+            self.invoker,
+            self.limits,
+            self.budget.tree(),
+            Execution::Foreground(self.nesting.fork()),
+        );
+        let exit = ran.exit_code;
+        let result = crate::JobResult {
+            exit,
+            outcome: match limit {
+                Some(LimitExceeded::Cancelled) => JobOutcome::Cancelled,
+                Some(LimitExceeded::Deadline { .. }) => JobOutcome::Deadline,
+                None if exit == ExitCode::SUCCESS => JobOutcome::Succeeded,
+                None
+                | Some(
+                    LimitExceeded::Steps { .. }
+                    | LimitExceeded::CapabilityCalls { .. }
+                    | LimitExceeded::RecursionDepth { .. }
+                    | LimitExceeded::ShellThreads { .. }
+                    | LimitExceeded::ValueBytes { .. },
+                ) => JobOutcome::Failed,
+            },
+            output: ran
+                .output
+                .settle_job(|whole| control.keep_output(self.invoker, whole)),
+            assets: ran.assets,
+            asset_errors: Vec::new(),
+        };
+        let result = Arc::new(result);
+        completion.publish(&result);
+        let id = control.file(text, started, result)?;
+        Ok((id, limit))
+    }
+
+    fn collect_finished_jobs(&mut self, targets: impl IntoIterator<Item = (JobId, Started)>) {
+        for (id, job) in targets {
+            if let Some(output) = job.output
+                && let Some(result) = job.completion.finished()
+                && let Err(error) = self.collect_local(id, job.files, output, Some(result))
+            {
+                tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+            }
+        }
+    }
+
+    fn collect_waited(
+        &mut self,
+        ready: Vec<crate::job::Waited>,
+        pending: Option<&FatalError>,
+    ) -> Result<(), FatalError> {
+        for (id, collection) in ready {
+            if let Err(error) = self.collect_job((id, collection)) {
+                if let Some(FatalError::Limit(_)) = pending {
+                    tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
@@ -2253,6 +2417,7 @@ impl<'a> Evaluator<'a> {
             Some(Started {
                 output: Some(output),
                 files,
+                ..
             }) => {
                 let result = match collection {
                     Collection::Exited(result) => Some(result),
@@ -2753,6 +2918,21 @@ impl<'a> Evaluator<'a> {
         if let Some(depth) = restore {
             self.frames.truncate(depth);
         }
+    }
+
+    fn flush_buffer_diagnostics(&mut self, name: &str) -> Result<(), LimitExceeded> {
+        for index in 0..self.stderr_capture.len() {
+            let capture = &mut self.stderr_capture[index];
+            if let Destination::Buffer(target, _) = &capture.destination
+                && target == name
+            {
+                let next =
+                    StderrCapture::new(&self.limits, &self.budget, capture.destination.clone());
+                let pending = std::mem::replace(capture, next).finish();
+                self.append_buffer(name, pending)?;
+            }
+        }
+        Ok(())
     }
 
     fn append_buffer(&mut self, name: &str, bytes: CapturedBytes) -> Result<(), LimitExceeded> {
@@ -5742,6 +5922,55 @@ fn json_value_bytes(text: &str) -> Option<u64> {
         }
     }
     Some(total)
+}
+
+pub(crate) fn check_host_action(
+    invoker: &dyn crate::CapabilityInvoker,
+    capability: &str,
+    input: Value,
+    tree: &dekopon_process::TreeContext,
+) -> Result<(), CommandFailure> {
+    tree.check_active()?;
+    let denied = |reason: &str| CommandFailure::Status {
+        message: format!("Not authorized: {capability}.{reason} Report this in your reply."),
+        status: ExitCode::DENIED,
+    };
+    if !invoker.is_granted(capability) {
+        return Err(denied(""));
+    }
+    let (sink, stdout) =
+        crate::Streams::socket_pair().map_err(|error| unopened(capability, &error))?;
+    // These capabilities do not return data. Do not let an unexpected writer block.
+    sink.shutdown(std::net::Shutdown::Read)
+        .map_err(|error| unopened(capability, &error))?;
+    tree.calls().charge()?;
+    let result = invoker.invoke(
+        crate::CommandProposal::new(capability, input, None),
+        crate::Streams {
+            stdin: None,
+            stdout: stdout.into(),
+        },
+        tree,
+    );
+    tree.check_active()?;
+    let status = ExitCode::from(&result);
+    let message = match result {
+        CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
+            return Ok(());
+        }
+        CapabilityCallResult::Denied { reason } => return Err(denied(&format!(" {reason}"))),
+        CapabilityCallResult::Exited { stderr, .. } => {
+            format!("{capability}: exited {}: {stderr}", status.get())
+        }
+        CapabilityCallResult::Failed { error, detail } => {
+            call_failed(capability, &error, detail.as_ref())
+        }
+        CapabilityCallResult::NotFound => call_not_found(capability),
+    };
+    Err(CommandFailure::Status {
+        message: format!("{message}\nReport this in your reply."),
+        status,
+    })
 }
 
 fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {

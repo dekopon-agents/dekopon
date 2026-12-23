@@ -79,10 +79,10 @@ impl Failover {
     pub(super) fn notice(&self, step: usize) -> Option<String> {
         let from = self.steps.get(step.checked_sub(1)?)?;
         let to = self.steps.get(step)?;
-        Some(format!(
-            "[gateway: {}]",
-            crate::progress::switch(to.vendor_model(), from.vendor_model())
-        ))
+        super::companion(super::Opening::Switched(crate::progress::switch(
+            to.vendor_model(),
+            from.vendor_model(),
+        )))
     }
 }
 

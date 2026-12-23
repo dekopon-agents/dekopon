@@ -1853,6 +1853,12 @@ pub struct Broker {
     console_smoke_nonce: [u8; 16],
 }
 
+fn ungranted_word(word: &str) -> String {
+    format!(
+        "dekopon-shell: {word}: nothing in {word} is granted in this chat. `cap --list` shows what is.\n"
+    )
+}
+
 fn missing_grant_line(
     manifest: &ProviderManifest,
     granted: &BTreeSet<&CapabilityId>,
@@ -2568,7 +2574,7 @@ impl Broker {
         if !reachable {
             return Ok(CommandRunOutcome::Rendered {
                 stdout: String::new(),
-                stderr: format!("dekopon-shell: {word}: not granted in this conversation\n"),
+                stderr: ungranted_word(word),
                 status: 127,
             });
         }
@@ -2769,29 +2775,57 @@ impl Broker {
     }
 
     #[must_use]
-    pub fn proposal_granted(
+    pub fn proposal_refusal(
         &self,
         peer: &AuthenticatedContext,
         grant: Option<&AttestorGrant>,
         attestation: Option<&Attestation>,
+        word: &str,
         capability: &CapabilityId,
-    ) -> bool {
-        let Some(claim) = attestation else {
-            return self.capability_granted(peer, capability);
+    ) -> Option<String> {
+        let attested;
+        let context = if let Some(claim) = attestation {
+            let (context, refusal) = self.resolve_context(peer, grant, claim);
+            if let Some(refusal) = refusal {
+                report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
+                return Some(ungranted_word(word));
+            }
+            attested = context;
+            &attested
+        } else {
+            peer
         };
-        let (context, refusal) = self.resolve_context(peer, grant, claim);
-        if let Some(refusal) = refusal {
-            report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
-            return false;
+        let granted = |id: &CapabilityId| {
+            self.capability_granted(context, id)
+                || attestation.is_some_and(|claim| {
+                    self.constraints.get(id).is_some_and(|set| {
+                        set.route.is_chat_memory_proposal()
+                            && self.memory_surface(context, &claim.agent).is_some()
+                            && self.memory_proposal_granted(context, id, set)
+                    })
+                })
+        };
+        if granted(capability) {
+            return None;
         }
-        if self.capability_granted(&context, capability) {
-            return true;
+        let mut alternatives = self
+            .registry
+            .manifests()
+            .find(|manifest| manifest.command_target(word).is_some())
+            .into_iter()
+            .flat_map(|manifest| &manifest.capabilities)
+            .filter(|candidate| &candidate.id != capability && granted(&candidate.id))
+            .map(|candidate| candidate.id.as_str())
+            .collect::<Vec<_>>();
+        if alternatives.is_empty() {
+            return Some(ungranted_word(word));
         }
-        self.constraints.get(capability).is_some_and(|set| {
-            set.route.is_chat_memory_proposal()
-                && self.memory_surface(&context, &claim.agent).is_some()
-                && self.memory_proposal_granted(&context, capability, set)
-        })
+        alternatives.sort_unstable();
+        let reason = format!(
+            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",
+            alternatives.join(", ")
+        );
+        Some(dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason) + "\n")
     }
 
     fn memory_proposals(&self, context: &AuthenticatedContext) -> Vec<&CapabilityId> {
@@ -4576,7 +4610,7 @@ impl Broker {
             .find(|metadata| metadata.manifest.id == set.provider)
             .map(|metadata| metadata.artifact_sha256);
         let started = Instant::now();
-        let execution = self
+        let invocation = self
             .registry
             .invoke_with_storage(
                 authorized,
@@ -4590,7 +4624,8 @@ impl Broker {
             )
             .await;
         let duration_ms = duration_millis(started.elapsed());
-        let (result, audit_event) = match execution {
+        let execution = tracing::Span::current();
+        let (result, audit_event) = match invocation {
             Ok(output) => {
                 *outputs = output.assets;
                 let mut evidence = vec![policy_evidence];
@@ -4648,9 +4683,10 @@ impl Broker {
                 if let BrokerHostError::Storage { source } = failure.error.as_ref() {
                     source.trace_io_failure();
                 }
-                let error = public_host_error(&failure.error).to_owned();
+                let error = public_host_error(&failure.error);
+                execution.record("error", error);
                 if host_error_is_fault(&failure.error) {
-                    mark_fault(&tracing::Span::current(), &error);
+                    mark_fault(&execution, error);
                 }
                 let (outcome, detail) = if let BrokerHostError::HostCallRejected {
                     reason:
@@ -4697,7 +4733,7 @@ impl Broker {
                     outcome,
                     Some(&failure.error),
                     duration_ms,
-                    Some(error.clone()),
+                    Some(error.to_owned()),
                     detail.clone(),
                     failure.http_calls,
                     storage_scope_commitment.clone(),
@@ -4709,7 +4745,7 @@ impl Broker {
                         decision,
                         outcome,
                         exit_status: provider_exit_status(&failure.error),
-                        error: Some(error),
+                        error: Some(invocation_error(&failure.error)),
                         detail,
                         evidence,
                         usage: failure.usage,
@@ -4719,7 +4755,6 @@ impl Broker {
             }
         };
 
-        let execution = tracing::Span::current();
         match result.outcome {
             InvocationOutcome::Succeeded => {
                 execution.record("outcome", "succeeded");
@@ -4727,9 +4762,6 @@ impl Broker {
             InvocationOutcome::Denied | InvocationOutcome::Failed => {
                 execution.record("outcome", "failed");
             }
-        }
-        if let Some(error) = result.error.as_deref() {
-            execution.record("error", error);
         }
         if let Some(detail) = result.detail.as_ref() {
             execution.record("error.code", detail.code.as_str());
@@ -6043,6 +6075,25 @@ fn hex_bytes(bytes: &[u8]) -> String {
 
 fn duration_millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn invocation_error(error: &BrokerHostError) -> String {
+    if let BrokerHostError::HostCallRejected {
+        reason:
+            dekopon_broker_host::HostCallRejection::Http(
+                dekopon_broker_host::PolicyViolation::HostCallLimit {
+                    max_requests: Some(limit),
+                },
+            ),
+        ..
+    } = error
+    {
+        let requests = if *limit == 1 { "request" } else { "requests" };
+        return format!(
+            "the grant allows {limit} HTTP {requests} in one call and this needed more. A smaller request may fit. If it doesn't, an operator has to raise the limit."
+        );
+    }
+    public_host_error(error).to_owned()
 }
 
 #[expect(

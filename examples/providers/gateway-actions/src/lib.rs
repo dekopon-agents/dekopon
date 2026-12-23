@@ -118,6 +118,12 @@ host_action!(
 );
 
 host_action!(
+    Ask,
+    "ask",
+    "Ask for a choice in the current chat",
+    LocalWrite
+);
+host_action!(
     ScheduleWake,
     "schedule-wake",
     "Schedule a one-time wake in this conversation",
@@ -192,6 +198,7 @@ impl Provider for GatewayActions {
         ListJobs,
         WaitJobs,
         CancelJob,
+        Ask,
         ScheduleWake,
         Watch,
         Repeat,

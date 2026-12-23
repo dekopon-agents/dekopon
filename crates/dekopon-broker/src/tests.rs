@@ -1885,6 +1885,22 @@ fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
 }
 
 #[test]
+fn only_a_known_http_request_limit_offers_a_smaller_request() {
+    let failure = |max_requests| BrokerHostError::HostCallRejected {
+        provider: "http-probe".parse().unwrap(),
+        capability: "http-probe.fetch".parse().unwrap(),
+        reason: dekopon_broker_host::HostCallRejection::Http(
+            dekopon_broker_host::PolicyViolation::HostCallLimit { max_requests },
+        ),
+    };
+    assert_eq!(
+        super::invocation_error(&failure(Some(7))),
+        "the grant allows 7 HTTP requests in one call and this needed more. A smaller request may fit. If it doesn't, an operator has to raise the limit."
+    );
+    assert_eq!(super::invocation_error(&failure(None)), "host-call-limit");
+}
+
+#[test]
 fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
     let failure = BrokerHostError::HostCallRejected {
         provider: "gh".parse().unwrap(),
@@ -3730,7 +3746,7 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
                         CommandRunOutcome::Rendered {
                             stdout: String::new(),
                             stderr: format!(
-                                "dekopon-shell: {word}: not granted in this conversation\n"
+                                "dekopon-shell: {word}: nothing in {word} is granted in this chat. `cap --list` shows what is.\n"
                             ),
                             status: 127,
                         }
@@ -3980,7 +3996,7 @@ async fn an_alias_is_offered_and_run_exactly_where_its_command_is_granted() {
                 outcomes[0],
                 CommandRunOutcome::Rendered {
                     stdout: String::new(),
-                    stderr: "dekopon-shell: fs: not granted in this conversation\n".to_owned(),
+                    stderr: "dekopon-shell: fs: nothing in fs is granted in this chat. `cap --list` shows what is.\n".to_owned(),
                     status: 127,
                 }
             );
@@ -4125,7 +4141,9 @@ async fn a_proposal_is_granted_exactly_when_the_session_surface_lists_it() {
             .unwrap_or_default();
         for capability in &capabilities {
             assert_eq!(
-                broker.proposal_granted(peer, Some(&grant), claim.as_ref(), capability),
+                broker
+                    .proposal_refusal(peer, Some(&grant), claim.as_ref(), "probe", capability)
+                    .is_none(),
                 listed.contains(capability.as_str()),
                 "{name}: {capability}"
             );
@@ -4206,7 +4224,11 @@ async fn a_granted_proposal_costs_the_same_policy_checks_however_many_capabiliti
         let dekopon_broker_host::CommandRunOutcome::Proposed { capability, .. } = proposed else {
             panic!("a piped count proposes, got {proposed:?}");
         };
-        assert!(broker.proposal_granted(&gateway, Some(&grant), Some(&claim), &capability));
+        assert!(
+            broker
+                .proposal_refusal(&gateway, Some(&grant), Some(&claim), "probe", &capability)
+                .is_none()
+        );
         checks.push(CAPABILITY_CHECKS.get());
 
         CAPABILITY_CHECKS.set(0);

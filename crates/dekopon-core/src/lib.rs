@@ -118,12 +118,12 @@ pub const MAX_SECRET_USERNAME_LENGTH: usize = 256;
 pub const PROVIDER_COMPONENT_EXTENSION: &str = "wasm";
 
 pub const RESERVED_COMMAND_WORDS: &[&str] = &[
-    ".", ":", "[", "[[", "]]", "awk", "base64", "bg", "break", "cap", "case", "cat", "continue",
-    "cut", "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit",
-    "export", "false", "fg", "fi", "for", "function", "grep", "head", "if", "in", "jobs", "jq",
-    "kill", "local", "printf", "progress", "read", "return", "sed", "select", "set", "shift",
+    ".", ":", "[", "[[", "]]", "ask", "awk", "base64", "bg", "break", "cap", "case", "cat",
+    "continue", "cut", "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec",
+    "exit", "export", "false", "fg", "fi", "for", "function", "grep", "head", "if", "in", "jobs",
+    "jq", "kill", "local", "printf", "progress", "read", "return", "sed", "select", "set", "shift",
     "sleep", "sort", "source", "tail", "test", "then", "trap", "true", "uniq", "unset", "until",
-    "wait", "wc", "while", "xargs",
+    "wait", "wake", "wc", "while", "xargs",
 ];
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]

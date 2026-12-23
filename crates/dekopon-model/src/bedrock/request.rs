@@ -134,9 +134,11 @@ pub(super) fn encode(request: GenerateRequest<'_>) -> Result<Vec<Chunk>, Error> 
     let mut messages = Messages::default();
     messages.body.raw(br#"{"messages":["#);
     let mut system = Vec::new();
-    for message in request.messages {
+    for (index, message) in request.messages.iter().enumerate() {
         if let ModelMessage::System { content } = message {
-            if !content.trim().is_empty() {
+            if index >= request.options.instruction_prefix() {
+                messages.text(Role::User, content)?;
+            } else if !content.trim().is_empty() {
                 system.push(json!({"text":content}));
             }
         } else {
