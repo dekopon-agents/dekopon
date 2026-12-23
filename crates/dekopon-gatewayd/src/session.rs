@@ -3796,11 +3796,12 @@ async fn session_turn(
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
-    let notes = (message.conversation.kind == ConversationKind::DirectMessage
+    let personal_notes = message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
-        && leg.has_command_word("turso"))
-    .then(|| {
+        && leg.has_command_word("turso");
+    let team_notes = leg.is_granted("turso.team-exec");
+    let notes = (personal_notes || team_notes).then(|| {
         (
             arrivals::runs_as(route, message),
             ShellRuntime {
@@ -4186,7 +4187,12 @@ async fn session_turn(
             }
             let mut text = text;
             if let Some((who, notes)) = notes {
-                learned::append(&mut text, &skills, &notes, &who);
+                if personal_notes {
+                    learned::append_personal(&mut text, &skills, &notes, &who);
+                }
+                if team_notes {
+                    learned::append_team(&mut text, &notes, &who);
+                }
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
