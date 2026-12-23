@@ -62,7 +62,9 @@ use crate::{
     },
     message_status::{Stage, Tracking},
     metering::ChatProviderGovernor,
-    progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
+    progress::{
+        CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
+    },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
@@ -2023,6 +2025,7 @@ fn message_span(
         otel.status_code = tracing::field::Empty,
         error.type = tracing::field::Empty,
         busy.cause = tracing::field::Empty,
+        progress.cooldown_skips = tracing::field::Empty,
         batch.members = receipts.spans.len(),
     );
     for receipt in &receipts.spans {
@@ -2288,9 +2291,16 @@ async fn acknowledge_steer(
         resolved.settings.mode == crate::config::LivenessMode::Native
             && resolved.settings.seen == SeenReaction::On
     }) && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
-        && let Err(error) = crate::progress::bounded(ack.seen(target)).await
+        && let Err(failure) = crate::progress::bounded(ack.seen(target)).await
     {
-        tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = %error, "gateway.steer.ack.failed");
+        match failure {
+            CallFailure::Skipped => {
+                tracing::Span::current().record("progress.cooldown_skips", 1);
+            }
+            CallFailure::Late | CallFailure::Refused(_) => {
+                tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = failure.category(), "gateway.steer.ack.failed");
+            }
+        }
     }
 }
 
@@ -2325,6 +2335,7 @@ async fn run_admitted(
         conversation.recall_source = tracing::field::Empty,
         conversation.recalled_turns = tracing::field::Empty,
         conversation.carried_assets = tracing::field::Empty,
+        progress.cooldown_skips = tracing::field::Empty,
     );
     let Ended {
         outcome,

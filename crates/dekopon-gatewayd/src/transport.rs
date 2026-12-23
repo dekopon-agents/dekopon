@@ -1012,6 +1012,8 @@ pub enum TransportError {
     },
     #[error("Discord REST rate limit is still active")]
     RestCooldown,
+    #[error("Slack asked for a pause that is still running, so the call was not sent")]
+    ProgressCooldown,
     #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
     ReplyRefused {
         status: u16,
@@ -1092,6 +1094,7 @@ impl TransportError {
             Self::Request(_) => "request",
             Self::Service { .. } | Self::ReplyRefused { .. } => "service",
             Self::RestCooldown => "rest-cooldown",
+            Self::ProgressCooldown => "progress-cooldown",
             Self::AssetTooLarge { .. } => "asset-too-large",
             Self::AssetRefused { .. } => "asset-refused",
             Self::DisallowedIntents => "disallowed-intents",
