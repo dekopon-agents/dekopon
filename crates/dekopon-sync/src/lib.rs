@@ -5,6 +5,7 @@ mod file_lock;
 mod keyed_lock;
 mod lock;
 mod offload;
+mod queue;
 mod record;
 mod wait;
 
@@ -16,7 +17,11 @@ pub use wait::wait;
 pub use file_lock::{FileLock, FileLockError, FileLockGuard};
 pub use keyed_lock::{KeyedLock, KeyedLockGuard};
 pub use lock::*;
+pub use queue::{Queue, Receiver, Sender, Slot};
 pub use record::{Kind, report};
+
+#[derive(Debug)]
+pub struct Refuse;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{name} ({kind:?}) refused after {waited:?} at depth {depth}, capacity {capacity}")]

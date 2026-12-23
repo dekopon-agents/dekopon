@@ -18,11 +18,11 @@ use axum::{
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted};
-use dekopon_sync::Mutex;
+use dekopon_sync::{Mutex, Refuse, Sender};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 use tracing::Instrument as _;
 
 use super::{
@@ -147,7 +147,7 @@ struct StateData {
     subject: AttestedSubject,
     limit: Duration,
     boot_nonce: Arc<str>,
-    sender: mpsc::Sender<TransportEvent>,
+    sender: Sender<TransportEvent, Refuse>,
     running: Arc<Semaphore>,
     sequence: Arc<AtomicU64>,
     refusals: Arc<Mutex<webhook::RefusalWindow>>,
@@ -316,7 +316,7 @@ pub(crate) struct CheckTransport {
     name: String,
     bind: std::net::SocketAddr,
     state: StateData,
-    receiver: mpsc::Receiver<TransportEvent>,
+    receiver: dekopon_sync::Receiver<TransportEvent>,
     server: tokio::task::JoinSet<()>,
 }
 
@@ -331,7 +331,7 @@ impl CheckTransport {
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|source| TransportError::Io(std::io::Error::other(source)))?;
-        let (sender, receiver) = mpsc::channel(QUEUE);
+        let (sender, receiver) = dekopon_sync::Queue::refusing("check.queue", QUEUE);
         Ok(Self {
             name: name.clone(),
             bind,
@@ -367,8 +367,8 @@ impl CheckTransport {
     }
 
     #[cfg(test)]
-    pub(crate) fn events_for_test(&mut self) -> mpsc::Receiver<TransportEvent> {
-        let (_sender, closed) = mpsc::channel(1);
+    pub(crate) fn events_for_test(&mut self) -> dekopon_sync::Receiver<TransportEvent> {
+        let (_sender, closed) = dekopon_sync::Queue::refusing("check.queue", 1);
         std::mem::replace(&mut self.receiver, closed)
     }
 }

@@ -1021,7 +1021,7 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
         ModelScript::forbidden(),
         &store,
     );
-    let (_sender, receiver) = mpsc::channel(4);
+    let (_sender, receiver) = dekopon_sync::Queue::backpressure("gateway.inbound", 4);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(crate::serve(
         runner,

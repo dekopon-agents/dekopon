@@ -37,6 +37,7 @@ pub enum Kind {
     FileLock,
     KeyedLock,
     Pool,
+    Queue,
     Wait,
 }
 
@@ -50,6 +51,7 @@ impl Kind {
             Self::AsyncRwLockRead => "async_rwlock_read",
             Self::AsyncRwLockWrite => "async_rwlock_write",
             Self::Pool => "pool",
+            Self::Queue => "queue",
             Self::FileLock => "file_lock",
             Self::KeyedLock => "keyed_lock",
             Self::Wait => "wait",
@@ -142,6 +144,7 @@ impl Site {
             (Outcome::Acquired, _) | (Outcome::Cancelled, Kind::Wait) => {
                 counts.acquired.fetch_add(1, Relaxed);
             }
+            (Outcome::Closed, _) => {}
             (Outcome::Refused, _) => {
                 counts.refused.fetch_add(1, Relaxed);
             }
@@ -149,6 +152,7 @@ impl Site {
                 Outcome::Cancelled,
                 Kind::FileLock
                 | Kind::KeyedLock
+                | Kind::Queue
                 | Kind::Pool
                 | Kind::Mutex
                 | Kind::RwLockRead
@@ -241,6 +245,11 @@ impl Take {
         }
     }
 
+    pub fn refused(self) {
+        self.site
+            .count(Outcome::Refused, Some(Duration::ZERO), None);
+    }
+
     pub fn ready(self, waited: Option<Duration>) {
         self.site.count(Outcome::Acquired, waited, None);
     }
@@ -306,6 +315,7 @@ impl Drop for Hold {
 enum Outcome {
     Acquired,
     Refused,
+    Closed,
     Cancelled,
 }
 
@@ -390,6 +400,10 @@ impl Wait {
         elapsed
     }
 
+    pub fn closed(mut self) {
+        self.finish(Outcome::Closed, self.elapsed());
+    }
+
     pub fn refused(mut self, waited: Duration) {
         self.finish(Outcome::Refused, waited);
     }
@@ -402,13 +416,16 @@ impl Wait {
             let label = match outcome {
                 Outcome::Acquired => "acquired",
                 Outcome::Refused => "refused",
+                Outcome::Closed => "closed",
                 Outcome::Cancelled => "cancelled",
             };
             close(span, elapsed.saturating_sub(began), label);
         }
         match outcome {
             Outcome::Acquired => {}
-            Outcome::Refused | Outcome::Cancelled => self.site.count(outcome, Some(elapsed), None),
+            Outcome::Refused | Outcome::Closed | Outcome::Cancelled => {
+                self.site.count(outcome, Some(elapsed), None);
+            }
         }
         self.outcome = outcome;
     }
@@ -423,7 +440,7 @@ impl Drop for Wait {
     fn drop(&mut self) {
         match self.outcome {
             Outcome::Cancelled => self.finish(Outcome::Cancelled, self.elapsed()),
-            Outcome::Acquired | Outcome::Refused => {}
+            Outcome::Acquired | Outcome::Refused | Outcome::Closed => {}
         }
     }
 }
@@ -502,6 +519,7 @@ impl Row {
 #[cfg(test)]
 mod tests {
     mod locks;
+    mod queues;
 
     use super::*;
     use crate::{FileLock, FileLockError, KeyedLock, Pool, wait};
