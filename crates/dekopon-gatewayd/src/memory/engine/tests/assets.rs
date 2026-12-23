@@ -959,8 +959,8 @@ async fn an_image_model_removed_by_reload_stops_only_nonfinal_asset_parts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_document_at_the_attachment_ceiling_reaches_the_summary_model_whole() {
-    let size = dekopon_model::asset::MAX_ATTACHMENT_BYTES;
+async fn a_document_over_the_image_and_invocation_limits_reaches_the_summary_model_whole() {
+    let size = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES + 1;
     let world = World::with_budget(size);
     let mut document = b"%PDF-1.4".to_vec();
     document.resize(size, b' ');

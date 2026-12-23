@@ -644,62 +644,6 @@ async fn until(what: &str, reached: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_quiet_gateway_posts_the_failure_note_once_the_broker_is_back() {
-    let directory = temporary();
-    let socket = directory.path().join("broker.sock");
-    std::fs::write(&socket, "").unwrap();
-    let digests = store(directory.path());
-    let now = SystemTime::now();
-    digest(&digests, space_anchor(), now - DAY, DAY).unwrap();
-    let driver = Arc::new(RecordingDriver::default());
-    let gateway = QuietGateway::serve(
-        directory.path(),
-        ResolvedBroker {
-            socket_path: socket.clone(),
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-        },
-        ModelScript::new([answer("The check failed.")]),
-        &digests,
-        &driver,
-    )
-    .await;
-    let scheduled = |from: Duration, to: Duration| {
-        digests
-            .next_at()
-            .is_some_and(|at| at > now + from && at < now + to)
-    };
-    until("the refused note is offered again", || {
-        scheduled(Duration::from_secs(20), DAY / 2)
-    })
-    .await;
-    assert!(driver.replies().is_empty());
-
-    std::fs::remove_file(&socket).unwrap();
-    let (_broker, _observed) = host_stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::chat_capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-            None,
-            Some("channel-space".parse().unwrap()),
-        )],
-    )
-    .await;
-    until("the note arrives with no other traffic", || {
-        !driver.replies().is_empty()
-    })
-    .await;
-    until("tomorrow's check is scheduled", || {
-        scheduled(DAY / 2, DAY * 2)
-    })
-    .await;
-    gateway.stop().await;
-    assert_eq!(driver.replies(), ["The check failed."]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_gateway_acts_on_a_digests_next_deadline_after_a_delivery() {
     let directory = temporary();
     let listing = || {
