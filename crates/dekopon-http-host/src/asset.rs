@@ -1,11 +1,11 @@
-use dekopon_sync::{offload, wait};
+use dekopon_sync::{Permit, Refuse, Semaphore, offload, wait};
 use std::{
     fs::File,
     io::{self, Write as _},
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -36,27 +36,13 @@ impl From<io::Error> for AssetIoError {
     }
 }
 
-#[derive(Debug)]
-struct Budget {
-    maximum: u64,
-    used: AtomicU64,
-}
-
 const DEFAULT_MAX_LIVE_SPOOLS: usize = 32;
 
-#[derive(Debug)]
-struct SpoolSlots {
-    maximum: usize,
-    used: AtomicUsize,
-}
-
-#[derive(Debug)]
-struct SpoolSlot(Arc<SpoolSlots>);
-
-impl Drop for SpoolSlot {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::AcqRel);
-    }
+fn spool_slots(maximum: usize) -> Arc<Semaphore<Refuse>> {
+    Arc::new(Semaphore::refusing(
+        "asset.spool_slots",
+        maximum.min(Semaphore::MAX_PERMITS),
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -146,9 +132,9 @@ impl AssetJobs {
 #[derive(Clone, Debug)]
 pub struct AssetDirectory {
     root: PathBuf,
-    budget: Arc<Budget>,
+    budget: Arc<Semaphore<Refuse>>,
     jobs: AssetJobs,
-    slots: Arc<SpoolSlots>,
+    slots: Arc<Semaphore<Refuse>>,
 }
 
 impl AssetDirectory {
@@ -157,29 +143,23 @@ impl AssetDirectory {
     }
 
     pub fn max_live_spools_per_invocation(&self) -> usize {
-        self.slots.maximum
+        self.slots.capacity()
     }
 
     pub fn new(root: PathBuf, maximum: u64) -> Self {
+        let budget = usize::try_from(maximum).map_or(Semaphore::MAX_PERMITS, |maximum| {
+            maximum.min(Semaphore::MAX_PERMITS)
+        });
         Self {
             root,
             jobs: AssetJobs::default(),
-            budget: Arc::new(Budget {
-                maximum,
-                used: AtomicU64::new(0),
-            }),
-            slots: Arc::new(SpoolSlots {
-                maximum: DEFAULT_MAX_LIVE_SPOOLS,
-                used: AtomicUsize::new(0),
-            }),
+            budget: Arc::new(Semaphore::refusing("asset.spool_bytes", budget)),
+            slots: spool_slots(DEFAULT_MAX_LIVE_SPOOLS),
         }
     }
 
     pub fn with_max_live_spools(mut self, maximum: usize) -> Self {
-        self.slots = Arc::new(SpoolSlots {
-            maximum,
-            used: AtomicUsize::new(0),
-        });
+        self.slots = spool_slots(maximum);
         self
     }
 
@@ -188,10 +168,7 @@ impl AssetDirectory {
             root: self.root.clone(),
             budget: Arc::clone(&self.budget),
             jobs,
-            slots: Arc::new(SpoolSlots {
-                maximum: self.slots.maximum,
-                used: AtomicUsize::new(0),
-            }),
+            slots: spool_slots(self.slots.capacity()),
         }
     }
 
@@ -200,16 +177,12 @@ impl AssetDirectory {
     }
 
     pub async fn allocate(&self) -> Result<Spool, AssetIoError> {
-        self.slots
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(1)
-                    .filter(|next| *next <= self.slots.maximum)
-            })
-            .map_err(|_used| AssetIoError::TooManySpools {
-                maximum: self.slots.maximum,
+        let slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_full| AssetIoError::TooManySpools {
+                maximum: self.slots.capacity(),
             })?;
-        let slot = SpoolSlot(Arc::clone(&self.slots));
         let root = self.root.clone();
         let budget = Arc::clone(&self.budget);
         let jobs = self.jobs.clone();
@@ -221,6 +194,7 @@ impl AssetDirectory {
                     reservation: Reservation {
                         budget,
                         bytes: 0,
+                        permit: None,
                         #[cfg(test)]
                         release_probe: None,
                     },
@@ -234,34 +208,35 @@ impl AssetDirectory {
 
 #[derive(Debug)]
 struct Reservation {
-    budget: Arc<Budget>,
+    budget: Arc<Semaphore<Refuse>>,
     bytes: u64,
+    permit: Option<Permit>,
     #[cfg(test)]
     release_probe: Option<tests::ReleaseProbe>,
 }
 
 impl Reservation {
     fn grow(&mut self, bytes: u64) -> Result<(), AssetIoError> {
-        self.budget
-            .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current
-                    .checked_add(bytes)
-                    .filter(|next| *next <= self.budget.maximum)
-            })
-            .map_err(|_current| AssetIoError::OverBudget)?;
+        let units = u32::try_from(bytes).map_err(|_too_large| AssetIoError::OverBudget)?;
+        let written = self
+            .budget
+            .try_acquire_many(units)
+            .map_err(|_full| AssetIoError::OverBudget)?;
+        match &mut self.permit {
+            Some(permit) => permit.merge(written),
+            none @ None => *none = Some(written),
+        }
         self.bytes += bytes;
         Ok(())
     }
 }
 
+#[cfg(test)]
 impl Drop for Reservation {
     fn drop(&mut self) {
-        #[cfg(test)]
         if let Some(probe) = &self.release_probe {
             probe.verify();
         }
-        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -271,7 +246,7 @@ pub struct Spool {
     sink: Sink,
     reservation: Reservation,
     jobs: AssetJobs,
-    slot: SpoolSlot,
+    slot: Permit,
 }
 
 #[derive(Debug)]
@@ -408,6 +383,10 @@ mod tests {
     use super::*;
     use std::os::unix::fs::FileExt as _;
 
+    fn used(directory: &AssetDirectory) -> usize {
+        directory.budget.capacity() - directory.budget.available_permits()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_drain_is_ready_even_without_time_left() {
         let jobs = AssetJobs::default();
@@ -533,7 +512,7 @@ mod tests {
         let mut bytes = [0; 4];
         fd.read_exact_at(&mut bytes, 0).unwrap();
         assert_eq!(&bytes, b"four");
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 4);
+        assert_eq!(used(&directory), 4);
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         writer.reservation.release_probe = Some(ReleaseProbe {
             descriptor,
@@ -550,7 +529,7 @@ mod tests {
         directory.drain(Duration::from_secs(1)).await.unwrap();
         assert!(observed.load(Ordering::Acquire));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
+        assert_eq!(used(&directory), 0);
         directory
             .allocate()
             .await
@@ -570,8 +549,63 @@ mod tests {
             writer.write(b"!".to_vec()).await,
             Err(AssetIoError::OverBudget)
         ));
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
+        assert_eq!(used(&directory), 0);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_spool_written_in_ten_chunks_returns_every_byte_when_it_drops() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 64);
+        let mut writer = directory.allocate().await.unwrap();
+        for chunk in 1..=10 {
+            writer = writer.write(vec![0; chunk]).await.unwrap();
+        }
+        assert_eq!(writer.len(), 55);
+        assert_eq!(used(&directory), 55);
+        drop(writer);
+        assert_eq!(used(&directory), 0);
+    }
+
+    #[tokio::test]
+    async fn a_write_past_the_largest_single_take_is_over_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), u64::MAX);
+        assert_eq!(directory.budget.capacity(), Semaphore::MAX_PERMITS);
+        let mut writer = directory.allocate().await.unwrap();
+        let largest = u64::from(u32::MAX);
+        assert!(matches!(
+            writer.reservation.grow(largest + 1),
+            Err(AssetIoError::OverBudget)
+        ));
+        assert_eq!(used(&directory), 0);
+        writer.reservation.grow(largest).unwrap();
+        writer.reservation.grow(1).unwrap();
+        assert_eq!(writer.len(), largest + 1);
+        assert_eq!(used(&directory) as u64, largest + 1);
+        drop(writer);
+        assert_eq!(used(&directory), 0);
+    }
+
+    #[tokio::test]
+    async fn each_invocation_has_its_own_spool_slots_and_a_dropped_spool_returns_one() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 0).with_max_live_spools(1);
+        let [first, second] = [(); 2].map(|()| directory.invocation(AssetJobs::default()));
+        assert_eq!(first.max_live_spools_per_invocation(), 1);
+        let held = first.allocate().await.unwrap();
+        assert!(matches!(
+            first.allocate().await,
+            Err(AssetIoError::TooManySpools { maximum: 1 })
+        ));
+        second.allocate().await.unwrap();
+        drop(held);
+        first.allocate().await.unwrap();
+        let unbounded = directory.with_max_live_spools(usize::MAX);
+        assert_eq!(
+            unbounded.max_live_spools_per_invocation(),
+            Semaphore::MAX_PERMITS
+        );
     }
 
     #[tokio::test]
@@ -582,13 +616,13 @@ mod tests {
         let writer = writer.write(b"four".to_vec()).await.unwrap();
         let output = writer.finish().await.unwrap();
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 4);
+        assert_eq!(used(&directory), 4);
         assert!(output.file().write_at(b"!", 0).is_err());
         let mut bytes = [0; 4];
         output.file().read_exact_at(&mut bytes, 0).unwrap();
         assert_eq!(&bytes, b"four");
         drop(output);
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
+        assert_eq!(used(&directory), 0);
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelled_writers_stay_charged_until_the_worker_closes_and_unlinks_them() {
@@ -615,11 +649,11 @@ mod tests {
         running.await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 4);
+        assert_eq!(used(&directory), 4);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         release.send(()).unwrap();
         directory.drain(Duration::from_secs(1)).await.unwrap();
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
+        assert_eq!(used(&directory), 0);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
@@ -662,7 +696,7 @@ mod tests {
         running.await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(directory.budget.used.load(Ordering::Acquire), 4);
+        assert_eq!(used(&directory), 4);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         assert!(matches!(
             directory.allocate().await.unwrap().write(vec![0]).await,
@@ -671,7 +705,7 @@ mod tests {
         assert!(directory.drain(Duration::from_millis(25)).await.is_err());
         release.send(()).unwrap();
         directory.drain(Duration::from_secs(1)).await.unwrap();
-        assert_eq!(directory.budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(used(&directory), 0);
         directory
             .allocate()
             .await
@@ -696,7 +730,7 @@ mod tests {
             writer.write(b"four".to_vec()).await,
             Err(AssetIoError::OverBudget)
         ));
-        assert_eq!(directory.budget.used.load(Ordering::Relaxed), 0);
+        assert_eq!(used(&directory), 0);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }

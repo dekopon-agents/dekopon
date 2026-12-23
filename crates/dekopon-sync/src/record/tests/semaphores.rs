@@ -299,6 +299,47 @@ async fn a_split_permit_counts_each_part_as_a_take_held_since_the_first() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_merged_permit_ends_its_own_hold_and_returns_its_units_with_the_first() {
+    let (capture, _guard) = capture();
+    let semaphore = Semaphore::refusing("semaphore.merge", 5);
+    let [mut whole, part] = [2, 3].map(|units| semaphore.try_acquire_many(units).unwrap());
+    time::advance(Duration::from_millis(1)).await;
+    whole.merge(part);
+    assert_eq!(semaphore.available_permits(), 0);
+    time::advance(Duration::from_millis(2)).await;
+    drop(whole);
+    assert_eq!(semaphore.available_permits(), 5);
+    assert!(capture.records().is_empty());
+    if TRACE_COMPILED_IN {
+        assert_row(
+            &row(&capture, "semaphore.merge").await,
+            &[
+                ("sync.acquired", "2"),
+                ("sync.hold_us", "4000"),
+                ("sync.hold_max_us", "3000"),
+            ],
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_permit_is_one_take_and_never_comes_back() {
+    let (capture, _guard) = capture();
+    let semaphore = Semaphore::refusing("semaphore.forget", 1);
+    let lost = semaphore.try_acquire().unwrap();
+    time::advance(Duration::from_millis(1)).await;
+    lost.forget();
+    assert_eq!(semaphore.available_permits(), 0);
+    if TRACE_COMPILED_IN {
+        assert_row(
+            &row(&capture, "semaphore.forget").await,
+            &[("sync.acquired", "1"), ("sync.hold_us", "1000")],
+        );
+    }
+    assert_refused(&semaphore, 1, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cooperative_yield_is_not_a_full_semaphore() {
     let (capture, _guard) = capture();
     tokio::spawn(async {

@@ -66,6 +66,15 @@ impl Permit {
             hold: self.hold.as_ref().map(|hold| Box::new(hold.split())),
         })
     }
+
+    #[track_caller]
+    pub fn merge(&mut self, other: Self) {
+        self.raw.merge(other.raw);
+    }
+
+    pub fn forget(self) {
+        self.raw.forget();
+    }
 }
 
 impl<P> Semaphore<P> {
