@@ -1736,12 +1736,7 @@ impl Live {
                     return Delivery::NotDelivered;
                 };
                 self.sent = Some(task.question.text());
-                let asked = excerpt(&task.question.question);
-                let mut delivery = Delivery::of(slack.ask(target, task).await);
-                if let Delivery::Undelivered { answer, .. } = &mut delivery {
-                    answer.said = format!("it was the question {asked:?}; {}", answer.said);
-                }
-                delivery
+                Delivery::of(slack.ask(target, task).await)
             }
             Terminal::Failed(line) if self.visibility.defers_activity() => {
                 self.finalize(OutboundReply::text(line), generation, Finalizing::Line)
@@ -2173,15 +2168,6 @@ impl Live {
             Err(failure) => breaker.failed(&self.transport, primitive, failure),
         }
     }
-}
-
-fn excerpt(question: &str) -> String {
-    const SHOWN: usize = 200;
-    let mut shown: String = question.chars().take(SHOWN).collect();
-    if shown.len() < question.len() {
-        shown.push('…');
-    }
-    shown
 }
 
 fn next_status(every: Duration, outcome: Result<(), CallFailure>) -> Instant {

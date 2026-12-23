@@ -63,7 +63,8 @@ use crate::{
     message_status::{Stage, Tracking},
     metering::ChatProviderGovernor,
     progress::{
-        CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
+        CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
+        UndeliveredAnswer, Visibility,
     },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -1796,13 +1797,62 @@ impl CancelOutcome {
     }
 }
 
+pub(crate) struct PendingNotice {
+    notice: PreviousTurn,
+    quoting: Option<(AssetAccess, PreviousTurn)>,
+}
+
+impl PendingNotice {
+    fn of(notice: PreviousTurn) -> Self {
+        Self {
+            notice,
+            quoting: None,
+        }
+    }
+
+    fn question(undelivered: &UndeliveredAnswer, question: &str, asked_in: AssetAccess) -> Self {
+        let notice = |what: String| {
+            UndeliveredAnswer {
+                said: format!("{what}; {}", undelivered.said),
+                ..undelivered.clone()
+            }
+            .notice()
+        };
+        Self {
+            notice: notice("it was a question".to_owned()),
+            quoting: Some((
+                asked_in,
+                notice(format!("it was the question {question:?}")),
+            )),
+        }
+    }
+
+    // The conversation's key outlives a change of speaker or grants, so the question's words go only
+    // to a turn that shares the history they were asked in.
+    fn told_to(&self, access: &AssetAccess) -> PreviousTurn {
+        match &self.quoting {
+            Some((asked_in, quoting)) if asked_in.shares_history_with(access) => quoting.clone(),
+            Some(_) | None => self.notice.clone(),
+        }
+    }
+}
+
+fn excerpt(question: &str) -> String {
+    const SHOWN: usize = 200;
+    let mut shown: String = question.chars().take(SHOWN).collect();
+    if shown.len() < question.len() {
+        shown.push('…');
+    }
+    shown
+}
+
 pub(crate) struct SessionRunner {
     pub broker: ResolvedBroker,
     pub models: Arc<ModelCache>,
     pub gate: SessionGate,
     pub reply_on_busy: bool,
     pub conversations: ConversationStore,
-    pub pending_notices: Mutex<HashMap<ConversationKey, PreviousTurn>>,
+    pub pending_notices: Mutex<HashMap<ConversationKey, PendingNotice>>,
     pub sealed_conversations: Mutex<HashMap<ConversationKey, SealedConversation>>,
     pub journal: Option<Arc<Journal>>,
     pub summaries: Option<crate::memory::engine::Sender>,
@@ -3413,11 +3463,13 @@ async fn session_turn(
     });
     let text_reader = leg.text_reader();
     let journal_access = asset_access.clone();
+    let asked_in = asset_access.clone();
     let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
     let stop_notice = runner
         .pending_notices
         .lock()
         .remove(&key)
+        .map(|notice| notice.told_to(&asset_access))
         .or(recalled_notice)
         .and_then(|notice| companion(Opening::Previous(notice)));
     let inventory = Arc::new(Mutex::new(
@@ -4576,14 +4628,18 @@ async fn session_turn(
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
                     granted,
-                    access: journal_access,
                     publication: publication.take().map(asset::Publication::seal),
                     captured,
                     next_notice: if shared_room {
                         None
                     } else {
-                        runner.pending_notices.lock().get(&key).cloned()
+                        runner
+                            .pending_notices
+                            .lock()
+                            .get(&key)
+                            .map(|notice| notice.told_to(&journal_access))
                     },
+                    access: journal_access,
                     retirements_told: told,
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
@@ -4836,14 +4892,22 @@ async fn session_turn(
         revoke_thread_ownership(runner, message).await;
     }
     let answered = matches!(terminal, Terminal::Answered(_));
-    let replying = answered || matches!(terminal, Terminal::Question(_));
+    let asked = match &terminal {
+        Terminal::Question(task) => Some(excerpt(&task.question.question)),
+        Terminal::Answered(_) | Terminal::Stopped(_) | Terminal::Failed(_) | Terminal::Silent => {
+            None
+        }
+    };
     let delivery = progress.terminal(terminal).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
-    if replying && let Delivery::Undelivered { answer, .. } = &delivery {
-        runner
-            .pending_notices
-            .lock()
-            .insert(key.clone(), answer.notice());
+    if (answered || asked.is_some())
+        && let Delivery::Undelivered { answer, .. } = &delivery
+    {
+        let notice = match asked {
+            Some(question) => PendingNotice::question(answer, &question, asked_in),
+            None => PendingNotice::of(answer.notice()),
+        };
+        runner.pending_notices.lock().insert(key.clone(), notice);
     }
     let delivered = delivery.accepted();
     if delivered {
@@ -5169,7 +5233,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     runner
         .pending_notices
         .lock()
-        .insert(key.clone(), cause.notice());
+        .insert(key.clone(), PendingNotice::of(cause.notice()));
     Terminal::Stopped(cause)
 }
 

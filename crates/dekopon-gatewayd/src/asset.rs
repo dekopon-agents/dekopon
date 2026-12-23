@@ -251,6 +251,14 @@ impl AssetAccess {
         }
     }
 
+    // A one-shot access never does: nothing of its conversation is remembered.
+    pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
+        let fences = |access: &Self| {
+            [&access.fence, &access.participant].map(|fence| fence.as_ref().map(Arc::as_ptr))
+        };
+        self.fence.is_some() && fences(self) == fences(other)
+    }
+
     pub fn next_asset_id(&self) -> u64 {
         self.fence
             .as_ref()
