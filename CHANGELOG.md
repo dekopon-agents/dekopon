@@ -23,7 +23,7 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
-- A shell variable that holds JSON is plain text, as in Bash. Use `echo "$x" | jq -r .name` where a script used `${x[name]}`, and `echo "$x" | jq -c '.[]'` where it looped over `"${x[@]}"`.
+- A shell variable that holds JSON is plain text, as in Bash. Use `echo "$x" | jq -r .name` where a script used `${x[name]}`, and `echo "$x" | jq -c '.[]' | while IFS= read -r item; do ...; done` where it looped over `"${x[@]}"`.
 - `grep` refuses more than 65,536 patterns and `cut` more than 65,536 positions, and says so.
 - Agents see the `wake` and `ask` help pages in the shell tool's text where they hold the grants, and the tool shows a more useful example, names `awk` and explains exit code 126 better.
 - `dekopon --help` ends with worked examples for settings, listing models and starting a subagent, and `wake --help` covers time zones and repeating checks.
