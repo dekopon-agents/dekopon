@@ -15,7 +15,8 @@ use dekopon_broker_protocol::gateway_control::{
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{ModelUsage, Tokens};
-use dekopon_test_support::{provider_fixture, shutdown_on};
+use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
+use tracing_subscriber::prelude::*;
 
 const INSPECT: &str = "gateway-control.agent.inspect";
 const MODELS: &str = "gateway-control.agent.models";
@@ -260,7 +261,7 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
         [
             format!("{ACTION}: denied: secret-denied\n{hint}\n[exit code: 126]"),
             format!(
-                "dekopon-shell: dekopon: requires capability {ACTION}, which is not granted in this session\n{hint}\n[exit code: 127]"
+                "dekopon-shell: dekopon: {ACTION} isn't granted in this chat. Granted here: {INSPECT}, {MODELS}. `dekopon --help` shows command syntax.\n{hint}\n[exit code: 127]"
             ),
         ]
     );
@@ -269,7 +270,10 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
 #[tokio::test]
 async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let directory = temporary();
-    let (capture, _subscriber) = capture_spans();
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
     let mounted = Mounted::new(directory.path()).await;
     assert_spawn_ungranted(&mounted.broker).await;
 
@@ -277,7 +281,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         charged(script_call("dekopon agent models"), 10, 2),
         charged(
             script_call(
-                "printf '%s' 'changed line' | dekopon agent spawn --model local-qwen 'review this'",
+                "printf '%s' 'changed line' | dekopon agent spawn --model local-qwen --effort high 'review this'",
             ),
             10,
             2,
@@ -292,6 +296,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     ]);
     let reviewer = ModelScript::new([
         charged(script_call("dekopon agent models"), 10, 2),
+        charged(script_call("wake list; ask Proceed? Yes No"), 10, 2),
         charged(answer("No issues found."), 1000, 234),
     ]);
     let models = Arc::new(Models {
@@ -368,10 +373,30 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     assert_eq!(view["agent"], "writer");
     assert_eq!(view["configuredModel"], "second-model");
     assert!(view.get("config").is_none());
-    assert_eq!(reviewer.requests(), 2);
+    assert_eq!(reviewer.requests(), 3);
+    let reviews = capture.events_where(
+        "meter",
+        &[
+            ("model.name", "local-qwen"),
+            ("message", "model call charged"),
+        ],
+    );
+    assert_eq!(reviews.len(), reviewer.requests());
+    for review in reviews {
+        assert_eq!(review.field("model.effort"), Some("high"));
+    }
+    let refused = tool_message(&reviewer, 2);
+    assert!(
+        refused.contains("gateway-actions.list-wakes is unavailable here"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("this turn cannot show buttons"),
+        "{refused}"
+    );
     assert!(reviewer.prompt(0).iter().any(|(role, text)| role == "user"
         && text.contains("review this\n\n[gateway: input]\nchanged line")));
-    assert_eq!(used(), Tokens(6 * 12 + 1234));
+    assert_eq!(used(), Tokens(7 * 12 + 1234));
     let denials = capture.events_where(
         "dekopon_broker::audit",
         &[

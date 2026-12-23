@@ -85,8 +85,8 @@ pub enum SlackExperience {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Steering {
-    #[default]
     Abort,
+    #[default]
     Boundary,
     Queue,
 }
@@ -4268,9 +4268,7 @@ pub enum ConfigProblem {
         tokio::sync::Semaphore::MAX_PERMITS
     )]
     MaxConcurrentTooLarge,
-    #[error(
-        "sessions.maxJobs is 0, which refuses every job; omit it for the {DEFAULT_MAX_JOBS} default"
-    )]
+    #[error("sessions.maxJobs must be positive; omit it for the {DEFAULT_MAX_JOBS} default")]
     InvalidMaxJobs,
     #[error(
         "route for agent {agent:?} sets limits.backgroundJobMaxRuntimeMs to 0, which ends every job the instant it starts"

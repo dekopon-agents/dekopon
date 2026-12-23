@@ -1,9 +1,10 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![allow(
     clippy::disallowed_methods,
     clippy::unwrap_used,
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"
 )]
-use dekopon_process::{CallBudget, ExitCode, JOBS_OFF, JobId, JobSummary, Limits, TreeContext};
+use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, Interpreter,
-    JobControl, JobRefusal, JobSeed, JobWait, ScriptOutcome,
+    JobControl, JobRead, JobRefusal, JobSeed, JobWait, ScriptOutcome,
 };
 
 const GRAMMAR_TEST: dekopon_process::ThreadName =
@@ -506,13 +507,13 @@ fn a_previous_output_is_visible_as_prev_and_absent_otherwise() {
     );
     assert_eq!(
         interpreter
-            .run_probe(script, Some("green"), &fixture)
+            .run_probe(script, dekopon_shell::ProbeRun::Tick("green"), &fixture)
             .exit_code,
         ExitCode::FAILURE
     );
     assert_eq!(
         interpreter
-            .run_probe(script, Some("red"), &fixture)
+            .run_probe(script, dekopon_shell::ProbeRun::Tick("red"), &fixture)
             .exit_code,
         ExitCode::SUCCESS
     );
@@ -4655,12 +4656,28 @@ fn the_last_stage_copying_shared_globals_is_refunded_at_join() {
 #[derive(Default)]
 struct StubJobs {
     seeds: Mutex<Vec<String>>,
-    run_at_wait: Option<Mutex<Vec<JobSeed>>>,
+    run_at_wait: Option<Mutex<BTreeMap<JobId, JobSeed>>>,
     outputs: Mutex<Vec<dekopon_shell::JobOutput>>,
     waited: Mutex<Vec<JobId>>,
 }
 
 impl StubJobs {
+    fn finished(&self, id: JobId) -> Result<std::sync::Arc<dekopon_shell::JobResult>, JobRefusal> {
+        let output = self
+            .outputs
+            .lock()
+            .get(id.get() as usize - 1)
+            .cloned()
+            .ok_or(JobRefusal::NotYours(id))?;
+        Ok(std::sync::Arc::new(dekopon_shell::JobResult {
+            outcome: dekopon_process::JobOutcome::Succeeded,
+            exit: ExitCode::SUCCESS,
+            output,
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        }))
+    }
+
     fn inline(&self, output: String) {
         let receipt = dekopon_core::spool::Receipt {
             bytes: output.len() as u64,
@@ -4700,7 +4717,7 @@ impl JobControl for StubJobs {
         let id = JobId::new(seeds.len() as u64);
         drop(seeds);
         if let Some(pending) = &self.run_at_wait {
-            pending.lock().push(seed);
+            pending.lock().insert(id, seed);
         } else {
             self.run(seed);
         }
@@ -4742,29 +4759,22 @@ impl JobControl for StubJobs {
     ) -> Vec<Result<JobWait, JobRefusal>> {
         self.waited.lock().extend_from_slice(ids);
         if let Some(pending) = &self.run_at_wait {
-            for seed in std::mem::take(&mut *pending.lock()) {
+            for seed in std::mem::take(&mut *pending.lock()).into_values() {
                 self.run(seed);
             }
         }
         ids.iter()
-            .map(|&id| self.result(id).map(JobWait::Exited))
+            .map(|&id| self.finished(id).map(JobWait::Exited))
             .collect()
     }
 
-    fn result(&self, id: JobId) -> Result<std::sync::Arc<dekopon_shell::JobResult>, JobRefusal> {
-        let output = self
-            .outputs
-            .lock()
-            .get(id.get() as usize - 1)
-            .cloned()
-            .ok_or(JobRefusal::NotYours)?;
-        Ok(std::sync::Arc::new(dekopon_shell::JobResult {
-            outcome: dekopon_process::JobOutcome::Succeeded,
-            exit: ExitCode::SUCCESS,
-            output,
-            assets: Vec::new(),
-            asset_errors: Vec::new(),
-        }))
+    fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
+        if let Some(pending) = &self.run_at_wait
+            && let Some(seed) = pending.lock().get(&id)
+        {
+            return Ok(JobRead::Running(Box::new(seed.progress().snapshot())));
+        }
+        self.finished(id).map(JobRead::Finished)
     }
 
     fn kill(&self, _id: JobId) -> Result<(), JobRefusal> {
@@ -4798,13 +4808,185 @@ impl CapabilityInvoker for WithJobs {
 }
 
 #[test]
-fn an_ampersand_without_job_control_fails_that_statement_and_the_script_continues() {
-    let outcome = run("true & ; echo $?; echo after");
+fn a_script_without_job_control_collects_numbered_results_and_files_locally() {
+    let outcome = run(
+        "x=outer; { x=inner; echo $x > file; echo a; } & echo b & echo $!; wait; cat file; echo $x; jobs --result 2 | cat",
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(
-        outcome.output,
-        format!("{JOBS_OFF}\n1\nafter"),
+        outcome
+            .output
+            .matches("no background slots here, so this job runs in the foreground")
+            .count(),
+        2
+    );
+    assert!(
+        outcome.output.contains("[2]\n2\na\nb\ninner\nouter\n"),
         "{outcome:?}"
     );
+    let result: Value = serde_json::from_str(outcome.output.lines().last().unwrap()).unwrap();
+    assert_eq!(result["output"], "b");
+    assert_eq!(result["id"], 2);
+}
+
+#[test]
+fn local_foreground_deadline_prints_pending_and_partial_output_once() {
+    let outcome = run_with(
+        "echo done & wait; echo earlier & { echo partial; sleep 5; } & wait",
+        Limits {
+            timeout: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+    assert_eq!(outcome.output.matches("done").count(), 1);
+    assert!(
+        outcome
+            .output
+            .ends_with("[3]\nearlier\npartial\ndekopon-shell: script exceeded its 1000ms deadline"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn local_foreground_call_limit_returns_completed_calls_in_start_order() {
+    let outcome = run_with(
+        "probe upper --text one & probe upper --text two & probe upper --text three & wait",
+        Limits {
+            max_capability_calls: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.capability_calls, 2);
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert!(
+        outcome.output.ends_with("[3]\n{\"text\":\"ONE\"}\n{\"text\":\"TWO\"}\ndekopon-shell: the turn's capability-call budget of 2 is spent"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_plain_command_limit_prints_finished_jobs_once_before_the_error() {
+    let deadline = "dekopon-shell: script exceeded its 1000ms deadline";
+    let spent = "dekopon-shell: the turn's capability-call budget of 2 is spent";
+    let calls = "probe upper --text one & probe upper --text two & probe upper --text three; wait";
+    let nested = format!("{{ {calls}; }} & wait");
+    let both = format!("{{\"text\":\"ONE\"}}\n{{\"text\":\"TWO\"}}\n{spent}");
+    for (script, exit, expected) in [
+        (
+            "echo a & sleep 5; wait",
+            ExitCode::TIMEOUT,
+            format!("a\n{deadline}"),
+        ),
+        (
+            "{ probe upper --text one & sleep 5; wait; } & wait",
+            ExitCode::TIMEOUT,
+            format!("{{\"text\":\"ONE\"}}\n{deadline}"),
+        ),
+        (calls, ExitCode::SYNTAX, both.clone()),
+        (nested.as_str(), ExitCode::SYNTAX, both),
+    ] {
+        let outcome = run_with(
+            script,
+            Limits {
+                max_capability_calls: 2,
+                timeout: Duration::from_secs(1),
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, exit, "{script}: {outcome:?}");
+        let output = outcome
+            .output
+            .lines()
+            .filter(|line| {
+                !matches!(
+                    *line,
+                    "[1]"
+                        | "[2]"
+                        | "[3]"
+                        | "no background slots here, so this job runs in the foreground"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(output, expected, "{script}: {outcome:?}");
+    }
+}
+
+#[test]
+fn a_producer_limit_sends_finished_jobs_through_the_pipe_once() {
+    let calls = "probe upper --text one & probe upper --text two & probe upper --text three";
+    for (end, filter, prefix) in [
+        ("; wait", "cat", ""),
+        (" & wait", "{ sed -E 's/^/got:/'; wait 1 2; }", "got:"),
+    ] {
+        let script = format!("{{ {calls}{end}; }} | {filter}");
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_capability_calls: 2,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}: {outcome:?}");
+        let lines: Vec<_> = outcome
+            .output
+            .lines()
+            .filter(|line| line.contains("text") || line.starts_with("dekopon-shell:"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("{prefix}{{\"text\":\"ONE\"}}"),
+                format!("{prefix}{{\"text\":\"TWO\"}}"),
+                "dekopon-shell: the turn's capability-call budget of 2 is spent".to_owned(),
+            ],
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_job_output_limit_preserves_the_original_error_and_later_results() {
+    let jobs = format!(
+        "{{ {{ for i in 1 2 3 4 5 6; do echo {}; done; }} & }} >log; echo visible &",
+        "x".repeat(800)
+    );
+    let limits = Limits {
+        max_capability_calls: 0,
+        max_value_bytes: 4096,
+        ..Limits::default()
+    };
+    let waited = run_with(&format!("{jobs} wait"), limits);
+    assert!(waited.output.contains("4096 bytes of values"), "{waited:?}");
+    let outcome = run_with(&format!("{jobs} probe upper --text stop"), limits);
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert!(
+        outcome.output.ends_with(
+            "[2]\nvisible\ndekopon-shell: the turn's capability-call budget of 0 is spent"
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn foreground_work_uses_the_scripts_remaining_steps_and_memory() {
+    let limits = Limits {
+        max_steps: 2,
+        ..Limits::default()
+    };
+    let steps = run_with("true; echo never &", limits);
+    assert!(steps.output.contains("step budget exhausted"), "{steps:?}");
+    let limits = Limits {
+        max_value_bytes: 4096,
+        ..Limits::default()
+    };
+    let memory = run_with(&format!("x={}; true &", "a".repeat(2500)), limits);
+    assert!(
+        memory.output.contains("runs in the foreground"),
+        "{memory:?}"
+    );
+    assert!(memory.output.contains("4096 bytes of values"), "{memory:?}");
 }
 
 #[test]
@@ -4867,6 +5049,51 @@ fn wait_writes_to_the_destination_at_job_start() {
     ] {
         let outcome = shell.run(script, &WithJobs::default());
         assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn wait_writes_stdout_to_a_merged_log_before_the_next_command() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        for (body, read, expected) in [
+            ("echo hi & wait; grep hi log >found", "cat found", "hi"),
+            (
+                "echo before; echo a & wait; echo after",
+                "cat log",
+                "before\n[1]\na\nafter",
+            ),
+            (
+                "echo one & wait 1 2>/dev/null; echo two & wait; echo end >&2",
+                "cat log",
+                "[1]\none\n[2]\ntwo\nend",
+            ),
+        ] {
+            let script = format!("{{ {body}; }} {redirect}; {read}");
+            let outcome = shell.run(&script, &WithJobs::default());
+            assert_eq!(outcome.output, expected, "{script}");
+        }
+    }
+}
+
+#[test]
+fn wait_keeps_an_unterminated_line_separate_from_the_job_number() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        let script = format!("{{ printf done & wait; }} {redirect}; grep '^done$' log");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "done", "{script}");
+    }
+}
+
+#[test]
+fn wait_preserves_requested_order_across_streams_in_a_merged_log() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for redirect in [">log 2>&1", "&>log"] {
+        let script =
+            format!("{{ echo one & {{ echo two & }} >&2; wait 2 1; }} {redirect}; cat log");
+        let outcome = shell.run(&script, &WithJobs::default());
+        assert_eq!(outcome.output, "[1]\n[2]\ntwo\none", "{script}");
     }
 }
 
@@ -5012,6 +5239,22 @@ fn a_pipeline_returns_pending_wait_state_without_replaying_output() {
 }
 
 #[test]
+fn reading_a_running_job_leaves_it_pending_for_bare_wait() {
+    let mut invoker = WithJobs::default();
+    invoker.jobs.run_at_wait = Some(Mutex::default());
+    let outcome = Interpreter::new(Limits::default(), shell_threads())
+        .run(r#"echo done & jobs --result "$!"; wait; wait"#, &invoker);
+    let lines = outcome.output.lines().collect::<Vec<_>>();
+    let ["[1]", snapshot, "done"] = lines.as_slice() else {
+        panic!("{outcome:?}");
+    };
+    let result: Value = serde_json::from_str(snapshot).unwrap();
+    assert_eq!(result["outcome"], "running");
+    assert_eq!(result["output"], "");
+    assert_eq!(*invoker.jobs.waited.lock(), [JobId::new(1)]);
+}
+
+#[test]
 fn inspecting_a_result_does_not_remove_the_job_from_bare_wait() {
     let shell = Interpreter::new(Limits::default(), shell_threads());
     for read in ["jobs --result 1 > j", "jobs --result 1 | cat > j"] {
@@ -5033,7 +5276,7 @@ fn a_refused_pipeline_wait_cannot_collect_a_future_jobs_files() {
         let script = format!("{pipeline}; wait 1; cat x");
         let outcome = shell.run(&script, &invoker);
         assert_eq!(
-            outcome.output, "no job of this person has that id\n[1]\nlater",
+            outcome.output, "no job 1 of yours in this chat. `jobs` lists them.\n[1]\nlater",
             "{script}"
         );
     }
@@ -5045,7 +5288,7 @@ fn waiting_for_an_unknown_number_does_not_silence_a_future_job() {
         .run("wait 1; echo later & wait", &WithJobs::default());
     assert_eq!(
         outcome.output,
-        "no job of this person has that id\n[1]\nlater"
+        "no job 1 of yours in this chat. `jobs` lists them.\n[1]\nlater"
     );
 }
 
@@ -5076,6 +5319,10 @@ fn job_help_explains_collection_and_cost() {
     assert!(jobs.contains("`wait` prints what it wrote"));
     assert!(jobs.contains("jobs share this turn's capability calls"));
     assert!(jobs.contains("--result N"));
+    assert!(jobs.contains("ends with the script and sends no notice"));
+    assert!(jobs.contains("sleep 5 & jobs --result \"$!\"; wait"));
+    assert!(jobs.contains("While a job is running"));
+    assert!(jobs.contains("output so far"));
 }
 
 #[test]
@@ -5138,6 +5385,30 @@ fn repeated_job_results_cannot_extend_the_script_budget() {
 }
 
 #[test]
+fn a_wait_after_oversized_result_metadata_keeps_the_spool_contiguous() {
+    use std::io::{Read as _, Seek as _};
+
+    let invoker = WithJobs::default();
+    invoker.jobs.inline("work".into());
+    let strategy = dekopon_core::tool_output::Strategy {
+        budget: [(dekopon_core::tool_output::Unit::Bytes, 64)].into(),
+        ..Default::default()
+    };
+    let shell = Interpreter::new(Limits::default(), shell_threads())
+        .with_tool_output(std::sync::Arc::new(strategy));
+    let metadata = shell.run("jobs --result 1", &invoker).output;
+    for suffix in ["", "more"] {
+        let script = format!("jobs --result 1; wait 1; printf '{suffix}'");
+        let whole = shell.run(&script, &invoker).whole.unwrap();
+        let (mut file, _) = whole.copy().expect("spooled result");
+        file.rewind().unwrap();
+        let mut copy = String::new();
+        file.read_to_string(&mut copy).unwrap();
+        assert_eq!(copy, format!("{metadata}\n{suffix}"));
+    }
+}
+
+#[test]
 fn a_large_job_result_stays_json_at_the_terminal_and_complete_in_a_pipe() {
     let invoker = WithJobs::default();
     let shell = Interpreter::new(
@@ -5192,12 +5463,29 @@ fn a_job_result_fits_escaped_unicode_and_keeps_its_metadata_at_tiny_thresholds()
 }
 
 #[test]
-fn job_builtins_refuse_a_route_without_job_control() {
-    for command in ["jobs", "wait", "kill 1"] {
-        let outcome = run(command);
-        assert_eq!(outcome.exit_code, ExitCode::FAILURE);
-        assert_eq!(outcome.output, JOBS_OFF);
-    }
+fn local_jobs_are_private_to_one_script_and_the_room_line_stays_on_stderr() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    let invoker = Fixture::default();
+    let first = shell.run(
+        "true & jobs -p | cat; jobs 2> room; echo end; cat room",
+        &invoker,
+    );
+    assert!(
+        first.output.contains("[1]\n1\n[1] succeeded exit 0"),
+        "{first:?}"
+    );
+    assert!(
+        first.output.contains("end\n0 of 0 slots free."),
+        "{first:?}"
+    );
+    assert!(first.output.ends_with("32 capability calls left."));
+    let next = shell.run("jobs --result 1; wait 1; kill 1", &invoker);
+    assert_eq!(
+        next.output
+            .matches("no job 1 of yours in this chat. `jobs` lists them.")
+            .count(),
+        3
+    );
 }
 
 #[test]

@@ -14,7 +14,6 @@ categories = ["filesystem", "wasm"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
-parking_lot.workspace = true
 dekopon-capability.workspace = true
 dekopon-core.workspace = true
 dekopon-sync.workspace = true
@@ -28,6 +27,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
 tempfile.workspace = true
 tracing-subscriber.workspace = true

@@ -51,7 +51,9 @@ enum AgentOperation {
     /// List models you can spawn and mark the current model with [you]
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
-    #[command(after_help = MODELS_HINT)]
+    #[command(after_help = format!(
+        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\n{MODELS_HINT}"
+    ))]
     Spawn(SpawnInput),
 }
 

@@ -5,7 +5,11 @@ use dekopon_agent::{
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::BrokerClient;
-use dekopon_model::{error::InferenceError, model::CompletionOptions};
+use dekopon_core::{Effort, RemoteText};
+use dekopon_model::{
+    error::{FailurePhase, InferenceError, ProviderFailure},
+    model::CompletionOptions,
+};
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads};
 
@@ -34,9 +38,30 @@ const CUTOFF_MARGIN: Duration = Duration::from_secs(5);
 const ANSWER_LIMIT: usize = 65_536;
 const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Task {
-    pub(crate) task: String,
-    pub(crate) input: String,
+    task: String,
+    input: String,
+    #[serde(
+        default,
+        deserialize_with = "requested_effort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String", extend("enum" = [
+        Effort::None, Effort::Minimal, Effort::Low, Effort::Medium,
+        Effort::High, Effort::Xhigh, Effort::Max
+    ]))]
+    effort: Option<Effort>,
+}
+
+fn requested_effort<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<Effort>, D::Error> {
+    use serde::{Deserialize as _, de::IntoDeserializer as _};
+
+    let level = String::deserialize(value)?;
+    Effort::deserialize(level.into_deserializer()).map(Some)
 }
 
 #[derive(Debug)]
@@ -47,6 +72,7 @@ pub(crate) enum ChildRefusal {
     OverBudget(Refusal),
     Deadline(Duration),
     Cancelled,
+    FailedAtEffort { effort: Effort, words: RemoteText },
     Failed(String),
 }
 
@@ -210,14 +236,10 @@ impl Children {
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
-        let options = parent
-            .claim
-            .as_ref()
-            .and_then(|claim| claim.scope.as_ref())
-            .map(|chat| {
-                CompletionOptions::default()
-                    .with_session(agent.clone(), session_conversation(&chat.conversation))
-            });
+        let mut options = CompletionOptions::default().with_effort(task.effort);
+        if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
+            options = options.with_session(agent.clone(), session_conversation(&chat.conversation));
+        }
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
         let model_runtime = tokio::runtime::Handle::current();
@@ -236,16 +258,13 @@ impl Children {
                     let upstream = model.model_key().upstream().to_owned();
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
-                        .with_skills(&skills);
-                    let inputs = match &options {
-                        Some(options) => inputs.with_options(options),
-                        None => inputs,
-                    };
+                        .with_skills(&skills)
+                        .with_options(&options);
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
                         .map(|outcome| (bounded(outcome.answer), upstream))
-                        .map_err(refusal)
+                        .map_err(|error| refusal(error, options.effort))
                 })
             })
             .map_err(|error| {
@@ -268,7 +287,7 @@ fn failed(error: impl std::fmt::Display) -> ChildRefusal {
     ChildRefusal::Failed(error.to_string())
 }
 
-fn refusal(error: PromptError) -> ChildRefusal {
+fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
     if let PromptError::Model(InferenceError::OverBudget(refusal)) = error {
         ChildRefusal::OverBudget(refusal)
     } else if matches!(
@@ -276,12 +295,21 @@ fn refusal(error: PromptError) -> ChildRefusal {
         PromptError::Cancelled | PromptError::Model(InferenceError::Cancelled)
     ) {
         ChildRefusal::Cancelled
+    } else if let Some(effort) = requested
+        && let PromptError::Model(InferenceError::Provider(ProviderFailure {
+            status: Some(400),
+            phase: FailurePhase::AwaitingHeaders | FailurePhase::ReadingBody,
+            diagnostic: words,
+            ..
+        })) = error
+    {
+        ChildRefusal::FailedAtEffort { effort, words }
     } else {
         failed(error)
     }
 }
 
-fn prompt(Task { task, input }: Task) -> String {
+fn prompt(Task { task, input, .. }: Task) -> String {
     let input = if input.is_empty() {
         String::new()
     } else {
@@ -369,7 +397,7 @@ pub(crate) mod tests {
             self.stopped.load(Ordering::SeqCst)
         }
 
-        fn calls(&self) -> usize {
+        pub(crate) fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
     }
@@ -419,9 +447,13 @@ pub(crate) mod tests {
                 output_tokens: Some(234),
                 ..ModelUsage::default()
             });
-            let answered = messages
-                .iter()
-                .any(|message| matches!(message, ModelMessage::ToolResults { .. }));
+            let output = messages.iter().find_map(|message| match message {
+                ModelMessage::ToolResults { content, .. } => Some(content),
+                ModelMessage::System { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::Journal { .. } => None,
+            });
             if prompt.contains("[fail]") {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
@@ -430,7 +462,17 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[probe]") && !answered {
+            } else if prompt.contains("[jobs]")
+                && let Some(output) = output
+            {
+                Ok(AssistantTurn::new(Some(output.clone()), Vec::new(), usage))
+            } else if (prompt.contains("[probe]") || prompt.contains("[jobs]")) && output.is_none()
+            {
+                let command = if prompt.contains("[jobs]") {
+                    "echo first & echo second & wait"
+                } else {
+                    "probe"
+                };
                 Ok(AssistantTurn::new(
                     None,
                     vec![ModelToolCall {
@@ -438,7 +480,7 @@ pub(crate) mod tests {
                         kind: "function".to_owned(),
                         function: ModelFunctionCall {
                             name: "bash".to_owned(),
-                            arguments: json!({"command": "probe"}).to_string(),
+                            arguments: json!({"command": command}).to_string(),
                         },
                     }],
                     usage,
@@ -692,6 +734,7 @@ pub(crate) mod tests {
         Task {
             task: task.to_owned(),
             input: String::new(),
+            effort: None,
         }
     }
 
@@ -748,6 +791,23 @@ pub(crate) mod tests {
                 declared: Arc::default(),
                 _directory: directory,
             }
+        }
+
+        pub(crate) async fn with_vendor(endpoint: &str) -> Self {
+            let mut fixture = Self::new(false, Vec::new(), 4).await;
+            Arc::get_mut(&mut fixture.children).unwrap().models = Arc::new(ModelCache::new(
+                Arc::new(crate::session::ConfiguredModels::default()),
+            ));
+            let model = serde_json::from_value(json!({
+                "kind": "openaiCompatible", "name": "local-qwen", "model": "fixture",
+                "endpoint": endpoint, "timeoutMs": 5000, "effort": "medium"
+            }))
+            .unwrap();
+            Arc::get_mut(&mut fixture.routes)
+                .unwrap()
+                .models
+                .insert("local-qwen".into(), Arc::new(model));
+            fixture
         }
 
         pub(crate) fn tree(&self, timeout: Duration) -> TreeContext {
@@ -844,6 +904,24 @@ pub(crate) mod tests {
         })
         .await
         .is_ok()
+    }
+
+    #[test]
+    fn login_and_rate_limit_failures_keep_their_own_diagnostic_at_explicit_effort() {
+        use dekopon_model::error::{AuthError, RateLimitError};
+
+        let mut login = ProviderFailure::new(400, "login failed");
+        login.phase = FailurePhase::BeforeSend;
+        for error in [
+            InferenceError::Provider(login),
+            AuthError::Provider(ProviderFailure::new(401, "unauthorized")).into(),
+            RateLimitError(ProviderFailure::new(429, "slow down")).into(),
+            InferenceError::Provider(ProviderFailure::new(503, "unavailable")),
+        ] {
+            let expected = error.to_string();
+            assert!(matches!(refusal(error.into(), Some(Effort::Max)),
+                ChildRefusal::Failed(line) if line == expected));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1072,10 +1150,15 @@ pub(crate) mod tests {
         assert_eq!(jobs.free_permits(), 0);
 
         let answer = fixture
-            .writer(Duration::from_secs(60), task("say hi"))
+            .writer(Duration::from_secs(60), task("[jobs]"))
             .await;
 
-        assert_eq!(answer.unwrap(), "child answer");
+        let output = answer.unwrap();
+        assert!(
+            output.contains("[2]\nfirst\nsecond\n[exit code: 0]"),
+            "{output}"
+        );
+        assert_eq!(output.matches("runs in the foreground").count(), 2);
         drop(job);
     }
 
@@ -1115,10 +1198,13 @@ pub(crate) mod tests {
         let admitted = Arc::new(AtomicUsize::new(0));
         let gate = {
             let admitted = Arc::clone(&admitted);
-            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
-                admitted.fetch_add(1, Ordering::SeqCst);
-                SendDecision::Admit
-            })
+            SendGate::new(
+                Arc::new(dekopon_sync::AsyncRwLock::backpressure("room.writes", ())),
+                move || {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                    SendDecision::Admit
+                },
+            )
         };
         let tree = fixture.tree(Duration::from_secs(60));
         let parent = fixture.register(&parent_claim, &tree, Some(&gate));

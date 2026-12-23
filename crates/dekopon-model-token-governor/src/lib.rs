@@ -4,6 +4,7 @@
     test,
     allow(
         clippy::disallowed_methods,
+        clippy::disallowed_types,
         reason = "tests spawn and abort freely; production sites carry their own expectation"
     )
 )]

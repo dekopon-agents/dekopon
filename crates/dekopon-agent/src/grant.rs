@@ -4,7 +4,7 @@ use dekopon_core::{AgentId, VmSession};
 use dekopon_model_token_governor::{
     Admission, Call, Metering, ModelUsage, Outcome, Refusal, Tokens, Via,
 };
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use thiserror::Error;
 
 const MAX_OPEN_GRANTS: usize = 4;
@@ -30,7 +30,7 @@ impl SessionGrants {
         Self {
             metering,
             agent,
-            open: Mutex::new(Vec::with_capacity(MAX_OPEN_GRANTS)),
+            open: Mutex::new("grants.open", Vec::with_capacity(MAX_OPEN_GRANTS)),
         }
     }
 

@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -393,11 +393,14 @@ impl ConversationStore {
         Self {
             capacity,
             cache_keys,
-            state: Mutex::new(StoreState {
-                next_generation: 1,
-                slots: HashMap::new(),
-                rooms: HashMap::new(),
-            }),
+            state: Mutex::new(
+                "conversation.state",
+                StoreState {
+                    next_generation: 1,
+                    slots: HashMap::new(),
+                    rooms: HashMap::new(),
+                },
+            ),
         }
     }
 

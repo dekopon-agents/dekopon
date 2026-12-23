@@ -712,31 +712,31 @@ async fn handle(
                     .await;
                 }
             };
-            let granted = tracing::info_span!(
+            let refusal = tracing::info_span!(
                 parent: &span,
                 "broker.command_grant",
                 capability = %capability
             )
             .in_scope(|| {
-                broker.proposal_granted(
+                broker.proposal_refusal(
                     context,
                     peer.attestor.as_ref(),
                     attestation.as_ref(),
+                    resolved,
                     &capability,
                 )
             });
-            if !granted {
-                let outcome = if resolved == word {
-                    RunOutcome::NotGranted { capability }
-                } else {
-                    // `NotGranted` carries no word and the shell names the one it sent.
+            if let Some(stderr) = refusal {
+                return answer_run(
+                    &mut stream,
+                    limits,
                     RunOutcome::Rendered {
                         stdout: String::new(),
-                        stderr: dekopon_broker_protocol::not_granted_stderr(resolved, &capability),
+                        stderr,
                         status: 127,
-                    }
-                };
-                return answer_run(&mut stream, limits, outcome).await;
+                    },
+                )
+                .await;
             }
             span.record("capability", capability.as_str());
             let reported = (capability.clone(), input.clone(), secret_use.clone());

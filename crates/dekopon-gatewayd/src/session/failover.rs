@@ -5,7 +5,7 @@ use dekopon_model::{
     error::{InferenceError, RequestError},
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage, ModelTool},
 };
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -33,7 +33,7 @@ impl Failover {
             steps,
             sticky,
             capacity,
-            conversations: Mutex::default(),
+            conversations: Mutex::new("failover.conversations", Default::default()),
         }
     }
 

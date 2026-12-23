@@ -5,7 +5,7 @@ use std::{
 };
 
 use dekopon_agent::ProgressEvent;
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use tokio::{
     sync::{OwnedSemaphorePermit, oneshot},
     time::Instant,
@@ -125,7 +125,7 @@ impl Default for History {
     fn default() -> Self {
         Self {
             started: SystemTime::now(),
-            records: Mutex::default(),
+            records: Mutex::new("status.records", Default::default()),
         }
     }
 }
@@ -144,13 +144,13 @@ impl History {
         records
             .active
             .insert(key.clone(), Status::new(Stage::Waiting));
-        Tracking(Arc::new(Mutex::new(Watchers {
+        Tracking::new(Watchers {
             receipts: vec![Receipt {
                 history: Arc::clone(self),
                 key,
             }],
             turn: None,
-        })))
+        })
     }
 
     fn answer(&self, key: &Message) -> String {
@@ -217,8 +217,14 @@ struct Watchers {
     turn: Option<TurnWatch>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Tracking(Arc<Mutex<Watchers>>);
+
+impl Default for Tracking {
+    fn default() -> Self {
+        Self::new(Watchers::default())
+    }
+}
 
 impl std::fmt::Debug for Tracking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -229,11 +235,15 @@ impl std::fmt::Debug for Tracking {
 }
 
 impl Tracking {
+    fn new(watchers: Watchers) -> Self {
+        Self(Arc::new(Mutex::new("status.watchers", watchers)))
+    }
+
     pub(crate) fn watched(turn: TurnWatch) -> Self {
-        Self(Arc::new(Mutex::new(Watchers {
+        Self::new(Watchers {
             receipts: Vec::new(),
             turn: Some(turn),
-        })))
+        })
     }
 
     pub(crate) fn absorb(&self, other: Self) {

@@ -290,7 +290,7 @@ fn spawn_model(
             if let Err(error) = respond(stream, &response, first_delta_hold.as_ref()) {
                 assert!(
                     index == 0
-                        && first_answer_hold.is_some()
+                        && (first_answer_hold.is_some() || first_delta_hold.is_some())
                         && matches!(
                             error.kind(),
                             std::io::ErrorKind::BrokenPipe
@@ -2037,9 +2037,9 @@ async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
 async fn a_second_local_message_steers_one_run_and_reaches_its_second_model_request() {
     let audit = Audit::exclusive().await;
     let hold = ModelHold::new();
-    let fixture = boot_held(
+    let fixture = boot_streaming(
         vec![
-            final_answer("discarded draft"),
+            final_answer("complete draft"),
             final_answer("Both received."),
         ],
         &hold,
@@ -2077,14 +2077,15 @@ async fn a_second_local_message_steers_one_run_and_reaches_its_second_model_requ
     assert_eq!(replies, ["Both received."]);
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
     let prompt = fixture.prompt(1);
-    for text in ["first input", "second input"] {
-        assert!(
-            prompt
-                .iter()
-                .any(|(role, body)| role == "user" && body.contains(text)),
-            "{prompt:?}"
-        );
-    }
+    let [.., (first, input), (assistant, draft), (user, arrival)] = prompt.as_slice() else {
+        panic!("missing messages: {prompt:?}");
+    };
+    assert_eq!(first, "user");
+    assert!(input.contains("first input"));
+    assert_eq!(assistant, "assistant");
+    assert_eq!(draft, "complete draft");
+    assert_eq!(user, "user");
+    assert!(arrival.ends_with("second input\n\n[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]"), "{arrival}");
     fixture.shutdown().await;
     assert!(
         audit
@@ -2136,7 +2137,6 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let cancelled = audit
         .wait_for_gateway_event("gateway_session_stop_requested")
         .await;
-    hold.release();
     assert!(
         cancelled,
         "the word reached the gateway but stopped no session: {:?}",
@@ -2152,6 +2152,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
         "the stop record names the affordance that stopped the session: {requested}"
     );
     let lines = asking.await.expect("the cancelled request answers");
+    hold.release();
 
     assert_eq!(
         lines

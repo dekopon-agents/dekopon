@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, atomic::Ordering},
@@ -12,8 +12,8 @@ use dekopon_agent::{
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact,
-        MemoryNotice, OmissionReason, PromptError, Questions, ReplaySource, ReplyDisposition,
-        ReviewProgress, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, run_prompt_session,
+        MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress,
+        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -142,12 +142,21 @@ pub(crate) trait ModelFactory: Send + Sync {
 
 type BoundClients = HashMap<usize, (std::sync::Weak<ModelConfig>, Arc<ModelClient>)>;
 
-#[derive(Default)]
 pub(crate) struct ConfiguredModels {
     bound_clients: Mutex<BoundClients>,
     active_auth_files: Mutex<BTreeSet<std::path::PathBuf>>,
     chatgpt_credentials:
         Mutex<HashMap<std::path::PathBuf, Arc<dekopon_model_auth::chatgpt::CredentialFile>>>,
+}
+
+impl Default for ConfiguredModels {
+    fn default() -> Self {
+        Self {
+            bound_clients: Mutex::new("models.clients", HashMap::new()),
+            active_auth_files: Mutex::new("models.auth_files", BTreeSet::new()),
+            chatgpt_credentials: Mutex::new("models.credentials", HashMap::new()),
+        }
+    }
 }
 
 pub(crate) fn model_bearer_token(
@@ -470,7 +479,7 @@ impl Capacity {
     fn new(limit: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(limit)),
-            ledger: Mutex::new(Ledger { limit, owed: 0 }),
+            ledger: Mutex::new("capacity.ledger", Ledger { limit, owed: 0 }),
         }
     }
 
@@ -1077,10 +1086,10 @@ impl SessionGate {
 
     pub fn new(max_concurrent: usize) -> Self {
         Self {
-            stranger_reply: Arc::default(),
+            stranger_reply: Arc::new(Mutex::new("session.stranger_reply", None)),
             permits: Arc::new(Capacity::new(max_concurrent)),
             refusals: Arc::new(Capacity::new(max_concurrent)),
-            in_flight: Arc::default(),
+            in_flight: Arc::new(Mutex::new("session.in_flight", BTreeMap::new())),
         }
     }
 
@@ -1666,7 +1675,7 @@ impl SessionCancellation {
     pub(crate) fn new() -> Self {
         let (handle, signal) = CancelSignal::pair();
         Self {
-            state: Arc::new(Mutex::new(SessionState::Running)),
+            state: Arc::new(Mutex::new("session.state", SessionState::Running)),
             handle,
             signal,
             model: tokio::sync::watch::channel(false).0,
@@ -3404,7 +3413,10 @@ async fn session_turn(
         .remove(&key)
         .or(recalled_notice)
         .and_then(|notice| companion(Opening::Previous(notice)));
-    let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
+    let inventory = Arc::new(Mutex::new(
+        "asset.inventory",
+        asset::InventoryUsage::default(),
+    ));
     let job = if let MessageId::Job {
         receipt: Some(job), ..
     } = &message.message_id
@@ -3516,9 +3528,12 @@ async fn session_turn(
         participant: participant.clone(),
         participants: participant_drain,
         received_at: message.received_at,
-        raw_texts: Mutex::new(Vec::new()),
+        raw_texts: Mutex::new("session.raw_texts", Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
-        previews: Mutex::new(slack_history::Previews::for_post(message, &text)),
+        previews: Mutex::new(
+            "session.previews",
+            slack_history::Previews::for_post(message, &text),
+        ),
     });
     let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
@@ -3661,13 +3676,7 @@ async fn session_turn(
     // on a runtime worker would stall every other session in the process.
     let blocking_span = span.clone();
     let prompt_cancellation = cancellation.clone();
-    let list_questions = driver.slack().is_some();
-    let accept_questions = list_questions
-        && matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        )
-        && message.trigger_instructions.is_none()
+    let accept_questions = driver.slack().is_some()
         && matches!(
             message.liveness,
             Some(crate::transport::LivenessTarget::Slack { .. })
@@ -3750,11 +3759,9 @@ async fn session_turn(
     } else {
         None
     };
-    let wakes = dekopon_agent::wake::WAKE_CAPABILITIES
-        .iter()
-        .any(|capability| leg.is_granted(capability))
-        .then_some(runner.wakes.as_ref())
-        .flatten()
+    let wakes = runner
+        .wakes
+        .as_ref()
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
@@ -3804,11 +3811,12 @@ async fn session_turn(
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
-    let notes = (message.conversation.kind == ConversationKind::DirectMessage
+    let personal_notes = message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
         && leg.participant().is_some()
-        && leg.has_command_word("turso"))
-    .then(|| {
+        && leg.has_command_word("turso");
+    let team_notes = leg.is_granted("turso.team-exec");
+    let notes = (personal_notes || team_notes).then(|| {
         (
             arrivals::runs_as(route, message),
             ShellRuntime {
@@ -3828,10 +3836,10 @@ async fn session_turn(
         )
     });
     let participant_table = mapped_participants.then(|| {
-        Arc::new(Mutex::new(participants::Table::new(
-            message.subject.name().clone(),
-            Arc::clone(&leg),
-        )))
+        Arc::new(Mutex::new(
+            "session.participants",
+            participants::Table::new(message.subject.name().clone(), Arc::clone(&leg)),
+        ))
     });
     let participant_worker = participants::Worker::start(
         participant_requests,
@@ -3866,7 +3874,11 @@ async fn session_turn(
         },
     )
     .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions);
+    .with_subscriptions(subscriptions)
+    .with_chat_actions(
+        wakes,
+        accept_questions.then(dekopon_shell::Questions::default),
+    );
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -4190,7 +4202,12 @@ async fn session_turn(
             }
             let mut text = text;
             if let Some((who, notes)) = notes {
-                learned::append(&mut text, &skills, &notes, &who);
+                if personal_notes {
+                    learned::append_personal(&mut text, &skills, &notes, &who);
+                }
+                if team_notes {
+                    learned::append_team(&mut text, &notes, &who);
+                }
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_earlier(&earlier)
@@ -4271,14 +4288,7 @@ async fn session_turn(
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
-            let mut question = None;
-            inputs = inputs
-                .with_questions(match (list_questions, accept_questions) {
-                    (true, true) => Questions::Accepted(&mut question),
-                    (true, false) => Questions::Refused,
-                    (false, _) => Questions::Unlisted,
-                })
-                .with_decline_offer(decline_offer);
+            inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
             } else if is_digest && !failed_digest {
@@ -4288,16 +4298,16 @@ async fn session_turn(
             } else if reply_optional {
                 inputs = inputs.with_optional_reply();
             }
-            if let Some(wakes) = wakes.as_ref() {
-                inputs = inputs.with_authorized_wakes(wakes);
-            }
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,
                 running,
-                current: Mutex::new(failover::Active {
-                    step: start,
-                    client: Arc::clone(&model),
-                }),
+                current: Mutex::new(
+                    "failover.current",
+                    failover::Active {
+                        step: start,
+                        client: Arc::clone(&model),
+                    },
+                ),
                 bind: &bind,
                 cancel: &model_cancel,
                 progress: &adapter,
@@ -4314,7 +4324,11 @@ async fn session_turn(
                 Vec::new()
             };
             Turn {
-                question,
+                question: runtime
+                    .asker
+                    .invoker
+                    .questions()
+                    .and_then(dekopon_shell::Questions::take),
                 step,
                 outcome,
                 captured,
@@ -4709,7 +4723,6 @@ async fn session_turn(
                     PromptError::Cancelled
                     | PromptError::ZeroSteps
                     | PromptError::UnknownTool(_)
-                    | PromptError::QuestionNotAllowed
                     | PromptError::EmptyToolCallId
                     | PromptError::InvalidArguments { .. }
                     | PromptError::ArgumentsNotObject { .. }
@@ -4719,13 +4732,11 @@ async fn session_turn(
                     | PromptError::UnknownSkill
                     | PromptError::UnknownSkillResource
                     | PromptError::InvalidMemory(_)
-                    | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
                     | PromptError::InvalidListenRequest { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }
-                    | PromptError::InvalidWake { .. }
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };

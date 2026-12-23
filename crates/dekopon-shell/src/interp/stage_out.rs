@@ -14,7 +14,7 @@ pub(super) enum OutputMode {
 pub(crate) enum Destination {
     Discard,
     Diagnostics,
-    Buffer(String),
+    Buffer(String, Stream),
     Pipe,
     Capture,
     Terminal,
@@ -74,7 +74,7 @@ impl Destination {
                 .stderr_capture
                 .last()
                 .map_or(Self::Terminal, |capture| capture.destination.clone()),
-            Self::Discard | Self::Buffer(_) | Self::Pipe | Self::Capture | Self::Terminal => {
+            Self::Discard | Self::Buffer(..) | Self::Pipe | Self::Capture | Self::Terminal => {
                 destination
             }
         }
@@ -94,7 +94,7 @@ impl Destination {
         match sink {
             Sink::Discard => Destination::Discard,
             Sink::Diagnostics => Destination::Diagnostics,
-            Sink::Buffer { name, .. } => Destination::Buffer(name.clone()),
+            Sink::Buffer { name, .. } => Destination::Buffer(name.clone(), Stream::Stdout),
             Sink::Value => {
                 let buffer_first = match mode {
                     OutputMode::Copy | OutputMode::Named => true,
@@ -106,7 +106,7 @@ impl Destination {
                 if discarded && !(buffer_first && active.is_some()) {
                     Destination::Discard
                 } else if let Some(name) = active {
-                    Destination::Buffer(name.to_owned())
+                    Destination::Buffer(name.to_owned(), Stream::Stdout)
                 } else if diagnostics {
                     Destination::Diagnostics
                 } else if evaluator.stdout.is_some()
@@ -139,7 +139,7 @@ impl StageOut {
                         Destination::Capture => true,
                         Destination::Discard
                         | Destination::Diagnostics
-                        | Destination::Buffer(_)
+                        | Destination::Buffer(..)
                         | Destination::Pipe
                         | Destination::Terminal => false,
                     }
@@ -169,7 +169,7 @@ impl StageOut {
         match self.destination {
             Destination::Terminal => true,
             Destination::Pipe
-            | Destination::Buffer(_)
+            | Destination::Buffer(..)
             | Destination::Capture
             | Destination::Discard
             | Destination::Diagnostics => false,
@@ -220,7 +220,7 @@ impl StageOut {
                 error.minimum
             }
         };
-        if let Destination::Buffer(_) = self.destination
+        if let Destination::Buffer(_, Stream::Stderr) = self.destination
             && let Some(capture) = evaluator
                 .stderr_capture
                 .iter_mut()
@@ -231,6 +231,9 @@ impl StageOut {
             return Ok(());
         }
         if !text.is_empty() {
+            if let Destination::Buffer(name, Stream::Stdout) = &self.destination {
+                evaluator.flush_buffer_diagnostics(name)?;
+            }
             let unterminated = !text.ends_with('\n');
             if !unterminated {
                 text.pop();
@@ -296,7 +299,7 @@ impl StageOut {
     ) -> Result<(), FatalError> {
         match &self.destination {
             Destination::Discard => {}
-            Destination::Diagnostics | Destination::Buffer(_) => {
+            Destination::Diagnostics | Destination::Buffer(..) => {
                 let mut prefix = match result.value {
                     Value::String(text) => text.into_bytes(),
                     value @ (Value::Null
@@ -351,7 +354,7 @@ impl StageOut {
             Destination::Pipe | Destination::Capture => bytes.require_complete(),
             Destination::Discard
             | Destination::Diagnostics
-            | Destination::Buffer(_)
+            | Destination::Buffer(..)
             | Destination::Terminal => Ok(()),
         }
     }
@@ -367,7 +370,7 @@ impl StageOut {
             Destination::Diagnostics => {
                 bytes.write(&mut evaluator.stderr_capture, &mut evaluator.output)
             }
-            Destination::Buffer(name) => evaluator.append_buffer(name, bytes)?,
+            Destination::Buffer(name, _) => evaluator.append_buffer(name, bytes)?,
             Destination::Terminal => {
                 telemetry::stage_write(bytes.prefix.len(), true, &None);
                 bytes.write(&mut [], &mut evaluator.output);
@@ -414,7 +417,7 @@ impl StageOut {
         }
         match &self.destination {
             Destination::Discard => return Ok(true),
-            Destination::Buffer(name) if !self.deferred => {
+            Destination::Buffer(name, _) if !self.deferred => {
                 append_buffer_bytes(
                     evaluator.budget,
                     BufferStorage {
@@ -450,7 +453,7 @@ impl StageOut {
                 }
                 return Ok(true);
             }
-            Destination::Buffer(_)
+            Destination::Buffer(..)
             | Destination::Diagnostics
             | Destination::Capture
             | Destination::Terminal => {}
@@ -466,7 +469,7 @@ impl StageOut {
             Destination::Terminal => false,
             Destination::Discard
             | Destination::Diagnostics
-            | Destination::Buffer(_)
+            | Destination::Buffer(..)
             | Destination::Pipe => return Ok(true),
         };
         match self.mode {
@@ -535,7 +538,9 @@ impl StageOut {
         let bytes = &buffer.prefix;
         match &self.destination {
             Destination::Discard => {}
-            Destination::Buffer(destination) => evaluator.append_named_buffer(name, destination)?,
+            Destination::Buffer(destination, _) => {
+                evaluator.append_named_buffer(name, destination)?
+            }
             Destination::Diagnostics => {
                 buffer.write(&mut evaluator.stderr_capture, &mut evaluator.output)
             }
@@ -583,7 +588,7 @@ impl StageOut {
                     }
                     return Ok(CommandResult::status(status));
                 }
-                Destination::Buffer(_) => return Ok(CommandResult::status(status)),
+                Destination::Buffer(..) => return Ok(CommandResult::status(status)),
                 Destination::Discard
                 | Destination::Pipe
                 | Destination::Capture
@@ -598,7 +603,7 @@ impl StageOut {
                 Destination::Terminal => push_lossy_bytes(&mut evaluator.output, &self.pending),
                 Destination::Discard
                 | Destination::Diagnostics
-                | Destination::Buffer(_)
+                | Destination::Buffer(..)
                 | Destination::Pipe => {}
             }
         }
@@ -612,7 +617,7 @@ impl StageOut {
             return Ok(CommandResult::status(status));
         }
         match &self.destination {
-            Destination::Buffer(name) => {
+            Destination::Buffer(name, _) => {
                 evaluator.append_charged_buffer_bytes(name, &self.bytes, self.charges)?;
                 Ok(CommandResult::status(status))
             }

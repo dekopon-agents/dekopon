@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_types, reason = "test fixtures use raw locks")]
+
 use std::{
     collections::BTreeMap,
     sync::{

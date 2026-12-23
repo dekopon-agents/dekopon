@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use dekopon_agent::prompt::{

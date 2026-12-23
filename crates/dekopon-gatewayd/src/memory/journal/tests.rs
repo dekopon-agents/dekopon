@@ -1,3 +1,4 @@
+use parking_lot::Mutex;
 use std::{
     num::{NonZeroU8, NonZeroU32},
     os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _},
@@ -1943,4 +1944,25 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
         .await
         .unwrap();
     assert!(files.lock().entries.is_empty());
+}
+
+#[test]
+fn historical_wake_exchanges_still_replay_after_reopening_the_journal() {
+    use dekopon_agent::memory::Tool;
+    use dekopon_model::replay::ReplayMessage;
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = spool_turn("example");
+    let Item::Exchange(exchange) = &mut turn.original[1] else {
+        panic!("missing tool exchange");
+    };
+    exchange.call.tool = Tool::Wake;
+    exchange.call.arguments = Kept::new(r#"{"action":"list"}"#, 64);
+    exchange.result.receipt = None;
+    exchange.result.text = Kept::new("No pending wakes.", 64);
+    append_turn(&open(dir.path()), STEM, SystemTime::now(), &turn, None);
+    let messages = project_native(&open(dir.path()));
+    assert!(messages.iter().any(|message| matches!(message,
+        ModelMessage::Journal {message: ReplayMessage::Assistant {calls, ..}}
+        if calls.iter().any(|call| call.name == "wake")
+    )));
 }

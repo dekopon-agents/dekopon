@@ -2,6 +2,7 @@ use super::*;
 use crate::transport::webhook::hmac_sha256;
 use axum::{body::Body, http::HeaderMap, response::IntoResponse as _};
 use dekopon_agent::attachment::GeneratedImage;
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 pub(crate) const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-pixels";

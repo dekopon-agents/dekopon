@@ -2,11 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use reqwest::Url;
 use thiserror::Error;
-use tokio::{
-    io::AsyncReadExt as _,
-    sync::{Mutex, watch},
-    time::Instant,
-};
+use tokio::{io::AsyncReadExt as _, sync::watch, time::Instant};
 
 use super::{ConfirmedKey, ControlKey, KeySet, Refusal, RequestBody, VerifiedAssertion, Verifier};
 
@@ -123,7 +119,7 @@ pub struct PublishedKeys {
     location: Location,
     client: reqwest::Client,
     current: watch::Sender<Option<Arc<KeySet>>>,
-    refresh: Mutex<Option<Outage>>,
+    refresh: dekopon_sync::AsyncMutex<Option<Outage>, dekopon_sync::Backpressure>,
 }
 
 impl PublishedKeys {
@@ -133,7 +129,7 @@ impl PublishedKeys {
             location,
             client,
             current: watch::Sender::new(None),
-            refresh: Mutex::default(),
+            refresh: dekopon_sync::AsyncMutex::backpressure("jwks.refresh", None),
         }
     }
 

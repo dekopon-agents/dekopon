@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use dekopon_sync::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{StorageHostError, StorageLimits, layout::Usage};
@@ -28,11 +28,14 @@ impl QuotaLedger {
     pub(crate) fn new(limits: StorageLimits, usage: Usage) -> Arc<Self> {
         Arc::new(Self {
             limits,
-            state: Mutex::new(LedgerState {
-                root_used: usage.bytes,
-                root_entries: usage.entries,
-                ..LedgerState::default()
-            }),
+            state: Mutex::new(
+                "storage.ledger",
+                LedgerState {
+                    root_used: usage.bytes,
+                    root_entries: usage.entries,
+                    ..LedgerState::default()
+                },
+            ),
         })
     }
 
