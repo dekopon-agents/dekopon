@@ -280,7 +280,16 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     else {
         panic!("expected help")
     };
-    assert!(stdout.contains("dekopon agent models"), "{stdout}");
+    println!("{stdout}");
+    assert!(
+        stdout.trim_end().ends_with(
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\n  dekopon settings show  #"), "{stdout}");
+    // The broker cuts a longer page, and the examples come last.
+    assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     let CommandRunOutcome::Rendered {
         stderr, status: 2, ..
     } = propose(

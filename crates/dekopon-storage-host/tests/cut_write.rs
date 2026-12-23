@@ -57,8 +57,8 @@ fn limit_file_size(bytes: Option<u64>) {
     .expect("file size limit");
 }
 
-fn history_writer(host: &StorageHost, invocation: &str) -> StorageHandle {
-    let request = StorageGrantRequest::new(
+fn history_request(invocation: &str) -> StorageGrantRequest {
+    StorageGrantRequest::new(
         invocation.parse().expect("invocation"),
         "memory.chat.record".parse().expect("capability"),
         "memory-chat".parse().expect("provider"),
@@ -72,8 +72,11 @@ fn history_writer(host: &StorageHost, invocation: &str) -> StorageHandle {
         "c0123abc",
         "c0123abc:1712345678.000100",
         GrantContinuity::Relaxed,
-    );
-    host.begin(host.grant(request).expect("grant"))
+    )
+}
+
+fn history_writer(host: &StorageHost, invocation: &str) -> StorageHandle {
+    host.begin(host.grant(history_request(invocation)).expect("grant"))
         .expect("writer")
 }
 
@@ -214,6 +217,83 @@ fn a_save_that_fails_partway_keeps_the_history_and_its_accounting() {
     assert_eq!(history_files(root).len(), 1);
 
     fill_root_exactly(&host, &seed, line);
+}
+
+#[test]
+fn a_folder_whose_first_file_is_cut_off_is_finished_by_the_next_grant() {
+    let Some(root) = std::env::var_os(CUT_WRITE_ROOT) else {
+        let _turn = SPAWNING.lock();
+        let (_temporary, root) = fixture();
+        let output = cut_write_child(
+            "a_folder_whose_first_file_is_cut_off_is_finished_by_the_next_grant",
+            &root,
+            "trap '' XFSZ;",
+        );
+        assert!(output.status.success(), "{output:?}");
+        return;
+    };
+    let host = StorageHost::open(root, StorageLimits::default()).expect("host");
+    limit_file_size(Some(4));
+    let failed = host.grant(history_request("cut-off"));
+    limit_file_size(None);
+    assert!(
+        matches!(failed, Err(StorageHostError::RootIo { .. })),
+        "{failed:?}"
+    );
+    let line = history_lines("a", 1);
+    let mut writer = history_writer(&host, "next");
+    writer
+        .jsonl_replace("turns.jsonl", 0, &line)
+        .expect("write after the cut-off grant");
+    writer.commit().expect("commit");
+    assert_eq!(history(&host), line);
+}
+
+#[test]
+fn a_first_visit_cut_off_by_spent_file_handles_is_finished_by_the_next_grant() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use std::os::fd::AsRawFd as _;
+
+    if std::env::var_os(CUT_WRITE_ROOT).is_none() {
+        let _turn = SPAWNING.lock();
+        let (_temporary, root) = fixture();
+        let output = cut_write_child(
+            "a_first_visit_cut_off_by_spent_file_handles_is_finished_by_the_next_grant",
+            &root,
+            "",
+        );
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let ordinary = getrlimit(Resource::Nofile);
+    let mut left_half_made = 0;
+    for spare in 0..64 {
+        let (_temporary, root) = fixture();
+        let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
+        let next = std::fs::File::open("/dev/null")
+            .expect("free handle")
+            .as_raw_fd();
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(u64::try_from(next).expect("handle number") + spare),
+                maximum: ordinary.maximum,
+            },
+        )
+        .expect("file handle limit");
+        let first = host.grant(history_request("first"));
+        setrlimit(Resource::Nofile, ordinary).expect("ordinary limit");
+        if first.is_ok() {
+            assert!(left_half_made > 1, "{left_half_made}");
+            return;
+        }
+        if !snapshot_tree(&root.join("namespaces")).is_empty() {
+            left_half_made += 1;
+        }
+        let finished = host.grant(history_request("next"));
+        assert!(finished.is_ok(), "{spare} spare handles: {finished:?}");
+    }
+    panic!("the first visit never got enough handles");
 }
 
 #[test]

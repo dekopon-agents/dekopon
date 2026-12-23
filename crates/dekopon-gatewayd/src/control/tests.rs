@@ -140,6 +140,7 @@ pub(super) fn scope(agent: &str, conversation: &str) -> Scope {
             thread: None,
         },
         invocation: "inspect-fixture".parse().unwrap(),
+        provider: None,
     }
 }
 

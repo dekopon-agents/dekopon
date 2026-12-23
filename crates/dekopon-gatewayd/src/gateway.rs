@@ -1035,14 +1035,11 @@ impl Gateway {
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
-        if addressed
+        let mentioned_follow = (addressed
             && message.reaction_agent().is_none()
             && route.supports_follow(&message.conversation)
-            && !message.is_slack_group_dm()
-        {
-            let key = route.follow_key(&message.conversation);
-            follow_pending.cancel(&key, message.subject.name());
-        }
+            && !message.is_slack_group_dm())
+        .then(|| route.follow_key(&message.conversation));
         if !matches!(message.message_id, MessageId::Follow(..))
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
@@ -1112,7 +1109,13 @@ impl Gateway {
         collector.resize(self.runner.gate.max_concurrent());
         match collector.offer(RouteIdentity::of(route, &message), message) {
             collection::Offered::Pending => {}
-            collection::Offered::Immediate(message) => {
+            collection::Offered::Immediate(mut message) => {
+                if let Some(key) = mentioned_follow
+                    && let Some(table) = self.runner.follow.as_ref()
+                {
+                    let ticket = table.ticket(&key, SystemTime::now());
+                    follow_pending.hand_over(&key, ticket, &mut message);
+                }
                 self.start_session(sessions, &generation, message);
             }
             collection::Offered::Refused(message, reason) => {

@@ -23,7 +23,12 @@ const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
 struct Control;
 
 #[derive(Parser)]
-#[command(name = "dekopon", version, about = Control::DESCRIPTION)]
+#[command(
+    name = "dekopon",
+    version,
+    about = Control::DESCRIPTION,
+    after_help = "Examples:\n  dekopon settings show  # what this person can change, such as progress detail\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+)]
 struct Command {
     #[command(subcommand)]
     resource: Resource,
