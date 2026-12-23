@@ -5594,6 +5594,20 @@ async fn slack_remembers_only_confirmed_text_after_stop_or_rejection() {
     }
 }
 
+#[tokio::test]
+async fn an_answer_stopped_before_any_part_lands_leaves_only_its_note_to_the_next_turn() {
+    let mut resident_route = persistent_route(model_config(), window());
+    resident_route.memory_knobs = None;
+    for route in [resident_route, persistent_route(model_config(), window())] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_interrupted_answer(route, Interruption::SingleRateLimit, Notice::Agent),
+        )
+        .await
+        .expect("native Stop interrupts the retry wait");
+    }
+}
+
 async fn check_interrupted_answer(
     route: crate::routes::BoundRoute,
     interruption: Interruption,
@@ -5713,6 +5727,24 @@ async fn check_interrupted_answer(
         assert!(answers.is_empty());
     } else {
         assert_eq!(answers, [first.as_str()]);
+    }
+    let note = match interruption {
+        Interruption::Stop | Interruption::RateLimit => {
+            "[gateway: your previous answer was stopped partway: the person stopped it. The person saw only the part kept above.]"
+        }
+        Interruption::SingleRateLimit => {
+            "[gateway: your previous answer was stopped before any of it was delivered: the person stopped it. The person has not seen it.]"
+        }
+        Interruption::Reject => {
+            "[gateway: The rest of your previous answer was not delivered (Slack said msg_too_long). The person has not seen it.]"
+        }
+    };
+    // A shared room's journal keeps no note, and this room's next turn runs after a restart.
+    if !shared {
+        let (role, opening) = prompt.last().unwrap();
+        assert_eq!(role, "user");
+        assert_eq!(opening.matches(note).count(), 1, "{opening}");
+        assert!(!opening.contains("stopped before answering"), "{opening}");
     }
 }
 
