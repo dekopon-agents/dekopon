@@ -3256,7 +3256,11 @@ impl Broker {
         };
         if self.identities.principal_kind(principal) == PrincipalKind::Space
             && !claim.scope.as_ref().is_some_and(|scope| {
-                matches!(scope.trigger, Trigger::Wake | Trigger::Probe)
+                let started_by_the_channel = match scope.trigger {
+                    Trigger::Wake | Trigger::Probe | Trigger::Job => true,
+                    Trigger::Message => false,
+                };
+                started_by_the_channel
                     && scope.participant.is_none()
                     && scope.github.is_none()
                     && scope.delivery.is_none()

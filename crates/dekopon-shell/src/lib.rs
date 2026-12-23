@@ -86,7 +86,7 @@ mod interp;
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
-    JobSeed, JobWait, START_JOB_CAPABILITY,
+    JobSeed, JobWait,
 };
 mod jq_worker;
 mod lexer;

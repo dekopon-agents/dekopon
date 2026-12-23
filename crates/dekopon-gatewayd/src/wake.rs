@@ -44,13 +44,11 @@ const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
     message.subject.name().principal_kind() == dekopon_core::PrincipalKind::Space
         && match message.message_id {
-            MessageId::Wake { .. } => true,
+            MessageId::Wake { .. } | MessageId::Subagent { .. } | MessageId::Job { .. } => true,
             MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
-            | MessageId::Follow(..)
-            | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => false,
+            | MessageId::Follow(..) => false,
         }
 }
 
@@ -256,6 +254,11 @@ impl Anchor {
             level: route.claim_level(),
             room: SlackRoom::of(message),
         })
+    }
+
+    pub(crate) fn unstored(mut self) -> Self {
+        self.durability = Durability::Memory;
+        self
     }
 
     pub(crate) const fn durability(&self) -> Durability {
@@ -637,14 +640,18 @@ impl SessionWakes {
                 .with_cancel_signal(invitation.signal.clone())
                 .with_send_gate(invitation.gate.clone());
         }
-        if let Some((jobs, limits)) = self.job_control.as_ref() {
+        let run = self
+            .job_control
+            .as_ref()
+            .map(|(jobs, limits)| (crate::jobs::ReadOnlyRun::begin(Arc::clone(jobs)), limits));
+        if let Some((run, limits)) = &run {
             leg = leg.with_job_control(Arc::new(
                 crate::jobs::JobContext::from_probe(
-                    Arc::clone(jobs),
+                    run,
                     anchor.clone(),
                     self.broker.clone(),
                     self.runtime.clone(),
-                    *limits,
+                    **limits,
                     self.turn_received_at,
                 )
                 .with_invitation(self.invitation.clone())

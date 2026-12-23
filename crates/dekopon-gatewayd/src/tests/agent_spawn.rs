@@ -687,8 +687,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
         "capabilities": {"gateway-actions": {
             "constraints": {"timeoutMs": 2000},
-            "capabilities": {"gateway-actions.start-job": {}, "gateway-actions.list-jobs": {},
-                "gateway-actions.wait-jobs": {}, "gateway-actions.ask": {}, "gateway-actions.list-wakes": {}}
+            "capabilities": {"gateway-actions.ask": {}, "gateway-actions.list-wakes": {}}
         }, "gateway-control": {
             "constraints": {"timeoutMs": 30000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
@@ -704,12 +703,6 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
     for granted in [false, true] {
         let directory = temporary();
         let mut policy = control_policy();
-        policy.push_str(
-            r#"
-            @id("jobs") permit(principal, action in [Dekopon::Action::"gateway-actions.start-job",
-                Dekopon::Action::"gateway-actions.list-jobs"], resource);
-        "#,
-        );
         if granted {
             policy.push_str(include_str!(
                 "../../../../examples/providers/gateway-control/message.cedar"
@@ -924,11 +917,8 @@ const READ_AFTER_THE_SCRIPT: &str = "your parent agent reads this when any scrip
 
 fn asking_policy() -> String {
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}",
         control_policy(),
-        r#"@id("jobs") permit(principal, action in [Dekopon::Action::"gateway-actions.start-job",
-            Dekopon::Action::"gateway-actions.list-jobs",
-            Dekopon::Action::"gateway-actions.wait-jobs"], resource);"#,
         include_str!("../../../../examples/providers/gateway-control/message.cedar"),
     )
 }
@@ -1330,7 +1320,7 @@ async fn a_subagent_with_no_calls_left_is_never_told_to_ask() {
         ("POST", "/v1/subagents/local-qwen"),
         ("POST", "/v1/arrivals/message/1"),
     ];
-    for (calls_allowed, offered, requests) in [(2, false, &messaged[..1]), (3, true, &messaged)] {
+    for (calls_allowed, offered, requests) in [(1, false, &messaged[..1]), (2, true, &messaged)] {
         let directory = temporary();
         let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
         let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
