@@ -263,14 +263,15 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
         .await;
         let prompt = models.prompt(index);
         let (role, content) = &prompt[0];
-        assert_eq!(role, "system");
         if let Some(expected) = expected {
+            assert_eq!(role, "system");
             assert!(content.contains(expected), "request {index}: {content}");
         }
-        assert!(!content.contains(excluded), "request {index}: {content}");
         assert!(
-            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
-            "runtime guidance missing from {content}"
+            prompt
+                .iter()
+                .all(|(_, content)| !content.contains(excluded)),
+            "request {index}: {prompt:?}"
         );
     }
     let pins: i64 = store

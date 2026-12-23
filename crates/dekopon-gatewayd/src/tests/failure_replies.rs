@@ -528,35 +528,46 @@ async fn an_empty_answer_and_max_steps_name_their_cause_in_chat() {
 
 #[tokio::test]
 async fn the_stop_notice_reaches_the_next_turn_once() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-    let models = ModelScript::results([
-        Err(InferenceError::DeadlineExceeded),
-        Ok(answer("second answer")),
-        Ok(answer("third answer")),
-    ]);
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), window());
-    let driver = Arc::new(RecordingDriver::default());
-    for text in ["first question", "second question", "third question"] {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            message(text),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+    for (stopped, cause) in [
+        (
+            Err(InferenceError::DeadlineExceeded),
+            "the model call failed (deadline-exceeded)",
+        ),
+        (Ok(script_call("true")), "it reached its step limit"),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+        let models = ModelScript::results([
+            stopped,
+            Ok(answer("second answer")),
+            Ok(answer("third answer")),
+        ]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = 1;
+        let driver = Arc::new(RecordingDriver::default());
+        for text in ["first question", "second question", "third question"] {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message(text),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let notice = format!(
+            "[gateway: the previous turn stopped before answering: {cause}. Capability calls already made were not undone.]"
+        );
+        assert_eq!(
+            models.prompt(1).last().unwrap().1,
+            format!("[gateway: unmapped participant]\n{notice}\nsecond question")
+        );
+        assert!(
+            models
+                .prompt(2)
+                .iter()
+                .all(|(_, text)| !text.contains(&notice))
+        );
     }
-    let notice = "[gateway: the previous turn stopped before answering: the model call failed (deadline-exceeded). Capability calls already made were not undone.]";
-    assert_eq!(
-        models.prompt(1).last().unwrap().1,
-        format!("[gateway: unmapped participant]\n{notice}\nsecond question")
-    );
-    assert!(
-        models
-            .prompt(2)
-            .iter()
-            .all(|(_, text)| !text.contains(notice))
-    );
 }
