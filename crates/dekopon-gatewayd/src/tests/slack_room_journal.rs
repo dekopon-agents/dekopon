@@ -1472,9 +1472,6 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::Settle { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => panic!("unexpected broker request {observed:?}"),
         }
     }

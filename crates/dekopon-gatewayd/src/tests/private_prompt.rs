@@ -295,7 +295,7 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let _broker = BrokerFixture::scripted(root.path(), |request, _| {
-        let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+        let response = if matches!(request.request, BrokerRequest::ObserveGeneration) {
             ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
                 response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),

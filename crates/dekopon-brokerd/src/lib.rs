@@ -179,13 +179,13 @@ async fn serve<F>(
     config_path: impl AsRef<Path>,
     shutdown: F,
     deadline: ShutdownDeadline,
-    lock_poll: Duration,
+    poll: Duration,
 ) -> Result<(), BrokerdError>
 where
     F: Future<Output = ()> + Send,
 {
-    serve_with_reload(config_path, shutdown, deadline, |lock, uid| {
-        lock.map(|lock| self_reload::watch_lock(lock, uid, lock_poll))
+    serve_with_reload(config_path, shutdown, deadline, poll, |lock, uid| {
+        lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
     })
     .await
 }
@@ -194,6 +194,7 @@ async fn serve_with_reload<F, S, R>(
     config_path: impl AsRef<Path>,
     shutdown: F,
     deadline: ShutdownDeadline,
+    poll: Duration,
     seed: S,
 ) -> Result<(), BrokerdError>
 where
@@ -238,6 +239,7 @@ where
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
+    reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
     if let Some(task) = seed(provider_lock, uid) {
         reload.spawn(task);
     }
@@ -585,24 +587,6 @@ struct Candidate {
     snapshot: config::ConfigSnapshot,
 }
 
-impl Candidate {
-    fn generation(&self, outcome: GenerationOutcome, files: &[ConfigFile]) -> Generation {
-        Generation {
-            digest: self.digest.clone(),
-            files: files.to_vec(),
-            outcome,
-        }
-    }
-}
-
-fn refused_generation(digest: &str) -> Generation {
-    Generation {
-        digest: digest.to_owned(),
-        files: Vec::new(),
-        outcome: GenerationOutcome::Refused,
-    }
-}
-
 enum Loaded {
     Candidate(Box<Candidate>),
     Unchanged(Vec<ConfigFile>),
@@ -611,34 +595,18 @@ enum Loaded {
 
 struct Coordination {
     config_path: PathBuf,
-    loading: dekopon_concurrency::Semaphore<dekopon_concurrency::Backpressure>,
     state: dekopon_concurrency::Mutex<GenerationState>,
 }
 
 struct GenerationState {
     active: Arc<Candidate>,
     active_files: Arc<[ConfigFile]>,
-    prepared: Option<(u32, Arc<Candidate>, Arc<Candidate>)>,
-    discarded_record_markers: secrets::DiscardedRecordMarkers,
     reported: Option<RawCandidate>,
     rejected: Option<RawCandidate>,
     retired_credentials: Vec<std::sync::Weak<dekopon_model_auth::chatgpt::CredentialFile>>,
 }
 
 impl GenerationState {
-    fn generation(&self, outcome: GenerationOutcome) -> Generation {
-        self.active.generation(outcome, &self.active_files)
-    }
-
-    fn discard_prepared(&mut self) {
-        if let Some((_, _, previous)) = self.prepared.take() {
-            previous
-                .ready
-                .scheduled
-                .retain_discarded_record_markers(&mut self.discarded_record_markers);
-        }
-    }
-
     fn unreported(&mut self, raw: RawCandidate) -> bool {
         self.reported.replace(raw) != Some(raw)
     }
@@ -668,14 +636,11 @@ impl Coordination {
         active.ready.scheduled.log_chatgpt_loads(None);
         Self {
             config_path,
-            loading: dekopon_concurrency::Semaphore::backpressure("broker.generation_load", 1),
             state: dekopon_concurrency::Mutex::new(
                 "broker.generation",
                 GenerationState {
                     active_files: Arc::clone(&active.files),
                     active: Arc::new(active),
-                    prepared: None,
-                    discarded_record_markers: secrets::DiscardedRecordMarkers::default(),
                     reported: None,
                     rejected: None,
                     retired_credentials: Vec::new(),
@@ -709,23 +674,17 @@ impl Coordination {
         self.state.lock().owned_by(uid)
     }
 
-    async fn prepare(&self, expected_active: &str, uid: u32) -> Generation {
-        let Ok(_permit) = self.loading.acquire().await else {
-            return self.state.lock().generation(GenerationOutcome::Refused);
-        };
-        let active = {
-            let state = self.state.lock();
-            if state.active.digest != expected_active
-                || !state.owned_by(uid)
-                || state
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|(owner, _, _)| *owner != uid)
-            {
-                return state.generation(GenerationOutcome::Refused);
-            }
-            Arc::clone(&state.active)
-        };
+    fn observed(&self) -> Generation {
+        let state = self.state.lock();
+        Generation {
+            digest: state.active.digest.clone(),
+            files: state.active_files.to_vec(),
+            outcome: GenerationOutcome::Active,
+        }
+    }
+
+    async fn reload(&self) {
+        let active = self.active();
         let (loaded, report) = load_candidate(&self.config_path, Mode::Reload(&active)).await;
         let Some(loaded) = loaded else {
             let entries = report
@@ -771,60 +730,30 @@ impl Coordination {
                     );
                 }
             }
-            return state.generation(GenerationOutcome::Refused);
+            return;
         };
-        let next = {
-            let mut state = self.state.lock();
-            if !Arc::ptr_eq(&state.active, &active)
-                || !state.owned_by(uid)
-                || state
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|(owner, _, _)| *owner != uid)
-            {
-                return state.generation(GenerationOutcome::Refused);
-            }
-            state.reported = None;
-            state.discard_prepared();
-            match loaded {
-                Loaded::Unchanged(files) => {
-                    if *state.active_files != files {
-                        state.active_files = files.into();
-                    }
-                    state.record_recovery();
-                    return state.generation(GenerationOutcome::Active);
+        let next = match loaded {
+            Loaded::Unchanged(files) => {
+                let mut state = self.state.lock();
+                state.reported = None;
+                if *state.active_files != files {
+                    state.active_files = files.into();
                 }
-                Loaded::Diff(_) => return state.generation(GenerationOutcome::Refused),
-                Loaded::Candidate(next) => {
-                    next.ready.scheduled.inherit_record_markers(
-                        &active.ready.scheduled,
-                        &state.discarded_record_markers,
-                    );
-                    let next = Arc::<Candidate>::from(next);
-                    state.prepared = Some((uid, active, Arc::clone(&next)));
-                    next
-                }
+                state.record_recovery();
+                return;
             }
+            Loaded::Diff(_) => return,
+            Loaded::Candidate(next) => Arc::<Candidate>::from(next),
         };
+        next.ready
+            .scheduled
+            .inherit_record_markers(&active.ready.scheduled);
         next.ready
             .scheduled
             .inspect_records(Some(&next.digest))
             .await;
-        next.generation(GenerationOutcome::Prepared, &next.files)
-    }
-
-    fn commit(&self, digest: &str, uid: u32) -> Generation {
         let mut state = self.state.lock();
-        if !state.owned_by(uid) {
-            return refused_generation(digest);
-        }
-        let Some((owner, base, next)) = state.prepared.take() else {
-            return refused_generation(digest);
-        };
-        if owner != uid || next.digest != digest || !Arc::ptr_eq(&base, &state.active) {
-            state.prepared = Some((owner, base, next));
-            return refused_generation(digest);
-        }
+        state.reported = None;
         let categories = state.active.snapshot.changed_categories(&next.snapshot);
         state
             .retired_credentials
@@ -843,32 +772,16 @@ impl Coordination {
             .active
             .ready
             .scheduled
-            .log_chatgpt_loads(Some(&base.ready.scheduled));
+            .log_chatgpt_loads(Some(&active.ready.scheduled));
         state.active.ready.policy_loaded();
         tracing::info!(
             event = "broker_reload_applied",
-            generation.digest = digest,
+            generation.digest = %state.active.digest,
             category.count = categories.len(),
             categories = %categories.join(","),
             "broker.reload.applied"
         );
         state.record_recovery();
-        state.generation(GenerationOutcome::Applied)
-    }
-
-    fn abort(&self, digest: &str, uid: u32) -> Generation {
-        let mut state = self.state.lock();
-        if state.owned_by(uid)
-            && let Some((owner, _, next)) = &state.prepared
-            && *owner == uid
-            && next.digest == digest
-        {
-            let reply = next.generation(GenerationOutcome::Aborted, &next.files);
-            state.discard_prepared();
-            reply
-        } else {
-            refused_generation(digest)
-        }
     }
 }
 

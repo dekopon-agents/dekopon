@@ -977,16 +977,6 @@ pub enum BrokerRequest {
         invocation: InvocationId,
         question: SendQuestion,
     },
-    // Prepare compares the active digest; its response names the newly prepared digest.
-    PrepareGeneration {
-        digest: String,
-    },
-    CommitGeneration {
-        digest: String,
-    },
-    AbortGeneration {
-        digest: String,
-    },
     ObserveGeneration,
     ManageSpools {
         action: SpoolOperation,
@@ -1068,13 +1058,6 @@ impl BrokerRequest {
             Self::SpoolOutput { bytes, .. } if *bytes > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES => {
                 Err(ProtocolError::SpoolTooLarge)
             }
-            Self::PrepareGeneration { digest }
-            | Self::CommitGeneration { digest }
-            | Self::AbortGeneration { digest }
-                if !valid_generation_digest(digest) =>
-            {
-                Err(ProtocolError::InvalidGenerationDigest)
-            }
             Self::Invoke { .. }
             | Self::Capabilities { .. }
             | Self::RecordDeliveredTurn { .. }
@@ -1084,19 +1067,9 @@ impl BrokerRequest {
             | Self::UpcallResult { .. }
             | Self::Settle { .. }
             | Self::WouldPass { .. }
-            | Self::PrepareGeneration { .. }
-            | Self::CommitGeneration { .. }
-            | Self::AbortGeneration { .. }
             | Self::ObserveGeneration => Ok(()),
         }
     }
-}
-
-fn valid_generation_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1803,9 +1776,6 @@ pub struct Generation {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GenerationOutcome {
-    Prepared,
-    Applied,
-    Aborted,
     Active,
     Refused,
 }
@@ -2074,8 +2044,6 @@ pub enum ProtocolError {
     SpoolTooLarge,
     #[error("broker frame has invalid descriptor indexes")]
     DescriptorIndex,
-    #[error("broker generation digest must be lowercase SHA-256")]
-    InvalidGenerationDigest,
     #[error("broker frame has too many asset rows")]
     TooManyAssetRows,
     #[error("a question asks about too many requests")]
@@ -2701,56 +2669,17 @@ impl BrokerClient {
         }
     }
 
-    pub async fn prepare_generation(&self, digest: String) -> Result<Generation, ClientError> {
-        self.generation(BrokerRequest::PrepareGeneration { digest })
-            .await
-    }
-
-    pub async fn commit_generation(&self, digest: String) -> Result<Generation, ClientError> {
-        self.generation(BrokerRequest::CommitGeneration { digest })
-            .await
-    }
-
-    pub async fn abort_generation(&self, digest: String) -> Result<Generation, ClientError> {
-        self.generation(BrokerRequest::AbortGeneration { digest })
-            .await
-    }
-
     pub async fn observe_generation(&self) -> Result<Generation, ClientError> {
-        self.generation(BrokerRequest::ObserveGeneration).await
-    }
-
-    async fn generation(&self, request: BrokerRequest) -> Result<Generation, ClientError> {
-        let expected = match &request {
-            BrokerRequest::CommitGeneration { digest }
-            | BrokerRequest::AbortGeneration { digest } => Some(digest.clone()),
-            BrokerRequest::PrepareGeneration { .. } | BrokerRequest::ObserveGeneration => None,
-            BrokerRequest::Capabilities { .. }
-            | BrokerRequest::Run { .. }
-            | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
-            | BrokerRequest::CarryWorkspace { .. }
-            | BrokerRequest::ManageSpools { .. }
-            | BrokerRequest::SpoolOutput { .. }
-            | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::WouldPass { .. }
-            | BrokerRequest::Settle { .. } => return Err(ClientError::UnexpectedResponse),
-        };
         match self
             .exchange(RequestEnvelope {
                 api_version: ProtocolVersion::V1Alpha3,
-                request,
+                request: BrokerRequest::ObserveGeneration,
             })
             .await?
         {
-            BrokerResponse::Generation(reply)
-                if expected.is_none_or(|digest| reply.digest == digest) =>
-            {
-                Ok(reply)
-            }
+            BrokerResponse::Generation(reply) => Ok(reply),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Generation(_)
-            | BrokerResponse::Capabilities { .. }
+            BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
