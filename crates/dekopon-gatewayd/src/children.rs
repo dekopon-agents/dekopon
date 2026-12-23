@@ -18,6 +18,7 @@ use dekopon_shell::CapabilityInvoker as _;
 use crate::{
     calls::{Caller, LiveCalls, Origin, Parent, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
+    jobs::MayAsk,
     metering::ChatProviderGovernor,
     session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
@@ -198,11 +199,11 @@ impl Children {
                 }),
                 Arc::clone(&config),
             ));
-        let answers = match caller {
+        let may_ask = match caller {
             Caller::Subagent(Parent::Free(_)) if leg.is_granted(MESSAGE_CAPABILITY) => {
-                AnswerBy::Message
+                MayAsk::Granted(calls.clone())
             }
-            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => AnswerBy::FinalAnswer,
+            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
         };
         let route = &parent.origin.route;
         let limits = PromptLimits {
@@ -246,9 +247,9 @@ impl Children {
                         .map_err(failed)?;
                     let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
                     let upstream = model.model_key().upstream().to_owned();
-                    let answers = caller
-                        .job()
-                        .map_or(answers, |id| jobs.attach(id, &child, answers));
+                    let answers = caller.job().map_or(AnswerBy::FinalAnswer, |id| {
+                        jobs.attach(id, &child, &may_ask)
+                    });
                     let prompt = prompt(task, answers);
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())

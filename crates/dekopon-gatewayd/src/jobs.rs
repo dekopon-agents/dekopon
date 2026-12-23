@@ -14,7 +14,7 @@ use dekopon_core::{
     spool::{CopyStatus, Receipt},
 };
 use dekopon_process::{
-    CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
+    CallBudget, CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
     Limits as ShellLimits, TreeContext,
 };
 use dekopon_shell::{
@@ -62,9 +62,24 @@ enum Stop {
     Shutdown,
 }
 
+#[derive(Clone)]
+pub(crate) enum MayAsk {
+    Granted(CallBudget),
+    Ungranted,
+}
+
+impl MayAsk {
+    fn answers(&self) -> AnswerBy {
+        match self {
+            Self::Granted(calls) if !calls.is_spent() => AnswerBy::Message,
+            Self::Granted(_) | Self::Ungranted => AnswerBy::FinalAnswer,
+        }
+    }
+}
+
 struct Attached {
     child: Weak<Subagent>,
-    answers: AnswerBy,
+    may_ask: MayAsk,
 }
 
 enum RowState {
@@ -122,14 +137,14 @@ impl Row {
         }
     }
 
-    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, AnswerBy)> {
+    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, &MayAsk)> {
         let children = match &self.state {
             RowState::Running { subagents, .. } => subagents.as_slice(),
             RowState::Finished { .. } => &[],
         };
         children
             .iter()
-            .filter_map(|entry| Some((entry.child.upgrade()?, entry.answers)))
+            .filter_map(|entry| Some((entry.child.upgrade()?, &entry.may_ask)))
     }
 
     fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
@@ -158,9 +173,9 @@ impl Row {
         Ok(())
     }
 
-    fn answers(&self, held: AnswerBy) -> AnswerBy {
+    fn answers(&self, may_ask: &MayAsk) -> AnswerBy {
         match self.takes_questions() {
-            Ok(()) => held,
+            Ok(()) => may_ask.answers(),
             Err(_not_now) => AnswerBy::FinalAnswer,
         }
     }
@@ -714,7 +729,7 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn attach(&self, id: JobId, child: &Arc<Subagent>, held: AnswerBy) -> AnswerBy {
+    pub(crate) fn attach(&self, id: JobId, child: &Arc<Subagent>, may_ask: &MayAsk) -> AnswerBy {
         let mut table = self.table.lock();
         let Some(row) = table.rows.iter_mut().find(|row| row.id == id) else {
             child.stop();
@@ -729,20 +744,20 @@ impl Jobs {
                 subagents.retain(|entry| entry.child.strong_count() != 0);
                 subagents.push(Attached {
                     child: Arc::downgrade(child),
-                    answers: held,
+                    may_ask: may_ask.clone(),
                 });
             }
             Row { .. } => child.stop(),
         }
-        row.answers(held)
+        row.answers(may_ask)
     }
 
-    pub(crate) fn only_the_parent(&self, id: JobId) -> MessageRefusal {
+    pub(crate) fn only_the_parent(&self, id: JobId, calls: &CallBudget) -> MessageRefusal {
         let table = self.table.lock();
         let row = table.rows.iter().find(|row| row.id == id);
         match row.map(Row::takes_questions) {
-            Some(Ok(())) => MessageRefusal::ParentOnly,
-            Some(Err(_)) | None => MessageRefusal::NoJobs,
+            Some(Ok(())) if !calls.is_spent() => MessageRefusal::ParentOnly,
+            Some(Ok(()) | Err(_)) | None => MessageRefusal::NoJobs,
         }
     }
 
@@ -823,7 +838,7 @@ impl Jobs {
                 }
                 RowState::Running { .. } => row
                     .attached()
-                    .map(|(child, held)| (child, row.answers(held)))
+                    .map(|(child, may_ask)| (child, row.answers(may_ask)))
                     .collect(),
             }
         };

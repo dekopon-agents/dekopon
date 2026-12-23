@@ -636,7 +636,11 @@ impl Mailbox {
             return Taken::Sealed(Seal::Stopped);
         }
         self.line.retain(|part| {
-            let withdrawn = part.message.message_id.withdrawn();
+            let withdrawn = match part.plan.voice {
+                // Its message is a copy of the turn's opening, which can be a stopped job's question.
+                Voice::Mail => false,
+                Voice::Said(_) | Voice::Result | Voice::Fact => part.message.message_id.withdrawn(),
+            };
             if withdrawn {
                 crate::collection::disposition(&part.message.receive_span, "stopped");
             }

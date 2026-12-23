@@ -164,19 +164,25 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
         return usage("the message is over 8192 bytes as JSON; shorten it");
     }
     let jobs = &state.children.jobs;
-    let caller = state.calls.parent(&scope).map(|call| call.origin.caller);
+    let caller = state
+        .calls
+        .parent(&scope)
+        .map(|call| (call.origin.caller, call.tree.calls().clone()));
     let sent = match (target, caller) {
         (Target::Parent, caller) => {
+            let caller = caller.map(|(caller, _)| caller);
             return match ask(jobs, &scope, caller, message, asked_in).await {
                 Ok(landed) => text(StatusCode::OK, landed.report().to_owned()),
                 Err(reason) => refused(&reason),
             };
         }
-        (Target::Job(_), Some(Caller::Subagent(Parent::Free(job)))) => {
-            Err(jobs.only_the_parent(job))
+        (Target::Job(_), Some((Caller::Subagent(Parent::Free(job)), calls))) => {
+            Err(jobs.only_the_parent(job, &calls))
         }
-        (Target::Job(_), Some(Caller::Subagent(Parent::Blocked(_)))) => Err(MessageRefusal::NoJobs),
-        (Target::Job(job), Some(Caller::Turn | Caller::Job(_)) | None) => jobs
+        (Target::Job(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
+            Err(MessageRefusal::NoJobs)
+        }
+        (Target::Job(job), Some((Caller::Turn | Caller::Job(_), _)) | None) => jobs
             .message(&scope, job, &message.text, message.steer)
             .map(|reached| (job, reached)),
     };

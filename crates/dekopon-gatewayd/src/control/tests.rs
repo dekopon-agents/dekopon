@@ -2011,6 +2011,21 @@ async fn the_opening_note_offers_a_question_only_while_an_answer_can_come() {
         !job.while_waited_for(offered(&parent)).await,
         "a script waits for the job"
     );
+    let sibling = json!({"text":"which release?"});
+    let use_the_parent =
+        "a subagent has no jobs of its own; send this to 0, the agent that started you";
+    let use_the_answer = "a subagent has no jobs of its own; put this in your final answer";
+    assert_eq!(
+        listener.message(&child.scope, "1", sibling.clone()).await,
+        (403, use_the_parent.to_owned())
+    );
+    let call = job.fixture.live.parent(&parent).unwrap();
+    while call.tree.calls().charge().is_ok() {}
+    assert!(!offered(&parent).await, "no call is left to ask with");
+    assert_eq!(
+        listener.message(&child.scope, "1", sibling).await,
+        (403, use_the_answer.to_owned())
+    );
     job.stop().await;
 }
 

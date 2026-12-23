@@ -1202,7 +1202,10 @@ async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_aft
             wait_for("the script waits for the first subagent", || {
                 asked.asked() == 2
                     && matches!(
-                        jobs.only_the_parent(dekopon_process::JobId::new(1)),
+                        jobs.only_the_parent(
+                            dekopon_process::JobId::new(1),
+                            &dekopon_process::CallBudget::new(1),
+                        ),
                         crate::jobs::MessageRefusal::NoJobs
                     )
             });
@@ -1307,6 +1310,77 @@ async fn a_subagent_nobody_can_answer_is_refused_and_never_offered_a_question() 
             ("POST", "/v1/arrivals/message/0"),
         ])
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subagent_with_no_calls_left_is_never_told_to_ask() {
+    let messaged = [
+        ("POST", "/v1/subagents/local-qwen"),
+        ("POST", "/v1/arrivals/message/1"),
+    ];
+    for (calls_allowed, offered, requests) in [(2, false, &messaged[..1]), (3, true, &messaged)] {
+        let directory = temporary();
+        let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        writer.then(|_| script_call("dekopon agent spawn --model local-qwen 'Write the notes.' &"));
+        let (told, parent) = (Arc::clone(&reviewer), Arc::clone(&writer));
+        if offered {
+            writer.then(move |_| {
+                wait_for("the subagent starts", || told.asked() == 1);
+                script_call("dekopon agent message 1 'be brief'")
+            });
+            reviewer.then(move |_| {
+                wait_for("the parent's message lands", || parent.asked() == 3);
+                answer("Draft.")
+            });
+        }
+        writer.then(|_| answer("Started."));
+        reviewer.then(|_| answer("Notes."));
+        let runner = runner_with(
+            mounted.broker.clone(),
+            Arc::new(Models {
+                writer: Arc::new(Arc::clone(&writer)),
+                reviewer: Arc::new(Arc::clone(&reviewer)),
+            }),
+            1,
+        );
+        let calls = Arc::new(LiveCalls::default());
+        let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+        let routes = routes().await;
+        let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+        let serving = mounted.serve(&generation, &calls, children);
+        let mut inbound = message_from(SUBJECT, "Write the notes.");
+        inbound.conversation = direct("second");
+        let mut bound = route(&routes, "writer");
+        bound.limits.max_capability_calls = calls_allowed;
+        run_session_serving(
+            Arc::clone(&runner),
+            bound,
+            inbound,
+            Arc::new(RecordingDriver::default()),
+            (generation.load().serving(Some(&calls)), None, None),
+            |_, _| None,
+        )
+        .await;
+        runner.thread_owner.drain().await;
+
+        let opening = reviewer.last(0);
+        assert!(opening.starts_with("Write the notes."), "{opening}");
+        assert_eq!(opening.ends_with(OFFER), offered, "{opening}");
+        assert_eq!(opening.contains("message 0"), offered, "{opening}");
+        if offered {
+            assert_eq!(
+                writer.last(2),
+                "job 1: 1 subagent accepted the message\n[exit code: 0]"
+            );
+            let header = reviewer.last(1);
+            assert!(
+                header.starts_with("[message from your parent agent]\nbe brief"),
+                "{header}"
+            );
+        }
+        serving.finish(requests).await;
+    }
 }
 
 pub(super) fn git_file(directory: &Path, path: &str) -> ConfigFile {
