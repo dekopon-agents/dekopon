@@ -624,7 +624,11 @@ async fn only_the_team_grant_triggers_a_group_or_mapped_channel_lookup() {
     let mapped = listing("alice", &["turso.channel-exec"])
         .with_space(Some(vec!["turso.channel-exec".parse().unwrap()]));
     let dir = temporary();
-    let (broker, mut observed) = stub_broker(dir.path(), vec![mapped]).await;
+    let (broker, mut observed) = stub_broker(
+        dir.path(),
+        vec![mapped, ResponseEnvelope::error("failed", "unexpected run")],
+    )
+    .await;
     let models = ModelScript::new([answer("ready")]);
     run_session(
         runner(broker, Arc::clone(&models), 4),
@@ -686,12 +690,12 @@ async fn team_keys_fit_two_kib_of_whole_lines_and_count_all_omissions() {
     let dir = temporary();
     let schema = format!("{TEAM}
         WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<1000)
-        INSERT INTO agent_fact SELECT replace(printf('%0100d', 0), '0', 'é') || printf('%04d', n), 'body', 'source', '2026-12-01' FROM numbers;");
+        INSERT INTO agent_fact SELECT 'a' || replace(printf('%0100d', 0), '0', 'é') || printf('%04d', n), 'body', 'source', '2026-12-09T12:00:00Z' FROM numbers;");
     let broker = printing(dir.path(), "", Some(&schema), envelope);
     let prompt = group_prompt(&broker).await;
     let mut expected = format!("{OPENING}\n- harbor-test-site-exports (2026-12-09)");
     for index in 1..=9 {
-        expected.push_str(&format!("\n- {}{index:04} (2026-12-01)", "é".repeat(100)));
+        expected.push_str(&format!("\n- a{}{index:04} (2026-12-09)", "é".repeat(100)));
     }
     expected.push_str("\n991 more");
     assert!(prompt.ends_with(&expected), "{prompt}");

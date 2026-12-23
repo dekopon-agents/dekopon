@@ -63,7 +63,7 @@ pub(super) fn append_team(
             "turso --team \"SELECT (SELECT count(*) FROM agent_fact),
                 coalesce(substr(group_concat('- ' || replace(substr(key, 1, {BYTES}), char(10), ' ')
                     || ' (' || date(updated) || ')' || char(10), ''), 1, {BYTES}), '')
-                FROM (SELECT key, updated FROM agent_fact ORDER BY updated DESC, key LIMIT {limit})\"",
+                FROM (SELECT key, updated FROM agent_fact ORDER BY julianday(updated) DESC, key LIMIT {limit})\"",
             limit = BYTES / "-  (YYYY-MM-DD)\n".len()
         );
         let Some([row]) = run::<[(usize, String); 1]>(runtime, &script, SKILLS) else {
