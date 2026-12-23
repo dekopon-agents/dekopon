@@ -464,7 +464,8 @@ gateway:
 
   # The gateway's wake store (dekopon-gatewayd `sessions.durable`), a directory on the state claim
   # beside the journal and never inside it: the journal adopts every *.jsonl in its directory.
-  # Point `sessions.durable.path` at a file under mountPath, such as <mountPath>/wakes.jsonl.
+  # Point `sessions.durable.path` at <mountPath>/state.sqlite, a SQLite file the gateway creates.
+  # Never name it wakes.jsonl: the gateway imports a file of that name as an old wake log.
   wakes:
     enabled: false
     subdir: gateway-wakes
@@ -521,9 +522,9 @@ gateway:
 # fails the hook and the old pod keeps serving. The candidate ConfigMaps must already hold the
 # files about to be applied when the hook runs: under Argo CD that means a second set of
 # ConfigMaps synced ahead of the Job, since the live ones change only after it. `check` with
-# `--probe` sends one short completion to each OpenRouter model that is absent from or different in
-# `gateway.againstConfigMap`, reading its apiKeyEnv from `env`; a changed model of any other kind is
-# reported as not probed. Off by default.
+# `--probe` sends one short completion to each OpenRouter model, reading its apiKeyEnv from `env`,
+# and reports a model of any other kind as not probed. With `gateway.againstConfigMap` it skips a
+# model whose request settings and routes that configuration already has. Off by default.
 configCheck:
   enabled: false
   broker:

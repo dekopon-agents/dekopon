@@ -289,8 +289,12 @@ fn assert_gateway_check_passes(
     assert_eq!(report["problems"], serde_json::json!([]), "{name}");
 }
 
-#[test]
-fn the_chart_sample_gateway_passes_check_and_keeps_its_state_on_the_claim() {
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns and shuts down its current-thread runtime"
+)]
+async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim() {
     let chart = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../charts/dekopon");
     let load = |name: &str| -> serde_json::Value {
         let text = std::fs::read_to_string(chart.join(name)).expect("read chart values");
@@ -310,18 +314,18 @@ fn the_chart_sample_gateway_passes_check_and_keeps_its_state_on_the_claim() {
     for (switch, path) in [
         ("journal", sessions.memory.path),
         ("assets", sessions.assets.and_then(|assets| assets.path)),
-        (
-            "wakes",
-            sessions
-                .durable
-                .and_then(|durable| durable.path.parent().map(PathBuf::from)),
-        ),
+        ("wakes", sessions.durable.map(|durable| durable.path)),
     ] {
         assert_eq!(sample["gateway"][switch]["enabled"], true, "{switch}");
         let mount = defaults["gateway"][switch]["mountPath"]
             .as_str()
             .map(PathBuf::from);
-        assert_eq!(path, mount, "{switch}");
+        let expected = if switch == "wakes" {
+            mount.map(|mount| mount.join("state.sqlite"))
+        } else {
+            mount
+        };
+        assert_eq!(path, expected, "{switch}");
     }
 
     let temporary = tempfile::tempdir().expect("fixture root");
@@ -332,13 +336,38 @@ fn the_chart_sample_gateway_passes_check_and_keeps_its_state_on_the_claim() {
         &config,
         &inline("config")
             .replace("/etc/dekopon-catalog", root)
-            .replace("/run/dekopon", root),
+            .replace("/run/dekopon", root)
+            .replace("/var/lib/dekopon-gatewayd", root),
     );
     assert_gateway_check_passes(
         "charts/dekopon/values-pr-summarizer-linter.yaml",
         &config,
         None,
     );
+
+    // `check` never opens the store; a start does, then stops at the absent broker. Starting reads
+    // the credentials the sample names, so a local transport and a variable that is always set
+    // stand in.
+    let mut document: serde_json::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&config).expect("read fixture"))
+            .expect("the sample is a mapping");
+    document["transports"] = serde_json::json!([{
+        "name": document["transports"][0]["name"],
+        "kind": "local",
+        "socketPath": temporary.path().join("chat.sock"),
+    }]);
+    document["models"][0]["apiKeyEnv"] = serde_json::json!("PATH");
+    write_gateway_fixture(&config, &document.to_string());
+    for start in ["first start", "restart"] {
+        let stopped = dekopon_gatewayd::run(&config, std::future::pending(), 1).await;
+        assert!(
+            matches!(
+                stopped,
+                Err(dekopon_gatewayd::GatewaydError::BrokerProbe(_))
+            ),
+            "{start}: {stopped:?}"
+        );
+    }
 }
 
 #[test]

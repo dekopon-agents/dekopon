@@ -117,7 +117,8 @@ broker:
   #   kubectl create secret generic dekopon-broker-secret-map \
   #     --from-file=secret-map.yaml=./secret-map.yaml
   # Its entry for drn:secret:github/pat binds each gh capability above once, inside its
-  # destinations, and names where the token lives.
+  # destinations, and names where the token lives. A `kind: secureFile` source reads a file inside the
+  # pod: mount it with broker.secretBootstrapFiles.
   secretMap:
     existingSecret: dekopon-broker-secret-map
     existingSecretKey: secret-map.yaml
@@ -189,7 +190,7 @@ gateway:
         assets:
           path: /var/lib/dekopon-gatewayd/assets
         durable:
-          path: /var/lib/dekopon-gatewayd/wakes/wakes.jsonl
+          path: /var/lib/dekopon-gatewayd/wakes/state.sqlite
       shutdownGraceMs: 120000
 
   catalog:

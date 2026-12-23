@@ -551,6 +551,10 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
 
     let decoded = serde_yaml::from_str::<BrokerdConfig>(inline("config"))
         .expect("the sample decodes under the broker's own strict decoder");
+    assert!(
+        decoded.providers.is_empty(),
+        "the broker refuses a provider list beside a provider set"
+    );
     let set = decoded
         .provider_set
         .expect("the sample names a provider set");
