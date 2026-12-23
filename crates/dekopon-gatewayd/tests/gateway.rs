@@ -832,6 +832,7 @@ struct Timing {
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
+    max_duration_ms: Option<u64>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
     first_delta_hold: Option<ModelHold>,
@@ -1027,6 +1028,9 @@ async fn boot_with(
     }
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
+    }
+    if let Some(max_duration) = timing.max_duration_ms {
+        config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
     }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
@@ -1625,7 +1629,15 @@ fn read_lines(stream: UnixStream, finished: impl Fn(&Value) -> bool) -> Vec<Valu
             read > 0,
             "the connection closed before the answer: {lines:?}"
         );
-        let value = serde_json::from_str::<Value>(&line).expect("every line is JSON");
+        let mut value = serde_json::from_str::<Value>(&line).expect("every line is JSON");
+        let trace = value["traceId"].take();
+        serde_json::from_value::<dekopon_core::TraceId>(trace.clone())
+            .expect("every line carries its trace");
+        let fields = value.as_object_mut().expect("every line is an object");
+        fields.remove("traceId");
+        if fields.contains_key("reply") {
+            fields.insert("traceId".to_owned(), trace);
+        }
         let answered = finished(&value);
         lines.push(value);
         if answered {
@@ -2025,10 +2037,8 @@ async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
     let mut queued = request(fixture.socket(), "queued").await;
     tokio::time::timeout(Duration::from_secs(15), async {
         let ack = queued.next_line().await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&ack).unwrap(),
-            json!({"reaction": true})
-        );
+        let ack: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(ack["reaction"], true);
         fixture.shutdown().await;
         let mut replies = Vec::new();
         for mut socket in [active, queued] {
@@ -2478,6 +2488,9 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     );
     fixture.shutdown().await;
 }
+
+#[path = "gateway/chat.rs"]
+mod chat;
 
 #[path = "gateway/env_file.rs"]
 mod env_file;

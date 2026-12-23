@@ -26,9 +26,12 @@ impl Pauses {
 
     pub(super) fn begin(&self, method: &str, refused: &request::Answer) {
         let wait = retry_after(refused.headers());
+        let asked = Instant::now() + wait;
         self.0
             .lock()
-            .insert(method.to_owned(), Instant::now() + wait);
+            .entry(method.to_owned())
+            .and_modify(|until| *until = asked.max(*until))
+            .or_insert(asked);
         refused.span().in_scope(|| {
             dekopon_core::warn_event!(
                 event: "gateway_slack_cooldown_started",
