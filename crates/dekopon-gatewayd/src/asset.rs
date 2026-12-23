@@ -1201,7 +1201,7 @@ impl Registered {
     }
 }
 
-fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
+pub(crate) fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
     let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
     let gateway_media = match source {
         Some(AssetSourceRef::WhatsApp { .. } | AssetSourceRef::Telegram { .. }) => {

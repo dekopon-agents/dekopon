@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
-use crate::asset::SessionAssets;
+use crate::asset::{SessionAssets, byte_limit};
 use crate::transport::{ChatDriver, InboundMessage, deadline::within};
 
 pub(super) struct ThreadAssets {
@@ -90,7 +90,7 @@ impl ThreadAssetImport for ThreadAssets {
         }
         let asset = match asset {
             Some(Ok(Ok(Some(asset)))) => asset,
-            Some(Ok(Ok(None))) => return failure("the image is unavailable in this Slack thread"),
+            Some(Ok(Ok(None))) => return failure("the file is unavailable in this Slack thread"),
             Some(Ok(Err(error))) => {
                 dekopon_core::warn_event!(
                     event: "gateway_slack_attachment_lookup_failed",
@@ -102,11 +102,12 @@ impl ThreadAssetImport for ThreadAssets {
             Some(Err(_)) => return failure("Slack attachment lookup timed out"),
             None => return failure("Slack attachment import was cancelled"),
         };
-        if asset
-            .size
-            .is_some_and(|size| size > dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
-        {
-            return failure("Slack attachment exceeds 8 MiB");
+        let limit = byte_limit(&asset.mime, asset.source.as_ref());
+        if asset.size.is_some_and(|size| size > limit) {
+            return failure(&format!(
+                "Slack attachment exceeds {} MiB",
+                limit / (1024 * 1024)
+            ));
         }
         let Some(id) = self.assets.register_thread_attachment(asset) else {
             return failure("the conversation closed before the attachment could be registered");

@@ -2043,7 +2043,7 @@ fn thread_attachment(
         .iter()
         .find(|file| file["id"].as_str() == Some(file_id))?;
     let asset = pending_assets(&Value::Array(vec![file.clone()])).pop()?;
-    (asset.source.is_some() && asset.mime.starts_with("image/")).then_some(asset)
+    asset.source.is_some().then_some(asset)
 }
 
 #[async_trait]
@@ -8740,6 +8740,7 @@ mod driver_tests {
     #[tokio::test]
     async fn imports_only_a_file_attached_to_the_exact_message_in_the_thread() {
         const FILE: &str = "F0199";
+        const REPORT: &str = "F0200";
         let mock = spawn_slack_mock(|_, _| {
             (
                 200,
@@ -8751,6 +8752,15 @@ mod driver_tests {
                         "name": "photo.HEIC",
                         "mimetype": "application/octet-stream",
                         "url_private_download": "https://files.slack.com/files-pri/team-file/photo.HEIC"
+                    }, {
+                        "id": REPORT,
+                        "name": "report.pdf",
+                        "mimetype": "application/pdf",
+                        "url_private_download": "https://files.slack.com/files-pri/team-file/report.pdf"
+                    }, {
+                        "id": "F0201",
+                        "name": "linkless.pdf",
+                        "mimetype": "application/pdf"
                     }]
                 }]}),
             )
@@ -8764,6 +8774,19 @@ mod driver_tests {
             .unwrap()
             .expect("the requested file belongs to that message");
         assert_eq!(asset.mime, "image/heic");
+        let report = driver
+            .attachment(&conversation, POSTED_TS, REPORT)
+            .await
+            .unwrap()
+            .expect("a document imports like a picture");
+        assert_eq!(report.name, "report.pdf");
+        assert!(
+            driver
+                .attachment(&conversation, POSTED_TS, "F0201")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             mock.calls()[0].0,
             format!(
