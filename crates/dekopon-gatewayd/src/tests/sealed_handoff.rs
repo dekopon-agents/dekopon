@@ -65,7 +65,7 @@ impl ArrivalSource for GateMailbox {
         }
     }
 
-    fn hold_interrupts(&self) {
+    fn begin_last_call(&self) {
         self.gate.hold_interrupts(&key(), &self.cancellation);
     }
 

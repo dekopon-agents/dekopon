@@ -484,7 +484,7 @@ impl ChatModel for ChatProviderGovernor {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        let seen = self.seen.swap(messages.len(), Ordering::Relaxed);
+        let seen = self.seen.load(Ordering::Relaxed);
         let fresh = messages.get(seen..).unwrap_or(messages);
         let estimate = Estimate::from_sizes(
             Sizes {
@@ -528,8 +528,10 @@ impl ChatModel for ChatProviderGovernor {
         if let Ok(AssistantTurn {
             usage: Some(usage), ..
         }) = &result
+            && usage.input_tokens.is_some()
         {
             self.hint.observe(usage);
+            self.seen.store(messages.len(), Ordering::Relaxed);
         }
         result
     }
@@ -961,6 +963,51 @@ mod tests {
             InferenceError::OverBudget(ref refusal) if refusal.retry == Retry::Never
         ));
         assert_eq!(inner.emitted(), 0);
+    }
+
+    #[test]
+    fn a_call_after_a_refused_one_still_counts_everything_the_refused_one_added() {
+        use dekopon_model::model::Spending;
+
+        struct ReportsOnce(AtomicUsize);
+        impl ChatModel for ReportsOnce {
+            fn complete(
+                &self,
+                _: &[ModelMessage],
+                _: &[ModelTool],
+                _: &CompletionOptions,
+                _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+            ) -> Result<AssistantTurn, InferenceError> {
+                let first = self.0.fetch_add(1, Ordering::Relaxed) == 0;
+                Ok(turn(first.then(|| ModelUsage {
+                    input_tokens: Some(50_000),
+                    output_tokens: Some(0),
+                    ..ModelUsage::default()
+                })))
+            }
+        }
+
+        let meter = metering(LIMIT);
+        let model = governed(Arc::new(ReportsOnce(AtomicUsize::new(0))), &meter);
+        let ask = |messages: &[ModelMessage], spending| {
+            model.complete(
+                messages,
+                &[],
+                &CompletionOptions::default().with_spending(spending),
+                &mut |_| ControlFlow::Continue(()),
+            )
+        };
+        let mut messages = vec![ModelMessage::user("review")];
+        ask(&messages, Spending::WithinBudget).unwrap();
+        messages.push(ModelMessage::user("x".repeat(120_000)));
+        let Err(InferenceError::OverBudget(refusal)) = ask(&messages, Spending::WithinBudget)
+        else {
+            panic!("the second call does not fit")
+        };
+        messages.push(ModelMessage::user("wrap up"));
+        ask(&messages, Spending::PastLimit).unwrap();
+        let input = refusal.requested.0 - super::tests::model().output_reserve().0;
+        assert!(used(&meter) >= 50_000 + input, "{} {input}", used(&meter));
     }
 
     #[tokio::test]

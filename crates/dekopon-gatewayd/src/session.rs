@@ -2612,7 +2612,7 @@ impl ArrivalSource for SessionSteers {
         }
     }
 
-    fn hold_interrupts(&self) {
+    fn begin_last_call(&self) {
         self.gate.hold_interrupts(&self.key, &self.cancellation);
     }
 
@@ -4798,6 +4798,11 @@ async fn session_turn(
                 Limit::Tokens(refusal) => refusal.to_string(),
                 Limit::Steps { .. } => MAX_STEPS_REPLY.to_owned(),
             });
+            if let Some(limit) = &outcome.limit
+                && outcome.answer.is_empty()
+            {
+                remember(runner, &key, limit_notice(limit));
+            }
             let text = if is_digest {
                 let text = if outcome.answer.is_empty() && images.is_empty() {
                     EMPTY_REPLY
@@ -4866,13 +4871,7 @@ async fn session_turn(
             );
             if matches!(error, PromptError::OutOfTokens(_)) {
                 if !is_follow {
-                    remember(
-                        runner,
-                        &key,
-                        PreviousTurn::Stopped {
-                            reason: "it reached its token budget".to_owned(),
-                        },
-                    );
+                    remember(runner, &key, limit_notice(&Limit::Tokens(refusal.clone())));
                 }
             } else if let Some(notice) = previous_stop {
                 // No model saw the notice this turn took, so the next turn still needs it.
@@ -4893,6 +4892,9 @@ async fn session_turn(
                 event: "gateway_session_failed",
                 class: "unreported-capability-work"
             );
+            if !is_follow {
+                remember(runner, &key, StopCause::MaxSteps.notice());
+            }
             (
                 if (is_follow && !room_follow) || is_space_wake {
                     Terminal::Answered(OutboundReply::text(UNREPORTED_WORK_REPLY.to_owned()))
@@ -5354,6 +5356,15 @@ fn remember(runner: &SessionRunner, key: &ConversationKey, notice: PreviousTurn)
         .pending_notices
         .lock()
         .insert(key.clone(), PendingNotice::of(notice));
+}
+
+fn limit_notice(limit: &Limit) -> PreviousTurn {
+    match limit {
+        Limit::Tokens(_) => PreviousTurn::Stopped {
+            reason: "it reached its token budget".to_owned(),
+        },
+        Limit::Steps { .. } => StopCause::MaxSteps.notice(),
+    }
 }
 
 fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause) -> Terminal {

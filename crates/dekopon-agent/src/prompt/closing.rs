@@ -138,7 +138,9 @@ fn either_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findin
 
         let note = model.closing_note();
         assert!(
-            note.contains(said) && note.contains("no more commands will run"),
+            note.contains(said)
+                && note.contains("no more commands will run")
+                && note.contains("Answer now with what you found and what you had not got to"),
             "{note}"
         );
         assert!(!note.contains(DECLINE_REPLY_TOOL_NAME), "{note}");
@@ -151,6 +153,12 @@ fn either_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findin
             "the cached prefix still counts"
         );
         assert!(closing.messages.starts_with(&before.messages));
+        let results = closing.messages.iter().filter_map(ModelMessage::content);
+        assert_eq!(
+            results.filter(|text| text.contains("ran 9 bytes")).count(),
+            2,
+            "both results reach the last call"
+        );
         assert_eq!(
             closing.spending,
             before.spending.clone().with_spending(Spending::PastLimit)
@@ -249,6 +257,35 @@ fn a_quiet_check_may_still_decline_in_its_last_reply() {
 }
 
 #[test]
+fn a_malformed_last_decline_is_traced_with_what_was_wrong() {
+    use dekopon_test_support::CaptureLayer;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    for (arguments, class) in [
+        ("{", "invalid-json-arguments"),
+        ("[]", "arguments-not-object"),
+        (r#"{"why":"x"}"#, "decline-reply-arguments-not-empty"),
+    ] {
+        let mut malformed = decline(json!({}));
+        malformed.tool_calls[0].function.arguments = arguments.to_owned();
+        let model = Model::new([work("one"), refused(), Ok(malformed)]);
+        let inputs = SessionInputs::new("check", limits(8, 8)).with_quiet_repeat();
+        let capture = CaptureLayer::workspace();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let (result, _) = tracing::subscriber::with_default(subscriber, || {
+            run(&model, &RecordingRuntime::new(1), inputs)
+        });
+        assert!(matches!(result, Err(PromptError::OutOfTokens(_))));
+        let rejected = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.tool.rejected")],
+        );
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].field("error.type"), Some(class));
+    }
+}
+
+#[test]
 fn a_last_step_decline_after_work_gets_one_more_chance_to_report_it() {
     let progress = ReviewProgress::default();
     let inputs = || SessionInputs::new("re-review", limits(2, 8)).with_quiet_review(&progress);
@@ -260,13 +297,16 @@ fn a_last_step_decline_after_work_gets_one_more_chance_to_report_it() {
 
     for results in [
         vec![work("one"), declines(), declines()],
-        vec![work("one"), work("two"), declines()],
         vec![work("one"), declines(), failed()],
     ] {
         let model = Model::new(results);
         let (result, _) = run(&model, &RecordingRuntime::new(1), inputs());
         assert!(matches!(result, Err(PromptError::UnreportedCapabilityWork)));
     }
+
+    let model = Model::new([work("one"), work("two"), declines()]);
+    let (result, _) = run(&model, &RecordingRuntime::new(1), inputs());
+    assert!(matches!(result, Err(PromptError::MaxSteps { maximum: 2 })));
 }
 
 #[test]

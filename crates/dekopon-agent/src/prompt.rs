@@ -206,7 +206,7 @@ pub trait ArrivalSource: Send + Sync {
 
     fn seal_or_take(&self) -> Handoff;
 
-    fn hold_interrupts(&self);
+    fn begin_last_call(&self);
 
     fn seal(&self) -> Seal;
 }
@@ -281,9 +281,9 @@ impl<'a> MailboxLease<'a> {
         }
     }
 
-    fn hold_interrupts(&self) {
+    fn begin_last_call(&self) {
         match self.mailbox {
-            Mailbox::Open(mailbox) => mailbox.hold_interrupts(),
+            Mailbox::Open(mailbox) => mailbox.begin_last_call(),
             Mailbox::Absent | Mailbox::Closed(_) => {}
         }
     }
@@ -1059,7 +1059,7 @@ where
                 AtLimit::Stop => return Err(now.unanswered),
                 AtLimit::Answer => {}
             }
-            lease.hold_interrupts();
+            lease.begin_last_call();
             let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
             messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
             closing = Some(now);
@@ -1280,33 +1280,27 @@ where
             },
             "agent.model.answer"
         );
-        if let Some(closing) = &mut closing {
-            let ran = ran(removals);
-            let may_decline = decline_offered && reply_mode.permits_decline(ran);
+        if closing.is_some() {
+            let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
             turn.tool_calls.retain(|call| {
-                let declines = call.function.name == DECLINE_REPLY_TOOL_NAME;
-                if declines
-                    && may_decline
-                    && !call.id.as_str().trim().is_empty()
-                    && decline_reply_argument(&call.function.name, &call.function.arguments).is_ok()
-                {
-                    return true;
-                }
-                if declines && ran > 0 {
-                    match closing.limit {
-                        Limit::Steps { .. } => {
-                            closing.unanswered = PromptError::UnreportedCapabilityWork;
-                        }
-                        Limit::Tokens(_) => {}
+                let refused = if call.function.name != DECLINE_REPLY_TOOL_NAME {
+                    "turn-closing"
+                } else if call.id.as_str().trim().is_empty() {
+                    PromptError::EmptyToolCallId.telemetry_kind()
+                } else {
+                    match decline_reply_argument(&call.function.name, &call.function.arguments) {
+                        Ok(()) if may_decline => return true,
+                        Ok(()) => "turn-closing",
+                        Err(error) => error.telemetry_kind(),
                     }
-                }
+                };
                 tracing::info!(
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.rejected",
                         model.turn = model_turns,
                         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
-                        error.type = "turn-closing",
+                        error.type = refused,
                         rejection.fed_back = false,
                     },
                     "agent.tool.rejected"
@@ -3247,7 +3241,7 @@ mod tests {
             }
         }
 
-        fn hold_interrupts(&self) {}
+        fn begin_last_call(&self) {}
 
         fn seal(&self) -> Seal {
             Seal::Sealed {
@@ -3399,7 +3393,7 @@ mod tests {
                 }
             }
 
-            fn hold_interrupts(&self) {}
+            fn begin_last_call(&self) {}
 
             fn seal(&self) -> Seal {
                 Seal::Sealed {
