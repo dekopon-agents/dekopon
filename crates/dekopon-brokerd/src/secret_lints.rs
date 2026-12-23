@@ -79,6 +79,22 @@ mod tests {
     }
 
     #[test]
+    fn a_header_key_is_checked_by_the_rule_its_call_applies() {
+        let drn: SecretDrn = "drn:secret:search/key".parse().unwrap();
+        let findings = |bytes| {
+            run(&SecretView {
+                drn: &drn,
+                capabilities: &[],
+                sinks: [SecretSinkKind::HttpHeader].into(),
+                bytes,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert!(matches!(findings(b"too-short")[..], [Finding::Unusable(_)]));
+        assert!(findings(b"fixture-header-key").is_empty());
+    }
+
+    #[test]
     fn classic_pat_or_other_capability_is_quiet() {
         assert!(lint("gh.pull-request.status", b"ghp_fixturesecretvalue").is_empty());
         assert!(lint("gh.repo.read", b"github_pat_fixturevalue").is_empty());

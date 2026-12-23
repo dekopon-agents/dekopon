@@ -4,7 +4,7 @@ use std::{
 };
 
 use dekopon_agent::{
-    BrokerLeg, current_trace_parent,
+    BrokerLeg, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
     wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
@@ -560,6 +560,7 @@ impl From<ScriptOutcome> for Verdict {
 pub(crate) struct SessionWakes {
     anchor: Anchor,
     turn_received_at: std::time::Instant,
+    identifiers: IdSequence,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
     broker: ResolvedBroker,
@@ -575,20 +576,21 @@ pub(crate) struct SessionWakes {
 impl SessionWakes {
     pub(crate) fn new(
         (anchor, turn_received_at): (Anchor, std::time::Instant),
+        identifiers: IdSequence,
         store: Arc<WakeStore>,
         broker: ResolvedBroker,
-        runtime: tokio::runtime::Handle,
         shell: Interpreter,
         job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     ) -> Self {
         Self {
             job_control,
             turn_received_at,
+            identifiers,
             bounds: store.bounds(),
             anchor,
             store,
             broker,
-            runtime,
+            runtime: tokio::runtime::Handle::current(),
             shell,
             started: SystemTime::now(),
             space_access: false,
@@ -631,7 +633,8 @@ impl SessionWakes {
     ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
             .probe_leg(&self.broker, &self.runtime)
-            .ok_or(WakeRefusal::Unavailable)?;
+            .ok_or(WakeRefusal::Unavailable)?
+            .with_identifiers(self.identifiers.clone());
         if let Some(invitation) = &self.invitation {
             leg = leg
                 .with_cancel_signal(invitation.signal.clone())
