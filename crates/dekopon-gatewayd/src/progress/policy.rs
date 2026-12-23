@@ -33,6 +33,7 @@ use crate::{
     transport::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
         Status, StreamedText, TextStream, TransportError,
+        deadline::within,
         slack::{Sent, plan::Plan},
     },
 };
@@ -106,7 +107,7 @@ impl CallFailure {
 pub(crate) async fn bounded<T>(
     call: impl std::future::Future<Output = Result<T, TransportError>>,
 ) -> Result<T, CallFailure> {
-    match tokio::time::timeout(CALL_DEADLINE, call).await {
+    match within(CALL_DEADLINE, call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(TransportError::ProgressCooldown)) => Err(CallFailure::Skipped),
         Ok(Err(error)) => Err(CallFailure::Refused(error.category())),
@@ -451,9 +452,13 @@ impl ProgressPolicy {
             let outcome = runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    result = slack.post_now(&target, reply, &stop, &mut sent) => result,
+                    result = within(
+                        tree.remaining(),
+                        slack.post_now(&target, reply, &stop, &mut sent),
+                    ) => {
+                        result.unwrap_or(Err(PostError::Unclear { cause: "deadline" }))
+                    }
                     () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
-                    () = tokio::time::sleep(tree.remaining()) => Err(PostError::Unclear { cause: "deadline" }),
                 }
             });
             coordination.record_post(text, files, &outcome);
@@ -462,10 +467,12 @@ impl ProgressPolicy {
             runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    () = slack.name_posts(&target, sent, &mut messages) => {}
+                    _ = within(
+                        tree.remaining(),
+                        slack.name_posts(&target, sent, &mut messages),
+                    ) => {}
                     () = stop.cancelled() => {}
                     () = tree.cancelled() => {}
-                    () = tokio::time::sleep(tree.remaining()) => {}
                 }
             });
             PostReport { messages, outcome }
@@ -1873,19 +1880,14 @@ impl Live {
             let finalized = if self.streaming {
                 match driver.stream() {
                     Some(stream) => Some(EditFailure::of(
-                        tokio::time::timeout(
-                            CALL_DEADLINE,
-                            stream.finalize(&message, &reply, generation),
-                        )
-                        .await,
+                        within(CALL_DEADLINE, stream.finalize(&message, &reply, generation)).await,
                     )),
                     None => None,
                 }
             } else {
                 match driver.progress() {
                     Some(progress) => Some(EditFailure::of(
-                        tokio::time::timeout(CALL_DEADLINE, progress.finalize(&message, &reply))
-                            .await,
+                        within(CALL_DEADLINE, progress.finalize(&message, &reply)).await,
                     )),
                     None => None,
                 }

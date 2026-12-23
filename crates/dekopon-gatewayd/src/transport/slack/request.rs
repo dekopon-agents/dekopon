@@ -2,15 +2,10 @@ use std::time::Duration;
 
 use reqwest::{RequestBuilder, Response, StatusCode, header::HeaderMap};
 use serde_json::Value;
-use tokio::time::Instant;
 use tracing::Span;
 
 use super::slack_error;
-use crate::transport::{TransportError, request_failed};
-
-// A progress call also has a caller's deadline of the same length that starts just before the
-// request does, so a drop this close to the request's own limit is that deadline.
-const CALLER_LEAD: Duration = Duration::from_millis(100);
+use crate::transport::{TransportError, deadline::out_of_time, request_failed};
 
 #[derive(Clone, Copy)]
 enum Outcome {
@@ -70,7 +65,6 @@ impl Outcome {
 
 struct Request {
     span: Span,
-    expires: Instant,
     outcome: Option<Outcome>,
 }
 
@@ -78,12 +72,26 @@ impl Request {
     fn settle(&mut self, outcome: Outcome) {
         self.outcome.get_or_insert(outcome);
     }
+
+    // A status already names the outcome, but not over a body that never finished arriving.
+    async fn read<T>(
+        &mut self,
+        body: impl Future<Output = Result<T, reqwest::Error>>,
+    ) -> Result<T, TransportError> {
+        let by_status = self.outcome.take();
+        let read = body.await.map_err(|error| {
+            self.settle(Outcome::of_error(&error));
+            request_failed(error)
+        })?;
+        self.outcome = by_status;
+        Ok(read)
+    }
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
         let outcome = self.outcome.unwrap_or_else(|| {
-            if Instant::now() + CALLER_LEAD >= self.expires {
+            if out_of_time() {
                 Outcome::Timeout
             } else {
                 Outcome::Cancelled
@@ -113,7 +121,6 @@ pub(super) async fn send(
             retry_after_ms = tracing::field::Empty,
             outcome = tracing::field::Empty,
         ),
-        expires: Instant::now() + limit,
         outcome: None,
     };
     let response = match builder.timeout(limit).send().await {
@@ -178,10 +185,7 @@ impl Answer {
     pub(super) async fn chunk(
         &mut self,
     ) -> Result<Option<impl std::ops::Deref<Target = [u8]> + use<>>, TransportError> {
-        self.response.chunk().await.map_err(|error| {
-            self.request.settle(Outcome::of_error(&error));
-            request_failed(error)
-        })
+        self.request.read(self.response.chunk()).await
     }
 
     pub(super) async fn json(self) -> Result<Value, TransportError> {
@@ -189,10 +193,7 @@ impl Answer {
             mut request,
             response,
         } = self;
-        let bytes = response.bytes().await.map_err(|error| {
-            request.settle(Outcome::of_error(&error));
-            request_failed(error)
-        })?;
+        let bytes = request.read(response.bytes()).await?;
         parse(&mut request, &bytes)
     }
 

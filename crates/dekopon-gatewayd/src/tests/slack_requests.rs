@@ -71,22 +71,26 @@ fn agent(endpoint: &str) -> crate::transport::slack::SlackTransport {
 }
 
 fn target() -> LivenessTarget {
-    target_at("1700000000.000001")
+    target_in("d0123abc")
 }
 
-fn target_at(ts: &str) -> LivenessTarget {
+fn target_in(channel: &str) -> LivenessTarget {
     LivenessTarget::Slack {
-        channel_id: "d0123abc".to_owned(),
-        thread_ts: ts.to_owned(),
-        message_ts: ts.to_owned(),
+        channel_id: channel.to_owned(),
+        thread_ts: "1700000000.000001".to_owned(),
+        message_ts: "1700000000.000001".to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
-        conversation_id: format!("d0123abc:{ts}"),
+        conversation_id: format!("{channel}:1700000000.000001"),
     }
 }
 
 fn thread() -> ReplyTarget {
+    thread_in("d0123abc")
+}
+
+fn thread_in(channel: &str) -> ReplyTarget {
     ReplyTarget::Slack {
-        channel: "d0123abc".to_owned(),
+        channel: channel.to_owned(),
         thread_ts: Some("1700000000.000001".to_owned()),
     }
 }
@@ -165,16 +169,43 @@ async fn a_turn_exports_its_status_and_reply_calls_and_a_connection_open_is_a_ro
     provider.shutdown().unwrap();
 }
 
-#[tokio::test]
-async fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
+#[test]
+fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
     let (provider, exported, _guard) = exporting();
-    let driver = agent(&paused_slack()).driver();
-    for ts in ["1700000000.000001", "1700000000.000002"] {
-        let mut inbound = message("question");
-        inbound.reply = thread();
-        inbound.liveness = Some(target_at(ts));
-        serve_turn(&driver, inbound).await;
-    }
+    let runtime = tracing::dispatcher::get_default(message_traces::dispatched_runtime);
+    runtime.block_on(async {
+        let driver = agent(&paused_slack()).driver();
+        for channel in ["d0123abc", "d0456def"] {
+            let mut inbound = message("question");
+            inbound.conversation.id = channel.to_owned();
+            inbound.reply = thread_in(channel);
+            inbound.liveness = Some(target_in(channel));
+            let directory = temporary();
+            let (broker, _observed) =
+                stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+            let model = BlockedModel::new("answered");
+            let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+            let turn = tokio::spawn(run_settled(
+                runner,
+                route(model_config()),
+                inbound,
+                Arc::clone(&driver),
+            ));
+            model.wait_until_entered().await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while requests(&exported).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the first turn's status starts the cooldown");
+            // The turn still has its reaction to try once Slack has refused the status.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            model.release();
+            turn.await.expect("the turn finishes");
+        }
+    });
+    drop(runtime);
     provider.force_flush().unwrap();
 
     let spans = exported.0.lock().clone();
@@ -233,9 +264,10 @@ async fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_count
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    assert!(
-        skipped[1] > skipped[0] && skipped[0] > 0,
-        "the first turn's opening status was sent and the second's was skipped: {skipped:?}"
+    assert_eq!(
+        skipped,
+        [3, 4],
+        "both turns make four progress calls, and only the first turn's opening status was sent"
     );
     assert!(
         !spans
@@ -572,8 +604,8 @@ fn a_message_posted_mid_turn_exports_its_call_under_the_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_dropped_call_ends_as_a_timeout_only_at_its_limit() {
-    for (stopped_after, outcome) in [(500, "cancelled"), (1_999, "timeout"), (5_000, "timeout")] {
+async fn a_stopped_call_is_cancelled_however_close_it_was_to_its_limit() {
+    for (stopped_after, outcome) in [(500, "cancelled"), (1_990, "cancelled"), (5_000, "timeout")] {
         let (provider, exported, _guard) = exporting();
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a silent endpoint binds");
         let endpoint = format!("http://{}", silent.local_addr().expect("silent address"));
@@ -595,11 +627,14 @@ async fn a_dropped_call_ends_as_a_timeout_only_at_its_limit() {
 }
 
 fn paused_slack() -> String {
-    serve_http(|path, _, _| match path {
+    serve_http(|path, _, body| match path {
         "/api/agents.sessions.setStatus" => {
             response("429 Too Many Requests", "Retry-After: 7\r\n", b"")
         }
-        "/api/chat.postMessage" => posted(),
+        "/api/chat.postMessage" => {
+            let post: Value = serde_json::from_str(body).expect("a post is JSON");
+            slack_answer(&json!({"ok": true, "channel": post["channel"], "ts": POSTED}))
+        }
         other => panic!("the cooldown holds back every other call: {other}"),
     })
 }
@@ -691,4 +726,263 @@ async fn a_message_edit_held_back_by_a_cooldown_still_tells_the_model_it_was_rat
         ),
         "{edited:?}"
     );
+}
+
+struct Stall {
+    base: String,
+    reached: Arc<tokio::sync::Notify>,
+}
+
+impl Stall {
+    async fn pass(&self, time: Duration) {
+        tokio::time::timeout(Duration::from_secs(30), self.reached.notified())
+            .await
+            .expect("the stalled call is made");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::pause();
+        tokio::time::advance(time).await;
+        tokio::time::resume();
+    }
+}
+
+fn stalling(stalled: &'static str, begun: &'static [u8]) -> Stall {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
+    listener
+        .set_nonblocking(true)
+        .expect("mock endpoint is pollable");
+    let base = format!("http://{}", listener.local_addr().expect("mock address"));
+    let listener = tokio::net::TcpListener::from_std(listener).expect("mock endpoint adopts");
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let arrived = Arc::clone(&reached);
+    let first = Arc::new(AtomicBool::new(true));
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (arrived, first) = (Arc::clone(&arrived), Arc::clone(&first));
+            tokio::spawn(async move {
+                let Some((path, _, _)) = read_http_request_parts(&mut stream).await else {
+                    return;
+                };
+                if path.starts_with(stalled) && first.swap(false, Ordering::SeqCst) {
+                    stream.write_all(begun).await.expect("the answer begins");
+                    arrived.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                if path == "/api/auth.test" {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let answer = slack_answer(&json!({
+                    "ok": true, "channel": "c0123abc", "ts": POSTED, "user_id": BOT_USER,
+                    "team_id": TEAM, "url": "https://example.slack.com/",
+                    "permalink": "https://example.slack.com/x"
+                }));
+                stream.write_all(&answer).await.expect("the answer is sent");
+            });
+        }
+    });
+    Stall { base, reached }
+}
+
+fn ending(exported: &SpanSink, method: &str) -> Option<String> {
+    outcomes(exported)
+        .into_iter()
+        .find_map(|(called, outcome)| (called == method).then_some(outcome))
+}
+
+#[tokio::test]
+async fn a_stalled_history_read_ends_as_a_timeout_at_the_turns_own_deadline() {
+    let (provider, exported, _guard) = exporting();
+    let slack_api = stalling("/api/conversations.history", b"");
+    let directory = temporary();
+    let journal = temporary();
+    let registered = ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        Vec::new(),
+        BTreeMap::new(),
+        None,
+        Some("alice".parse().unwrap()),
+    );
+    let (broker, _observed) = stub_broker(directory.path(), vec![registered]).await;
+    let runner = journaled_runner(
+        broker,
+        Arc::new(ModelScript::new([answer("answered")])),
+        journal.path(),
+    );
+    tokio::join!(
+        run_session(
+            runner,
+            slack_room_journal::room_route(),
+            slack_room_journal::room_message(
+                "u1",
+                "1700000000.000002",
+                "1700000000.000001",
+                "hello"
+            ),
+            slack(&slack_api.base).driver(),
+        ),
+        slack_api.pass(Duration::from_secs(5)),
+    );
+    provider.force_flush().unwrap();
+    assert_eq!(
+        ending(&exported, "conversations.history").as_deref(),
+        Some("timeout")
+    );
+    provider.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_move_lookup_ends_as_a_timeout_at_the_lookups_deadline() {
+    let (provider, exported, _guard) = exporting();
+    let slack_api = stalling("/api/users.conversations", b"");
+    let driver = slack(&slack_api.base).driver();
+    let conversation = slack_room_journal::room_message("u1", POSTED, POSTED, "").conversation;
+    let marker = crate::transport::MoveMarker {
+        at: POSTED.to_owned(),
+        actor: "U1".to_owned(),
+        history: crate::transport::MoveHistory::All,
+        existing: vec!["U1".to_owned()],
+        new: Vec::new(),
+    };
+    let looked_up = driver
+        .history()
+        .expect("Slack has history")
+        .moved_from(
+            &conversation,
+            &marker,
+            std::time::UNIX_EPOCH,
+            tokio::time::Instant::now() + Duration::from_millis(200),
+        )
+        .await;
+    assert!(
+        matches!(&looked_up, Ok(crate::transport::MoveLookup::Unconfirmed(reason)) if reason == "deadline"),
+        "{looked_up:?}"
+    );
+    provider.force_flush().unwrap();
+    assert_eq!(
+        ending(&exported, "users.conversations").as_deref(),
+        Some("timeout")
+    );
+    provider.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_connection_open_ends_as_a_timeout_at_the_attempts_deadline() {
+    let (provider, exported, _guard) = exporting();
+    let slack_api = stalling("/api/apps.connections.open", b"");
+    let mut transport =
+        crate::transport::recovery::RecoveringTransport::new(Box::new(slack(&slack_api.base)));
+    let connecting = async {
+        tokio::select! {
+            _ = transport.connect() => panic!("the socket never opens"),
+            () = async {
+                while ending(&exported, "apps.connections.open").is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } => {}
+        }
+    };
+    tokio::join!(connecting, slack_api.pass(Duration::from_millis(29_600)));
+    assert_eq!(
+        ending(&exported, "apps.connections.open").as_deref(),
+        Some("timeout")
+    );
+    provider.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn a_body_that_never_finishes_decides_the_outcome_and_keeps_the_status() {
+    let (provider, exported, _guard) = exporting();
+    let slack_api = stalling(
+        "/api/agents.sessions.setStatus",
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\n",
+    );
+    let driver = agent(&slack_api.base).driver();
+    let status = driver.status().expect("the agent experience has a status");
+    let target = target();
+    let (ended, ()) = tokio::join!(
+        crate::progress::bounded(status.set(&target, Status::Working)),
+        slack_api.pass(Duration::from_secs(2)),
+    );
+    ended.expect_err("the body never arrives");
+    provider.force_flush().unwrap();
+    let calls = requests(&exported);
+    assert_eq!(calls.len(), 1);
+    let value = |name| field(&calls[0].attributes, name);
+    assert_eq!(value("outcome").as_deref(), Some("timeout"));
+    assert_eq!(value("http.response.status_code").as_deref(), Some("503"));
+    provider.shutdown().unwrap();
+}
+
+#[test]
+fn a_mid_turn_call_ends_as_a_timeout_at_the_scripts_deadline() {
+    for (capability_name, input, stalled) in [
+        (
+            "chat.slack.message.post",
+            json!({"text": "one"}),
+            "/api/chat.postMessage",
+        ),
+        (
+            "chat.slack.message.post",
+            json!({"text": "one"}),
+            "/api/chat.getPermalink",
+        ),
+        (
+            "chat.slack.message.permalink",
+            json!({"ts": POSTED}),
+            "/api/chat.getPermalink",
+        ),
+        (
+            "chat.slack.asset.import",
+            json!({"message_ts": POSTED, "file_id": "F0123"}),
+            "/api/conversations.replies",
+        ),
+    ] {
+        let (provider, exported, _guard) = exporting();
+        let runtime = tracing::dispatcher::get_default(message_traces::dispatched_runtime);
+        runtime.block_on(async {
+            let slack_api = stalling(stalled, b"");
+            let listing = || {
+                ResponseEnvelope::capabilities(
+                    vec![capability("cli-probe.upper"), capability(capability_name)],
+                    vec!["probe".into(), "chat".into()],
+                    BTreeMap::new(),
+                )
+            };
+            let proposal = ResponseEnvelope::command_run(
+                serde_json::from_value(json!({
+                    "outcome": "proposed", "capability": capability_name, "input": input
+                }))
+                .unwrap(),
+            );
+            let directory = temporary();
+            let (broker, _) = stub_broker(
+                directory.path(),
+                vec![
+                    listing(),
+                    proposal,
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                    listing(),
+                ],
+            )
+            .await;
+            let model = ModelScript::new([script_call("chat slack message"), answer("two")]);
+            let mut route = persistent_route(model_config(), window());
+            route.script_timeout = Duration::from_millis(700);
+            run_settled(
+                runner(broker, model, 4),
+                route,
+                owned_slack_message("Count to two", false),
+                slack(&slack_api.base).driver(),
+            )
+            .await;
+        });
+        drop(runtime);
+        provider.force_flush().unwrap();
+        assert_eq!(
+            ending(&exported, stalled.trim_start_matches("/api/")).as_deref(),
+            Some("timeout"),
+            "{capability_name} {stalled}"
+        );
+        provider.shutdown().unwrap();
+    }
 }

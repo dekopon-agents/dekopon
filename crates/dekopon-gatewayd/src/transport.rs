@@ -25,6 +25,7 @@ use futures_util::future::BoxFuture;
 use thiserror::Error;
 
 pub(crate) mod check;
+pub(crate) mod deadline;
 pub(crate) mod discord;
 #[cfg(feature = "fauxlack")]
 pub(crate) mod fauxlack;

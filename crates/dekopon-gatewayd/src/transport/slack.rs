@@ -4213,7 +4213,7 @@ async fn timed<T>(
     deadline: tokio::time::Instant,
     request: impl std::future::Future<Output = Result<T, TransportError>>,
 ) -> Result<Option<T>, TransportError> {
-    match tokio::time::timeout_at(deadline, request).await {
+    match super::deadline::by(deadline, request).await {
         Ok(answered) => answered.map(Some),
         Err(_elapsed) => Ok(None),
     }
