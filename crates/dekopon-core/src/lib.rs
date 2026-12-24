@@ -426,6 +426,8 @@ pub enum SecretSinkKind {
     HttpHeader,
     VmPrecondition,
     VmEgressProfile,
+    #[serde(rename = "none")]
+    Nothing,
 }
 
 impl fmt::Display for SecretSinkKind {
@@ -437,6 +439,7 @@ impl fmt::Display for SecretSinkKind {
             Self::HttpHeader => "httpHeader",
             Self::VmPrecondition => "vmPrecondition",
             Self::VmEgressProfile => "vmEgressProfile",
+            Self::Nothing => "none",
         })
     }
 }

@@ -25,7 +25,7 @@ use crate::{
     },
     progress::{
         KeepAlive, StopCause, UNDELIVERED_REPLY, UndeliveredAnswer,
-        adapter::{EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
+        adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         card::{Cards, Surface},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
@@ -462,6 +462,11 @@ impl ProgressPolicy {
         let adapter = Arc::new(ProgressAdapter::new(
             inputs.tracking.clone(),
             inputs.transport.clone(),
+            CallLines {
+                driver: Arc::clone(&inputs.driver),
+                reply: inputs.reply.clone(),
+                trace: dekopon_agent::session_trace_parent().trace(),
+            },
             events_tx,
             text_tx,
             Arc::clone(&counters),

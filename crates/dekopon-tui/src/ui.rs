@@ -15,7 +15,7 @@ use crate::app::{App, Mode, Pane};
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
     let [header, tabs, body, status] = Layout::vertical([
-        Constraint::Length(6),
+        Constraint::Length(5),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(2),

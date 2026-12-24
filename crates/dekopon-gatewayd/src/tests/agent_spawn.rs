@@ -268,7 +268,9 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
     assert_eq!(
         refusals,
         [
-            format!("{ACTION}: denied: secret-denied\n{hint}\n[exit code: 126]"),
+            format!(
+                "{ACTION}: denied: this login isn't open to the person asking\n{hint}\n[exit code: 126]"
+            ),
             format!(
                 "dekopon-shell: dekopon: {ACTION} isn't granted in this chat. Granted here: {INSPECT}, {MODELS}. `dekopon --help` shows command syntax.\n{hint}\n[exit code: 127]"
             ),

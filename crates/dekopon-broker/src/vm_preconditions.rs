@@ -4,8 +4,8 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    BoundCredential, HttpConfigurationError, VmLogin, VmLoginRefusal, is_vm_exec_path,
-    vm_login_message,
+    BoundCredential, HttpConfigurationError, LOGIN_CLOSED, VmLogin, VmLoginRefusal,
+    is_vm_exec_path, vm_login_message,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
@@ -18,7 +18,7 @@ use tracing::Instrument as _;
 
 use crate::{
     Broker, CredentialFailure, LoginFailure, SecretResolutionError, SecretUseBinding,
-    warn_unusable_secret,
+    credentials::same_destination, warn_unusable_secret,
 };
 
 const PREFIX: &str = "v1.";
@@ -50,6 +50,8 @@ enum Problem {
     Duplicate,
     #[error("secret-denied (retryable=false)")]
     Denied,
+    #[error("{} (retryable=false)", LOGIN_CLOSED)]
+    Closed,
     #[error(transparent)]
     Signing(VmLoginError),
     #[error("no shared exec scope with runner bearer (retryable=false)")]
@@ -64,6 +66,8 @@ enum Problem {
 enum RunnerFailure {
     #[error("secret-denied (retryable=false)")]
     Denied,
+    #[error("{} (retryable=false)", LOGIN_CLOSED)]
+    Closed,
     #[error("{}", .0.failure)]
     Resolution(#[from] SecretResolutionError),
     #[error("use a runner bearer (retryable=false)")]
@@ -74,6 +78,13 @@ enum RunnerFailure {
     Invalid(#[from] HttpConfigurationError),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LoginAccess {
+    Open,
+    Closed,
+    Unlisted,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Failures {
     runner: Option<RunnerFailure>,
@@ -82,14 +93,18 @@ pub(super) struct Failures {
 
 impl Failures {
     pub(super) fn check(
-        runner_allowed: bool,
+        runner: LoginAccess,
         slots: &[VmPrecondition],
-        mut allowed: impl FnMut(&VmPrecondition) -> bool,
+        mut access: impl FnMut(&VmPrecondition) -> LoginAccess,
     ) -> Self {
-        let mut failures = Self::default();
-        if !runner_allowed {
-            failures.runner = Some(RunnerFailure::Denied);
-        }
+        let mut failures = Self {
+            runner: match runner {
+                LoginAccess::Open => None,
+                LoginAccess::Closed => Some(RunnerFailure::Closed),
+                LoginAccess::Unlisted => Some(RunnerFailure::Denied),
+            },
+            ..Self::default()
+        };
         if slots.is_empty() {
             failures.slots.insert(Problem::Empty, Vec::new());
         }
@@ -111,13 +126,12 @@ impl Failures {
                     .or_default()
                     .push(index);
             }
-            if !allowed(slot) {
-                failures
-                    .slots
-                    .entry(Problem::Denied)
-                    .or_default()
-                    .push(index);
-            }
+            let problem = match access(slot) {
+                LoginAccess::Open => continue,
+                LoginAccess::Closed => Problem::Closed,
+                LoginAccess::Unlisted => Problem::Denied,
+            };
+            failures.slots.entry(problem).or_default().push(index);
         }
         failures
     }
@@ -149,16 +163,13 @@ impl Failures {
 }
 
 fn shared_exec_scope(bearer: &SecretUseGrant, bindings: &[&SecretUseBinding]) -> bool {
-    fn host(authority: &str) -> &str {
-        authority.strip_suffix(":443").unwrap_or(authority)
-    }
     if !bearer.allowed_methods.iter().any(|method| method == "POST")
         || !bearer.allowed_hosts.iter().any(|runner| {
             bindings.iter().all(|binding| {
                 binding
                     .allowed_hosts
                     .iter()
-                    .any(|login| host(login).eq_ignore_ascii_case(host(runner)))
+                    .any(|login| same_destination(login, runner))
             })
         })
     {

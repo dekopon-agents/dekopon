@@ -502,7 +502,7 @@ impl SessionGate {
             entry.plan.post()
                 && entry.message.message_id.native_id() == Some(id)
                 && entry.message.subject == late.subject
-                && same_native_conversation(&entry.message.conversation, &late.conversation)
+                && same_conversation(&entry.message.conversation, &late.conversation)
         });
         let (after, route, who) = if let Some((index, post)) = waiting
             && let Some(who) = post.plan.starts()
