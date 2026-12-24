@@ -8,9 +8,10 @@ use dekopon_agent::{ProgressEvent, ProgressSink as _};
 
 const ROOT: &str = "1700000000.000001";
 const POSTED: &str = "1700000000.000100";
-const PAUSE: Duration = Duration::from_secs(30);
+pub(super) const PAUSE: Duration = Duration::from_secs(30);
 
-enum Reply {
+#[derive(Clone)]
+pub(super) enum Reply {
     Taken,
     Throttled,
     ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
@@ -25,14 +26,14 @@ fn throttled(wait: Duration) -> String {
     )
 }
 
-struct ScriptedSlack {
-    base: String,
-    calls: Arc<Mutex<Vec<(String, Value)>>>,
+pub(super) struct ScriptedSlack {
+    pub(super) base: String,
+    pub(super) calls: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl ScriptedSlack {
     // `script` answers the nth call of a method, counted from one.
-    fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+    pub(super) fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         listener
             .set_nonblocking(true)
@@ -66,7 +67,8 @@ impl ScriptedSlack {
                         Reply::Taken => (
                             "200 OK\r\n".to_owned(),
                             json!({
-                                "ok": true, "channel": body["channel"], "ts": POSTED, "messages": []
+                                "ok": true, "channel": body["channel"], "messages": [],
+                                "ts": format!("1700000000.{:06}", 99 + nth),
                             }),
                         ),
                         Reply::Throttled => (throttled(PAUSE), Value::Null),
@@ -95,7 +97,7 @@ impl ScriptedSlack {
         Self { base, calls }
     }
 
-    fn of(&self, method: &str) -> Vec<Value> {
+    pub(super) fn of(&self, method: &str) -> Vec<Value> {
         self.calls
             .lock()
             .iter()
@@ -104,7 +106,7 @@ impl ScriptedSlack {
             .collect()
     }
 
-    async fn reached(&self, method: &str, count: usize) {
+    pub(super) async fn reached(&self, method: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.of(method).len() < count {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -115,18 +117,18 @@ impl ScriptedSlack {
     }
 }
 
-async fn pass(time: Duration) {
+pub(super) async fn pass(time: Duration) {
     tokio::time::pause();
     tokio::time::advance(time).await;
     tokio::time::resume();
 }
 
 // Long enough for a call that was going to be made to reach the mock.
-async fn settle() {
+pub(super) async fn settle() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
-fn target(channel: &str) -> LivenessTarget {
+pub(super) fn target(channel: &str) -> LivenessTarget {
     LivenessTarget::Slack {
         channel_id: channel.to_owned(),
         thread_ts: ROOT.to_owned(),
