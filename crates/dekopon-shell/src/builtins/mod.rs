@@ -709,7 +709,7 @@ mod tests {
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
             run(&format!("{} --help", xargs::NAME)).output,
-            "xargs: -I -n"
+            format!("xargs: {}", xargs::HELP)
         );
         assert_eq!(
             run("[ --help").output,

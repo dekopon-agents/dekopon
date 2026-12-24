@@ -534,8 +534,8 @@ async fn deferred_redirects_transfer_their_bytes_to_the_spool_once() {
     }
     check_copy(
         &format!("{source} | base64 >&2"),
-        &STANDARD.encode(&input),
-        "21,845,336 bytes, 1 lines; the first 16,777,216 bytes are in",
+        &(STANDARD.encode(&input) + "\n"),
+        "21,845,337 bytes, 1 lines; the first 16,777,216 bytes are in",
     )
     .await;
 }

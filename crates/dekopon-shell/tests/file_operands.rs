@@ -450,7 +450,7 @@ fn head_reads_the_start_of_a_file_past_the_read_limit_and_tail_relays_the_limit(
 #[test]
 fn a_file_operand_neither_consumes_nor_forwards_the_pipe_before_it() {
     let (outcome, proposals) = run("echo piped | { wc -l unended.txt; cat; }");
-    assert_eq!(outcome.output, "2\npiped", "{outcome:?}");
+    assert_eq!(outcome.output, "1\npiped", "{outcome:?}");
     assert_eq!(proposals, [json!({"path": "unended.txt"})]);
 }
 
@@ -500,8 +500,10 @@ fn sipping_commands_print_what_gnu_prints_over_a_buffer_and_a_file() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     for (index, (command, input, expected, status)) in SIPS.iter().enumerate() {
         let file = format!("sip-{index}");
-        let want = format!("{}\n{status}", STANDARD.encode(expected));
-        let exit = "s=${PIPESTATUS[0]}; echo; echo $s";
+        let encoded = STANDARD.encode(expected);
+        let end = if expected.is_empty() { "" } else { "\n" };
+        let want = format!("{encoded}{end}{status}");
+        let exit = "echo ${PIPESTATUS[0]}";
         let (named, proposals) = run(&format!("{command} {file} | base64; {exit}"));
         assert_eq!(named.output, want, "{command} on a file");
         assert_eq!(proposals, [json!({"path": file})], "{command}");

@@ -990,11 +990,7 @@ impl<'a> Lexer<'a> {
         let pending = std::mem::take(&mut self.pending_here_docs);
         for specification in pending {
             let body_line = self.line;
-            let mut body = self.read_here_doc_body(&specification)?;
-            // Values in this shell are not newline-terminated, so the last body line's newline is
-            // dropped; keeping it would print an extra trailing blank line bash's heredoc does not
-            // produce.
-            body.pop();
+            let body = self.read_here_doc_body(&specification)?;
             let parts = if specification.expand {
                 Self::interpolate_here_doc_body(&body, body_line, specification.depth)?
             } else if body.is_empty() {
@@ -2060,7 +2056,7 @@ mod tests {
     fn a_here_document_body_is_literal_text() {
         assert_eq!(
             here_doc_body("cat <<EOF\nchat-asset:3\nEOF\n").parts,
-            [WordPart::Literal("chat-asset:3".to_owned())]
+            [WordPart::Literal("chat-asset:3\n".to_owned())]
         );
     }
 
@@ -2461,10 +2457,14 @@ mod tests {
         let body = here_doc_body("cat <<EOF\n$'a\\tb' $\"hello\"\nEOF\n");
         assert_eq!(
             body.parts,
-            vec![WordPart::Literal(r#"$'a\tb' $"hello""#.to_owned())]
+            vec![WordPart::Literal("$'a\\tb' $\"hello\"\n".to_owned())]
         );
         let body = here_doc_body("cat <<EOF\n${z:-$'a'}\nEOF\n");
-        let [WordPart::Parameter(Parameter::Named { modifier, .. })] = body.parts.as_slice() else {
+        let [
+            WordPart::Parameter(Parameter::Named { modifier, .. }),
+            WordPart::Literal(_),
+        ] = body.parts.as_slice()
+        else {
             panic!("expected one parameter, found {:?}", body.parts);
         };
         assert_eq!(
@@ -2626,7 +2626,7 @@ mod tests {
         let body = here_doc_body("cat <<EOF\nhello\nthere\nEOF\n");
         assert_eq!(
             body.parts,
-            vec![WordPart::Literal("hello\nthere".to_owned())]
+            vec![WordPart::Literal("hello\nthere\n".to_owned())]
         );
     }
 
@@ -2643,6 +2643,7 @@ mod tests {
                     modifier: Modifier::None,
                     length: false,
                 }),
+                WordPart::Literal("\n".to_owned()),
             ]
         );
 
@@ -2654,7 +2655,7 @@ mod tests {
             let literal = here_doc_body(source);
             assert_eq!(
                 literal.parts,
-                vec![WordPart::Literal("id=$id".to_owned())],
+                vec![WordPart::Literal("id=$id\n".to_owned())],
                 "{source}"
             );
         }
@@ -2665,14 +2666,14 @@ mod tests {
         let body = here_doc_body("cat <<EOF\n{\"a\": \"\\\"x\\\"\"}\nEOF\n");
         assert_eq!(
             body.parts,
-            vec![WordPart::Literal("{\"a\": \"\\\"x\\\"\"}".to_owned())]
+            vec![WordPart::Literal("{\"a\": \"\\\"x\\\"\"}\n".to_owned())]
         );
     }
 
     #[test]
     fn a_dash_here_document_strips_leading_tabs_from_body_and_terminator() {
         let body = here_doc_body("cat <<-EOF\n\t\tindented\n\tEOF\n");
-        assert_eq!(body.parts, vec![WordPart::Literal("indented".to_owned())]);
+        assert_eq!(body.parts, vec![WordPart::Literal("indented\n".to_owned())]);
 
         assert!(tokenize("cat <<-EOF\nbody\n    EOF\n").is_err());
     }
@@ -2701,8 +2702,8 @@ mod tests {
         assert_eq!(
             bodies,
             vec![
-                vec![WordPart::Literal("first".to_owned())],
-                vec![WordPart::Literal("second".to_owned())],
+                vec![WordPart::Literal("first\n".to_owned())],
+                vec![WordPart::Literal("second\n".to_owned())],
             ]
         );
     }
