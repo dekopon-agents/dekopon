@@ -16,7 +16,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 [dependencies]
 dekopon-core.workspace = true
 dekopon-concurrency.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 tokio.workspace = true
 
 [dev-dependencies]

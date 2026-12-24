@@ -689,11 +689,26 @@ fn a_max_value_bytes_sized_input_passes() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_jq_worker_starts_with_an_empty_environment() {
+fn a_script_and_its_jq_worker_start_with_only_their_markers() {
     const SYNTHETIC: &str = "DEKOPON_TEST_SYNTHETIC_PARENT_SECRET";
 
     struct WorkerEnvironment {
-        observed: Mutex<Option<Vec<u8>>>,
+        observed: Mutex<Option<[Vec<u8>; 2]>>,
+    }
+
+    fn child_of(parent: &str) -> Option<(String, Vec<u8>)> {
+        let worker = std::path::Path::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
+            .canonicalize()
+            .unwrap();
+        std::fs::read_dir("/proc").unwrap().find_map(|entry| {
+            let process = entry.ok()?.path();
+            let stat = std::fs::read_to_string(process.join("stat")).ok()?;
+            let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            (ppid == parent && std::fs::read_link(process.join("exe")).ok()? == worker)
+                .then_some(())?;
+            let environ = std::fs::read(process.join("environ")).ok()?;
+            Some((process.file_name()?.to_str()?.to_owned(), environ))
+        })
     }
 
     impl CapabilityInvoker for WorkerEnvironment {
@@ -708,26 +723,30 @@ fn a_jq_worker_starts_with_an_empty_environment() {
         ) -> CapabilityCallResult {
             CapabilityCallResult::NotFound
         }
-        fn note(&self, _: &str, _: Option<Duration>) {
-            let worker = std::path::Path::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
-                .canonicalize()
-                .unwrap();
-            let parent = std::process::id().to_string();
-            let found = std::fs::read_dir("/proc").unwrap().find_map(|entry| {
-                let process = entry.ok()?.path();
-                let stat = std::fs::read_to_string(process.join("stat")).ok()?;
-                let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-                (ppid == parent && std::fs::read_link(process.join("exe")).ok()? == worker)
-                    .then(|| std::fs::read(process.join("environ")).ok())?
-            });
-            *self.observed.lock() = found;
+        fn command_words(&self) -> Vec<String> {
+            vec!["look".to_owned()]
+        }
+        // The script waits for this answer, so its `jq` is still running.
+        fn run(
+            &self,
+            _: dekopon_shell::RunCall,
+            streams: dekopon_shell::Streams,
+            _: &dekopon_process::TreeContext,
+        ) -> dekopon_shell::RunResult {
+            *self.observed.lock() = child_of(&std::process::id().to_string())
+                .and_then(|(script, environ)| Some([environ, child_of(&script)?.1]));
+            dekopon_shell::render_command(streams, "", String::new(), 0)
         }
     }
 
     if std::env::var_os(SYNTHETIC).is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_jq_worker_starts_with_an_empty_environment"])
+            .args([
+                "--exact",
+                "a_script_and_its_jq_worker_start_with_only_their_markers",
+            ])
             .env(SYNTHETIC, "synthetic-parent-value")
+            .env_remove("TMPDIR")
             .output()
             .unwrap();
         dekopon_test_support::assert_child_test_passed(&output);
@@ -750,16 +769,23 @@ fn a_jq_worker_starts_with_an_empty_environment() {
         shell_threads(),
     )
     .run(
-        "jq -n 'range(1000000000)' | { read first; progress \"$first\"; head -1; }",
+        "jq -n 'range(1000000000)' | { read first; look; }",
         &invoker,
     );
     assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
-    let environ = invoker
+    let environs = invoker
         .observed
         .lock()
         .take()
-        .expect("a running jq worker was found");
-    assert_eq!(environ, format!("{JQ_WORKER_MARKER}=1\0").into_bytes());
+        .expect("a running script and its jq worker were found");
+    assert_eq!(
+        environs,
+        [
+            dekopon_core::env_file::SCRIPT_PROCESS_MARKER,
+            JQ_WORKER_MARKER
+        ]
+        .map(|marker| format!("{marker}=1\0").into_bytes())
+    );
 }
 
 #[test]
