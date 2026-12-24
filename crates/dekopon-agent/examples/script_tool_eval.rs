@@ -805,6 +805,10 @@ impl<I: CapabilityInvoker> ScriptRuntime for Recording<I> {
         self.shell.capability_calls_used()
     }
 
+    fn fs_put_available(&self) -> bool {
+        self.shell.fs_put_available()
+    }
+
     fn command_words(&self) -> Vec<String> {
         self.shell.command_words()
     }

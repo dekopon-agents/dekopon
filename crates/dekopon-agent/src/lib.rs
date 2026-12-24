@@ -109,6 +109,10 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
         self.invoker.questions()
     }
 
+    fn fs_put_available(&self) -> bool {
+        self.invoker.has_command_word("fs") && self.invoker.is_granted("fs.write")
+    }
+
     fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
         let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
             .with_cancel(self.invoker.cancel_signals());
