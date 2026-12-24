@@ -100,6 +100,7 @@ pub(crate) const BUSY_REPLY: &str = "Hands full with another request, and I didn
 pub(crate) const FAILURE_REPLY: &str = "Stopped: something broke on my side, not yours. Try once more. If it happens again, tell my operator. Anything I already did was not undone.";
 pub(crate) const UNREPORTED_WORK_REPLY: &str = "I did some real work but lost track of how it ended. Check what changed before you ask again, so nothing happens twice.";
 pub(crate) const STOPPED_REPLY: &str = "Stopped. Anything I already did was not undone.";
+pub(crate) const NOTHING_RUNNING_REPLY: &str = "Nothing of yours is running here.";
 pub(crate) const WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.";
 pub(crate) const MODEL_PROVIDER_REPLY: &str = "Stopped: the model provider is having trouble and I couldn't get an answer out of it. That's on their side, not yours. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long to answer. That's on the provider's side. Try again, or ask for a smaller piece. Anything I already did was not undone.";
@@ -969,6 +970,7 @@ pub(crate) enum Taken {
 
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
+    pub cancelled: BTreeSet<String>,
     pub dropped: Vec<FollowUp>,
 }
 
@@ -1347,27 +1349,16 @@ impl SessionGate {
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
+            cancelled: BTreeSet::new(),
             dropped: Vec::new(),
         };
-        let key = request.place.key();
-        let group = request
-            .subject
-            .parse::<dekopon_core::Subject>()
-            .ok()
-            .filter(|subject| subject.namespace() == dekopon_core::Namespace::Slack)
-            .and_then(|subject| {
-                let team = subject.tenant()?;
-                let (room, _) = key.split_once(':')?;
-                Some(crate::transport::slack::group_scope(team, room))
-            });
-        let mut entries = self.in_flight.lock();
-        for conversation_id in std::iter::once(key).chain(group) {
-            let Some(Holder::Session(mailbox)) =
-                entries.get_mut(&(request.transport.clone(), conversation_id))
-            else {
-                continue;
-            };
-            mailbox.stop_native(request, scope, &mut outcome);
+        for ((transport, _), holder) in self.in_flight.lock().iter_mut() {
+            match holder {
+                Holder::Session(mailbox) if *transport == request.transport => {
+                    mailbox.stop_native(request, scope, &mut outcome);
+                }
+                Holder::Session(_) | Holder::Probe => {}
+            }
         }
         outcome
     }
@@ -1421,6 +1412,7 @@ impl Mailbox {
             } else if running.lead.person.canonical() != request.subject {
                 CancelOutcome::OtherSubject
             } else if running.cancellation.cancel_for_owner(request.via) {
+                outcome.cancelled.insert(running.native_conversation.key());
                 CancelOutcome::Cancelled
             } else if running.cancellation.is_cancelled() {
                 CancelOutcome::AlreadyCancelled

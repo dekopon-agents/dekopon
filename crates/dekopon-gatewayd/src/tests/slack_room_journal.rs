@@ -5885,7 +5885,7 @@ async fn check_interrupted_answer(
         thread_ts: root.into(),
         message_ts: root.into(),
         initiator_user_id: "U1".into(),
-        conversation_id: stop.place.key(),
+        conversation_id: msg.conversation.key(),
     });
     let (capture, _subscriber) = capture_spans();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -6040,7 +6040,10 @@ fn check_interrupted_posts(
         assert_eq!(path, "/api/chat.postMessage");
         let button = &control["blocks"][1]["elements"][0];
         assert_eq!(button["text"]["text"], "Stop");
-        assert_eq!(button["value"], stop.place.key());
+        assert!(matches!(
+            &stop.place,
+            crate::transport::StopPlace::Conversation(place) if button["value"] == place.key()
+        ));
     }
     let parts = match interruption {
         Interruption::Stop | Interruption::SingleRateLimit => 1,

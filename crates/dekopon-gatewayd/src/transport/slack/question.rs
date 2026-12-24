@@ -240,8 +240,9 @@ impl SlackReplier {
         &self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
-    ) -> Option<Vec<Value>> {
-        let mut edits = None;
+    ) -> (usize, Vec<Value>) {
+        let mut closed_now = 0;
+        let mut edits = Vec::new();
         for (_, state) in &mut self.questions.lock().entries {
             let task = match state {
                 State::Posting { task, .. }
@@ -254,7 +255,7 @@ impl SlackReplier {
             {
                 continue;
             }
-            let edits = edits.get_or_insert_with(Vec::new);
+            closed_now += 1;
             *state = match state {
                 State::Open { timestamp, task } => {
                     edits.push(closed(
@@ -272,7 +273,7 @@ impl SlackReplier {
                 State::Stopped | State::Closed => continue,
             };
         }
-        edits
+        (closed_now, edits)
     }
 
     pub(crate) fn answer_question(
