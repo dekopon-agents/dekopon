@@ -46,12 +46,10 @@ impl CallBudget<'_> {
             ..self.call.clone()
         };
         match options.spending {
-            Spending::WithinBudget => self
-                .metering
-                .admit(call, self.estimate)
-                .map_err(InferenceError::OverBudget),
-            Spending::PastLimit => Ok(self.metering.admit_past_limit(call, self.estimate)),
+            Spending::WithinBudget => self.metering.admit(call, self.estimate),
+            Spending::PastLimit => self.metering.admit_past_limit(call, self.estimate),
         }
+        .map_err(InferenceError::from)
     }
 }
 
@@ -80,7 +78,8 @@ pub(crate) fn settle(
                 | InferenceError::Authentication(_)
                 | InferenceError::Attachment(_)
                 | InferenceError::RateLimited(_)
-                | InferenceError::OverBudget(_) => Outcome::NotSent,
+                | InferenceError::OverBudget(_)
+                | InferenceError::Unsaved(_) => Outcome::NotSent,
                 InferenceError::Cancelled => Outcome::Cancelled,
                 InferenceError::DeadlineExceeded
                 | InferenceError::Transport(_)
@@ -164,7 +163,8 @@ impl InferenceError {
             | Self::Attachment(_)
             | Self::Authentication(_)
             | Self::Cancelled
-            | Self::OverBudget(_) => false,
+            | Self::OverBudget(_)
+            | Self::Unsaved(_) => false,
         }
     }
 
@@ -245,7 +245,8 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         | InferenceError::Authentication(_)
         | InferenceError::DeadlineExceeded
         | InferenceError::Cancelled
-        | InferenceError::OverBudget(_) => return None,
+        | InferenceError::OverBudget(_)
+        | InferenceError::Unsaved(_) => return None,
     };
     Some(retry_after.unwrap_or_default())
 }

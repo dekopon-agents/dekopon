@@ -191,7 +191,8 @@ impl StopCause {
             | InferenceError::Protocol(_)
             | InferenceError::Attachment(_)
             | InferenceError::Cancelled
-            | InferenceError::OverBudget(_) => ModelReply::Failed(FAILURE_REPLY),
+            | InferenceError::OverBudget(_)
+            | InferenceError::Unsaved(_) => ModelReply::Failed(FAILURE_REPLY),
         };
         Self::Model(kind, reply)
     }

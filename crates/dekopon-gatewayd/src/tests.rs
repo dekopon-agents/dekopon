@@ -209,6 +209,7 @@ mod text_bounds;
 #[path = "tests/thread_budget.rs"]
 mod thread_budget;
 mod thread_claims;
+mod token_budgets;
 mod transport_config;
 mod transport_startup;
 mod transport_supervision;

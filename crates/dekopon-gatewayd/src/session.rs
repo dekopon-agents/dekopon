@@ -6500,7 +6500,8 @@ impl SessionError {
                 | InferenceErrorKind::Attachment
                 | InferenceErrorKind::DeadlineExceeded
                 | InferenceErrorKind::Cancelled
-                | InferenceErrorKind::OverBudget => false,
+                | InferenceErrorKind::OverBudget
+                | InferenceErrorKind::Unsaved => false,
             },
             Self::BrokerClient(_)
             | Self::BrokerLeg(_)
