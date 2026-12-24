@@ -6,13 +6,13 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_broker::{IssuedToken, VmLoginError};
+use dekopon_broker::{IssuedToken, VmLoginError, is_exact_https_origin};
 pub(crate) use dekopon_broker_protocol::gateway_control::thumbprint;
 use dekopon_broker_protocol::gateway_control::{
     ConfirmedKey, ControlKey, KeySet, Refusal,
     jwks::{FetchError, Location, PublishedKeys, valid_issuer},
 };
-use dekopon_core::{FileHygieneError, FileTier, SecretBytes, read_trusted_file};
+use dekopon_core::{FileHygieneError, FileTier, SecretBytes, SecretDrn, read_trusted_file};
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::Url;
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -134,6 +134,47 @@ pub(crate) struct SignedJwtConfig {
     claims: PersonaClaims,
 }
 
+enum Audience {
+    Exact(String),
+    Family { domain: String },
+}
+
+impl Audience {
+    fn parse(aud: &str) -> Result<Self, SignedJwtConfigError> {
+        if let Some(domain) = aud.strip_prefix("https://*.") {
+            if is_whole_labels(domain) && is_exact_https_origin(&format!("https://site.{domain}")) {
+                return Ok(Self::Family {
+                    domain: domain.to_owned(),
+                });
+            }
+        // `*` is an ordinary host character to the URL parser.
+        } else if is_exact_https_origin(aud) && !aud.contains('*') {
+            return Ok(Self::Exact(aud.to_owned()));
+        }
+        Err(SignedJwtConfigError::Audience)
+    }
+}
+
+fn is_whole_labels(text: &str) -> bool {
+    text.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
+fn is_site_of(site: &str, domain: &str) -> bool {
+    is_exact_https_origin(site)
+        && site
+            .strip_prefix("https://")
+            .and_then(|host| host.strip_suffix(domain))
+            .and_then(|host| host.strip_suffix('.'))
+            .is_some_and(is_whole_labels)
+}
+
+pub(crate) struct SignedSite<'a>(&'a str);
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersonaClaims {
@@ -153,7 +194,9 @@ pub enum SignedJwtConfigError {
     Ttl,
     #[error("signedJwt iss must be an absolute HTTPS URL")]
     Issuer,
-    #[error("signedJwt aud must be one exact HTTPS origin")]
+    #[error(
+        "signedJwt aud must be one exact HTTPS origin, or a family of them such as https://*.site.example"
+    )]
     Audience,
     #[error("signedJwt kid is derived from privateKey; remove the kid field")]
     KidRemoved,
@@ -236,6 +279,7 @@ pub(crate) struct SelfSignedIssuer {
     key: GithubAppKey,
     kid: String,
     publication: Publication,
+    audience: Audience,
     config: SignedJwtConfig,
 }
 
@@ -272,6 +316,17 @@ impl Publication {
     }
 }
 
+impl JwtSource {
+    pub(crate) fn audience_problem(&self) -> Option<SignedJwtConfigError> {
+        match self {
+            Self::Persona(config) if !config.aud.contains("{{") => {
+                Audience::parse(&config.aud).err()
+            }
+            Self::Persona(_) | Self::Control(_) => None,
+        }
+    }
+}
+
 impl SelfSignedIssuer {
     pub(crate) fn open(
         config: SignedJwtConfig,
@@ -285,11 +340,9 @@ impl SelfSignedIssuer {
         if !Url::parse(&config.iss).is_ok_and(|url| url.scheme() == "https" && url.has_host()) {
             errors.push(SignedJwtConfigError::Issuer);
         }
-        if !Url::parse(&config.aud).is_ok_and(|url| {
-            url.scheme() == "https" && url.origin().ascii_serialization() == config.aud
-        }) {
-            errors.push(SignedJwtConfigError::Audience);
-        }
+        let audience = Audience::parse(&config.aud)
+            .map_err(|error| errors.push(error))
+            .ok();
         if [
             &config.claims.sub,
             &config.claims.org,
@@ -310,6 +363,9 @@ impl SelfSignedIssuer {
             digest,
             errors,
         )?;
+        let Some(audience) = audience else {
+            return Err(vec![SignedJwtConfigError::Audience]);
+        };
         let components = key.components();
         let n = URL_SAFE_NO_PAD.encode(&components.n);
         let e = URL_SAFE_NO_PAD.encode(&components.e);
@@ -317,15 +373,45 @@ impl SelfSignedIssuer {
             key,
             kid: thumbprint(&n, &e),
             publication,
+            audience,
             config,
         })
+    }
+
+    pub(crate) fn site<'a>(
+        &'a self,
+        secret: &SecretDrn,
+        site: Option<&'a str>,
+    ) -> Result<SignedSite<'a>, VmLoginError> {
+        match (&self.audience, site) {
+            (Audience::Exact(aud), None) => Ok(SignedSite(aud)),
+            (Audience::Exact(aud), Some(site)) if site == aud => Ok(SignedSite(aud)),
+            (Audience::Exact(aud), Some(_)) => Err(VmLoginError::OtherSite {
+                secret: secret.clone(),
+                aud: aud.clone(),
+            }),
+            (Audience::Family { domain }, None) => Err(VmLoginError::NoSite {
+                secret: secret.clone(),
+                domain: domain.clone(),
+            }),
+            (Audience::Family { domain }, Some(site)) if is_site_of(site, domain) => {
+                Ok(SignedSite(site))
+            }
+            (Audience::Family { domain }, Some(_)) => Err(VmLoginError::OutsideFamily {
+                secret: secret.clone(),
+                domain: domain.clone(),
+            }),
+        }
     }
 
     #[expect(
         clippy::map_err_ignore,
         reason = "ring errors have no diagnostic detail"
     )]
-    pub(crate) async fn issue(&self) -> Result<IssuedToken, IssueError> {
+    pub(crate) async fn issue(
+        &self,
+        SignedSite(aud): SignedSite<'_>,
+    ) -> Result<IssuedToken, IssueError> {
         if !self.publication.fetch().await?.serves(&self.kid) {
             return Err(IssueError::JwksKidNotServed);
         }
@@ -346,7 +432,7 @@ impl SelfSignedIssuer {
                 "iat": iat,
                 "exp": exp,
                 "jti": jti,
-                "aud": self.config.aud,
+                "aud": aud,
                 "sub": self.config.claims.sub,
                 "org": self.config.claims.org,
                 "role": self.config.claims.role,

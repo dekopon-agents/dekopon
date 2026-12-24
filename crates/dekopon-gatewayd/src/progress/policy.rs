@@ -287,6 +287,12 @@ impl Coordination {
         let failed: &[usize] = match result {
             Ok(()) => &[],
             Err(PostError::Partial { failed }) => failed,
+            Err(PostError::FilesUnclear) => {
+                self.posts
+                    .lock()
+                    .push(PostReceipt::Confirmed(text.to_owned()));
+                return;
+            }
             Err(PostError::Unclear { .. }) => {
                 self.posts.lock().push(PostReceipt::Unclear);
                 return;
@@ -327,7 +333,9 @@ impl Coordination {
 
     fn accept(&self, delivery: &Delivery, text: Option<String>) {
         *self.accepted.lock() = match delivery {
-            Delivery::Delivered | Delivery::MissingAttachments(_) => text,
+            Delivery::Delivered
+            | Delivery::MissingAttachments(_)
+            | Delivery::UnconfirmedAttachments => text,
             Delivery::Stopped { confirmed } | Delivery::Undelivered { confirmed, .. } => {
                 text.filter(|_| *confirmed > 0).map(|mut text| {
                     text.truncate(*confirmed);
@@ -615,9 +623,15 @@ impl ProgressPolicy {
                         tree.remaining(),
                         slack.post_now(&target, reply, &stop, &mut sent),
                     ) => {
-                        result.unwrap_or(Err(PostError::Unclear { cause: "deadline" }))
+                        result.unwrap_or(Err(PostError::Unclear {
+                            cause: "deadline",
+                            files: sent.files,
+                        }))
                     }
-                    () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
+                    () = tree.cancelled() => Err(PostError::Unclear {
+                        cause: "cancelled",
+                        files: sent.files,
+                    }),
                 }
             });
             coordination.record_post(text, files, &outcome);
@@ -846,9 +860,11 @@ pub(crate) enum Delivery {
         confirmed: usize,
         cause: &'static str,
         answer: UndeliveredAnswer,
+        files: PostFate,
     },
     Delivered,
     MissingAttachments(Vec<usize>),
+    UnconfirmedAttachments,
     Partial {
         failed_attachments: Vec<usize>,
         cause: &'static str,
@@ -858,7 +874,7 @@ pub(crate) enum Delivery {
 impl Delivery {
     pub(crate) fn accepted(&self) -> bool {
         match self {
-            Self::Delivered | Self::MissingAttachments(_) => true,
+            Self::Delivered | Self::MissingAttachments(_) | Self::UnconfirmedAttachments => true,
             Self::Partial { .. }
             | Self::Stopped { .. }
             | Self::Undelivered { .. }
@@ -869,7 +885,10 @@ impl Delivery {
 
     pub(crate) fn may_have_landed(&self) -> bool {
         match self {
-            Self::Delivered | Self::MissingAttachments(_) | Self::Partial { .. } => true,
+            Self::Delivered
+            | Self::MissingAttachments(_)
+            | Self::UnconfirmedAttachments
+            | Self::Partial { .. } => true,
             Self::Stopped { confirmed } => *confirmed > 0,
             Self::Undelivered {
                 confirmed, answer, ..
@@ -893,6 +912,7 @@ impl Delivery {
                 rest: false,
                 said,
             },
+            files: PostFate::Refused,
         }
     }
 
@@ -904,7 +924,8 @@ impl Delivery {
             Self::NotDelivered
             | Self::Stopped { .. }
             | Self::Delivered
-            | Self::MissingAttachments(_) => None,
+            | Self::MissingAttachments(_)
+            | Self::UnconfirmedAttachments => None,
         }
     }
 
@@ -924,6 +945,7 @@ impl Delivery {
                     TransportError::Undelivered {
                         confirmed,
                         fate,
+                        files,
                         source,
                     } => {
                         let reason = source.category();
@@ -936,11 +958,13 @@ impl Delivery {
                                 rest: confirmed > 0,
                                 said: UndeliveredAnswer::said(&source),
                             },
+                            files,
                         }
                     }
                     TransportError::AttachmentsMissing { failed } => {
                         Self::MissingAttachments(failed)
                     }
+                    TransportError::AttachmentsUnconfirmed => Self::UnconfirmedAttachments,
                     TransportError::PartialDelivery {
                         failed_attachments,
                         source,
@@ -1981,7 +2005,9 @@ impl Live {
 
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
         match delivery {
-            Delivery::Delivered | Delivery::MissingAttachments(_) => None,
+            Delivery::Delivered
+            | Delivery::MissingAttachments(_)
+            | Delivery::UnconfirmedAttachments => None,
             Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
                 self.cancellation.source().unwrap_or(CancelSource::Operator),
             ))),
@@ -2402,6 +2428,7 @@ impl Live {
         let reply = OutboundReply::with_images(String::new(), images);
         match send_answer(&*self.driver, &self.cancellation, thread, reply).await {
             Delivery::Delivered => Delivery::Delivered,
+            Delivery::UnconfirmedAttachments => Delivery::UnconfirmedAttachments,
             Delivery::Stopped { .. } => {
                 // The stopped line goes under the text, which is already in the chat.
                 self.reply = thread.clone();
@@ -2420,11 +2447,15 @@ impl Live {
                         fate: PostFate::Unconfirmed,
                         ..
                     },
+                files,
                 ..
             } => {
                 let line = may_not_have_attached(&names.join(", "));
                 Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
-                Delivery::MissingAttachments((0..names.len()).collect())
+                match files {
+                    PostFate::Unconfirmed => Delivery::UnconfirmedAttachments,
+                    PostFate::Refused => Delivery::MissingAttachments((0..names.len()).collect()),
+                }
             }
             Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Undelivered { .. } => {
                 Delivery::MissingAttachments((0..names.len()).collect())

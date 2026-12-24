@@ -57,7 +57,7 @@ use crate::github_app::{
 };
 
 use crate::secret_lints::Finding;
-use crate::token_issuer::{Issuer, JwtSource, SignedJwtConfigError};
+use crate::token_issuer::{Issuer, JwtSource, SelfSignedIssuer, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
 pub(crate) mod oauth2;
@@ -735,6 +735,25 @@ impl fmt::Debug for MapResolver {
     }
 }
 
+impl MapResolver {
+    fn vm_issuer(
+        &self,
+        secret: &SecretDrn,
+    ) -> Result<&SelfSignedIssuer, dekopon_broker::VmLoginError> {
+        match self
+            .entries
+            .get(secret)
+            .and_then(|entry| entry.minted.as_deref())
+        {
+            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Ok(issuer),
+            Some(
+                Minted::SignedJwt(Issuer::Control(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
+            )
+            | None => Err(dekopon_broker::VmLoginError::Unavailable),
+        }
+    }
+}
+
 #[async_trait]
 impl SecretResolver for MapResolver {
     fn control_operations(&self, secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
@@ -746,32 +765,31 @@ impl SecretResolver for MapResolver {
         }
     }
 
+    fn check_vm_site(
+        &self,
+        secret: &SecretDrn,
+        site: Option<&str>,
+    ) -> Result<(), dekopon_broker::VmLoginError> {
+        self.vm_issuer(secret)?.site(secret, site).map(drop)
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,
+        site: Option<&str>,
     ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
-        match self
-            .entries
-            .get(secret)
-            .and_then(|entry| entry.minted.as_deref())
-        {
-            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => {
-                issuer.issue().await.map_err(|error| {
-                    dekopon_core::warn_event!(
-                        event: "secret_source_resolution_failed",
-                        class: error.category(),
-                        error: &error,
-                        secret = %secret,
-                        source_kind = "signed-jwt"
-                    );
-                    error.vm_failure()
-                })
-            }
-            Some(
-                Minted::SignedJwt(Issuer::Control(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
-            )
-            | None => Err(dekopon_broker::VmLoginError::Unavailable),
-        }
+        let issuer = self.vm_issuer(secret)?;
+        let site = issuer.site(secret, site)?;
+        issuer.issue(site).await.map_err(|error| {
+            dekopon_core::warn_event!(
+                event: "secret_source_resolution_failed",
+                class: error.category(),
+                error: &error,
+                secret = %secret,
+                source_kind = "signed-jwt"
+            );
+            error.vm_failure()
+        })
     }
 
     async fn egress_profile(
@@ -2060,6 +2078,7 @@ pub(crate) async fn load_shapes(
     let mut seen = BTreeSet::new();
     let mut personas = BTreeSet::new();
     let mut subscriptions = BTreeSet::new();
+    let mut audience_problems = Vec::new();
     let mut ledger = BindingLedger::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
@@ -2098,15 +2117,23 @@ pub(crate) async fn load_shapes(
             ),
             &mut problems,
         );
-        if let (Some(problems), Some(SourceShape::Resolved(source))) =
-            (material_problems.as_deref_mut(), entry.source)
-            && let Err(error) = check_material(entry.drn, source, expected_uid).await
-        {
-            problems.push(error);
+        let Some(SourceShape::Resolved(source)) = entry.source else {
+            continue;
+        };
+        if let Some(problems) = material_problems.as_deref_mut() {
+            if let Err(error) = check_material(entry.drn, source, expected_uid).await {
+                problems.push(error);
+            }
+        } else if let SecretSource::SignedJwt(config) = source {
+            audience_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
+                secret: entry.drn,
+                source,
+            }));
         }
     }
     let bindings = ledger.finish(&mut problems);
-    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    jwt_problems.extend(audience_problems);
     if !jwt_problems.is_empty() {
         return Err(SecretMapError::SignedJwtValidation {
             problems,

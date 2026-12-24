@@ -1347,6 +1347,7 @@ pub enum TransportError {
     Undelivered {
         confirmed: usize,
         fate: PostFate,
+        files: PostFate,
         #[source]
         source: Box<TransportError>,
     },
@@ -1358,6 +1359,8 @@ pub enum TransportError {
     },
     #[error("chat service posted the reply without {} of its attachments", failed.len())]
     AttachmentsMissing { failed: Vec<usize> },
+    #[error("chat service posted the reply but gave no clear answer about its attachments")]
+    AttachmentsUnconfirmed,
     #[error("chat transport connection attempt exceeded its deadline")]
     ConnectTimeout,
     #[error("chat transport recovery exhausted after {failures} failures")]
@@ -1380,11 +1383,7 @@ pub enum TransportError {
     Entropy(#[source] getrandom::Error),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PostFate {
-    Refused,
-    Unconfirmed,
-}
+pub use dekopon_agent::attachment::PostFate;
 
 fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))
@@ -1413,6 +1412,7 @@ impl TransportError {
             Self::Undelivered { .. } => "undelivered",
             Self::PartialDelivery { .. } => "partial-delivery",
             Self::AttachmentsMissing { .. } => "attachments-missing",
+            Self::AttachmentsUnconfirmed => "attachments-unconfirmed",
             Self::Closed => "closed",
             Self::ConnectTimeout => "connect-timeout",
             Self::RecoveryExhausted { .. } => "recovery-exhausted",
