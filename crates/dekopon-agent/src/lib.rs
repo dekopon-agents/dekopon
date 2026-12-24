@@ -1464,7 +1464,7 @@ impl BrokerLeg {
                     || !outcome.removed.is_empty()
                     || !outcome.sent.is_empty()
                 {
-                    "[gateway: capability executed but this embedder has no asset store; received asset effects could not be retained or delivered; do not repeat the paid call]".to_owned()
+                    "[gateway: the command ran, but nothing here can keep the file it made; do not repeat the paid call. A turn in the chat can keep files]".to_owned()
                 } else {
                     String::new()
                 };
@@ -4137,7 +4137,7 @@ mod tests {
             peer.await.unwrap();
             assert_eq!(
                 status,
-                CapabilityCallResult::SucceededWithStderr("[gateway: capability executed but this embedder has no asset store; received asset effects could not be retained or delivered; do not repeat the paid call]\n".to_owned()),
+                CapabilityCallResult::SucceededWithStderr("[gateway: the command ran, but nothing here can keep the file it made; do not repeat the paid call. A turn in the chat can keep files]\n".to_owned()),
                 "effect already completed"
             );
             assert_eq!(stdout, "provider line\n");

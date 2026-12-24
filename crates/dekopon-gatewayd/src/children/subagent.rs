@@ -1,5 +1,8 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,6 +35,7 @@ pub(crate) struct Subagent {
     budget: Duration,
     state: Mutex<State>,
     interrupt: watch::Sender<bool>,
+    answers: AtomicU32,
     stop: CancelHandle,
     end: CancelHandle,
     ended: CancelSignal,
@@ -65,6 +69,7 @@ impl Subagent {
                     },
                 ),
                 interrupt: watch::channel(false).0,
+                answers: AtomicU32::new(0),
                 stop,
                 end,
                 ended,
@@ -75,6 +80,14 @@ impl Subagent {
 
     pub(crate) fn ended(&self) -> CancelSignal {
         self.ended.clone()
+    }
+
+    pub(crate) fn answered(&self) {
+        self.answers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn answers(&self) -> u32 {
+        self.answers.load(Ordering::Acquire)
     }
 
     pub(super) fn model_watch(&self) -> watch::Receiver<bool> {
