@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dekopon_process::{ExitCode, JobId, JobSummary, LimitExceeded, Limits};
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, JobRefusal, JobSeed, JobWait,
+    CapabilityCallResult, CapabilityInvoker, JobControl, JobRefusal, JobSeed, JobWait,
     ScriptOutcome,
 };
+use dekopon_test_support::run_here;
 use parking_lot::{Mutex, MutexGuard};
 
 struct Counting;
@@ -67,14 +68,9 @@ const PEAK_BOUND: usize = 4 * 1024 * 1024;
 const STEPS: u64 = 4 * 1024 * 1024;
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 struct Jobs;
@@ -134,18 +130,15 @@ fn measured(
     measure: impl FnOnce() -> usize,
 ) -> (ScriptOutcome, usize) {
     let threads = shell_threads();
-    let interpreter = Interpreter::new(
-        Limits {
-            max_value_bytes,
-            max_steps: STEPS,
-            ..Limits::default()
-        },
-        threads,
-    );
+    let limits = Limits {
+        max_value_bytes,
+        max_steps: STEPS,
+        ..Limits::default()
+    };
     MARK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     ALLOCATED_MARK.store(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
-    let outcome = interpreter.run(script, &Invoker);
+    let outcome = run_here(script, limits, threads, &Invoker);
     (outcome, measure())
 }
 
@@ -444,8 +437,6 @@ fn indexed_appends_allocate_linearly() {
 }
 
 fn assert_small_objects_stay_text(alone: &Alone, script: &str, check: impl FnOnce(&str)) {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     let (outcome, growth) = peak_growth_within(alone, 4 * 1024 * 1024, script);
     let shown = script.get(..40).unwrap_or(script);
     assert_eq!(

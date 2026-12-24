@@ -12,7 +12,9 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-use crate::{CapabilityCallResult, CapabilityInvoker, CommandRun, Interpreter, ScriptOutcome};
+use crate::{
+    CapabilityCallResult, CapabilityInvoker, CommandRun, ScriptOutcome, in_place::Interpreter,
+};
 use dekopon_process::Limits;
 use serde_json::json;
 

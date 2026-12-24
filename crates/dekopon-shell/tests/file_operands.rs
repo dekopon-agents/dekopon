@@ -74,14 +74,9 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
 ];
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 struct Workspace {
@@ -248,8 +243,6 @@ impl CapabilityInvoker for Workspace {
 }
 
 fn run_in(workspace: &Workspace, script: &str) -> ScriptOutcome {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     Interpreter::new(Limits::default(), shell_threads()).run(script, workspace)
 }
 

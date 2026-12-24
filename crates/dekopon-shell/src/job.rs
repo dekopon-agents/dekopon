@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{ast::Statement, interp::JobScope};
@@ -11,7 +12,7 @@ use dekopon_process::{
     ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, TreeContext,
 };
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Error, PartialEq, Serialize)]
 pub enum JobRefusal {
     #[error("shell thread admission refused: {0:?}")]
     Limit(LimitExceeded),
@@ -23,6 +24,8 @@ pub enum JobRefusal {
     Finished(JobId),
     #[error("background jobs are unavailable")]
     Off,
+    #[error("the gateway could not take this job request; run the command without `&`")]
+    Unserved,
 }
 
 impl From<LimitExceeded> for JobRefusal {
@@ -39,26 +42,39 @@ impl JobRefusal {
             Self::Full { .. } => Some(self.to_string()),
             Self::Limit(LimitExceeded::ShellThreads { .. }) => Some("no thread is free".to_owned()),
             Self::Off => Some("the gateway is shutting down".to_owned()),
-            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) => None,
+            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) | Self::Unserved => None,
         }
     }
 }
 
 pub const FINISHED_JOBS: usize = 256;
 
+#[derive(Deserialize, Serialize)]
 pub struct JobRoom {
     pub free: usize,
     pub maximum: usize,
     pub runtime: Duration,
+    pub calls_left: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl JobRoom {
+    pub(crate) fn none(tree: &TreeContext) -> Self {
+        Self {
+            free: 0,
+            maximum: 0,
+            runtime: tree.remaining(),
+            calls_left: tree.calls().left(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobOutput {
     text: JobText,
     pub receipt: dekopon_core::spool::Receipt,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum JobText {
     Inline(String, Option<Arc<dekopon_core::tool_output::Strategy>>),
     Cut(crate::window::Window),
@@ -178,7 +194,7 @@ impl JobOutput {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobResult {
     pub outcome: JobOutcome,
     pub exit: ExitCode,
@@ -187,7 +203,7 @@ pub struct JobResult {
     pub asset_errors: Vec<String>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum JobRead {
     Running(Box<JobOutput>),
     Finished(Arc<JobResult>),
@@ -202,7 +218,7 @@ impl JobRead {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum JobWait {
     Exited(Arc<JobResult>),
     Interrupted,
@@ -210,6 +226,8 @@ pub enum JobWait {
 
 pub trait JobControl: Send + Sync {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
+
+    fn refresh(&self, _ids: &[JobId]) {}
 
     fn keep_output(
         &self,
@@ -229,11 +247,7 @@ pub trait JobControl: Send + Sync {
     }
 
     fn room(&self, tree: &TreeContext) -> JobRoom {
-        JobRoom {
-            free: 0,
-            maximum: 0,
-            runtime: tree.remaining(),
-        }
+        JobRoom::none(tree)
     }
 
     fn list(&self) -> Vec<JobSummary>;
@@ -379,20 +393,20 @@ impl JobSeed {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Writer {
     Jobs,
     Command,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Change {
     Created,
     Appended,
     Replaced,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct Written {
     pub(crate) by: Writer,
     pub(crate) change: Change,

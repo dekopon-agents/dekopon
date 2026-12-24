@@ -1777,6 +1777,8 @@ mod tests {
 
     use super::current_trace_parent;
 
+    dekopon_test_support::script_worker!();
+
     fn streams() -> (dekopon_shell::Streams, UnixStream) {
         let (writer, reader) = UnixStream::pair().expect("stdout socketpair");
         reader

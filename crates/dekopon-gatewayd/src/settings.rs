@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+use dekopon_agent::meta::ReactionsView;
 use dekopon_broker_protocol::{Conversation, ConversationKind};
 use dekopon_core::PrincipalId;
 use schemars::JsonSchema;
@@ -507,8 +508,10 @@ impl Overrides {
                 (name, StoredOverride { value, status })
             })
             .collect();
+        let mut schema = crate::control::inline_schema::<Values>();
+        schema.remove("$schema");
         View {
-            schema: schemars::schema_for!(Values),
+            schema,
             defaults,
             effective,
             overrides,
@@ -532,6 +535,12 @@ pub(crate) struct Reply {
         description = "The line template for this conversation, kept until the gateway restarts."
     )]
     pub(crate) footer_template: Option<TemplateView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        description = "What a reaction on the agent's answers does in this conversation, by reaction. A change's reply leaves it out."
+    )]
+    pub(crate) reactions_on_my_answers_here: Option<ReactionsView>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]

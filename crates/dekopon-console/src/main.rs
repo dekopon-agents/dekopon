@@ -57,7 +57,8 @@ struct Cli {
     /// Retire idle blocking threads after this duration (default: 10s).
     #[arg(long, env = "DEKOPON_BLOCKING_KEEP_ALIVE", value_name = "DURATION")]
     blocking_keep_alive: Option<humantime::Duration>,
-    /// Maximum native shell threads shared by the process.
+    /// Maximum shell threads in the console: each command a script asks for takes one. A script's own
+    /// process has the same number again for its pipes.
     #[arg(
         long,
         env = "DEKOPON_SHELL_THREADS",
@@ -164,6 +165,10 @@ enum ConsoleError {
     Exit(#[from] dekopon_tui::ConsoleExit),
     #[error("could not start the console runtime")]
     Runtime(#[source] io::Error),
+    #[error("could not locate the console's own executable, which runs its scripts")]
+    Executable(#[source] io::Error),
+    #[error("a program to run scripts in was already supplied")]
+    ExecutableSupplied,
     #[error(transparent)]
     Telemetry(#[from] telemetry::TelemetryError),
     #[error(
@@ -182,7 +187,15 @@ enum ConsoleError {
     StructuredAgent,
 }
 
+dekopon_shell::script_allocator!();
+
 fn main() -> ExitCode {
+    if let Some(code) = dekopon_shell::run_jq_worker_if_requested() {
+        return code;
+    }
+    if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
+        return code;
+    }
     let cli = Cli::parse();
     let builder = runtime_builder(&cli).unwrap_or_else(|error| error.exit());
     let result = match &cli.command {
@@ -550,6 +563,10 @@ fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
 }
 
 fn run_console(cli: &Cli, mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
+    dekopon_shell::set_worker_executable(
+        std::env::current_exe().map_err(ConsoleError::Executable)?,
+    )
+    .map_err(|_supplied| ConsoleError::ExecutableSupplied)?;
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
     let _entered = runtime.enter();
     let telemetry = telemetry::initialize(

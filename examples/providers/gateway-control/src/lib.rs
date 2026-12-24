@@ -27,7 +27,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
+    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
 )]
 struct Command {
     #[command(subcommand)]
@@ -71,7 +71,7 @@ enum AgentOperation {
 
 #[derive(Subcommand)]
 enum SettingsOperation {
-    /// Show the line template, its variables and a sample, and in Slack the progressDetail choices. In a Slack direct message, also show personal settings
+    /// Show the line template, its variables and a sample, and in Slack the progressDetail choices and what a reaction on an answer does here. In a Slack direct message, also show personal settings
     Show,
     /// Set or reset the line template or, in Slack, progressDetail. In a Slack direct message, also personal settings
     #[command(
@@ -181,7 +181,7 @@ struct ReadSettings;
 impl Capability for ReadSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.read";
-    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in Slack, how much progress it shows. In a Slack direct message, also the user's effective settings";
+    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in Slack, how much progress it shows and what a reaction on an answer does. In a Slack direct message, also the user's effective settings";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;

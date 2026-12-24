@@ -1892,22 +1892,25 @@ fn decided(journal: &Journal, answer: &'static str) -> Option<super::super::reco
         calls: dekopon_process::CallBudget::new(4),
         threads: dekopon_test_support::shell_threads(),
     };
-    super::super::decider::choose(
-        &runtime,
-        &crate::config::memory::Decider {
-            capability: "memory-decide.choose".to_owned(),
-            backend: "fixture".to_owned(),
-            model: "fixture".to_owned(),
-            require_probabilities: false,
-        },
-        record,
-        &super::super::project::decider_labels(record),
-        &super::super::decider::evidence(&snapshot.records, 10),
-        10,
-    )
+    let choose = || {
+        super::super::decider::choose(
+            &runtime,
+            &crate::config::memory::Decider {
+                capability: "memory-decide.choose".to_owned(),
+                backend: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                require_probabilities: false,
+            },
+            record,
+            &super::super::project::decider_labels(record),
+            &super::super::decider::evidence(&snapshot.records, 10),
+            10,
+        )
+    };
+    tokio::task::block_in_place(choose)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_decider_waits_for_final_slots() {
     let (_dir, journal) = journal();
     journal

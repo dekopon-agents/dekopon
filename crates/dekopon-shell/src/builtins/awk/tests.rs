@@ -250,7 +250,7 @@ fn every_refusal_class_has_its_exact_message() {
             .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
             .collect::<Vec<_>>()
             .join(" ");
-        let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+        let outcome = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads()).run(
             &format!("printf 'hi\\n' | {{ awk {argv} 2>error; status=$?; cat; cat error; exit $status; }}"),
             &crate::builtins::test_support::NoCapabilities,
         );
@@ -270,7 +270,7 @@ fn every_refusal_class_has_its_exact_message() {
     assert_eq!(CommandFailure::from(AwkError::Runtime(RuntimeError { kind: RuntimeKind::Refused(dynamic), record: 7.0 })), CommandFailure::Status {
         message: "awk: `sprintf` precision 4097 is more than 4096; use a precision of at most 4096 (record 7)".into(), status: ExitCode::SYNTAX,
     });
-    let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+    let outcome = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads()).run(
         "printf 'x\\nx\\nx\\nx\\nx\\nx\\nx\\n' | awk -v fmt=%.4097f 'NR==7{print 1;print sprintf(fmt,2)}'",
         &crate::builtins::test_support::NoCapabilities,
     );
@@ -531,7 +531,7 @@ fn escapes_and_original_regex_diagnostics_survive_translation() {
         compile(r#"BEGIN{print "\377"}"#, &Budget::start(Limits::default())),
         Err(AwkError::Syntax { .. })
     ));
-    let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+    let outcome = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads()).run(
         r"awk -v x='\342\234\223' 'BEGIN{print x}'",
         &crate::builtins::test_support::NoCapabilities,
     );

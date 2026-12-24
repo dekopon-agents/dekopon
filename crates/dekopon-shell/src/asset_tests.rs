@@ -1,3 +1,4 @@
+use super::in_place::Interpreter;
 use super::*;
 use dekopon_process::{JobId, JobSummary};
 use parking_lot::Mutex;

@@ -31,10 +31,11 @@ use std::{
     thread::{self, Scope, ScopedJoinHandle},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, ScriptOutcome,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed,
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
         CaseStatement, Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument,
@@ -51,7 +52,8 @@ use crate::{
     },
     limits::{Budget, OutputBuffer},
     parser::{
-        ParseError, Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter,
+        ParseError, Refusal, expanded_pattern, parse_defining, parse_subscript,
+        pattern_metacharacter,
     },
     value::display,
 };
@@ -84,7 +86,7 @@ enum Executed {
     Flow(Flow),
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct ShellOptions {
     errexit: bool,
     nounset: bool,
@@ -575,8 +577,9 @@ impl Stage<'_> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct CapturedBytes {
+    #[serde(with = "crate::script_process::bytes")]
     prefix: Vec<u8>,
     omitted: Omitted,
 }
@@ -584,6 +587,10 @@ pub(crate) struct CapturedBytes {
 use crate::window::Counts as Omitted;
 
 impl CapturedBytes {
+    pub(crate) fn held(&self) -> u64 {
+        self.prefix.len() as u64
+    }
+
     fn require_complete(&self) -> Result<(), FatalError> {
         match self.omitted.bytes {
             0 => Ok(()),
@@ -718,45 +725,68 @@ impl StderrCapture {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 enum FrameKind {
     #[default]
     Function,
     Prefix,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct Frame {
     kind: FrameKind,
     locals: BTreeMap<String, Option<Binding>>,
     positional: Vec<Value>,
+    #[serde(skip)]
     local_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
+    #[serde(skip)]
     _positional_charges: Vec<dekopon_process::RetainedBytes>,
 }
 
+impl Frame {
+    fn charge(&mut self, tree: &TreeContext) -> Result<(), LimitExceeded> {
+        for (name, value) in &self.locals {
+            let charge = tree.retain(value.as_ref().map_or(0, Binding::bytes))?;
+            self.local_charges.insert(name.clone(), vec![charge]);
+        }
+        self._positional_charges = self
+            .positional
+            .iter()
+            .map(|value| tree.retain(value_bytes(value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn run_with_tree(
     script: &str,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
-) -> ScriptOutcome {
-    match execute(script, None, stdin, invoker, budget) {
-        Ok(mut run) => ScriptOutcome {
-            output: run.output.render(),
-            truncated: run.output.is_truncated(),
-            whole: run.output.take_whole(),
-            exit_code: run.exit_code,
-            capability_calls: run.capability_calls,
-            steps: run.steps,
-        },
-        Err(error) => ScriptOutcome {
-            output: syntax_error(error),
-            exit_code: ExitCode::SYNTAX,
-            truncated: false,
-            capability_calls: 0,
-            steps: 0,
-            whole: None,
-        },
+) -> crate::ScriptOutcome {
+    let tree = budget.tree().clone();
+    let calls_before = tree.calls().used();
+    let (mut output, exit_code) = match parse_defining(script) {
+        Ok((program, _)) => execute(&program, None, stdin, invoker, budget),
+        Err(error) => {
+            return crate::ScriptOutcome {
+                output: syntax_error(error),
+                exit_code: ExitCode::SYNTAX,
+                truncated: false,
+                capability_calls: 0,
+                steps: 0,
+                whole: None,
+            };
+        }
+    };
+    crate::ScriptOutcome {
+        output: output.render(),
+        truncated: output.is_truncated(),
+        whole: output.take_whole(),
+        exit_code,
+        capability_calls: tree.calls().used().saturating_sub(calls_before),
+        steps: tree.steps(),
     }
 }
 
@@ -766,8 +796,11 @@ pub(crate) fn run_child(
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
 ) -> crate::ChildOutcome {
-    match execute(script, None, stdin, invoker, budget.child()) {
-        Ok(run) => run.output.into_child(run.exit_code),
+    match parse_defining(script) {
+        Ok((program, _)) => {
+            let (output, exit_code) = execute(&program, None, stdin, invoker, budget);
+            output.into_child(exit_code)
+        }
         Err(error) => crate::ChildOutcome {
             output: syntax_error(error).into_bytes(),
             exit_code: ExitCode::SYNTAX,
@@ -780,22 +813,13 @@ pub(crate) fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
-pub(crate) struct ScriptRun {
-    output: OutputBuffer,
-    pub(crate) exit_code: ExitCode,
-    capability_calls: u32,
-    pub(crate) steps: u64,
-}
-
 pub(crate) fn execute(
-    script: &str,
+    program: &Program,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
-) -> Result<ScriptRun, ParseError> {
-    let calls_before = budget.capability_calls();
-    let program = parse(script)?;
+) -> (OutputBuffer, ExitCode) {
     let limits = budget.limits;
     let mut evaluator = Evaluator {
         invoker,
@@ -839,17 +863,9 @@ pub(crate) fn execute(
         stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
-        evaluator.execute_program(&program)
+        evaluator.execute_program(program)
     });
-    Ok(ScriptRun {
-        output: evaluator.output,
-        exit_code,
-        capability_calls: evaluator
-            .budget
-            .capability_calls()
-            .saturating_sub(calls_before),
-        steps: evaluator.budget.steps(),
-    })
+    (evaluator.output, exit_code)
 }
 
 pub(crate) fn run_seed(
@@ -858,7 +874,11 @@ pub(crate) fn run_seed(
     limits: Limits,
     tree: &TreeContext,
 ) -> crate::SeedOutcome {
-    evaluate_seed(seed, invoker, limits, tree, Execution::Root).0
+    let mut tree = tree.clone();
+    // This job outlives the process its script ran in.
+    tree.process = None;
+    let budget = Budget::start_tree(limits, tree);
+    evaluate_seed(seed, invoker, &budget, Execution::Root).0
 }
 
 enum Execution {
@@ -869,8 +889,7 @@ enum Execution {
 fn evaluate_seed(
     seed: JobSeed,
     invoker: &dyn CapabilityInvoker,
-    limits: Limits,
-    tree: &TreeContext,
+    budget: &Budget,
     execution: Execution,
 ) -> (crate::SeedOutcome, Option<LimitExceeded>) {
     let JobSeed {
@@ -880,30 +899,38 @@ fn evaluate_seed(
         ..
     } = seed;
     let assets = dekopon_process::JobAssets::default();
-    let mut job = tree.clone();
-    job.job_assets = Some(assets.clone());
+    let limits = budget.limits;
+    let nesting = match &execution {
+        Execution::Root => nesting::Nesting::root(),
+        Execution::Foreground(depth) => depth.fork(),
+    };
+    let Variables {
+        globals,
+        buffers,
+        function_names,
+        frames,
+        options,
+        last_status,
+    } = scope.variables;
     let mut evaluator = Evaluator {
         invoker,
-        budget: Budget::start_tree(limits, job),
-        nesting: match &execution {
-            Execution::Root => nesting::Nesting::root(),
-            Execution::Foreground(depth) => depth.fork(),
-        },
+        budget: budget.for_job(assets.clone()),
+        nesting,
         limits,
         output: OutputBuffer::for_job(&limits, seed.progress),
-        globals: scope.globals,
+        globals,
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
-        frames: scope.frames,
+        frames,
         functions: scope.functions,
-        function_names: scope.function_names,
-        buffers: scope.buffers,
+        function_names,
+        buffers,
         captures: Vec::new(),
         active_buffer: None,
         discard_capture_depth: None,
         diagnostics_depth: None,
         expansion_charges: Vec::new(),
-        options: scope.options,
+        options,
         testing_status: 0,
         loop_depth: 0,
         status_origin: StatusOrigin::Checked,
@@ -915,7 +942,7 @@ fn evaluate_seed(
         shared_charges: Vec::new(),
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
-        last_status: scope.last_status,
+        last_status,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs {
             local: scope.local,
@@ -966,6 +993,7 @@ fn conclude(
                     let targets = std::mem::take(&mut evaluator.jobs.targets);
                     evaluator.collect_finished_jobs(targets);
                 }
+                evaluator.output.hold_closing();
                 evaluator
                     .output
                     .push_stopped(&std::mem::take(&mut evaluator.stopped_calls));
@@ -1110,15 +1138,28 @@ struct Evaluator<'a> {
 }
 
 pub(crate) struct JobScope {
-    local: Arc<crate::job::LocalJobs>,
-    files: std::sync::Weak<ReturnedFiles>,
+    pub(crate) local: Arc<crate::job::LocalJobs>,
+    pub(crate) files: std::sync::Weak<ReturnedFiles>,
+    pub(crate) functions: BTreeMap<String, Arc<Program>>,
+    pub(crate) variables: Variables,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Variables {
     globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
-    functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
     frames: Vec<Frame>,
     options: ShellOptions,
     last_status: ExitCode,
+}
+
+impl Variables {
+    pub(crate) fn charge_frames(&mut self, tree: &TreeContext) -> Result<(), LimitExceeded> {
+        self.frames
+            .iter_mut()
+            .try_for_each(|frame| frame.charge(tree))
+    }
 }
 
 pub(crate) fn fatal_message(fatal: &FatalError) -> String {
@@ -1491,7 +1532,7 @@ impl<'a> Evaluator<'a> {
             Statement::Function(definition) => {
                 self.function_names.insert(definition.name.clone());
                 self.functions
-                    .insert(definition.name.clone(), Arc::new(definition.body.clone()));
+                    .insert(definition.name.clone(), Arc::clone(&definition.body));
                 self.last_status = ExitCode::SUCCESS;
                 Ok(Flow::Normal)
             }
@@ -2216,32 +2257,18 @@ impl<'a> Evaluator<'a> {
     }
 
     fn copy_frames(&self) -> Result<Vec<Frame>, LimitExceeded> {
-        let mut frames = Vec::with_capacity(self.frames.len());
-        for frame in &self.frames {
-            let mut local_charges = BTreeMap::new();
-            for (name, value) in &frame.locals {
-                local_charges.insert(
-                    name.clone(),
-                    vec![
-                        self.budget
-                            .charge_value_bytes(value.as_ref().map_or(0, Binding::bytes))?,
-                    ],
-                );
-            }
-            let positional_charges = frame
-                .positional
-                .iter()
-                .map(|value| self.budget.charge_value_bytes(value_bytes(value)))
-                .collect::<Result<Vec<_>, _>>()?;
-            frames.push(Frame {
-                kind: frame.kind,
-                locals: frame.locals.clone(),
-                positional: frame.positional.clone(),
-                local_charges,
-                _positional_charges: positional_charges,
-            });
-        }
-        Ok(frames)
+        self.frames
+            .iter()
+            .map(|frame| {
+                let mut copy = Frame {
+                    kind: frame.kind,
+                    locals: frame.locals.clone(),
+                    positional: frame.positional.clone(),
+                    ..Frame::default()
+                };
+                copy.charge(self.budget.tree()).map(|()| copy)
+            })
+            .collect()
     }
 
     fn snapshot(
@@ -2315,13 +2342,15 @@ impl<'a> Evaluator<'a> {
         Ok(JobScope {
             local: Arc::clone(&self.jobs.local),
             files: Arc::downgrade(files),
-            globals: Arc::clone(&self.globals),
-            buffers: Arc::clone(&self.buffers),
             functions: self.functions.clone(),
-            function_names: self.function_names.clone(),
-            frames: self.copy_frames()?,
-            options: self.options,
-            last_status: self.last_status,
+            variables: Variables {
+                globals: Arc::clone(&self.globals),
+                buffers: Arc::clone(&self.buffers),
+                function_names: self.function_names.clone(),
+                frames: self.copy_frames()?,
+                options: self.options,
+                last_status: self.last_status,
+            },
         })
     }
 
@@ -2332,11 +2361,7 @@ impl<'a> Evaluator<'a> {
         completion: &crate::JobCompletion,
     ) -> Result<JobSeed, LimitExceeded> {
         Ok(JobSeed {
-            progress: crate::JobProgress::new(
-                self.budget.tree().tool_output.clone().unwrap_or_else(|| {
-                    Arc::new(crate::limits::byte_strategy(self.limits.max_output_bytes))
-                }),
-            ),
+            progress: crate::JobProgress::for_job(self.budget.tree(), &self.limits),
             completion: completion.clone(),
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
@@ -2401,8 +2426,7 @@ impl<'a> Evaluator<'a> {
         let (ran, limit) = evaluate_seed(
             seed,
             self.invoker,
-            self.limits,
-            self.budget.tree(),
+            &self.budget,
             Execution::Foreground(self.nesting.fork()),
         );
         let exit = ran.exit_code;
@@ -2434,6 +2458,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_finished_jobs(&mut self, targets: impl IntoIterator<Item = (JobId, Started)>) {
+        let targets = targets.into_iter().collect::<Vec<_>>();
+        if let Some(control) = self.invoker.job_control() {
+            let started = targets.iter().filter(|(_, job)| job.output.is_some());
+            control.refresh(&started.map(|(id, _)| *id).collect::<Vec<_>>());
+        }
         for (id, job) in targets {
             if let Some(output) = job.output
                 && let Some(result) = job.completion.finished()
@@ -3553,7 +3582,7 @@ impl<'a> Evaluator<'a> {
             }
         };
         let stopped = self.budget.check_deadline().err();
-        if stopped.is_some() {
+        if stopped.is_some_and(cuts_calls_off) {
             self.stopped_calls.push(stopped_call(&capability, &result));
         }
         let result = match result {
@@ -5725,7 +5754,7 @@ fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &
     }
 }
 
-fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
+pub(crate) fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
     if output.capture(bytes) {
         return;
     }
@@ -5927,6 +5956,17 @@ fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {
 
 fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
+}
+
+const fn cuts_calls_off(limit: LimitExceeded) -> bool {
+    match limit {
+        LimitExceeded::Cancelled | LimitExceeded::Deadline { .. } => true,
+        LimitExceeded::Steps { .. }
+        | LimitExceeded::RecursionDepth { .. }
+        | LimitExceeded::CapabilityCalls { .. }
+        | LimitExceeded::ValueBytes { .. }
+        | LimitExceeded::ShellThreads { .. } => false,
+    }
 }
 
 pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {

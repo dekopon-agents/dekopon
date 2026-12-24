@@ -10,7 +10,10 @@ use std::{
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
-use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
+use crate::{
+    builtins::{BuiltinContext, CommandFailure, CommandResult},
+    script_process::HostWord,
+};
 
 macro_rules! checks_watch {
     () => {
@@ -502,6 +505,9 @@ pub(crate) fn wake(
     arguments: &[String],
     _: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
+    if let Some(gateway) = context.budget.gateway() {
+        return gateway.act(HostWord::Wake, arguments, context.budget.tree());
+    }
     let action = WakeCall::try_parse_from(arguments)
         .map_err(|error| CommandFailure::usage(format!("wake: {error}See wake --help.")))?;
     let capability = action.capability();

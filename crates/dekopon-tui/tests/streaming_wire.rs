@@ -20,6 +20,8 @@ use std::{
     sync::Arc,
 };
 
+dekopon_test_support::script_worker!();
+
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,

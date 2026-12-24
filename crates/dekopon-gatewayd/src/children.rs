@@ -858,6 +858,7 @@ pub(crate) mod tests {
             let script = Arc::new(Script::default());
             let live = Arc::new(LiveCalls::default());
             let metering = Arc::new(Metering::new(budgets, Metering::system_clock()));
+            dekopon_test_support::supply_worker();
             let threads = ShellThreads::new(8, Handle::current());
             let owner = Owner::new(slots);
             let children = Arc::new(Children {

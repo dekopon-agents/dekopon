@@ -52,7 +52,7 @@ fn reviewer_and_planner() -> LocalCatalog {
 }
 
 fn bounds() -> WakeBounds {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     WakeBounds {
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),

@@ -57,8 +57,9 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, Interpreter,
+        CapabilityCallResult, CapabilityDescription, CapabilityInvoker,
         builtins::{CommandFailure, test_support::run_builtin_with_invoker},
+        in_place::Interpreter,
     };
     use dekopon_process::Limits;
 

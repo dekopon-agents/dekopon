@@ -10,6 +10,7 @@ use axum::{
     http::{Method, Request, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
+use dekopon_agent::meta::ReactionsView;
 use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind,
     gateway_control::{
@@ -34,6 +35,7 @@ use super::{Control, Refused, clock, refuse, text, verify};
 
 struct Target {
     conversation: String,
+    reactions: Option<ReactionsView>,
     progress: ProgressShown,
     saved: Saved,
 }
@@ -99,6 +101,11 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
         .filter(|(_, route)| route.agent == scope.agent)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     let conversation = route.session_key(&scope.conversation);
+    let reactions = route.reactions(
+        scope.transport_kind,
+        &scope.conversation,
+        state.generation.follow_table(),
+    );
     let progress = route
         .indicators
         .get(&scope.conversation.kind)
@@ -107,6 +114,7 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
         });
     let unsaved = |saved| Target {
         conversation: conversation.clone(),
+        reactions,
         progress,
         saved,
     };
@@ -136,6 +144,7 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
     };
     Ok(Target {
         conversation,
+        reactions,
         progress,
         saved: Saved::Owned(Owned {
             store,
@@ -204,6 +213,7 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
     };
     Json(Reply {
         footer_template: Some(template),
+        reactions_on_my_answers_here: target.reactions,
         ..reply
     })
     .into_response()
@@ -406,3 +416,6 @@ mod tests;
 
 #[cfg(test)]
 mod mounted;
+
+#[cfg(test)]
+mod reactions;
