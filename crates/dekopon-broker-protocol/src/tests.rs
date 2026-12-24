@@ -5,12 +5,12 @@ use serde_json::json;
 use tokio::io::{AsyncWriteExt as _, duplex};
 
 use super::{
-    Attestation, BrokerRequest, ChatScopeClaim, ChatTransportKind, CommandRunOutcome,
+    Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
     ComponentFailure, Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
-    ConversationMatchProblem, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, FrameLimits,
-    InvocationOutcome, InvocationRequest, InvocationResult, PROTOCOL_VERSION, ProtocolError,
-    ProtocolVersion, ProviderFailureDetail, RequestEnvelope, ResponseEnvelope, RetiredWorkspace,
-    RouteKind, TraceParent, TraceParentError, Trigger, read_frame, write_frame,
+    ConversationMatchProblem, DeliveryIdentity, FrameLimits, InvocationOutcome, InvocationRequest,
+    InvocationResult, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, ProviderFailureDetail,
+    RequestEnvelope, ResponseEnvelope, RetiredWorkspace, RouteKind, RunOutcome, TraceParent,
+    TraceParentError, Trigger, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -846,7 +846,7 @@ fn protocol_version_constant_wire_form_and_display_agree() {
 }
 
 #[test]
-fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
+fn chat_scope_and_attestation_debug_are_fully_redacted_and_bounded() {
     let scope = scope();
     let session = Attestation::for_chat(
         dekopon_core::AttestedSubject::one(
@@ -857,28 +857,15 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
         scope.clone(),
     );
     let attestation = session.bound_to("invoke-chat".parse().expect("invocation"));
-    let turn = DeliveredTurnRequest {
-        id: "invoke-chat".parse().expect("invocation"),
-        trace_parent: SAMPLE_TRACE_PARENT
-            .parse()
-            .expect("valid traceparent fixture"),
-        delivery: DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000100".to_owned(),
-        },
-        user: "private user sentinel".to_owned(),
-        assistant: DeliveredAnswer("private assistant sentinel".to_owned()),
-    };
-    assert!(scope.is_bounded() && turn.is_bounded());
+    assert!(scope.is_bounded());
     for rendered in [
         format!("{scope:?}"),
         format!("{:?}", scope.conversation),
         format!("{session:?}"),
         format!("{attestation:?}"),
-        format!("{turn:?}"),
     ] {
         assert_eq!(rendered.matches("[REDACTED]").count(), 1);
-        for sentinel in ["c0123abc", "u9xyz", "reviewer", "private"] {
+        for sentinel in ["c0123abc", "u9xyz", "reviewer"] {
             assert!(!rendered.contains(sentinel));
         }
     }
@@ -896,12 +883,6 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
         ..scope
     };
     assert!(!oversized.is_bounded());
-    let oversized_turn = DeliveredTurnRequest {
-        user: "x".repeat(64 * 1024),
-        assistant: DeliveredAnswer("y".to_owned()),
-        ..turn
-    };
-    assert!(!oversized_turn.is_bounded());
 }
 
 #[test]
@@ -1845,17 +1826,7 @@ fn delivery_identities_are_typed_canonical_and_bound_to_scope() {
 }
 
 #[test]
-fn delivered_turn_strings_are_rejected_during_deserialization_at_their_field_bound() {
-    let document = serde_json::json!({
-        "id": "turn-bound",
-        "traceParent": "00-0000000000000000000000000000f1c7-00000000000000f1-00",
-        "delivery": {"kind": "fauxlack", "channel": "cteam", "message": "m1"},
-        "user": "question", "assistant": "answer"
-    });
-    assert!(serde_json::from_value::<DeliveredTurnRequest>(document.clone()).is_ok());
-    let mut oversized = document;
-    oversized["user"] = json!("x".repeat(64 * 1024 + 1));
-    assert!(serde_json::from_value::<DeliveredTurnRequest>(oversized).is_err());
+fn claim_strings_are_rejected_during_deserialization_at_their_field_bound() {
     let scope = serde_json::json!({
         "transport": "chat", "kind": "fauxlack", "trigger": "message",
         "conversation": {"kind": "channel", "container": "acme", "id": "cteam", "thread": "m1"}
@@ -1975,18 +1946,6 @@ mod broker_socket_discovery {
 
 #[test]
 fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
-    let turn = DeliveredTurnRequest {
-        id: "invoke-chat".parse().expect("valid invocation fixture"),
-        trace_parent: SAMPLE_TRACE_PARENT
-            .parse()
-            .expect("valid traceparent fixture"),
-        delivery: DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000100".to_owned(),
-        },
-        user: "hello".to_owned(),
-        assistant: DeliveredAnswer("hi".to_owned()),
-    };
     let unattested = Attestation::for_subject(
         dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent(),
@@ -2030,10 +1989,6 @@ fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
                 None,
             ),
         ),
-        (
-            "recordDeliveredTurn",
-            RequestEnvelope::record_delivered_turn(chat.bound_to(turn.id.clone()), turn),
-        ),
     ] {
         let encoded = serde_json::to_value(&envelope).expect("envelope serializes");
         assert_eq!(
@@ -2055,7 +2010,6 @@ fn a_capabilities_answer_names_a_principal_only_when_the_broker_sent_one() {
         Vec::new(),
         Vec::new(),
         std::collections::BTreeMap::new(),
-        None,
         Some("simon".parse().expect("principal")),
     );
     let encoded = serde_json::to_value(&named).expect("encodes");
@@ -2084,7 +2038,6 @@ fn github_login_is_optional_and_cannot_insert_a_prompt_line() {
         Vec::new(),
         Vec::new(),
         Default::default(),
-        None,
         Some("alice".parse().unwrap()),
     );
     let encoded = serde_json::to_value(&plain).unwrap();
@@ -2153,6 +2106,7 @@ fn the_previous_protocol_version_and_its_retired_operation_tags_both_fail_to_dec
         json!({"operation": "invokeFor", "invocation": {}, "attestation": {}}),
         json!({"operation": "invokeForChat", "invocation": {}, "attestation": {}}),
         json!({"operation": "recordDeliveredTurnForChat", "turn": {}, "attestation": {}}),
+        json!({"operation": "recordDeliveredTurn", "turn": {}, "attestation": {}}),
     ] {
         assert!(
             serde_json::from_value::<RequestEnvelope>(json!({
@@ -2239,80 +2193,69 @@ fn recording_is_reachable_only_through_its_own_operation() {
 }
 
 #[test]
-fn a_command_run_response_round_trips_each_outcome() {
-    for (expected, result) in [
+fn a_run_answer_round_trips_each_outcome() {
+    let invoked = |secret_use| RunOutcome::Invoked {
+        capability: "cli-probe.upper"
+            .parse::<CapabilityId>()
+            .expect("valid capability fixture"),
+        input: json!({"text": "hello"}),
+        secret_use,
+        result: InvocationResult {
+            invocation: "invoke-1".parse().expect("valid invocation fixture"),
+            outcome: InvocationOutcome::Succeeded,
+            exit_status: None,
+            error: None,
+            detail: None,
+            usage: None,
+        },
+        attached: Vec::new(),
+        removed: Vec::new(),
+        sent: Vec::new(),
+    };
+    for (expected, secret_use, outcome) in [
+        ("invoked", None, invoked(None)),
         (
-            "proposed",
-            CommandRunOutcome::Proposed {
-                capability: "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("valid capability fixture"),
-                input: json!({"text": "hello"}),
-                secret_use: None,
-            },
-        ),
-        (
-            "proposed",
-            CommandRunOutcome::Proposed {
-                capability: "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("valid capability fixture"),
-                input: json!({"text": "hello"}),
-                secret_use: Some(SecretUseProposal::HttpBasic {
-                    secret: "drn:secret:api/password".parse().expect("canonical DRN"),
-                    username: "userA".to_owned(),
-                }),
-            },
+            "invoked",
+            Some(json!({
+                "kind": "httpBasic",
+                "secret": "drn:secret:api/password",
+                "username": "userA",
+            })),
+            invoked(Some(SecretUseProposal::HttpBasic {
+                secret: "drn:secret:api/password".parse().expect("canonical DRN"),
+                username: "userA".to_owned(),
+            })),
         ),
         (
             "rendered",
-            CommandRunOutcome::Rendered {
+            None,
+            RunOutcome::Rendered {
                 stdout: "Usage: probe <COMMAND>\n".to_owned(),
                 stderr: String::new(),
                 status: 0,
             },
         ),
         (
-            "failed",
-            CommandRunOutcome::Failed {
+            "refused",
+            None,
+            RunOutcome::Refused {
                 error: ComponentFailure {
                     code: "usage".to_owned(),
                     message: "no input was piped for -".to_owned(),
                 },
             },
         ),
+        ("notFound", None, RunOutcome::NotFound),
     ] {
-        let secret_use = match &result {
-            CommandRunOutcome::Proposed { secret_use, .. } => secret_use.clone(),
-            CommandRunOutcome::Rendered { .. } | CommandRunOutcome::Failed { .. } => None,
+        let envelope = ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Ran { outcome },
         };
-        let envelope = ResponseEnvelope::command_run(result);
         let encoded = serde_json::to_value(&envelope).expect("envelope serializes");
-        assert_eq!(
-            encoded["response"]["type"],
-            json!("commandRun"),
-            "{encoded}"
-        );
-        assert_eq!(
-            encoded["response"]["result"]["outcome"],
-            json!(expected),
-            "{encoded}"
-        );
-        match secret_use {
-            Some(_) => assert_eq!(
-                encoded["response"]["result"]["secretUse"],
-                json!({
-                    "kind": "httpBasic",
-                    "secret": "drn:secret:api/password",
-                    "username": "userA",
-                }),
-                "{encoded}"
-            ),
-            None => assert!(
-                encoded["response"]["result"].get("secretUse").is_none(),
-                "an outcome without a DRN carries no secretUse key: {encoded}"
-            ),
-        }
+        assert_eq!(encoded["response"]["type"], json!("ran"), "{encoded}");
+        let outcome = &encoded["response"]["outcome"];
+        assert_eq!(outcome["type"], json!(expected), "{encoded}");
+        assert_eq!(outcome.get("secret_use"), secret_use.as_ref(), "{encoded}");
         assert_eq!(
             serde_json::from_value::<ResponseEnvelope>(encoded.clone()).expect("envelope decodes"),
             envelope,
@@ -3205,21 +3148,6 @@ fn an_unmapped_subject_error_decodes_to_unmapped_subject() {
 }
 
 #[test]
-fn a_string_over_its_bound_is_refused_by_deserialize() {
-    let delivered = DeliveredTurnRequest::new(
-        "invoke-test".parse().expect("valid invocation fixture"),
-        sample_trace_parent(),
-        DeliveryIdentity::Github {
-            delivery: "delivery-1".to_owned(),
-        },
-        String::new(),
-        DeliveredAnswer::accepted_by_transport("a".repeat(64 * 1024 + 1)),
-    );
-    let bytes = serde_json::to_vec(&delivered).expect("request serializes");
-    assert!(serde_json::from_slice::<DeliveredTurnRequest>(&bytes).is_err());
-}
-
-#[test]
 fn a_delivery_identity_never_prints_its_contents() {
     let delivery = DeliveryIdentity::Github {
         delivery: "delivery-secret-1".to_owned(),
@@ -3241,28 +3169,6 @@ fn a_signed_service_decimal_field_keeps_its_canonical_text() {
     for refused in ["0", "+1", "01", "abc", ""] {
         assert!(telegram(refused).is_err(), "{refused:?}");
     }
-}
-
-#[test]
-fn a_delivered_answer_exposes_its_text() {
-    assert_eq!(
-        DeliveredAnswer::accepted_by_transport("the answer".to_owned()).as_str(),
-        "the answer"
-    );
-}
-
-#[test]
-fn a_delivered_turn_request_exposes_the_fitted_user_text() {
-    let delivered = DeliveredTurnRequest::new(
-        "invoke-test".parse().expect("valid invocation fixture"),
-        sample_trace_parent(),
-        DeliveryIdentity::Github {
-            delivery: "delivery-1".to_owned(),
-        },
-        "what the user said".to_owned(),
-        DeliveredAnswer::accepted_by_transport("the answer".to_owned()),
-    );
-    assert_eq!(delivered.user(), "what the user said");
 }
 
 #[test]

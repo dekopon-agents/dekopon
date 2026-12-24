@@ -227,7 +227,7 @@ impl BufferedHttpClient {
             Some(SignedDownload::GithubActionsLogsV1) => true,
             None => false,
         };
-        let result = if self.credential.is_none()
+        let result = if (self.credential.is_none() && self.logins.is_none())
             || !granted
             || length == 0
             || length > WINDOW_BYTES
@@ -248,7 +248,7 @@ impl BufferedHttpClient {
                     super::RequestDenial::new(
                         &request,
                         super::DenialCause::Host(error.to_string()),
-                        self.credential.as_ref(),
+                        self.sent_secrets(),
                     ),
                 ))),
                 DownloadError::RedirectRefused => Some(super::PolicyViolation::RedirectRefused),
@@ -336,11 +336,7 @@ impl BufferedHttpClient {
             .as_str()
             .len()
             .saturating_sub(1)
-            .max(
-                self.credential
-                    .as_ref()
-                    .map_or(0, super::BoundCredential::echo_overlap),
-            );
+            .max(self.sent_secrets().overlap());
         if overlap > WINDOW_BYTES as usize {
             return Err(DownloadError::Denied);
         }
@@ -785,12 +781,11 @@ impl BufferedHttpClient {
                 }
                 let clean = scan.location.len().saturating_sub(overlap);
                 scan.location.drain(..clean);
-                if let Some(credential) = &self.credential {
-                    let clean = credential
-                        .scan_stream_chunk(&mut scan.credential, bytes, credential.echo_overlap())
-                        .ok_or(DownloadError::Denied)?;
-                    scan.credential.drain(..clean);
-                }
+                let sent = self.sent_secrets();
+                let clean = sent
+                    .scan_stream_chunk(&mut scan.credential, bytes, sent.overlap())
+                    .ok_or(DownloadError::Denied)?;
+                scan.credential.drain(..clean);
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -1640,6 +1635,47 @@ mod tests {
         assert_eq!(result.err(), Some(DownloadError::Denied));
         assert_eq!(parent.calls, 0);
         assert!(parent.evidence.is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_signed_download_on_a_host_marked_as_needing_no_login_is_refused_before_it_is_sent() {
+        let (uri, ceilings, server) =
+            tls_api(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+                .await;
+        let authority = Url::parse(&uri).unwrap().authority().to_owned();
+        let (logins, mut requests) = crate::HostLogins::queue(Vec::new());
+        let mut parent =
+            BufferedHttpClient::authorized(grant(&authority), ceilings, Duration::from_secs(5))
+                .unwrap()
+                .with_host_logins(logins);
+        let no_login = dekopon_capability::SecretUseGrant {
+            secret: "drn:secret:example/no-login".parse().unwrap(),
+            sink: dekopon_core::SecretSinkKind::Nothing,
+            basic_username: None,
+            header: None,
+            allowed_hosts: vec![authority],
+            allowed_methods: vec!["GET".to_owned()],
+            allowed_paths: vec![dekopon_capability::HttpPathRule::SegmentPrefix {
+                path: "/".to_owned(),
+            }],
+            allow_query: false,
+            max_injections: 1,
+            binding_id: "no-login".to_owned(),
+            map_revision: None,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 131072);
+        let (result, ()) = tokio::join!(
+            parent.signed_download(uri, Window::Tail(64), &directory),
+            async {
+                let asked = requests.recv().await.expect("a login request");
+                asked.answer(Ok(crate::HostLogin::Nothing(Box::new(no_login))));
+            }
+        );
+        assert_eq!(result.err(), Some(DownloadError::Denied));
+        assert!(!server.is_finished(), "nothing connected");
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }

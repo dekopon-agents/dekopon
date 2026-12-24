@@ -23,7 +23,6 @@ fn proposal(capability: &str) -> Result<crate::CommandProposal, CommandRun> {
         capability: capability.into(),
         input: json!({}),
         secret_use: None,
-        report: None,
     })
 }
 
@@ -46,13 +45,11 @@ impl Fixture {
                 capability: "cli-probe.upper".into(),
                 input: json!({"text": text}),
                 secret_use: None,
-                report: None,
             }),
             ["upper", "-"] => Ok(crate::CommandProposal {
                 capability: "cli-probe.upper".into(),
                 input: json!({"text": null}),
                 secret_use: None,
-                report: None,
             }),
             ["broken"] => proposal("provider.broken"),
             ["denied"] => proposal("policy.denied"),

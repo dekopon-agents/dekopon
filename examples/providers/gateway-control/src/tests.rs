@@ -106,6 +106,7 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
         "Higher effort can cost more",
         "Not every model accepts every level",
         "none, minimal, low, medium, high, xhigh, max",
+        "A subagent that runs out of time answers with what it has",
         "dekopon agent spawn --model reviewer --effort high",
     ] {
         assert!(help.contains(phrase), "{help}");
@@ -123,7 +124,10 @@ impl Port for Gateway {
     }
 
     fn send(&mut self, request: Request) -> Result<Response, HttpError> {
-        if request.method == "GET" {
+        if request.uri.ends_with("/v1/settings") {
+            assert_eq!(request.method, "PATCH");
+            assert_eq!(request.body, b"{}");
+        } else if request.method == "GET" {
             assert_eq!(request.uri, "https://gateway.example/control/v1/subagents");
             assert!(request.headers.is_empty());
             assert!(request.body.is_empty());
@@ -224,6 +228,87 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
 }
 
 #[test]
+fn a_refused_settings_patch_prints_the_gateways_reason() {
+    for (status, reason, exit, expected) in [
+        (
+            400,
+            "unknown variable frist_token; use model",
+            2,
+            "unknown variable frist_token; use model",
+        ),
+        (
+            403,
+            "only footerTemplate here",
+            1,
+            "only footerTemplate here",
+        ),
+        (
+            413,
+            "the patch is over 4096 bytes",
+            1,
+            "the patch is over 4096 bytes",
+        ),
+        (404, "", 1, "gateway request failed with HTTP status 404"),
+        (503, "", 1, "gateway request failed with HTTP status 503"),
+    ] {
+        let result = provider::with_port(Gateway { status, reason }, || {
+            provider::invoke_native::<Control>(
+                "gateway-control.settings.patch",
+                r#"{"json":"{}"}"#,
+                NativeStdio {
+                    stdin: None,
+                    stdout: Box::new(io::sink()),
+                },
+            )
+        });
+        assert_eq!(result.status, exit);
+        assert_eq!(result.stderr, format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn settings_help_shows_how_to_change_progress_and_the_line_and_whom_each_reaches() {
+    for (args, phrases) in [
+        (
+            &["settings", "--help"][..],
+            &[
+                "Show your commands while you work",
+                "the line under your answers in this conversation",
+            ][..],
+        ),
+        (
+            &["settings", "show", "--help"],
+            &["variables", "sample", "progressDetail"],
+        ),
+        (
+            &["settings", "patch", "--help"],
+            &[
+                "In a direct message it is that person's own choice",
+                "one choice for everyone there, in every thread",
+                r#"'{"set":{"progressDetail":"detailed"}}'"#,
+                r#"'{"reset":["progressDetail"]}'"#,
+                "until the gateway restarts",
+                r#"'{"set":{"footerTemplate":"#,
+                r#"'{"reset":["footerTemplate"]}'"#,
+                r#""preview":true"#,
+            ],
+        ),
+    ] {
+        let CommandRunOutcome::Rendered {
+            stdout, status: 0, ..
+        } = propose(args, false)
+        else {
+            panic!("expected settings help");
+        };
+        print!("{stdout}");
+        for phrase in phrases {
+            assert!(stdout.contains(phrase), "{stdout}");
+        }
+        assert!(stdout.len() < 2048, "{} bytes", stdout.len());
+    }
+}
+
+#[test]
 fn inspect_selects_output_without_changing_the_capability_or_plain_input() {
     for (args, expected) in [
         (&["agent", "inspect"][..], json!({})),
@@ -283,7 +368,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     println!("{stdout}");
     assert!(
         stdout.trim_end().ends_with(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
         ),
         "{stdout}"
     );

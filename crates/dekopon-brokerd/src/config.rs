@@ -28,7 +28,7 @@ use dekopon_core::{
     read_trusted_file,
     yaml::{self, YamlError},
 };
-use dekopon_storage_host::StorageLimits;
+use dekopon_storage_host::{StorageBounds, StorageLimits};
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
@@ -188,24 +188,43 @@ pub struct AgentBindingConfig {
     pub credentials: AgentCredentials,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RetiredCredentialKey {
-    pub file: PathBuf,
-    pub key: String,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetiredRemedy {
+    MoveToAgentCredentials,
+    KeepOnlyContinuityPolicy,
+    DeleteRoute,
+    UseAnother,
 }
 
-impl std::fmt::Display for RetiredCredentialKey {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetiredKey {
+    pub file: PathBuf,
+    pub key: String,
+    pub remedy: RetiredRemedy,
+}
+
+impl std::fmt::Display for RetiredKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{}: {} is retired; move it to `agents.<id>.credentials`",
-            self.file.display(),
-            self.key
-        )
+        let refusal = match self.remedy {
+            RetiredRemedy::MoveToAgentCredentials => {
+                "is retired; move it to `agents.<id>.credentials`"
+            }
+            RetiredRemedy::KeepOnlyContinuityPolicy => {
+                "is refused; `chatMemory` takes only `continuityPolicy`"
+            }
+            RetiredRemedy::DeleteRoute => "is retired; delete it, the broker keeps no chat memory",
+            RetiredRemedy::UseAnother => {
+                "is retired; use another, or delete the capability if it served chat memory"
+            }
+        };
+        write!(formatter, "{}: {} {refusal}", self.file.display(), self.key)
     }
 }
 
-fn retired_credential_keys(file: &Path, config: &serde_yaml::Mapping) -> Vec<RetiredCredentialKey> {
+fn retired_keys(file: &Path, config: &serde_yaml::Mapping) -> Vec<RetiredKey> {
+    use RetiredRemedy::{
+        DeleteRoute, KeepOnlyContinuityPolicy, MoveToAgentCredentials, UseAnother,
+    };
     let entries = |value: Option<&serde_yaml::Value>| {
         value
             .and_then(serde_yaml::Value::as_mapping)
@@ -214,33 +233,64 @@ fn retired_credential_keys(file: &Path, config: &serde_yaml::Mapping) -> Vec<Ret
             .filter_map(|(name, value)| Some((name.as_str()?.to_owned(), value.clone())))
             .collect::<Vec<_>>()
     };
+    let storage = |at: &str, block: &serde_yaml::Value| {
+        [("scope", "private-conversation"), ("interface", "jsonl")]
+            .into_iter()
+            .filter(|(field, word)| {
+                block
+                    .get("constraints")
+                    .and_then(|constraints| constraints.get("storage"))
+                    .and_then(|storage| storage.get(field))
+                    .and_then(serde_yaml::Value::as_str)
+                    == Some(word)
+            })
+            .map(|(field, word)| {
+                (
+                    format!("{at}.constraints.storage.{field}: {word}"),
+                    UseAnother,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     let mut keys = Vec::new();
+    for (key, _) in entries(config.get("chatMemory")) {
+        if key != "continuityPolicy" {
+            keys.push((format!("chatMemory.{key}"), KeepOnlyContinuityPolicy));
+        }
+    }
     for (agent, block) in entries(config.get("agents")) {
         if block.get("secrets").is_some() {
-            keys.push(format!("agents.{agent}.secrets"));
+            keys.push((format!("agents.{agent}.secrets"), MoveToAgentCredentials));
         }
     }
     for (provider, block) in entries(config.get("capabilities")) {
+        let at = format!("capabilities.{provider}");
         if block.get("defaultSecretUse").is_some() {
-            keys.push(format!("capabilities.{provider}.defaultSecretUse"));
+            keys.push((format!("{at}.defaultSecretUse"), MoveToAgentCredentials));
         }
+        keys.extend(storage(&at, &block));
         for (capability, block) in entries(block.get("capabilities")) {
-            let at = format!("capabilities.{provider}.capabilities.{capability}");
+            let at = format!("{at}.capabilities.{capability}");
             if block.get("defaultSecretUse").is_some() {
-                keys.push(format!("{at}.defaultSecretUse"));
+                keys.push((format!("{at}.defaultSecretUse"), MoveToAgentCredentials));
             }
             if block
                 .get("egressProfile")
                 .is_some_and(|profile| profile.get("agents").is_some())
             {
-                keys.push(format!("{at}.egressProfile.agents"));
+                keys.push((format!("{at}.egressProfile.agents"), MoveToAgentCredentials));
             }
+            if block.get("route").is_some() {
+                keys.push((format!("{at}.route"), DeleteRoute));
+            }
+            keys.extend(storage(&at, &block));
         }
     }
     keys.into_iter()
-        .map(|key| RetiredCredentialKey {
+        .map(|(key, remedy)| RetiredKey {
             file: file.to_path_buf(),
             key,
+            remedy,
         })
         .collect()
 }
@@ -705,7 +755,7 @@ pub struct ResolvedConfig {
     pub(crate) call_allowance: Duration,
     pub storage: Option<StorageConfig>,
     pub assets: Option<AssetsConfig>,
-    pub chat_memory: Option<ChatMemory>,
+    pub chat_memory: ChatMemory,
     pub telemetry: Option<ResolvedTelemetry>,
 }
 
@@ -822,11 +872,11 @@ pub async fn load_in(
         Ok(config) => config,
         Err(error) => {
             let keys = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
-                .map_or_else(|_| Vec::new(), |raw| retired_credential_keys(&path, &raw));
+                .map_or_else(|_| Vec::new(), |raw| retired_keys(&path, &raw));
             return Err(if keys.is_empty() {
                 ConfigError::yaml(&path, error)
             } else {
-                ConfigError::RetiredCredentialKeys { keys }
+                ConfigError::RetiredKeys { keys }
             });
         }
     };
@@ -942,11 +992,11 @@ async fn load_directory(
             .file_name()
             .map_or_else(|| path.clone(), |name| directory.join(name));
         credential_files.record(&file, &mapping);
-        retired.extend(retired_credential_keys(&file, &mapping));
+        retired.extend(retired_keys(&file, &mapping));
         parsed.push((path, mapping));
     }
     if !retired.is_empty() {
-        return Err(ConfigError::RetiredCredentialKeys { keys: retired });
+        return Err(ConfigError::RetiredKeys { keys: retired });
     }
     let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
     let refusal = match (refusal, mode) {
@@ -1267,19 +1317,6 @@ async fn resolve(
             Ok::<_, ConfigError>(assets)
         })
         .transpose()?;
-    let chat_memory = config.chat_memory.as_ref().and_then(ChatMemory::durable);
-    if chat_memory.is_some() && storage.is_none() {
-        return Err(ConfigError::ChatMemoryWithoutStorage);
-    }
-    if let (Some(memory), Some(storage)) = (chat_memory, &storage) {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "every rejection here is the unit variant BrokerBuildError::InvalidChatMemory, which says nothing ConfigError::InvalidChatMemory does not"
-        )]
-        memory
-            .validate(&storage.limits)
-            .map_err(|_| ConfigError::InvalidChatMemory)?;
-    }
     let mut managed_set_validation_skipped = false;
     let managed_provider_paths = config
         .provider_set
@@ -1572,11 +1609,6 @@ async fn resolve(
     let maximum_response = host_limits
         .max_output_bytes
         .max(host_limits.max_input_bytes)
-        .max(
-            chat_memory
-                .and_then(|memory| usize::try_from(memory.max_result_bytes).ok())
-                .unwrap_or(0),
-        )
         .checked_add(MINIMUM_RESPONSE_OVERHEAD_BYTES)
         .ok_or(ConfigError::InvalidHostLimits)?;
     let mut server_limits = config.server_limits;
@@ -1591,44 +1623,22 @@ async fn resolve(
             minimum: maximum_response,
         });
     }
-    if let Some(memory) = chat_memory {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "every rejection here is the unit variant BrokerBuildError::InvalidChatMemory, which says nothing ConfigError::InvalidChatMemory does not"
-        )]
-        memory
-            .validate_host_limits(&host_limits)
-            .map_err(|_| ConfigError::InvalidChatMemory)?;
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "TryFromIntError carries only out-of-range, and a maxResultBytes wider than this platform's usize is exactly the bound InvalidChatMemory names"
-        )]
-        let result =
-            usize::try_from(memory.max_result_bytes).map_err(|_| ConfigError::InvalidChatMemory)?;
-        if result
-            .checked_add(MINIMUM_RESPONSE_OVERHEAD_BYTES)
-            .is_none_or(|bytes| bytes > frame_limits.max_frame_bytes)
-        {
-            return Err(ConfigError::InvalidChatMemory);
-        }
-    }
     let mut set_aside = frame_limits
         .io_timeout
         .checked_mul(2)
         .ok_or(ConfigError::InvalidServerLimits)?;
-    if let Some(storage) = &storage {
+    if storage.is_some() {
+        let bounds = StorageBounds::default();
         set_aside = set_aside
-            .checked_add(Duration::from_millis(storage.limits.lock_timeout_ms))
-            .and_then(|duration| {
-                duration.checked_add(Duration::from_millis(storage.limits.finalization_budget_ms))
-            })
+            .checked_add(bounds.lock_timeout)
+            .and_then(|duration| duration.checked_add(bounds.finalization_budget))
             .ok_or(ConfigError::InvalidServerLimits)?;
     }
     let call_allowance = server_limits
         .shutdown_grace()
         .checked_sub(set_aside)
         .filter(|allowance| !allowance.is_zero())
-        .ok_or(ConfigError::ShortShutdownGrace)?;
+        .ok_or(ConfigError::ShortShutdownGrace { set_aside })?;
 
     let telemetry = config
         .telemetry
@@ -1687,7 +1697,7 @@ async fn resolve(
         call_allowance,
         storage,
         assets,
-        chat_memory: config.chat_memory,
+        chat_memory: config.chat_memory.unwrap_or_default(),
         telemetry,
     })
 }
@@ -1715,6 +1725,17 @@ fn refused_authority_label(index: usize, entry: &str) -> String {
     {
         Some(host) => format!("number {number}, for host `{host}`,"),
         None => format!("number {number}"),
+    }
+}
+
+impl ResolvedConfig {
+    pub(crate) fn use_locked(&mut self, sources: Vec<LockedProviderSource>, store: &Path) {
+        self.host_options.cwasm_dir = (!self.compile_on_load).then(|| store.join("cwasm"));
+        self.providers = sources
+            .iter()
+            .map(|source| source.path().to_path_buf())
+            .collect();
+        self.locked_providers = Some(sources);
     }
 }
 
@@ -1781,7 +1802,7 @@ pub enum ConfigError {
     )]
     Expansion { path: PathBuf, budget: usize },
     #[error("{}", keys.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
-    RetiredCredentialKeys { keys: Vec<RetiredCredentialKey> },
+    RetiredKeys { keys: Vec<RetiredKey> },
     #[error("configured path has no parent")]
     MissingParent,
     #[error("configured socket path has no file name")]
@@ -1908,18 +1929,15 @@ pub enum ConfigError {
         #[source]
         source: dekopon_storage_host::StorageConfigError,
     },
-    #[error("chatMemory requires storage")]
-    ChatMemoryWithoutStorage,
-    #[error("chat-memory bounds do not compose with frame, Wasm, host, and storage limits")]
-    InvalidChatMemory,
     #[error("provider storage root/key and broker-owned files must be disjoint")]
     StorageStateCollision,
     #[error("response frame maximum must be at least {minimum} bytes for configured host output")]
     SmallResponseFrame { minimum: usize },
     #[error(
-        "serverLimits.shutdownGraceMs must be more than twice serverLimits.ioTimeoutMs plus storage.lockTimeoutMs and storage.finalizationBudgetMs"
+        "serverLimits.shutdownGraceMs must be more than {}: twice serverLimits.ioTimeoutMs, plus the fixed waits of provider storage when it is configured",
+        set_aside.as_millis()
     )]
-    ShortShutdownGrace,
+    ShortShutdownGrace { set_aside: Duration },
     #[error("invalid broker telemetry configuration")]
     Telemetry {
         #[source]

@@ -66,9 +66,7 @@ fn numbers(records: &[u64]) -> String {
 
 #[derive(Debug, Error)]
 pub enum MemoryRefusal {
-    #[error(
-        "recordId must be a number. `memory recent` returns string IDs for a separate store. Use the number N from [memory #N …] in the conversation history."
-    )]
+    #[error("recordId must be a number. Use the N from [memory #N …] in the conversation history.")]
     RecordNumberRequired,
     #[error("record unavailable: expired, evicted or unknown")]
     RecordUnknown,

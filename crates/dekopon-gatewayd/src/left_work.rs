@@ -254,7 +254,7 @@ impl WorkScope {
             input,
         } = declared;
         let (login, secret_use) = match login {
-            Some(WorkLogin::Named(proposal)) => (Some(proposal.secret().clone()), Some(proposal)),
+            Some(WorkLogin::Named(proposal)) => (proposal.secret().cloned(), Some(proposal)),
             Some(WorkLogin::Default(secret)) => (Some(secret), None),
             None => (None, None),
         };

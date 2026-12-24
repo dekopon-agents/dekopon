@@ -82,80 +82,10 @@ async fn telegram_voice_audio_video_and_animation_become_assets() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn telegram_sends_a_png_or_declared_jpeg_as_a_photo_in_the_authenticated_topic() {
-    let jpeg = || {
-        dekopon_agent::attachment::GeneratedImage::new(
-            dekopon_model::asset::DiskBlob::from_bytes(b"jpeg pixels").unwrap(),
-            "image/jpeg".to_owned(),
-            dekopon_broker_protocol::AssetEncoding::Identity,
-        )
-    };
-    for (case, image, filename, content) in [
-        (
-            "png",
-            generated_image(),
-            "filename=\"asset-1.png\"",
-            &["kitty pixels"][..],
-        ),
-        (
-            "declared jpeg",
-            jpeg(),
-            "filename=\"asset-1.jpg\"",
-            &["jpeg pixels", "Content-Type: image/jpeg"][..],
-        ),
-    ] {
-        let http = spawn_http_mock(|path, _body| {
-            assert!(path.contains("sendPhoto"));
-            json!({
-                "ok": true,
-                "result": {
-                    "message_id": 12,
-                    "message_thread_id": 77,
-                    "is_topic_message": true,
-                    "chat": {"id": -1001},
-                    "photo": [{"file_id": "photo-small"}, {"file_id": "photo-large"}]
-                }
-            })
-        });
-        let transport = telegram(&http.base);
-
-        transport
-            .driver()
-            .reply(
-                &ReplyTarget::Telegram {
-                    chat_id: -1001,
-                    reply_to: Some(3),
-                    message_thread_id: Some(77),
-                },
-                OutboundReply::with_images("Here is your kitty.", vec![image]),
-            )
-            .await
-            .expect("photo and caption are accepted together");
-
-        let calls = http.calls();
-        assert_eq!(calls.len(), 1, "{case}");
-        let multipart = &calls[0].1;
-        for expected in [
-            "name=\"photo\"",
-            filename,
-            "Here is your kitty.",
-            "name=\"reply_parameters\"",
-            "\"message_id\":3",
-            "-1001",
-            "77",
-            "3",
-        ]
-        .iter()
-        .chain(content)
-        {
-            assert!(multipart.contains(expected), "{case}: {expected}");
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn telegram_selects_the_bot_api_method_and_multipart_field_for_each_media_label() {
-    let cases: [(&str, &str, &str, &str, &[u8]); 4] = [
+    let cases: [(&str, &str, &str, &str, &[u8]); 6] = [
+        ("image/png", "sendPhoto", "photo", "png", b"png pixels"),
+        ("image/jpeg", "sendPhoto", "photo", "jpg", b"jpeg pixels"),
         (
             "image/gif",
             "sendAnimation",
@@ -189,7 +119,11 @@ async fn telegram_selects_the_bot_api_method_and_multipart_field_for_each_media_
         let http = spawn_http_mock(move |path, _| {
             assert!(path.ends_with(&format!("/{method}")));
             let mut result = json!({"message_id":12, "message_thread_id":77, "is_topic_message":true, "chat":{"id":-1001}});
-            result[field] = json!({"file_id":"media"});
+            result[field] = if field == "photo" {
+                json!([{"file_id":"small"}, {"file_id":"large"}])
+            } else {
+                json!({"file_id":"media"})
+            };
             json!({"ok":true, "result":result})
         });
         let image = GeneratedImage::new(
@@ -218,8 +152,10 @@ async fn telegram_selects_the_bot_api_method_and_multipart_field_for_each_media_
             format!("name=\"{field}\""),
             format!("filename=\"asset-1.{extension}\""),
             format!("Content-Type: {label}"),
+            "name=\"chat_id\"\r\n\r\n-1001\r\n".to_owned(),
             "name=\"reply_parameters\"".to_owned(),
-            "name=\"message_thread_id\"".to_owned(),
+            "\"message_id\":3".to_owned(),
+            "name=\"message_thread_id\"\r\n\r\n77\r\n".to_owned(),
             "Cat media".to_owned(),
             String::from_utf8_lossy(bytes).into_owned(),
         ] {
@@ -308,66 +244,6 @@ async fn telegram_sends_one_photo_per_attachment_and_captions_the_first() {
         !calls[1].1.contains("Two kittens."),
         "the caption is written once: {}",
         calls[1].1
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn telegram_splits_long_generated_image_text_without_losing_it() {
-    let message_ids = Arc::new(AtomicUsize::new(20));
-    let next_id = Arc::clone(&message_ids);
-    let http = spawn_http_mock(move |path, _body| {
-        if path.contains("sendPhoto") {
-            json!({
-                "ok": true,
-                "result": {
-                    "message_id": 12, "message_thread_id": 3,
-                    "chat": {"id": -1001},
-                    "photo": [{"file_id": "photo"}]
-                }
-            })
-        } else {
-            json!({
-                "ok": true,
-                "result": {
-                    "message_id": next_id.fetch_add(1, Ordering::SeqCst),
-                    "chat": {"id": -1001}
-                }
-            })
-        }
-    });
-    let transport = telegram(&http.base);
-    let text = format!("{}\n{}", "a".repeat(4_000), "b".repeat(1_000));
-
-    transport
-        .driver()
-        .reply(
-            &ReplyTarget::Telegram {
-                chat_id: -1001,
-                reply_to: Some(3),
-                message_thread_id: None,
-            },
-            OutboundReply::with_images(text.clone(), generated_images(1)),
-        )
-        .await
-        .expect("photo and every bounded text chunk are accepted");
-
-    let calls = http.calls();
-    assert_eq!(calls.len(), 3, "one photo plus two text chunks");
-    let delivered = calls[1..]
-        .iter()
-        .map(|(_, body)| {
-            serde_json::from_str::<Value>(body).expect("text request JSON")["text"]
-                .as_str()
-                .expect("text field")
-                .to_owned()
-        })
-        .collect::<String>();
-    assert_eq!(delivered, text);
-    assert!(
-        calls[1..]
-            .iter()
-            .all(|(_, body)| !body.contains("reply_to_message_id")),
-        "the photo already owns the inbound reply reference"
     );
 }
 

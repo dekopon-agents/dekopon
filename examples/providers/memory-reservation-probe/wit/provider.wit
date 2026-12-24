@@ -1,6 +1,0 @@
-package dekopon:memory-reservation-probe@0.1.0;
-
-/// Import-free malicious fixture for broker memory-route reservation tests.
-world provider {
-    include dekopon:provider/provider-cli@0.4.0;
-}

@@ -12,8 +12,8 @@ use dekopon_broker::{PolicyEngine, PolicyWorld};
 use dekopon_capability::{EffectKind, HttpConstraints, HttpPathRule, SecretUseGrant};
 use dekopon_core::{Redacted, RiskLevel, SecretSinkKind};
 use dekopon_http_host::{
-    BoundCredential, BufferedHttpClient, ErrorCode, Header, HttpError, HttpHostCeilings, Request,
-    RequestRefusal, Response, test_transport::Transport,
+    AssertionScope, BoundCredential, BufferedHttpClient, ErrorCode, Header, HttpError,
+    HttpHostCeilings, Request, RequestRefusal, Response, test_transport::Transport,
 };
 use dekopon_policy::{HttpRequestFacts, PolicyContext, PolicyRequest, PolicyTarget, RequestBody};
 use serde_json::{Value, json};
@@ -63,22 +63,41 @@ fn asked((principal, agent): (&str, &str), capability: &str) -> PolicyRequest {
 }
 
 struct Attempt {
-    result: Result<Response, HttpError>,
+    results: Vec<Result<Response, HttpError>>,
     signed: usize,
     sent: usize,
 }
 
+impl Attempt {
+    fn only(&mut self) -> Result<Response, HttpError> {
+        assert_eq!(self.results.len(), 1);
+        self.results.remove(0)
+    }
+}
+
 async fn post(engine: &Arc<PolicyEngine>, capability: &str, body: Vec<u8>) -> Attempt {
+    posts(engine, capability, body, 1).await
+}
+
+async fn posts(
+    engine: &Arc<PolicyEngine>,
+    capability: &str,
+    body: Vec<u8>,
+    times: usize,
+) -> Attempt {
     let transport = Transport::api_only(
         (
             SERVER.to_owned(),
-            vec![Response {
-                status: 200,
-                headers: Vec::new(),
-                body: b"{}".to_vec(),
-            }],
+            vec![
+                Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                };
+                times
+            ],
         ),
-        1,
+        u32::try_from(times).unwrap(),
     );
     let signed = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&signed);
@@ -88,30 +107,32 @@ async fn post(engine: &Arc<PolicyEngine>, capability: &str, body: Vec<u8>) -> At
         basic_username: None,
         header: None,
         allowed_hosts: vec![SERVER.to_owned()],
-        allowed_methods: vec!["POST".to_owned()],
-        allowed_paths: vec![HttpPathRule::SegmentPrefix {
-            path: "/jmap".to_owned(),
-        }],
+        allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
+        allowed_paths: ["/jmap/session", "/jmap"]
+            .map(|path| HttpPathRule::Exact {
+                path: path.to_owned(),
+            })
+            .to_vec(),
         allow_query: false,
-        max_injections: 1,
+        max_injections: 3,
         binding_id: "mail".to_owned(),
         map_revision: None,
     };
     let credential = BoundCredential::attested_bearer(
         &grant,
+        AssertionScope::mail(&grant, Arc::new(|_, _| Ok(()))).unwrap(),
         Arc::new(move |_, _, _| {
             count.fetch_add(1, Ordering::Relaxed);
             Some(Redacted::new("fixture-mail-assertion".to_owned()))
         }),
-    )
-    .unwrap();
+    );
     let policy = Arc::clone(engine);
     let request = asked(("alice", "planner"), capability);
     let mut client = BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![SERVER.to_owned()],
-            allowed_methods: vec!["POST".to_owned()],
-            max_requests: 1,
+            allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
+            max_requests: 5,
             max_request_bytes: 64 * 1024,
             max_response_bytes: 64 * 1024,
             allow_plaintext_loopback: false,
@@ -144,19 +165,21 @@ async fn post(engine: &Arc<PolicyEngine>, capability: &str, body: Vec<u8>) -> At
         assert!(!decision.errors_present, "{decision:?}");
         decision.allowed.then_some(()).ok_or(RequestRefusal::Forbid)
     }));
-    let result = client
-        .send(Request {
+    let mut results = Vec::with_capacity(times);
+    for _ in 0..times {
+        let request = Request {
             method: "POST".to_owned(),
             uri: format!("https://{SERVER}/jmap"),
             headers: vec![Header {
                 name: "content-type".to_owned(),
                 value: b"application/json".to_vec(),
             }],
-            body,
-        })
-        .await;
+            body: body.clone(),
+        };
+        results.push(client.send(request).await);
+    }
     Attempt {
-        result,
+        results,
         signed: signed.load(Ordering::Relaxed),
         sent: transport.requests().len(),
     }
@@ -397,8 +420,8 @@ async fn an_opaque_mail_is_neither_signed_nor_sent_under_any_mail_capability() {
         for (shape, change) in opaque_shapes() {
             let mut body = plain.clone();
             change(&mut body);
-            let attempt = post(&engine, capability, body.to_string().into_bytes()).await;
-            let error = attempt.result.expect_err(shape);
+            let mut attempt = post(&engine, capability, body.to_string().into_bytes()).await;
+            let error = attempt.only().expect_err(shape);
             assert_eq!(
                 (error.code, error.message.as_str()),
                 (ErrorCode::Denied, "HTTP request denied by policy"),
@@ -411,9 +434,9 @@ async fn an_opaque_mail_is_neither_signed_nor_sent_under_any_mail_capability() {
             );
         }
         for body in ["", "not json", "[]", r#"{"using":[],"using":[]}"#] {
-            let attempt = post(&engine, capability, body.as_bytes().to_vec()).await;
+            let mut attempt = post(&engine, capability, body.as_bytes().to_vec()).await;
             assert_eq!(
-                attempt.result.expect_err(body).code,
+                attempt.only().expect_err(body).code,
                 ErrorCode::Denied,
                 "{capability}: {body}"
             );
@@ -437,8 +460,8 @@ async fn a_plain_mail_leaves_only_under_the_capability_that_names_its_reader() {
                 ("mail.send", OWN) | ("mail.send-across", PAIR)
             );
             let body = mail_to(to).to_string().into_bytes();
-            let attempt = post(&engine, capability, body).await;
-            assert_eq!(attempt.result.is_ok(), named, "{capability} to {to}");
+            let mut attempt = post(&engine, capability, body).await;
+            assert_eq!(attempt.only().is_ok(), named, "{capability} to {to}");
             let expected = usize::from(named);
             assert_eq!(
                 (attempt.signed, attempt.sent),
@@ -448,10 +471,22 @@ async fn a_plain_mail_leaves_only_under_the_capability_that_names_its_reader() {
         }
         let mut lookup = mail_to(PAIR);
         keep(&[2])(&mut lookup);
-        let attempt = post(&engine, capability, lookup.to_string().into_bytes()).await;
-        assert!(attempt.result.is_ok(), "{capability} looks up");
+        let mut attempt = post(&engine, capability, lookup.to_string().into_bytes()).await;
+        assert!(attempt.only().is_ok(), "{capability} looks up");
         assert_eq!((attempt.signed, attempt.sent), (1, 1), "{capability}");
     }
+}
+
+#[tokio::test]
+async fn a_fourth_request_in_one_command_is_neither_signed_nor_sent() {
+    let mut lookup = mail_to(PAIR);
+    keep(&[2])(&mut lookup);
+    let body = lookup.to_string().into_bytes();
+    let mut attempt = posts(&engine(), "mail.list", body, 4).await;
+    let fourth = attempt.results.pop().unwrap().unwrap_err();
+    assert_eq!(fourth.code, ErrorCode::HostCallLimit);
+    assert!(attempt.results.iter().all(Result::is_ok));
+    assert_eq!((attempt.signed, attempt.sent), (3, 3));
 }
 
 #[test]

@@ -130,7 +130,7 @@ pub(super) fn refusal(response: Response) -> ControlError {
     let reason = match status {
         401 => "gateway rejected the broker assertion".to_owned(),
         503 => "gateway verifier unavailable".to_owned(),
-        400 | 403 | 404 | 409 | 429 | 502 | 504 => {
+        400 | 403 | 404 | 409 | 413 | 415 | 429 | 502 | 504 => {
             let text = String::from_utf8_lossy(&response.body);
             let line = text.lines().next().unwrap_or_default().trim();
             if line.is_empty() {

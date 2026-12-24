@@ -1,10 +1,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use dekopon_core::{
-    Subject,
     base64::{DecoderReader, Engine as _, STANDARD},
     error_chain,
 };
@@ -15,6 +15,8 @@ use tokio::{
         UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
+    signal::unix::{SignalKind, signal},
+    sync::watch,
 };
 
 use crate::{
@@ -24,6 +26,8 @@ use crate::{
         FILE_CHUNK_BYTES, FileChunk, FileHeader, MAX_LINE_BYTES, Outcome, Request, conversation,
     },
 };
+
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 enum ChatError {
@@ -45,20 +49,24 @@ enum ChatError {
     Stdin(#[source] io::Error),
     #[error("the message on stdin is over {} KiB; send it with --file", MAX_LINE_BYTES / 1024)]
     LongStdin,
-    #[error("--as names the person the message comes from")]
-    NoSubject,
     #[error("could not create {}", path.display())]
     Out { path: PathBuf, source: io::Error },
     #[error("could not write the request")]
     Encode(#[from] serde_json::Error),
     #[error("the connection to the gateway broke")]
     Connection(#[source] io::Error),
+    #[error("could not listen for Ctrl-C; the turn runs on, and --stop ends it")]
+    Interrupts(#[source] io::Error),
     #[error("could not relay every request")]
     Requests(#[source] io::Error),
     #[error(
         "the gateway closed the connection before the turn ended; look for the trace id in its log"
     )]
     Unfinished,
+    #[error(
+        "the gateway closed the connection while this conversation was still owed something; if it stopped, the jobs, reminders and results it held are gone"
+    )]
+    Unheard,
     #[error("the gateway sent a line this command cannot read")]
     Line(#[source] serde_json::Error),
     #[error("could not write to stdout")]
@@ -84,12 +92,13 @@ impl ChatError {
             | Self::NotAFile { .. }
             | Self::Stdin(_)
             | Self::LongStdin
-            | Self::NoSubject
             | Self::Out { .. }
             | Self::Encode(_) => 2,
             Self::Connection(_)
+            | Self::Interrupts(_)
             | Self::Requests(_)
             | Self::Unfinished
+            | Self::Unheard
             | Self::Line(_)
             | Self::Stdout(_) => 1,
         }
@@ -104,26 +113,6 @@ const fn exit_code(outcome: Outcome) -> u8 {
         Outcome::Busy => 3,
         Outcome::Stopped => 4,
         Outcome::TimedOut => 5,
-    }
-}
-
-const fn explain(outcome: Outcome) -> Option<&'static str> {
-    match outcome {
-        Outcome::Answered => None,
-        Outcome::Steered => Some(
-            "Joined the turn already running in this conversation; the command that started it prints the answer.",
-        ),
-        Outcome::Failed => {
-            Some("The turn failed. Its trace id finds the cause in the gateway log.")
-        }
-        Outcome::Refused => Some(
-            "The gateway refused this message. Its trace id finds the reason in the gateway log.",
-        ),
-        Outcome::Busy => Some("The gateway is full. Try again when a running turn has ended."),
-        Outcome::Stopped => Some("The turn was stopped."),
-        Outcome::TimedOut => {
-            Some("The turn ran out of time. Ask for less, or raise the route's time limit.")
-        }
     }
 }
 
@@ -198,6 +187,7 @@ async fn relay(from_gateway: OwnedReadHalf) -> Result<u8, ChatError> {
         code = match line.outcome {
             Some(outcome) => Some(exit_code(outcome)),
             None if line.cancel.is_some_and(|cancel| cancel.acked) => Some(0),
+            None if line.listen.is_some_and(|listen| listen.ended) => code.or(Some(0)),
             None => code,
         };
     }
@@ -207,6 +197,7 @@ async fn relay(from_gateway: OwnedReadHalf) -> Result<u8, ChatError> {
 struct Ending {
     outcome: Option<Outcome>,
     cancel: Option<Cancel>,
+    listen: Option<Listen>,
 }
 
 struct Attachment {
@@ -236,7 +227,7 @@ async fn attach(path: &Path) -> Result<Attachment, ChatError> {
 
 async fn text(args: &ChatArgs) -> Result<Option<String>, ChatError> {
     let message = args.message.as_deref();
-    if args.stop || (message.is_none() && !args.files.is_empty()) {
+    if args.stop || (message.is_none() && (args.listen || !args.files.is_empty())) {
         return Ok(None);
     }
     if let Some(message) = message
@@ -259,7 +250,6 @@ async fn text(args: &ChatArgs) -> Result<Option<String>, ChatError> {
 }
 
 async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
-    let subject = args.subject.clone().ok_or(ChatError::NoSubject)?;
     let mut attachments = Vec::with_capacity(args.files.len());
     for path in &args.files {
         attachments.push(attach(path).await?);
@@ -274,37 +264,92 @@ async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
             })?;
     }
     let (reader, mut writer) = connect(args.socket.as_deref()).await?.into_split();
-    let request = request(subject, args, text, &attachments);
-    let sending = async {
+    let request = request(args, text, &attachments);
+    let asks = request.asks();
+    let (wait, waiting) = watch::channel(if args.listen {
+        Wait::NothingOwed
+    } else {
+        Wait::Outcome
+    });
+    let interrupted = async {
         // A gateway that hung up may have said why first, so a failed write leaves the reading be.
-        if let Err(error) = write(&mut writer, &request, attachments).await? {
+        let sent = write(&mut writer, &request, attachments).await?;
+        // Until the whole message is sent no turn exists, and Ctrl-C needs only to end this process.
+        let interrupts = asks
+            .then(|| signal(SignalKind::interrupt()))
+            .transpose()
+            .map_err(ChatError::Interrupts)?;
+        // An open side tells the gateway that this command still listens after its answer. The
+        // reply to a stop is lost if the side closes first.
+        let closed = if args.listen || args.stop {
+            Ok(())
+        } else {
+            writer.shutdown().await
+        };
+        if let Err(error) = sent.and(closed) {
             eprintln!("dekopon-gatewayd: could not send the whole message: {error}");
         }
-        std::future::pending().await
+        match interrupts {
+            Some(mut interrupts) => {
+                interrupts.recv().await;
+                Ok::<_, ChatError>(interrupts)
+            }
+            None => std::future::pending().await,
+        }
     };
-    let answers = Listener {
-        json: args.json,
-        out: args.out.as_deref(),
-        traced: false,
-        progress: String::new(),
-        replies: Vec::new(),
-        unsaved: false,
-    };
+    let mut answers = std::pin::pin!(
+        Listener {
+            out: args.out.as_deref(),
+            code: (args.listen && !asks).then_some(0),
+            ..Listener::new(args.json, waiting)
+        }
+        .listen(reader)
+    );
     // Reading while sending ends a refused upload at the refusal.
+    let mut interrupts = tokio::select! {
+        interrupts = interrupted => interrupts?,
+        code = &mut answers => return code,
+    };
+    wait.send_replace(Wait::Stopped);
+    let stopping = async {
+        if let Err(error) = stop(args).await {
+            eprintln!(
+                "dekopon-gatewayd: could not send the stop: {}",
+                error_chain(&error)
+            );
+        }
+    };
+    let ending = async { tokio::join!(stopping, answers).1 };
     tokio::select! {
-        code = sending => code,
-        code = answers.listen(reader) => code,
+        ended = tokio::time::timeout(STOP_WAIT, ending) => ended.unwrap_or_else(|_elapsed| {
+            eprintln!(
+                "The gateway has not said that the work ended, so some may still run; --listen waits for it."
+            );
+            Ok(exit_code(Outcome::Stopped))
+        }),
+        _ = interrupts.recv() => Ok(exit_code(Outcome::Stopped)),
     }
 }
 
-fn request(
-    subject: Subject,
-    args: &ChatArgs,
-    text: Option<String>,
-    attachments: &[Attachment],
-) -> Request {
+// The message's own connection takes no more requests unless it listens, so a stop has its own.
+async fn stop(args: &ChatArgs) -> Result<u8, ChatError> {
+    let (reader, mut writer) = connect(args.socket.as_deref()).await?.into_split();
+    let request = Request {
+        stop: true,
+        listen: false,
+        ..request(args, None, &[])
+    };
+    write(&mut writer, &request, Vec::new())
+        .await?
+        .map_err(ChatError::Connection)?;
+    Listener::new(args.json, watch::channel(Wait::Outcome).1)
+        .listen(reader)
+        .await
+}
+
+fn request(args: &ChatArgs, text: Option<String>, attachments: &[Attachment]) -> Request {
     Request {
-        subject,
+        subject: args.subject.clone(),
         conversation: conversation(args.conversation.to_ascii_lowercase()),
         text,
         files: attachments
@@ -318,6 +363,7 @@ fn request(
             })
             .collect(),
         stop: args.stop,
+        listen: args.listen,
     }
 }
 
@@ -371,6 +417,15 @@ struct GatewayLine {
     #[serde(default)]
     images: Vec<ReturnedFile>,
     outcome: Option<Outcome>,
+    listen: Option<Listen>,
+    call: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    late: bool,
+}
+
+#[derive(Deserialize)]
+struct Listen {
+    ended: bool,
 }
 
 #[derive(Deserialize)]
@@ -389,16 +444,39 @@ struct ReturnedFile {
     data: String,
 }
 
+#[derive(Clone, Copy)]
+enum Wait {
+    Outcome,
+    NothingOwed,
+    Stopped,
+}
+
 struct Listener<'a> {
     json: bool,
     out: Option<&'a Path>,
-    traced: bool,
+    trace: Option<String>,
     progress: String,
     replies: Vec<String>,
     unsaved: bool,
+    wait: watch::Receiver<Wait>,
+    // The exit code this command's own message earned, once known.
+    code: Option<u8>,
 }
 
 impl Listener<'_> {
+    const fn new(json: bool, wait: watch::Receiver<Wait>) -> Self {
+        Self {
+            json,
+            out: None,
+            trace: None,
+            progress: String::new(),
+            replies: Vec::new(),
+            unsaved: false,
+            wait,
+            code: None,
+        }
+    }
+
     async fn listen(mut self, reader: OwnedReadHalf) -> Result<u8, ChatError> {
         let mut reader = tokio::io::BufReader::new(reader);
         let mut line = Vec::new();
@@ -406,6 +484,7 @@ impl Listener<'_> {
             line.clear();
             let read = reader.read_until(b'\n', &mut line).await;
             let ended = match read {
+                Ok(0) if self.code.is_some() => Err(ChatError::Unheard),
                 Ok(0) => Err(ChatError::Unfinished),
                 Err(error) => Err(ChatError::Connection(error)),
                 Ok(_) => self.take(&line).await,
@@ -428,8 +507,10 @@ impl Listener<'_> {
             print(line).await?;
         }
         let line: GatewayLine = serde_json::from_slice(line).map_err(ChatError::Line)?;
-        if !self.json {
-            self.show(line.trace_id, line.progress.and_then(|shown| shown.text));
+        // A trace is named beside what it explains, and neither of these prints anything.
+        if !self.json && line.call.is_none() && line.listen.is_none() {
+            let progress = line.progress.and_then(|shown| shown.text);
+            self.show(line.trace_id, line.late, progress);
         }
         for file in line.images {
             self.keep(file).await;
@@ -440,30 +521,80 @@ impl Listener<'_> {
             }
             return Ok(Some(0));
         }
+        if line.listen.is_some_and(|listen| listen.ended) {
+            let code = match *self.wait.borrow() {
+                Wait::Outcome | Wait::NothingOwed => self.code.unwrap_or(0),
+                Wait::Stopped => exit_code(Outcome::Stopped),
+            };
+            return Ok(Some(code.max(self.unsaved.into())));
+        }
         let Some(outcome) = line.outcome else {
-            if !self.json {
-                self.replies.extend(line.reply);
+            match line.reply {
+                Some(_) if self.json => {}
+                Some(reply) if line.late || self.code.is_some() => {
+                    print(format!("{reply}\n").as_bytes()).await?;
+                }
+                reply => self.replies.extend(reply),
             }
             return Ok(None);
         };
         if !self.json {
             self.finish(outcome, line.reply).await?;
         }
-        Ok(Some(exit_code(outcome).max(self.unsaved.into())))
+        let code = exit_code(outcome).max(self.unsaved.into());
+        let over = match outcome {
+            Outcome::Refused | Outcome::Busy => true,
+            Outcome::Answered
+            | Outcome::Steered
+            | Outcome::Failed
+            | Outcome::Stopped
+            | Outcome::TimedOut => match *self.wait.borrow() {
+                Wait::Outcome | Wait::Stopped => true,
+                Wait::NothingOwed => false,
+            },
+        };
+        self.code = Some(code);
+        Ok(over.then_some(code))
     }
 
-    fn show(&mut self, trace: Option<String>, progress: Option<String>) {
+    fn show(&mut self, trace: Option<String>, late: bool, progress: Option<String>) {
         if let Some(trace) = trace
-            && !self.traced
+            && self.trace.as_ref() != Some(&trace)
         {
-            eprintln!("trace {trace}");
-            self.traced = true;
+            let whose = if late { "another turn's " } else { "" };
+            eprintln!("{whose}trace {trace}");
+            self.trace = Some(trace);
         }
         if let Some(progress) = progress
             && progress != self.progress
         {
             eprintln!("{progress}");
             self.progress = progress;
+        }
+    }
+
+    fn explain(&self, outcome: Outcome) -> Option<&'static str> {
+        match outcome {
+            Outcome::Answered => None,
+            Outcome::Steered => Some(match *self.wait.borrow() {
+                Wait::Outcome | Wait::Stopped => {
+                    "Joined the turn already running in this conversation. Its answer goes to the command that started it or, if nobody waits, to the next chat here; --listen waits for it."
+                }
+                Wait::NothingOwed => {
+                    "Joined the turn already running in this conversation; waiting for its answer."
+                }
+            }),
+            Outcome::Failed => {
+                Some("The turn failed. Its trace id finds the cause in the gateway log.")
+            }
+            Outcome::Refused => Some(
+                "The gateway refused this message. Its trace id finds the reason in the gateway log.",
+            ),
+            Outcome::Busy => Some("The gateway is full. Try again when a running turn has ended."),
+            Outcome::Stopped => Some("The turn was stopped."),
+            Outcome::TimedOut => {
+                Some("The turn ran out of time. Ask for less, or raise the route's time limit.")
+            }
         }
     }
 
@@ -481,7 +612,7 @@ impl Listener<'_> {
         }
         if explained
             && reason.is_none()
-            && let Some(explanation) = explain(outcome)
+            && let Some(explanation) = self.explain(outcome)
         {
             eprintln!("{explanation}");
         }

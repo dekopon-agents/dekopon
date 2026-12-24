@@ -72,10 +72,20 @@ async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slack_reply_whose_every_upload_fails_posts_its_text_and_shares_nothing() {
-    let api = spawn_http_mock(|path, _body| match path {
-        "/api/files.getUploadURLExternal" => json!({"ok": false, "error": "internal_error"}),
+#[tokio::test]
+async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
+    let (capture, _guard) = capture_spans();
+    let echoed = "invalid_arguments: 'meet me at noon' for xoxb-test-token";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let api = spawn_http_mock(move |path, _body| match path {
+        "/api/files.getUploadURLExternal" => {
+            let error = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                echoed
+            } else {
+                "internal_error"
+            };
+            json!({"ok": false, "error": error})
+        }
         "/api/chat.postMessage" => {
             json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"})
         }
@@ -96,45 +106,13 @@ async fn a_slack_reply_whose_every_upload_fails_posts_its_text_and_shares_nothin
         matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
         "{error:?}"
     );
-    let calls = api.calls();
-    assert_eq!(calls.len(), 3, "each upload once, then the text once");
-    let post: Value = serde_json::from_str(&calls[2].1).unwrap();
+    let posted = api.calls();
+    assert_eq!(posted.len(), 3, "each upload once, then the text once");
+    let post: Value = serde_json::from_str(&posted[2].1).unwrap();
     assert_eq!(
         post["text"],
         "two kittens\n\nNot attached: asset-1.png, asset-2.png"
     );
-}
-
-#[tokio::test]
-async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
-    let (capture, _guard) = capture_spans();
-    let echoed = "invalid_arguments: 'meet me at noon' for xoxb-test-token";
-    let calls = Arc::new(AtomicUsize::new(0));
-    let api = spawn_http_mock(move |path, _body| match path {
-        "/api/files.getUploadURLExternal" => {
-            let error = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                echoed
-            } else {
-                "internal_error"
-            };
-            json!({"ok": false, "error": error})
-        }
-        "/api/chat.postMessage" => {
-            json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"})
-        }
-        other => panic!("nothing is shared after every upload failed: {other}"),
-    });
-    slack(&api.base)
-        .driver()
-        .reply(
-            &ReplyTarget::Slack {
-                channel: "d0123abc".to_owned(),
-                thread_ts: None,
-            },
-            OutboundReply::with_images("two kittens", generated_images(2)),
-        )
-        .await
-        .expect_err("no upload succeeded");
     let logged = |index: &str| {
         let failed = capture.events_where(
             "dekopon_gatewayd",

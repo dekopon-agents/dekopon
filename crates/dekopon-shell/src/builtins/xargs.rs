@@ -1,14 +1,93 @@
+use std::{borrow::Cow, str::Chars};
+
 use clap::{Arg, Command};
 
 use super::{CommandFailure, parse_flags};
 use crate::builtins::text::lines::parse_count;
 
 pub(crate) const NAME: &str = "xargs";
-pub(crate) const HELP: &str = "-I -n";
+
+macro_rules! flags {
+    () => {
+        "-I R -n 1"
+    };
+}
+
+pub(crate) const HELP: &str = concat!(
+    flags!(),
+    "\n",
+    "Makes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two ",
+    "lines. Bash without -n joins the words into one call; this never does, so a provider ",
+    "command spends one capability call a word.\n",
+    "Words end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\n",
+    "With -I each line is one call, and R in the command becomes the line as it is, quotes ",
+    "included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"
+);
 
 pub(crate) struct Template {
     words: Vec<String>,
     placeholder: Option<String>,
+}
+
+pub(crate) enum Pieces {
+    Lines,
+    Words { open: Option<String> },
+}
+
+impl Pieces {
+    // An escaped newline leaves its word open for the next line, so a caller ends the input with "\n".
+    pub(crate) fn next<'a>(
+        &mut self,
+        rest: &mut Chars<'a>,
+    ) -> Result<Option<Cow<'a, str>>, CommandFailure> {
+        let open = match self {
+            Self::Lines => {
+                let line = std::mem::replace(rest, "".chars()).as_str();
+                let line = line.strip_suffix('\n').unwrap_or(line);
+                let blank = line.trim_start_matches([' ', '\t']).is_empty();
+                return Ok((!blank).then_some(Cow::Borrowed(line)));
+            }
+            Self::Words { open } => open,
+        };
+        while let Some(character) = rest.next() {
+            match character {
+                ' ' | '\t'..='\r' if open.is_none() => {}
+                ' ' | '\t' | '\n' => return Ok(open.take().map(Cow::Owned)),
+                '\'' | '"' => {
+                    let word = open.get_or_insert_default();
+                    loop {
+                        match rest.next() {
+                            Some(quoted) if quoted == character => break,
+                            None | Some('\n') => return Err(unmatched(character)),
+                            Some(quoted) => word.push(quoted),
+                        }
+                    }
+                }
+                '\\' => {
+                    if let Some(escaped) = rest.next() {
+                        open.get_or_insert_default().push(escaped);
+                    }
+                }
+                plain => open.get_or_insert_default().push(plain),
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn open_bytes(&self) -> u64 {
+        match self {
+            Self::Lines | Self::Words { open: None } => 0,
+            Self::Words { open: Some(word) } => word.len() as u64,
+        }
+    }
+}
+
+fn unmatched(quote: char) -> CommandFailure {
+    let name = if quote == '"' { "double" } else { "single" };
+    CommandFailure::failed(format!(
+        "xargs: unmatched {name} quote ({quote}): quotes and backslashes are special in the input; \
+         `xargs -I {{}} COMMAND {{}}` passes each line as it is"
+    ))
 }
 
 pub(crate) fn parse(arguments: &[String]) -> Result<Template, CommandFailure> {
@@ -30,7 +109,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Template, CommandFailure> {
             ),
         arguments,
         NAME,
-        HELP,
+        flags!(),
     )?;
     let placeholder = matches.get_one::<String>("replace").cloned();
     if placeholder.as_deref() == Some("") {
@@ -42,7 +121,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Template, CommandFailure> {
         && parse_count(NAME, count)? != 1
     {
         return Err(CommandFailure::usage(
-            "xargs: only -n 1 is supported; each element becomes one invocation",
+            "xargs: only -n 1 is supported; each word becomes one call",
         ));
     }
     let words = matches
@@ -61,6 +140,13 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Template, CommandFailure> {
 }
 
 impl Template {
+    pub(crate) fn pieces(&self) -> Pieces {
+        match self.placeholder {
+            Some(_) => Pieces::Lines,
+            None => Pieces::Words { open: None },
+        }
+    }
+
     pub(crate) fn expanded_bytes(&self, element: &str) -> Option<u64> {
         let mut total = 0u64;
         for word in &self.words {
@@ -83,17 +169,17 @@ impl Template {
         Some(total)
     }
 
-    pub(crate) fn expand(&self, element: &str) -> Vec<String> {
+    pub(crate) fn expand(&self, element: Cow<'_, str>) -> Vec<String> {
         let mut invocation: Vec<String> = self
             .words
             .iter()
             .map(|word| match self.placeholder.as_deref() {
-                Some(token) => word.replace(token, element),
+                Some(token) => word.replace(token, &element),
                 None => word.clone(),
             })
             .collect();
         if self.placeholder.is_none() {
-            invocation.push(element.to_owned());
+            invocation.push(element.into_owned());
         }
         invocation
     }
@@ -108,14 +194,17 @@ mod tests {
         let words = vec!["-I".into(), "x".into(), "echo".into(), "xx".into()];
         let template = parse(&words).expect("template");
         assert_eq!(template.expanded_bytes("abc"), Some(10));
-        assert_eq!(template.expand("abc"), ["echo", "abcabc"]);
+        assert_eq!(template.expand("abc".into()), ["echo", "abcabc"]);
     }
 
     #[test]
     fn child_flags_remain_child_words_after_attached_count() {
         let args = ["-n1", "grep", "-in", "P"].map(str::to_owned);
         let template = parse(&args).expect("child argv");
-        assert_eq!(template.expand("needle"), ["grep", "-in", "P", "needle"]);
+        assert_eq!(
+            template.expand("needle".into()),
+            ["grep", "-in", "P", "needle"]
+        );
     }
 
     #[test]

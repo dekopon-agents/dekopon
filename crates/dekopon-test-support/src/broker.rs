@@ -8,7 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dekopon_broker_protocol::{DescriptorStream, FrameLimits, RequestEnvelope, ResponseEnvelope};
+use dekopon_broker_protocol::{
+    BrokerRequest, BrokerResponse, DescriptorStream, FrameLimits, RequestEnvelope,
+    ResponseEnvelope, RunOutcome,
+};
 use tokio::{net::UnixListener, sync::mpsc, task::JoinHandle};
 
 use crate::FIXTURE_TIMEOUT;
@@ -103,13 +106,11 @@ impl Drop for BrokerFixture {
     }
 }
 
+// An invocation answer queued behind a run that invoked a capability is that run's own result.
 pub fn next_broker_reply(
     request: &RequestEnvelope,
     responses: &mut VecDeque<Reply>,
 ) -> Option<Reply> {
-    use dekopon_broker_protocol::{
-        BrokerRequest, BrokerResponse, CommandRunOutcome, ProtocolVersion, RunOutcome,
-    };
     if matches!(&request.request, BrokerRequest::SpoolOutput { .. }) {
         return Some((
             ResponseEnvelope::error(
@@ -119,89 +120,33 @@ pub fn next_broker_reply(
             Vec::new(),
         ));
     }
-    let (response, descriptors) = responses.pop_front()?;
-    if !matches!(&request.request, BrokerRequest::Run { .. }) {
-        return Some((response, descriptors));
-    }
-    let outcome = match response.response {
-        BrokerResponse::CommandRun {
-            result:
-                CommandRunOutcome::Rendered {
-                    stdout,
-                    stderr,
-                    status,
-                },
-        } => RunOutcome::Rendered {
-            stdout,
-            stderr,
-            status,
-        },
-        BrokerResponse::CommandRun {
-            result: CommandRunOutcome::Failed { error },
-        } => RunOutcome::Refused { error },
-        BrokerResponse::CommandRun {
-            result:
-                CommandRunOutcome::Proposed {
-                    capability,
-                    input,
-                    secret_use,
-                },
-        } => {
-            let (response, descriptors) = responses
-                .pop_front()
-                .expect("the scripted invocation follows its proposal");
-            let BrokerResponse::Invocation {
+    let mut reply = responses.pop_front()?;
+    if let BrokerResponse::Ran {
+        outcome:
+            RunOutcome::Invoked {
                 result,
                 attached,
                 removed,
                 sent,
-            } = response.response
-            else {
-                unreachable!();
-            };
-            return Some((
-                ResponseEnvelope {
-                    api_version: ProtocolVersion::V1Alpha2,
-                    response: BrokerResponse::Ran {
-                        outcome: RunOutcome::Invoked {
-                            capability,
-                            input,
-                            secret_use,
-                            result,
-                            attached,
-                            removed,
-                            sent,
-                        },
-                    },
-                },
-                descriptors,
-            ));
-        }
-        other @ (BrokerResponse::Ran { .. }
-        | BrokerResponse::Capabilities { .. }
-        | BrokerResponse::Invocation { .. }
-        | BrokerResponse::Upcall { .. }
-        | BrokerResponse::LeftWork { .. }
-        | BrokerResponse::Error { .. }
-        | BrokerResponse::Spools { .. }
-        | BrokerResponse::WouldPass { .. }
-        | BrokerResponse::Generation(_)) => {
-            return Some((
-                ResponseEnvelope {
-                    api_version: response.api_version,
-                    response: other,
-                },
-                descriptors,
-            ));
-        }
-    };
-    Some((
-        ResponseEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Ran { outcome },
-        },
-        descriptors,
-    ))
+                ..
+            },
+    } = &mut reply.0.response
+        && let Some((answer, descriptors)) = responses
+            .pop_front_if(|(next, _)| matches!(next.response, BrokerResponse::Invocation { .. }))
+        && let BrokerResponse::Invocation {
+            result: answered,
+            attached: produced,
+            removed: dropped,
+            sent: queued,
+        } = answer.response
+    {
+        *result = answered;
+        *attached = produced;
+        *removed = dropped;
+        *sent = queued;
+        reply.1 = descriptors;
+    }
+    Some(reply)
 }
 
 #[cfg(test)]

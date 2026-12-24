@@ -20,7 +20,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{Actor, InvocationId, TraceId};
 use dekopon_storage_host::{
-    GrantContinuity, StorageFailureClass, StorageGrant, StorageGrantRequest, StorageHost,
+    StorageBounds, StorageFailureClass, StorageGrant, StorageGrantRequest, StorageHost,
     StorageLimits,
 };
 use serde_json::json;
@@ -42,18 +42,19 @@ struct Host {
 
 impl Host {
     async fn new(writes: Writes) -> Self {
-        Self::with_limits(writes, StorageLimits::default()).await
+        Self::with_limits(writes, StorageLimits::default(), StorageBounds::default()).await
     }
 
-    async fn with_limits(writes: Writes, limits: StorageLimits) -> Self {
+    async fn with_limits(writes: Writes, limits: StorageLimits, bounds: StorageBounds) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut component = tempfile::NamedTempFile::new().unwrap();
         component
             .write_all(workspace_component::wat(writes).as_bytes())
             .unwrap();
-        let storage = StorageHost::open(
+        let storage = StorageHost::open_with_bounds(
             directory.path().canonicalize().unwrap().join("storage"),
             limits,
+            bounds,
         )
         .unwrap();
         let registry = BrokerProviderRegistry::load_with_options(
@@ -90,12 +91,10 @@ impl Host {
             StorageAccess::ReadWrite,
             StorageScope::SharedConversation,
             "ergo".parse().unwrap(),
-            "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
             "slack",
             "scientist-slack",
             "c0cdh8pfhkk",
             "unused",
-            GrantContinuity::Relaxed,
         )
         .with_workspace(
             ConversationLevel::Thread,
@@ -361,12 +360,18 @@ async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_entry_quota_denial_reaches_the_guest_but_a_write_limit_rejects_the_call() {
-    let mut limits = StorageLimits {
-        max_write_bytes_per_call: 36,
-        ..StorageLimits::default()
+    let bounds = StorageBounds {
+        write_bytes_per_call: 36,
+        ..StorageBounds::default()
     };
+    let mut limits = StorageLimits::default();
     limits.fs.per_pool.max_files = 1;
-    let host = Host::with_limits(Writes::Queue(workspace_component::BATCH_INVOKE), limits).await;
+    let host = Host::with_limits(
+        Writes::Queue(workspace_component::BATCH_INVOKE),
+        limits,
+        bounds,
+    )
+    .await;
     let denied = host.put("a", 30_000, None).await.unwrap_err();
     assert!(matches!(
         *denied.error,

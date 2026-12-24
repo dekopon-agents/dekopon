@@ -9,7 +9,7 @@ use jaq_json::Val;
 use dekopon_core::env_file::JQ_WORKER_MARKER;
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 
-pub fn set_jq_worker_executable(path: PathBuf) -> Result<(), PathBuf> {
+pub fn set_worker_executable(path: PathBuf) -> Result<(), PathBuf> {
     EXECUTABLE.set(path)
 }
 
@@ -35,7 +35,8 @@ pub fn run_jq_worker_if_requested() -> Option<ExitCode> {
 fn serve() -> Result<(), super::builtins::jq::WorkerFailure> {
     use super::builtins::jq::WorkerFailure;
     #[cfg(target_os = "linux")]
-    limit_address_space().map_err(WorkerFailure::Failed)?;
+    limit_memory(rustix::process::Resource::As, "VmSize:")
+        .map_err(|error| WorkerFailure::Failed(format!("jq: {error}")))?;
 
     let mut stdin = std::io::stdin().lock();
     let mut header = String::new();
@@ -54,33 +55,34 @@ fn serve() -> Result<(), super::builtins::jq::WorkerFailure> {
     super::builtins::jq::run_filter(&filter, &bindings, input, &mut std::io::stdout().lock())
 }
 
-#[cfg(target_os = "linux")]
-fn limit_address_space() -> Result<(), String> {
-    use rustix::process::{Resource, Rlimit, setrlimit};
+pub(crate) const MEMORY_HEADROOM: u64 = 256 * 1024 * 1024;
 
-    const HEADROOM: u64 = 256 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+pub(crate) fn limit_memory(resource: rustix::process::Resource, held: &str) -> Result<(), String> {
+    use rustix::process::{Rlimit, setrlimit};
+
     std::fs::write("/proc/self/oom_score_adj", "1000")
-        .map_err(|error| format!("jq: could not adjust worker OOM score: {error}"))?;
+        .map_err(|error| format!("could not adjust worker OOM score: {error}"))?;
     let status = std::fs::read_to_string("/proc/self/status")
-        .map_err(|error| format!("jq: could not read worker address space: {error}"))?;
+        .map_err(|error| format!("could not read worker memory: {error}"))?;
     let baseline = status
         .lines()
-        .find_map(|line| line.strip_prefix("VmSize:").map(str::trim))
+        .find_map(|line| line.strip_prefix(held).map(str::trim))
         .and_then(|value| value.split_whitespace().next())
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|kib| kib.checked_mul(1024))
-        .ok_or_else(|| "jq: could not parse worker VmSize".to_owned())?;
+        .ok_or_else(|| format!("could not parse worker {held}"))?;
     let ceiling = baseline
-        .checked_add(HEADROOM)
-        .ok_or_else(|| "jq: worker address space limit overflowed".to_owned())?;
+        .checked_add(MEMORY_HEADROOM)
+        .ok_or_else(|| "worker memory limit overflowed".to_owned())?;
     setrlimit(
-        Resource::As,
+        resource,
         Rlimit {
             current: Some(ceiling),
             maximum: Some(ceiling),
         },
     )
-    .map_err(|error| format!("jq: could not limit worker address space: {error}"))
+    .map_err(|error| format!("could not limit worker memory: {error}"))
 }
 
 pub(crate) struct WorkerChild(pub(crate) Child);

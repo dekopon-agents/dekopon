@@ -4,9 +4,10 @@
 use std::time::Duration;
 
 use dekopon_capability::{ChatSlot, ChatSlotValues, HttpConstraints, RequestTemplate};
+use dekopon_core::Redacted;
 use dekopon_http_host::{
-    BufferedHttpClient, ErrorCode, Header, HttpError, HttpHostCeilings, Part, Request,
-    StreamedRequest, asset::AssetDirectory,
+    BoundCredential, BufferedHttpClient, ErrorCode, Header, HostLogin, HostLogins, HttpError,
+    HttpHostCeilings, LoginRefusal, Part, Request, StreamedRequest, asset::AssetDirectory,
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, Record};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -313,6 +314,131 @@ async fn a_plaintext_refusal_names_the_host_in_the_trace_and_not_the_console() {
     telemetry.assert_spans_name(2, "GET", Some("192.0.2.1:80"), uri);
     let events = telemetry.accounting_without(&["GET", "192.0.2.1", "/a?b"]);
     assert_eq!(events.len(), 2);
+}
+
+#[tokio::test]
+async fn an_address_that_holds_the_key_its_host_picks_never_reaches_the_trace() {
+    const KEY: &str = "made-up-host-key";
+    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+    for templates in [
+        Vec::new(),
+        vec![
+            serde_json::from_value::<RequestTemplate>(serde_json::json!({
+                "method": "GET", "path": format!("/{KEY}")
+            }))
+            .unwrap(),
+        ],
+    ] {
+        let server = LoopbackServer::once(answer);
+        let authority = server.authority().to_owned();
+        let telemetry = Telemetry::install();
+        let (logins, mut asked) = HostLogins::queue(Vec::new());
+        let mut client = BufferedHttpClient::authorized(
+            HttpConstraints {
+                request_templates: templates,
+                ..get_grant(&[&authority])
+            },
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_host_logins(logins);
+        let login = BoundCredential::bearer(
+            "Bearer",
+            Redacted::new(KEY.to_owned()),
+            vec![authority.clone()],
+        )
+        .unwrap();
+
+        let request = get(&format!("http://{authority}/{KEY}"));
+        let calls = async {
+            assert_eq!(client.send(request).await.unwrap().status, 200);
+            drop(client);
+        };
+        let desk = async {
+            while let Some(request) = asked.recv().await {
+                request.answer(Ok(HostLogin::Credential(Box::new(login.clone()))));
+            }
+        };
+        tokio::join!(calls, desk);
+
+        telemetry.assert_spans_name(1, "GET", Some(&authority), "[REDACTED]");
+        assert!(!telemetry.spans.text().contains(KEY));
+        telemetry.accounting_without(&[KEY]);
+    }
+}
+
+#[tokio::test]
+async fn an_address_refused_once_its_key_is_picked_shows_the_key_nowhere() {
+    const KEY: &str = "made-up-host-key";
+    let telemetry = Telemetry::install();
+    let (logins, mut asked) = HostLogins::queue(Vec::new());
+    let mut client = get_client(&["picked.example"]).with_host_logins(logins);
+    let login = BoundCredential::bearer(
+        "Bearer",
+        Redacted::new(KEY.to_owned()),
+        vec!["picked.example".to_owned()],
+    )
+    .unwrap();
+
+    let calls = async {
+        let request = get(&format!("https://picked.example/{KEY}//items"));
+        for refused in send_and_stream(&mut client, request).await {
+            assert_eq!(
+                refused.unwrap_err().message,
+                "secret-bearing request path uses prohibited encoding or separators"
+            );
+            let denial = format!("{:?}", client.policy_violation().unwrap());
+            assert!(denial.contains("[REDACTED]"), "{denial}");
+            assert!(!denial.contains(KEY), "{denial}");
+        }
+        drop(client);
+    };
+    let desk = async {
+        while let Some(request) = asked.recv().await {
+            request.answer(Ok(HostLogin::Credential(Box::new(login.clone()))));
+        }
+    };
+    tokio::join!(calls, desk);
+
+    telemetry.assert_spans_name(2, "GET", Some("picked.example:443"), "[REDACTED]");
+    assert!(!telemetry.spans.text().contains(KEY));
+    telemetry.accounting_without(&[KEY]);
+}
+
+#[tokio::test]
+async fn a_host_without_a_login_is_named_in_the_trace_and_not_the_console() {
+    let telemetry = Telemetry::install();
+    let (logins, mut asked) = HostLogins::queue(Vec::new());
+    let mut client = get_client(&["unbound.example"]).with_host_logins(logins);
+    let uri = "https://unbound.example/a?b=1";
+    let calls = async {
+        for refused in send_and_stream(&mut client, get(uri)).await {
+            assert_eq!(
+                refused.unwrap_err().message,
+                "this command's login isn't set up here for unbound.example"
+            );
+        }
+        drop(client);
+    };
+    let desk = async {
+        while let Some(request) = asked.recv().await {
+            let host = request.host();
+            request.answer(Err(LoginRefusal::Unbound { host }));
+        }
+    };
+    tokio::join!(calls, desk);
+
+    telemetry.assert_spans_name(2, "GET", Some("unbound.example:443"), uri);
+    let events = telemetry.accounting_without(&["GET", "unbound.example", "/a?b"]);
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event["outcome"], "secret-unbound");
+        assert_eq!(
+            event["error.message"],
+            "this command's login isn't set up here"
+        );
+    }
 }
 
 #[tokio::test]

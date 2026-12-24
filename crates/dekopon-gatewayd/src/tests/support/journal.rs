@@ -1,13 +1,10 @@
 use crate::tests::*;
 
 pub(crate) fn durable_store(directory: &Path) -> Arc<crate::store::DurableStore> {
-    crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("state").join("state.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("state").join("state.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .expect("the durable store opens")
     .store
 }
@@ -146,6 +143,7 @@ pub(crate) fn journaled_runner(
         thread_ownership: HashMap::new(),
         wakes: None,
         durable: None,
+        footer_templates: Arc::new(crate::progress::FooterTemplates::new(1024)),
         mail: Arc::new(crate::store::MailStore::at_boot(None).expect("mail in memory")),
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
@@ -165,4 +163,15 @@ pub(crate) fn journal_files(journal: &Path, route: &crate::routes::BoundRoute) -
         .collect::<Vec<_>>();
     files.sort();
     files
+}
+
+pub(crate) fn only_saved_turn(journal: &Path, route: &crate::routes::BoundRoute) -> String {
+    let [file] = &journal_files(journal, route)[..] else {
+        panic!("expected one journal");
+    };
+    let records = journal_records(&journal.join(route.agent.as_str()).join(file));
+    let [(_, turn)] = &records[..] else {
+        panic!("expected one saved turn, found {}", records.len());
+    };
+    turn.to_string()
 }

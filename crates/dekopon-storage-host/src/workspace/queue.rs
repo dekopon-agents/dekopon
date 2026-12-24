@@ -534,11 +534,8 @@ impl WorkspaceSession {
     pub fn queue(&mut self, ops: &[Op<'_>]) -> Result<(), QueueError> {
         let first = ops.first().map_or("", Op::path);
         self.writable(first)?;
-        self.charge_call().map_err(|source| QueueError::Limit {
-            path: first.to_owned(),
-            source,
-        })?;
-        let allowance = self.write_allowance();
+        self.note_call();
+        let allowance = self.bounds().write_bytes_per_call;
         let mut bytes = 0u64;
         let mut state = self.roots.lock();
         let mut roots = state.roots.clone();
@@ -608,10 +605,10 @@ impl WorkspaceSession {
         }
         let _hold = reserve_writes(
             &self.pool,
-            visible
-                .iter_mut()
-                .map(|(item, op)| (item, *op))
-                .chain(private.iter_mut().zip(inputs.iter().copied())),
+            &self.pending,
+            &mut visible,
+            &mut private,
+            &inputs,
         )?;
         for (item, input) in &mut visible {
             if let Op::Write { bytes, .. } = input {
@@ -643,40 +640,61 @@ impl WorkspaceSession {
     }
 }
 
-fn reserve_writes<'a>(
+fn reserve_writes(
     pool: &Pool,
-    items: impl Iterator<Item = (&'a mut Pending, &'a Op<'a>)>,
+    pending: &[Pending],
+    visible: &mut [(Pending, &Op<'_>)],
+    private: &mut [Pending],
+    inputs: &[&Op<'_>],
 ) -> Result<Option<DiskHold>, WorkspaceError> {
-    let mut writes = Vec::new();
     let mut first = None;
     let mut total = 0_u64;
     let mut disk = 0_u64;
-    for (item, input) in items {
+    for (item, input) in visible
+        .iter()
+        .map(|(item, op)| (item, *op))
+        .chain(private.iter().zip(inputs.iter().copied()))
+    {
         if let Op::Write { bytes, .. } = input {
             let len = BrokerLedger::file_growth(&pool.ledger, 0..bytes.len() as u64)
                 .map_err(|err| pool.refuse(&item.path, err))?;
-            let reservation = item
-                .reservation
-                .as_mut()
-                .ok_or_else(|| WorkspaceError::new(&item.path, Failure::Io))?;
             total += len;
             disk = disk.saturating_add(allocation(len));
             first.get_or_insert(&item.path);
-            writes.push((reservation, len));
         }
     }
-    let Some(path) = first else {
+    let Some(path) = first.cloned() else {
         return Ok(None);
     };
-    pool.workspace
-        .admit(disk, || {
-            pool.shared.ledger.reserve_bytes(&pool.ledger, total)
-        })
-        .map_err(|err| pool.refuse(path, err))?;
-    for (reservation, len) in writes {
-        reservation.charge = Some(Charge::File(len));
+    let reserve = || pool.shared.ledger.reserve_bytes(&pool.ledger, total);
+    if let Err(refusal) = reserve() {
+        #[cfg(test)]
+        if let Some(gap) = tests::RESERVE_GAP.take() {
+            gap();
+        }
+        // Making room deletes another workspace for good, so a queue that already fails stops here.
+        if !refusal.limit.spans_all_pools() {
+            return Err(pool.refuse(&path, refusal));
+        }
+        plan_all(
+            pool,
+            &Roots::new(),
+            pending.iter().chain(visible.iter().map(|(item, _)| item)),
+        )?;
+        pool.workspace
+            .admit(disk, reserve)
+            .map_err(|err| pool.refuse(&path, err))?;
     }
-    pool.hold_write(path, 0, disk).map(Some)
+    for (item, input) in visible
+        .iter_mut()
+        .map(|(item, op)| (item, *op))
+        .chain(private.iter_mut().zip(inputs.iter().copied()))
+    {
+        if let (Op::Write { bytes, .. }, Some(reservation)) = (input, &mut item.reservation) {
+            reservation.charge = Some(Charge::File(bytes.len() as u64));
+        }
+    }
+    pool.hold_write(&path, 0, disk).map(Some)
 }
 
 struct Change {
@@ -1022,16 +1040,25 @@ impl Step {
     }
 }
 
+fn plan_all<'a>(
+    pool: &Pool,
+    roots: &Roots,
+    ops: impl Iterator<Item = &'a Pending>,
+) -> Result<Plan, WorkspaceError> {
+    let mut changes = Plan::new();
+    for (index, item) in ops.enumerate() {
+        item.plan(pool, roots, &mut changes, index)?;
+    }
+    Ok(changes)
+}
+
 pub(super) fn apply(
     pool: &Arc<Pool>,
     roots: &Roots,
     ops: &mut [Pending],
     deferred: Option<&Invocation>,
 ) -> Result<(), WorkspaceError> {
-    let mut changes = Plan::new();
-    for (index, item) in ops.iter().enumerate() {
-        item.plan(pool, roots, &mut changes, index)?;
-    }
+    let changes = plan_all(pool, roots, ops.iter())?;
     apply_inputs(pool, roots, ops, deferred, &[], changes)
 }
 
