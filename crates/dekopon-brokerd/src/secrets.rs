@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
     BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
@@ -57,7 +57,7 @@ use crate::github_app::{
 };
 
 use crate::secret_lints::Finding;
-use crate::token_issuer::{Issuer, JwtSource, SignedJwtConfigError};
+use crate::token_issuer::{Issuer, JwtSource, SelfSignedIssuer, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
 pub(crate) mod oauth2;
@@ -481,7 +481,7 @@ impl Minted {
                 .resolve()
                 .await
                 .map(|token| SecretMaterial::new(token.into_inner().into_bytes())),
-            Self::SignedJwt(Issuer::Control(source)) => {
+            Self::SignedJwt(Issuer::Http(source)) => {
                 let key = source
                     .confirmed()
                     .await
@@ -489,7 +489,7 @@ impl Minted {
                         category: error.category(),
                         failure: LoginFailure::Permanent,
                     })?;
-                Ok(SecretMaterial::control(key, Arc::clone(&source.operations)))
+                Ok(SecretMaterial::signed(key, source.login.clone()))
             }
             Self::SignedJwt(Issuer::Persona(_)) => Err(RefreshError::Unavailable {
                 category: "vm-precondition-required",
@@ -735,43 +735,61 @@ impl fmt::Debug for MapResolver {
     }
 }
 
+impl MapResolver {
+    fn vm_issuer(
+        &self,
+        secret: &SecretDrn,
+    ) -> Result<&SelfSignedIssuer, dekopon_broker::VmLoginError> {
+        match self
+            .entries
+            .get(secret)
+            .and_then(|entry| entry.minted.as_deref())
+        {
+            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Ok(issuer),
+            Some(
+                Minted::SignedJwt(Issuer::Http(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
+            )
+            | None => Err(dekopon_broker::VmLoginError::Unavailable),
+        }
+    }
+}
+
 #[async_trait]
 impl SecretResolver for MapResolver {
-    fn control_operations(&self, secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
+    fn signed_login(&self, secret: &SecretDrn) -> Option<&SignedLogin> {
         match self.entries.get(secret)?.minted.as_deref()? {
-            Minted::SignedJwt(Issuer::Control(issuer)) => Some(&issuer.operations),
+            Minted::SignedJwt(Issuer::Http(issuer)) => Some(&issuer.login),
             Minted::SignedJwt(Issuer::Persona(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_) => {
                 None
             }
         }
     }
 
+    fn check_vm_site(
+        &self,
+        secret: &SecretDrn,
+        site: Option<&str>,
+    ) -> Result<(), dekopon_broker::VmLoginError> {
+        self.vm_issuer(secret)?.site(secret, site).map(drop)
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,
+        site: Option<&str>,
     ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
-        match self
-            .entries
-            .get(secret)
-            .and_then(|entry| entry.minted.as_deref())
-        {
-            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => {
-                issuer.issue().await.map_err(|error| {
-                    dekopon_core::warn_event!(
-                        event: "secret_source_resolution_failed",
-                        class: error.category(),
-                        error: &error,
-                        secret = %secret,
-                        source_kind = "signed-jwt"
-                    );
-                    error.vm_failure()
-                })
-            }
-            Some(
-                Minted::SignedJwt(Issuer::Control(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
-            )
-            | None => Err(dekopon_broker::VmLoginError::Unavailable),
-        }
+        let issuer = self.vm_issuer(secret)?;
+        let site = issuer.site(secret, site)?;
+        issuer.issue(site).await.map_err(|error| {
+            dekopon_core::warn_event!(
+                event: "secret_source_resolution_failed",
+                class: error.category(),
+                error: &error,
+                secret = %secret,
+                source_kind = "signed-jwt"
+            );
+            error.vm_failure()
+        })
     }
 
     async fn egress_profile(
@@ -2060,6 +2078,7 @@ pub(crate) async fn load_shapes(
     let mut seen = BTreeSet::new();
     let mut personas = BTreeSet::new();
     let mut subscriptions = BTreeSet::new();
+    let mut audience_problems = Vec::new();
     let mut ledger = BindingLedger::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
@@ -2098,15 +2117,23 @@ pub(crate) async fn load_shapes(
             ),
             &mut problems,
         );
-        if let (Some(problems), Some(SourceShape::Resolved(source))) =
-            (material_problems.as_deref_mut(), entry.source)
-            && let Err(error) = check_material(entry.drn, source, expected_uid).await
-        {
-            problems.push(error);
+        let Some(SourceShape::Resolved(source)) = entry.source else {
+            continue;
+        };
+        if let Some(problems) = material_problems.as_deref_mut() {
+            if let Err(error) = check_material(entry.drn, source, expected_uid).await {
+                problems.push(error);
+            }
+        } else if let SecretSource::SignedJwt(config) = source {
+            audience_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
+                secret: entry.drn,
+                source,
+            }));
         }
     }
     let bindings = ledger.finish(&mut problems);
-    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    jwt_problems.extend(audience_problems);
     if !jwt_problems.is_empty() {
         return Err(SecretMapError::SignedJwtValidation {
             problems,
@@ -2324,6 +2351,11 @@ enum BoundSource<'a> {
     Resolved(&'a mut SecretSource),
 }
 
+enum SignedBinding<'a> {
+    Control(&'a mut BTreeMap<String, Arc<str>>),
+    Mail,
+}
+
 fn entry_bindings(
     drn: &SecretDrn,
     destinations: &[String],
@@ -2345,9 +2377,10 @@ fn entry_bindings(
         BoundSource::Templated => (false, None),
         BoundSource::Resolved(source) => (true, Some(source)),
     };
-    let mut control = source.and_then(|source| match source {
+    let mut signed = source.and_then(|source| match source {
         SecretSource::SignedJwt(config) => match config.as_mut() {
-            JwtSource::Control(config) => Some(config),
+            JwtSource::Control(config) => Some(SignedBinding::Control(&mut config.operations)),
+            JwtSource::Mail(_) => Some(SignedBinding::Mail),
             JwtSource::Persona(_) => None,
         },
         SecretSource::SecureFile { .. }
@@ -2377,48 +2410,6 @@ fn entry_bindings(
     }
     let mut bindings = Vec::with_capacity(entry.len());
     for (position, binding) in entry.into_iter().enumerate() {
-        if let Some(config) = &mut control {
-            let operation = binding.operation.filter(|operation| {
-                !operation.is_empty()
-                    && operation
-                        .bytes()
-                        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-            });
-            if binding.sink != SecretSinkKind::HttpBearer
-                || dekopon_http_host::attested_scope(
-                    &binding.allowed_methods,
-                    &binding.allowed_paths,
-                )
-                .is_none()
-                || operation.is_none()
-                || binding.allow_query
-            {
-                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
-            }
-            if let Some(operation) = operation {
-                config
-                    .operations
-                    .insert(binding.id.clone(), operation.into());
-            }
-        } else if checks_operation && binding.operation.is_some() {
-            problems.push(format!(
-                "{} binding #{} operation requires a control signedJwt",
-                drn,
-                position + 1
-            ));
-        }
-
-        if let Some(host) = binding
-            .allowed_hosts
-            .iter()
-            .find(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
-        {
-            problems.push(format!(
-                "{} binding #{} allows host {host:?} outside the entry's destinations",
-                drn,
-                position + 1
-            ));
-        }
         let resolved = SecretUseBinding {
             binding_id: binding.id,
             secret: drn.clone(),
@@ -2432,6 +2423,49 @@ fn entry_bindings(
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
         };
+        if let Some(SignedBinding::Control(operations)) = &mut signed {
+            let operation = binding.operation.filter(|operation| {
+                !operation.is_empty()
+                    && operation
+                        .bytes()
+                        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            });
+            if operation.is_none()
+                || dekopon_http_host::AssertionScope::try_from(&resolved.grant()).is_err()
+            {
+                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
+            }
+            if let Some(operation) = operation {
+                operations.insert(resolved.binding_id.clone(), operation.into());
+            }
+        } else if checks_operation && binding.operation.is_some() {
+            problems.push(format!(
+                "{} binding #{} operation requires a control signedJwt",
+                drn,
+                position + 1
+            ));
+        }
+        if let Some(SignedBinding::Mail) = signed
+            && let Err(error) = dekopon_http_host::check_mail_grant(&resolved.grant())
+        {
+            problems.push(format!(
+                "{} binding #{} is invalid: {error}",
+                drn,
+                position + 1
+            ));
+        }
+
+        if let Some(host) = resolved
+            .allowed_hosts
+            .iter()
+            .find(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
+        {
+            problems.push(format!(
+                "{} binding #{} allows host {host:?} outside the entry's destinations",
+                drn,
+                position + 1
+            ));
+        }
         if let Some(name) = resolved
             .header
             .as_deref()
@@ -3808,6 +3842,8 @@ fn secret_map_conflict_text(problems: &[String], jwt_problems: &[SignedJwtProble
         .join("; ")
 }
 
+#[cfg(test)]
+mod mail_login_tests;
 #[cfg(test)]
 mod oauth2_tests;
 #[cfg(test)]

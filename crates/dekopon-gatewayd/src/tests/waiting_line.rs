@@ -793,6 +793,7 @@ async fn wait_with_a_question(
                 crate::session::Serving {
                     digest: Default::default(),
                     calls: None,
+                    routes: Arc::default(),
                 },
                 Some(crate::session::Asker::Subagent(landed)),
                 None,

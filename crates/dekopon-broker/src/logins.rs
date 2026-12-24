@@ -24,6 +24,7 @@ use crate::{
     warn_unusable_secret,
 };
 
+const NO_MAIL_ADDRESS: &str = "no-mail-address";
 const NEEDS_NAME: &str = "name a login with --secret";
 const NEEDS_RUNNER: &str =
     "no default login for the runner: name the runner's secret with --secret";
@@ -256,6 +257,13 @@ pub(crate) fn credential_failure(
             ("secret-resolution", Some(source.failure.detail()))
         }
         CredentialFailure::Binding => ("secret-authorization", None),
+        CredentialFailure::NoMailAddress(source) => (
+            NO_MAIL_ADDRESS,
+            Some(ProviderFailureDetail::new(
+                NO_MAIL_ADDRESS,
+                &source.to_string(),
+            )),
+        ),
         CredentialFailure::Stopping => ("broker-stopping", Some(broker_stopping())),
         CredentialFailure::Preconditions(detail) => ("vm-precondition-failed", Some(detail)),
         CredentialFailure::Material { secret, source } => {

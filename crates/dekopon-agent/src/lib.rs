@@ -268,7 +268,7 @@ impl<D: CapabilityInvoker> CapabilityInvoker for SessionInvoker<D> {
             None => dekopon_shell::render_command(
                 streams,
                 "",
-                format!("dekopon-shell: {}: command not found\n", call.word),
+                format!("{}\n", dekopon_shell::command_not_found(&call.word)),
                 127,
             ),
         }
@@ -1407,7 +1407,7 @@ impl BrokerLeg {
             RunOutcome::NotFound => render_command(
                 streams,
                 "",
-                format!("dekopon-shell: {word}: command not found\n"),
+                format!("{}\n", dekopon_shell::command_not_found(word)),
                 127,
             ),
             RunOutcome::Invoked {
@@ -2515,6 +2515,32 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn nl_unknown_to_the_broker_names_cat_n() {
+            let directory = private_broker_directory();
+            let response = ResponseEnvelope {
+                api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::Ran {
+                    outcome: dekopon_broker_protocol::RunOutcome::NotFound,
+                },
+            };
+            let (leg, _observed) = stub_leg_observing(directory.path(), vec![response], None).await;
+            let outcome = tokio::task::spawn_blocking(move || {
+                dekopon_shell::Interpreter::new(
+                    Limits::default(),
+                    dekopon_test_support::shell_threads(),
+                )
+                .run("nl notes.txt", &leg)
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::NOT_FOUND);
+            assert_eq!(
+                outcome.output,
+                "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn an_ungranted_word_stays_behind_admission_when_the_budget_is_spent() {
             assert_exhausted_word_admission(
                 dekopon_broker_protocol::RunOutcome::Rendered {
@@ -3065,7 +3091,7 @@ mod tests {
                 {
                     unreachable!("nothing is sent")
                 }
-                fn delivery_failed(&self, _: Vec<String>) {}
+                fn delivery_failed(&self, _: crate::arrival::UndeliveredFiles) {}
             }
             let acted = Arc::new(AtomicU32::new(0));
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));

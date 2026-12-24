@@ -1663,6 +1663,7 @@ impl PostFailure {
             Self::Lost(fate, source) => TransportError::Undelivered {
                 confirmed,
                 fate,
+                files: PostFate::Refused,
                 source: Box::new(source),
             },
         }
@@ -2627,6 +2628,8 @@ impl SlackReplier {
             );
             if let TransportError::AttachmentsMissing { failed } = error {
                 PostError::Partial { failed }
+            } else if let TransportError::AttachmentsUnconfirmed = error {
+                PostError::FilesUnclear
             } else if let TransportError::AnswerStopped { confirmed } = error {
                 if confirmed == 0 {
                     PostError::Stopped
@@ -2635,7 +2638,10 @@ impl SlackReplier {
                         failed: (0..files).collect(),
                     }
                 } else {
-                    PostError::Unclear { cause }
+                    PostError::Unclear {
+                        cause,
+                        files: sent.files,
+                    }
                 }
             } else if let TransportError::Service { code } = &error
                 && code != "unknown"
@@ -2648,6 +2654,7 @@ impl SlackReplier {
                 confirmed: 0,
                 fate: PostFate::Refused,
                 source,
+                ..
             } = &error
                 && let TransportError::Service { code } = &**source
                 && code != "unknown"
@@ -2657,7 +2664,10 @@ impl SlackReplier {
                     code: code.logged().into_owned(),
                 }
             } else {
-                PostError::Unclear { cause }
+                PostError::Unclear {
+                    cause,
+                    files: sent.files,
+                }
             }
         })
     }
@@ -2733,13 +2743,7 @@ impl SlackReplier {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
             }
             let shared = self
-                .share_files(
-                    channel,
-                    thread_ts.as_deref(),
-                    &reply.text,
-                    &files.uploaded,
-                    reply.footer.as_ref(),
-                )
+                .share_files(channel, thread_ts.as_deref(), &reply, &files.uploaded, sent)
                 .await;
             match shared {
                 Ok(()) => return files.shared(sent),
@@ -2761,7 +2765,12 @@ impl SlackReplier {
                             self.send_unattached(target, reply, &files.names, stop.signal, sent)
                                 .await
                         }
-                        PostFate::Unconfirmed => Err(PostFailure::Lost(fate, error).after(0)),
+                        PostFate::Unconfirmed => Err(TransportError::Undelivered {
+                            confirmed: 0,
+                            fate,
+                            files: PostFate::Unconfirmed,
+                            source: Box::new(error),
+                        }),
                     };
                 }
             }
@@ -2796,7 +2805,13 @@ impl SlackReplier {
             });
         }
         let shared = self
-            .share_files(channel, thread_ts.as_deref(), "", &files.uploaded, None)
+            .share_files(
+                channel,
+                thread_ts.as_deref(),
+                &OutboundReply::text(String::new()),
+                &files.uploaded,
+                sent,
+            )
             .await;
         let Err((fate, error)) = shared else {
             return files.shared(sent);
@@ -2818,7 +2833,10 @@ impl SlackReplier {
                 error: &error
             );
         }
-        Err(TransportError::AttachmentsMissing { failed: every_file })
+        Err(match fate {
+            PostFate::Refused => TransportError::AttachmentsMissing { failed: every_file },
+            PostFate::Unconfirmed => TransportError::AttachmentsUnconfirmed,
+        })
     }
 
     async fn send_unattached(
@@ -2899,10 +2917,11 @@ impl SlackReplier {
         &self,
         channel: &str,
         thread_ts: Option<&str>,
-        comment: &str,
+        reply: &OutboundReply,
         files: &[UploadedFile],
-        footer: Option<&crate::progress::Footer>,
+        sent: &mut Sent,
     ) -> Result<(), (PostFate, TransportError)> {
+        let (comment, footer) = (reply.text.as_str(), reply.footer.as_ref());
         let refused = |error| (PostFate::Refused, error);
         let mut body = json!({
             "files": files
@@ -2939,14 +2958,19 @@ impl SlackReplier {
             )
             .header("content-type", "application/json; charset=utf-8")
             .body(encoded);
-        let response = request::send(
+        // A post out of time drops this call, and Slack may already hold the request.
+        sent.files = PostFate::Unconfirmed;
+        let answered = match request::send(
             "files.completeUploadExternal",
             SLACK_REQUEST_TIMEOUT,
             request,
         )
         .await
-        .map_err(|error| (send_fate(&error), super::request_failed(error)))?;
-        let completed = judge_answer(response).await?;
+        {
+            Ok(response) => judge_answer(response).await,
+            Err(error) => Err((send_fate(&error), super::request_failed(error))),
+        };
+        let completed = answered.inspect_err(|(fate, _)| sent.files = *fate)?;
         let shared = completed["files"].as_array();
         let confirmed = files.iter().all(|file| {
             shared.is_some_and(|shared| shared.iter().any(|entry| entry["id"] == file.id.as_str()))
@@ -3290,6 +3314,7 @@ impl SlackReplier {
         let unconfirmed = |source| TransportError::Undelivered {
             confirmed: 0,
             fate: PostFate::Unconfirmed,
+            files: PostFate::Refused,
             source: Box::new(source),
         };
         if self.pauses.until(method).is_some() {
@@ -3874,10 +3899,12 @@ impl PermanentReactionError {
             | TransportError::Response
             | TransportError::MalformedResponse(_)
             | TransportError::ReplyRefused { .. }
+            | TransportError::SessionStartLimit { .. }
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
             | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
+            | TransportError::AttachmentsUnconfirmed
             | TransportError::ConnectTimeout
             | TransportError::RecoveryExhausted { .. }
             | TransportError::IdentityChanged
@@ -5802,6 +5829,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Unconfirmed,
                 source,
+                ..
             } = &error
             else {
                 panic!("{error:?}");
@@ -6011,27 +6039,34 @@ mod driver_tests {
     async fn files_under_a_finalized_answer_get_one_line_when_they_do_not_arrive() {
         const SHARE: &str = "/api/files.completeUploadExternal";
         const DESCRIBE: &str = "/api/files.getUploadURLExternal";
-        for (failing, times, error, missing, line) in [
-            (DESCRIBE, 1, "access_denied", vec![0], None),
+        use crate::progress::Delivery;
+        for (failing, times, error, expected, line) in [
+            (
+                DESCRIBE,
+                1,
+                "access_denied",
+                Delivery::MissingAttachments(vec![0]),
+                None,
+            ),
             (
                 DESCRIBE,
                 2,
                 "access_denied",
-                vec![0, 1],
+                Delivery::MissingAttachments(vec![0, 1]),
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "access_denied",
-                vec![0, 1],
+                Delivery::MissingAttachments(vec![0, 1]),
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "internal_error",
-                vec![0, 1],
+                Delivery::UnconfirmedAttachments,
                 Some("I may not have attached: asset-1.png, asset-2.png."),
             ),
         ] {
@@ -6047,11 +6082,7 @@ mod driver_tests {
                 crate::progress::Terminal::Answered(two_kittens()),
             )
             .await;
-            assert_eq!(
-                delivery,
-                crate::progress::Delivery::MissingAttachments(missing),
-                "{case}"
-            );
+            assert_eq!(delivery, expected, "{case}");
             assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
             let posts = answer_posts(&mock);
             assert_eq!(
@@ -7690,6 +7721,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn files_that_fail_after_their_text_landed_are_named_in_one_line() {
+        use dekopon_agent::attachment::PostError;
         let long = "word ".repeat(2_600);
         for (failed_upload, error, line) in [
             (
@@ -7713,18 +7745,21 @@ mod driver_tests {
                         && described.fetch_add(1, Ordering::SeqCst) == 0);
                 fails.then(|| (200, json!({ "ok": false, "error": error })))
             });
-            let missing = ChatDriver::reply(
-                &replier(&mock.base, SlackExperience::Classic),
-                &answer_target(),
-                OutboundReply {
-                    images: two_kittens().images,
-                    ..footed(&long)
-                },
-            )
-            .await
-            .expect_err("the files are missing");
+            let replier = replier(&mock.base, SlackExperience::Classic);
+            let reply = || OutboundReply {
+                images: two_kittens().images,
+                ..footed(&long)
+            };
+            let missing = ChatDriver::reply(&replier, &answer_target(), reply())
+                .await
+                .expect_err("the files are missing");
+            let unclear = error == "internal_error";
             assert!(
-                matches!(&missing, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
+                if unclear {
+                    matches!(&missing, TransportError::AttachmentsUnconfirmed)
+                } else {
+                    matches!(&missing, TransportError::AttachmentsMissing { failed } if *failed == [0, 1])
+                },
                 "{case}: {missing:?}"
             );
             let texts = posted_texts(&mock);
@@ -7737,6 +7772,20 @@ mod driver_tests {
             assert_eq!(answer.concat(), whole, "{case}");
             assert_eq!(footers(&mock), 1, "{case}");
             assert_eq!(shares(&mock), 1, "{case}: never shared again");
+            let posted = replier
+                .post_now(
+                    &answer_target(),
+                    reply(),
+                    &CancelSignal::never(),
+                    &mut super::Sent::default(),
+                )
+                .await
+                .expect_err("the files are missing");
+            assert_eq!(
+                matches!(posted, PostError::FilesUnclear),
+                unclear,
+                "{case}: {posted:?}"
+            );
         }
     }
 
@@ -7795,7 +7844,8 @@ mod driver_tests {
                     _ => matches!(
                         &stopped,
                         PostError::Unclear {
-                            cause: "answer-stopped"
+                            cause: "answer-stopped",
+                            files: super::PostFate::Refused,
                         }
                     ),
                 };
@@ -7804,6 +7854,92 @@ mod driver_tests {
                 assert_eq!(answer_posts(&mock).len(), landed + 1, "{case}");
                 assert_eq!(shares(&mock), 0, "{case}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclear_post_says_whether_its_files_may_have_arrived() {
+        use super::PostFate;
+        use dekopon_agent::attachment::PostError;
+        const POST: &str = "/api/chat.postMessage";
+        let refused = || (200, json!({ "ok": false, "error": "access_denied" }));
+        let long = "word ".repeat(2_600);
+        for (case, text, share, post, shared, files) in [
+            (
+                "text lost before the share",
+                &*long,
+                None,
+                0,
+                0,
+                PostFate::Refused,
+            ),
+            (
+                "text lost after a refused share",
+                "Two kittens.",
+                Some(refused()),
+                0,
+                1,
+                PostFate::Refused,
+            ),
+            (
+                "share lost with its text",
+                "Two kittens.",
+                Some((0, Value::Null)),
+                200,
+                1,
+                PostFate::Unconfirmed,
+            ),
+        ] {
+            let mock = spawn_files_mock(move |path, _| match path {
+                SHARE => share.clone(),
+                POST if post == 0 => Some((0, Value::Null)),
+                _ => None,
+            });
+            let reply = OutboundReply {
+                images: two_kittens().images,
+                ..OutboundReply::text(text)
+            };
+            let unclear = replier(&mock.base, SlackExperience::Classic)
+                .post_now(
+                    &answer_target(),
+                    reply,
+                    &CancelSignal::never(),
+                    &mut super::Sent::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&unclear, PostError::Unclear { files: fate, .. } if *fate == files),
+                "{case}: {unclear:?}"
+            );
+            assert_eq!(shares(&mock), shared, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_cut_off_while_slack_holds_its_share_may_have_sent_its_files() {
+        use super::PostFate;
+        for (held, files) in [
+            ("/api/files.getUploadURLExternal", PostFate::Refused),
+            (SHARE, PostFate::Unconfirmed),
+        ] {
+            let (reached, holding) = CancelSignal::pair();
+            let mock = spawn_files_mock(move |path, _| {
+                (path == held).then(|| {
+                    reached.cancel();
+                    (1, Value::Null)
+                })
+            });
+            let mut sent = super::Sent::default();
+            let replier = replier(&mock.base, SlackExperience::Classic);
+            let (target, stop) = (answer_target(), CancelSignal::never());
+            tokio::select! {
+                posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
+                    panic!("{held}: {posted:?}")
+                }
+                () = holding.cancelled() => {}
+            }
+            assert_eq!(sent.files, files, "{held}");
         }
     }
 
@@ -7968,6 +8104,7 @@ mod driver_tests {
             confirmed: 0,
             fate: super::PostFate::Refused,
             source,
+            ..
         } = &error
         else {
             panic!("{error:?}");
@@ -8045,6 +8182,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Unconfirmed,
                 source,
+                ..
             } = &error
             else {
                 panic!("{cause}: {error:?}");
@@ -8083,6 +8221,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Refused,
                 source,
+                ..
             } = &error
             else {
                 panic!("{code}: {error:?}");

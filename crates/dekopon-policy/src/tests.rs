@@ -668,7 +668,9 @@ fn a_jmap_send_names_its_one_reader_in_lowercase_and_the_size_of_its_text() {
         input.mail(),
         Some(MailFact::To {
             address: to.into(),
-            bytes: "héllo\nthere".len()
+            bytes: "héllo\nthere".len(),
+            from: "planner@alice.agents.example.test".into(),
+            envelope_from: "planner@alice.agents.example.test".into(),
         })
     );
     assert_eq!(mail_fact(input), Some(json!({"to": to})));
