@@ -310,7 +310,7 @@ impl DurableStore {
                 schema,
                 migration,
                 old_wakes: Some(path.with_file_name("wakes.jsonl"))
-                    .filter(|old| old != path && old.is_file()),
+                    .filter(|old| old != path && fs::symlink_metadata(old).is_ok()),
             },
             fatal: FatalWatch(receiver),
         })

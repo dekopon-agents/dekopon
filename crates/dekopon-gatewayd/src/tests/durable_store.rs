@@ -1437,7 +1437,7 @@ fn a_store_a_converting_release_wrote_keeps_its_wakes_watches_and_follows() {
     assert_eq!(kept, [(Some(anchor().key()), followed), (None, retained)]);
 }
 
-async fn boot_warnings_beside(store: &Path, directory: &Path) -> Vec<Option<String>> {
+async fn boot_warnings_beside(store: &Path, directory: &Path) -> Vec<[String; 2]> {
     let mut input = document(directory);
     input["sessions"] = json!({"wakes": {}, "durable": {"path": store}});
     let config = resolved(directory, &input).await;
@@ -1448,7 +1448,7 @@ async fn boot_warnings_beside(store: &Path, directory: &Path) -> Vec<Option<Stri
     capture
         .events_where("dekopon_gatewayd", &[("event", "gateway_old_wakes_unread")])
         .iter()
-        .map(|event| event.field("path").map(str::to_owned))
+        .map(|event| ["path", "remedy"].map(|name| event.field(name).unwrap().to_owned()))
         .collect()
 }
 
@@ -1460,8 +1460,25 @@ async fn a_gateway_that_starts_beside_an_old_wake_file_warns_once_and_leaves_it_
     let old = state.join("wakes.jsonl");
     fs::write(&old, "{\"id\":1}\nnot json\n").unwrap();
     let warned = boot_warnings_beside(&state.join("state.sqlite"), directory.path()).await;
-    assert_eq!(warned, [Some(old.display().to_string())]);
+    let [[path, remedy]] = warned.try_into().unwrap();
+    assert_eq!(path, old.display().to_string());
+    assert!(
+        remedy.contains("sessions.durable") && !remedy.contains("delete"),
+        "a release that ran without a store never imported the file: {remedy}"
+    );
     assert_eq!(fs::read(&old).unwrap(), b"{\"id\":1}\nnot json\n");
+}
+
+#[tokio::test]
+async fn an_old_wake_file_whose_target_cannot_be_reached_is_still_warned_about() {
+    let directory = temporary();
+    let state = directory.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let old = state.join("wakes.jsonl");
+    std::os::unix::fs::symlink(&old, &old).unwrap();
+    assert!(old.metadata().is_err());
+    let warned = boot_warnings_beside(&state.join("state.sqlite"), directory.path()).await;
+    assert_eq!(warned.len(), 1);
 }
 
 #[tokio::test]

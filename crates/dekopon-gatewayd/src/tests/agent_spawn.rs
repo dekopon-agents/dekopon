@@ -1797,13 +1797,10 @@ impl Priced {
             }),
             &directory.path().join("journal"),
         );
-        let store = crate::store::DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .unwrap()
         .store;
         store

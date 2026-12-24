@@ -652,8 +652,9 @@ async fn acquire_store(
             class: "unsupported",
             path = %old.display(),
             remedy = "this release doesn't read this file. If a release from 0.100 to 0.131 has \
-                already run here, its wakes are in the store: delete the file. If not, stop the \
-                gateway, move the store aside, start 0.131 once, then start this release again"
+                already run with sessions.durable set to this store, it imported the wakes and \
+                there is nothing to do. If not, stop the gateway, move the store aside, start \
+                0.131 once with the same sessions.durable, then start this release again"
         );
     }
     let reading = Arc::clone(&store);
