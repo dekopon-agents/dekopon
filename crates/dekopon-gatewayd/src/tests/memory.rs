@@ -1532,27 +1532,24 @@ async fn admission_remains_held_until_the_record_is_appended() {
         driver.replies().len() == 1
     })
     .await;
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        run_session(
-            Arc::clone(&runner),
-            route,
-            message("second question"),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        ),
-    )
-    .await
-    .expect("turn 2 is queued behind turn 1's admission");
+    let second = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route,
+        message("second question"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(models.requests(), 1, "turn 2 has not started");
     let path = journal_path(journal_dir.path(), &dev_stem());
     assert!(!path.exists());
     release.send(()).unwrap();
     holder.lock().take().unwrap().join().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), first)
-        .await
-        .unwrap()
-        .unwrap();
+    for turn in [first, second] {
+        tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     assert_eq!(driver.replies(), ["first answer", "second answer"]);
     assert_eq!(
         models.prompt(1)[2..],
@@ -2389,12 +2386,12 @@ fn dev_follow_key(route: &crate::routes::BoundRoute) -> String {
     )
 }
 
-struct Held {
+pub(super) struct Held {
     release: std::sync::mpsc::Sender<()>,
     holder: std::thread::JoinHandle<()>,
 }
 
-fn hold_journal(journal: &Arc<crate::journal::Journal>) -> Held {
+pub(super) fn hold_journal(journal: &Arc<crate::journal::Journal>) -> Held {
     let (held, holding) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let journal = Arc::clone(journal);
@@ -2408,7 +2405,7 @@ fn hold_journal(journal: &Arc<crate::journal::Journal>) -> Held {
 }
 
 impl Held {
-    fn release(self) {
+    pub(super) fn release(self) {
         self.release.send(()).unwrap();
         self.holder.join().unwrap();
     }

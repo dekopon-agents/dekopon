@@ -161,7 +161,7 @@ async fn github_report_claim_requires_a_fresh_prompt_grant_and_never_posts() {
 }
 
 #[tokio::test]
-async fn github_unmapped_and_busy_deliveries_never_infer_or_post() {
+async fn github_unmapped_and_waiting_deliveries_never_infer_or_post() {
     let directory = temporary();
     let mut broker = BrokerFixture::answering(
         directory.path(),
@@ -194,16 +194,21 @@ async fn github_unmapped_and_busy_deliveries_never_infer_or_post() {
         .gate
         .admit_probe(("other".into(), "other".into()))
         .unwrap();
-    run_session(
-        runner,
+    let waiting = run_session(
+        Arc::clone(&runner),
         github_route(),
-        github_message("owner", "repo", "busy", 7),
+        github_message("owner", "repo", "waiting", 7),
         driver,
-    )
-    .await;
+    );
+    tokio::time::pause();
+    waiting.await;
     assert_eq!(models.requests(), 0);
     let requests = broker.recorded();
-    assert_eq!(requests.len(), 1, "busy never connects to the broker");
+    assert_eq!(
+        requests.len(),
+        1,
+        "a delivery that never got a place never connects to the broker"
+    );
     assert!(matches!(
         requests[0].request,
         BrokerRequest::Capabilities { .. }

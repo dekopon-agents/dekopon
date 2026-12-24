@@ -232,7 +232,7 @@ fn pooling_active_threads_drains_the_room_in_admission_order_after_both_finish()
         } else {
             (b, a)
         };
-        let reload = |_: &InboundMessage, _: &crate::routes::BoundRoute| Some(channel.clone());
+        let reload = |_: &mut InboundMessage, _: &crate::routes::BoundRoute| Some(channel.clone());
         assert!(first.next_or_release_resolving(reload).is_none());
         let newest = said("u1", "1700000000.000006", other, "newer");
         assert!(matches!(admit(&channel, newest.clone()), Admit::Queued));

@@ -913,7 +913,7 @@ async fn pending_room_stop(stop: Stop) {
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
     running.follow = Some(Arc::clone(&table));
-    let _refusals_full = running.gate.refusal().unwrap();
+    let _refusals_full: Vec<_> = std::iter::from_fn(|| running.gate.refusal()).collect();
     let generation = CurrentGeneration::boot(routes, Arc::new(vec!["stop".to_owned()]));
     let (sender, task) = start_gateway(
         Arc::new(running),

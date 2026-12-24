@@ -190,7 +190,7 @@ impl Mounted {
         let app = crate::control::router(
             generation.clone(),
             self.verifier,
-            None,
+            crate::control::tests::stores(None),
             crate::session::MailRoom::idle(),
             (Arc::clone(calls), children),
         )

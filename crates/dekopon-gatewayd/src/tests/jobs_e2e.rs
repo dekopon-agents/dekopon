@@ -963,6 +963,7 @@ fn leftover_notices_and_person_steers_become_separate_followups() {
         crate::session::Admit::Admitted(admission, _, _) => admission,
         crate::session::Admit::Steered
         | crate::session::Admit::Queued
+        | crate::session::Admit::Waiting(_)
         | crate::session::Admit::Full(..)
         | crate::session::Admit::Saturated(..) => panic!("original admitted"),
     };
@@ -1012,6 +1013,7 @@ fn another_persons_notice_queues_behind_the_running_turn() {
         crate::session::Admit::Admitted(admission, _, _) => admission,
         crate::session::Admit::Steered
         | crate::session::Admit::Queued
+        | crate::session::Admit::Waiting(_)
         | crate::session::Admit::Full(..)
         | crate::session::Admit::Saturated(..) => panic!("first person admitted"),
     };

@@ -478,19 +478,6 @@ fn ask_in(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str
         .to_owned()
 }
 
-fn ask_when_idle(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str) -> String {
-    for _ in 0..3_000 {
-        let reply = ask_in(socket, conversation, subject, text);
-        if reply
-            != "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included."
-        {
-            return reply;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("the prior gateway session did not release admission within thirty seconds");
-}
-
 static AUDITED: RwLock<()> = RwLock::const_new(());
 
 struct Audit {
@@ -1408,7 +1395,7 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
         .expect("the first request completes");
     assert_eq!(first, "Two things broke.");
     let second = tokio::task::spawn_blocking(move || {
-        ask_when_idle(&socket, None, MAPPED_SUBJECT, "and the second one?")
+        ask_in(&socket, None, MAPPED_SUBJECT, "and the second one?")
     })
     .await
     .expect("the follow-up completes");
@@ -1474,7 +1461,7 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
     assert_eq!(first, "Two things broke.");
 
     let second = tokio::task::spawn_blocking(move || {
-        ask_when_idle(
+        ask_in(
             &socket,
             Some(&thread),
             OTHER_MAPPED_SUBJECT,

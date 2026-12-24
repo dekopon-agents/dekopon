@@ -49,6 +49,13 @@ struct Delta {
 struct Change {
     text: Option<String>,
     tool_use: Option<ToolInput>,
+    reasoning_content: Option<Reasoning>,
+}
+
+#[derive(Deserialize)]
+struct Reasoning {
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +192,7 @@ impl Answer {
                                 },
                             },
                         ));
+                        return Ok(StreamEvent::NonText);
                     }
                     None => tracing::trace!("unknown Bedrock block start"),
                 }
@@ -192,7 +200,7 @@ impl Answer {
             "contentBlockDelta" => {
                 let delta: Delta = decode(message, secrets)?;
                 match (delta.delta.text, delta.delta.tool_use) {
-                    (Some(text), None) if text.is_empty() => {}
+                    (Some(text), None) if text.is_empty() => return Ok(StreamEvent::Framing),
                     (Some(text), None) => {
                         self.text.push_str(&text);
                         return Ok(StreamEvent::Text(ModelText::from_model(text)));
@@ -204,11 +212,17 @@ impl Answer {
                             .filter(|(index, _)| *index == delta.content_block_index)
                             .ok_or(ProtocolFailure::IncompleteToolCall)?;
                         call.function.arguments.push_str(&input);
+                        return Ok(StreamEvent::non_text(!input.is_empty()));
                     }
                     (Some(_), Some(_)) => {
                         return Err(ProtocolFailure::Bedrock(BedrockFailure::AmbiguousDelta).into());
                     }
-                    (None, None) => tracing::trace!("unknown Bedrock delta"),
+                    (None, None) => match delta.delta.reasoning_content {
+                        Some(reasoning) => {
+                            return Ok(StreamEvent::non_text(!reasoning.text.is_empty()));
+                        }
+                        None => tracing::trace!("unknown Bedrock delta"),
+                    },
                 }
             }
             "contentBlockStop" => {
@@ -244,7 +258,7 @@ impl Answer {
             }
             _ => tracing::trace!("unknown Bedrock event"),
         }
-        Ok(StreamEvent::NonText)
+        Ok(StreamEvent::Framing)
     }
 
     fn finish(

@@ -6,7 +6,7 @@ use std::sync::{
 use dekopon_agent::{ProgressEvent, ProgressNote, ProgressSink, SessionOutcome};
 use dekopon_concurrency::{Mutex, Refuse, Sender};
 
-use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
+use super::{CustomFooter, Footer, line::Meter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
@@ -37,7 +37,7 @@ pub(crate) struct QueuedEvent {
 
 #[derive(Default)]
 struct Models {
-    custom: Option<CustomFooter>,
+    meter: Option<Meter>,
     switched: Option<Switch>,
     children: Vec<String>,
 }
@@ -104,18 +104,19 @@ impl ProgressAdapter {
         }
     }
 
-    pub(crate) fn custom_footer(&self, fields: FooterFields, timing: TurnTiming) {
-        self.models.lock().custom = Some(CustomFooter::new(fields, timing));
+    pub(crate) fn custom_footer(&self, footer: CustomFooter) {
+        self.models.lock().meter = Some(Meter::new(footer));
     }
 
     pub(crate) fn attempt(
         &self,
         outcome: dekopon_model::inference::AttemptOutcome,
+        timing: dekopon_model::inference::AttemptTiming,
         wait: Option<std::time::Duration>,
         effort: Option<dekopon_core::Effort>,
     ) {
-        if let Some(custom) = &mut self.models.lock().custom {
-            custom.attempt(outcome, wait, effort);
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.attempt(outcome, timing, wait, effort);
         }
     }
 
@@ -165,8 +166,23 @@ impl ProgressSink for ProgressAdapter {
         self.models.lock().children.push(upstream.to_owned());
     }
 
+    fn helper_model(&self, duration: std::time::Duration) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.model_time(duration);
+        }
+    }
+
+    fn tools_done(&self) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.tools_done();
+        }
+    }
+
     fn emit(&self, mut event: ProgressEvent) {
         self.tracking.progress(&event);
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.observe(&event);
+        }
         if matches!(
             event,
             ProgressEvent::Note { .. }
@@ -188,7 +204,7 @@ impl ProgressSink for ProgressAdapter {
             let Models {
                 switched,
                 children,
-                custom,
+                meter,
             } = std::mem::take(&mut *self.models.lock());
             let mut labels = switched.as_ref().map(|change| {
                 if !models.contains(&change.to) {
@@ -210,10 +226,10 @@ impl ProgressSink for ProgressAdapter {
             *self.footer.lock() = match outcome {
                 SessionOutcome::Answered => {
                     let names = labels.as_deref().unwrap_or(models);
-                    Some(match custom {
-                        Some(line) => line.finish(names, *turns),
-                        None => Footer::new(names, *turns, *elapsed),
-                    })
+                    match meter {
+                        Some(meter) => meter.finish(names, *turns, *elapsed),
+                        None => Some(Footer::new(names, *turns, *elapsed)),
+                    }
                 }
                 SessionOutcome::Declined => None,
             };

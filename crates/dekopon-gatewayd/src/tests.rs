@@ -61,7 +61,7 @@ use crate::{
     progress::{KeepAlive, ProgressDetail, ProgressText},
     routes::{RouteError, RouteProblem, RoutingTable},
     session::{
-        BUSY_REPLY, CancelOutcome, FAILURE_REPLY, ModelCache, ModelFactory, SessionError,
+        CAPACITY_REPLY, CancelOutcome, FAILURE_REPLY, ModelCache, ModelFactory, SessionError,
         SessionGate, SessionRunner, SharedModel, UNAUTHORIZED_REPLY, UNREPORTED_WORK_REPLY,
         model_bearer_token, model_credential, run_session,
     },
@@ -211,6 +211,7 @@ mod transport_config;
 mod transport_startup;
 mod transport_supervision;
 mod voice_notes;
+mod waiting_line;
 #[path = "tests/wakes.rs"]
 mod wakes;
 mod wall_clock_stop;

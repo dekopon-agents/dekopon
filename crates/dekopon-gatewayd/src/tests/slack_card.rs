@@ -78,6 +78,7 @@ impl Job {
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),
