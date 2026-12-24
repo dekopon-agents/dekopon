@@ -3795,43 +3795,57 @@ impl<'a> Evaluator<'a> {
             StageInput::Inherited => None,
         };
         let mut status = ExitCode::SUCCESS;
+        let mut pieces = template.pieces();
+        let mut open_charge = self.budget.charge_value_bytes(0)?;
+        let mut calls_on_line = 0_usize;
         loop {
             let line = match piped.as_mut().or_else(|| self.stdin.last_mut()) {
                 Some(reader) => reader.read_line(self.budget.tree())?,
                 None => None,
             };
-            let Some(line) = line else { break };
-            self.budget.charge_step()?;
-            let (mut bytes, _charges) = line.into_parts();
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    status = self.absorb(CommandFailure::failed(
-                        "xargs: standard input is not valid UTF-8 text",
-                    ))?;
-                    break;
+            let ended = line.is_none();
+            let (bytes, _charges) = match line {
+                Some(line) => {
+                    self.budget.charge_step()?;
+                    calls_on_line = 0;
+                    line.into_parts()
                 }
+                None => (b"\n".to_vec(), Vec::new()),
             };
-            if text.trim_start_matches([' ', '\t']).is_empty() {
-                continue;
-            }
-            let Some(bytes) = template.expanded_bytes(&text) else {
+            let Ok(text) = String::from_utf8(bytes) else {
                 status = self.absorb(CommandFailure::failed(
-                    "xargs: expanded arguments exceed the retained budget",
+                    "xargs: standard input is not valid UTF-8 text",
                 ))?;
                 break;
             };
-            let _argv_charge = self.budget.charge_value_bytes(bytes)?;
-            let invocation = template.expand(&text);
-            {
+            let mut rest = text.chars();
+            loop {
+                let piece = match pieces.next(&mut rest) {
+                    Ok(Some(piece)) => piece,
+                    Ok(None) => break,
+                    Err(failure) => {
+                        let status = self.absorb(failure)?;
+                        return Ok(Executed::Result(CommandResult::status(status)));
+                    }
+                };
+                if calls_on_line > 0 {
+                    self.budget.charge_step()?;
+                }
+                calls_on_line += 1;
+                let Some(bytes) = template.expanded_bytes(&piece) else {
+                    let status = self.absorb(CommandFailure::failed(
+                        "xargs: expanded arguments exceed the retained budget",
+                    ))?;
+                    return Ok(Executed::Result(CommandResult::status(status)));
+                };
+                let _argv_charge = self.budget.charge_value_bytes(bytes)?;
+                let mut invocation = template
+                    .expand(piece)
+                    .into_iter()
+                    .map(crate::Arg::Text)
+                    .collect::<Vec<_>>();
                 match self.run_argv(
-                    &mut invocation
-                        .into_iter()
-                        .map(crate::Arg::Text)
-                        .collect::<Vec<_>>(),
+                    &mut invocation,
                     StageInput::Piped(PipeReader::default()),
                     false,
                     stdout_sink,
@@ -3848,6 +3862,11 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
+            if ended {
+                break;
+            }
+            open_charge.shrink(open_charge.bytes());
+            open_charge.grow(pieces.open_bytes())?;
         }
         Ok(Executed::Result(CommandResult::status(status)))
     }

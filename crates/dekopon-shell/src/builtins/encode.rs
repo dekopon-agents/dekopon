@@ -34,8 +34,10 @@ pub(crate) fn stream(
     let mut pending = Vec::with_capacity(if decode { 4 } else { CHUNK_BYTES + 2 });
     let mut decoded = Vec::new();
     let mut finished = false;
+    let mut encoded = false;
     let mut process = |chunk: &[u8]| -> Result<bool, CommandFailure> {
         if !decode {
+            encoded |= !chunk.is_empty();
             pending.extend_from_slice(chunk);
             let complete = pending.len() / 3 * 3;
             if complete == 0 {
@@ -93,14 +95,14 @@ pub(crate) fn stream(
             }
         }
     }
-    if !pending.is_empty() {
-        if decode {
-            return Err(CommandFailure::failed(
-                "base64: invalid input: incomplete group",
-            ));
-        }
+    if decode && !pending.is_empty() {
+        return Err(CommandFailure::failed(
+            "base64: invalid input: incomplete group",
+        ));
+    }
+    if encoded {
         budget.charge_step()?;
-        emit(STANDARD.encode(&pending).as_bytes())?;
+        emit((STANDARD.encode(&pending) + "\n").as_bytes())?;
     }
     Ok(())
 }
@@ -146,7 +148,7 @@ mod tests {
     fn base64_batches_binary_output_across_read_boundaries() {
         let bytes: Vec<_> = (0..=255).cycle().take(2 * CHUNK_BYTES).collect();
         let encoded = STANDARD.encode(&bytes);
-        assert_eq!(transformed(&[], &bytes), encoded.as_bytes());
+        assert_eq!(transformed(&[], &bytes), format!("{encoded}\n").as_bytes());
         let wrapped = format!(" \n{encoded}\t");
         assert_eq!(transformed(&["-d"], wrapped.as_bytes()), bytes);
     }
@@ -186,7 +188,8 @@ mod tests {
 
     #[test]
     fn a_dash_operand_reads_standard_input() {
-        assert_eq!(transformed(&["-"], b"x"), b"eA==");
-        assert_eq!(transformed(&["hi"], b"x"), b"aGk=");
+        assert_eq!(transformed(&["-"], b"x"), b"eA==\n");
+        assert_eq!(transformed(&[], b""), b"");
+        assert_eq!(transformed(&["hi"], b"x"), b"aGk=\n");
     }
 }
