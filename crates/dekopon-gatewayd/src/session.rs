@@ -2617,14 +2617,8 @@ struct Admitting {
 
 // The store keeps a fired wake pending, so the next start gives it a whole turn instead of one the stop can cut.
 fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
-    let id = match &message.message_id {
-        MessageId::Wake { id, .. } => id,
-        MessageId::Native(_)
-        | MessageId::QuestionAnswer(_)
-        | MessageId::Github(_)
-        | MessageId::Follow(..)
-        | MessageId::Subagent { .. }
-        | MessageId::Job { .. } => return false,
+    let Some(id) = message.message_id.wake_id() else {
+        return false;
     };
     let stopping = runner
         .wakes
@@ -2838,6 +2832,16 @@ async fn run_admitted(
         stopped_by,
     });
     span.record("outcome", outcome.label());
+    if outcome == MessageOutcome::Unauthorized
+        && let Some(id) = message.message_id.wake_id()
+    {
+        dekopon_core::warn_event!(
+            event: "gateway_wake_refused",
+            class: "unauthorized",
+            agent = %route.agent,
+            wake.id = %id
+        );
+    }
     if outcome.is_error() {
         span.record("otel.status_code", "error");
         span.record("error.type", span_failure.or(failure));
@@ -3886,7 +3890,7 @@ async fn session_turn(
         _ => None,
     };
     let authored = leg.system_instructions(authored_instructions.map(str::to_owned));
-    let mut instructions = [
+    let instructions = [
         authored.as_deref(),
         assets_note,
         (mapped_participants && message.trigger_instructions.is_none())
@@ -4252,26 +4256,10 @@ async fn session_turn(
         None => LiveText::Hidden,
     };
     let options = options.with_live_text(live_text);
-    if settings.mode == crate::config::LivenessMode::Native
-        && driver.slack().is_some()
-        && message.liveness.is_some()
-        && leg.is_granted("gateway-actions.progress")
-        && leg.has_command_word("chat-progress")
-        && (shows_card || settings.progress != crate::config::ProgressSurface::Card)
-    {
-        instructions.push(if shows_card {
-            crate::transport::slack::plan::CARD_INSTRUCTIONS
-        } else {
-            crate::transport::slack::plan::INSTRUCTIONS
-        });
-    }
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
     let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
-    if can_post && leg.has_command_word("chat") {
-        instructions.push("Use `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
-    }
     let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
@@ -5801,6 +5789,10 @@ async fn reject_sealed_thread(
     driver: &Arc<dyn ChatDriver>,
     sealed: Option<SealedConversation>,
 ) -> bool {
+    // A seal bars model turns; refusing a post already owed would settle its wake with the note unread.
+    if message.message_id.owed_post().is_some() {
+        return false;
+    }
     match message.conversation.kind {
         ConversationKind::Thread if sealed.is_some() => {
             revoke_thread_ownership(runner, message).await;
