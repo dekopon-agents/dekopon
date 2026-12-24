@@ -560,6 +560,42 @@ pub enum ConfigurationError {
     InvalidCredential { reason: &'static str },
 }
 
+#[allow(
+    clippy::map_err_ignore,
+    reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
+              length; the fixed structural refusal must not expose either"
+)]
+pub fn check_token_secret(secret: &[u8]) -> Result<&str, ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    let token = std::str::from_utf8(secret).map_err(|_| invalid("token secret must be UTF-8"))?;
+    if token.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("token secret is shorter than the 16-byte minimum"));
+    }
+    if token.len() > MAX_CREDENTIAL_BYTES
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(invalid(
+            "token secret must be bounded and free of whitespace or controls",
+        ));
+    }
+    Ok(token)
+}
+
+pub fn check_basic_secret(password: &[u8]) -> Result<(), ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    if password.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("Basic secret is shorter than the 16-byte minimum"));
+    }
+    if password.len() > MAX_CREDENTIAL_BYTES
+        || password.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Err(invalid("Basic secret must be bounded and on one line"));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct BoundCredential {
     header_name: HeaderName,
@@ -845,31 +881,7 @@ impl BoundCredential {
                 reason: "token material does not match the secret-use sink",
             });
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
-                      length; the fixed structural refusal must not expose either"
-        )]
-        let token = std::str::from_utf8(secret.expose()).map_err(|_| {
-            ConfigurationError::InvalidCredential {
-                reason: "token secret must be UTF-8",
-            }
-        })?;
-        if token.len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret is shorter than the 16-byte minimum",
-            });
-        }
-        if token.len() > MAX_CREDENTIAL_BYTES
-            || token
-                .bytes()
-                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret must be bounded and free of whitespace or controls",
-            });
-        }
-        let rendered = format!("{prefix}{token}");
+        let rendered = format!("{prefix}{}", check_token_secret(secret.expose())?);
         Ok(Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
@@ -894,18 +906,11 @@ impl BoundCredential {
                 reason: "Basic secret use requires a fixed username",
             });
         };
-        if password.expose().len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "Basic secret is shorter than the 16-byte minimum",
-            });
-        }
+        check_basic_secret(password.expose())?;
         if grant.sink != SecretSinkKind::HttpBasic
             || username.is_empty()
             || username.contains(':')
             || username.bytes().any(|byte| byte.is_ascii_control())
-            || password.expose().len() > MAX_CREDENTIAL_BYTES
-            || password.expose().contains(&b'\n')
-            || password.expose().contains(&b'\r')
         {
             return Err(ConfigurationError::InvalidCredential {
                 reason: "Basic credential fields are structurally invalid",

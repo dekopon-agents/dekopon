@@ -1491,6 +1491,26 @@ impl SessionAdmission {
         self.lease.cancellation.clone()
     }
 
+    fn give_back(&self, route: &BoundRoute, mut message: InboundMessage) {
+        message
+            .receive_span
+            .in_scope(|| crate::collection::record_received(&message));
+        let receipts = Dispositions::new(message.constituents.clone());
+        let plan = Plan::request(route, &mut message, &receipts);
+        if let Some(Holder::Session(mailbox)) =
+            self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
+        {
+            mailbox.line.push_front(FollowUp {
+                admitted_at: tokio::time::Instant::now(),
+                plan,
+                scope: JoinScope::Owner,
+                route: route.clone(),
+                message,
+                receipts,
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn next_or_release(self) -> Option<(Self, FollowUp)> {
         self.next_or_release_resolving(|_, queued| Some(queued.clone()))
@@ -2463,6 +2483,14 @@ async fn run_admitted(
     .instrument(session_span)
     .await;
     let span = tracing::Span::current();
+    let given_back = match message.waiting.take() {
+        Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
+        Some(waiting) => {
+            message.tracking.absorb(waiting.tracking);
+            None
+        }
+        None => None,
+    };
     message.tracking.finished(TurnEnd {
         outcome,
         failure,
@@ -2476,6 +2504,9 @@ async fn run_admitted(
     receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
+    if let Some(waiting) = given_back {
+        admission.give_back(route, *waiting);
+    }
     admission
 }
 
@@ -2702,6 +2733,9 @@ impl SessionSteers {
             | MessageId::Wake { .. } => String::new(),
         };
         self.tracking.absorb(steer.tracking);
+        if let Some(waiting) = steer.waiting {
+            self.tracking.absorb(waiting.tracking);
+        }
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -3246,6 +3280,9 @@ async fn session_turn(
             reply_delivered(MessageOutcome::Unauthorized);
         }
         return MessageOutcome::Unauthorized.into();
+    }
+    if let Some(waiting) = &message.waiting {
+        message.tracking.absorb(waiting.tracking.clone());
     }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending

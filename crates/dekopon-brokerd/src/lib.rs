@@ -745,6 +745,11 @@ impl Coordination {
             Loaded::Diff(_) => return,
             Loaded::Candidate(next) => Arc::<Candidate>::from(next),
         };
+        for warning in &report.warnings {
+            if let StartupWarning::SecretLint(_) = warning {
+                warning.log();
+            }
+        }
         next.ready
             .scheduled
             .inherit_record_markers(&active.ready.scheduled);

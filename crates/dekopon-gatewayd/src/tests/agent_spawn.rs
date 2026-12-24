@@ -108,7 +108,9 @@ async fn a_missing_key_list_leaves_the_next_tool_and_chat_reply_available() {
 
     assert_eq!(
         tool_message(&writer, 1),
-        format!("{INSPECT}: failed: secret-resolution\n[exit code: 1]")
+        format!(
+            "{INSPECT}: failed: secret-resolution: login: This login needs the operator. Trying again won't help.\n[exit code: 1]"
+        )
     );
     assert_eq!(tool_message(&writer, 2), "available\n[exit code: 0]");
     assert_eq!(driver.replies(), ["Still here."]);
