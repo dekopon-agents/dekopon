@@ -693,6 +693,7 @@ pub(crate) enum LivenessTarget {
         thread_ts: String,
         message_ts: String,
         initiator_user_id: String,
+        initiator_team_id: String,
         conversation_id: String,
     },
     Discord {

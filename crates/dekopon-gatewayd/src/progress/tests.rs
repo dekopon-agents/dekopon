@@ -3808,6 +3808,7 @@ fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {
         thread_ts: SLACK_THREAD.to_owned(),
         message_ts: SLACK_THREAD.to_owned(),
         initiator_user_id: "U9XYZ".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: "d0123abc".to_owned(),
     });
     input.reply = ReplyTarget::Slack {

@@ -293,7 +293,6 @@ impl Research {
             capability: "exa.search".into(),
             input,
             secret_use: None,
-            report: None,
         })
     }
 

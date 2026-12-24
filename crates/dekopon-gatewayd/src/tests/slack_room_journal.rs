@@ -2022,6 +2022,7 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
             thread_ts: root.clone(),
             message_ts: id.into(),
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: msg.conversation.key(),
         });
         msg
@@ -3421,12 +3422,7 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
                 BTreeMap::new(),
                 Some("alice".parse().unwrap()),
             ),
-            ResponseEnvelope::command_run(
-                serde_json::from_value(
-                    json!({"outcome": "proposed", "capability": stay, "input": {}}),
-                )
-                .unwrap(),
-            ),
+            invoked(stay, json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             mapped("alice", "cli-probe.upper"),
         ],
@@ -4650,12 +4646,7 @@ fn bob() -> Reply {
 }
 
 fn proposal(input: Value) -> Reply {
-    plain_response(ResponseEnvelope::command_run(
-        serde_json::from_value(
-            json!({"outcome": "proposed", "capability": "gpt-image.edit", "input": input}),
-        )
-        .unwrap(),
-    ))
+    plain_response(invoked("gpt-image.edit", input))
 }
 
 fn edit(output: &[u8]) -> [Reply; 2] {
@@ -5287,13 +5278,9 @@ async fn a_thread_import_hands_a_command_the_bytes_of_an_older_document() {
     });
     let import = |file_id: &str| {
         [
-            plain_response(ResponseEnvelope::command_run(
-                serde_json::from_value(json!({
-                    "outcome": "proposed",
-                    "capability": "chat.slack.asset.import",
-                    "input": {"message_ts": ROOT, "file_id": file_id}
-                }))
-                .unwrap(),
+            plain_response(invoked(
+                "chat.slack.asset.import",
+                json!({"message_ts": ROOT, "file_id": file_id}),
             )),
             plain_response(ResponseEnvelope::invocation(
                 record_success(),
@@ -5714,6 +5701,7 @@ async fn check_interrupted_answer(
         thread_ts: root.into(),
         message_ts: root.into(),
         initiator_user_id: "U1".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: msg.conversation.key(),
     });
     let (capture, _subscriber) = capture_spans();
@@ -6025,6 +6013,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
             thread_ts: ROOT.into(),
             message_ts: ROOT.into(),
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: first.conversation.key(),
         });
         let http =
@@ -6109,6 +6098,7 @@ async fn granted_questions_post_buttons_on_follows_and_trigger_matches() {
             thread_ts: root.clone(),
             message_ts: root,
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: inbound.conversation.key(),
         });
         let http =

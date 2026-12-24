@@ -3476,7 +3476,6 @@ impl Broker {
             self.attach_egress_push(
                 &capability,
                 egress.as_ref().map(|egress| egress.profile),
-                None,
                 credential,
             )
             .await

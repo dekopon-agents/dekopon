@@ -25,9 +25,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
             ),
             upper_proposal("hi"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-            })).unwrap()),
+            invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     )
@@ -174,12 +172,10 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
-        ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
-        ResponseEnvelope::command_run(serde_json::from_value(json!({
-            "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-        })).unwrap()),
-        ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-    ],
+            ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
+            invoked("dekopon-provider-follow.leave", json!({})),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
     )
     .await;
     let models = ModelScript::new([script_call("follow leave"), answer("Farewell.")]);
@@ -509,9 +505,7 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
         directory.path(),
         vec![
             ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-            })).unwrap()),
+            invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     )
@@ -587,9 +581,7 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
         directory.path(),
         vec![
             ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-            })).unwrap()),
+            invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     )

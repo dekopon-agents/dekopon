@@ -206,7 +206,7 @@ impl LoginDesk<'_> {
                 )
                 .await?;
             self.broker
-                .attach_egress_push(self.capability, self.egress_profile, None, credential)
+                .attach_egress_push(self.capability, self.egress_profile, credential)
                 .await
         }
         .await;

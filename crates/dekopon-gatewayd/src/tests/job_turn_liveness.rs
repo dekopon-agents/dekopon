@@ -484,6 +484,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
             thread_ts: ROOT.into(),
             message_ts: ROOT.into(),
             initiator_user_id: ASKER.into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: "c0123abc".into(),
         });
         let wake = Anchor::from_inbound(&person, &bound).unwrap().inbound(

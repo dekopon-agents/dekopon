@@ -520,7 +520,6 @@ impl AssetFixtureCommand {
             capability: "http-probe.purge".into(),
             input: json!({"assetMode": "attach"}),
             secret_use: None,
-            report: None,
         }))
     }
 }

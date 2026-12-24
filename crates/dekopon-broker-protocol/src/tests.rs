@@ -5,12 +5,12 @@ use serde_json::json;
 use tokio::io::{AsyncWriteExt as _, duplex};
 
 use super::{
-    Attestation, BrokerRequest, ChatScopeClaim, ChatTransportKind, CommandRunOutcome,
+    Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
     ComponentFailure, Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
     ConversationMatchProblem, DeliveryIdentity, FrameLimits, InvocationOutcome, InvocationRequest,
     InvocationResult, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, ProviderFailureDetail,
-    RequestEnvelope, ResponseEnvelope, RetiredWorkspace, RouteKind, TraceParent, TraceParentError,
-    Trigger, read_frame, write_frame,
+    RequestEnvelope, ResponseEnvelope, RetiredWorkspace, RouteKind, RunOutcome, TraceParent,
+    TraceParentError, Trigger, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -2193,80 +2193,69 @@ fn recording_is_reachable_only_through_its_own_operation() {
 }
 
 #[test]
-fn a_command_run_response_round_trips_each_outcome() {
-    for (expected, result) in [
+fn a_run_answer_round_trips_each_outcome() {
+    let invoked = |secret_use| RunOutcome::Invoked {
+        capability: "cli-probe.upper"
+            .parse::<CapabilityId>()
+            .expect("valid capability fixture"),
+        input: json!({"text": "hello"}),
+        secret_use,
+        result: InvocationResult {
+            invocation: "invoke-1".parse().expect("valid invocation fixture"),
+            outcome: InvocationOutcome::Succeeded,
+            exit_status: None,
+            error: None,
+            detail: None,
+            usage: None,
+        },
+        attached: Vec::new(),
+        removed: Vec::new(),
+        sent: Vec::new(),
+    };
+    for (expected, secret_use, outcome) in [
+        ("invoked", None, invoked(None)),
         (
-            "proposed",
-            CommandRunOutcome::Proposed {
-                capability: "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("valid capability fixture"),
-                input: json!({"text": "hello"}),
-                secret_use: None,
-            },
-        ),
-        (
-            "proposed",
-            CommandRunOutcome::Proposed {
-                capability: "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("valid capability fixture"),
-                input: json!({"text": "hello"}),
-                secret_use: Some(SecretUseProposal::HttpBasic {
-                    secret: "drn:secret:api/password".parse().expect("canonical DRN"),
-                    username: "userA".to_owned(),
-                }),
-            },
+            "invoked",
+            Some(json!({
+                "kind": "httpBasic",
+                "secret": "drn:secret:api/password",
+                "username": "userA",
+            })),
+            invoked(Some(SecretUseProposal::HttpBasic {
+                secret: "drn:secret:api/password".parse().expect("canonical DRN"),
+                username: "userA".to_owned(),
+            })),
         ),
         (
             "rendered",
-            CommandRunOutcome::Rendered {
+            None,
+            RunOutcome::Rendered {
                 stdout: "Usage: probe <COMMAND>\n".to_owned(),
                 stderr: String::new(),
                 status: 0,
             },
         ),
         (
-            "failed",
-            CommandRunOutcome::Failed {
+            "refused",
+            None,
+            RunOutcome::Refused {
                 error: ComponentFailure {
                     code: "usage".to_owned(),
                     message: "no input was piped for -".to_owned(),
                 },
             },
         ),
+        ("notFound", None, RunOutcome::NotFound),
     ] {
-        let secret_use = match &result {
-            CommandRunOutcome::Proposed { secret_use, .. } => secret_use.clone(),
-            CommandRunOutcome::Rendered { .. } | CommandRunOutcome::Failed { .. } => None,
+        let envelope = ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Ran { outcome },
         };
-        let envelope = ResponseEnvelope::command_run(result);
         let encoded = serde_json::to_value(&envelope).expect("envelope serializes");
-        assert_eq!(
-            encoded["response"]["type"],
-            json!("commandRun"),
-            "{encoded}"
-        );
-        assert_eq!(
-            encoded["response"]["result"]["outcome"],
-            json!(expected),
-            "{encoded}"
-        );
-        match secret_use {
-            Some(_) => assert_eq!(
-                encoded["response"]["result"]["secretUse"],
-                json!({
-                    "kind": "httpBasic",
-                    "secret": "drn:secret:api/password",
-                    "username": "userA",
-                }),
-                "{encoded}"
-            ),
-            None => assert!(
-                encoded["response"]["result"].get("secretUse").is_none(),
-                "an outcome without a DRN carries no secretUse key: {encoded}"
-            ),
-        }
+        assert_eq!(encoded["response"]["type"], json!("ran"), "{encoded}");
+        let outcome = &encoded["response"]["outcome"];
+        assert_eq!(outcome["type"], json!(expected), "{encoded}");
+        assert_eq!(outcome.get("secret_use"), secret_use.as_ref(), "{encoded}");
         assert_eq!(
             serde_json::from_value::<ResponseEnvelope>(encoded.clone()).expect("envelope decodes"),
             envelope,

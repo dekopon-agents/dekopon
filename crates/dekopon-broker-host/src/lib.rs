@@ -199,7 +199,6 @@ impl fmt::Display for StorageRejection {
 pub const PROVIDER_WIT: &str = include_str!("../wit/deps/provider.wit");
 pub const HTTP_WIT: &str = include_str!("../wit/deps/http.wit");
 pub const STORAGE_WIT: &str = include_str!("../wit/deps/storage.wit");
-pub const STDIO_WIT: &str = include_str!("../wit/deps/stdio.wit");
 
 pub const HARD_MAX_PROVIDER_COMPONENT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_HTTP_REQUESTS: u32 = 32;

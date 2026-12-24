@@ -4289,6 +4289,12 @@ async fn session_turn(
     } else {
         detail
     };
+    // On Slack a turn nobody addressed answers whole.
+    if driver.slack().is_some()
+        && (reply_optional || unaddressed || message.message_id.is_from_job())
+    {
+        settings.stream = false;
+    }
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -4325,13 +4331,15 @@ async fn session_turn(
         detail,
         visibility,
     );
-    let live_text = match crate::progress::active_stream(
+    let live_text = if crate::progress::shows_live_text(
         driver.as_ref(),
         settings,
         message.liveness.as_ref(),
+        &message.reply,
     ) {
-        Some(_) => LiveText::Shown,
-        None => LiveText::Hidden,
+        LiveText::Shown
+    } else {
+        LiveText::Hidden
     };
     let options = options.with_live_text(live_text);
     let slack_turn = !is_digest
@@ -4404,7 +4412,7 @@ async fn session_turn(
         attachments
     });
     let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
-    let leg = leg
+    let mut leg = leg
         .with_provider_attachments(Arc::clone(&attachments))
         .with_thread_asset_import(thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
@@ -4458,11 +4466,6 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
-    let grants = Arc::new(dekopon_agent::grant::SessionGrants::new(
-        Arc::clone(&runner.metering),
-        route.agent.clone(),
-    ));
-    let mut leg = leg.with_grants(Arc::clone(&grants));
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
@@ -5136,7 +5139,6 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
-    grants.release_all();
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     if message.slack_private_follow && !deferred.follows.is_empty() {

@@ -209,7 +209,6 @@ fn a_budget_refuses_when_any_meter_refuses_and_names_the_longest_wait() {
     assert_eq!(refusal.retry, Retry::After(hours(5)));
     let never = budget.explain(at(0), Tokens(500)).unwrap();
     assert_eq!(never.retry, Retry::Never);
-    assert!(!never.fits_ever());
 }
 
 #[test]
@@ -227,26 +226,6 @@ fn a_refusal_counts_reservations_in_flight_as_spent() {
     let _first = budget.reserve(at(0), Tokens(70)).unwrap();
     let refusal = budget.reserve(at(0), Tokens(40)).unwrap_err();
     assert_eq!(refusal.remaining, 30);
-}
-
-#[test]
-fn an_up_to_reservation_clamps_to_what_other_reservations_leave_and_refuses_at_zero() {
-    let mut budget = budget(&specs()[1..2]);
-    let empty = budget.reserve_up_to(at(0), Tokens(0)).unwrap_err();
-    assert_eq!(empty.remaining, 100);
-    let first = budget.reserve_up_to(at(0), Tokens(60)).unwrap();
-    assert_eq!(first.tokens(), Tokens(60));
-    let second = budget.reserve_up_to(at(0), Tokens(60)).unwrap();
-    assert_eq!(second.tokens(), Tokens(40));
-    let refusal = budget.reserve_up_to(at(0), Tokens(1)).unwrap_err();
-    assert_eq!(refusal.remaining, 0);
-    budget.settle(first, at(0), Tokens(10));
-    assert_eq!(
-        budget.reserve_up_to(at(0), Tokens(80)).unwrap().tokens(),
-        Tokens(50)
-    );
-    let zero = budget.reserve_up_to(at(0), Tokens(0)).unwrap_err();
-    assert_eq!(zero.retry, Retry::Never);
 }
 
 #[test]
@@ -878,14 +857,18 @@ fn only_a_call_that_holds_a_reservation_is_saved_and_it_settles_once() {
     };
     drop(metering.admit(stranger, estimate(50)).unwrap());
     admission.settle(Outcome::NotSent);
-    drop(metering.admit_up_to(call("astra"), Tokens(500)).unwrap());
+    drop(
+        metering
+            .admit_past_limit(call("astra"), estimate(500))
+            .unwrap(),
+    );
     assert_eq!(
         *saved.lock(),
         [
             Saved::Admitted("astra".to_owned(), 60),
             Saved::Settled(1, 0),
-            Saved::Admitted("astra".to_owned(), 100),
-            Saved::Settled(3, 100),
+            Saved::Admitted("astra".to_owned(), 510),
+            Saved::Settled(3, 500),
         ]
     );
 }

@@ -445,6 +445,7 @@ async fn a_slack_image_answer_edits_its_progress_post_and_threads_the_images_und
         thread_ts: "1712345678.000100".into(),
         message_ts: "1712345678.000100".into(),
         initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     run_five_images(&slack, five_image_models(Some("Five kittens.")), inbound).await;
@@ -716,12 +717,7 @@ pub(super) fn post_listing() -> ResponseEnvelope {
 }
 
 pub(super) fn post_proposal(text: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed", "capability": "chat.slack.message.post", "input": {"text": text}
-        }))
-        .unwrap(),
-    )
+    invoked("chat.slack.message.post", json!({"text": text}))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -751,6 +747,7 @@ async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message(
                 thread_ts: inbound.conversation.thread.clone().unwrap(),
                 message_ts: "1700000000.000002".into(),
                 initiator_user_id: "u9xyz".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: inbound.conversation.key(),
             });
         }
@@ -1168,6 +1165,7 @@ async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later
                 thread_ts: "1712345678.000100".into(),
                 message_ts: "1712345678.000100".into(),
                 initiator_user_id: "u9xyz".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: inbound.conversation.key(),
             });
         }
@@ -1612,14 +1610,7 @@ const MESSAGE_CAPABILITIES: [&str; 4] = [
 ];
 
 fn message_proposal(verb: &str, input: &Value) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed",
-            "capability": format!("chat.slack.message.{verb}"),
-            "input": input
-        }))
-        .unwrap(),
-    )
+    invoked(&format!("chat.slack.message.{verb}"), input.clone())
 }
 
 async fn act(
@@ -1812,6 +1803,7 @@ async fn earlier_answers_and_progress_messages_can_be_changed_in_a_thread_or_a_c
             thread_ts: THREAD.into(),
             message_ts: "1700000000.000002".into(),
             initiator_user_id: "u9xyz".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: inbound.conversation.key(),
         };
         let progress = driver
@@ -2144,6 +2136,7 @@ async fn an_attachment_queued_beside_ask_requires_a_regular_reply() {
         thread_ts: "1712345678.000100".into(),
         message_ts: "1712345678.000100".into(),
         initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     let runner = runner(broker, Arc::clone(&models), 4);
@@ -2350,6 +2343,7 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
                 thread_ts: "1712345678.000100".into(),
                 message_ts: "1712345678.000100".into(),
                 initiator_user_id: "u9xyz".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: inbound.conversation.key(),
             });
         }

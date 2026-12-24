@@ -21,6 +21,7 @@ fn inbound() -> InboundMessage {
         thread_ts: ROOT.into(),
         message_ts: "1700000000.000002".into(),
         initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     inbound
@@ -319,14 +320,7 @@ async fn a_refused_slack_plan_does_not_interrupt_the_script_or_answer() {
                 vec!["chat-progress".into()],
                 BTreeMap::new(),
             ),
-            ResponseEnvelope::command_run(
-                serde_json::from_value(json!({
-                    "outcome": "proposed",
-                    "capability": "gateway-actions.progress",
-                    "input": {"text": START}
-                }))
-                .unwrap(),
-            ),
+            invoked("gateway-actions.progress", json!({"text": START})),
             ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
         ],
     )

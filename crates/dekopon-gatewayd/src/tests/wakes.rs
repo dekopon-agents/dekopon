@@ -979,13 +979,7 @@ async fn run_next_tick(runner: &SessionRunner) -> Option<crate::wake::Delivery> 
 async fn failed_pr_checks_resume_the_dm_with_the_request_and_promised_follow_up() {
     let directory = temporary();
     let listing = || ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new());
-    let checks = |status| {
-        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: "check table".into(),
-            stderr: String::new(),
-            status,
-        })
-    };
+    let checks = |status| rendered("check table", "", status);
     let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![
