@@ -13,7 +13,8 @@ pub(crate) const FILE_CHUNK_BYTES: usize = 45 * 1024;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    pub(crate) subject: Subject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subject: Option<Subject>,
     #[serde(default = "default_conversation")]
     pub(crate) conversation: Conversation,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -44,6 +44,10 @@ enum Refusal {
     Malformed(#[from] serde_json::Error),
     #[error("This subject is not listed in allowedSubjects. The gateway's owner can add it.")]
     NotListed(Subject),
+    #[error(
+        "This connection does not list exactly one person, so say who you are: --as SUBJECT, or \"subject\" in a request."
+    )]
+    Unnamed,
     #[error("This subject cannot use this connection: {0}.")]
     Subject(#[from] SubjectError),
     #[error("{}", render(.0))]
@@ -88,6 +92,7 @@ impl Refusal {
             Self::NotUtf8(_) => "not-utf8",
             Self::Malformed(_) => "malformed-request",
             Self::NotListed(_) => "subject-not-allowed",
+            Self::Unnamed => "subject-missing",
             Self::Subject(_) => "subject-unusable",
             Self::Request(_) => "invalid-request",
             Self::Upload(_) => "upload",
@@ -103,6 +108,7 @@ impl Refusal {
             | Self::NotUtf8(_)
             | Self::Malformed(_)
             | Self::NotListed(_)
+            | Self::Unnamed
             | Self::Subject(_)
             | Self::Request(_)
             | Self::Upload(_) => Outcome::Refused,
@@ -241,13 +247,11 @@ impl Connection {
             return Err(Refusal::Blank);
         }
         let request: Request = serde_json::from_str(std::str::from_utf8(line)?)?;
-        if !self.allowed_subjects.contains(&request.subject) {
-            return Err(Refusal::NotListed(request.subject));
-        }
+        let subject = self.person(request.subject)?;
         let mut problems = Vec::new();
         if !request
             .conversation
-            .is_canonical_for(ChatTransportKind::Local, &request.subject)
+            .is_canonical_for(ChatTransportKind::Local, &subject)
         {
             problems.push(Problem::Conversation);
         }
@@ -272,7 +276,7 @@ impl Connection {
         let (Ok(upload), true) = (upload, problems.is_empty()) else {
             return Err(Refusal::Request(problems));
         };
-        let subject = AttestedSubject::one(request.subject)?;
+        let subject = AttestedSubject::one(subject)?;
         record_conversation(received, &request.conversation);
         if request.stop {
             return Ok(Opened::Stop(CancelRequest {
@@ -302,6 +306,16 @@ impl Connection {
             },
             upload,
         })))
+    }
+
+    fn person(&self, named: Option<Subject>) -> Result<Subject, Refusal> {
+        let mut listed = self.allowed_subjects.iter();
+        match (named, listed.next(), listed.next()) {
+            (None, Some(only), None) => Ok(only.clone()),
+            (None, _, _) => Err(Refusal::Unnamed),
+            (Some(subject), _, _) if self.allowed_subjects.contains(&subject) => Ok(subject),
+            (Some(subject), _, _) => Err(Refusal::NotListed(subject)),
+        }
     }
 
     async fn receive(&mut self, mut receiving: Box<Receiving>, line: &[u8]) -> Result<(), Hangup> {
@@ -424,6 +438,7 @@ impl Connection {
             | Refusal::Blank
             | Refusal::NotUtf8(_)
             | Refusal::Malformed(_)
+            | Refusal::Unnamed
             | Refusal::Subject(_)
             | Refusal::Request(_)
             | Refusal::Upload(_)
