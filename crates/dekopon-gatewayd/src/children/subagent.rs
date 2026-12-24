@@ -16,7 +16,7 @@ use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
-    LastCall { unread: usize },
+    LastCall,
     Sealed,
     Stopped,
 }
@@ -83,7 +83,7 @@ impl Subagent {
 
     pub(crate) fn summary(&self, now: Instant) -> Option<SubagentSummary> {
         match &*self.state.lock() {
-            State::Open { .. } | State::LastCall { .. } => Some(SubagentSummary {
+            State::Open { .. } | State::LastCall => Some(SubagentSummary {
                 model: self.model.clone(),
                 remaining: self.cutoff.saturating_duration_since(now),
             }),
@@ -103,7 +103,7 @@ impl Subagent {
                 waiting,
                 interrupts,
             } => (waiting, interrupts),
-            State::LastCall { .. } | State::Sealed | State::Stopped => {
+            State::LastCall | State::Sealed | State::Stopped => {
                 return Err(Refused::Finished);
             }
         };
@@ -121,7 +121,7 @@ impl Subagent {
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock();
         match *state {
-            State::Open { .. } | State::LastCall { .. } => {
+            State::Open { .. } | State::LastCall => {
                 *state = State::Stopped;
                 self.stop.cancel();
                 self.end.cancel();
@@ -139,7 +139,7 @@ impl Subagent {
     fn close(&self, state: &mut State) -> Seal {
         let leftover = match state {
             State::Open { waiting, .. } => waiting.len(),
-            State::LastCall { unread } => *unread,
+            State::LastCall => 0,
             State::Sealed => return Seal::Sealed { leftover: 0 },
             State::Stopped => return Seal::Stopped,
         };
@@ -159,7 +159,7 @@ impl ArrivalSource for Subagent {
     fn take(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
             State::Open { waiting, .. } => self.drain(waiting),
-            State::LastCall { .. } | State::Sealed | State::Stopped => Vec::new(),
+            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
         }
     }
 
@@ -169,22 +169,22 @@ impl ArrivalSource for Subagent {
             State::Open { waiting, .. } if !waiting.is_empty() => {
                 Handoff::Steers(self.drain(waiting))
             }
-            State::Open { .. } | State::LastCall { .. } | State::Sealed | State::Stopped => {
+            State::Open { .. } | State::LastCall | State::Sealed | State::Stopped => {
                 Handoff::Sealed(self.close(&mut state))
             }
         }
     }
 
-    fn begin_last_call(&self) {
+    fn begin_last_call(&self) -> Vec<Shown> {
         let mut state = self.state.lock();
-        match &*state {
+        match &mut *state {
             State::Open { waiting, .. } => {
-                let unread = waiting.len();
-                *state = State::LastCall { unread };
+                let accepted = self.drain(waiting);
+                *state = State::LastCall;
                 self.end.cancel();
-                self.interrupt.send_replace(false);
+                accepted
             }
-            State::LastCall { .. } | State::Sealed | State::Stopped => {}
+            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
         }
     }
 
@@ -197,7 +197,7 @@ impl CancellationProbe for Subagent {
     fn is_cancelled(&self) -> bool {
         match *self.state.lock() {
             State::Stopped => true,
-            State::Open { .. } | State::LastCall { .. } | State::Sealed => false,
+            State::Open { .. } | State::LastCall | State::Sealed => false,
         }
     }
 
@@ -209,7 +209,22 @@ impl CancellationProbe for Subagent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dekopon_agent::arrival::{Cause, RunsAs};
+    use std::{
+        ops::ControlFlow,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use dekopon_agent::{
+        arrival::{Cause, RunsAs},
+        prompt::{Limit, PromptLimits, ScriptRuntime, SessionInputs, run_prompt_session},
+    };
+    use dekopon_model::{
+        TurnEvent,
+        error::InferenceError,
+        model::{AssistantTurn, ChatModel, CompletionOptions, ModelMessage, ModelTool},
+    };
+    use dekopon_process::ExitCode;
+    use dekopon_shell::ScriptOutcome;
 
     #[test]
     fn steering_spares_scripts_and_becomes_a_queue_after_eight_interrupts() {
@@ -251,7 +266,7 @@ mod tests {
         let note = Shown::new("wrap it up".to_owned());
         assert!(child.arrive(&steer, &note).is_ok());
         assert!(!child.ended().is_cancelled());
-        child.begin_last_call();
+        assert_eq!(child.begin_last_call(), std::slice::from_ref(&note));
         assert!(child.ended().is_cancelled() && !running.signal.is_cancelled());
         assert!(!*model.borrow());
         assert!(matches!(
@@ -266,8 +281,123 @@ mod tests {
 
         let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         assert!(running.child.arrive(&steer, &note).is_ok());
-        running.child.begin_last_call();
-        assert_eq!(running.child.seal(), Seal::Sealed { leftover: 1 });
+        assert_eq!(running.child.begin_last_call().len(), 1);
+        assert_eq!(running.child.seal(), Seal::Sealed { leftover: 0 });
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Arrives {
+        DuringAScript,
+        DuringAModelCall,
+    }
+
+    struct Corrected {
+        child: Arc<Subagent>,
+        arrives: Arrives,
+        out_of_time: AtomicBool,
+        requests: Mutex<Vec<Vec<ModelMessage>>>,
+    }
+
+    impl Corrected {
+        fn correct(&self) {
+            let steer = Lands::Interrupt(RunsAs {
+                person: crate::children::tests::SUBJECT.parse().unwrap(),
+                agent: "writer".parse().unwrap(),
+                cause: Cause::Asked,
+            });
+            let note = Shown::new("read b.txt instead".to_owned());
+            assert!(self.child.arrive(&steer, &note).is_ok());
+            self.out_of_time.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl ChatModel for Corrected {
+        fn complete(
+            &self,
+            messages: &[ModelMessage],
+            _: &[ModelTool],
+            _: &CompletionOptions,
+            _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            self.requests.lock().push(messages.to_vec());
+            if messages.len() == 1 {
+                return Ok(crate::tests::script_call("cat a.txt"));
+            }
+            if !self.out_of_time.load(Ordering::Relaxed) {
+                self.correct();
+                return Err(InferenceError::Cancelled);
+            }
+            Ok(crate::tests::answer("a.txt read, b.txt not"))
+        }
+    }
+
+    impl ScriptRuntime for Corrected {
+        fn run_script(&self, _: &str, _: Option<&str>) -> ScriptOutcome {
+            if self.arrives == Arrives::DuringAScript {
+                self.correct();
+            }
+            ScriptOutcome {
+                output: "a".to_owned(),
+                exit_code: ExitCode::SUCCESS,
+                truncated: false,
+                capability_calls: 0,
+                steps: 1,
+                whole: None,
+            }
+        }
+
+        fn capability_calls_used(&self) -> u32 {
+            0
+        }
+    }
+
+    impl CancellationProbe for Corrected {
+        fn is_cancelled(&self) -> bool {
+            self.child.is_cancelled()
+        }
+
+        fn out_of_time(&self) -> Option<Duration> {
+            self.out_of_time
+                .load(Ordering::Relaxed)
+                .then_some(self.child.budget)
+        }
+    }
+
+    #[test]
+    fn a_message_accepted_just_before_the_time_limit_reaches_the_last_call_once() {
+        for (arrives, requests) in [(Arrives::DuringAScript, 2), (Arrives::DuringAModelCall, 3)] {
+            let budget = Duration::from_secs(265);
+            let running = Subagent::start("reviewer", Instant::now() + budget, budget);
+            let scene = Corrected {
+                child: Arc::clone(&running.child),
+                arrives,
+                out_of_time: AtomicBool::new(false),
+                requests: Mutex::new("test.requests", Vec::new()),
+            };
+            let limits = PromptLimits {
+                max_steps: 8,
+                max_capability_calls: 8,
+            };
+            let inputs = SessionInputs::new("read the files", limits)
+                .with_steering(scene.child.as_ref())
+                .with_cancellation(&scene);
+            let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+            assert_eq!(outcome.answer, "a.txt read, b.txt not");
+            assert_eq!(outcome.limit, Some(Limit::Time { allowed: budget }));
+
+            let seen = scene.requests.lock();
+            assert_eq!(seen.len(), requests);
+            let last: Vec<_> = seen[requests - 1]
+                .iter()
+                .filter_map(ModelMessage::content)
+                .collect();
+            let [.., correction, limit] = last[..] else {
+                panic!("the last call carries the correction and the limit: {last:?}")
+            };
+            assert_eq!(correction, "read b.txt instead");
+            assert!(limit.contains("your time limit of 265 seconds"), "{limit}");
+            assert_eq!(last.iter().filter(|text| **text == correction).count(), 1);
+        }
     }
 
     #[test]

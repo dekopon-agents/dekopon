@@ -214,7 +214,7 @@ pub trait ArrivalSource: Send + Sync {
 
     fn seal_or_take(&self) -> Handoff;
 
-    fn begin_last_call(&self);
+    fn begin_last_call(&self) -> Vec<Shown>;
 
     fn seal(&self) -> Seal;
 }
@@ -289,11 +289,18 @@ impl<'a> MailboxLease<'a> {
         }
     }
 
-    fn begin_last_call(&self) {
-        match self.mailbox {
+    fn begin_last_call(
+        &mut self,
+        messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
+        progress: Option<&dyn ProgressSink>,
+        model_turns: u32,
+    ) {
+        let steers = match self.mailbox {
             Mailbox::Open(mailbox) => mailbox.begin_last_call(),
-            Mailbox::Absent | Mailbox::Closed(_) => {}
-        }
+            Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
+        };
+        self.stage(steers, messages, record, progress, model_turns);
     }
 
     fn seal(&mut self) -> Seal {
@@ -1094,17 +1101,17 @@ where
                 reached = Some(Closing::at(Limit::Time { allowed }));
             }
         }
+        let model_turns = completed_turns + 1;
         if let Some(now) = reached.take() {
             match at_limit {
                 AtLimit::Stop => return Err(now.unanswered),
                 AtLimit::Answer => {}
             }
-            lease.begin_last_call();
+            lease.begin_last_call(&mut messages, record, progress, model_turns);
             let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
             messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
             closing = Some(now);
         }
-        let model_turns = completed_turns + 1;
         check_cancelled(cancellation)?;
         // What arrives now runs as its own turn, because this one can no longer act on it.
         if closing.is_none() {
@@ -3330,7 +3337,9 @@ mod tests {
             }
         }
 
-        fn begin_last_call(&self) {}
+        fn begin_last_call(&self) -> Vec<Shown> {
+            Vec::new()
+        }
 
         fn seal(&self) -> Seal {
             Seal::Sealed {
@@ -3482,7 +3491,9 @@ mod tests {
                 }
             }
 
-            fn begin_last_call(&self) {}
+            fn begin_last_call(&self) -> Vec<Shown> {
+                Vec::new()
+            }
 
             fn seal(&self) -> Seal {
                 Seal::Sealed {
