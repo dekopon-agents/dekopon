@@ -2931,7 +2931,16 @@ async fn session(
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
-    let ended = session_turn(runner, route, message, driver, start, &mut publication).await;
+    // Every future around this one would hold the turn's state, and an unoptimized build then overflows a thread's stack.
+    let turn = Box::pin(session_turn(
+        runner,
+        route,
+        message,
+        driver,
+        start,
+        &mut publication,
+    ));
+    let ended = turn.await;
     runner
         .gate
         .resolve_mapping(&admission_key(message), &cancellation, false);
