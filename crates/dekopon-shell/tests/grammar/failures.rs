@@ -133,6 +133,77 @@ fn a_modifier_edits_each_item_of_a_list_as_in_bash() {
 }
 
 #[test]
+fn a_local_takes_a_whole_list_as_its_value_as_in_bash() {
+    for value in [
+        "\"${a[@]%.rs}\"",
+        "${a[@]%.rs}",
+        "\"${a[*]%.rs}\"",
+        "\"${a[@]#first}\"",
+        "${a[@]#first}",
+        "\"${a[@]/.rs/.o}\"",
+        "${a[@]/.rs/.o}",
+        "\"${a[@]}\"",
+        "${a[@]}",
+        "p\"${a[@]%.rs}\"q",
+        "\"${9:-${a[@]%.rs}}\"",
+        "${9:-${a[@]%.rs}}",
+        "\"$@\"",
+        "$@",
+        "$*",
+    ] {
+        for items in ["first.rs mode=changed.rs", "'p  q.rs' '' mode=changed", ""] {
+            compare(&format!(
+                "f() {{ mode=safe; a=({items}); local names={value} last=end; probe args \"$names\" \"$mode\" \"$last\"; }}; f {items}"
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_quoted_default_keeps_the_items_of_a_list_as_in_bash() {
+    for expansion in [
+        "${9:-${a[@]%.rs}}",
+        "${9-${a[@]%.rs}}",
+        "${9:-${a[*]%.rs}}",
+        "${9:-$@}",
+        "${9-$@}",
+        "${9:-$*}",
+        "${1:-${a[@]}}",
+        "${1-$@}",
+        "${9:-\"$@\"}",
+        "${9:-p ${a[@]} q}",
+        "p${9:-${a[@]}}q",
+        "${9:-${zz:-${a[@]}}}",
+        "${zz:-${a[@]}}",
+        "${zz-$@}",
+        "${b:+${a[@]}}",
+        "${b[@]:+p ${a[@]}}",
+        "${zz[@]:-p ${a[@]}}",
+        "${zz:=${a[@]}}",
+        "$@${9:-$@}",
+    ] {
+        for (items, arguments) in [
+            ("x.rs 'y z.rs' ''", "one 'two 2'"),
+            ("x.rs", "'' one"),
+            ("", ""),
+        ] {
+            for ifs in ["", "IFS=,; ", "IFS=; "] {
+                compare(&format!(
+                    "{ifs}a=({items}); b=x; f() {{ probe args \"{expansion}\"; unset zz; c=(\"{expansion}\"); probe args \"${{#c[@]}}\"; unset zz; for i in \"{expansion}\"; do probe args \"$i\"; done; }}; f {arguments}"
+                ));
+            }
+        }
+    }
+    for script in [
+        r#"a=(x y); case x in "${zz:-${a[@]}}") probe args yes ;; *) probe args no ;; esac"#,
+        r#"a=(x y); case 'x y' in "${zz:-${a[*]}}") probe args yes ;; *) probe args no ;; esac"#,
+        r#"a=(x y); b="${zz:-${a[@]}}"; probe args "$b""#,
+    ] {
+        compare(script);
+    }
+}
+
+#[test]
 fn unset_removes_the_function_variable_or_item_it_names_as_in_bash() {
     for script in [
         r#"a=(1 2 3); unset 'a[1]'; probe args "${a[*]}" "${#a[@]}" "${a[2]}" "${a[1]-gone}""#,

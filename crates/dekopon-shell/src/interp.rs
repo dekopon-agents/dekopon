@@ -1003,8 +1003,18 @@ enum PreservedExpansion {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum FieldContext {
     Fields,
+    Quoted,
     CasePattern,
     QuotedCasePattern,
+}
+
+impl FieldContext {
+    fn quoted(self) -> Self {
+        match self {
+            Self::Fields | Self::Quoted => Self::Quoted,
+            Self::CasePattern | Self::QuotedCasePattern => Self::QuotedCasePattern,
+        }
+    }
 }
 
 struct FieldExpansion<'a> {
@@ -2670,7 +2680,9 @@ impl<'a> Evaluator<'a> {
                     Some(WordPart::Literal(text)) if text.split_once('=').is_some_and(|(name, _)| is_variable_name(name))
                 );
             let expanded = if assignment {
-                self.expand_word_with(word, ExpansionOutput::Unsplit)?
+                let RetainedText { text, retained } = self.expanded_assignment(word)?;
+                self.expansion_charges.extend(retained);
+                vec![text]
             } else {
                 self.expand_word(word)?
             };
@@ -4102,7 +4114,7 @@ impl<'a> Evaluator<'a> {
             FieldContext::CasePattern => {
                 self.record_text(spans, &quoted_text(value), Protection::Unquoted)
             }
-            FieldContext::QuotedCasePattern => {
+            FieldContext::Quoted | FieldContext::QuotedCasePattern => {
                 self.record_text(spans, &quoted_text(value), Protection::Quoted)
             }
         }
@@ -4189,7 +4201,7 @@ impl<'a> Evaluator<'a> {
                     FieldContext::CasePattern => {
                         self.record_text(spans, text, Protection::Unquoted)?
                     }
-                    FieldContext::QuotedCasePattern => {
+                    FieldContext::Quoted | FieldContext::QuotedCasePattern => {
                         self.record_text(spans, text, Protection::Quoted)?
                     }
                 }
@@ -4206,17 +4218,16 @@ impl<'a> Evaluator<'a> {
             }
             WordPart::Arithmetic(expression) => {
                 let text = render_number(self.evaluate_arithmetic(expression)?);
-                let protection = if context == FieldContext::QuotedCasePattern {
-                    Protection::Quoted
-                } else {
-                    Protection::Unquoted
+                let protection = match context {
+                    FieldContext::Quoted | FieldContext::QuotedCasePattern => Protection::Quoted,
+                    FieldContext::Fields | FieldContext::CasePattern => Protection::Unquoted,
                 };
                 self.record_text(spans, &text, protection)?;
                 Ok(Value::String(text))
             }
             WordPart::DoubleQuoted(parts) => {
                 let start = spans.len();
-                self.collect_quoted_parts(parts, spans, context)?;
+                self.collect_quoted_parts(parts, spans, context.quoted())?;
                 match output {
                     ExpansionOutput::Value => {
                         let bytes = spans[start..]
@@ -4303,31 +4314,7 @@ impl<'a> Evaluator<'a> {
                 }
                 WordPart::Parameter(parameter) => {
                     let mark = self.expansion_charges.len();
-                    if context != FieldContext::Fields {
-                        self.expand_parameter_fields(
-                            parameter,
-                            spans,
-                            FieldContext::QuotedCasePattern,
-                        )?;
-                        self.expansion_charges.truncate(mark);
-                        continue;
-                    }
-                    let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                    if splits_inside_quotes(parameter) {
-                        let protection = match parameter {
-                            Parameter::Named { .. } => Protection::Checked,
-                            Parameter::Positional(_)
-                            | Parameter::PositionalDefault { .. }
-                            | Parameter::AllPositional
-                            | Parameter::AllPositionalJoined
-                            | Parameter::PositionalCount
-                            | Parameter::LastStatus
-                            | Parameter::LastJob => Protection::Quoted,
-                        };
-                        self.record_quoted_elements(spans, &value, protection, context)?;
-                    } else {
-                        self.record_text(spans, &quoted_text(&value), Protection::Quoted)?;
-                    }
+                    self.expand_parameter_fields(parameter, spans, context)?;
                     self.expansion_charges.truncate(mark);
                 }
                 WordPart::CommandSubstitution(program) => {
@@ -4534,7 +4521,7 @@ impl<'a> Evaluator<'a> {
                     Some(FieldExpansion {
                         spans,
                         context,
-                        quoted_elements: context == FieldContext::QuotedCasePattern
+                        quoted_elements: context == context.quoted()
                             && splits_inside_quotes(parameter),
                     }),
                     ExpansionOutput::Unsplit,
@@ -4561,8 +4548,7 @@ impl<'a> Evaluator<'a> {
             Parameter::AllPositional | Parameter::AllPositionalJoined => {
                 if context != FieldContext::Fields {
                     let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                    if context == FieldContext::QuotedCasePattern && splits_inside_quotes(parameter)
-                    {
+                    if context == context.quoted() && splits_inside_quotes(parameter) {
                         self.record_quoted_elements(spans, &value, Protection::Quoted, context)?;
                     } else {
                         self.record_expanded_value(spans, &value, context)?;
@@ -4607,7 +4593,7 @@ impl<'a> Evaluator<'a> {
                 self.record_quoted_elements(
                     split.spans,
                     &value,
-                    Protection::Quoted,
+                    Protection::Checked,
                     split.context,
                 )?;
             } else {
@@ -4623,20 +4609,21 @@ impl<'a> Evaluator<'a> {
         spans: &mut Vec<ExpansionSpan>,
         context: FieldContext,
     ) -> Result<Value, CommandFailure> {
+        if context == context.quoted() {
+            let start = spans.len();
+            self.collect_quoted_parts(&word.parts, spans, context)?;
+            if spans.len() == start {
+                self.record_text(spans, "", Protection::Quoted)?;
+            }
+            return Ok(Value::Null);
+        }
         let mut text = String::new();
         for part in &word.parts {
             let start = spans.len();
             let mark = self.expansion_charges.len();
             let value = match part {
                 WordPart::Literal(literal) => {
-                    match context {
-                        FieldContext::Fields | FieldContext::CasePattern => {
-                            self.record_split_text(spans, literal)?
-                        }
-                        FieldContext::QuotedCasePattern => {
-                            self.record_text(spans, literal, Protection::Quoted)?
-                        }
-                    }
+                    self.record_split_text(spans, literal)?;
                     self.expansion_text(literal, ExpansionOutput::Value)?
                 }
                 WordPart::Asset(_)
