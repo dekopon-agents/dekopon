@@ -1,5 +1,5 @@
 /target/
-/examples/providers/*/target/
+/examples/providers/target/
 # Written by .github/scripts/optimized_lock.py.
 /.cargo/wasmtime-optimization.lock
 
