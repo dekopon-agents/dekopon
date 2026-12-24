@@ -113,7 +113,7 @@ pub(super) fn append_personal(
             "learned-skills",
             "agent_skill",
             "turso 'SELECT name, description FROM agent_skill ORDER BY name'",
-            "Saved procedures. Use `learned-skills` to fetch a matching body on demand",
+            "Saved procedures. Read one that fits with `turso \"SELECT body FROM agent_skill WHERE name = 'NAME'\"`",
         ),
     ]
     .into_iter()

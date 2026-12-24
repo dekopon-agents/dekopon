@@ -14,6 +14,7 @@ use crate::session::{
 
 mod adapter;
 mod card;
+mod cost;
 mod footer;
 mod line;
 mod policy;
@@ -27,6 +28,7 @@ mod tests;
 pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
+pub(crate) use cost::Tally;
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{

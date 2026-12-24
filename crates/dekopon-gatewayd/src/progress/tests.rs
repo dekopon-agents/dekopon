@@ -343,6 +343,7 @@ impl ProgressMessage for Surfaces {
             return Err(TransportError::Undelivered {
                 confirmed: 0,
                 fate: crate::transport::PostFate::Unconfirmed,
+                files: crate::transport::PostFate::Refused,
                 source: Box::new(TransportError::Response),
             });
         }
@@ -3958,6 +3959,7 @@ async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer()
     *recorder.refuse_reply.lock() = Some(TransportError::Undelivered {
         confirmed: 0,
         fate: crate::transport::PostFate::Refused,
+        files: crate::transport::PostFate::Refused,
         source: Box::new(TransportError::Service {
             code: "msg_too_long".into(),
         }),
@@ -4015,6 +4017,7 @@ fn listed(fields: &str) -> super::CustomFooter {
         fields: Some(serde_json::from_str(fields).unwrap()),
         template: None,
         timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+        tally: Arc::default(),
     }
 }
 
@@ -4028,6 +4031,7 @@ fn templated(source: &str) -> super::CustomFooter {
             conversation: "first".to_owned(),
         }),
         timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+        tally: Arc::default(),
     }
 }
 
@@ -4170,6 +4174,189 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
             )
         );
     }
+}
+
+fn priced(dollars: f64) -> Option<dekopon_model_token_governor::ModelUsage> {
+    Some(dekopon_model_token_governor::ModelUsage {
+        cost: dekopon_model_token_governor::Cost::from_dollars(dollars),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn failed_attempts_count_their_price_and_a_paid_call_without_one_makes_a_floor() {
+    use dekopon_model::inference::{
+        AttemptOutcome::{self, Cancelled, Failed, Succeeded},
+        AttemptTiming,
+    };
+
+    let began = || AttemptTiming {
+        first_content: Some(tokio::time::Instant::now()),
+        ..untimed()
+    };
+    let tokens = || Some(Default::default());
+    type Calls = Vec<(AttemptOutcome, AttemptTiming)>;
+    let cases: [(Calls, &str, &str); 9] = [
+        (
+            vec![
+                (Succeeded(priced(0.01)), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.03",
+            "0.03",
+        ),
+        (
+            vec![
+                (Failed(priced(0.01)), untimed()),
+                (Cancelled(priced(0.03)), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.06",
+            "0.06",
+        ),
+        (
+            vec![
+                (Failed(None), untimed()),
+                (Cancelled(None), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02",
+            "0.02",
+        ),
+        (
+            vec![
+                (Failed(None), began()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (
+            vec![
+                (Cancelled(tokens()), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (
+            vec![
+                (Succeeded(None), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (vec![(Succeeded(tokens()), untimed())], "1 step", "?"),
+        (
+            vec![(Succeeded(priced(0.0)), untimed())],
+            "1 step · $0.00",
+            "0.0",
+        ),
+        (
+            vec![(Succeeded(priced(0.003_21)), untimed())],
+            "1 step · $0.0032",
+            "0.00321",
+        ),
+    ];
+    for (calls, line, variable) in cases {
+        for (footer, expected) in [
+            (listed(r#"["steps","cost"]"#), line.to_owned()),
+            (
+                templated("{{ cost|default('?') }} {{ helper_cost|default('?') }}"),
+                format!("{variable} ?"),
+            ),
+        ] {
+            let (adapter, _events, _) = note_adapter();
+            adapter.custom_footer(footer);
+            for (outcome, timing) in &calls {
+                adapter.attempt(*outcome, *timing, None, None);
+            }
+            adapter.emit(finished());
+            assert_eq!(adapter.take_footer().unwrap().line(), expected, "{calls:?}");
+        }
+    }
+}
+
+#[test]
+fn a_list_of_only_the_cost_prints_no_line_without_a_price_and_the_model_still_reads_unknown() {
+    for (fields, models, line) in [
+        (r#"["cost"]"#, vec!["model-a".to_owned()], None),
+        (r#"["cost"]"#, Vec::new(), None),
+        (r#"["model","cost"]"#, Vec::new(), Some("?")),
+    ] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(listed(fields));
+        let mut event = finished();
+        if let ProgressEvent::Finished { models: named, .. } = &mut event {
+            *named = models;
+        }
+        adapter.emit(event);
+        assert_eq!(
+            adapter.take_footer().as_ref().map(super::Footer::line),
+            line,
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
+    use dekopon_model::inference::AttemptOutcome::Succeeded;
+
+    let (adapter, _events, _) = note_adapter();
+    let footer = listed(r#"["cost"]"#);
+    let tally = Arc::clone(&footer.tally);
+    adapter.custom_footer(footer);
+    let helper = tally.helper();
+    helper.tally.call(Succeeded(priced(0.09)), untimed());
+    let _nested = helper.tally.helper();
+    drop(helper);
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "$0.09+, helpers $0.09+"
+    );
+}
+
+#[test]
+fn a_listening_models_price_joins_the_cost_and_not_the_helpers() {
+    use crate::metering::{ChatProviderGovernor, Reports};
+    use dekopon_model::model::{AssistantTurn, CompletionOptions, ModelMessage};
+
+    let mut heard = AssistantTurn::new(Some("a cat".to_owned()), Vec::new(), None);
+    heard.usage = priced(0.02);
+    let (adapter, _events, _) = note_adapter();
+    let adapter = Arc::new(adapter);
+    adapter.custom_footer(listed(r#"["steps","cost"]"#));
+    let listener = ChatProviderGovernor::wrap(
+        Arc::new(crate::tests::ScriptedModel(crate::tests::ModelScript::new(
+            [heard],
+        ))),
+        &Arc::new(dekopon_model_token_governor::Metering::new(
+            Vec::new(),
+            dekopon_model_token_governor::Metering::system_clock(),
+        )),
+        &"reviewer".parse().unwrap(),
+        &crate::tests::model_config(),
+        Some(Reports::Listening(Arc::clone(&adapter))),
+    );
+    listener
+        .complete(
+            &[ModelMessage::user("listen")],
+            &[],
+            &CompletionOptions::default(),
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    adapter.attempt(
+        dekopon_model::inference::AttemptOutcome::Succeeded(priced(0.01)),
+        untimed(),
+        None,
+        None,
+    );
+    adapter.emit(finished());
+    assert_eq!(adapter.take_footer().unwrap().line(), "1 step · $0.03");
 }
 
 #[tokio::test]

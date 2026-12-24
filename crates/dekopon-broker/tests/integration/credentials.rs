@@ -747,6 +747,7 @@ fn vm_proposal(runner: &str) -> SecretUseProposal {
         preconditions: vec![dekopon_core::VmPrecondition {
             name: "site".into(),
             secret: drn(LOGIN),
+            site: None,
         }],
     }
 }
@@ -756,6 +757,7 @@ fn vm_proposal_on_default() -> SecretUseProposal {
         preconditions: vec![dekopon_core::VmPrecondition {
             name: "site".into(),
             secret: drn(LOGIN),
+            site: None,
         }],
     }
 }
@@ -1538,7 +1540,7 @@ async fn a_vm_command_that_names_no_runner_takes_the_one_open_bearer_pick() {
     for (picks, told) in [
         (
             json!([LOGIN, RUNNER, AUDIT]),
-            "site: no shared exec scope with runner bearer (retryable=false)".to_owned(),
+            "site: login unavailable (retryable=false); site: no shared exec scope with runner bearer (retryable=false)".to_owned(),
         ),
         (
             json!([LOGIN, RUNNER, APP_A]),

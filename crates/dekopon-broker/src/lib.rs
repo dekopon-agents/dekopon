@@ -37,8 +37,8 @@ mod logins;
 use logins::LoginNaming;
 mod question;
 mod vm_preconditions;
-use vm_preconditions::LoginAccess;
-pub use vm_preconditions::{IssuedToken, VmLoginError};
+pub use vm_preconditions::{IssuedToken, VmLoginError, is_exact_https_origin};
+use vm_preconditions::{LoginAccess, NamedSite};
 
 pub use credentials::{
     AgentCredentials, BoundCapability, CredentialAccess, CredentialListing, CredentialProblem,
@@ -644,11 +644,20 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
         None
     }
 
-    async fn vm_login(&self, _secret: &SecretDrn) -> Result<IssuedToken, VmLoginError> {
+    // Every slot of a command passes this before any of them is signed.
+    fn check_vm_site(&self, _secret: &SecretDrn, _site: Option<&str>) -> Result<(), VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
 
-    fn vm_site(&self, _secret: &SecretDrn) -> Option<String> {
+    async fn vm_login(
+        &self,
+        _secret: &SecretDrn,
+        _site: Option<&str>,
+    ) -> Result<IssuedToken, VmLoginError> {
+        Err(VmLoginError::Unavailable)
+    }
+
+    fn vm_sites(&self, _secret: &SecretDrn) -> Option<String> {
         None
     }
 
@@ -2949,12 +2958,19 @@ impl Broker {
         let input = dekopon_core::bounded_display(&request.input);
         authorize.record("input", tracing::field::display(input.text()));
         authorize.record("input.bytes", input.bytes());
+        let proposal = request.secret_use.take();
+        let sites = vm_preconditions::named_sites(proposal.as_ref());
         let authorized = authorize.in_scope(|| {
-            let proposal = request.secret_use.take();
             if let Some(refusal) = refusal {
                 authorize.record("outcome", refusal.reason);
                 let named = proposal.and_then(|proposal| proposal.named().ok());
-                return ControlFlow::Break(self.deny(context, &request, named.as_ref(), refusal));
+                return ControlFlow::Break(self.deny(
+                    context,
+                    &request,
+                    named.as_ref(),
+                    &sites,
+                    refusal,
+                ));
             }
             // Before the decision: a denial still records the defaulted secret it refused.
             let (login, secret_use) = self.command_login(context, &request.capability, proposal);
@@ -2991,6 +3007,7 @@ impl Broker {
                         context,
                         &request,
                         secret_use.as_ref(),
+                        &sites,
                         refusal,
                     ));
                 }
@@ -3024,6 +3041,7 @@ impl Broker {
                     context,
                     &request,
                     secret_use.as_ref(),
+                    &sites,
                     refusal,
                 ));
             }
@@ -3058,7 +3076,8 @@ impl Broker {
             execute.record("storage", true);
         }
         self.execute(
-            context, request, secret_use, set, login, policy_ids, slots, space, assets, outputs,
+            context, request, secret_use, &sites, set, login, policy_ids, slots, space, assets,
+            outputs,
         )
         .instrument(execute)
         .await
@@ -3069,6 +3088,7 @@ impl Broker {
         context: &AuthenticatedContext,
         request: &InvocationRequest,
         secret_use: Option<&SecretUse>,
+        sites: &[NamedSite],
         refusal: Refusal,
     ) -> InvocationResult {
         let Refusal {
@@ -3094,7 +3114,7 @@ impl Broker {
         authority.github_denial = evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.github_denial.clone());
-        emit_audit_event(&AuditEvent::Decision {
+        let decision = AuditEvent::Decision {
             authority,
             invocation: request.id.clone(),
             principal: Some(context.principal().clone()),
@@ -3118,7 +3138,8 @@ impl Broker {
             reason: Some(reason.to_owned()),
             storage_scope_commitment: None,
             storage: None,
-        });
+        };
+        emit_invocation_decision(&decision, sites);
         InvocationResult {
             invocation: request.id.clone(),
             outcome: InvocationOutcome::Denied,
@@ -3298,6 +3319,7 @@ impl Broker {
         context: &AuthenticatedContext,
         request: InvocationRequest,
         secret_use: Option<SecretUse>,
+        sites: &[NamedSite],
         set: ConstraintSet,
         login: CommandLogin<'_>,
         policy_ids: Vec<String>,
@@ -3423,7 +3445,7 @@ impl Broker {
             .authorize(proposal, set.provider.clone(), set.constraints.clone())
             .map_err(|source| BrokerError::Authorization { source })?;
 
-        emit_audit_event(&AuditEvent::Decision {
+        let decision = AuditEvent::Decision {
             authority,
             invocation: invocation_id.clone(),
             principal: Some(context.principal().clone()),
@@ -3454,7 +3476,8 @@ impl Broker {
             reason: None,
             storage_scope_commitment: storage_scope_commitment.clone(),
             storage: None,
-        });
+        };
+        emit_invocation_decision(&decision, sites);
 
         let egress = self.egress_decision(context, &capability, &set);
         if let Some(egress) = &egress {
@@ -4148,6 +4171,21 @@ fn denial_reason(decision: &EvaluatedDecision, denied: &'static str) -> &'static
     } else {
         denied
     }
+}
+
+fn emit_invocation_decision(event: &AuditEvent, sites: &[NamedSite]) {
+    if sites.is_empty() {
+        return emit_audit_event(event);
+    }
+    let (logins, sites): (Vec<_>, Vec<_>) = sites
+        .iter()
+        .map(|(login, site)| (login.as_str(), site.text()))
+        .unzip();
+    dekopon_telemetry::with_event_string_array("vm_login.secret", &logins, || {
+        dekopon_telemetry::with_event_string_array("vm_login.site", &sites, || {
+            emit_audit_event(event);
+        });
+    });
 }
 
 fn emit_audit_event(event: &AuditEvent) {
