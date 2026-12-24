@@ -148,7 +148,10 @@ impl DiscordTransport {
                 token: Redacted::new(token),
                 http,
                 production,
-                rest_cooldown_until: dekopon_concurrency::Mutex::new("discord.rest_cooldown", None),
+                rest_cooldowns: dekopon_concurrency::Mutex::new(
+                    "discord.rest_cooldowns",
+                    Cooldowns::default(),
+                ),
             }),
             gateway_url: None,
             session_starts: None,
@@ -831,6 +834,7 @@ impl DiscordTransport {
         let body = self
             .driver
             .lookup(
+                &Route::new(Call::FetchRoles, guild_id),
                 &format!("guilds/{guild_id}/roles"),
                 &self.name,
                 "gateway_role_unresolved",
@@ -1112,12 +1116,77 @@ enum LookupFailure {
     Permanent,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Call {
+    Typing,
+    React,
+    Unreact,
+    Post,
+    Edit,
+    Delete,
+    FetchMessage,
+    FetchChannel,
+    FetchRoles,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Route {
+    call: Call,
+    // The guild for `FetchRoles`, the channel for every other call.
+    place: String,
+}
+
+impl Route {
+    fn new(call: Call, place: &str) -> Self {
+        Self {
+            call,
+            place: place.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LimitScope {
+    Route,
+    Global,
+}
+
+#[derive(Default)]
+struct Cooldowns {
+    global: Option<Instant>,
+    routes: HashMap<Route, Instant>,
+}
+
+impl Cooldowns {
+    fn begin(&mut self, route: &Route, scope: LimitScope, wait: Duration) {
+        let now = Instant::now();
+        let until = now + wait;
+        self.routes.retain(|_, end| *end > now);
+        match scope {
+            LimitScope::Global => self.global = self.global.max(Some(until)),
+            LimitScope::Route => {
+                self.routes
+                    .entry(route.clone())
+                    .and_modify(|end| *end = until.max(*end))
+                    .or_insert(until);
+            }
+        }
+    }
+
+    fn remaining(&self, route: &Route) -> Option<Duration> {
+        self.global
+            .max(self.routes.get(route).copied())?
+            .checked_duration_since(Instant::now())
+            .filter(|wait| !wait.is_zero())
+    }
+}
+
 pub(crate) struct DiscordDriver {
     endpoint: String,
     token: Redacted<String>,
     http: reqwest::Client,
     production: bool,
-    rest_cooldown_until: dekopon_concurrency::Mutex<Option<Instant>>,
+    rest_cooldowns: dekopon_concurrency::Mutex<Cooldowns>,
 }
 
 #[async_trait]
@@ -1208,13 +1277,17 @@ impl TypingLease for DiscordDriver {
 
     async fn renew(&self, target: &LivenessTarget) -> Result<(), TransportError> {
         let (channel_id, _, _) = discord_coordinates(target)?;
-        if self.rest_cooldown().is_some() {
+        let route = Route::new(Call::Typing, channel_id);
+        if self.rest_cooldown(&route).is_some() {
             return Ok(());
         }
-        self.liveness_empty(self.http.post(format!(
-            "{}/api/v{API_VERSION}/channels/{channel_id}/typing",
-            self.endpoint
-        )))
+        self.liveness_empty(
+            &route,
+            self.http.post(format!(
+                "{}/api/v{API_VERSION}/channels/{channel_id}/typing",
+                self.endpoint
+            )),
+        )
         .await
     }
 }
@@ -1228,12 +1301,13 @@ impl InboundReaction for DiscordDriver {
             self.endpoint,
             percent_encoded(LIVENESS_REACTION)
         );
-        let request = if present {
-            self.http.put(url)
+        let (call, request) = if present {
+            (Call::React, self.http.put(url))
         } else {
-            self.http.delete(url)
+            (Call::Unreact, self.http.delete(url))
         };
-        self.liveness_empty(request).await
+        self.liveness_empty(&Route::new(call, channel_id), request)
+            .await
     }
 }
 
@@ -1241,7 +1315,7 @@ impl InboundReaction for DiscordDriver {
 impl SteerAck for DiscordDriver {
     async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError> {
         let (channel_id, message_id, _) = discord_coordinates(target)?;
-        self.liveness_empty(self.http.put(format!(
+        self.liveness_empty(&Route::new(Call::React, channel_id), self.http.put(format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
             self.endpoint,
             percent_encoded("👀")
@@ -1286,10 +1360,13 @@ impl ProgressMessage for DiscordDriver {
         if !is_snowflake(&message.id) {
             return Err(TransportError::Response);
         }
-        self.liveness_empty(self.http.delete(format!(
-            "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
-            self.endpoint, message.id
-        )))
+        self.liveness_empty(
+            &Route::new(Call::Delete, channel_id),
+            self.http.delete(format!(
+                "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
+                self.endpoint, message.id
+            )),
+        )
         .await
     }
 
@@ -1399,11 +1476,12 @@ impl CancelButton for DiscordDriver {
 impl DiscordDriver {
     async fn channel_shape(&self, channel: &str, transport: &str) -> Option<ChannelShape> {
         let path = format!("channels/{channel}");
+        let route = Route::new(Call::FetchChannel, channel);
         for attempt in 0..3 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            while let Some(wait) = self.rest_cooldown() {
+            while let Some(wait) = self.rest_cooldown(&route) {
                 tokio::time::sleep(wait).await;
             }
             let timeout = if attempt == 0 {
@@ -1412,7 +1490,13 @@ impl DiscordDriver {
                 CHANNEL_LOOKUP_BUDGET
             };
             match self
-                .lookup(&path, transport, "gateway_conversation_unresolved", timeout)
+                .lookup(
+                    &route,
+                    &path,
+                    transport,
+                    "gateway_conversation_unresolved",
+                    timeout,
+                )
                 .await
             {
                 Ok(body) => {
@@ -1436,12 +1520,13 @@ impl DiscordDriver {
 
     async fn lookup(
         &self,
+        route: &Route,
         path: &str,
         transport: &str,
         event: &'static str,
         timeout: Duration,
     ) -> Result<Value, LookupFailure> {
-        if self.rest_cooldown().is_some() {
+        if self.rest_cooldown(route).is_some() {
             tracing::debug!(
                 event,
                 transport,
@@ -1475,7 +1560,7 @@ impl DiscordDriver {
             });
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && let Err(source) = self.rate_limit(response).await
+            && let Err(source) = self.rate_limit(route, response).await
         {
             tracing::debug!(
                 event, transport, cause = "rate-limit", cause_type = %dekopon_core::error_chain(&source),
@@ -1502,9 +1587,10 @@ impl DiscordDriver {
 
     async fn liveness_send(
         &self,
+        route: &Route,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TransportError> {
-        if self.rest_cooldown().is_some() {
+        if self.rest_cooldown(route).is_some() {
             return Err(TransportError::Service {
                 code: "liveness-cooldown".into(),
             });
@@ -1516,7 +1602,7 @@ impl DiscordDriver {
             .await
             .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
-            self.rate_limit(response).await?;
+            self.rate_limit(route, response).await?;
             return Err(TransportError::Service {
                 code: "http-429".into(),
             });
@@ -1524,8 +1610,12 @@ impl DiscordDriver {
         Ok(response)
     }
 
-    async fn liveness_empty(&self, request: reqwest::RequestBuilder) -> Result<(), TransportError> {
-        let response = self.liveness_send(request).await?;
+    async fn liveness_empty(
+        &self,
+        route: &Route,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(), TransportError> {
+        let response = self.liveness_send(route, request).await?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -1555,6 +1645,7 @@ impl DiscordDriver {
         });
         let response = decode(
             self.liveness_send(
+                &Route::new(Call::Post, channel_id),
                 self.http
                     .post(format!(
                         "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
@@ -1597,6 +1688,7 @@ impl DiscordDriver {
             LinkPreviews::Enabled => body["flags"] = json!(0),
         }
         self.liveness_empty(
+            &Route::new(Call::Edit, channel_id),
             self.http
                 .patch(format!(
                     "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
@@ -1638,11 +1730,12 @@ impl DiscordDriver {
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
             self.endpoint
         );
+        let route = Route::new(Call::Post, channel_id);
         let encoded = encode(body)?;
         let mut retry = RateLimitRetry::Once;
         loop {
-            let response = self.post_message(&url, &encoded).await?;
-            let Some(response) = self.post_result(response, &mut retry).await? else {
+            let response = self.post_message(&route, &url, &encoded).await?;
+            let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
             let response_id = response["id"].as_str().ok_or(TransportError::Response)?;
@@ -1666,6 +1759,7 @@ impl DiscordDriver {
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
             self.endpoint
         );
+        let route = Route::new(Call::Post, channel_id);
         let attachments = images.filenames();
         let mut payload = body.clone();
         payload["attachments"] = Value::Array(
@@ -1705,13 +1799,14 @@ impl DiscordDriver {
             }
             let response = self
                 .send_rest(
+                    &route,
                     self.http
                         .post(&url)
                         .header("authorization", format!("Bot {}", self.token.expose()))
                         .multipart(form),
                 )
                 .await?;
-            let Some(response) = self.post_result(response, &mut retry).await? else {
+            let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
             let response_id = response["id"].as_str().ok_or(TransportError::Response)?;
@@ -1734,6 +1829,7 @@ impl DiscordDriver {
 
     async fn post_result(
         &self,
+        route: &Route,
         response: reqwest::Response,
         retry: &mut RateLimitRetry,
     ) -> Result<Option<Value>, TransportError> {
@@ -1744,7 +1840,7 @@ impl DiscordDriver {
         let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body = super::reply_body(status, &bytes)?;
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && let Some(wait) = self.record_rate_limit(&body)
+            && let Some(wait) = self.record_rate_limit(route, &body)
             && wait <= MAX_RATE_LIMIT_WAIT
             && retry.take()
         {
@@ -1758,10 +1854,12 @@ impl DiscordDriver {
 
     async fn post_message(
         &self,
+        route: &Route,
         url: &str,
         encoded: &[u8],
     ) -> Result<reqwest::Response, TransportError> {
         self.send_rest(
+            route,
             self.http
                 .post(url)
                 .header("authorization", format!("Bot {}", self.token.expose()))
@@ -1773,10 +1871,11 @@ impl DiscordDriver {
 
     async fn send_rest(
         &self,
+        route: &Route,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TransportError> {
         for _ in 0..MAX_REST_COOLDOWN_WAITS {
-            let Some(wait) = self.rest_cooldown() else {
+            let Some(wait) = self.rest_cooldown(route) else {
                 break;
             };
             if wait > MAX_RATE_LIMIT_WAIT {
@@ -1784,32 +1883,37 @@ impl DiscordDriver {
             }
             tokio::time::sleep(wait).await;
         }
-        if self.rest_cooldown().is_some() {
+        if self.rest_cooldown(route).is_some() {
             return Err(TransportError::RestCooldown);
         }
         request.send().await.map_err(super::request_failed)
     }
 
-    async fn rate_limit(&self, response: reqwest::Response) -> Result<Duration, TransportError> {
+    async fn rate_limit(
+        &self,
+        route: &Route,
+        response: reqwest::Response,
+    ) -> Result<Duration, TransportError> {
         let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
-        self.record_rate_limit(&body)
+        self.record_rate_limit(route, &body)
             .ok_or(TransportError::Response)
     }
 
-    fn record_rate_limit(&self, body: &Value) -> Option<Duration> {
+    fn record_rate_limit(&self, route: &Route, body: &Value) -> Option<Duration> {
         let retry = retry_after_from_body(body, MAX_REST_COOLDOWN)?;
-        let mut until = self.rest_cooldown_until.lock();
-        *until = (*until).max(Some(Instant::now() + retry.wait));
+        let scope = if body["global"] == true {
+            LimitScope::Global
+        } else {
+            LimitScope::Route
+        };
+        self.rest_cooldowns.lock().begin(route, scope, retry.wait);
         Some(retry.wait)
     }
 
-    fn rest_cooldown(&self) -> Option<Duration> {
-        let until = (*self.rest_cooldown_until.lock())?;
-        until
-            .checked_duration_since(Instant::now())
-            .filter(|wait| !wait.is_zero())
+    fn rest_cooldown(&self, route: &Route) -> Option<Duration> {
+        self.rest_cooldowns.lock().remaining(route)
     }
 
     fn allows_asset_url(&self, raw: &str) -> bool {
@@ -1911,7 +2015,8 @@ impl DiscordDriver {
             .await
             .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
-            self.rate_limit(response).await?;
+            self.rate_limit(&Route::new(Call::FetchMessage, channel_id), response)
+                .await?;
             return Err(TransportError::Service {
                 code: "http-429".into(),
             });
@@ -2333,10 +2438,11 @@ mod unit_tests {
     use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
     use super::{
-        CANCEL_CUSTOM_ID_PREFIX, ChannelShape, ConversationKind, DiscordDriver, DiscordTransport,
-        MAX_MESSAGE_CHARS, MessageContent, SessionStarts, TextUnit, allowed_asset_url,
-        cancel_components, client, gateway_url, is_fatal, is_interaction_token, percent_encoded,
-        split_message,
+        CANCEL_CUSTOM_ID_PREFIX, Call, ChannelShape, ConversationKind, Cooldowns, DiscordDriver,
+        DiscordTransport, InboundReaction as _, LimitScope, LinkPreviews, MAX_MESSAGE_CHARS,
+        MessageContent, Route, SessionStarts, SteerAck as _, TextUnit, TypingLease as _,
+        allowed_asset_url, cancel_components, client, gateway_url, is_fatal, is_interaction_token,
+        percent_encoded, split_message,
     };
     use crate::{
         config::{IndicatorSurface, LivenessMode, LivenessSettings, ResolvedLiveness},
@@ -2454,7 +2560,10 @@ mod unit_tests {
             token: Redacted::new("bot-secret".to_owned()),
             http: client().expect("the shared client builds"),
             production: false,
-            rest_cooldown_until: dekopon_concurrency::Mutex::new("discord.rest_cooldown", None),
+            rest_cooldowns: dekopon_concurrency::Mutex::new(
+                "discord.rest_cooldowns",
+                Cooldowns::default(),
+            ),
         }
     }
 
@@ -2999,8 +3108,11 @@ mod unit_tests {
     #[tokio::test(start_paused = true)]
     async fn a_cooldown_longer_than_the_lookup_budget_releases_the_queue() {
         let mut transport = transport("dev");
-        *transport.driver.rest_cooldown_until.lock() =
-            Some(Instant::now() + Duration::from_secs(30));
+        let route = Route::new(Call::FetchChannel, "100");
+        transport
+            .driver
+            .record_rate_limit(&route, &json!({"retry_after":30}))
+            .unwrap();
         for id in 1..=super::MAX_WAITING_MESSAGES + 1 {
             transport
                 .routable(
@@ -3016,18 +3128,18 @@ mod unit_tests {
             .await
             .unwrap();
         assert!(shape.is_none());
-        assert!(transport.driver.rest_cooldown().is_some());
+        assert!(transport.driver.rest_cooldown(&route).is_some());
         transport.finish_lookup(channel, shape).unwrap();
         assert!(transport.waiting.is_empty());
         assert!(transport.pending.is_empty());
     }
 
     #[tokio::test]
-    async fn a_final_429_still_blocks_sends_and_a_shorter_limit_cannot_clear_it() {
+    async fn a_final_global_429_blocks_every_call_and_a_shorter_limit_cannot_clear_it() {
         let (endpoint, server) = loopback(vec![
             (429, json!({"retry_after":0}).to_string()),
-            (429, json!({"retry_after":60}).to_string()),
-            (429, json!({"retry_after":1}).to_string()),
+            (429, json!({"retry_after":60, "global":true}).to_string()),
+            (429, json!({"retry_after":1, "global":true}).to_string()),
         ]);
         let driver = driver(&endpoint);
         let post = driver.create_message("100", &json!({})).await;
@@ -3039,12 +3151,13 @@ mod unit_tests {
             })
         ));
         let until = driver
-            .rest_cooldown_until
+            .rest_cooldowns
             .lock()
+            .global
             .expect("the final limit is shared");
         let refresh = driver.refresh_asset_url("300", "200", "400").await;
         assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
-        assert_eq!(*driver.rest_cooldown_until.lock(), Some(until));
+        assert_eq!(driver.rest_cooldowns.lock().global, Some(until));
         let other = driver.create_message("300", &json!({})).await.unwrap_err();
         assert!(matches!(other, TransportError::RestCooldown));
         assert_eq!(other.category(), "rest-cooldown");
@@ -3056,7 +3169,96 @@ mod unit_tests {
         assert!(
             matches!(edit, Err(TransportError::Service { code }) if code == "liveness-cooldown")
         );
+        let lookup = driver.channel_shape("500", "dev");
+        let held = tokio::time::timeout(Duration::from_millis(100), lookup).await;
+        assert!(held.is_err(), "{held:?}");
         assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_limit_in_one_channel_leaves_answers_and_lookups_elsewhere_moving() {
+        let (endpoint, server) = loopback(vec![
+            (429, json!({"retry_after":60, "global":false}).to_string()),
+            (200, json!({"id":"500","channel_id":"300"}).to_string()),
+            (200, json!({"type":0}).to_string()),
+        ]);
+        let driver = driver(&endpoint);
+        let reply = async |channel: &str| {
+            let target = ReplyTarget::Discord {
+                channel_id: channel.into(),
+                reply_to: None,
+            };
+            driver.reply(&target, OutboundReply::text("answer")).await
+        };
+        assert!(matches!(
+            reply("100").await,
+            Err(TransportError::ReplyRefused { status: 429, .. })
+        ));
+        let elsewhere = tokio::time::timeout(Duration::from_secs(5), async {
+            (reply("300").await, driver.channel_shape("500", "dev").await)
+        })
+        .await;
+        assert!(
+            matches!(elsewhere, Ok((Ok(()), Some(ChannelShape::Channel)))),
+            "{elsewhere:?}"
+        );
+        assert!(matches!(
+            reply("100").await,
+            Err(TransportError::RestCooldown)
+        ));
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_limit_holds_only_its_own_kind_of_call() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let limited = json!({"retry_after":60, "global":false}).to_string();
+        let (endpoint, server) = loopback_observed(vec![(429, limited); 20], move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let driver = driver(&endpoint);
+        let (target, message) = (target(), progress_message());
+        let text = OutboundReply::text("answer");
+        let lookup = async |call, path: &str| {
+            let route = Route::new(call, "100");
+            let limit = super::LOOKUP_TIMEOUT;
+            driver.lookup(&route, path, "dev", "event", limit).await
+        };
+        let round = async || {
+            let progress = driver.progress().unwrap();
+            assert!(lookup(Call::FetchChannel, "channels/100").await.is_err());
+            assert!(lookup(Call::FetchRoles, "guilds/100/roles").await.is_err());
+            assert!(driver.set(&target, true).await.is_err());
+            assert!(driver.set(&target, false).await.is_err());
+            assert!(progress.finalize(&message, &text).await.is_err());
+            assert!(progress.delete(&message).await.is_err());
+            assert!(driver.create_message("100", &json!({})).await.is_err());
+            driver.renew(&target).await
+        };
+        assert!(round().await.is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8);
+        assert!(round().await.is_ok(), "a held typing mark is skipped");
+        assert!(driver.seen(&target).await.is_err());
+        let live = driver
+            .post_liveness_message(&target, json!({}), false, LinkPreviews::Default)
+            .await;
+        assert!(live.is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8);
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_keeps_its_longest_end_and_leaves_the_map_once_over() {
+        let mut waits = Cooldowns::default();
+        let [first, second] = ["100", "300"].map(|channel| Route::new(Call::Post, channel));
+        waits.begin(&first, LimitScope::Route, Duration::from_secs(60));
+        waits.begin(&first, LimitScope::Route, Duration::from_secs(1));
+        assert_eq!(waits.remaining(&first), Some(Duration::from_secs(60)));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(waits.remaining(&first), None);
+        waits.begin(&second, LimitScope::Route, Duration::from_secs(1));
+        assert_eq!(waits.routes.keys().collect::<Vec<_>>(), [&second]);
     }
 
     #[tokio::test]
