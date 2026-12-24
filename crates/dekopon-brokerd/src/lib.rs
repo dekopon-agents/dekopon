@@ -1699,6 +1699,7 @@ struct Ready {
     identities: BTreeMap<u32, MappedPeer>,
     registry: BrokerProviderRegistry,
     credential_access: Option<CredentialAccess>,
+    secrets_unchecked: bool,
 }
 
 impl Ready {
@@ -1935,7 +1936,7 @@ async fn prepare(
     else {
         return Err(problems);
     };
-    if secrets_unchecked && listed_secrets(&config.agents).next().is_some() {
+    if secrets_unchecked {
         report.warnings.push(StartupWarning::CredentialsUnchecked);
     }
     let constraints = ConstraintCatalog::new(constraint_sets)
@@ -2033,6 +2034,7 @@ async fn prepare(
         identities,
         registry: shared_registry,
         credential_access,
+        secrets_unchecked,
     })
 }
 
@@ -2152,7 +2154,7 @@ pub enum StartupWarning {
     #[error("{0}")]
     Broker(dekopon_broker::StartupWarning),
     #[error(
-        "the secret map is unreadable here, so no agent's credentials were checked against its bindings"
+        "the secret map is unreadable here, so no login was checked against its bindings, for an agent or a workflow step"
     )]
     CredentialsUnchecked,
     #[error("policy {policy} names secret {secret}; boot requires it in secretMapPath")]
