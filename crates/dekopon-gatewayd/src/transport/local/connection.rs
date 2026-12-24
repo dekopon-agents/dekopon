@@ -15,7 +15,7 @@ use tokio::{
 use tracing::Instrument as _;
 
 use super::{
-    LocalDriver, LocalTransport,
+    LocalDriver, LocalTransport, Place,
     upload::{Upload, UploadError},
     wire::{FileChunk, MAX_LINE_BYTES, MAX_TEXT_BYTES, Outcome, Request},
 };
@@ -67,9 +67,11 @@ enum Problem {
     TooManyFiles { actual: usize },
     #[error("{0}")]
     File(UploadError),
-    #[error("A stop carries no text and no files; send them as their own message.")]
+    #[error(
+        "A stop carries no text and no files, and does not listen; send those as their own message."
+    )]
     StopWithMessage,
-    #[error("There is nothing to do: give text, files or stop.")]
+    #[error("There is nothing to do: give text, files, listen or stop.")]
     Empty,
 }
 
@@ -127,6 +129,8 @@ struct Message {
     subject: AttestedSubject,
     conversation: dekopon_broker_protocol::Conversation,
     text: String,
+    place: Place,
+    listen: bool,
     held: Permit,
 }
 
@@ -217,6 +221,15 @@ impl Connection {
                 match self.open(line, &received) {
                     Ok(Opened::Stop(stop)) => self.stop(stop, &received).await,
                     Ok(Opened::Message(receiving)) => self.advance(receiving).await,
+                    Ok(Opened::Listen(place)) => {
+                        let owed = self
+                            .driver
+                            .enter(self.id, &place, true)
+                            .instrument(received)
+                            .await;
+                        drop(owed);
+                        Ok(())
+                    }
                     Err(refusal) => self.refuse(&received, refusal).await,
                 }
             }
@@ -239,10 +252,11 @@ impl Connection {
             problems.push(Problem::Conversation);
         }
         let text = request.text.unwrap_or_default();
-        if request.stop && !(text.is_empty() && request.files.is_empty()) {
+        if request.stop && !(text.is_empty() && request.files.is_empty() && !request.listen) {
             problems.push(Problem::StopWithMessage);
         }
-        if !request.stop && text.trim().is_empty() && request.files.is_empty() {
+        let empty = text.trim().is_empty() && request.files.is_empty();
+        if empty && !request.stop && !request.listen {
             problems.push(Problem::Empty);
         }
         if text.len() > MAX_TEXT_BYTES {
@@ -268,6 +282,10 @@ impl Connection {
                 via: CancelVia::StopReply,
             }));
         }
+        let place = self.driver.place(subject.name(), &request.conversation);
+        if empty {
+            return Ok(Opened::Listen(place));
+        }
         let held = self.turns.try_acquire().map_err(|error| {
             received.in_scope(|| tracing::debug!(error = %error, "gateway.local.turns"));
             Refusal::Busy
@@ -278,6 +296,8 @@ impl Connection {
                 subject,
                 conversation: request.conversation,
                 text,
+                place,
+                listen: request.listen,
                 held,
             },
             upload,
@@ -316,13 +336,21 @@ impl Connection {
             subject,
             conversation,
             text,
+            place,
+            listen,
             held,
         } = message;
         self.sequence += 1;
         let message_id = format!("{}-{}-{}", self.boot_nonce, self.id, self.sequence);
         received.record("message.id", message_id.as_str());
+        let owed = self
+            .driver
+            .enter(self.id, &place, listen)
+            .instrument(received.clone())
+            .await;
         let (answer, ended) = oneshot::channel();
-        self.driver.watch(self.id, ended, received.clone());
+        self.driver
+            .watch(self.id, ended, place.owe(), received.clone());
         let message = InboundMessage {
             control_text: None,
             slack_private_follow: false,
@@ -339,6 +367,7 @@ impl Connection {
             thread_continuation: None,
             reply: ReplyTarget::Local {
                 connection: self.id,
+                place,
             },
             liveness: self.native.then_some(LivenessTarget::Local {
                 connection: self.id,
@@ -348,7 +377,7 @@ impl Connection {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
-            tracking: Tracking::watched(TurnWatch { answer, held }),
+            tracking: Tracking::watched(TurnWatch { answer, held }, Some(owed)),
             asset_overflow: false,
             input_refusal: None,
         };
@@ -425,6 +454,7 @@ impl Connection {
 
 enum Opened {
     Message(Box<Receiving>),
+    Listen(Place),
     Stop(CancelRequest),
 }
 

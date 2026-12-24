@@ -19,6 +19,7 @@ use dekopon_shell::{CapabilityInvoker, Interpreter, ProbeRun, ScriptOutcome};
 use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
+    message_status::Tracking,
     routes::BoundRoute,
     session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
@@ -229,10 +230,7 @@ impl Anchor {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }
     pub(crate) fn from_inbound(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
-        if matches!(
-            message.reply,
-            ReplyTarget::Local { .. } | ReplyTarget::Check
-        ) {
+        if message.reply == ReplyTarget::Check {
             return None;
         }
         Self::for_job(message, route)
@@ -248,7 +246,8 @@ impl Anchor {
             reply: message.reply.clone(),
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
-            durability: if route.stores_memory() {
+            // A local connection is gone after a restart, and so is what it was owed.
+            durability: if route.stores_memory() && message.reply.owe().is_none() {
                 Durability::Durable
             } else {
                 Durability::Memory
@@ -397,8 +396,12 @@ impl Anchor {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
-            tracking: Default::default(),
+            tracking: Tracking::owing(self.owe()),
         }
+    }
+
+    pub(crate) fn owe(&self) -> Option<crate::transport::local::Owed> {
+        self.reply.owe()
     }
 
     fn probe_leg(

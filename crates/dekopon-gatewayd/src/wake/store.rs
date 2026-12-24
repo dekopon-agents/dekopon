@@ -25,7 +25,7 @@ use crate::{
         JobRow, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
         WatchRow, millis,
     },
-    transport::{InboundMessage, ReplyTarget},
+    transport::{InboundMessage, ReplyTarget, local::Owed},
 };
 
 const REOFFER: Duration = Duration::from_secs(30);
@@ -66,6 +66,7 @@ struct Wake {
     kind: WakeKind,
     run_as: Option<RunAs>,
     pending: Option<Pending>,
+    _owed: Option<Arc<Owed>>,
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +325,7 @@ impl Wake {
             kind,
             run_as,
             pending: row.pending.map(|delivery| Pending { delivery, offer }),
+            _owed: None,
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -782,6 +784,7 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
+                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note: format!("PR subscription {}#{}", target.repository, target.number),
                     next_at: now + expiry,
@@ -1043,6 +1046,7 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
+                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at,

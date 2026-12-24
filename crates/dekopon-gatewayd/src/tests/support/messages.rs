@@ -79,7 +79,10 @@ pub(crate) fn message(text: &str) -> InboundMessage {
         assets: Vec::new(),
         addressed: None,
         thread_continuation: None,
-        reply: ReplyTarget::Local { connection: 1 },
+        reply: ReplyTarget::Local {
+            connection: 1,
+            place: Default::default(),
+        },
         liveness: None,
         receive_span: tracing::Span::none(),
         received_at: tokio::time::Instant::now(),

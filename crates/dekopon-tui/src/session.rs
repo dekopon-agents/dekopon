@@ -1,21 +1,9 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use dekopon_agent::{
-    BrokerLeg, BrokerLegError, SessionInvoker, ShellRuntime,
+    BrokerLeg, BrokerLegError,
     attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments},
-    meta::{
-        AgentConfigView, EffectiveCapabilityView, MemoryConfigView, SessionConfigView, SkillView,
-    },
-    progress::ProgressSink,
-    prompt::{
-        CancellationProbe, ConversationTurn, History, HistoryLimits, PromptLimits,
-        ReplyDisposition, SessionInputs, run_prompt_session,
-    },
+    meta::EffectiveCapabilityView,
 };
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, BrokerSocketDiscovery, ChatScopeClaim, ChatTransportKind,
@@ -23,32 +11,17 @@ use dekopon_broker_protocol::{
     DeliveryIdentity, FrameLimits, InvocationOutcome, ResolvedBrokerSocket, TraceParent, Trigger,
 };
 use dekopon_concurrency::Mutex;
-use dekopon_concurrency::offload;
-use dekopon_config::Skill;
 use dekopon_core::{AgentId, AttestedSubject, Subject};
-use dekopon_model::{
-    blocking::BlockingModel, codex::CodexClient, error::InferenceError, inference::ModelClient,
-    model::ChatModel, openai::OpenAiClient,
-};
-use dekopon_model_auth::chatgpt::{self, ChatGptError};
 use dekopon_process::CancelHandle;
-use dekopon_process::{CallBudget, Limits as ShellLimits, ShellThreads};
-use dekopon_protocol::Agent;
+use dekopon_process::{Limits as ShellLimits, ShellThreads};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
 use thiserror::Error;
-use tokio::sync::{mpsc::unbounded_channel, watch};
+use tokio::sync::mpsc::unbounded_channel;
 
-use crate::{
-    profile::OperatorProfile,
-    record::{RecordingInvoker, RecordingRuntime, RecordingUsage, Sequence, SessionEvent},
-};
-
-pub const CONSOLE_AUTH_FILE_NAME: &str = "chatgpt-auth.console.json";
-
-const DEFAULT_MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+use crate::{app::ShellEntry, profile::OperatorProfile};
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -65,62 +38,8 @@ pub enum SessionError {
     },
     #[error("could not open a broker session for this subject and agent")]
     Leg(#[from] BrokerLegError),
-    #[error(
-        "refusing to use {path}: that is the credential file `dekopon-gatewayd` and `dekopon auth chatgpt` \
-         resolve to, and the refresh token rotates, so sharing it would invalidate theirs. Run \
-         `dekopon auth chatgpt login --auth-file <PATH>` for a console credential, or pass \
-         --auth-file to accept this one deliberately"
-    )]
-    SharedCredential { path: PathBuf },
-    #[error(transparent)]
-    ChatGpt(#[from] ChatGptError),
-    #[error(transparent)]
-    Model(#[from] InferenceError),
-    #[error("model credential variable {0} is absent or empty")]
-    MissingApiKey(String),
     #[error("the session task did not complete")]
     Task(#[source] tokio::task::JoinError),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ModelChoice {
-    ChatGptSubscription {
-        auth_file: Option<PathBuf>,
-    },
-    OpenAiCompatible {
-        endpoint: String,
-        api_key_env: Option<String>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ModelSource {
-    CliOverride,
-    Profile,
-    #[default]
-    Default,
-}
-
-impl ModelSource {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::CliOverride => "CLI override",
-            Self::Profile => "profile",
-            Self::Default => "default",
-        }
-    }
-}
-
-pub const DEFAULT_MODEL: &str = "gpt-6-luna";
-
-#[must_use]
-pub fn selected_model(cli: Option<&str>, profile: Option<&str>) -> (String, ModelSource) {
-    match (cli, profile) {
-        (Some(model), _) => (model.into(), ModelSource::CliOverride),
-        (None, Some(model)) => (model.into(), ModelSource::Profile),
-        (None, None) => (DEFAULT_MODEL.into(), ModelSource::Default),
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -133,25 +52,16 @@ pub struct ConsoleOptions {
     pub scope: Option<ChatScopeClaim>,
     pub smoke_conversation: bool,
     pub profiles: Vec<OperatorProfile>,
-    pub skills: HashMap<AgentId, Vec<Skill>>,
     pub fixed_profile: Option<String>,
     pub initial_agent: Option<AgentId>,
-    pub model_override: Option<String>,
-    pub steps_override: Option<u32>,
     pub calls_override: Option<u32>,
-    pub model: String,
-    pub model_source: ModelSource,
-    pub model_choice: ModelChoice,
-    pub model_timeout: Duration,
-    pub prompt_limits: PromptLimits,
     pub shell_limits: ShellLimits,
     pub shell_threads: ShellThreads,
-    pub history_limits: HistoryLimits,
 }
 
 impl ConsoleOptions {
     #[must_use]
-    pub fn new(subject: Subject, model: String, shell_threads: ShellThreads) -> Self {
+    pub fn new(subject: Subject, shell_threads: ShellThreads) -> Self {
         Self {
             catalog: None,
             socket: None,
@@ -161,42 +71,13 @@ impl ConsoleOptions {
             scope: None,
             smoke_conversation: false,
             profiles: Vec::new(),
-            skills: HashMap::new(),
             fixed_profile: None,
             initial_agent: None,
-            model_override: None,
-            steps_override: None,
             calls_override: None,
-            model,
-            model_source: ModelSource::Default,
-            model_choice: ModelChoice::ChatGptSubscription { auth_file: None },
-            model_timeout: DEFAULT_MODEL_TIMEOUT,
-            prompt_limits: PromptLimits {
-                max_steps: 8,
-                max_capability_calls: 16,
-            },
             shell_limits: ShellLimits::default(),
             shell_threads,
-            history_limits: HistoryLimits::default(),
         }
     }
-}
-
-pub fn resolve_console_credential(explicit: Option<&Path>) -> Result<PathBuf, SessionError> {
-    let resolved = chatgpt::resolve_auth_path_named(explicit, CONSOLE_AUTH_FILE_NAME)?;
-    let shared = chatgpt::resolve_auth_path_named(None, chatgpt::DEFAULT_AUTH_FILE_NAME)?;
-    guard_shared_credential(resolved, &shared, explicit.is_some())
-}
-
-fn guard_shared_credential(
-    resolved: PathBuf,
-    shared: &Path,
-    explicit: bool,
-) -> Result<PathBuf, SessionError> {
-    if !explicit && resolved == shared {
-        return Err(SessionError::SharedCredential { path: resolved });
-    }
-    Ok(resolved)
 }
 
 pub async fn connect(
@@ -333,136 +214,29 @@ pub async fn open_agent_with_assets(
         .with_chat_asset_inputs(ChatAssetInputs::new(store)))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoDirect;
-
-impl CapabilityInvoker for NoDirect {
-    fn granted(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn is_granted(&self, _capability: &str) -> bool {
-        false
-    }
-
-    fn command_words(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn has_command_word(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn describe(&self, _capability: &str) -> Option<CapabilityDescription> {
-        None
-    }
-
-    fn invoke(
-        &self,
-        proposal: CommandProposal,
-        _streams: Streams,
-        _tree: &dekopon_process::TreeContext,
-    ) -> CapabilityCallResult {
-        if proposal.secret_use.is_some() {
-            return dekopon_shell::secret_use_unsupported();
-        }
-        CapabilityCallResult::NotFound
-    }
-}
-
 #[derive(Clone)]
-pub struct StopFlag {
-    requested: watch::Sender<bool>,
-    broker: Arc<Mutex<Option<CancelHandle>>>,
-}
+pub struct StopFlag(Arc<Mutex<Option<CancelHandle>>>);
 
 impl Default for StopFlag {
     fn default() -> Self {
-        Self {
-            requested: watch::Sender::default(),
-            broker: Arc::new(Mutex::new("console.broker", None)),
-        }
+        Self(Arc::new(Mutex::new("console.broker", None)))
     }
 }
 
 impl StopFlag {
     pub fn request(&self) {
-        self.requested.send_replace(true);
-        if let Some(handle) = self.broker.lock().as_ref() {
+        if let Some(handle) = self.0.lock().as_ref() {
             handle.cancel();
         }
     }
 
-    #[must_use]
-    pub fn is_requested(&self) -> bool {
-        *self.requested.borrow()
-    }
-
     pub fn reset(&self) {
-        self.requested.send_replace(false);
-        *self.broker.lock() = None;
-    }
-}
-
-impl StopFlag {
-    #[must_use]
-    pub fn model_cancel(&self) -> watch::Receiver<bool> {
-        self.requested.subscribe()
+        *self.0.lock() = None;
     }
 
     pub fn bind_broker(&self, handle: CancelHandle) {
-        *self.broker.lock() = Some(handle);
+        *self.0.lock() = Some(handle);
     }
-}
-
-impl CancellationProbe for StopFlag {
-    fn is_cancelled(&self) -> bool {
-        self.is_requested()
-    }
-}
-
-pub fn build_model(
-    options: &ConsoleOptions,
-    stop: &StopFlag,
-) -> Result<BlockingModel, SessionError> {
-    let client = match &options.model_choice {
-        ModelChoice::ChatGptSubscription { auth_file } => {
-            let path = resolve_console_credential(auth_file.as_deref())?;
-            ModelClient::Codex(CodexClient::new(
-                &options.model,
-                Some(&path),
-                options.model_timeout,
-                &[],
-            )?)
-        }
-        ModelChoice::OpenAiCompatible {
-            endpoint,
-            api_key_env,
-        } => {
-            let bearer = api_key_env
-                .as_ref()
-                .map(|name| {
-                    std::env::var(name)
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(|| SessionError::MissingApiKey(name.clone()))
-                })
-                .transpose()?;
-            ModelClient::OpenAiCompatible(OpenAiClient::new(
-                endpoint,
-                &options.model,
-                bearer,
-                options.model_timeout,
-                &[],
-            )?)
-        }
-    };
-    Ok(BlockingModel::new(
-        Arc::new(client),
-        tokio::runtime::Handle::current(),
-        stop.model_cancel(),
-        options.model_timeout,
-    ))
 }
 
 pub struct AgentSession {
@@ -470,13 +244,12 @@ pub struct AgentSession {
     pub effective: Vec<EffectiveCapabilityView>,
     pub command_words: Vec<String>,
     pub command_word_help: BTreeMap<String, String>,
-    pub history: History,
     leg: Arc<BrokerLeg>,
 }
 
 impl AgentSession {
     #[must_use]
-    pub fn new(agent: AgentId, leg: BrokerLeg, history_limits: HistoryLimits) -> Self {
+    pub fn new(agent: AgentId, leg: BrokerLeg) -> Self {
         let effective = leg.effective_capabilities();
         let invoker: &dyn CapabilityInvoker = &leg;
         let command_words = invoker.command_words();
@@ -486,7 +259,6 @@ impl AgentSession {
             effective,
             command_words,
             command_word_help,
-            history: History::new(history_limits),
             leg: Arc::new(leg),
         }
     }
@@ -500,122 +272,6 @@ impl AgentSession {
     pub fn leg(&self) -> &Arc<BrokerLeg> {
         &self.leg
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a turn carries its broker leg, model, authored agent, limits, history, cancellation, progress and output channel together"
-)]
-pub async fn run_turn(
-    leg: BrokerLeg,
-    model: Arc<dyn ChatModel + Send + Sync>,
-    prompt: String,
-    system: Option<String>,
-    agent: Agent,
-    options: ConsoleOptions,
-    mut history: History,
-    stop: StopFlag,
-    progress: Arc<dyn ProgressSink>,
-    events: tokio::sync::mpsc::UnboundedSender<SessionEvent>,
-) -> Result<History, SessionError> {
-    // Tokio does not inherit tracing context on its blocking pool. Enter only on that thread.
-    let span = tracing::Span::current();
-    offload(move || {
-        let _entered = span.enter();
-        let sequence = Sequence::default();
-        let calls = CallBudget::new(options.prompt_limits.max_capability_calls);
-        let leg = Arc::new(leg.with_progress(Arc::clone(&progress), calls.clone()));
-        let runtime = RecordingRuntime::new(
-            ShellRuntime {
-                invoker: RecordingInvoker::new(
-                    SessionInvoker {
-                        direct: NoDirect,
-                        broker: Some(Box::new(LegHandle(Arc::clone(&leg)))),
-                    },
-                    events.clone(),
-                    sequence.clone(),
-                ),
-                limits: options.shell_limits,
-                calls,
-                threads: options.shell_threads.clone(),
-            },
-            events.clone(),
-            sequence,
-        );
-        let usage = RecordingUsage::new(events.clone());
-        let skills = options
-            .skills
-            .get(
-                &agent
-                    .metadata
-                    .name
-                    .parse::<AgentId>()
-                    .expect("validated catalog agent"),
-            )
-            .map_or(&[][..], Vec::as_slice);
-        let config = AgentConfigView::new(
-            agent.metadata.name.clone(),
-            agent.spec.description.clone(),
-            agent.spec.model_class.clone(),
-            system.clone(),
-            SessionConfigView {
-                max_steps: options.prompt_limits.max_steps,
-                max_capability_calls: options.prompt_limits.max_capability_calls,
-                memory: MemoryConfigView::OneShot,
-            },
-            leg.effective_capabilities(),
-        )
-        .with_skills(
-            skills
-                .iter()
-                .map(|skill| SkillView {
-                    name: skill.name().to_string(),
-                    description: skill.description().to_owned(),
-                    resources: skill
-                        .resources()
-                        .iter()
-                        .map(|resource| resource.path.clone())
-                        .collect(),
-                })
-                .collect(),
-        );
-        let system = leg.system_instructions(system);
-        let inputs = SessionInputs::new(&prompt, options.prompt_limits)
-            .with_system(system.as_deref())
-            .with_skills(skills)
-            .with_agent_config(&config)
-            .with_usage_observer(&usage)
-            .with_cancellation(&stop)
-            .with_progress(progress);
-
-        let (result, captured) =
-            run_prompt_session(model.as_ref(), &runtime, inputs, &history.replay());
-        if let Some(captured) = &captured {
-            let answer = match &result {
-                Ok(outcome) if outcome.disposition == ReplyDisposition::Send => {
-                    Some(outcome.answer.as_str())
-                }
-                Ok(_) | Err(_) => None,
-            };
-            history.record(ConversationTurn::from_captured(captured, answer));
-        }
-        let outcome = result.map_err(|error| crate::report::chain(&error));
-        if events
-            .send(SessionEvent::Finished(Box::new(outcome)))
-            .is_err()
-        {
-            // The console is gone, so nothing will draw this turn's outcome. The history still
-            // comes back below, so a console that survives keeps a replay window matching what
-            // actually ran.
-            tracing::debug!(
-                reason = "console-receiver-closed",
-                "a completed turn had nowhere to report"
-            );
-        }
-        history
-    })
-    .await
-    .map_err(|error| SessionError::Task(error.into()))
 }
 
 #[doc(hidden)]
@@ -700,11 +356,11 @@ impl CapabilityInvoker for LegHandle {
 #[must_use]
 #[expect(
     clippy::disallowed_methods,
-    reason = "owner: one RunningTurn drained and joined by the event loop; bound: one active turn with configured prompt steps, capability calls and interpreter limits"
+    reason = "owner: one RunningTurn drained and joined by the event loop; bound: one active command with its capability call and interpreter limits"
 )]
 pub fn session_channel() -> (
-    tokio::sync::mpsc::UnboundedSender<SessionEvent>,
-    tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+    tokio::sync::mpsc::UnboundedSender<ShellEntry>,
+    tokio::sync::mpsc::UnboundedReceiver<ShellEntry>,
 ) {
     unbounded_channel()
 }

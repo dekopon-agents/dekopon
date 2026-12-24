@@ -2010,7 +2010,10 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
     let mut local = job(&anchor(), 31, crate::store::millis(now));
-    local.anchor.reply = ReplyTarget::Local { connection: 0 };
+    local.anchor.reply = ReplyTarget::Local {
+        connection: 0,
+        place: Default::default(),
+    };
     let key = anchor().key();
     {
         let acquired = acquire(&path);

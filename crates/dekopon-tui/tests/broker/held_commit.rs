@@ -1,5 +1,5 @@
 use dekopon_agent::{
-    BrokerLeg, SessionInvoker, ShellRuntime,
+    BrokerLeg, ShellRuntime,
     progress::{ProgressEvent, ProgressSink, ToolOutcome},
     prompt::ScriptRuntime as _,
 };
@@ -9,11 +9,7 @@ use dekopon_broker_protocol::{
     RunOutcome,
 };
 use dekopon_process::{CallBudget, Limits};
-use dekopon_shell::ScriptOutcome;
-use dekopon_tui::{
-    record::{CallOutcome, RecordingInvoker, Sequence, SessionEvent, SessionEvents},
-    session::{LegHandle, NoDirect},
-};
+use dekopon_tui::session::LegHandle;
 use serde_json::json;
 use std::{fs, io::Read as _, os::unix::fs::PermissionsExt as _, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
@@ -130,44 +126,8 @@ async fn serve_held_put(
     stream.write_frame(&terminal, &[], limits).await.unwrap();
 }
 
-fn run_console_pipeline(
-    script: &str,
-    leg: BrokerLeg,
-    calls: CallBudget,
-    events: SessionEvents,
-    manual: bool,
-) -> ScriptOutcome {
-    let leg = LegHandle(Arc::new(leg));
-    let limits = Limits::default();
-    let threads = dekopon_test_support::shell_threads();
-    if manual {
-        ShellRuntime {
-            invoker: leg,
-            limits,
-            calls,
-            threads,
-        }
-        .run_script(script, None)
-    } else {
-        ShellRuntime {
-            invoker: RecordingInvoker::new(
-                SessionInvoker {
-                    direct: NoDirect,
-                    broker: Some(Box::new(leg)),
-                },
-                events,
-                Sequence::default(),
-            ),
-            limits,
-            calls,
-            threads,
-        }
-        .run_script(script, None)
-    }
-}
-
 #[tokio::test]
-async fn console_pipeline_writes_record_the_settled_broker_outcome() {
+async fn console_pipeline_writes_report_the_settled_broker_outcome() {
     struct Progress(mpsc::UnboundedSender<ProgressEvent>);
     impl ProgressSink for Progress {
         fn emit(&self, event: ProgressEvent) {
@@ -175,11 +135,10 @@ async fn console_pipeline_writes_record_the_settled_broker_outcome() {
         }
     }
 
-    for (manual, decision, reply_outcome) in [
-        (true, HeldWrite::Discard, InvocationOutcome::Succeeded),
-        (false, HeldWrite::Discard, InvocationOutcome::Succeeded),
-        (false, HeldWrite::Commit, InvocationOutcome::Succeeded),
-        (false, HeldWrite::Commit, InvocationOutcome::Failed),
+    for (decision, reply_outcome) in [
+        (HeldWrite::Discard, InvocationOutcome::Succeeded),
+        (HeldWrite::Commit, InvocationOutcome::Succeeded),
+        (HeldWrite::Commit, InvocationOutcome::Failed),
     ] {
         let script = match decision {
             HeldWrite::Discard => "{ echo new; exit 7; } | put out",
@@ -214,9 +173,14 @@ async fn console_pipeline_writes_record_the_settled_broker_outcome() {
             .await
             .unwrap()
             .with_progress(Arc::new(Progress(progress)), calls.clone());
-        let (events, mut recorded) = mpsc::unbounded_channel();
         let run = tokio::task::spawn_blocking(move || {
-            run_console_pipeline(script, leg, calls, events, manual)
+            ShellRuntime {
+                invoker: LegHandle(Arc::new(leg)),
+                limits: Limits::default(),
+                calls,
+                threads: dekopon_test_support::shell_threads(),
+            }
+            .run_script(script, None)
         });
         settlement.await.unwrap();
         assert!(matches!(
@@ -227,33 +191,21 @@ async fn console_pipeline_writes_record_the_settled_broker_outcome() {
             progress_events.try_recv().unwrap_err(),
             mpsc::error::TryRecvError::Empty
         );
-        if !manual {
-            assert_eq!(
-                recorded.try_recv().unwrap_err(),
-                mpsc::error::TryRecvError::Empty
-            );
-        }
         assert_eq!(fs::read_to_string(&file).unwrap(), "old");
         reply.send(()).unwrap();
 
         let outcome = run.await.unwrap();
         broker.await.unwrap();
-        let (expected, progress_outcome, output) = match decision {
+        let (progress_outcome, output) = match decision {
             HeldWrite::Discard => (
-                CallOutcome::Discarded,
                 ToolOutcome::Cancelled,
                 "fs.put: write discarded: an earlier stage of the pipeline failed".to_owned(),
             ),
             HeldWrite::Commit if failed => (
-                CallOutcome::Failed(PUBLISH_ERROR.to_owned()),
                 ToolOutcome::Failed,
                 format!("fs.put: failed: {PUBLISH_ERROR}"),
             ),
-            HeldWrite::Commit => (
-                CallOutcome::Succeeded,
-                ToolOutcome::Succeeded,
-                String::new(),
-            ),
+            HeldWrite::Commit => (ToolOutcome::Succeeded, String::new()),
         };
         assert_eq!(outcome.exit_code.get(), u8::from(failed));
         assert_eq!(outcome.output, output);
@@ -264,24 +216,6 @@ async fn console_pipeline_writes_record_the_settled_broker_outcome() {
             progress_events.try_recv().unwrap_err(),
             mpsc::error::TryRecvError::Disconnected
         );
-        if !manual {
-            let SessionEvent::Capability(call) = recorded.try_recv().unwrap() else {
-                panic!("expected a recorded capability call");
-            };
-            assert_eq!(
-                (
-                    call.sequence,
-                    call.capability.as_str(),
-                    call.input,
-                    call.outcome
-                ),
-                (0, "fs.put", json!({"path": "out"}), expected)
-            );
-            assert_eq!(
-                recorded.try_recv().unwrap_err(),
-                mpsc::error::TryRecvError::Disconnected
-            );
-        }
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             if progress_outcome == ToolOutcome::Succeeded {

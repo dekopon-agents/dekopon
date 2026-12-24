@@ -243,7 +243,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         native_group: None,
         constituents: Vec::new(),
         earlier: Vec::new(),
-        tracking: crate::message_status::Tracking::watched(TurnWatch { answer, held }),
+        tracking: crate::message_status::Tracking::watched(TurnWatch { answer, held }, None),
     })));
     // The turn is stopped if this request is answered at the limit, and also if its connection
     // goes away first (the client left, or the listener's deadline cut it).

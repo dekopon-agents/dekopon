@@ -2667,6 +2667,7 @@ impl SessionSteers {
                     {
                         self.spools.notice(&receipt.result.output.receipt);
                     }
+                    self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
                     shown.push(Shown::new(notice.text));
                 }

@@ -102,12 +102,33 @@ pub enum Command {
 const CHAT_HELP: &str = r#"Examples:
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --file diff.txt "What would bite us?"
   git diff | dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review -
+  dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --json --listen "Check it in the background and tell me."
+  dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --listen
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --stop
 
 The answer goes to stdout. The trace id, progress and every other word go to stderr; search the
 gateway and broker logs for the trace id. A second message in a conversation whose turn is running
 steers that turn, and the first command prints the answer. Interrupting this command does not stop
 the turn; --stop does.
+
+--listen stays until the conversation owes this person nothing more: no running turn, background
+job, reminder or watch. Then it exits with the code of the message it sent, or 0 when it sent none.
+A refused message, or a full gateway, ends it at once. Without a message or --file it reads no
+stdin, starts no turn and costs nothing, though a finished job, reminder or watch runs a turn of
+its own. Each result is printed as it arrives.
+
+A result that comes when nobody listens is kept, and the next chat of the same person and
+conversation prints it first. The gateway keeps the newest 64 results, up to 8 MiB in all, and
+loses them when it stops.
+
+--json prints a line when a command starts and one when it ends:
+  {"call":{"state":"started","id":1,"command":"gh pr diff 12"},"traceId":"..."}
+  {"call":{"state":"done","id":1,"exit":0,"ms":812},"traceId":"..."}
+An id counts within one trace id. "cancelled" replaces "done", without an exit code, for a command
+cut off before it had one. A command is the program and its arguments after the shell expanded them,
+cut at 500 characters; its output is never shown. Only provider commands have lines: shell builtins
+such as echo and sleep have none, and neither do commands inside a background job. A reply with
+"late":true answers something this command did not send.
 
 Exit codes:
   0  answered, joined a running turn, or --stop delivered
@@ -122,9 +143,14 @@ exit code is the last one's:
   {"subject":"drn:slack:user:t0123abc:u0123abc","conversation":{"kind":"directMessage","id":"review"},"text":"What would bite us?"}
 A request with "files":[{"name":"diff.txt","bytes":5}] is followed by lines of {"data":"<base64>"}
 until every declared byte has arrived. {"subject":...,"conversation":...,"stop":true} stops the turn
-and is answered by {"cancel":{"acked":true}}."#;
+and is answered by {"cancel":{"acked":true}}. "listen":true, with a message or alone, hears late
+results for as long as stdin stays open, and {"listen":{"ended":true}} says nothing more is owed."#;
 
 /// Options for one message to a running gateway.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one flag, and clap refuses the pairs that make no sense together"
+)]
 #[derive(Debug, Args)]
 pub struct ChatArgs {
     /// Person the message comes from, as the gateway's `allowedSubjects` lists them.
@@ -145,19 +171,24 @@ pub struct ChatArgs {
     /// Save the files the agent sends back in this directory, creating it if needed.
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
-    /// Print the gateway's own JSON lines instead of the answer.
+    /// Print the gateway's own JSON lines instead of the answer, with one line when a command starts
+    /// and one when it ends.
     #[arg(long)]
     pub json: bool,
+    /// Wait for everything the conversation still owes: background jobs, reminders and watches.
+    /// Needs no message.
+    #[arg(long)]
+    pub listen: bool,
     /// Stop the conversation's running turn.
-    #[arg(long, conflicts_with_all = ["message", "files", "out"])]
+    #[arg(long, conflicts_with_all = ["message", "files", "out", "listen"])]
     pub stop: bool,
     /// Relay stdin and stdout to the gateway's socket and add nothing, as `kubectl exec -i` needs.
-    #[arg(long, conflicts_with_all = ["subject", "conversation", "files", "out", "json", "stop", "message"])]
+    #[arg(long, conflicts_with_all = ["subject", "conversation", "files", "out", "json", "listen", "stop", "message"])]
     pub pipe: bool,
     /// Socket of the gateway to use; without it, the one gateway this user runs on this machine.
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
-    /// What to say; `-`, or nothing at all when there is no --file, reads it from stdin.
+    /// What to say; `-`, or nothing at all when there is no --file or --listen, reads it from stdin.
     #[arg(value_name = "MESSAGE")]
     pub message: Option<String>,
 }

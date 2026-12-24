@@ -293,7 +293,10 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     .await;
     let mut next = message("second");
     next.message_id = MessageId::Native("next".to_owned());
-    next.reply = ReplyTarget::Local { connection: 2 };
+    next.reply = ReplyTarget::Local {
+        connection: 2,
+        place: Default::default(),
+    };
     serving.send(next).await;
     tokio::time::pause();
     let task = serving.drain().await;
@@ -306,7 +309,13 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     let replies = driver.0.lock();
     assert_eq!(replies.len(), 2);
     for connection in [1, 2] {
-        assert!(replies.contains(&(ReplyTarget::Local { connection }, HALTED.to_owned())));
+        assert!(replies.contains(&(
+            ReplyTarget::Local {
+                connection,
+                place: Default::default()
+            },
+            HALTED.to_owned()
+        )));
     }
 }
 

@@ -10,7 +10,7 @@ use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
-use crate::transport::StreamedText;
+use crate::transport::{CallLine, ChatDriver, ReplyTarget, StreamedText};
 
 pub(crate) const EVENT_QUEUE: usize = 64;
 
@@ -46,9 +46,16 @@ struct Switch {
     to: String,
 }
 
+pub(super) struct CallLines {
+    pub driver: Arc<dyn ChatDriver>,
+    pub reply: ReplyTarget,
+    pub trace: dekopon_core::TraceId,
+}
+
 pub(crate) struct ProgressAdapter {
     tracking: crate::message_status::Tracking,
     transport: String,
+    calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
     text: watch::Sender<StreamedText>,
     turn: AtomicU32,
@@ -59,9 +66,10 @@ pub(crate) struct ProgressAdapter {
 }
 
 impl ProgressAdapter {
-    pub(crate) fn new(
+    pub(super) fn new(
         tracking: crate::message_status::Tracking,
         transport: String,
+        calls: CallLines,
         events: Sender<QueuedEvent, Refuse>,
         text: watch::Sender<StreamedText>,
         counters: Arc<ProgressCounters>,
@@ -69,6 +77,7 @@ impl ProgressAdapter {
         Self {
             tracking,
             transport,
+            calls,
             events,
             text,
             turn: AtomicU32::new(NO_TURN),
@@ -163,6 +172,14 @@ impl ProgressSink for ProgressAdapter {
 
     fn emit(&self, mut event: ProgressEvent) {
         self.tracking.progress(&event);
+        if let Some(call) = CallLine::of(&event) {
+            let CallLines {
+                driver,
+                reply,
+                trace,
+            } = &self.calls;
+            driver.call_line(reply, &call, *trace);
+        }
         if matches!(
             event,
             ProgressEvent::Note { .. }
@@ -323,6 +340,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             argument_count,
             calls_used,
             calls_max,
+            ..
         } => tracing::info!(
             target: "dekopon_gatewayd::audit",
             {
@@ -339,6 +357,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             word,
             outcome,
             duration,
+            ..
         } => tracing::info!(
             target: "dekopon_gatewayd::audit",
             {

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use dekopon_agent::attachment::{AttachmentLimit, GeneratedImage, Holding};
 use dekopon_agent::wake::WakeId;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind, Trigger};
-use dekopon_core::{AttestedSubject, Backoff, Subject};
+use dekopon_core::{AttestedSubject, Backoff, Subject, TraceId};
 use dekopon_model::ModelText;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use serde::{Deserialize, Serialize};
@@ -630,7 +630,24 @@ pub(crate) enum ReplyTarget {
     Check,
     Local {
         connection: u64,
+        #[serde(skip)]
+        place: local::Place,
     },
+}
+
+impl ReplyTarget {
+    pub(crate) fn owe(&self) -> Option<local::Owed> {
+        match self {
+            Self::Local { place, .. } => Some(place.owe()),
+            Self::Fauxlack { .. }
+            | Self::Slack { .. }
+            | Self::Discord { .. }
+            | Self::Telegram { .. }
+            | Self::WhatsApp { .. }
+            | Self::GithubTrace
+            | Self::Check => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -869,6 +886,53 @@ pub(crate) trait CancelButton: Send + Sync {
     async fn ack(&self, press: &CancelPress) -> Result<(), TransportError>;
 }
 
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub(crate) enum CallLine<'a> {
+    Started { id: u32, command: &'a str },
+    Done { id: u32, exit: u8, ms: u64 },
+    Cancelled { id: u32, ms: u64 },
+}
+
+impl<'a> CallLine<'a> {
+    pub(crate) fn of(event: &'a dekopon_agent::ProgressEvent) -> Option<Self> {
+        use dekopon_agent::ProgressEvent;
+        match event {
+            ProgressEvent::ToolStarted { id, line, .. } => Some(Self::Started {
+                id: id.get(),
+                command: line.as_str(),
+            }),
+            ProgressEvent::ToolFinished {
+                id, exit, duration, ..
+            } => {
+                let id = id.get();
+                let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+                Some(match exit {
+                    Some(exit) => Self::Done {
+                        id,
+                        exit: exit.get(),
+                        ms,
+                    },
+                    None => Self::Cancelled { id, ms },
+                })
+            }
+            ProgressEvent::Started { .. }
+            | ProgressEvent::ModelTurn { .. }
+            | ProgressEvent::Retrying { .. }
+            | ProgressEvent::RetryAnswered
+            | ProgressEvent::Steered { .. }
+            | ProgressEvent::Note { .. }
+            | ProgressEvent::TextDelta { .. }
+            | ProgressEvent::Answered { .. }
+            | ProgressEvent::Attachment { .. }
+            | ProgressEvent::KeepAlive { .. }
+            | ProgressEvent::Cancelled { .. }
+            | ProgressEvent::Failed { .. }
+            | ProgressEvent::Finished { .. } => None,
+        }
+    }
+}
+
 #[async_trait]
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
@@ -877,6 +941,8 @@ pub(crate) trait ChatDriver: Send + Sync {
     fn slack(&self) -> Option<&slack::SlackReplier> {
         None
     }
+
+    fn call_line(&self, _target: &ReplyTarget, _call: &CallLine<'_>, _trace: TraceId) {}
 
     fn text_posts<'a>(&'a self, _reply: &'a OutboundReply) -> Option<slack::TextPosts<'a>> {
         None

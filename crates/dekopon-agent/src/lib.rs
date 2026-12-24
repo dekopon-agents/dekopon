@@ -64,8 +64,8 @@ pub mod skills;
 pub use dekopon_shell::wake;
 
 pub use crate::progress::{
-    BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
-    ProgressSink, SessionOutcome, ToolOutcome,
+    BudgetLimit, CallId, CancelSource, CancelVia, CommandLine, CommandWord, FailureClass,
+    MAX_COMMAND_LINE_CHARS, ProgressEvent, ProgressNote, ProgressSink, SessionOutcome, ToolOutcome,
 };
 
 pub struct ShellRuntime<I> {
@@ -395,6 +395,7 @@ pub struct BrokerLeg {
     progress: Option<Arc<dyn ProgressSink>>,
     notes_enabled: bool,
     notes: AtomicU32,
+    reported: AtomicU32,
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
     grants: Option<Arc<grant::SessionGrants>>,
@@ -450,6 +451,7 @@ impl BrokerLeg {
             progress: None,
             notes_enabled: false,
             notes: AtomicU32::new(0),
+            reported: AtomicU32::new(0),
             calls: CallBudget::new(0),
             jobs: None,
             grants: None,
@@ -574,6 +576,10 @@ impl BrokerLeg {
         if let Some(sink) = &self.progress {
             sink.emit(event);
         }
+    }
+
+    fn next_call(&self) -> CallId {
+        CallId::new(self.reported.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     #[must_use]
@@ -853,14 +859,17 @@ impl BrokerLeg {
         Option<dekopon_shell::HeldCommit<'_>>,
     ) {
         let reported = self.command_words.contains(&call.word).then(|| {
+            let id = self.next_call();
             let word = CommandWord::new(&call.word);
             self.emit(ProgressEvent::ToolStarted {
+                id,
                 word: word.clone(),
+                line: CommandLine::new(&call.word, &call.argv),
                 argument_count: bounded_count(call.argv.len()),
                 calls_used: self.calls.used(),
                 calls_max: self.calls.maximum(),
             });
-            (word, Instant::now())
+            (id, word, Instant::now())
         });
         let (mut outcome, held) = self.run_call(call, streams, tree, hold);
         // A command can return help without invoking a capability, leaving decline available.
@@ -880,23 +889,25 @@ impl BrokerLeg {
         {
             self.progress_note(capability, input, result);
         }
-        let Some((word, started)) = reported else {
+        let Some((id, word, started)) = reported else {
             return (outcome, held);
         };
-        let finish = move |outcome| {
+        let finish = move |outcome, exit| {
             self.emit(ProgressEvent::ToolFinished {
+                id,
                 word,
                 outcome,
+                exit,
                 duration: started.elapsed(),
             });
         };
         let held = match held {
-            Some(held) => Some(held.observe(move |outcome| {
-                finish(match outcome {
-                    dekopon_shell::CommitOutcome::Settled(result) => call_outcome(result),
-                    dekopon_shell::CommitOutcome::Discarded
-                    | dekopon_shell::CommitOutcome::Abandoned => ToolOutcome::Cancelled,
-                });
+            Some(held) => Some(held.observe(move |outcome| match outcome {
+                dekopon_shell::CommitOutcome::Settled(result) => {
+                    finish(call_outcome(result), Some(result.into()));
+                }
+                dekopon_shell::CommitOutcome::Discarded
+                | dekopon_shell::CommitOutcome::Abandoned => finish(ToolOutcome::Cancelled, None),
             })),
             None => {
                 let result = match &outcome {
@@ -904,7 +915,7 @@ impl BrokerLeg {
                     | dekopon_shell::RunResult::Returned(result)
                     | dekopon_shell::RunResult::Uncertain(result) => result,
                 };
-                finish(call_outcome(result));
+                finish(call_outcome(result), Some(result.into()));
                 None
             }
         };
@@ -933,25 +944,29 @@ impl BrokerLeg {
             .is_none()
             .then(|| {
                 self.capabilities.contains_key(capability).then(|| {
+                    let id = self.next_call();
                     let word = CommandWord::new(capability);
                     self.emit(ProgressEvent::ToolStarted {
+                        id,
                         word: word.clone(),
+                        line: CommandLine::new(capability, &[]),
                         argument_count: bounded_count(
                             input.as_object().map_or(0, serde_json::Map::len),
                         ),
                         calls_used,
                         calls_max: self.calls.maximum(),
                     });
-                    (word, Instant::now())
+                    (id, word, Instant::now())
                 })
             })
             .flatten();
-        let (result, outcome) = if cancelled {
+        let (result, outcome, exit) = if cancelled {
             (
                 CapabilityCallResult::Denied {
                     reason: "session-cancelled".to_owned(),
                 },
                 ToolOutcome::Cancelled,
+                None,
             )
         } else {
             let note =
@@ -961,15 +976,18 @@ impl BrokerLeg {
                 self.progress_note(capability, &input, &result);
             }
             let outcome = call_outcome(&result);
-            (result, outcome)
+            let exit = ExitCode::from(&result);
+            (result, outcome, Some(exit))
         };
         if let Some(report) = report {
             report.complete(report_outcome(outcome));
         }
-        if let Some((word, started)) = reported {
+        if let Some((id, word, started)) = reported {
             self.emit(ProgressEvent::ToolFinished {
+                id,
                 word,
                 outcome,
+                exit,
                 duration: started.elapsed(),
             });
         }
@@ -3124,6 +3142,7 @@ mod tests {
                 progress: None,
                 notes_enabled: false,
                 notes: AtomicU32::new(0),
+                reported: AtomicU32::new(0),
                 calls: dekopon_process::CallBudget::new(0),
                 jobs: None,
                 grants: None,
@@ -4853,17 +4872,29 @@ mod tests {
         fn label(event: &ProgressEvent) -> String {
             match event {
                 ProgressEvent::ToolStarted {
-                    word,
+                    id,
+                    word: _,
+                    line,
                     argument_count,
                     calls_used,
                     calls_max,
                 } => format!(
-                    "started {} arguments={argument_count} calls={calls_used}/{calls_max}",
-                    word.as_str()
+                    "started {} `{}` arguments={argument_count} calls={calls_used}/{calls_max}",
+                    id.get(),
+                    line.as_str()
                 ),
-                ProgressEvent::ToolFinished { word, outcome, .. } => {
-                    format!("finished {} {outcome:?}", word.as_str())
-                }
+                ProgressEvent::ToolFinished {
+                    id,
+                    word,
+                    outcome,
+                    exit,
+                    ..
+                } => format!(
+                    "finished {} {} {outcome:?} {:?}",
+                    id.get(),
+                    word.as_str(),
+                    exit.map(ExitCode::get)
+                ),
                 ProgressEvent::Attachment {
                     index,
                     media_type,
@@ -4953,9 +4984,9 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    format!("started {CAPABILITY} arguments=1 calls=0/4"),
+                    format!("started 1 `{CAPABILITY}` arguments=1 calls=0/4"),
                     "accepted".to_owned(),
-                    format!("finished {CAPABILITY} Denied"),
+                    format!("finished 1 {CAPABILITY} Denied Some(126)"),
                 ]
             );
         }
@@ -4980,8 +5011,8 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    format!("started {CAPABILITY} arguments=1 calls=0/4"),
-                    format!("finished {CAPABILITY} Cancelled"),
+                    format!("started 1 `{CAPABILITY}` arguments=1 calls=0/4"),
+                    format!("finished 1 {CAPABILITY} Cancelled None"),
                 ]
             );
         }
@@ -5109,12 +5140,12 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    "started probe arguments=2 calls=1/4".to_owned(),
+                    "started 1 `probe fetch 7` arguments=2 calls=1/4".to_owned(),
                     "accepted".to_owned(),
-                    "finished probe Denied".to_owned(),
-                    "started probe arguments=2 calls=2/4".to_owned(),
+                    "finished 1 probe Denied Some(126)".to_owned(),
+                    "started 2 `probe fetch 7` arguments=2 calls=2/4".to_owned(),
                     "accepted".to_owned(),
-                    "finished probe Denied".to_owned(),
+                    "finished 2 probe Denied Some(126)".to_owned(),
                 ]
             );
         }
@@ -5148,8 +5179,8 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    "started probe arguments=2 calls=1/4".to_owned(),
-                    "finished probe Failed".to_owned(),
+                    "started 1 `probe purge 7` arguments=2 calls=1/4".to_owned(),
+                    "finished 1 probe Failed Some(127)".to_owned(),
                 ],
                 "{}",
                 outcome.output

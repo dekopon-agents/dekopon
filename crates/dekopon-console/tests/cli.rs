@@ -52,11 +52,6 @@ fn help_lists_every_flag_a_deployment_might_need() {
     assert_eq!(output.status.code(), Some(0));
     let help = stdout(&output);
     for flag in [
-        "--model",
-        "--endpoint",
-        "--api-key-env",
-        "--auth-file",
-        "--max-steps",
         "--max-capability-calls",
         "--subject",
         "--agent",
@@ -109,59 +104,18 @@ fn default_non_tty_refusal_and_structured_idle_conflict() {
 }
 
 #[test]
-fn an_api_key_variable_without_an_endpoint_is_a_usage_error() {
-    // On its own it names a variable for a request nothing will send. Accepting it would leave an
-    // operator convinced they had configured a bearer token for the ChatGPT subscription path.
-    let output = binary()
-        .args(["--api-key-env", "OPENAI_API_KEY"])
-        .output()
-        .expect("the console binary starts");
-
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stderr(&output).contains("--endpoint"),
-        "{}",
-        stderr(&output)
-    );
-}
-
-#[test]
-fn a_credential_file_and_an_endpoint_are_mutually_exclusive() {
-    // They select different model backends. Silently preferring one would resolve a credential the
-    // operator did not intend to spend.
-    let output = binary()
-        .args([
-            "--auth-file",
-            "/nonexistent/chatgpt-auth.console.json",
-            "--endpoint",
-            "http://127.0.0.1:8081/v1",
-        ])
-        .output()
-        .expect("the console binary starts");
-
-    assert_eq!(output.status.code(), Some(2));
-    let message = stderr(&output);
-    assert!(
-        message.contains("--auth-file") && message.contains("--endpoint"),
-        "the conflict has to name both: {message}"
-    );
-}
-
-#[test]
-fn the_session_bounds_are_numbers_and_are_checked_at_the_command_line() {
-    for (flag, too_large) in [("--max-steps", "65"), ("--max-capability-calls", "257")] {
-        for value in ["lots", "0", too_large] {
-            let output = binary()
-                .args([flag, value])
-                .output()
-                .expect("the console binary starts");
-            assert_eq!(
-                output.status.code(),
-                Some(2),
-                "{flag} accepted {value}: {}",
-                stderr(&output)
-            );
-        }
+fn the_call_bound_is_a_number_and_is_checked_at_the_command_line() {
+    for value in ["lots", "0", "257"] {
+        let output = binary()
+            .args(["--max-capability-calls", value])
+            .output()
+            .expect("the console binary starts");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "accepted {value}: {}",
+            stderr(&output)
+        );
     }
 }
 
@@ -201,14 +155,6 @@ fn every_flag_together_passes_parsing_and_stops_at_the_tty_gate() {
         .args([
             "--subject",
             "drn:slack:user:t0123abc:u9xyz",
-            "--model",
-            "gpt-6-luna",
-            "--endpoint",
-            "http://127.0.0.1:8081/v1",
-            "--api-key-env",
-            "DEKOPON_TEST_MODEL_KEY",
-            "--max-steps",
-            "3",
             "--max-capability-calls",
             "5",
         ])
@@ -228,33 +174,6 @@ fn every_flag_together_passes_parsing_and_stops_at_the_tty_gate() {
     );
 }
 
-#[test]
-fn explicit_chatgpt_auth_file_passes_parsing_and_stops_at_the_tty_gate() {
-    // Without --endpoint the subscription backend is selected. An explicit credential-file flag
-    // is valid, but the non-TTY check returns before any credential or broker is opened.
-    let (_directory, path) = catalog();
-    let socket = Path::new("/nonexistent/dekopon/broker.sock");
-    let output = binary()
-        .args(["--config".as_ref(), path.as_os_str()])
-        .args(["--socket".as_ref(), socket.as_os_str()])
-        .args([
-            "--subject",
-            "drn:slack:user:t0123abc:u9xyz",
-            "--auth-file",
-            "/nonexistent/dekopon/chatgpt-auth.console.json",
-        ])
-        .output()
-        .expect("the console binary starts");
-
-    let message = stderr(&output);
-    assert_ne!(output.status.code(), Some(2), "{message}");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        message.contains("TTY"),
-        "an explicit credential file passes parsing before the interactive TTY gate: {message}"
-    );
-}
-
 fn profile_fixture(text: &str) -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
     let (dir, catalog) = catalog();
     let profiles = dir.path().join("profiles.yaml");
@@ -262,10 +181,10 @@ fn profile_fixture(text: &str) -> (TempDir, std::path::PathBuf, std::path::PathB
     (dir, catalog, profiles)
 }
 
-const PROFILE: &str = "defaultProfile: family\nprofiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    model: test-model\n    maxSteps: 2\n    maxCapabilityCalls: 3\n";
+const PROFILE: &str = "defaultProfile: family\nprofiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    maxCapabilityCalls: 3\n";
 
 #[test]
-fn authored_default_profile_is_accepted_without_subject_or_model_credential() {
+fn authored_default_profile_is_accepted_without_subject() {
     let (_dir, catalog, profiles) = profile_fixture(PROFILE);
     let output = binary()
         .args(["--config".as_ref(), catalog.as_os_str()])
@@ -361,9 +280,11 @@ fn unknown_agent_and_profile_names_refuse_before_connecting() {
 fn malformed_profile_document_and_missing_default_are_refused() {
     for text in [
         "defaultProfile: missing\nprofiles: []\n",
-        "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    maxSteps: 0\n",
+        "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    maxCapabilityCalls: 0\n",
         "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    scope: {kind: slack, transport: operator, conversation: {kind: directMessage, id: d0123abc}, trigger: message}\n",
         "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    unknownField: true\n",
+        "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    model: test-model\n",
+        "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n    maxSteps: 2\n",
         "profiles:\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n  - name: family\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n",
     ] {
         let (_dir, catalog, profiles) = profile_fixture(text);
@@ -399,7 +320,7 @@ fn obsolete_profile_scope_is_refused_even_when_other_fields_are_valid() {
 }
 
 #[test]
-fn no_terminal_refuses_direct_selection_without_contacting_broker_or_model() {
+fn no_terminal_refuses_direct_selection_without_contacting_broker() {
     let (_dir, catalog) = catalog();
     let output = binary()
         .args(["--config".as_ref(), catalog.as_os_str()])
@@ -408,8 +329,6 @@ fn no_terminal_refuses_direct_selection_without_contacting_broker_or_model() {
             "drn:slack:user:t0123abc:u9xyz",
             "--agent",
             "reviewer",
-            "--endpoint",
-            "http://127.0.0.1:9/v1",
         ])
         .output()
         .unwrap();
@@ -443,7 +362,6 @@ fn an_agents_directory_in_dekopon_config_loads_every_agent_and_its_instructions_
                 "--agent",
                 agent,
             ])
-            .args(["--endpoint", "http://127.0.0.1:9/v1"])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -461,7 +379,7 @@ fn an_agents_directory_in_dekopon_config_loads_every_agent_and_its_instructions_
 }
 
 #[test]
-fn an_empty_catalog_refuses_before_terminal_or_model_setup() {
+fn an_empty_catalog_refuses_before_terminal_setup() {
     let dir = tempfile::tempdir().unwrap();
     let empty = dir.path().join("empty.yaml");
     std::fs::write(&empty, "").unwrap();
@@ -569,12 +487,9 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
         );
         cmd.args(["-q", "-c", &command, transcript.to_str().unwrap()]);
     }
-    // Normal no-flag startup gets its catalog, socket and subject from discovery; no model
-    // request is made by the picker or by opening the exact agent's broker snapshot.
     cmd.env("DEKOPON_CONFIG", catalog)
         .env("DEKOPON_BROKER_SOCKET", socket)
-        .env("DEKOPON_CONSOLE_SUBJECT", "drn:slack:user:t0123abc:u9xyz")
-        .env_remove("DEKOPON_CHATGPT_AUTH_FILE");
+        .env("DEKOPON_CONSOLE_SUBJECT", "drn:slack:user:t0123abc:u9xyz");
     #[cfg(target_os = "macos")]
     if direct {
         cmd.args(["--agent", "reviewer"]);
@@ -675,12 +590,7 @@ fn structured_refuses_implicit_default_profile_before_broker_connection() {
         .arg(catalog)
         .arg("--profiles")
         .arg(profiles)
-        .args([
-            "--socket",
-            "/nonexistent/broker.sock",
-            "--endpoint",
-            "http://127.0.0.1:9/v1",
-        ])
+        .args(["--socket", "/nonexistent/broker.sock"])
         .output()
         .unwrap();
     let message = stderr(&output);
@@ -859,8 +769,42 @@ fn structured_fixture_orders_local_commands_and_ends_at_eof() {
     assert!(!text.contains(":asset unknown"));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn idle_starts_without_a_catalog_or_model_and_exits_on_sigterm() {
+fn the_call_bound_limits_one_typed_command() {
+    use std::{io::Write as _, process::Stdio};
+    let Some(fixture) = pty_broker_fixture() else {
+        eprintln!("probe component fixture env absent; call bound not exercised");
+        return;
+    };
+    let (_dir, config) = catalog();
+    let mut child = binary()
+        .args(["--structured", "--agent", "reviewer"])
+        .args(["--subject", "drn:slack:user:t0123abc:u9xyz"])
+        .args(["--max-capability-calls", "1", "--config"])
+        .arg(config)
+        .arg("--socket")
+        .arg(&fixture.socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"probe upper --text one; probe upper --text two\nprobe upper --text three\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("ONE") && !text.contains("TWO"), "{text}");
+    assert!(text.contains("THREE"), "{text}");
+}
+
+#[test]
+fn idle_starts_without_a_catalog_and_exits_on_sigterm() {
     let mut child = binary()
         .arg("--idle")
         .args(["--telemetry", "/nonexistent/ignored-by-idle.yaml"])
