@@ -5782,6 +5782,10 @@ async fn reject_sealed_thread(
     driver: &Arc<dyn ChatDriver>,
     sealed: Option<SealedConversation>,
 ) -> bool {
+    // A seal bars model turns; refusing a post already owed would settle its wake with the note unread.
+    if message.message_id.owed_post().is_some() {
+        return false;
+    }
     match message.conversation.kind {
         ConversationKind::Thread if sealed.is_some() => {
             revoke_thread_ownership(runner, message).await;

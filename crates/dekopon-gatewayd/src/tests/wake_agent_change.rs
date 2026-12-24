@@ -87,6 +87,34 @@ async fn a_reminder_whose_chat_got_another_agent_posts_its_note_when_due_and_sta
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_due_in_a_thread_sealed_for_the_new_agent_still_posts_its_note() {
+    for anchor in [personal(ConversationKind::Thread), channel_anchor()] {
+        let directory = temporary();
+        save(directory.path(), |store| later(store, anchor));
+        let broker = broker_back(directory.path(), Vec::new());
+        let document = routed_to(directory.path(), "planner");
+        let models = ModelScript::forbidden();
+        let mut room = restart(directory, document, broker, &models).await;
+        let route = journal_route_for(&"planner".parse().unwrap());
+        let mut inbound = owned_slack_message("remind me", false);
+        inbound.transport = "dev".to_owned();
+        let key = crate::conversation::ConversationKey::of(
+            &route.agent,
+            "dev",
+            &inbound.conversation,
+            None,
+        );
+        assert!(crate::session::seal_conversation(&room.runner, &route, &inbound, &key).await);
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&["Reminder set before this chat got another agent: standup"])
+            .await;
+        assert_eq!(models.requests(), 0);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_whose_agent_has_the_chat_again_before_it_is_due_starts_that_agents_turn() {
     let directory = temporary();
     save(directory.path(), |store| {
