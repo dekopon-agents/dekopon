@@ -398,6 +398,7 @@ impl Anchor {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Tracking::owing(self.owe()),
         }
     }

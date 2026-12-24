@@ -122,14 +122,11 @@ impl OpenRouterClient {
             .iter()
             .take_while(|message| matches!(message, ModelMessage::System { .. }))
             .count();
-        if explicit.is_some() && leading == 0 {
-            return Err(RequestError::CacheAnchor.into());
-        }
         let anchor = request
             .options
             .stable_system()
-            .filter(|stable| (1..=leading).contains(stable))
-            .unwrap_or(leading);
+            .unwrap_or(leading)
+            .min(leading);
         let tools = request
             .tools
             .iter()
@@ -190,7 +187,7 @@ impl OpenRouterClient {
                 if let Some(cache) = explicit
                     && index + 1 == anchor
                 {
-                    wire.mark_cache(cache.ttl)?;
+                    wire.mark_last_text(cache.ttl);
                 }
                 messages.push(RouterMessage::Ordinary(wire));
             }

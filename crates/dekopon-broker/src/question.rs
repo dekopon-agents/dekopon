@@ -8,7 +8,7 @@ use dekopon_capability::{ChatSlotValues, HttpConstraints, SecretUseGrant};
 use dekopon_core::{CapabilityId, InvocationId};
 use thiserror::Error;
 
-use crate::{AttestorGrant, AuthenticatedContext, Broker};
+use crate::{AttestorGrant, AuthenticatedContext, Broker, policy_facts};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("a provider may ask only about its own capabilities")]
@@ -136,7 +136,9 @@ impl Broker {
             secret,
             assertion,
             slots: decision.slots,
-            authorizer: Arc::new(move |facts: HttpRequestFacts| policy.decide(facts).verdict()),
+            authorizer: Arc::new(move |facts: HttpRequestFacts| {
+                policy.decide(policy_facts(facts)).verdict()
+            }),
         })
     }
 }
