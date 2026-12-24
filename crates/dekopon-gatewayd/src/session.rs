@@ -968,7 +968,7 @@ pub(crate) enum Taken {
 
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
-    pub dropped: bool,
+    pub dropped: Vec<FollowUp>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1265,6 +1265,7 @@ impl SessionGate {
         seal_locked(&self.in_flight.lock(), key, cancellation)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
         self.cancel_owner_work(request, crate::transport::OwnerStop::All)
     }
@@ -1333,7 +1334,7 @@ impl SessionGate {
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
-            dropped: false,
+            dropped: Vec::new(),
         };
         let key = request.place.key();
         let group = request
@@ -1366,9 +1367,8 @@ impl Mailbox {
         scope: crate::transport::OwnerStop,
         outcome: &mut StopOutcome,
     ) {
-        let before = self.line.len();
         let mut keep = true;
-        self.line.retain_mut(|followup| {
+        for mut followup in std::mem::take(&mut self.line) {
             if followup.scope != JoinScope::WithPost {
                 keep = followup.plan.asks_for().is_none_or(|by| {
                     !scope.includes(
@@ -1388,10 +1388,11 @@ impl Mailbox {
                 for receipt in followup.receipts.spans.drain(..) {
                     crate::collection::disposition(&receipt, "stopped");
                 }
+                outcome.dropped.push(followup);
+            } else {
+                self.line.push_back(followup);
             }
-            keep
-        });
-        outcome.dropped |= before != self.line.len();
+        }
         for running in &mut self.active {
             let own_root = scope.includes(
                 running.received_at.into_std(),
@@ -1836,6 +1837,13 @@ impl CancelOutcome {
             Self::NoSession => Some("no-session"),
             Self::OtherSubject => Some("other-subject"),
             Self::AlreadyCancelled | Self::Completing => Some("already-ended"),
+        }
+    }
+
+    pub(crate) const fn turn_answers(self) -> bool {
+        match self {
+            Self::Cancelled | Self::AlreadyCancelled => true,
+            Self::NoSession | Self::OtherSubject | Self::Completing => false,
         }
     }
 }
@@ -3548,7 +3556,17 @@ async fn session_turn(
         .remove(&key)
         .map(|notice| notice.told_to(&asset_access))
         .or(recalled_notice)
-        .and_then(|notice| companion(Opening::Previous(notice)));
+        .map(Opening::Previous);
+    // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
+    let stopped_jobs = (!cancellation.signal().is_cancelled())
+        .then(|| runner.jobs.take_untold_stops(&key, &asset_access))
+        .flatten();
+    let stop_notice = stop_notice
+        .into_iter()
+        .chain(stopped_jobs)
+        .filter_map(companion)
+        .collect::<Vec<_>>();
+    let stop_notice = (!stop_notice.is_empty()).then(|| stop_notice.join("\n"));
     let inventory = Arc::new(Mutex::new(
         "asset.inventory",
         asset::InventoryUsage::default(),
@@ -3919,6 +3937,10 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
+            .with_history(crate::jobs::History {
+                key: key.clone(),
+                access: assets.access().clone(),
+            })
             .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())

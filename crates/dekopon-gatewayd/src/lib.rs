@@ -86,7 +86,7 @@ use crate::{
         model_bearer_token,
     },
     transport::{
-        AssetFetcher, CancelRequest, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
+        AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
         local::LocalTransport,
@@ -1358,26 +1358,6 @@ fn spawn_tick(
         }
     });
     Ok(())
-}
-
-fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
-    runner.jobs.cancel_owner(request);
-    match runner.gate.cancel(request).running.ignored_reason() {
-        None => tracing::info!(
-            event = "gateway_session_stop_requested",
-            transport = %request.transport,
-            via = via_label(request.via),
-            "gateway.session.stop.requested"
-        ),
-        // Ignored here since only the subject that started a session may stop it, and a session
-        // that already ended has nothing left to stop.
-        Some(reason) => tracing::debug!(
-            event = "gateway_session_stop_ignored",
-            transport = %request.transport,
-            reason,
-            "gateway.session.stop.ignored"
-        ),
-    }
 }
 
 const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {
