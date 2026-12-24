@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    # Root only. The examples/providers/* workspaces build checked-in wasm fixtures that
+    # Root only. Most examples/providers/* workspaces build checked-in wasm fixtures that
     # wit-package.yml rebuilds and compares byte for byte, so a lockfile-only bump there can
     # never pass; they are bumped by hand alongside a fixture regen.
     directory: /

@@ -363,8 +363,7 @@ impl SecretResolver for FixtureResolver {
 
 #[tokio::test]
 async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_gateway_route() {
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
