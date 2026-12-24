@@ -142,6 +142,14 @@ fn a_pipe_commands_own_write_lands_on_top_of_the_jobs_it_waited_for() {
             "echo one > x & echo two > x & { wait 2; } | { cat; wait 1; }; cat x",
             "[1]\n[2]\ntwo",
         ),
+        (
+            "echo old > err & echo new > err & { wait 2; echo ok; } | { cat; wait 1; } 2>>err; cat err",
+            "[1]\n[2]\nok\nnew",
+        ),
+        (
+            "echo one > x & { { echo two & } >>x; echo $!; } | { read n; wait 1; wait $n; } 2>>x; cat x",
+            "[1]\n[2]\none\ntwo",
+        ),
     ] {
         let outcome = shell.run(script, &WithJobs::default());
         assert_eq!(outcome.output, expected, "{script}");

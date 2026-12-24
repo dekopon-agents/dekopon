@@ -403,9 +403,12 @@ impl WrittenFiles {
     pub(crate) fn mark(&mut self, name: &str, written: Written) {
         self.0
             .entry(name.to_owned())
-            .and_modify(|before| {
-                before.by = before.by.max(written.by);
-                before.change = before.change.max(written.change);
+            .and_modify(|before| match before.change {
+                Change::Created => *before = written,
+                Change::Appended | Change::Replaced => {
+                    before.by = before.by.max(written.by);
+                    before.change = before.change.max(written.change);
+                }
             })
             .or_insert(written);
     }
