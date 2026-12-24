@@ -689,7 +689,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             status: 0,
         })
     };
-    let (broker, mut observed) = host_action_responses(
+    let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
             listing("asker", true),
@@ -701,7 +701,6 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             listing("ana", true),
             rendered(),
         ],
-        FIXTURE_JOB_ACTIONS,
     )
     .await;
     let mut selected = script_call("probe first; probe second");

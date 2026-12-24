@@ -1810,6 +1810,101 @@ async fn the_help_example_reaches_its_first_check_where_the_shortest_interval_is
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
+    let chat = |kind, id: &str, thread: Option<&str>| {
+        let mut message = owned_slack_message("remind me", false);
+        message.conversation.kind = kind;
+        message.conversation.id = id.to_owned();
+        message.conversation.thread = thread.map(str::to_owned);
+        message.thread_continuation = None;
+        message.reply = ReplyTarget::Slack {
+            channel: id.to_owned(),
+            thread_ts: thread.map(str::to_owned),
+        };
+        message
+    };
+    let first = || chat(ConversationKind::Channel, "c0first", None);
+    let second = || chat(ConversationKind::Channel, "c0second", None);
+    let empty = || chat(ConversationKind::Channel, "c0empty", None);
+    let thread = || {
+        chat(
+            ConversationKind::Thread,
+            "c0first",
+            Some("1700000000.000001"),
+        )
+    };
+    let group = || {
+        let root = Some("1700000000.000001");
+        chat(ConversationKind::GroupDirectMessage, "g0group", root)
+    };
+    let direct = || chat(ConversationKind::DirectMessage, "d0direct", None);
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let run = async |message: InboundMessage, script: &str| {
+        let directory = temporary();
+        let listing = ResponseEnvelope::chat_capabilities(
+            vec![],
+            vec![],
+            BTreeMap::new(),
+            None,
+            Some("alice".parse().unwrap()),
+        );
+        let (broker, _observed) = host_stub_broker(directory.path(), vec![listing]).await;
+        let models = ModelScript::new([script_call(script), answer("done")]);
+        run_session(
+            runner_with_wakes(broker, Arc::clone(&models), &store),
+            journal_route(),
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        tool_message(&models, 1)
+    };
+    for (message, note) in [
+        (first(), "note-first"),
+        (second(), "note-second"),
+        (group(), "note-group"),
+        (direct(), "note-direct"),
+    ] {
+        let set = run(message, &format!("wake at 'in 30m' {note}")).await;
+        assert!(set.contains("Scheduled."), "{set}");
+    }
+
+    let elsewhere = "\n\nReminders set in other chats aren't listed here.\n[exit code: 0]";
+    for (message, note) in [
+        (first(), "note-first"),
+        (thread(), "note-first"),
+        (second(), "note-second"),
+        (group(), "note-group"),
+    ] {
+        let listed = run(message, "wake list").await;
+        assert_eq!(listed.matches("note-").count(), 1, "{listed}");
+        assert!(
+            listed.ends_with(&format!("note: {note}{elsewhere}")),
+            "{listed}"
+        );
+    }
+    assert_eq!(
+        run(empty(), "wake list").await,
+        format!("No pending wakes.{elsewhere}")
+    );
+    let everywhere = run(direct(), "wake list").await;
+    for note in ["note-first", "note-second", "note-group", "note-direct"] {
+        assert!(everywhere.contains(note), "{everywhere}");
+    }
+    assert!(!everywhere.contains("other chats"), "{everywhere}");
+
+    let direct_id = stored_wakes(&store)
+        .iter()
+        .find(|row| row["note"] == "note-direct")
+        .unwrap()["id"]
+        .clone();
+    let cancelled = run(first(), &format!("wake cancel {direct_id}")).await;
+    assert!(cancelled.contains("Cancelled wake"), "{cancelled}");
+    assert_eq!(stored_wakes(&store).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_ungranted_wake_names_its_own_capability() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;

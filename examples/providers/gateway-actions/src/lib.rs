@@ -87,37 +87,6 @@ macro_rules! host_action {
 }
 
 host_action!(
-    StartJob,
-    "start-job",
-    "Start a background job in this chat",
-    LocalWrite
-);
-host_action!(
-    StartProbeJob,
-    "start-read-only-probe-job",
-    "Run a bounded read-only probe in the background",
-    ReadOnly
-);
-host_action!(
-    ListJobs,
-    "list-jobs",
-    "List the caller's background jobs",
-    ReadOnly
-);
-host_action!(
-    WaitJobs,
-    "wait-jobs",
-    "Wait for the caller's background jobs",
-    LocalWrite
-);
-host_action!(
-    CancelJob,
-    "cancel-job",
-    "Cancel the caller's background jobs",
-    LocalWrite
-);
-
-host_action!(
     Ask,
     "ask",
     "Ask for a choice in the current chat",
@@ -193,11 +162,6 @@ impl Provider for GatewayActions {
     type Capabilities = (
         Note,
         Inspect,
-        StartJob,
-        StartProbeJob,
-        ListJobs,
-        WaitJobs,
-        CancelJob,
         Ask,
         ScheduleWake,
         Watch,
