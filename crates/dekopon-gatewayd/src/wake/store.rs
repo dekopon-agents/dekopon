@@ -1325,6 +1325,10 @@ impl WakeStore {
     }
 
     pub(super) fn reoffer(&self, delivered: Delivered, now: SystemTime) {
+        // The next start offers the row, and a check stuck on its commit would hold this lock past the deadline.
+        if self.stopping.is_cancelled() {
+            return;
+        }
         let at = Offer::At(now + REOFFER);
         let mut state = self.state.lock();
         match delivered {

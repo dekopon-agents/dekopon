@@ -35,7 +35,18 @@ impl Serving {
         directory: &Path,
         models: Arc<dyn ModelFactory>,
         driver: Arc<dyn ChatDriver>,
+        wakes: (Arc<WakeStore>, Replay),
+    ) -> Self {
+        let asked = std::future::pending();
+        Self::start_until(broker, directory, (models, driver), wakes, asked).await
+    }
+
+    async fn start_until(
+        broker: ResolvedBroker,
+        directory: &Path,
+        (models, driver): (Arc<dyn ModelFactory>, Arc<dyn ChatDriver>),
         (store, replay): (Arc<WakeStore>, Replay),
+        asked: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         let mut input = document(directory);
         input["routes"][0]["steering"] = json!("queue");
@@ -57,7 +68,12 @@ impl Serving {
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
             receiver,
-            async { stopped.await.unwrap().send(()).unwrap() },
+            async {
+                tokio::select! {
+                    starting = stopped => starting.unwrap().send(()).unwrap(),
+                    () = asked => {}
+                }
+            },
             GRACE,
             crate::collection::Collector::new(&[], 4),
         ));
@@ -444,6 +460,12 @@ fn due_watch(acquired: &Acquired, script: &str) -> (Arc<WakeStore>, Replay, Syst
             ..bounds()
         },
     );
+    watch_due(&store, script);
+    let due = store.next_at().unwrap();
+    (store, replay, due)
+}
+
+fn watch_due(store: &WakeStore, script: &str) {
     store
         .register(
             anchor(),
@@ -456,8 +478,6 @@ fn due_watch(acquired: &Acquired, script: &str) -> (Arc<WakeStore>, Replay, Syst
             },
         )
         .unwrap();
-    let due = store.next_at().unwrap();
-    (store, replay, due)
 }
 
 fn check_responses() -> Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)> {
@@ -566,19 +586,73 @@ async fn a_check_that_fired_as_the_gateway_stopped_is_delivered_once_after_the_r
         let (store, replay, _) = due_watch(&acquired, "echo ready");
         let driver = Arc::new(RecordingDriver::default());
         let models = ModelScript::new([answer("too early")]);
+        let (broker, _requests) = host_action_responses(
+            directory.path(),
+            listings(1, &["cli-probe.upper"]),
+            FIXTURE_WAKE_ACTIONS,
+        )
+        .await;
+        // Serving polls its stop before it joins a check, so the stop always arrives first.
+        let watched = Arc::clone(&store);
+        let fired = std::future::poll_fn(move |_| {
+            if watched
+                .list(anchor().subject(), SystemTime::now())
+                .is_empty()
+            {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let serving = Serving::start_until(
+            broker,
+            directory.path(),
+            (
+                Arc::new(Arc::clone(&models)),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            ),
+            (store, replay),
+            fired,
+        )
+        .await;
+        finished(serving.task).await;
+        assert_eq!(models.requests(), 0);
+        assert!(driver.replies().is_empty());
+    }
+    restart_delivers_once(&path).await;
+}
+
+#[tokio::test]
+async fn a_fired_watch_queued_behind_a_turn_waits_for_the_restart_when_the_gateway_stops() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    {
+        let acquired = acquire(&path);
+        let (store, replay) = restored(&acquired, SystemTime::now());
+        let model = InterruptibleModel::new([answer("completed"), answer("too early")]);
+        let driver = Arc::new(RecordingDriver::default());
         let serving = Serving::start(
             directory.path(),
-            Arc::new(Arc::clone(&models)),
+            Arc::new(Arc::clone(&model)),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
             Arc::clone(&store),
             replay,
         )
         .await;
-        // The runtime needs several turns to join the check's thread, so the stop always arrives first.
-        wait_until(|| store.list(anchor().subject(), SystemTime::now()).is_empty()).await;
-        serving.stop().await;
-        assert_eq!(models.requests(), 0);
-        assert!(driver.replies().is_empty());
+        let first = message("first");
+        serving.send(first.clone()).await;
+        model.wait_until_entered().await;
+        watch_due(&store, "echo ready");
+        // Serving reads the next deadline only when an event wakes it.
+        let mut nudge = message("hello");
+        nudge.transport = "unrouted".to_owned();
+        serving.send(nudge).await;
+        wait_until(|| serving.gate.has_waiting(&first)).await;
+        let task = serving.drain().await;
+        model.release();
+        finished(task).await;
+        assert_eq!(driver.replies(), ["completed"]);
+        assert_eq!(model.requests(), 1);
     }
     restart_delivers_once(&path).await;
 }
