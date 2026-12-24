@@ -278,7 +278,12 @@ fn settings_help_shows_how_to_change_progress_and_the_line_and_whom_each_reaches
         ),
         (
             &["settings", "show", "--help"],
-            &["variables", "sample", "progressDetail"],
+            &[
+                "variables",
+                "sample",
+                "progressDetail",
+                "a reaction on an answer",
+            ],
         ),
         (
             &["settings", "patch", "--help"],
@@ -372,7 +377,10 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         ),
         "{stdout}"
     );
-    assert!(stdout.contains("\n  dekopon settings show  #"), "{stdout}");
+    assert!(
+        stdout.contains("\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n"),
+        "{stdout}"
+    );
     // The broker cuts a longer page, and the examples come last.
     assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     let CommandRunOutcome::Rendered {
