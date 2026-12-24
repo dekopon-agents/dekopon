@@ -90,6 +90,16 @@ impl AdmissionTicket {
         (tickets, answer)
     }
 
+    pub(crate) fn queued(self) -> Self {
+        let answered = Self {
+            delivery: self.delivery.clone(),
+            accepted: None,
+            reply: None,
+        };
+        self.answer(Acked::Queued);
+        answered
+    }
+
     pub(crate) fn answer(mut self, answer: Acked) {
         let commit = match answer {
             Acked::Admitted | Acked::Queued | Acked::Ignored => true,
@@ -359,6 +369,7 @@ fn screen(
         liveness: None,
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
+        arrival: None,
         earlier: Vec::new(),
         waiting: None,
         originals: Vec::from_iter(original),

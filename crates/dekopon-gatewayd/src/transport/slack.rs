@@ -42,14 +42,14 @@ use crate::{
     restart::{Inbox, Kept, OnStop, Original, Phase, Resume, Saved, unreadable},
     session::SessionCancellation,
     transport::{
-        AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
-        ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
-        MessageId, MessageRef, MoveHistory, MoveLookup, MoveMarker, MoveScan, MovedFrom,
-        NativeStatus, OutboundReply, PostFate, ProgressLimits, ProgressMessage, ReplyTarget,
-        SeenIds, SlackRoomText, Status, StatusText, SteerAck, StopPlace, ThreadClaim,
-        ThreadContinuation, ThreadOwnership, TransportError, TransportEvent, TransportIdentity,
-        asset_buffer, bound_inbound, credential_client, floor_boundary, receive_span,
-        record_conversation, reserve_for_chunk,
+        AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
+        ChatHistory, ChatTransport, InboundMessage, InboundReaction, LivenessTarget,
+        MAX_INBOUND_TEXT_BYTES, MessageId, MessageRef, MoveHistory, MoveLookup, MoveMarker,
+        MoveScan, MovedFrom, NativeStatus, OutboundReply, PostFate, ProgressLimits,
+        ProgressMessage, ReplyTarget, SeenIds, SlackRoomText, Status, StatusText, SteerAck,
+        StopPlace, ThreadClaim, ThreadContinuation, ThreadOwnership, TransportError,
+        TransportEvent, TransportIdentity, asset_buffer, bound_inbound, credential_client,
+        floor_boundary, receive_span, record_conversation, reserve_for_chunk,
     },
 };
 
@@ -727,7 +727,7 @@ impl SlackTransport {
             reactions::Gesture::Leave => {}
             reactions::Gesture::Wake | reactions::Gesture::Rate(_) => {
                 return self
-                    .answer_reaction(team, payload, reaction, received)
+                    .answer_reaction(team, payload, reaction, received, observed.as_ref())
                     .await;
             }
         }
@@ -937,6 +937,14 @@ impl SlackTransport {
         let mut message_id = MessageId::Native(ts.to_owned());
         let mut room_received_at = None;
         let mut addressed = explicitly_addressed;
+        // The thread becomes its asker's only once their turn starts, and until then a plain stop
+        // must still reach the request that waits for a place.
+        let stop = thread_ts.is_some()
+            && generation.as_ref().is_some_and(|active| {
+                active
+                    .stop_cause(Some(&self.identity), &projection.control, false)
+                    .is_some()
+            });
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
@@ -979,15 +987,22 @@ impl SlackTransport {
                     && !ambient
                     && !mentions_another_user(&poster_text, bot)
                     && self.thread_ownership.owns(&claim);
-                if !addressed && !inherited && !followed && !ambient {
+                if !addressed && !inherited && !followed && !ambient && !stop {
                     return Ok(None);
                 }
                 Some(ThreadContinuation { claim, inherited })
             }
-            (true, SlackExperience::Classic) if !explicitly_addressed && !followed && !ambient => {
+            (true, SlackExperience::Classic)
+                if !explicitly_addressed && !followed && !ambient && !stop =>
+            {
                 return Ok(None);
             }
-            _ if follow_route.is_some() && !explicitly_addressed && !followed && !ambient => {
+            _ if follow_route.is_some()
+                && !explicitly_addressed
+                && !followed
+                && !ambient
+                && !stop =>
+            {
                 return Ok(None);
             }
             _ => None,
@@ -1040,6 +1055,7 @@ impl SlackTransport {
             }),
             receive_span: received.clone(),
             received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
+            arrival: observed.and_then(|first| arrival(ts, first.received_at)),
             earlier: Vec::new(),
             waiting: None,
             originals: Vec::new(),
@@ -1130,6 +1146,7 @@ impl SlackTransport {
             liveness: late.liveness,
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
+            arrival: arrival(ts, tokio::time::Instant::now()),
             earlier: Vec::new(),
             waiting: None,
             originals: Vec::new(),
@@ -4717,6 +4734,13 @@ fn slack_instant(ts: &str) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
+fn arrival(ts: &str, received: tokio::time::Instant) -> Option<Arrival> {
+    let (seconds, micros) = ts.split_once('.').filter(|_| canonical_timestamp(ts))?;
+    let sent = Duration::from_secs(seconds.parse().ok()?)
+        .checked_add(Duration::from_micros(micros.parse().ok()?))?;
+    Arrival::new(sent, received)
+}
+
 fn canonical_timestamp(value: &str) -> bool {
     value.split_once('.').is_some_and(|(seconds, fraction)| {
         seconds.len() == 10
@@ -5495,6 +5519,7 @@ mod driver_tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
+            sign: None,
         }
     }
 
@@ -8171,6 +8196,45 @@ mod driver_tests {
         let retry = transport.observe_receipt(&frame, &Span::none()).unwrap();
         assert_eq!(first.received_at, retry.received_at);
         assert!(newer.received_at > retry.received_at);
+    }
+
+    #[tokio::test]
+    async fn arrival_ends_at_receipt_and_leaves_out_the_channel_lookup() {
+        const LOOKUP: Duration = Duration::from_millis(300);
+        let mock = spawn_slack_mock(|path, body| {
+            std::thread::sleep(LOOKUP);
+            accepting(path, body)
+        });
+        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        for (ahead, late) in [(0, 60), (60, 0)] {
+            let sent = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + ahead
+                - late;
+            let channel = format!("{CHANNEL}{ahead}");
+            let mention = json!({
+                "type": "app_mention",
+                "channel": channel,
+                "user": USER,
+                "ts": format!("{sent}.000000"),
+                "text": "<@B0123ABC> how are things?",
+            });
+            let routed = transport
+                .routable(TEAM, &mention, &Span::none())
+                .await
+                .unwrap()
+                .unwrap();
+            let arrival = routed.arrival.unwrap();
+            if ahead > 0 {
+                assert_eq!(arrival.took, Duration::ZERO);
+                assert_eq!(arrival.elapsed(), Duration::ZERO);
+            } else {
+                assert!(arrival.took >= Duration::from_secs(late), "{arrival:?}");
+                assert!(arrival.elapsed() - arrival.took >= LOOKUP, "{arrival:?}");
+            }
+        }
     }
 
     #[tokio::test]

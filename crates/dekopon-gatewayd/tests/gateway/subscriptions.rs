@@ -616,3 +616,56 @@ async fn a_saved_event_whose_subscription_fired_is_forgotten_while_the_gateway_s
     );
     assert!(stored_rows(directory.path(), "messages").is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscribed_event_waiting_for_a_place_at_the_stop_fires_after_the_restart() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "Review anchor")
+        .await
+        .unwrap();
+    let hold = ModelHold::new();
+    let settings = Settings::new(vec![subscription(root.id(), "acme/widget", 1)], None);
+    let address = settings.address;
+    let fixture = boot_subscriptions_with(
+        &chat,
+        vec![final_answer("The first event.")],
+        settings,
+        Timing {
+            model_hold: Some(hold.clone()),
+            max_concurrent_sessions: Some(1),
+            ..Timing::default()
+        },
+    )
+    .await;
+    deliver(address, "widget", "opened", "takes-the-place").await;
+    hold.wait_until_entered().await;
+    deliver(address, "widget", "synchronize", "waits-for-a-place").await;
+    let stopped = tokio::spawn(fixture.shutdown());
+    wait_gateway(&audit, "gateway_stopping", 1).await;
+    hold.release();
+    let directory = stopped.await.expect("the first gateway stops");
+    assert_eq!(stored_rows(directory.path(), "messages").len(), 1);
+
+    let settings = Settings {
+        address,
+        stored: Stored::Kept,
+        api: None,
+    };
+    let fixture = boot_subscriptions_in(
+        directory,
+        &chat,
+        vec![final_answer("Reviewed again.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Reviewed again."
+    );
+    fixture.shutdown().await;
+}

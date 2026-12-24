@@ -807,6 +807,7 @@ fn parse_delivery(
                     }),
                     receive_span: receipt,
                     received_at: tokio::time::Instant::now(),
+                    arrival: None,
                     earlier: Vec::new(),
                     waiting: None,
                     originals: Vec::from_iter(original),
@@ -2089,6 +2090,7 @@ mod tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
+            sign: None,
         }
     }
 

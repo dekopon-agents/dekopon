@@ -345,6 +345,7 @@ impl Connection {
             }),
             receive_span: received,
             received_at: tokio::time::Instant::now(),
+            arrival: None,
             earlier: Vec::new(),
             waiting: None,
             originals: Vec::new(),

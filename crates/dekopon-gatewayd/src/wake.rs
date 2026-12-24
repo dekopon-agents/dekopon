@@ -410,6 +410,7 @@ impl Anchor {
             liveness: None,
             receive_span: span,
             received_at: tokio::time::Instant::now(),
+            arrival: None,
             earlier: Vec::new(),
             waiting: None,
             originals: Vec::new(),

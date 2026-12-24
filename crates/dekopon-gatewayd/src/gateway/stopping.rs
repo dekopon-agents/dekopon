@@ -12,7 +12,6 @@ use tokio::{
 use super::{Gateway, observe_tick};
 use crate::{
     collection::disposition,
-    config::GithubEvent,
     follow, observe_session,
     restart::{Arrival, Kept, Row, Saving, Unsaved, finished_row},
     store::StoreFailed,
@@ -187,27 +186,6 @@ impl Gateway {
         }
     }
 
-    pub(super) fn has_room(&self, message: &InboundMessage) -> bool {
-        // A subscribed event needs its conversation to itself before it can become a wake.
-        let subscribed = match (&self.runner.wakes, &message.message_id) {
-            (Some(store), MessageId::Github(batch))
-                if batch.lead().event == GithubEvent::PullRequest =>
-            {
-                self.active
-                    .load()
-                    .routes
-                    .route(message)
-                    .is_some_and(|route| store.matches_subscription(&route.agent, batch.lead()))
-            }
-            _ => false,
-        };
-        if subscribed {
-            self.runner.gate.is_free(message)
-        } else {
-            self.runner.gate.has_room(message)
-        }
-    }
-
     pub(super) fn begin_stop(&self, stopping: &mut Stopping, grace: Duration) {
         tracing::info!(
             event = "gateway_stopping",
@@ -218,9 +196,12 @@ impl Gateway {
         if stopping.saving.is_some() {
             self.restart.listeners.close_unsaved();
             self.restart.intake().stop();
+            // Closing the line tells whoever still waits in it to send their message again.
+            self.runner.gate.begin_withholding();
         } else {
             self.restart.listeners.close();
         }
+        self.runner.gate.close_line();
     }
 
     pub(super) async fn save_waiting(&self, stopping: &mut Stopping) {
@@ -240,7 +221,7 @@ impl Gateway {
         if stopping.saving.is_none() {
             return;
         }
-        for arrival in self.runner.gate.withhold() {
+        for arrival in self.runner.gate.take_withheld() {
             self.keep_arrival(stopping, arrival).await;
         }
     }

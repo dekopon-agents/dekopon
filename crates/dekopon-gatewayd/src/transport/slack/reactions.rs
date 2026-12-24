@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tracing::Span;
 
-use super::{SlackReplier, SlackTransport, canonical_timestamp};
+use super::{Observation, SlackReplier, SlackTransport, arrival, canonical_timestamp};
 use crate::transport::{
     InboundMessage, MessageId, ReplyTarget, SlackRoomText, TransportError, TransportEvent,
     bound_inbound, record_conversation,
@@ -173,6 +173,7 @@ impl SlackTransport {
         payload: &Value,
         reaction: Reaction<'_>,
         received: &Span,
+        observed: Option<&Observation>,
     ) -> Result<(), TransportError> {
         let Reaction {
             channel,
@@ -282,6 +283,7 @@ impl SlackTransport {
                 liveness: None,
                 receive_span: received.clone(),
                 received_at: Instant::now(),
+                arrival: observed.and_then(|first| arrival(event_ts, first.received_at)),
                 earlier: Vec::new(),
                 waiting: None,
                 originals: Vec::new(),

@@ -13,7 +13,7 @@ use crate::{
     children::Children,
     control::{
         openapi, router,
-        tests::{AUDIENCE, routes, scope, signing_fixture},
+        tests::{AUDIENCE, routes, scope, signing_fixture, stores},
     },
     gateway::CurrentGeneration,
     routes::RoutingTable,
@@ -44,7 +44,13 @@ impl Post {
         let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
         let room = MailRoom::over(store);
         let generation = routes().await;
-        let router = router(generation.clone(), verifier, None, room.clone(), calls);
+        let router = router(
+            generation.clone(),
+            verifier,
+            stores(None),
+            room.clone(),
+            calls,
+        );
         Self {
             router,
             signer,

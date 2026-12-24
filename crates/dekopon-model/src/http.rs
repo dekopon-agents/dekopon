@@ -1,22 +1,20 @@
 use crate::{
+    body::RequestStart,
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{
         AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
         RequestError, TransportFailure,
     },
-    inference::{Attempt, StreamEvent},
+    inference::{Attempt, AttemptTiming, StreamEvent},
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, SseFramer, read_async_stream},
 };
 pub(crate) use dekopon_model_auth::http::MAX_BUFFERED_BYTES;
 use dekopon_model_auth::http::retry_after;
 use dekopon_telemetry::egress::{Timeout, client_builder};
-use std::{
-    future::Future,
-    ops::ControlFlow,
-    time::{Duration, Instant},
-};
+use std::{future::Future, ops::ControlFlow, time::Duration};
+use tokio::time::Instant;
 use tracing::Instrument as _;
 
 pub(crate) fn record_phase(phase: FailurePhase) {
@@ -147,6 +145,7 @@ impl InferenceHttp {
             timing.body_sent_ms = tracing::field::Empty,
             timing.headers_ms = tracing::field::Empty,
             timing.first_event_ms = tracing::field::Empty,
+            timing.first_content_ms = tracing::field::Empty,
             stream.first_delta_ms = tracing::field::Empty,
             stream.deltas = tracing::field::Empty,
             response.bytes = tracing::field::Empty,
@@ -186,7 +185,8 @@ impl InferenceHttp {
         );
         let started = Instant::now();
         let (result, progress) = operation.instrument(span.clone()).await;
-        span.record("timing.total_ms", millis(started.elapsed()));
+        let elapsed = started.elapsed();
+        span.record("timing.total_ms", millis(elapsed));
         match &result {
             Ok(turn) => {
                 span.record("outcome", "succeeded");
@@ -255,7 +255,7 @@ impl InferenceHttp {
                 }
             }
         }
-        progress.finish(&span, result)
+        progress.finish(&span, result, elapsed)
     }
 }
 
@@ -538,6 +538,8 @@ pub(crate) enum StreamEnd {
 pub(crate) struct Progress {
     stream: StreamEnd,
     pub(crate) usage: Option<dekopon_model_token_governor::ModelUsage>,
+    pub(crate) request: RequestStart,
+    first_content: Option<Instant>,
     started: Instant,
     events: u64,
     deltas: u64,
@@ -548,6 +550,8 @@ impl Progress {
         Self {
             stream: StreamEnd::Read(None),
             usage: None,
+            request: RequestStart::default(),
+            first_content: None,
             started: Instant::now(),
             events: 0,
             deltas: 0,
@@ -565,19 +569,40 @@ impl Progress {
         event: StreamEvent,
         observer: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        if let StreamEvent::Text(_) = &event {
-            if self.deltas == 0 {
-                tracing::Span::current()
-                    .record("stream.first_delta_ms", millis(self.started.elapsed()));
+        match &event {
+            StreamEvent::Text(_) => {
+                let now = self.content();
+                if self.deltas == 0 {
+                    tracing::Span::current().record(
+                        "stream.first_delta_ms",
+                        millis(now.duration_since(self.started)),
+                    );
+                }
+                self.deltas += 1;
             }
-            self.deltas += 1;
+            StreamEvent::NonText => {
+                self.content();
+            }
+            StreamEvent::ModelVerified | StreamEvent::Framing => {}
         }
         observer(event)
+    }
+    fn content(&mut self) -> Instant {
+        let now = Instant::now();
+        if self.first_content.is_none() {
+            self.first_content = Some(now);
+            tracing::Span::current().record(
+                "timing.first_content_ms",
+                millis(now.duration_since(self.started)),
+            );
+        }
+        now
     }
     fn finish(
         self,
         span: &tracing::Span,
         result: Result<AssistantTurn, InferenceError>,
+        duration: Duration,
     ) -> Attempt {
         span.record("stream.events", self.events);
         if self.deltas > 0 {
@@ -592,6 +617,11 @@ impl Progress {
             result,
             stream: self.stream,
             usage: self.usage,
+            timing: AttemptTiming {
+                request_started: self.request.at(),
+                first_content: self.first_content,
+                duration,
+            },
         }
     }
 }
@@ -874,6 +904,7 @@ mod tests {
                 capture.field("http.request.body.size").as_deref(),
                 Some("2")
             );
+            assert!(attempt.timing.first_content.is_none());
             for field in ["timing.body_started_ms", "timing.body_sent_ms"] {
                 assert_eq!(
                     capture.field(field).is_some(),
