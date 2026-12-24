@@ -121,7 +121,7 @@ fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() 
     assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
     let outcome = gate.cancel(&stop);
     assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
-    assert!(outcome.dropped);
+    assert!(!outcome.dropped.is_empty());
     let (second, queued) = first.next_or_release().unwrap();
     assert_eq!(queued.route.agent, new.agent);
     assert_eq!(
@@ -166,7 +166,7 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
         via: dekopon_agent::CancelVia::StopReply,
     };
     assert!(matches!(admit(stopped), crate::session::Admit::Queued));
-    assert!(gate.cancel(&request).dropped);
+    assert!(!gate.cancel(&request).dropped.is_empty());
     let mut late = group_turn("u2", "3");
     late.assets = vec![pending("late", "image/png", 16)];
     late.text = "late attachment".into();
