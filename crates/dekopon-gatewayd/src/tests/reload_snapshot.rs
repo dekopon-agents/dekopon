@@ -465,12 +465,14 @@ async fn one_reload_reads_each_source_once_even_when_two_agents_share_it() {
 }
 
 fn publish_version(mount: &Path, version: &str, files: &[(&str, &str)]) {
-    fs::create_dir_all(mount.join(version)).unwrap();
     for (name, text) in files {
-        fs::write(mount.join(version).join(name), text).unwrap();
-        let link = mount.join(name);
+        let file = mount.join(version).join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+        let top = Path::new(name).components().next().unwrap();
+        let link = mount.join(top);
         if fs::symlink_metadata(&link).is_err() {
-            std::os::unix::fs::symlink(Path::new("..data").join(name), link).unwrap();
+            std::os::unix::fs::symlink(Path::new("..data").join(top), link).unwrap();
         }
     }
     let next = mount.join("..next");
@@ -478,89 +480,223 @@ fn publish_version(mount: &Path, version: &str, files: &[(&str, &str)]) {
     fs::rename(next, mount.join("..data")).unwrap();
 }
 
+fn agent_reading_instructions(name: &str, instructions: &str) -> String {
+    catalog_text(true, Some("reasoning"))
+        .replace("name: reviewer", &format!("name: {name}"))
+        .replace(
+            "instructions: Answer briefly and never claim authority.",
+            &format!("instructionsFile: {instructions}"),
+        )
+}
+
+async fn a_swap_before_reading_is_refused(
+    path: &Path,
+    catalog: Option<&Path>,
+    mount: &Path,
+    files: &[(&str, &str)],
+    second: &Path,
+) {
+    publish_version(mount, "..first", files);
+    let service = config::InProcess::default();
+    service.disk.mounted_read_only(mount);
+    let load = || {
+        crate::load_candidate_with_service(
+            path,
+            catalog,
+            config::LoadMode::Check,
+            None,
+            None,
+            &service,
+        )
+    };
+    let (steady, report) = load().await;
+    assert!(steady.is_some(), "{}: {report:?}", second.display());
+
+    let swapped = mount.to_path_buf();
+    let next = files
+        .iter()
+        .map(|(name, text)| ((*name).to_owned(), format!("{text}\n")))
+        .collect::<Vec<_>>();
+    service.disk.before_reading(second, move || {
+        let next = next
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+        publish_version(&swapped, "..second", &next);
+        fs::remove_dir_all(swapped.join("..first")).unwrap();
+    });
+    let (mixed, report) = load().await;
+    assert!(mixed.is_none(), "{}", second.display());
+    assert!(
+        matches!(
+            report.problems.as_slice(),
+            [crate::GatewaydError::Config(ConfigError::ChangedDuringLoad)]
+        ),
+        "{}: {report:?}",
+        second.display()
+    );
+    let (settled, report) = load().await;
+    assert!(settled.is_some(), "{}: {report:?}", second.display());
+}
+
 #[tokio::test]
 async fn a_folder_swapped_between_two_reads_never_mixes_its_versions() {
-    let agent = |name: &str| {
-        catalog_text(true, Some("reasoning"))
-            .replace("name: reviewer", &format!("name: {name}"))
-            .replace(
-                "instructions: Answer briefly and never claim authority.",
-                "instructionsFile: instructions.txt",
-            )
-    };
-    for (mounted, single, read_first) in [
-        ("settings", false, "chat.yaml"),
-        ("catalog", false, "a.yaml"),
-        ("catalog", true, "a.yaml"),
+    let root = temporary();
+    let settings = check_fixture(root.path(), "reviewer", &[]);
+    let fragments = ["chat.yaml", "host.yaml"]
+        .map(|name| (name, fs::read_to_string(settings.join(name)).unwrap()));
+    let mount = root.path().join("settings-mount");
+    a_swap_before_reading_is_refused(
+        &mount,
+        None,
+        &mount,
+        &fragments
+            .each_ref()
+            .map(|(name, text)| (*name, text.as_str())),
+        &mount.join("host.yaml"),
+    )
+    .await;
+
+    let reviewer = agent_reading_instructions("reviewer", "instructions.txt");
+    let other = agent_reading_instructions("second", "instructions.txt");
+    let files = [
+        ("a.yaml", reviewer.as_str()),
+        ("b.yaml", other.as_str()),
+        ("instructions.txt", "use current evidence"),
+    ];
+    let folder = root.path().join("folder");
+    let file = root.path().join("file");
+    for (mount, catalog, second) in [
+        (&folder, folder.clone(), "b.yaml"),
+        (&file, file.join("a.yaml"), "instructions.txt"),
     ] {
-        let root = temporary();
-        let settings = check_fixture(root.path(), "reviewer", &[]);
-        let mount = root.path().join("mount");
-        fs::create_dir(&mount).unwrap();
-        let (path, catalog, files) = if mounted == "settings" {
-            let files = ["chat.yaml", "host.yaml"].map(|name| {
-                let text = fs::read_to_string(settings.join(name)).unwrap();
-                (name, text)
-            });
-            (mount.clone(), None, files.to_vec())
-        } else {
-            let catalog = if single {
-                mount.join("a.yaml")
-            } else {
-                mount.clone()
-            };
-            let files = vec![
-                ("a.yaml", agent("reviewer")),
-                ("b.yaml", agent("second")),
-                ("instructions.txt", "use current evidence".to_owned()),
-            ];
-            (settings, Some(catalog), files)
-        };
-        let files = files
-            .iter()
-            .map(|(name, text)| (*name, text.as_str()))
-            .collect::<Vec<_>>();
-        publish_version(&mount, "..first", &files);
-        let service = config::InProcess::default();
-        service.disk.mounted_read_only(&mount);
-        let load = || {
-            crate::load_candidate_with_service(
+        a_swap_before_reading_is_refused(
+            &settings,
+            Some(&catalog),
+            mount,
+            &files,
+            &mount.join(second),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn files_below_a_linked_folder_of_a_mount_come_from_one_version() {
+    let root = temporary();
+    let settings = check_fixture(root.path(), "reviewer", &[]);
+    let agent = agent_reading_instructions("reviewer", "instructions.txt");
+    for (mount, catalog, second) in [
+        ("file", "config/agents/a.yaml", "instructions.txt"),
+        ("folder", "config/agents", "a.yaml"),
+    ] {
+        let mount = root.path().join(mount);
+        a_swap_before_reading_is_refused(
+            &settings,
+            Some(&mount.join(catalog)),
+            &mount,
+            &[
+                ("config/agents/a.yaml", &agent),
+                ("config/agents/instructions.txt", "use current evidence"),
+            ],
+            &mount.join("config/agents").join(second),
+        )
+        .await;
+    }
+
+    let skill = mounted_skill(&root.path().join("plain"), "counting");
+    let mount = root.path().join("shared");
+    let catalog = root.path().join("outside.yaml");
+    let agent = agent_reading_instructions("reviewer", "shared/prompts/instructions.txt");
+    fs::write(
+        &catalog,
+        format!("{agent}  skills:\n    - shared/skills/counting\n"),
+    )
+    .unwrap();
+    for second in [
+        "skills/counting/references/table.md",
+        "prompts/instructions.txt",
+    ] {
+        if mount.exists() {
+            fs::remove_dir_all(&mount).unwrap();
+        }
+        a_swap_before_reading_is_refused(
+            &settings,
+            Some(&catalog),
+            &mount,
+            &[
+                ("skills/counting/SKILL.md", skill.file()),
+                ("skills/counting/references/table.md", "one two three\n"),
+                ("prompts/instructions.txt", "use current evidence"),
+            ],
+            &mount.join(second),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_leaves_a_mounted_folder_through_its_parent_loads_the_file_it_names() {
+    let root = temporary();
+    let beside = root.path().join("prompts/instructions.txt");
+    fs::create_dir(beside.parent().unwrap()).unwrap();
+    fs::write(&beside, "use current evidence").unwrap();
+    mounted_skill(&root.path().join("skills"), "counting");
+    let agent = |instructions: &str, skill: &str| {
+        let agent = agent_reading_instructions("reviewer", instructions);
+        format!("{agent}  skills:\n    - {skill}\n")
+    };
+    fs::write(
+        root.path().join("dekopon.yaml"),
+        agent("prompts/instructions.txt", "skills/counting"),
+    )
+    .unwrap();
+    let mount = root.path().join("mount.d");
+    let mut settings = document(root.path());
+    settings["catalogPath"] = json!("../dekopon.yaml");
+    let from_the_mount = agent("../prompts/instructions.txt", "../skills/counting");
+    publish_version(
+        &mount,
+        "..first",
+        &[
+            ("gateway.yaml", &settings.to_string()),
+            ("dekopon.yaml", "not the catalog that was named"),
+            ("agent.yaml", &from_the_mount),
+        ],
+    );
+    let service = config::InProcess::default();
+    service.disk.mounted_read_only(&mount);
+    let path = mount.join("gateway.yaml");
+    for (catalog, instructions) in [
+        (None, beside),
+        (
+            Some(mount.join("agent.yaml")),
+            mount.join("../prompts/instructions.txt"),
+        ),
+    ] {
+        let load = async |active: Option<&crate::Candidate>| {
+            let (loaded, report) = crate::load_candidate_with_service(
                 &path,
                 catalog.as_deref(),
-                config::LoadMode::Check,
+                config::LoadMode::Boot,
                 None,
-                None,
+                active.map(|active| (&active.config, &active.sources, &active.routes)),
                 &service,
             )
+            .await;
+            loaded.unwrap_or_else(|| panic!("{catalog:?}: {report:?}"))
         };
-        let (steady, report) = load().await;
-        assert!(steady.is_some(), "{mounted}: {report:?}");
-
-        let next = files
-            .iter()
-            .map(|(name, text)| ((*name).to_owned(), format!("{text}\n")))
-            .collect::<Vec<_>>();
-        let swapped = mount.clone();
-        service
-            .disk
-            .after_reading(&mount.join("..first").join(read_first), move || {
-                let next = next
-                    .iter()
-                    .map(|(name, text)| (name.as_str(), text.as_str()))
-                    .collect::<Vec<_>>();
-                publish_version(&swapped, "..second", &next);
+        let started = load(None).await;
+        let reloaded = load(Some(&started)).await;
+        for loaded in [&started, &reloaded] {
+            let bytes = loaded.sources.catalog.0.iter().find_map(|(path, bytes)| {
+                let same =
+                    fs::canonicalize(path).unwrap() == fs::canonicalize(&instructions).unwrap();
+                same.then_some(bytes.as_slice())
             });
-        let (mixed, report) = load().await;
-        assert!(mixed.is_none(), "{mounted}, single file {single}");
-        assert!(
-            matches!(
-                report.problems.as_slice(),
-                [crate::GatewaydError::Config(ConfigError::ChangedDuringLoad)]
-            ),
-            "{mounted}, single file {single}: {report:?}"
-        );
-        let (settled, report) = load().await;
-        assert!(settled.is_some(), "{mounted}: {report:?}");
+            assert_eq!(bytes, Some(b"use current evidence".as_slice()));
+            assert_eq!(loaded.sources.catalog.0.len(), 4);
+        }
     }
 }
 

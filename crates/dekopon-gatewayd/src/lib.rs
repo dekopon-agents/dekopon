@@ -1049,13 +1049,18 @@ fn read_sources(
         config = None;
     }
     let catalog_path = catalog_path.or(config.as_ref().map(|config| config.catalog_path.as_path()));
-    let catalog = match catalog_path.map(|path| LocalCatalog::load_with(path, &mut reader)) {
-        Some(Ok(catalog)) => Some(catalog),
-        Some(Err(error)) => {
+    let loaded = catalog_path.map(|path| LocalCatalog::load_with(path, &mut reader));
+    let catalog = match (loaded, reader.confirm()) {
+        (Some(_), Err(moved)) => {
+            report.problems.push(moved.into());
+            None
+        }
+        (Some(Ok(catalog)), Ok(())) => Some(catalog),
+        (Some(Err(error)), Ok(())) => {
             report.problems.extend(catalog_problems(error));
             None
         }
-        None => {
+        (None, _) => {
             report.skipped(Stage::Catalog);
             None
         }

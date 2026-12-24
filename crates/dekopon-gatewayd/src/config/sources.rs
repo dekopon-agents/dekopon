@@ -46,10 +46,13 @@ impl CheckedReader {
         } else {
             vec![path.to_path_buf()]
         };
-        for file in files {
-            self.read(&file, &file)
-                .map_err(|error| ConfigError::source(&file, error))?;
-        }
+        let read = files.iter().try_for_each(|file| {
+            self.read(file, file)
+                .map(drop)
+                .map_err(|error| ConfigError::source(file, error))
+        });
+        self.confirm()?;
+        read?;
         Ok(self.take())
     }
 
@@ -78,26 +81,31 @@ impl CheckedReader {
             })
     }
 
-    // Each mount keeps the version it was first resolved at, so an unchanged link after a read
-    // means every file read from that mount so far belongs to one version.
-    fn confirm(&self) -> Result<(), ProjectionError> {
-        self.mounts.values().try_for_each(Projection::confirm)
+    // Call after the last read: each mount is pinned before the first read through it, so links that
+    // still name the pinned versions mean no read saw another one.
+    pub(crate) fn confirm(&self) -> Result<(), ConfigError> {
+        self.mounts
+            .values()
+            .try_for_each(Projection::confirm)
+            .map_err(|moved| SourceRefusal::Projection(moved).into())
     }
 
-    fn mounted(&self, file: &Path) -> Option<PathBuf> {
-        file.ancestors().skip(1).find_map(|root| {
-            let mount = self.mounts.get(root)?;
-            Some(mount.target().join(file.strip_prefix(root).ok()?))
-        })
-    }
-
-    fn current_version(&mut self, file: &Path) -> Result<PathBuf, SourceError> {
-        if self.mounted(file).is_none()
-            && fs::symlink_metadata(file).is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            self.skill_mount(SkillMount::Entry(file))?;
+    fn pin(&mut self, path: &Path) -> Result<(), SourceError> {
+        let real = fs::canonicalize(path).map_err(SourceError::Read)?;
+        if let Some(root) = Projection::root_of(&real) {
+            self.mount(root)?;
         }
-        Ok(self.mounted(file).unwrap_or_else(|| file.to_path_buf()))
+        Ok(())
+    }
+
+    fn locate(&mut self, file: &Path) -> Result<PathBuf, SourceError> {
+        let metadata = fs::symlink_metadata(file).map_err(SourceError::Read)?;
+        if metadata.file_type().is_symlink() {
+            let entry = self.skill_mount(SkillMount::Entry(file))?;
+            return Ok(entry.target().to_path_buf());
+        }
+        self.pin(file)?;
+        Ok(file.to_path_buf())
     }
 
     fn load(&self, at: &Path) -> Result<Vec<u8>, SourceError> {
@@ -124,6 +132,7 @@ impl CheckedReader {
 impl SourceReader for CheckedReader {
     fn yaml_files(&mut self, folder: &Path) -> Result<Vec<PathBuf>, SourceError> {
         if !Projection::is_root(folder) {
+            self.pin(folder)?;
             return Ok(fragments::scan_directory(
                 folder,
                 self.expected_uid,
@@ -131,14 +140,12 @@ impl SourceReader for CheckedReader {
             )?);
         }
         let mount = self.mount(folder)?;
-        let scanned = fragments::scan_entries(
+        let [files] = fragments::scan_entries(
             mount.target(),
             mount.owner(),
             [SOURCE_EXTENSION],
             Selection::Matching,
-        );
-        self.confirm()?;
-        let [files] = scanned?;
+        )?;
         Ok(files
             .iter()
             .filter_map(|file| file.file_name())
@@ -150,13 +157,14 @@ impl SourceReader for CheckedReader {
         if let Some(bytes) = self.files.get(file) {
             return Ok(bytes.clone());
         }
+        #[cfg(test)]
+        self.disk.will_read(file);
         let bytes = if at == file {
-            self.current_version(file).and_then(|at| self.load(&at))
+            let at = self.locate(file)?;
+            self.load(&at)?
         } else {
-            self.load(at)
+            self.load(at)?
         };
-        self.confirm()?;
-        let bytes = bytes?;
         self.files.insert(file.to_path_buf(), bytes.clone());
         Ok(bytes)
     }
@@ -179,14 +187,13 @@ impl SourceReader for CheckedReader {
     }
 
     fn skill_mount(&mut self, mount: SkillMount<'_>) -> Result<Projection, ProjectionError> {
-        let resolved = mount.resolve(self.expected_uid, |root| self.mounted_read_only(root))?;
-        let root = match mount {
-            SkillMount::Entry(entry) => entry.parent().unwrap_or(entry),
-            SkillMount::Root(root) => root,
-        };
-        self.mount(root)?;
-        self.confirm()?;
-        Ok(resolved)
+        match mount {
+            SkillMount::Root(root) => self.mount(root).cloned(),
+            SkillMount::Entry(entry) => {
+                self.mount(entry.parent().unwrap_or(entry))?;
+                mount.resolve(self.expected_uid, |root| self.mounted_read_only(root))
+            }
+        }
     }
 }
 

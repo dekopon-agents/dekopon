@@ -7,6 +7,7 @@ pub(crate) struct ScriptedDisk(Arc<Mutex<Script>>);
 struct Script {
     owners: BTreeMap<PathBuf, u32>,
     read_only: Vec<PathBuf>,
+    before_read: Option<(PathBuf, Box<dyn FnOnce() + Send>)>,
     after_read: Option<(PathBuf, Box<dyn FnOnce() + Send>)>,
     reads: Vec<PathBuf>,
 }
@@ -23,7 +24,12 @@ impl ScriptedDisk {
     }
 
     pub(crate) fn mounted_read_only(&self, folder: &Path) {
-        self.0.lock().read_only.push(folder.to_path_buf());
+        let folder = fs::canonicalize(folder).unwrap();
+        self.0.lock().read_only.push(folder);
+    }
+
+    pub(crate) fn before_reading(&self, file: &Path, act: impl FnOnce() + Send + 'static) {
+        self.0.lock().before_read = Some((file.to_path_buf(), Box::new(act)));
     }
 
     pub(crate) fn after_reading(&self, path: &Path, act: impl FnOnce() + Send + 'static) {
@@ -39,8 +45,18 @@ impl ScriptedDisk {
     }
 
     pub(crate) fn is_read_only(&self, folder: &Path) -> bool {
+        let Ok(folder) = fs::canonicalize(folder) else {
+            return false;
+        };
         let script = self.0.lock();
         script.read_only.iter().any(|root| folder.starts_with(root))
+    }
+
+    pub(crate) fn will_read(&self, file: &Path) {
+        let mut script = self.0.lock();
+        if let Some((_, act)) = script.before_read.take_if(|(before, _)| before == file) {
+            act();
+        }
     }
 
     pub(crate) fn was_read(&self, path: &Path) {
